@@ -16,7 +16,9 @@
 //! use; broken `failed` when its provider refused. A lost reply keeps the
 //! `op`, uncertain (unowned), and the next machine write settles it into
 //! `last_op` (`machine get <m> --with live` preserves `op`). A worker of
-//! another build is never replaced by a start over it (ruling R2).
+//! another build is replaced only by `machine.start`, which keeps the
+//! machine's Sandboxes (`upgrade.rs`); any other call that needs the worker
+//! is refused, naming that start.
 use super::progress::Phases;
 use super::stop::CHECK;
 use crate::platform::{self as adapters, Code, HostOs, Platform, Route};
@@ -25,8 +27,8 @@ use crate::record::adapter_spec::{
 };
 use crate::record::machine::{MachineRecord, START};
 use crate::route::{self, Endpoint};
-use crate::status::state::replace_worker;
-use crate::Related;
+use crate::status::state::{replace_worker, upgrade_worker, OUTDATED_BY};
+use crate::{MachineUsers, Related};
 use layerfs_home::lock::home;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
@@ -52,42 +54,56 @@ const DOCKER_PHASES: [&str; 4] = ["bundle", "image", "boot", "worker"];
 /// asks before it sends one.
 pub fn running(home: &Path, name: &str, related: Related) -> Result<Option<Endpoint>> {
     let mut sink = |_| {};
-    bring_up(home, name, related, &mut Events::new(&mut sink))?;
+    bring_up(home, name, related, None, &mut Events::new(&mut sink))?;
     Ok(record::worker(home, name)?.map(|endpoint| endpoint_of(&endpoint)))
 }
 
-/// Makes machine `name`'s worker answer its secret: `false` when it
-/// already did (or the machine's calls run in this process), `true` when
-/// the machine and its worker were started.
+/// Makes machine `name`'s worker answer its secret and be this build's:
+/// `None` when it already did (or the machine's calls run in this
+/// process), `Some("started")` when the machine and its worker were
+/// started, `Some("upgraded")` when a worker of another build was replaced
+/// with this build's, which only `machine.start` does (`upgrade`, its
+/// users; any other call is refused, naming that start).
 pub(super) fn bring_up(
     home: &Path,
     name: &str,
     related: Related,
+    upgrade: Option<&dyn MachineUsers>,
     events: &mut Events<'_>,
-) -> Result<bool> {
+) -> Result<Option<&'static str>> {
     super::settle::touch_with(home, name, Some((events, "bundle")))?;
     let record = machine_of(home, name)?;
     let kind = record.platform()?;
     if kind.route(HostOs::current()) == Route::InProcess {
-        return Ok(false);
+        return Ok(None);
     }
-    if answers(home, name, &record, related)? == Answer::Ready {
-        return Ok(false);
+    match answers(home, name, &record)? {
+        Answer::Ready => return Ok(None),
+        Answer::Outdated(mismatch, noted) if upgrade.is_none() => {
+            return Err(outdated(home, name, mismatch, related, noted))
+        }
+        _ => {}
     }
     let _start = start_lock(home, name)?;
     super::settle::touch_with(home, name, Some((events, "bundle")))?;
     // another process may have started it, or removed it, meanwhile
     let record = machine_of(home, name)?;
-    match answers(home, name, &record, related)? {
-        Answer::Ready => return Ok(false),
+    match answers(home, name, &record)? {
+        Answer::Ready => return Ok(None),
         Answer::Silent(silent) => not_running(home, name, &record, related, silent, events)?,
         Answer::Unrecorded => {}
+        Answer::Outdated(mismatch, noted) => {
+            let Some(users) = upgrade else {
+                return Err(outdated(home, name, mismatch, related, noted));
+            };
+            let users = (related, users);
+            return super::upgrade::replace(home, name, &record, users, mismatch, events);
+        }
     }
-    start(home, name, &record, related, events)
+    Ok(start(home, name, &record, related, events)?.then_some("started"))
 }
 
 /// What the recorded worker said to one hello.
-#[derive(PartialEq)]
 enum Answer {
     /// It answered its secret and is this build's.
     Ready,
@@ -95,14 +111,17 @@ enum Answer {
     Unrecorded,
     /// One is recorded and its hello failed: why.
     Silent(SdkRefusal),
+    /// It answered and is of another build: why (a [`route::Hello::mismatch`]),
+    /// and why recording that verdict failed, if it did.
+    Outdated(SdkRefusal, Option<SdkRefusal>),
 }
 
 /// Whether the recorded worker answers its secret and is this build's; a
 /// record that says otherwise then is put right (an `outdated` another
-/// build recorded included). A worker of another build is refused, never
-/// replaced by a start over it: the machine is recorded `outdated` by this
-/// build.
-fn answers(home: &Path, name: &str, record: &MachineRecord, related: Related) -> Result<Answer> {
+/// build recorded included). A worker of another build is recorded
+/// `outdated` by this build ([`MachineRecord::broken_as`]) and answered as
+/// such: only `machine.start` replaces it.
+fn answers(home: &Path, name: &str, record: &MachineRecord) -> Result<Answer> {
     let Some(recorded) = record::worker(home, name)? else {
         return Ok(Answer::Unrecorded);
     };
@@ -119,9 +138,10 @@ fn answers(home: &Path, name: &str, record: &MachineRecord, related: Related) ->
                 _ => record.broken_as(Reason::Outdated, &mismatch.message),
             })
         };
-        return Err(outdated(home, name, mismatch, related, noted.err()));
+        return Ok(Answer::Outdated(mismatch, noted.err()));
     }
-    if record.recorded(0) != State::Ready || record.reason().is_some() {
+    let verdict = record.reason().is_some() || record.field(OUTDATED_BY).is_some();
+    if record.recorded(0) != State::Ready || verdict {
         let _lock = home::take(home)?;
         record::update(home, name, |record| {
             record.with("state", SdkValue::text("running")).mended()
@@ -191,10 +211,9 @@ fn not_running(
     Err(with_fix(refusal, replace_worker(name, sandboxes)))
 }
 
-/// `mismatch` (a worker of another build) as `machine.start` refuses it:
-/// with the two commands that replace the worker as its `fix`, the stop
-/// forced when Sandboxes are recorded on the machine, the message then
-/// naming how many.
+/// `mismatch` (a worker of another build) as a call that needs the worker
+/// refuses it: `machine start`, which replaces the worker and keeps the
+/// Sandboxes on the machine, as its `fix`, the message naming how many.
 fn outdated(
     home: &Path,
     name: &str,
@@ -203,20 +222,21 @@ fn outdated(
     unrecorded: Option<SdkRefusal>,
 ) -> SdkRefusal {
     let sandboxes = (related.sandboxes_on)(home, name).map_or(0, |on| on.len());
-    match sandboxes {
-        0 => {}
-        1 => mismatch.message.push_str("; 1 Sandbox is on it"),
-        n => mismatch
-            .message
-            .push_str(&format!("; {n} Sandboxes are on it")),
+    if sandboxes > 0 {
+        let count = crate::status::state::count(sandboxes);
+        mismatch.message.push_str(&format!("; {count}"));
     }
+    mismatch.message.push_str(&format!(
+        "; {} replaces it with this build's",
+        route::replace_with(name)
+    ));
     if let Some(why) = unrecorded {
         mismatch.message.push_str(&format!(
             "; its record could not be written: {}",
             why.message
         ));
     }
-    with_fix(mismatch, replace_worker(name, sandboxes))
+    with_fix(mismatch, upgrade_worker(name))
 }
 
 /// The record of machine `name` with `op` at `phase`, written; the phase
@@ -249,7 +269,7 @@ enum Ended {
 
 /// Starts machine `name` (its `record`) and records its worker; under its
 /// start lock.
-fn start(
+pub(super) fn start(
     home: &Path,
     name: &str,
     machine: &MachineRecord,
@@ -352,8 +372,9 @@ fn start(
         Err(Ended::Unready(running, reason, refusal)) => {
             save_unready(home, name, &running, reason, &refusal.message)?;
             pin(home)?;
+            // a stale bundle's message says to rebuild it before the start
             Err(match reason {
-                Reason::Outdated => outdated(home, name, refusal, related, None),
+                Reason::Outdated => with_fix(refusal, upgrade_worker(name)),
                 _ => refusal,
             })
         }

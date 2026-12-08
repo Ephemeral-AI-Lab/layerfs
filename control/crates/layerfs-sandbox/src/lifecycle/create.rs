@@ -184,6 +184,7 @@ fn started_on(
         call: Call::Create {
             platform: None,
             place,
+            revive: false,
         },
         message: Message::Absent,
         image: request.image.clone(),

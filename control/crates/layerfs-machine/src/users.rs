@@ -13,6 +13,11 @@ type Names = fn(home: &Path, name: &str) -> Result<Vec<String>, SdkRefusal>;
 /// An `InUse` check on machine `name` in home `home`.
 type Check = fn(home: &Path, name: &str) -> Result<(), SdkRefusal>;
 
+/// A shell script run once, as root, in a running machine's guest, never
+/// through its worker: its body and positional arguments, its stdout.
+#[cfg(feature = "machine")]
+pub type GuestScript<'a> = &'a dyn Fn(&str, &[&str]) -> Result<String, SdkRefusal>;
+
 /// What a machine call reads from and does to the Stores and Sandboxes on
 /// the machine, implemented by the crate that owns them (the Sandbox
 /// crate's `users::MACHINE`).
@@ -41,6 +46,39 @@ pub trait MachineUsers {
     fn settle_stop_unknown(&self, _home: &Path, _machine: &str) -> Result<(), SdkRefusal> {
         Ok(())
     }
+    /// `machine.start` over a worker of another build, before it stops
+    /// anything: the Workspaces mounted in the Sandboxes on machine
+    /// `machine` (`<sandbox>:<workspace>`), read from the worker's own
+    /// records through `guest` (that worker is sent nothing).
+    #[cfg(feature = "machine")]
+    fn mounted(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: GuestScript<'_>,
+    ) -> Result<Vec<String>, SdkRefusal>;
+    /// `machine.start` over a worker of another build, once nothing is
+    /// mounted: marks, through `guest`, the worker's folder of each Sandbox
+    /// this home records running on machine `machine`, so the next worker's
+    /// start keeps its records and run folder; answers the Sandboxes marked.
+    #[cfg(feature = "machine")]
+    fn carry(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: GuestScript<'_>,
+    ) -> Result<Vec<String>, SdkRefusal>;
+    /// `machine.start` once the machine's worker is this build's: starts
+    /// each of the Sandboxes `carried` again on it, in its run folder, and
+    /// records its new runtime; each one's outcome, in order.
+    #[cfg(feature = "machine")]
+    fn revive(
+        &self,
+        home: &Path,
+        machine: &str,
+        carried: &[String],
+        events: &mut layerfs_home::reply::events::Events<'_>,
+    ) -> Vec<(String, Result<(), SdkRefusal>)>;
 }
 
 /// The reads and `InUse` checks over a machine's Stores and Sandboxes.

@@ -41,9 +41,11 @@ pub use lifecycle::remove::remove;
 #[cfg(feature = "machine")]
 pub use lifecycle::settle::touch as settle_dead;
 #[cfg(feature = "machine")]
-pub use lifecycle::start::{done, start};
+pub use lifecycle::start::{done, start, start_with};
 #[cfg(feature = "machine")]
 pub use lifecycle::stop::{stop, with_stopped, STOP_PHASES};
+#[cfg(feature = "machine")]
+pub use lifecycle::upgrade::{carried, CARRY};
 #[cfg(feature = "machine")]
 pub use platform::available::platforms;
 #[cfg(feature = "machine")]
@@ -66,6 +68,8 @@ pub use status::get::get;
 pub use status::list::list;
 #[cfg(feature = "machine")]
 pub use update::{update, MachineUpdate};
+#[cfg(feature = "machine")]
+pub use users::GuestScript;
 pub use users::{MachineUsers, Related};
 
 /// The machine lifecycle lock, shared by the spanning forced-stop call.

@@ -1,6 +1,7 @@
 //! A Store call whose machine's worker is of another build (#536 §9
-//! `worker.hello`) is refused before it is sent, naming the calls that
-//! replace the worker: `machine stop`, then `machine start` (#535 D11).
+//! `worker.hello`) is refused before it is sent, naming the call that
+//! replaces the worker and keeps its Sandboxes: `machine start` (#535 D11;
+//! 2026-12-09, a stop is refused while Sandboxes are on it).
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_api::worker::{read_frame, read_frame_within, write_frame, MAX_HELLO};
 use layerfs_protocol::sdk::SdkValue;
@@ -13,7 +14,7 @@ fn t(s: &str) -> SdkValue {
 }
 
 #[test]
-fn a_store_call_to_an_old_worker_names_stop_then_start_and_sends_nothing() {
+fn a_store_call_to_an_old_worker_names_start_and_sends_nothing() {
     let home = std::env::temp_dir().join(format!("layerfs-mismatch-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     home::open(&home).unwrap();
@@ -66,8 +67,10 @@ fn a_store_call_to_an_old_worker_names_stop_then_start_and_sends_nothing() {
     .unwrap_err();
     assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
     let message = &refusal.message;
-    assert!(message.contains("`layerfs machine stop box`"), "{message}");
+    assert!(!message.contains("machine stop"), "{message}");
     assert!(message.contains("`layerfs machine start box`"), "{message}");
+    let fix = refusal.detail.get_text("fix");
+    assert_eq!(fix, Some("layerfs machine start box"), "{refusal:?}");
     assert!(refusal.detail.get("expected").is_some(), "{refusal:?}");
     let request = received.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(request.is_none(), "the old worker got {request:?}");

@@ -49,6 +49,30 @@ fn runtime_place(os: &str) -> Option<PathBuf> {
     dir.join("bundle.json").is_file().then_some(dir)
 }
 
+/// The `layerfs` of an installed runtime beside this command's own
+/// (`<runtimes>/<runtime>/bin/layerfs`) whose sealed Linux bundle
+/// (`<runtimes>/<runtime>/bundle/linux-<arch>/bundle.json`) has hash
+/// `hash`: the build a worker of another build runs, which a fix names to
+/// reach that worker. Read from files only; `None` when this command is no
+/// installed runtime's or no such runtime is beside it.
+#[cfg(feature = "machine")]
+pub fn older_cli(hash: &str) -> Option<PathBuf> {
+    runtime_place("linux")?;
+    let runtimes = command_dir()?.parent()?.parent()?.to_path_buf();
+    let mut found: Vec<PathBuf> = (std::fs::read_dir(runtimes).ok()?.flatten())
+        .map(|entry| entry.path())
+        .filter(|runtime| {
+            let manifest = (runtime.join("bundle").join(folder("linux"))).join("bundle.json");
+            let sealed = layerfs_home::disk::read_record(&manifest).ok().flatten();
+            sealed.is_some_and(|sealed| sealed.get_text("hash") == Some(hash))
+        })
+        .map(|runtime| runtime.join("bin").join("layerfs"))
+        .filter(|cli| cli.is_file())
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 /// The folder of this command, its links resolved: an installed
 /// runtime's `bin/`, or a build's output folder.
 fn command_dir() -> Option<PathBuf> {

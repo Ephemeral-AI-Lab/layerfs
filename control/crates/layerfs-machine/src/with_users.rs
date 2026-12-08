@@ -55,7 +55,8 @@ pub fn get(home: &Path, name: &MachineName, live: bool, users: &dyn MachineUsers
 /// settles the intents a previous incarnation left in each Store on that
 /// machine (spec §3.1). A start that cannot confirm the old worker or record
 /// the token fails before any settle; a Store the reconcile cannot reach is
-/// left for the next start.
+/// left for the next start. A worker of another build is replaced, and the
+/// Sandboxes it carried start again on the new one ([`revive`]).
 pub fn start(
     home: &Path,
     events: &mut Events<'_>,
@@ -67,13 +68,63 @@ pub fn start(
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::start(home, name);
     }
-    let started = crate::start(home, name, users.related(), events)?;
+    let started = crate::start_with(home, name, users, events)?;
     let incarnation = record_start(home, name)?;
     // A Store the reconcile cannot reach is left for the next start.
     if let Some(incarnation) = incarnation {
         let _ = users.reconcile(home, name.as_str(), &incarnation);
     }
-    Ok(started)
+    revive(home, name, users, events, started)
+}
+
+/// The Sandboxes a start that replaced a worker of another build carried
+/// ([`crate::carried`]), each started again once on this build's worker:
+/// one that runs is dropped from the machine's record and named in the
+/// answer's `sandboxes`; one that did not stays listed, for the next
+/// start, and is a sentence of `left`. With none carried the answer is
+/// `started` as it was.
+fn revive(
+    home: &Path,
+    name: &MachineName,
+    users: &dyn MachineUsers,
+    events: &mut Events<'_>,
+    started: SdkValue,
+) -> Outcome {
+    use layerfs_home::disk::with_field;
+    use layerfs_home::reply::outcome::shell_word;
+    let carried = crate::carried(home, name.as_str())?;
+    if carried.is_empty() {
+        return Ok(started);
+    }
+    let outcomes = users.revive(home, name.as_str(), &carried, events);
+    let running: Vec<String> = (outcomes.iter())
+        .filter(|(_, outcome)| outcome.is_ok())
+        .map(|(sandbox, _)| sandbox.clone())
+        .collect();
+    crate::lifecycle::upgrade::uncarry(home, name.as_str(), &running)?;
+    let left: Vec<SdkValue> = (outcomes.iter())
+        .filter_map(|(sandbox, outcome)| {
+            let why = outcome.as_ref().err()?;
+            Some(SdkValue::text(format!(
+                "Sandbox {sandbox} did not start again on machine {}'s worker ({}: {}); \
+                 `layerfs machine start {}` tries it again",
+                name.as_str(),
+                why.code,
+                why.message,
+                shell_word(name.as_str())
+            )))
+        })
+        .collect();
+    let mut answer = match started.get_bool("unchanged") && !running.is_empty() {
+        true => crate::done(name, Some("started")),
+        false => started,
+    };
+    let running = running.into_iter().map(SdkValue::Text).collect();
+    answer = with_field(answer, "sandboxes", SdkValue::List(running));
+    if !left.is_empty() {
+        answer = with_field(answer, "left", SdkValue::List(left));
+    }
+    Ok(answer)
 }
 
 /// The ordered incarnation of the start that just happened: the kernel boot

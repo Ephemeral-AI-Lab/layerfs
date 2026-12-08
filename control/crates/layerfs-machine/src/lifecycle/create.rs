@@ -360,7 +360,7 @@ pub fn create(
                 if !diffs.is_empty() {
                     return Err(different_params(name, &diffs));
                 }
-                super::boot::bring_up(&home, name, related, events)?;
+                super::boot::bring_up(&home, name, related, None, events)?;
                 return changed(&machine_of(&home, name)?, "created", &ANSWER);
             }
             Existing::TakeoverMissing => {}
@@ -425,7 +425,7 @@ pub fn create(
                     return Err(different_params(name, &diffs));
                 }
                 drop(claim);
-                super::boot::bring_up(&home, name, related, events)?;
+                super::boot::bring_up(&home, name, related, None, events)?;
                 return changed(&machine_of(&home, name)?, "created", &ANSWER);
             }
             Existing::TakeoverMissing => {

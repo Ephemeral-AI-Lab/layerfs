@@ -87,31 +87,9 @@ pub fn start(
     (host, platform, place): (&Host, &str, Option<&(String, String)>),
     directory: &Path,
 ) -> Result<Arc<Sandbox>, SdkRefusal> {
-    let (runtime, backend, executable) = deployed(host)?;
     let id = host.sandbox()?;
     let sandbox_name = crate::lifecycle::serve::sandbox_name(host.deploy(), id)?;
-    let identity = command_identity(backend);
-    let mount_home = match backend {
-        crate::backend::select::Backend::HostProcess => Some(directory.join("workspaces")),
-        crate::backend::select::Backend::Namespaces => None,
-    };
-    let binds = match backend {
-        crate::backend::select::Backend::Namespaces => {
-            // the side root's `store/` folder, made if no Store is there yet
-            let stores = host.home.join("store");
-            std::fs::create_dir_all(&stores).map_err(failed)?;
-            vec![crate::Bind::stores(&stores).map_err(failed)?]
-        }
-        crate::backend::select::Backend::HostProcess => Vec::new(),
-    };
-    let request = LaunchRequest {
-        name: sandbox_name.clone(),
-        daemon_executable: executable.clone(),
-        daemon_config: Vec::new(),
-        labels: crate::lifecycle::serve::labels(id),
-        startup_timeout: crate::lifecycle::serve::STARTUP,
-        options: commands_environment(host, launch_options(backend, identity, host, mount_home)?)?,
-    };
+    let (runtime, identity, request, binds) = launch_of(host, directory, &sandbox_name)?;
     let started = runtime
         .launch_with_binds(request, binds)
         .map_err(|failure| {
@@ -154,6 +132,75 @@ pub fn start(
     let started = Arc::new(started);
     lock(&ENVIRONMENTS)?.insert(directory.to_owned(), started.clone());
     Ok(started)
+}
+
+/// What starts the environment of the Sandbox the call names, in its
+/// folder `directory`, under runtime name `name`: the runtime, its
+/// commands' identity, the launch request and the binds (the side root's
+/// `store/` folder for namespaces, D1). The same for its first start and
+/// for a revive ([`restart`]).
+fn launch_of(
+    host: &Host,
+    directory: &Path,
+    name: &str,
+) -> Result<(Runtime, CommandIdentity, LaunchRequest, Vec<crate::Bind>), SdkRefusal> {
+    let (runtime, backend, executable) = deployed(host)?;
+    let id = host.sandbox()?;
+    let identity = command_identity(backend);
+    let mount_home = match backend {
+        crate::backend::select::Backend::HostProcess => Some(directory.join("workspaces")),
+        crate::backend::select::Backend::Namespaces => None,
+    };
+    let binds = match backend {
+        crate::backend::select::Backend::Namespaces => {
+            // the side root's `store/` folder, made if no Store is there yet
+            let stores = host.home.join("store");
+            std::fs::create_dir_all(&stores).map_err(failed)?;
+            vec![crate::Bind::stores(&stores).map_err(failed)?]
+        }
+        crate::backend::select::Backend::HostProcess => Vec::new(),
+    };
+    let request = LaunchRequest {
+        name: name.to_owned(),
+        daemon_executable: executable,
+        daemon_config: Vec::new(),
+        labels: crate::lifecycle::serve::labels(id),
+        startup_timeout: crate::lifecycle::serve::STARTUP,
+        options: commands_environment(host, launch_options(backend, identity, host, mount_home)?)?,
+    };
+    Ok((runtime, identity, request, binds))
+}
+
+/// Starts again, once, the ended environment of the Sandbox the call
+/// names, in its run folder `name` (`lifecycle::revive`): its root's
+/// writable layer, home and daemons' folders kept. A start that fails is
+/// stopped, never deleted, and refused `Failed`; nothing is retried.
+#[cfg(target_os = "linux")]
+pub(crate) fn restart(
+    host: &Host,
+    directory: &Path,
+    name: &str,
+) -> Result<(Sandbox, CommandIdentity), SdkRefusal> {
+    let id = host.sandbox()?;
+    let (runtime, identity, request, binds) = launch_of(host, directory, name)?;
+    let started = runtime
+        .relaunch_with_binds(request, binds)
+        .map_err(|failure| {
+            let crate::LaunchFailure {
+                phase,
+                instance,
+                cause,
+            } = *failure;
+            let mut message = format!(
+            "Sandbox {id} did not start again: it stopped at {phase:?}: {cause}; its run folder, \
+             root and home are kept"
+        );
+            if let Some(Err(error)) = instance.map(|mut sandbox| sandbox.stop(1)) {
+                message.push_str(&format!("; what it started could not be stopped: {error}"));
+            }
+            refused("Failed", message)
+        })?;
+    Ok((started, identity))
 }
 
 /// How long a host daemon stays with no bound Workspace before it ends

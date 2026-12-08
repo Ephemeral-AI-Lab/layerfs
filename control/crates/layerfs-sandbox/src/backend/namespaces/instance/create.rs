@@ -9,6 +9,13 @@
 //! (forwarding on, no forward chain that drops it, a free pool, a resolver
 //! the Sandbox reaches). Nothing is retried, and a failure returns what it
 //! made so the caller can end and delete it once.
+//!
+//! A revive (`Options::revive`, `lifecycle::revive`) starts again, the same
+//! way, an environment that ended with its machine's worker, in the
+//! directory it had: its root's writable layer, its home (`tmp`) and its
+//! daemons' folders are kept; its program copies, spec, image environment
+//! and the files its last start wrote are made again. Its private root must
+//! be empty, and a failure there is stopped by the caller, never deleted.
 use super::{
     super::{
         linux::{environment, host_checks},
@@ -57,6 +64,9 @@ pub(crate) struct Options {
     /// The image's configured `Env`, written once to the Sandbox's
     /// `config/image.env`, which its commands start from.
     pub(crate) image_environment: Vec<String>,
+    /// Starts again an environment that ended, in its existing directory
+    /// (see the module).
+    pub(crate) revive: bool,
 }
 
 /// What a start checked of the machine's network, before any effect.
@@ -106,11 +116,15 @@ pub(crate) fn create(
     let id =
         crate::ContainerId::random().map_err(|cause| fail(LocalPhase::Validate, None, cause))?;
     let cgroup = cgroup::path(&id);
-    // one create of the directory: a name another start holds fails here
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&paths.local.directory)
-        .map_err(|error| fail(LocalPhase::Create, None, error.into()))?;
+    // one create of the directory: a name another start holds fails here;
+    // a revive starts again in the one it had
+    let made = match options.revive {
+        true => Ok(()),
+        false => fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&paths.local.directory),
+    };
+    made.map_err(|error| fail(LocalPhase::Create, None, error.into()))?;
     let mut sandbox = Sandbox::unstarted(
         id,
         paths.clone(),
@@ -277,11 +291,16 @@ fn start_request(
     for bind in &options.binds {
         check_bind(&paths, bind)?;
     }
-    for path in [&paths.local.directory, &paths.root] {
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(RuntimeError::Protocol("namespaces Sandbox path exists")),
+    match options.revive {
+        true => kept(&paths)?,
+        false => {
+            for path in [&paths.local.directory, &paths.root] {
+                match fs::symlink_metadata(path) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => return Err(RuntimeError::Protocol("namespaces Sandbox path exists")),
+                }
+            }
         }
     }
     let root = (paths.local.directory.parent())
@@ -289,6 +308,52 @@ fn start_request(
     let (image, hold) =
         rootfs::ensure_held(&options.archive, &options.image, &rootfs::cache(root))?;
     Ok((paths, image, hold, plan))
+}
+
+/// What a revive starts again in: the Sandbox's own directory, a real one,
+/// and its private root, absent or empty (nothing holds it).
+fn kept(paths: &Paths) -> Result<(), RuntimeError> {
+    match fs::symlink_metadata(&paths.local.directory) {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => {
+            return Err(RuntimeError::Protocol(
+                "namespaces Sandbox path is no directory",
+            ))
+        }
+        Err(error) => return Err(error.into()),
+    }
+    match fs::read_dir(&paths.root).map(|mut entries| entries.next().is_none()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RuntimeError::Protocol(
+            "the Sandbox's private root is not empty, so something may still hold it",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What a revive makes again, removed first: the files the last start
+/// wrote in the Sandbox's directory (its spec, image environment, resolver
+/// file, network and ready files) and its runtime layer. One already gone
+/// is fine.
+fn stale(paths: &Paths) -> Result<(), RuntimeError> {
+    let directory = &paths.local.directory;
+    let files = [
+        paths.spec.clone(),
+        paths.image_environment.clone(),
+        directory.join(RESOLVER_FILE),
+        directory.join(NETWORK_FILE),
+        directory.join(READY_FILE),
+        directory.join(".ready"),
+    ];
+    let gone = |result: io::Result<()>| match result {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    for file in files {
+        gone(fs::remove_file(&file))?;
+    }
+    Ok(gone(fs::remove_dir_all(&paths.runtime))?)
 }
 
 /// What the Sandbox's own network needs of this machine, checked before any
@@ -373,6 +438,14 @@ fn prepare(
 ) -> Result<File, RuntimeError> {
     // root alone: this directory is what the root shows as `/layerfs/daemon`
     fs::set_permissions(&paths.local.directory, Permissions::from_mode(0o700))?;
+    if options.revive {
+        stale(paths)?;
+    }
+    // a folder a revive finds is kept as it is
+    let folder = |path: &Path, mode: u32| match fs::DirBuilder::new().mode(mode).create(path) {
+        Err(error) if options.revive && error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        made => made,
+    };
     let private = |path: &Path| {
         OpenOptions::new()
             .write(true)
@@ -381,31 +454,28 @@ fn prepare(
             .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
             .open(path)
     };
-    fs::DirBuilder::new().mode(0o700).create(
+    folder(
         paths
             .local
             .config
             .parent()
             .ok_or(RuntimeError::Protocol("namespaces path"))?,
+        0o700,
     )?;
     // each daemon's own folder, `daemon/<store>` (`instance::daemon`)
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(paths.local.directory.join("daemon"))?;
+    folder(&paths.local.directory.join("daemon"), 0o700)?;
     // no `workspaces` here: the daemon mounts at `/layerfs/workspaces` in
     // the Sandbox's own root (#846)
-    fs::DirBuilder::new()
-        .mode(0o755)
-        .create(&paths.bin_directory)?;
-    fs::DirBuilder::new().mode(0o700).create(&paths.local.tmp)?;
+    folder(&paths.bin_directory, 0o755)?;
+    folder(&paths.local.tmp, 0o700)?;
     fs::set_permissions(&paths.local.tmp, Permissions::from_mode(0o1777))?;
-    fs::DirBuilder::new().mode(0o755).create(&paths.root)?;
+    folder(&paths.root, 0o755)?;
     let layer = paths
         .upper
         .parent()
         .ok_or(RuntimeError::Protocol("namespaces path"))?;
     for directory in [layer, &paths.upper, &paths.work] {
-        fs::DirBuilder::new().mode(0o700).create(directory)?;
+        folder(directory, 0o700)?;
     }
     fs::copy(&request.daemon_executable, &paths.bin)?;
     fs::set_permissions(&paths.bin, Permissions::from_mode(0o755))?;
@@ -456,6 +526,15 @@ fn prepare(
     // command and reopen (root's, so a command never reads it)
     private(&paths.image_environment)?
         .write_all(&environment::encode(&options.image_environment)?)?;
+    if options.revive {
+        // the log goes on where the last start's ended
+        return Ok(OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+            .open(&paths.local.log)?);
+    }
     Ok(private(&paths.local.log)?)
 }
 

@@ -70,6 +70,10 @@ name = "start_compatibility"
 path = "tests/standalone/start_compatibility.rs"
 
 [[test]]
+name = "worker_upgrade"
+path = "tests/standalone/worker_upgrade.rs"
+
+[[test]]
 name = "start_ordered"
 path = "tests/standalone/start_ordered.rs"
 

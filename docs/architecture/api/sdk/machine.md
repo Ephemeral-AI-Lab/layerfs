@@ -59,10 +59,15 @@ recorded. Reasons: `engine_down` (Docker is not running; `fix` starts it:
 start or a live read recorded, and `observed_at` from the last live read.
 `outdated` holds only for the build that recorded it (its worker is not the
 one that build expects), so the record keeps that worker beside it
-(`outdated_by {protocol, bundle}`); a build that expects another worker, or
-a record without `outdated_by`, reads the recorded `state` instead, dials
-nothing, and records its own verdict at its next live read or start
-([`state.rs`](../../../../control/crates/layerfs-machine/src/status/state.rs)).
+(`outdated_by {protocol, bundle, error}`); a build that expects another
+worker, or a record without `outdated_by`, reads the recorded `state`
+instead, dials nothing, and records its own verdict at its next live read or
+start ([`state.rs`](../../../../control/crates/layerfs-machine/src/status/state.rs)).
+The verdict is kept in `outdated_by` alone, never in `reason`: a build older
+than that field reads a recorded `reason` as its own, and showed every
+Sandbox on the machine blocked. Its `fix` is `layerfs machine start
+<machine>`, which replaces the worker and keeps the Sandboxes
+([machine.start](#machinestart)).
 
 Firecracker, Microsandbox and SSH machines were removed in 2.0: a record for
 one is shown by `list` and `get` as `broken` `unsupported`, `remove`
@@ -555,8 +560,8 @@ Node    await layerfs.machine.start(machine, { on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `ok`, `unchanged` |
-| long | `ok, unchanged, outcome, machine` |
+| short | each when set: `ok`, `unchanged`, `sandboxes`, `left` |
+| long | `ok, unchanged, outcome, machine, sandboxes, left` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
 Starts a stopped machine and its worker, waits until the worker answers its
@@ -583,9 +588,31 @@ that machine are reconciled with the token only when `worker.ping` reports
 the same value. A start that cannot confirm the old worker is refused
 `Failed` before any token is minted, and settles no intent.
 
+Over a running worker of another build (a runtime upgrade), the start
+replaces it with this build's and keeps the machine's Sandboxes: their
+records, images, private roots and homes stay, and each starts again on the
+new worker, with no `sandbox remove`, `sandbox create` or forced stop
+([`upgrade.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/upgrade.rs),
+[`carry.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/carry.rs)).
+First, sending the old worker nothing, it reads the Workspaces mounted in
+those Sandboxes from the worker's own records through a shell in the guest;
+any one refuses it `Busy` and nothing is stopped, since their daemons end
+with the worker. Then it marks each Sandbox this home records running there
+as carried (in the worker's folder of it, and in the machine record's
+`carry` list), stops the old worker and starts this build's as any start
+does, and starts each carried Sandbox again in its run folder
+(`sandbox.create` with `revive` on the worker). It answers `outcome:
+"upgraded"`, `sandboxes` naming those started again, and a `left` sentence
+for each that did not: that one stays in `carry`, its calls are refused
+`Unavailable` naming this start, and the next `machine start` tries it once
+more. Each Sandbox's daemons start again with its next `workspace mount`.
+A worker of another build is never sent a request, and no other call
+replaces it: each refuses `Unavailable` with this start as its fix.
+
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Unavailable` | the worker is of another build: the machine runs and is recorded `broken` `outdated` ([`guest/hello.rs`](../../../../control/crates/layerfs-machine/src/route/guest/hello.rs)) | `fix: layerfs machine stop <machine> && layerfs machine start <machine>`, `--force` on the stop when Sandboxes are recorded on it |
+| `Busy` | the worker is of another build and Workspaces are mounted in the machine's Sandboxes: each is named in the message and `detail.next.workspaces` (`<sandbox>:<workspace>`), nothing was stopped ([`upgrade.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/upgrade.rs)) | `fix:` each unmounted with the `layerfs` of the worker's build, then this start (`<runtime>/bin/layerfs workspace unmount <ws> && … && layerfs machine start <machine>`), when a runtime of that build is installed beside this one; else no fix, and the message says so |
+| `Failed` | the worker is of another build and its Workspace records could not be read in its guest: nothing was stopped | |
 | `Unavailable` | a worker is recorded, its hello failed and the provider reports the machine running: a start would end that worker and every Sandbox on it, so nothing is started and the machine is recorded `broken` `not_answering`; the message names how many Sandboxes are on it and `layerfs machine doctor <machine>`. A provider that cannot say whether it runs is refused too, `fix: layerfs machine doctor <machine>` ([`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs)) | `fix: layerfs machine stop <machine> && layerfs machine start <machine>`, `--force` on the stop when Sandboxes are recorded on it |
 | `Failed` | the old worker did not stop (the provider still reports it running, or broken where the provider cannot replace it, or its recorded endpoint still answers): no ordered incarnation is minted and no intent is settled | |
 | `Busy` | another operation on the machine runs; it names the `op` | |

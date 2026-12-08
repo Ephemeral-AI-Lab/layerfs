@@ -157,6 +157,35 @@ impl Runtime {
         }
     }
 
+    /// Starts again, once, a namespaces environment that ended with its
+    /// machine's worker, in the directory it had, with exactly `binds`
+    /// (`lifecycle::revive`): its root's writable layer and home are kept.
+    /// A process Sandbox is refused before any effect. A failed start keeps
+    /// the acknowledged owner, for one stop and no delete.
+    pub fn relaunch_with_binds(
+        &self,
+        request: LaunchRequest,
+        binds: Vec<Bind>,
+    ) -> Result<Sandbox, Box<LaunchFailure>> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Process(_) => {
+                drop((request, binds));
+                Err(Box::new(LaunchFailure {
+                    phase: LaunchPhase::Validate,
+                    instance: None,
+                    cause: RuntimeError::Unsupported(
+                        "only a namespaces Sandbox starts again in the directory it had",
+                    ),
+                }))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(provider) => provider
+                .relaunch_with_binds(request, binds)
+                .map(|sandbox| Sandbox::Namespaces(Box::new(sandbox))),
+        }
+    }
+
     /// Reopen starts nothing and checks the recorded deployment or process identity.
     pub fn reopen(
         &self,

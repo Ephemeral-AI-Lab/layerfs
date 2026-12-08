@@ -28,7 +28,11 @@
 //! its own record while the machine was stopped (`sandbox remove --force`),
 //! and nothing else would reach this one. Its run folder is then no
 //! record's, and goes by the rules above. A record with no daemon, or one
-//! whose daemon may live or cannot be told, is kept.
+//! whose daemon may live or cannot be told, is kept, and so is one whose
+//! folder holds the [`CARRIED`] marker: a `machine start` that replaced the
+//! worker of another build carries that Sandbox to this worker, which
+//! starts it again in its run folder (`lifecycle::revive`, which drops the
+//! marker).
 //!
 //! A sweep is one attempt inside [`BOUNDS`] (20,000 directory entries or
 //! 2 s, the bounded walk the leftover listing used), and it never fails the
@@ -65,6 +69,12 @@ pub const OWNER_QUIET: Duration = Duration::from_secs(60);
 
 /// A run folder's marker naming the record folder that owns it.
 const OWNER: &str = "owner";
+
+/// The marker in a worker's Sandbox folder (`sandbox/<name>/carried`) of a
+/// Sandbox a `machine start` carries to the machine's next worker: that
+/// worker's start keeps its records, so its run folder stays too, until it
+/// starts again there (`lifecycle::revive`) or is removed.
+pub const CARRIED: &str = "carried";
 
 /// What one sweep is still allowed to do.
 pub struct Budget {
@@ -138,6 +148,9 @@ pub fn worker_start(root: &Path) -> Swept {
     let mut swept = Swept::default();
     for name in paths::names(&root.join("sandbox")).unwrap_or_default() {
         let folder = paths::sandbox_dir(root, &name);
+        if folder.join(CARRIED).exists() {
+            continue;
+        }
         let ended = || match SandboxRecord::read(root, &name) {
             Ok(Some(record)) => record.daemon().and_then(alive) == Some(false),
             _ => false,

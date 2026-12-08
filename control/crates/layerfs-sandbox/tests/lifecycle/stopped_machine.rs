@@ -195,6 +195,11 @@ fn a_starting_worker_removes_the_records_of_daemons_that_ended() {
     // a daemon that still runs (this test's own process)
     let me = LocalProcess::observe(std::process::id()).unwrap();
     let live = worker_record(&root, "live", me);
+    // one that ended with a worker of another build, which a `machine
+    // start` replaced and carried it from: kept for its start again here
+    let carried = worker_record(&root, "carried", process);
+    let marker = paths::sandbox_dir(&root, "carried").join(layerfs_sandbox::record::sweep::CARRIED);
+    std::fs::write(marker, b"").unwrap();
 
     let swept = layerfs_sandbox::record::sweep::worker_start(&root);
     assert!(swept.failed.is_empty(), "{swept:?}");
@@ -202,7 +207,34 @@ fn a_starting_worker_removes_the_records_of_daemons_that_ended() {
     assert!(!gone.exists(), "its run folder stays");
     assert!(paths::sandbox_record(&root, "live").exists());
     assert!(live.join("daemon.log").is_file());
+    assert!(paths::sandbox_record(&root, "carried").exists());
+    assert!(
+        carried.join("daemon.log").is_file(),
+        "its run folder is kept"
+    );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What a `machine start` over a worker of another build reads of the
+/// Workspaces mounted in its Sandboxes, from the worker's own records.
+#[cfg(feature = "machine")]
+#[test]
+fn the_mounted_workspaces_are_read_from_the_worker_s_records() {
+    use layerfs_sandbox::lifecycle::carry::listed;
+    assert_eq!(listed(""), Ok(Vec::new()));
+    let listing = format!(
+        "== work\n{{\n  \"v\": 1,\n  \"id\": \"{id}\",\n  \"name\": \"w1\"\n}}\n\n== unk\n{{\"v\":1,\"id\":\"{id}\"}}\n",
+        id = "ab".repeat(32)
+    );
+    assert_eq!(
+        listed(&listing),
+        Ok(vec![
+            format!("unk:{}", "ab".repeat(32)),
+            "work:w1".to_owned()
+        ])
+    );
+    assert!(listed("== work\n{ not json\n").is_err());
+    assert!(listed("stray line\n").is_err());
 }
 
 /// The Workspace drain these tests pass: they mount no Workspace.

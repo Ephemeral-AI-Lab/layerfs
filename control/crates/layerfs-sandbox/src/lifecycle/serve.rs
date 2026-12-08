@@ -257,6 +257,20 @@ pub fn start(
 /// The only call that starts a Sandbox. Failures are `Failed` or `Unknown`,
 /// never retried.
 pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>) -> Outcome {
+    create_as(host, named, place, false)
+}
+
+/// [`create`], or with `revive` the start again of a Sandbox its machine's
+/// previous worker ran (`lifecycle::revive`): only one recorded started
+/// here, at the caller's `place`, which starts again in its run folder
+/// unless its environment still runs (then answered `existing`); with
+/// none recorded it is `NoSuchSandbox`, and nothing new is started.
+pub fn create_as(
+    host: &Host,
+    named: Option<&str>,
+    place: Option<&(String, String)>,
+    revive: bool,
+) -> Outcome {
     // the platform is checked against the deployment before any effect (#529)
     let deploy = host
         .deploy()
@@ -290,6 +304,13 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
                     record.machine() == machine && record.generation() == Some(generation.as_str())
                 })
             });
+            if same_place && revive {
+                let started = (host, platform.as_str(), place);
+                let revived = crate::lifecycle::revive::revive(started, &directory, &environment)?;
+                if let Some(runtime) = revived {
+                    return Ok(CreatedEnv::Fresh(runtime));
+                }
+            }
             if same_place {
                 let name = environment
                     .name()
@@ -319,6 +340,12 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
                 ),
             ));
         }
+        if revive {
+            return Err(refused(
+                "NoSuchSandbox",
+                format!("no Sandbox {id} is recorded on this machine to start again"),
+            ));
+        }
         start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
     })();
     let runtime = match made {
@@ -327,7 +354,8 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
         Err(refusal) => {
             // a worker's folder held only this call's turn; on `native` the
             // folder keeps the caller's record, which the caller removes
-            if refusal.code == "Failed" || refusal.code == "InvalidInput" {
+            let nothing = revive && refusal.code == "NoSuchSandbox";
+            if refusal.code == "Failed" || refusal.code == "InvalidInput" || nothing {
                 let _ = std::fs::remove_file(
                     directory.join(layerfs_store::data::project::record::discovery::TURN),
                 );

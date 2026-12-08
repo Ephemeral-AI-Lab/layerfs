@@ -32,9 +32,11 @@ pub fn call(
         // the operator view of control admission and retained failures
         // (#540): a bounded read model, never a product operation
         Call::Capacity => capacity(&host),
-        Call::Create { platform, place } => {
-            crate::lifecycle::serve::create(&host, platform.as_deref(), place.as_ref())
-        }
+        Call::Create {
+            platform,
+            place,
+            revive,
+        } => crate::lifecycle::serve::create_as(&host, platform.as_deref(), place.as_ref(), revive),
         Call::Close { force, held } => {
             crate::lifecycle::serve::close(&host, force, held.as_deref().unwrap_or_default(), drain)
         }

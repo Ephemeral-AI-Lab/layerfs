@@ -105,6 +105,14 @@ fn a_frame_reads_back_to_its_request() {
         Call::Create {
             platform: None,
             place: Some(("box".to_owned(), "p1:aa11.sandbox:10:aa".to_owned())),
+            revive: false,
+        },
+        // a `machine start` that replaced a worker of another build starts
+        // a carried Sandbox again on the new one
+        Call::Create {
+            platform: None,
+            place: Some(("box".to_owned(), "p1:aa11.sandbox:10:aa".to_owned())),
+            revive: true,
         },
         Call::Close {
             force: true,
@@ -162,8 +170,8 @@ fn a_frame_reads_back_to_its_request() {
             limit: Some(50),
         },
     ];
-    // one of each operation, and a host mount at its `--path`
-    assert_eq!(calls.len(), OPS.len() + 1);
+    // one of each operation, a revive and a host mount at its `--path`
+    assert_eq!(calls.len(), OPS.len() + 2);
     for call in calls {
         let read = decode(&encode(&sent(call.clone(), Message::Absent)).unwrap()).unwrap();
         assert_eq!(read.call, call);

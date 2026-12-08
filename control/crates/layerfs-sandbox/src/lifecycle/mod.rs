@@ -3,6 +3,10 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[doc(hidden)]
 pub mod boot;
+/// The Sandbox side of `machine start` over a worker of another build.
+#[cfg(feature = "machine")]
+#[doc(hidden)]
+pub mod carry;
 #[cfg(unix)]
 mod connection;
 pub(crate) mod create;
@@ -21,6 +25,9 @@ pub mod network;
 #[doc(hidden)]
 pub mod registry;
 pub(crate) mod remove;
+/// `sandbox.create` with `revive`, on the side that runs the Sandbox.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod revive;
 #[doc(hidden)]
 pub mod serve;
 #[cfg(unix)]

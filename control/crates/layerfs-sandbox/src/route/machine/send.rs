@@ -337,9 +337,7 @@ fn host_op(
 ) -> Outcome {
     let home = home.to_path_buf();
     let machine = record.machine();
-    if let Some(machine) = layerfs_machine::record::machine::MachineRecord::read(&home, machine)? {
-        machine.not_held()?;
-    }
+    super::held::ready(&home, record, asked.call.op())?;
     let Asked {
         call,
         message,

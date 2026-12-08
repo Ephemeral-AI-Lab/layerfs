@@ -127,11 +127,16 @@ esac
     assert_eq!(first.code, "Unavailable");
     assert_eq!(
         first.detail.get_text("fix"),
-        Some("layerfs machine stop docker && layerfs machine start docker"),
-        "the fix replaces the worker (R2)"
+        Some("layerfs machine start docker"),
+        "the fix replaces the worker, keeping its Sandboxes (2026-12-09)"
     );
     let record = MachineRecord::of(&h, "docker").unwrap();
-    assert_eq!(record.reason(), Some(Reason::Outdated));
+    assert_eq!(
+        record.reason(),
+        None,
+        "a build older than outdated_by reads no verdict"
+    );
+    assert_eq!(record.current_reason(), Some(Reason::Outdated));
     assert!(record.op().is_none(), "the start's op is dropped");
     assert!(
         matches!(
@@ -150,6 +155,10 @@ esac
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     let second = running(&h, "docker", RELATED).unwrap_err();
     assert_eq!(second.code, "Unavailable");
+    assert_eq!(
+        second.detail.get_text("fix"),
+        Some("layerfs machine start docker")
+    );
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),
         calls,
