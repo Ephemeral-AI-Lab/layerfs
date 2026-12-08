@@ -5,9 +5,10 @@
 //! and records whether that happened (a release before the reply reached the
 //! wire would wait forever on a synchronous client, so it times out and is
 //! counted as a violation). It can also refuse serial reservations, as a
-//! contended allocator does, and make a call panic where the export must
-//! contain it: before a WRITE window's visit, or at the release of the
-//! ticket of a call already answered.
+//! contended allocator does, fail a mutating visit with an ordinary error,
+//! and make a step panic where the export must contain it: before a WRITE
+//! window's visit, at the release of the ticket of a call already answered,
+//! or when the mount is told of a retained request.
 use super::client::Wire;
 use layerfs_overlay::{KernelCookieOffer, KernelMount, Publication};
 use layerfs_vfs::ports::mount::{
@@ -65,6 +66,11 @@ pub struct Watch {
     pub cookie_publishes: AtomicU64,
     /// Makes the release of a ticket panic once the client's reply was seen.
     pub panic_reply_attempted: AtomicBool,
+    /// Makes the mount's `request_retained` panic the next times it runs.
+    pub panic_request_retained: AtomicU64,
+    /// Mutating visits still to fail with an ordinary error before their
+    /// owner job, as a request alone fails.
+    pub fail_mutations: AtomicU64,
     /// Makes `close_file` panic on the next call (e.g. during `Kernel::release`).
     pub panic_file_close: AtomicBool,
     /// A WRITE window starting at this offset panics before its visit. The
@@ -90,24 +96,6 @@ pub struct Spy {
     pub inner: Arc<dyn MountServices>,
     pub watch: Arc<Watch>,
 }
-/// Mount ports over `inner` that also tell the bound Workspace of a retained
-/// request, so a Capture waiting on it is refused.
-pub struct Retaining {
-    pub inner: Arc<dyn MountServices>,
-    pub bound: Arc<layerfs_daemon::store::BoundWorkspace>,
-}
-impl MountServices for Retaining {
-    fn request(
-        &self,
-        fence: &layerfs_vfs::ports::mount::Fence,
-    ) -> Result<Arc<dyn RequestServices>, ServiceError> {
-        self.inner.request(fence)
-    }
-    fn request_retained(&self) {
-        self.bound.kernel_request_retained();
-        self.inner.request_retained();
-    }
-}
 impl MountServices for Spy {
     fn request(
         &self,
@@ -121,7 +109,23 @@ impl MountServices for Spy {
     fn request_retained(&self) {
         let counts = *self.watch.wire.counts.lock().unwrap();
         self.watch.retained_notified.lock().unwrap().push(counts);
+        self.still_retained();
         self.inner.request_retained();
+    }
+}
+impl Spy {
+    /// Panics once the test asked for a panicking `request_retained`.
+    fn still_retained(&self) {
+        if self
+            .watch
+            .panic_request_retained
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            panic!("injected request_retained panic");
+        }
     }
 }
 struct Request {
@@ -272,6 +276,17 @@ impl RequestServices for Request {
         if let Some(pause) = pause {
             pause.entered.send(()).unwrap();
             pause.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let failed = watch
+            .fail_mutations
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if failed {
+            return Box::pin(std::future::ready(Err(Box::new(std::io::Error::other(
+                "injected ordinary mutate_visit failure",
+            )) as ServiceError)));
         }
         let future = self.inner.mutate_visit(request);
         Box::pin(async move {

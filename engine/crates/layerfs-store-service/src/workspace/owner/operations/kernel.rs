@@ -1,5 +1,5 @@
 //! Direct kernel visits and ownership changes on the Workspace connection.
-use super::super::jobs::Context;
+use super::super::{jobs::Context, state::RetainedKernelRequest};
 use crate::{OwnerClient, OwnerError, ServiceClass};
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
@@ -112,18 +112,31 @@ impl OwnerClient {
             }
             Context::Workspace(shared) => shared,
         };
-        let pending = self.call(route, ServiceClass::General, None, move |db| {
-            db.revoke_kernel_mount(mount)?;
-            Ok(db.reply_tickets_pending())
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.revoke_kernel_mount(mount)
         })?;
-        // A mount revoked with no pending reply ticket cannot hold a Capture:
-        // clear the stale mount-scoped flag so failed Attach or teardown never
-        // blocks a later healthy mount on the same Workspace.
-        if !pending && shared.route.get() == Some(&route) {
+        // A mount revoked with no pending reply ticket cannot hold a Capture.
+        // When a ticket is still pending, keep the refusal only until none is:
+        // an orphaned ticket stays refused, while an unrelated local ticket
+        // clears the mark as soon as its reply attempt is recorded.
+        if shared.route.get() == Some(&route) {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.kernel_request_retained = false;
-            drop(state);
-            shared.changed.notify_all();
+            let pending = state
+                .db
+                .as_deref()
+                .is_some_and(|db| db.reply_tickets_pending());
+            match (state.kernel_request_retained, pending) {
+                (RetainedKernelRequest::None, _) => {}
+                (_, false) => {
+                    state.kernel_request_retained = RetainedKernelRequest::None;
+                    drop(state);
+                    shared.changed.notify_all();
+                }
+                (RetainedKernelRequest::Live, true) => {
+                    state.kernel_request_retained = RetainedKernelRequest::RevokedPending;
+                }
+                (RetainedKernelRequest::RevokedPending, true) => {}
+            }
         }
         Ok(())
     }
@@ -144,7 +157,7 @@ impl OwnerClient {
             return;
         }
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.kernel_request_retained = true;
+        state.kernel_request_retained = RetainedKernelRequest::Live;
         drop(state);
         shared.changed.notify_all();
     }

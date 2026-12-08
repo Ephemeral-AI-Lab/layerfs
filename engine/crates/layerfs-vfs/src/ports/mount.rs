@@ -171,9 +171,12 @@ impl<T> ServiceReply<T> {
 /// request's services observe its mount's fence.
 pub trait MountServices: Send + Sync {
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError>;
-    /// A kernel request was retained without its reply or panicked, so the
-    /// confirmation it owes may never come. A Capture waiting on that
-    /// confirmation stops waiting; no reply or disposal follows from here.
+    /// A kernel request of the mount was retained or panicked, so a reply
+    /// attempt it may still owe will never come. A Capture waiting for a
+    /// reply attempt stops waiting; no reply or disposal follows from here.
+    /// The FUSE connection tells this for every retained request and every
+    /// panicked poll; the NFS export for a panicked call and for a retained
+    /// mutation whose ticket it still owes.
     fn request_retained(&self) {}
 }
 /// One kernel request's original operations. No concrete daemon command,

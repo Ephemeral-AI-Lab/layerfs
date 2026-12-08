@@ -1,6 +1,6 @@
 //! Linux `/dev/fuse` injected-panic recovery tests (`#214`), and for a kernel
-//! route that panicked or still serves a request (`#215`), compiled when
-//! `daemon-fault` is enabled and run in the mount suite.
+//! route that panicked, still serves a request, or ended from outside (`#215`),
+//! compiled when `daemon-fault` is enabled and run in the mount suite.
 #![cfg(feature = "daemon-fault")]
 #![cfg(target_os = "linux")]
 
@@ -28,6 +28,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -372,7 +373,7 @@ fn fuse_read_panic_sends_eio_and_refuses_commit_at_commit_kernel() {
     let refused = |what: &str| {
         assert_eq!(
             request_retained::commit_kernel(harness.try_commit(token)),
-            "mounted FUSE session has a terminal or retained request failure",
+            "mounted FUSE session retains a failed or panicked request",
             "{what}: Commit must refuse at commit:kernel"
         );
         let state = harness.status(token);
@@ -530,4 +531,67 @@ fn fuse_post_applied_mutation_panic_wakes_commit_in_capture_and_force_unmount_st
         "expected Retained custody on non-discard Unmount, got: {repeated_clean:?}"
     );
     harness.stop_retained();
+}
+
+/// A mount the kernel ends from outside (a user's unmount, an abort) with no
+/// request retained holds nothing a Commit cannot capture: the Commit
+/// answers, so uncommitted work is not lost behind a refusal that only a
+/// discard could pass.
+#[test]
+fn fuse_mount_unmounted_from_outside_with_nothing_retained_keeps_commit_available() {
+    assert!(
+        Path::new("/dev/fuse").exists(),
+        "Linux mount suite requires /dev/fuse"
+    );
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_fixture, harness) = mounted_fixture("daemon-fault-fuse-outside-unmount", seeded);
+    let token = harness.bind(16);
+    // the abort control binds at Attach only with fusectl mounted
+    fusectl::mount();
+    let ready = harness.attach(token);
+    std::fs::write(
+        Path::new(&ready.directory).join("written.txt"),
+        b"written before the mount ended\n",
+    )
+    .unwrap();
+
+    // The kernel ends the connection, as `fusermount -u` does: the receive
+    // loops exit and the session refuses further receives.
+    let status = Command::new("umount")
+        .arg(&ready.directory)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "umount {}: {status:?}", ready.directory);
+    assert!(mounted::mount_entry(&ready.directory).is_none());
+    let work = || {
+        harness
+            .status(token)
+            .kernel
+            .expect("the ended session's status")
+            .work
+            .expect("the ended session's work")
+    };
+    mounted::until("the ended connection's loops joined", || {
+        let work = work();
+        work.loops_joined == work.loops_configured
+    });
+    let work = work();
+    assert_eq!(
+        (work.active, work.retained),
+        (0, 0),
+        "nothing of the ended mount is held"
+    );
+
+    // The Commit captures what the mount published before it ended.
+    let committed = harness
+        .try_commit(token)
+        .expect("a mount that ended with nothing retained refuses no Commit");
+    assert!(
+        matches!(committed.reply, Reply::Committed(_)),
+        "an uncommitted change makes a Commit: {:?}",
+        committed.reply
+    );
+    assert_eq!(harness.status(token).activity, Activity::Idle);
+    harness.stop();
 }

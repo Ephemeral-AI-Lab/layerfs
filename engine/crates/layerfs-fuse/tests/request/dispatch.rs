@@ -100,11 +100,15 @@ fn original_wakeup_resumes_the_receiving_thread_and_drain_waits_for_it() {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: None,
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: None,
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
         done.send(id).unwrap();
     });
@@ -136,11 +140,15 @@ fn forced_stop_wakes_an_unattempted_wait_without_a_dispatcher() {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: Some(fence),
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: Some(fence),
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
         done.send(()).unwrap();
     });
@@ -172,7 +180,7 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap()
         .request(0)
         .unwrap()
-        .serve(Box::pin(Panics(drops.clone())))
+        .serve_with(Box::pin(Panics(drops.clone())), || {}, || {})
         .unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     f.mounts[0]
@@ -197,7 +205,11 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         .unwrap()
         .request(0)
         .unwrap()
-        .serve(Box::pin(async { RequestDisposition::Complete }))
+        .serve_with(
+            Box::pin(async { RequestDisposition::Complete }),
+            || {},
+            || {},
+        )
         .unwrap();
     assert_eq!(f.mounts[1].work().unwrap().completed, 1);
 }
@@ -263,12 +275,16 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
                 .unwrap()
                 .request(0)
                 .unwrap()
-                .serve(Box::pin(DropProbe {
-                    disposition: Some(disposition),
-                    dropping,
-                    release: released,
-                    panic_on_drop,
-                }))
+                .serve_with(
+                    Box::pin(DropProbe {
+                        disposition: Some(disposition),
+                        dropping,
+                        release: released,
+                        panic_on_drop,
+                    }),
+                    || {},
+                    || {},
+                )
                 .unwrap();
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -392,6 +408,59 @@ fn panic_in_serve_with_runs_retained_and_panic_hooks_once_without_dropping_futur
 }
 
 #[test]
+fn panicking_hook_keeps_the_reply_hook_and_the_release_running() {
+    struct Panics;
+    impl Future for Panics {
+        type Output = RequestDisposition;
+        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            panic!("original request panic")
+        }
+    }
+    let f = Fixture::new("serve-with-hook-panic");
+    let replies = Arc::new(AtomicUsize::new(0));
+    let on_panic = {
+        let replies = Arc::clone(&replies);
+        move || {
+            replies.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    f.mounts[0]
+        .receive()
+        .unwrap()
+        .request(0)
+        .unwrap()
+        .serve_with(Box::pin(Panics), on_panic, || {
+            panic!("request_retained hook panic")
+        })
+        .unwrap();
+    // The mount is told first; that its telling panicked keeps the reply,
+    // the hook after it, from being skipped.
+    assert_eq!(replies.load(Ordering::SeqCst), 1);
+    let work = f.mounts[0].work().unwrap();
+    assert_eq!((work.active, work.retained), (0, 1));
+
+    // A retained request: a hook that panics keeps its receive unit from
+    // staying held.
+    f.mounts[1]
+        .receive()
+        .unwrap()
+        .request(0)
+        .unwrap()
+        .serve_with(
+            Box::pin(async {
+                RequestDisposition::Retained(Box::new(std::io::Error::other(
+                    "original request error",
+                )))
+            }),
+            || {},
+            || panic!("request_retained hook panic"),
+        )
+        .unwrap();
+    let work = f.mounts[1].work().unwrap();
+    assert_eq!((work.active, work.retained), (0, 1));
+}
+
+#[test]
 fn retained_in_serve_with_runs_retained_hook_before_dropping_future() {
     struct Retained {
         mount: MountRequests,
@@ -478,11 +547,15 @@ fn wait_for_last_request(stop_first: bool) {
             .unwrap()
             .request(0)
             .unwrap()
-            .serve(Box::pin(Wait {
-                event,
-                entered: Some(entered),
-                fence: None,
-            }))
+            .serve_with(
+                Box::pin(Wait {
+                    event,
+                    entered: Some(entered),
+                    fence: None,
+                }),
+                || {},
+                || {},
+            )
             .unwrap();
     });
     receive.recv_timeout(Duration::from_secs(3)).unwrap();

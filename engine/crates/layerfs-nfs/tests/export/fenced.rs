@@ -132,7 +132,8 @@ fn terminal_io_replies_decode_cleanly_for_every_rfc1813_and_mount_class() {
     assert_eq!(server.panicked_calls(), 1);
     assert_eq!(server.held().panicked_calls, 1);
     assert!(server.commit_refused());
-    assert_eq!(server.retained_mutations(), 0);
+    // The ticket whose release panicked is kept, still owed.
+    assert_eq!((server.retained_mutations(), server.owed_tickets()), (1, 1));
 
     // NFSv3: each procedure fails in its own result shape, with nothing
     // behind it.
@@ -233,6 +234,92 @@ fn terminal_io_replies_decode_cleanly_for_every_rfc1813_and_mount_class() {
     drop(server);
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// A panicking call whose mount is told through a hook that panics too: the
+/// fence, the telling and the reply are contained one by one, so the client
+/// still gets `NFS3ERR_IO` instead of the end of its connection, and every
+/// ticket of the call is released or kept.
+#[test]
+fn panicking_retained_hook_still_fences_answers_io_and_keeps_tickets() {
+    // Stage 1: the answer panics after the first window published, and
+    // telling the mount of the panicked call panics too.
+    let base = temp("hook-panic");
+    drop(fs::remove_dir_all(&base));
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+    watch.panic_request_retained.store(1, Ordering::Release);
+    *watch.panic_write_at.lock().unwrap() = Some(layerfs_overlay::WRITE_WINDOW as u64);
+    let payload = vec![7u8; 2 * layerfs_overlay::WRITE_WINDOW];
+    assert_eq!(c.write(&file, 0, &payload).map(|_| 0u32), Err(IO));
+    until("the export is fenced and its one ticket released", || {
+        server.terminal() && watch.released_after.load(Ordering::Acquire) == 1
+    });
+    assert_eq!(server.panicked_calls(), 1);
+    assert_eq!(watch.released_before.load(Ordering::Acquire), 0);
+    assert_eq!((server.retained_mutations(), server.owed_tickets()), (0, 0));
+    assert_eq!(c.getattr(&file).map(|_| 0u32), Err(IO));
+
+    // Stage 2: the release of an answered call's ticket panics, and telling
+    // the mount of the kept ticket panics too.
+    drop(c);
+    let released = server.shutdown();
+    assert_eq!(released.panicked_calls, 1);
+    drop(server);
+    assert_eq!(rig.stop(released).1, 0);
+    fs::remove_dir_all(base).unwrap();
+
+    let base = temp("hook-panic-stage2");
+    drop(fs::remove_dir_all(&base));
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    watch.panic_request_retained.store(1, Ordering::Release);
+    assert!(c.touch(&root, b"stage2", 0o644).is_ok());
+    until("the export is fenced with its ticket kept", || {
+        server.terminal() && server.owed_tickets() == 1
+    });
+    assert_eq!(server.panicked_calls(), 1);
+    assert_eq!(server.retained_mutations(), 1);
+    assert_eq!(c.getattr(&root).map(|_| 0u32), Err(IO));
+    drop(c);
+    let released = server.shutdown();
+    assert_eq!(released.panicked_calls, 1);
+    drop(server);
+    assert_eq!(rig.stop(released).1, 0);
     fs::remove_dir_all(base).unwrap();
 }
 

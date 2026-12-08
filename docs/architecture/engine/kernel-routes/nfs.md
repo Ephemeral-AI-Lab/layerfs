@@ -31,7 +31,8 @@ The daemon starts it and has the host's own NFS client mount it.
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
  +----+-----------------------------------------------------------+
       | MountServices::request(&Fence) -> RequestServices
-      | MountServices::request_retained(): a call lost with a ticket
+      | MountServices::request_retained(): a call that panicked, or a
+      |   retained ticket still owed its reply attempt
  daemon Mounted -> Workspace owner jobs, Store readers
 ```
 
@@ -56,10 +57,11 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 
 | Rule | Source |
 | --- | --- |
-| A panic in `answer` or in `Tickets::replied` fences the export, once per call: `terminal` is set, `panicked_calls` counts it, the mount's fence is stopped (the last drain rule below) and `MountServices::request_retained` runs, so a Commit waiting for the reply attempt a retained ticket owes is refused (`OwnerError::KernelRequestRetained`) instead of waiting. `Server::terminal` and `Server::panicked_calls` read it; `Released::panicked_calls` carries it | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
-| A call that panicked in `answer` is answered `NFS3ERR_IO` once, in the failure shape below, before `Tickets::replied` releases what it owed. One that panicked in `Tickets::replied` had its reply written; no second reply follows | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| A panic in `answer`, or in the release of one of the call's tickets, fences the export, once per call: `terminal` is set, `panicked_calls` counts it and the mount's fence is stopped (the last drain rule below). A panicking ticket release fences the export on the first panic, before the rest of the call's tickets are released. The fence, the telling of the mount and the composition of the failure reply are each contained, so a step of them that panics itself keeps neither the reply nor the ticket releases from running. `Server::terminal` and `Server::panicked_calls` read it; `Released::panicked_calls` carries it | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs) |
+| A call that panicked in `answer` is answered `NFS3ERR_IO` once, in the failure shape below, and the mount is told through `MountServices::request_retained`: the call may still hold a ticket whose reply attempt it owed, so a Commit waiting for that attempt is refused (`OwnerError::KernelRequestRetained`) instead of waiting. One that panicked in a ticket's release had its reply written; no second reply follows | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
+| Every ticket of a call gets its release after the reply attempt, whatever an earlier release did. One that fails is retained with its remaining custody; one that panics fences the export at that panic, is retained with its ticket, and the rest are still released | [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs), [`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/requests/mutation.rs) |
 | The connection stays open while its writes succeed and answers each later call without the kernel. A reply that could not be written ends the connection, once its tickets are released | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| A retained mutation tells the mount the same way: `Kernel::retain` keeps the failure's custody and calls `MountServices::request_retained`. `Server::retained_mutations` reads the count without the kernel's lock | [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs) |
+| `Kernel::retain` keeps a failed mutation's custody. Only a failure that still owes its ticket's reply attempt tells the mount (`MountServices::request_retained`, contained so a panicking hook does not abort the caller or drop remaining tickets): one that owes nothing holds no Capture up, and leaves the export serving and Commit available. `Server::retained_mutations` and `Server::owed_tickets` read the two counts without the kernel's lock; `Server::commit_refused` is a fenced export or an owed ticket | [`state.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/state.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 
 | Call on a fenced export | Reply | Source |
 | --- | --- | --- |
@@ -72,8 +74,8 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 
 | Drain rule | Source |
 | --- | --- |
-| One `drain_wait` bounds the whole stop from the call that made it, for the accept loop and every connection thread together. A later call on an export that did not drain does not wait again: once the last thread left it joins and releases at once; until then it answers `Unjoined { threads, active }` again | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| The lifecycle lock is a leaf: no thread is joined, no connection is made and nothing of the kernel is released while it is held. The accept loop is woken by one connection to the export's own port, bounded by what remains of the deadline with at least `WAKE_ACCEPT_WAIT` (20 ms) so a zero or spent budget never skips the wake | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| One `drain_wait` bounds the drain from the call that made it, for the accept loop and every connection thread together (the accept-wake connection below can add up to `WAKE_ACCEPT_WAIT` when less of the budget is left); a wait too long for the clock has no deadline. A later call on an export that did not drain does not wait again: once the last thread left it joins and releases at once; until then it answers `Unjoined { threads, active }` again | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| The lifecycle lock is a leaf: no thread is joined, no connection is made and nothing of the kernel is released while it is held. The accept loop is woken by one connection to the export's own port, bounded by `WAKE_ACCEPT_WAIT` rather than the drain budget: an idle listener connects at once, and a full backlog is already draining. A zero budget still makes the attempt | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | A connection thread is counted before it is asked for, so a stop that comes in between waits for it too. Threads that already ended are joined by the accept loop or by the stop, never under the lock | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel::release` runs once, outside the lock, from the thread that claimed it. One that panics on an unwinding thread's way out is caught without I/O (`finish_release_no_abort`) and reported cleanly (`ReleasePanicked`) to explicit callers so `teardown_export` retains `ExportKept` at `Lane` without revoking or closing | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs), [`teardown.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/teardown.rs) |
 | `joined` is set once no thread is left, only by the thread that claimed and finished `reap` before releasing the kernel | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
@@ -83,6 +85,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | --- | --- | --- |
 | `DEFAULT_DRAIN_WAIT` | 5 s, the `drain_wait` of `ExportConfig::writable` | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `ACCEPT_REST` | 10 ms: the accept loop's wait after an `accept` error it does not classify (`Interrupted` and `ConnectionAborted` retry at once); a stop wakes it early | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `WAKE_ACCEPT_WAIT` | 20 ms: the connect timeout of the stop's wake-up connection | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 
 ## RPC and XDR (`rpc.rs`, `xdr.rs`)
 

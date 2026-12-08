@@ -247,15 +247,13 @@ impl Drop for Received {
     }
 }
 impl RequestOwner {
-    pub fn serve(self, future: RequestFuture) -> Result<(), DispatchError> {
-        self.serve_with(future, || {}, || {})
-    }
-    /// Serves as [`serve`](Self::serve). Once the request's failure is
-    /// recorded and the mount refuses further receives, `on_retained` runs,
-    /// then `on_panic` for a panicked poll. Both run before the future is
-    /// dropped (a panicked future is never dropped) and while the request
-    /// still holds its receive unit, so no drain observes the mount idle
-    /// before they finish.
+    /// Serves `future` on the calling thread until it answers. Once the
+    /// request's failure is recorded and the mount refuses further receives,
+    /// `on_retained` runs, then `on_panic` for a panicked poll. Both run
+    /// before the future is dropped (a panicked future is never dropped) and
+    /// while the request still holds its receive unit, so no drain observes
+    /// the mount idle before they finish. A hook that panics itself is kept
+    /// here: the other hook still runs, so the reply is always sent.
     pub fn serve_with(
         mut self,
         mut future: RequestFuture,
@@ -287,7 +285,7 @@ impl RequestOwner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(Failure::Request(error));
-                on_retained();
+                hooked(on_retained);
                 drop(future);
                 // Received's drop releases the permit on return or unwind.
                 return Ok(());
@@ -324,8 +322,13 @@ impl RequestOwner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(failure);
-        on_retained();
-        on_panic();
+        hooked(on_retained);
+        hooked(on_panic);
         Ok(())
     }
+}
+/// Runs one hook of a retained or panicked request. One that panics itself
+/// is kept here, so the hook after it, which sends the reply, still runs.
+fn hooked(hook: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(hook));
 }

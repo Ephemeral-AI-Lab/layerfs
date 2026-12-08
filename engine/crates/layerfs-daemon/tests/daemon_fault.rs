@@ -797,7 +797,7 @@ fn nfs_request_panic_fences_export_and_refuses_commit_at_commit_kernel() {
     let refused = |what: &str| {
         assert_eq!(
             request_retained::commit_kernel(exported.commit()),
-            "NFS export has a terminal or retained request failure",
+            "NFS export panicked a call or retains a request that owes its reply",
             "{what}: Commit must refuse at commit:kernel"
         );
         let state = exported.status();
@@ -1339,4 +1339,243 @@ fn nfs_failed_attach_panic_clears_capture_fence_after_revoke() {
     assert_eq!(unmounted.reply, Reply::Unmounted(token));
     drop(service);
     sdk.cleanup();
+}
+
+/// Runs a failing first Attach whose NFS mount panics a call while an
+/// independent local mutation holds a pending reply ticket, then either
+/// settles that ticket before re-Attaching or tests Commit first while it is
+/// still pending and then after it settles.
+fn nfs_failed_attach_with_independent_local_ticket(label: &str, commit_while_pending: bool) {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let sdk = support::Fixture::new(label, |source| {
+        std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    sdk.fork(LANE);
+    let mounts = sdk.host.directory.join("nfs-mounts");
+    let control = sdk.host.directory.join("attach-ctrl");
+    std::fs::create_dir_all(&mounts).unwrap();
+    std::fs::create_dir_all(&control).unwrap();
+    let fail_marker = control.join("fail_once");
+    let port_file = control.join("port");
+    let go_file = control.join("go");
+
+    let mount_script = format!(
+        "if [ ! -f '{fail}' ]; then : > '{fail}'; echo {{port}} > '{port}.tmp' && mv '{port}.tmp' '{port}'; while [ ! -f '{go}' ]; do sleep 0.01; done; exit 1; fi",
+        fail = fail_marker.display(),
+        port = port_file.display(),
+        go = go_file.display(),
+    );
+    let helper = |what: &str| {
+        Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {what} >/dev/null"),
+        ])
+    };
+    let mounter = Mounter {
+        mount: Helper(vec!["sh".into(), "-c".into(), mount_script]),
+        unmount: helper("unmount"),
+        force: helper("force"),
+        flush: Some(helper("flush")),
+    };
+    let config = ExportServingConfig::new(mounts, UID, GID, mounter);
+    let export = Arc::new(ExportServing::start(config));
+    let service = Arc::new(Service::with_export(
+        sdk.service.store.clone(),
+        &sdk.owner,
+        export,
+    ));
+    let bound = service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([16; 32]).unwrap(),
+            branch: BranchId::named(
+                LayerStackId::from_authority([23; 16]),
+                &HistoryName::new(LANE).unwrap(),
+            ),
+        })
+        .unwrap();
+    let Reply::Bound { token, .. } = bound.reply else {
+        panic!("unexpected mount reply: {:?}", bound.reply);
+    };
+
+    let attach_service = Arc::clone(&service);
+    let attaching =
+        std::thread::spawn(move || attach_service.execute_control(&Request::Attach(token)));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !port_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let port: u16 = std::fs::read_to_string(&port_file)
+        .expect("mount helper emitted NFS port")
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Panic a kernel call while the mount helper is still running.
+    let _panic_guard = arm(FaultPoint::NfsRequestPanic);
+    let mut rogue = Client::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), UID, GID);
+    let root = rogue.mnt("/");
+    assert_eq!(rogue.getattr(&root).map(|_| 0u32), Err(IO));
+    drop(rogue);
+
+    // An independent local mutation holds a pending reply ticket across the
+    // failed Attach's revoke.
+    let operation = service.operation(token).unwrap();
+    let route = operation.workspace().route();
+    let source = operation
+        .overlay()
+        .acquire_base_source(route, 9300)
+        .unwrap();
+    let view = operation.workspace().view_for_source(source).unwrap();
+    let Outcome::Applied { publication, .. } = operation
+        .workspace()
+        .mutate(
+            operation.overlay(),
+            operation.ports(),
+            &view,
+            Operation::Create {
+                parent: view.root_serial(),
+                name: PathName::new("local.txt").unwrap(),
+                mode: 0o644,
+            },
+            Time {
+                seconds: 123,
+                nanoseconds: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("local mutation must apply");
+    };
+    assert_eq!(
+        operation
+            .overlay()
+            .resources()
+            .unwrap()
+            .counts
+            .reply_tickets,
+        1
+    );
+
+    std::fs::write(&go_file, b"go").unwrap();
+    let attach_err = request_retained::answered("failing first attach", attaching)
+        .expect_err("first attach must fail after helper exit 1");
+    assert!(
+        matches!(&attach_err, Failure::Kernel(k) if k.phase == "attach:mount"),
+        "expected attach:mount failure, got {attach_err:?}"
+    );
+
+    let mut held = Some((operation, view, publication));
+
+    if !commit_while_pending {
+        // Settle the local ticket before re-Attaching: the revoked mount's
+        // retained mark must clear as soon as no reply ticket is pending.
+        let (operation, view, publication) = held.take().unwrap();
+        operation.overlay().reply_attempted(publication).unwrap();
+        assert_eq!(
+            operation
+                .overlay()
+                .resources()
+                .unwrap()
+                .counts
+                .reply_tickets,
+            0
+        );
+        drop(view);
+        operation
+            .overlay()
+            .release_base_source(route, source)
+            .unwrap();
+        drop(operation);
+    }
+
+    let second_attach = service
+        .execute_control(&Request::Attach(token))
+        .expect("healthy second attach must succeed");
+    assert!(matches!(second_attach.reply, Reply::Ready(_)));
+
+    if commit_while_pending {
+        // While the ticket is still pending, Commit refuses instead of waiting
+        // forever (the owner cannot distinguish it from an orphaned ticket of
+        // the revoked mount).
+        let commit_service = Arc::clone(&service);
+        let committing = std::thread::spawn(move || {
+            commit_service.execute_control(&Request::Commit(CommitControl {
+                author: None,
+                token,
+                force: false,
+                message: Some("while ticket pending".into()),
+                expected: None,
+            }))
+        });
+        let detail = request_retained::commit_kernel(request_retained::answered(
+            "Commit while ticket still pending",
+            committing,
+        ));
+        assert!(
+            detail.contains("workspace mount retained a failed or panicked kernel request"),
+            "unexpected detail: {detail}"
+        );
+
+        // Once the ticket settles, the stale mark clears and Commit succeeds.
+        let (operation, view, publication) = held.take().unwrap();
+        operation.overlay().reply_attempted(publication).unwrap();
+        assert_eq!(
+            operation
+                .overlay()
+                .resources()
+                .unwrap()
+                .counts
+                .reply_tickets,
+            0
+        );
+        drop(view);
+        operation
+            .overlay()
+            .release_base_source(route, source)
+            .unwrap();
+        drop(operation);
+    }
+
+    request_retained::create_local(&service, token, "recovered.txt");
+    let committed = service
+        .execute_control(&Request::Commit(CommitControl {
+            author: None,
+            token,
+            force: false,
+            message: Some("after unrelated local ticket settled".into()),
+            expected: None,
+        }))
+        .expect("Commit on new healthy mount must succeed once the unrelated ticket settled");
+    assert!(
+        matches!(committed.reply, Reply::Committed(_)),
+        "expected Committed, got {:?}",
+        committed.reply
+    );
+
+    let unmounted = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: false,
+        }))
+        .unwrap();
+    assert_eq!(unmounted.reply, Reply::Unmounted(token));
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_failed_attach_panic_clears_after_unrelated_local_ticket_settles() {
+    nfs_failed_attach_with_independent_local_ticket(
+        "daemon-fault-nfs-failed-attach-settled",
+        false,
+    );
+}
+
+#[test]
+fn nfs_failed_attach_panic_refuses_while_ticket_stays_pending_then_clears() {
+    nfs_failed_attach_with_independent_local_ticket("daemon-fault-nfs-failed-attach-pending", true);
 }

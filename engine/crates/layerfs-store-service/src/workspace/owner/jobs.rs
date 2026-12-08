@@ -1,7 +1,7 @@
 //! Calling-thread jobs under one Workspace connection lock.
 use super::{
     reclaim::step,
-    state::{elapsed, HandBack, Shared},
+    state::{elapsed, HandBack, RetainedKernelRequest, Shared},
 };
 use crate::{JobWork, OwnerWork, ServiceClass};
 use layerfs_overlay::{DatabaseProfile, Overlay, OverlayError, ProfileConfig, StatementKind};
@@ -354,11 +354,29 @@ impl OwnerClient {
                 shared.changed.notify_all();
                 return Err(refuse(cause, action));
             }
-            if matches!(ready, Some(Readiness::Capture)) && state.kernel_request_retained {
-                state.front(ready, &mut fronted, false);
-                drop(state);
-                shared.changed.notify_all();
-                return Err(refuse(OwnerError::KernelRequestRetained, action));
+            if matches!(ready, Some(Readiness::Capture)) {
+                let retained = match state.kernel_request_retained {
+                    RetainedKernelRequest::None => false,
+                    RetainedKernelRequest::Live => true,
+                    RetainedKernelRequest::RevokedPending => {
+                        if state
+                            .db
+                            .as_deref()
+                            .is_some_and(|db| db.reply_tickets_pending())
+                        {
+                            true
+                        } else {
+                            state.kernel_request_retained = RetainedKernelRequest::None;
+                            false
+                        }
+                    }
+                };
+                if retained {
+                    state.front(ready, &mut fronted, false);
+                    drop(state);
+                    shared.changed.notify_all();
+                    return Err(refuse(OwnerError::KernelRequestRetained, action));
+                }
             }
             if state.behind_frontier(class) {
                 shared.hand_back(false);
@@ -605,7 +623,13 @@ impl OwnerClient {
             .map(|_| ())
             .map_err(OwnerError::Overlay);
         let needs_maintenance = db.maintenance_pending();
+        let tickets_pending = db.reply_tickets_pending();
         let disposals = db.take_open_disposals();
+        if state.kernel_request_retained == RetainedKernelRequest::RevokedPending
+            && !tickets_pending
+        {
+            state.kernel_request_retained = RetainedKernelRequest::None;
+        }
         shared.deferred.store(false, Ordering::Release);
         state.work.reply_attempts = state.work.reply_attempts.saturating_add(1);
         state.work.reply_hold_ns = state.work.reply_hold_ns.saturating_add(elapsed(start));

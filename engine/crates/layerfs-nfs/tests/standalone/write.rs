@@ -74,6 +74,18 @@ fn spilled(dir: &Path) -> (usize, u64) {
         .collect();
     (files.len(), files.iter().sum())
 }
+/// Reply attempts the Workspace still owes: every publication whose ticket
+/// was not released.
+fn reply_tickets(rig: &rig::Rig) -> u64 {
+    rig.bound
+        .operation()
+        .unwrap()
+        .overlay()
+        .resources()
+        .unwrap()
+        .counts
+        .reply_tickets
+}
 
 #[test]
 fn every_changing_procedure_and_its_statuses() {
@@ -2036,8 +2048,8 @@ fn two_window_write_panic_notifies_retained_before_reply_and_releases_ticket_aft
     fs::remove_dir_all(base).unwrap();
 }
 /// A ticket release that panics after the client's reply: that reply stands
-/// alone, the export is fenced, and a Commit waiting for the ticket's reply
-/// attempt is refused instead of waiting for it.
+/// alone, the export is fenced, the panicked ticket is kept owed, and a
+/// Commit waiting for its reply attempt is refused instead of waiting for it.
 #[test]
 fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_and_wakes_capture() {
     let base = temp("reply-attempted-panic");
@@ -2045,11 +2057,9 @@ fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_an
     source(&tree);
     let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
     let watch = Arc::new(spy::Watch::default());
+    // The production mount ports: the Workspace is told through them.
     let services = Arc::new(spy::Spy {
-        inner: Arc::new(spy::Retaining {
-            inner: Arc::new(Mounted(rig.bound.clone())),
-            bound: rig.bound.clone(),
-        }),
+        inner: Arc::new(Mounted(rig.bound.clone())),
         watch: watch.clone(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2081,17 +2091,7 @@ fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_an
     // The reply stands as sent; the release of its ticket is still owed.
     assert!(!server.terminal());
     assert_eq!(watch.released_after.load(Ordering::Acquire), 1);
-    assert_eq!(
-        rig.bound
-            .operation()
-            .unwrap()
-            .overlay()
-            .resources()
-            .unwrap()
-            .counts
-            .reply_tickets,
-        1
-    );
+    assert_eq!(reply_tickets(&rig), 1);
     let (refused, answered) = mpsc::channel();
     let bound = rig.bound.clone();
     let commit = std::thread::spawn(move || {
@@ -2146,6 +2146,11 @@ fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_an
         vec![(before.0 + 1, before.1 + 1)]
     );
     assert_eq!(watch.released_before.load(Ordering::Acquire), 0);
+    // The ticket whose release panicked is kept, still owed: no later attempt
+    // settles it, so a Capture could never pass it.
+    assert_eq!((server.retained_mutations(), server.owed_tickets()), (1, 1));
+    assert!(server.commit_refused());
+    assert_eq!(reply_tickets(&rig), 1);
     // No second reply followed the WRITE's on this socket.
     assert_eq!(c.getattr(&file).map(|_| OK), Err(IO));
 
@@ -2153,6 +2158,314 @@ fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_an
     let released = server.stop();
     assert_eq!(released.panicked_calls, 1);
     let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// One WRITE of three engine windows decides three tickets. A release that
+/// panics on the first keeps that ticket owed and fences the export; the
+/// call's other tickets are still released.
+#[test]
+fn reply_attempted_panic_keeps_its_ticket_and_releases_the_call_s_other_tickets() {
+    let base = temp("reply-attempted-panic-windows");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+    let before = *watch.wire.counts.lock().unwrap();
+
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    let payload = pattern(7, 3 * layerfs_overlay::WRITE_WINDOW);
+    assert_eq!(
+        c.write(&file, 0, &payload)
+            .map(|(count, ..)| count as usize),
+        Ok(payload.len())
+    );
+    // The release of the first ticket panics; the mount is told of the ticket
+    // it keeps, the other two are released after, and the export is fenced.
+    until(
+        "the call's three releases were attempted and the export fenced",
+        || watch.released_after.load(Ordering::Acquire) == 3 && server.terminal(),
+    );
+    assert_eq!(server.panicked_calls(), 1);
+    assert_eq!(watch.released_before.load(Ordering::Acquire), 0);
+    assert_eq!(
+        *watch.retained_notified.lock().unwrap(),
+        vec![(before.0 + 1, before.1 + 1)]
+    );
+    assert_eq!((server.retained_mutations(), server.owed_tickets()), (1, 1));
+    assert!(server.commit_refused());
+    assert_eq!(
+        reply_tickets(&rig),
+        1,
+        "the panicked ticket alone stays owed"
+    );
+    // A fenced export answers every later call without the kernel.
+    assert_eq!(c.getattr(&file).map(|_| OK), Err(IO));
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// A WRITE whose owner job fails with an ordinary error: the call alone
+/// answers `NFS3ERR_IO` and its failure is kept. Nothing of it owes a reply
+/// attempt, so the mount is not told, the export serves on and a Commit is
+/// not refused.
+#[test]
+fn ordinary_write_failure_is_kept_without_refusing_commit() {
+    let base = temp("ordinary-write-failure");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+
+    watch.fail_mutations.store(1, Ordering::Release);
+    assert_eq!(c.write(&file, 0, b"not written").map(|_| OK), Err(IO));
+    assert_eq!(
+        server.retained_mutations(),
+        1,
+        "the failure keeps its custody"
+    );
+    assert_eq!((server.owed_tickets(), reply_tickets(&rig)), (0, 0));
+    assert!(!server.terminal());
+    assert_eq!(server.panicked_calls(), 0);
+    assert!(watch.retained_notified.lock().unwrap().is_empty());
+    assert!(
+        !server.commit_refused(),
+        "a failure that owes no reply attempt refuses no Commit"
+    );
+
+    // The export serves on, and the Workspace's Commit captures what it published.
+    let bytes = b"written after the failure";
+    assert_eq!(
+        c.write(&file, 0, bytes).map(|(count, ..)| count),
+        Ok(bytes.len() as u32)
+    );
+    assert_eq!(c.read_all(&file, 4096), bytes);
+    assert_eq!(
+        c.lookup(&root, b"README.md").unwrap().1.size,
+        bytes.len() as u64
+    );
+    rig.commit();
+    assert_eq!(server.retained_mutations(), 1);
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 0);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// One WRITE of three engine windows whose first release panics AND whose
+/// mount-retained hook panics too: the panicking hook is contained inside
+/// `Kernel::retain`, the call's other two tickets are still released, and the
+/// hook is attempted once (no retry).
+#[test]
+fn panicking_retained_telling_keeps_its_ticket_and_releases_the_call_s_other_tickets() {
+    let base = temp("reply-attempted-and-retained-panic");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+    let before = *watch.wire.counts.lock().unwrap();
+
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    watch.panic_request_retained.store(1, Ordering::Release);
+    let payload = pattern(7, 3 * layerfs_overlay::WRITE_WINDOW);
+    assert_eq!(
+        c.write(&file, 0, &payload)
+            .map(|(count, ..)| count as usize),
+        Ok(payload.len())
+    );
+    until("all cleanup has ended and the export is fenced", || {
+        server.terminal() && server.active() == 0
+    });
+    assert_eq!(
+        watch.released_after.load(Ordering::Acquire),
+        3,
+        "a panicking mount notification must not drop the call's other tickets"
+    );
+    assert_eq!(watch.released_before.load(Ordering::Acquire), 0);
+    assert_eq!(server.panicked_calls(), 1);
+    assert_eq!((server.retained_mutations(), server.owed_tickets()), (1, 1));
+    assert!(server.commit_refused());
+    assert_eq!(
+        reply_tickets(&rig),
+        1,
+        "only the panicked ticket stays owed in the overlay"
+    );
+    assert_eq!(
+        *watch.retained_notified.lock().unwrap(),
+        vec![(before.0 + 1, before.1 + 1)],
+        "telling the mount is attempted once"
+    );
+    assert_eq!(c.getattr(&file).map(|_| OK), Err(IO));
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// On a multi-window WRITE whose first ticket release panics, the export is
+/// fenced before the remaining tickets are released, so a concurrent peer
+/// connection already sees `NFS3ERR_IO` while those releases run.
+#[test]
+fn first_panicking_release_fences_the_export_before_the_rest_are_released() {
+    let base = temp("first-panicking-release-fences");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let mut peer = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+
+    let (first, first_entered) = mpsc::channel();
+    let (resume_first, first_resumed) = mpsc::channel();
+    *watch.pause_reply.lock().unwrap() = Some(spy::PauseMutation {
+        entered: first,
+        proceed: first_resumed,
+    });
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    let payload = pattern(7, 3 * layerfs_overlay::WRITE_WINDOW);
+    assert_eq!(
+        c.write(&file, 0, &payload)
+            .map(|(count, ..)| count as usize),
+        Ok(payload.len())
+    );
+    first_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (second, second_entered) = mpsc::channel();
+    let (resume_second, second_resumed) = mpsc::channel();
+    *watch.pause_reply.lock().unwrap() = Some(spy::PauseMutation {
+        entered: second,
+        proceed: second_resumed,
+    });
+    resume_first.send(()).unwrap();
+    second_entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Release the second ticket before asserting so the test can never stall
+    // on shutdown even if an assertion fails.
+    let observed = (
+        server.owed_tickets(),
+        server.terminal(),
+        server.panicked_calls(),
+        peer.getattr(&file).map(|_| OK),
+    );
+    resume_second.send(()).unwrap();
+    until("all three releases attempted", || {
+        watch.released_after.load(Ordering::Acquire) == 3 && server.active() == 0
+    });
+    assert_eq!(observed, (1, true, 1, Err(IO)));
+    assert_eq!(server.panicked_calls(), 1);
+    assert_eq!(reply_tickets(&rig), 1);
+
+    drop(peer);
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// When a mount whose ticket release panicked is revoked while that orphaned
+/// ticket is still pending in the overlay, Commit is still refused with
+/// `OwnerError::KernelRequestRetained` instead of waiting forever.
+#[test]
+fn revoked_mount_with_owed_ticket_still_refuses_commit() {
+    let base = temp("revoked-mount-owed-ticket");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    assert_eq!(c.write(&file, 0, b"orphaned ticket").unwrap().0, 15);
+    until("panicked release fenced and kept ticket", || {
+        server.terminal() && server.owed_tickets() == 1 && server.active() == 0
+    });
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
+    rig.client
+        .kernel_revoke(rig.bound.route(), rig.mount)
+        .unwrap();
+    assert_eq!(reply_tickets(&rig), 1);
+
+    let (done, answered) = mpsc::channel();
+    let bound = rig.bound.clone();
+    let commit = std::thread::spawn(move || {
+        let _ = done.send(
+            bound
+                .commit_captured(&layerfs_daemon::store::CommitOptions::default())
+                .map(|_| ()),
+        );
+    });
+    let failure = answered
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Commit must be refused immediately instead of waiting on an orphaned ticket")
+        .unwrap_err();
+    drop(commit.join());
+    assert!(
+        matches!(
+            failure.error,
+            CommitError::Owner(OwnerError::Unattempted { ref cause, .. })
+                if matches!(**cause, OwnerError::KernelRequestRetained)
+        ),
+        "{failure:?}"
+    );
+
+    let (_, outstanding) = rig.stop_revoked(released);
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
 }

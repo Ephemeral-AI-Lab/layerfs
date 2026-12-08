@@ -24,6 +24,7 @@ use crate::{
 use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::MountServices;
 use std::{
+    any::Any,
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     panic::{catch_unwind, AssertUnwindSafe},
@@ -72,7 +73,8 @@ pub struct ExportConfig {
     /// How long a stop waits for the accept loop and the connection threads
     /// to end once they were told to, before the export reports the calls
     /// still being served ([`Unjoined`]). The kernel is not released while
-    /// one is; [`DEFAULT_DRAIN_WAIT`] by default.
+    /// one is; [`DEFAULT_DRAIN_WAIT`] by default. A wait too long for the
+    /// clock has no deadline.
     pub drain_wait: Duration,
 }
 impl ExportConfig {
@@ -185,9 +187,9 @@ struct Shared {
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
 }
-/// How long an accept-wake loopback connect may block when the stop budget has
-/// already run out (an idle listener connects immediately; a full backlog is
-/// already draining).
+/// The most an accept-wake loopback connect may take, whatever remains of the
+/// drain budget: an idle listener, the only loop that needs the wake,
+/// connects at once, and a full backlog is already draining.
 const WAKE_ACCEPT_WAIT: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
@@ -325,6 +327,10 @@ impl Server {
     pub fn retained_mutations(&self) -> usize {
         self.shared.kernel.retained_count()
     }
+    /// Retained mutations whose publication ticket still owes its reply attempt.
+    pub fn owed_tickets(&self) -> usize {
+        self.shared.kernel.owed_tickets()
+    }
     /// Lookup references the export collected, over its life.
     pub fn collected_lookups(&self) -> u64 {
         self.shared.kernel.collected_lookups()
@@ -337,10 +343,11 @@ impl Server {
     pub fn terminal(&self) -> bool {
         self.shared.terminal.load(Ordering::Acquire)
     }
-    /// Whether a Commit refuses this export: a call panicked, or a failed
-    /// mutation still holds engine custody.
+    /// Whether a Commit refuses this export: a call panicked, or a retained
+    /// mutation still owes the reply attempt of its ticket. A failed mutation
+    /// that owes nothing keeps a Commit available.
     pub fn commit_refused(&self) -> bool {
-        self.terminal() || self.retained_mutations() > 0
+        self.terminal() || self.owed_tickets() > 0
     }
     /// Closes the implicit file descriptors no silly name needs, for example
     /// before a Commit; the next READ or WRITE reopens one. Returns how many.
@@ -392,19 +399,22 @@ impl Server {
         self.shared.joined.load(Ordering::Acquire)
     }
     /// Stops the export: no call is served after the ones in flight, whose
-    /// connections are closed. Waits up to [`ExportConfig::drain_wait`] for
-    /// the accept loop and the connection threads to end; once none is left,
-    /// releases the synthetic kernel's descriptors and references and answers
-    /// what it gave back. A thread still serving a call is answered as
-    /// [`Unjoined`] instead, and the kernel stays held until that thread
-    /// leaves: the release then waits for this export's drop or a later call,
-    /// which does not wait again. The engine mount itself stays with the
-    /// caller, who revokes it afterwards.
+    /// connections are closed. Wakes the accept loop with one connection of
+    /// at most [`WAKE_ACCEPT_WAIT`], then waits up to
+    /// [`ExportConfig::drain_wait`] (without a deadline when that is too long
+    /// for the clock) for the accept loop and the connection threads to end;
+    /// once none is left, releases the synthetic kernel's descriptors and
+    /// references and answers what it gave back. A thread still serving a
+    /// call is answered as [`Unjoined`] instead, and the kernel stays held
+    /// until that thread leaves: the release then waits for this export's
+    /// drop or a later call, which does not wait again. The engine mount
+    /// itself stays with the caller, who revokes it afterwards.
     ///
     /// The lifecycle lock is a leaf: no thread is joined, no connection is
     /// made and nothing of the kernel is released while it is held.
     pub fn try_shutdown(&self) -> Result<Released, ShutdownError> {
-        let deadline = Instant::now() + self.drain_wait;
+        // A drain wait too long for the clock has no deadline.
+        let deadline = Instant::now().checked_add(self.drain_wait);
         let mut lifecycle = locked(&self.shared);
         if let Some(released) = lifecycle.released {
             return released.map_err(|()| ShutdownError::ReleasePanicked);
@@ -421,13 +431,7 @@ impl Server {
             self.shared.lifecycle_changed.notify_all();
         }
         drop(lifecycle);
-        if wake_accept
-            && self.wake_accept(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(WAKE_ACCEPT_WAIT),
-            )
-        {
+        if wake_accept && self.wake_accept(WAKE_ACCEPT_WAIT) {
             locked(&self.shared).accept_woken = true;
         }
         let mut lifecycle = locked(&self.shared);
@@ -435,16 +439,24 @@ impl Server {
             return released.map_err(|()| ShutdownError::ReleasePanicked);
         }
         while lifecycle.threads > 0 && !lifecycle.drain_timed_out {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            lifecycle = self
-                .shared
-                .lifecycle_changed
-                .wait_timeout(lifecycle, remaining)
-                .unwrap_or_else(|poison| poison.into_inner())
-                .0;
+            lifecycle = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    self.shared
+                        .lifecycle_changed
+                        .wait_timeout(lifecycle, remaining)
+                        .map(|(lifecycle, _)| lifecycle)
+                        .unwrap_or_else(|poison| poison.into_inner().0)
+                }
+                None => self
+                    .shared
+                    .lifecycle_changed
+                    .wait(lifecycle)
+                    .unwrap_or_else(|poison| poison.into_inner()),
+            };
         }
         if lifecycle.threads > 0 {
             lifecycle.drain_timed_out = true;
@@ -759,7 +771,9 @@ fn connection(mut stream: TcpStream, shared: &Shared) {
 /// Answers one record; `Ok` keeps the connection and `Err` ends it. The reply
 /// is attempted once, and every ticket the call owed is released only after
 /// that attempt returned. A panic in either stage is kept here: it fences the
-/// export and lets go of a Capture waiting for one of those tickets.
+/// export and lets go of a Capture waiting for one of those tickets. The
+/// fence, the telling of the mount and the composition of the failure reply
+/// are contained as well, so the call's reply is still attempted.
 fn serve_record(shared: &Shared, record: &[u8], stream: &mut TcpStream) -> io::Result<()> {
     let _active = ActiveCall::enter(shared);
     let mut tickets = Tickets::default();
@@ -774,22 +788,48 @@ fn serve_record(shared: &Shared, record: &[u8], stream: &mut TcpStream) -> io::R
     let (write, panicked) = match answered {
         Ok(reply) => (send(stream, reply), false),
         Err(_) => {
-            fence(shared, "connection call panicked; export fenced terminal");
-            (send(stream, terminal_reply(record)), true)
+            contained(|| fence(shared, "connection call panicked; export fenced terminal"));
+            // The call may still hold a ticket whose reply attempt it owed.
+            contained(|| shared.kernel.notify_request_retained());
+            let reply = catch_unwind(AssertUnwindSafe(|| terminal_reply(record)));
+            (
+                reply.map_or_else(no_reply, |reply| send(stream, reply)),
+                true,
+            )
         }
     };
-    let released = catch_unwind(AssertUnwindSafe(|| tickets.replied(&shared.kernel)));
-    // A call that already fenced the export is counted once.
-    if !panicked && released.is_err() {
-        fence(
-            shared,
-            "post-reply ticket release panicked; export fenced terminal",
-        );
+    let fenced = std::cell::Cell::new(panicked);
+    let fence_release = || {
+        if !fenced.replace(true) {
+            fence(
+                shared,
+                "post-reply ticket release panicked; export fenced terminal",
+            );
+        }
+    };
+    if catch_unwind(AssertUnwindSafe(|| {
+        tickets.replied(&shared.kernel, fence_release)
+    }))
+    .is_err()
+    {
+        contained(fence_release);
+        contained(|| shared.kernel.notify_request_retained());
     }
     if write.is_err() {
         drop(stream.shutdown(Shutdown::Both));
     }
     write
+}
+/// Runs one step of a panicking call's own cleanup. A step that panics itself
+/// must not keep the next one, the call's reply above all, from running.
+fn contained(step: impl FnOnce()) {
+    let _ = catch_unwind(AssertUnwindSafe(step));
+}
+/// The connection error of a fenced export that could not compose its reply.
+fn no_reply(_: Box<dyn Any + Send>) -> io::Result<()> {
+    Err(io::Error::other(
+        "a fenced export could not compose the reply of a call",
+    ))
 }
 /// One call being answered, from before the kernel is entered until its
 /// reply attempt and ticket release ended.
@@ -806,15 +846,12 @@ impl Drop for ActiveCall<'_> {
     }
 }
 /// Fences the export after one of its calls panicked: no later call reaches
-/// the kernel and the engine mount is stopped for its requests. The call may
-/// still hold a ticket whose reply attempt it owed, so a Capture waiting for
-/// that attempt stops waiting.
+/// the kernel and the engine mount is stopped for its requests.
 fn fence(shared: &Shared, cause: &'static str) {
     use std::io::Write;
     shared.terminal.store(true, Ordering::SeqCst);
     shared.panicked_calls.fetch_add(1, Ordering::Relaxed);
     shared.kernel.stop_fence();
-    shared.kernel.notify_request_retained();
     let _ = writeln!(std::io::stderr(), "layerfs-nfs: {cause}");
 }
 /// The single send attempt of one reply; a record that is no call has none.

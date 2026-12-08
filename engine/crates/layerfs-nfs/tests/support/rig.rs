@@ -300,16 +300,21 @@ impl Rig {
     /// Revokes the engine mount, closes the Workspace and stops the owner.
     /// Returns the Store readers still open or quarantined afterwards.
     pub fn stop(self, served: Released) -> (Released, u64) {
+        self.client
+            .kernel_revoke(self.bound.route(), self.mount)
+            .unwrap();
+        self.stop_revoked(served)
+    }
+    /// Closes the Workspace and stops the owner after the caller already
+    /// revoked the engine mount.
+    pub fn stop_revoked(self, served: Released) -> (Released, u64) {
         let Self {
             directory,
             store,
             owner,
-            client,
             bound,
-            mount,
             ..
         } = self;
-        client.kernel_revoke(bound.route(), mount).unwrap();
         bound.close().unwrap();
         drop(bound);
         // A closed Workspace keeps no Store reader and none was quarantined;

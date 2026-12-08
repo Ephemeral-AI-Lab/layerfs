@@ -28,7 +28,12 @@ use layerfs_vfs::requests::{
 pub type Wcc = (Option<ViewStat>, Option<ViewStat>);
 use layerfs_overlay::WRITE_WINDOW;
 use layerfs_vfs::{Position, Time, ViewStat};
-use std::{io, sync::atomic::Ordering, time::SystemTime};
+use std::{
+    io,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::atomic::Ordering,
+    time::SystemTime,
+};
 
 /// The page a client reads a symlink target into; a longer target could not
 /// be read back whole and is refused at creation, as on the FUSE side.
@@ -52,13 +57,24 @@ impl Tickets {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    /// Called only after the reply's single send attempt returned. A release
-    /// that fails is retained with its remaining custody.
-    pub fn replied(self, kernel: &Kernel) {
+    /// Called only after the reply's single send attempt returned. Every
+    /// ticket gets its release, whatever an earlier one did: a release that
+    /// fails is retained with its remaining custody, and one that panics
+    /// fences the export before the rest are released and is retained with its
+    /// ticket.
+    pub fn replied(self, kernel: &Kernel, fence: impl Fn()) {
         for mutation in self.0 {
-            if let Err(failure) = wait(mutation.replied()) {
-                kernel.retain(failure);
-            }
+            let mut release = mutation.into_release();
+            let attempted = catch_unwind(AssertUnwindSafe(|| wait(release.attempt())));
+            let failure = match attempted {
+                Ok(Ok(())) => continue,
+                Ok(Err(reason)) => release.failed(reason),
+                Err(_) => {
+                    let _ = catch_unwind(AssertUnwindSafe(&fence));
+                    release.failed(io::Error::other("ticket release panicked").into())
+                }
+            };
+            let _ = catch_unwind(AssertUnwindSafe(|| kernel.retain(failure)));
         }
     }
 }

@@ -12,6 +12,7 @@ use layerfs_vfs::ports::mount::{Fence, MountServices, RequestServices};
 use layerfs_vfs::{requests::MutationFailure, ViewStat};
 use std::{
     collections::{HashMap, HashSet},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, MutexGuard,
@@ -180,6 +181,9 @@ pub struct Kernel {
     /// The same failures, counted for readers that must not wait for the
     /// kernel's lock.
     pub(super) retained_count: AtomicUsize,
+    /// The retained failures whose publication ticket still owes its reply
+    /// attempt: nothing will make it, so a Capture cannot wait for it.
+    pub(super) owed_tickets: AtomicUsize,
     /// Keep macOS AppleDouble (`._*`) names out of the Workspace: a regular
     /// file lives in the export alone (see [`crate::apple_double`]), any
     /// other kind is refused.
@@ -218,6 +222,7 @@ impl Kernel {
             requests: AtomicU64::new(1),
             retained: Mutex::default(),
             retained_count: AtomicUsize::new(0),
+            owed_tickets: AtomicUsize::new(0),
             refuse_apple_double: false,
             companions: Mutex::default(),
             lookups_held: LOOKUPS_HELD,
@@ -259,18 +264,30 @@ impl Kernel {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
-    /// Keeps a failed mutation's remaining custody.
+    /// Keeps a failed mutation's remaining custody. One that still owes its
+    /// ticket's reply attempt is told to the mount: a Capture waiting for
+    /// that attempt would wait for good. A failure that owes nothing does
+    /// not hold a Capture up, and is only kept.
     pub(crate) fn retain(&self, failure: MutationFailure) {
+        let owed = failure.publication().is_some();
         self.retained_count.fetch_add(1, Ordering::AcqRel);
         self.retained
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .push(failure);
-        self.services.request_retained();
+        if owed {
+            self.owed_tickets.fetch_add(1, Ordering::AcqRel);
+            let _ = catch_unwind(AssertUnwindSafe(|| self.services.request_retained()));
+        }
     }
     /// Failed mutations still holding engine custody, without the kernel's lock.
     pub fn retained_count(&self) -> usize {
         self.retained_count.load(Ordering::Acquire)
+    }
+    /// Retained failures whose ticket still owes its reply attempt, without
+    /// the kernel's lock.
+    pub fn owed_tickets(&self) -> usize {
+        self.owed_tickets.load(Ordering::Acquire)
     }
     /// Lookup references collected over the export's life, without the
     /// kernel's lock.

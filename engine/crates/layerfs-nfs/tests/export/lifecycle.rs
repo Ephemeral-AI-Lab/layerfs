@@ -26,10 +26,29 @@ const SERVED: usize = 64;
 
 #[test]
 fn accept_flood_during_try_shutdown_drains_within_deadline() {
-    let base = temp("flood");
+    flood_stops_within("flood", None);
+}
+
+/// The wake of the accept loop costs a fixed slice of the drain budget, not
+/// the budget itself: under a flood, whose full backlog can hold a loopback
+/// connect for about a second, a short budget still drains every thread.
+#[test]
+fn accept_flood_during_try_shutdown_leaves_a_short_drain_wait_its_budget() {
+    flood_stops_within("flood-short", Some(Duration::from_millis(300)));
+}
+
+/// An export stopped under a flood of connections drains within its
+/// `drain_wait` (the default when `None`).
+fn flood_stops_within(label: &str, drain_wait: Option<Duration>) {
+    let base = temp(label);
     let tree = base.join("tree");
     source(&tree);
-    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(60));
+    let rig = match drain_wait {
+        Some(drain_wait) => rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(60))
+            .with_drain_wait(drain_wait),
+        None => rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(60)),
+    };
+    let budget = drain_wait.unwrap_or(layerfs_nfs::DEFAULT_DRAIN_WAIT);
     let server = rig.serve(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID);
     let address = server.local_addr();
     let held = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
@@ -43,6 +62,8 @@ fn accept_flood_during_try_shutdown_drains_within_deadline() {
                 else {
                     return;
                 };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let call = call_record(NFS, 3, 0, &[]);
                 if write_record(&mut stream, call.as_bytes()).is_err() {
                     return;
@@ -73,8 +94,8 @@ fn accept_flood_during_try_shutdown_drains_within_deadline() {
         drop(connector.join());
     }
     assert_eq!(released, Ok(Released::default()));
-    assert!(waited < layerfs_nfs::DEFAULT_DRAIN_WAIT, "{waited:?}");
-    assert!(server.exited() && server.joined());
+    assert!(waited < budget, "{waited:?}");
+    assert_eq!((server.exited(), server.joined()), (true, true));
     assert_eq!(server.active(), 0);
     assert!(held.lock().unwrap().len() >= SERVED);
     drop(held);
@@ -85,6 +106,30 @@ fn accept_flood_during_try_shutdown_drains_within_deadline() {
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();
 }
+
+/// A drain wait too long for the clock overflows no deadline: the stop has
+/// none, and ends once its threads did.
+#[test]
+fn try_shutdown_with_a_drain_wait_beyond_the_clock_stops_the_export() {
+    let base = temp("drain-wait-beyond-clock");
+    drop(fs::remove_dir_all(&base));
+    let src = base.join("src");
+    source(&src);
+    let rig = rig::Rig::new(&src, &base.join("rig"), Duration::from_secs(30))
+        .with_drain_wait(Duration::MAX);
+    let server = rig.serve(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID);
+    assert_eq!(server.try_shutdown(), Ok(Released::default()));
+    assert_eq!((server.exited(), server.joined()), (true, true));
+    // Dropping an export that stopped needs no second stop.
+    drop(server);
+    let (_, outstanding) = rig.stop(Released::default());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// How long the paused export's stop waits for its call. The later stop
+/// must answer well inside it.
+const PAUSED_DRAIN_WAIT: Duration = Duration::from_millis(500);
 
 /// An export whose stop timed out on one call, and what the test still owes it.
 struct Paused {
@@ -111,7 +156,7 @@ fn paused_export(label: &str) -> Paused {
     )
     .unwrap();
     let rig = rig::Rig::new(&source, &base.join("rig"), Duration::from_secs(60))
-        .with_drain_wait(Duration::from_millis(100));
+        .with_drain_wait(PAUSED_DRAIN_WAIT);
     let watch = Arc::new(spy::Watch::default());
     let services = Arc::new(spy::Spy {
         inner: Arc::new(Mounted(rig.bound.clone())),
@@ -190,13 +235,21 @@ fn stop_while_paused(rig: &rig::Rig, watch: &spy::Watch, server: &Server, baseli
     };
     assert_eq!(unjoined.active, 1);
     until("the accept loop left", || server.exited());
-    // A later stop does not wait again.
+    // A later stop does not wait again: it answers at once, not one drain
+    // wait later.
+    let again = Instant::now();
     assert_eq!(
         server.try_shutdown(),
         Err(ShutdownError::Unjoined(Unjoined {
             threads: 1,
             active: 1
         }))
+    );
+    assert!(
+        again.elapsed() < PAUSED_DRAIN_WAIT,
+        "the later stop waited {:?} of the {:?} it must not wait",
+        again.elapsed(),
+        PAUSED_DRAIN_WAIT
     );
     assert!(!server.joined());
     assert!(watch.file_closes.lock().unwrap().is_empty());

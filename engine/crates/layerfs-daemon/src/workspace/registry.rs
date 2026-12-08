@@ -302,18 +302,18 @@ impl Service {
         // Their last producer handle returns its kept ordinals (#768).
         self.store.release_producer();
     }
-    /// An export that stopped has its engine mount revoked and its Workspace
-    /// closed. One still serving a call keeps both: the kernel is given back
-    /// when that call ends, and the mount record stays for the Store's
-    /// call `store.repair_mount_holders`.
+    /// An export that stopped has its engine mount revoked and, once that
+    /// succeeded, its Workspace closed; one whose mount the revoke did not
+    /// release keeps its Workspace, as teardown's Revoke stage does, and so
+    /// does a Workspace that stage already kept. One still serving a call
+    /// keeps both: the kernel is given back when that call ends, and the
+    /// mount record stays for the Store's call `store.repair_mount_holders`.
     fn close_binding(&self, kernel: Kernel, workspace: Arc<BoundWorkspace>) {
         match kernel {
             Kernel::Exported(exported) => self.close_export(*exported, workspace),
             Kernel::ExportKept(kept) => {
                 if let Some(exported) = kept.exported {
                     self.close_export(*exported, workspace);
-                } else {
-                    let _ = workspace.close();
                 }
             }
             kernel => {
@@ -330,10 +330,13 @@ impl Service {
         let super::nfs::custody::Exported { server, mount, .. } = exported;
         match server.try_shutdown() {
             Ok(_released) => {
-                let _ = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+                let revoked = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
                     client.kernel_revoke(route, mount)
                 });
-                let _ = workspace.close();
+                // A mount the revoke did not release keeps its Workspace open.
+                if revoked.is_ok() {
+                    let _ = workspace.close();
+                }
             }
             // Still running or release failed; keep the handle without revoking or closing.
             Err(_err) => drop(server),
@@ -505,23 +508,30 @@ pub(super) fn check_binding_kernel(kernel: &Kernel, token: WorkspaceToken) -> Re
     retained_kernel(kernel, token)?;
     check_live_kernel(kernel)
 }
-/// Whether the kernel route of `kernel` still serves what a Commit
-/// captures. A FUSE session or an export that retained or panicked a request
-/// holds custody the capture cannot read.
+/// Whether the kernel route of `kernel` holds a request a Commit cannot
+/// capture behind: one it retained (a failed or a panicked one) or, for an
+/// export, a ticket whose reply attempt is still owed. A FUSE mount that
+/// merely ended, with every request it received answered and released, does
+/// not refuse: nothing of it is held.
 fn check_live_kernel(kernel: &Kernel) -> Result<(), Failure> {
-    let failed = |route: &str| {
+    #[cfg(target_os = "linux")]
+    const FUSE_RETAINED: &str = "retains a failed or panicked request";
+    let failed = |route: &str, failure: &str| {
         Failure::kernel(
             ControlCode::Failed,
             "commit:kernel",
-            format!("{route} has a terminal or retained request failure"),
+            format!("{route} {failure}"),
         )
     };
     match kernel {
-        Kernel::Exported(exported) if exported.server.commit_refused() => Err(failed("NFS export")),
+        Kernel::Exported(exported) if exported.server.commit_refused() => Err(failed(
+            "NFS export",
+            "panicked a call or retains a request that owes its reply",
+        )),
         #[cfg(target_os = "linux")]
         Kernel::Ready(attached) => match attached.session.facts().work {
-            Err(_) => Err(failed("mounted FUSE session")),
-            Ok(work) if work.terminal || work.retained > 0 => Err(failed("mounted FUSE session")),
+            Err(_) => Err(failed("mounted FUSE session", FUSE_RETAINED)),
+            Ok(work) if work.retained > 0 => Err(failed("mounted FUSE session", FUSE_RETAINED)),
             Ok(_) => Ok(()),
         },
         _ => Ok(()),

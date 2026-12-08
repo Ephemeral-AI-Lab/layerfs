@@ -50,7 +50,7 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 | A Commit whose captured reader or operation owner could not be released leaves `LocalFailure`; nothing later is admitted past it | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | An admitted operation (`Commit`, `resolve_custody`, `Attach`, NFS export, `Unmount`, `ForceUnmount`) holds a `CustodyGuard`, NFS teardown before `detach` completes holds an `ExportGuard`, and FUSE teardown holds a `SessionGuard` (pre-detach / `abort`) and `DrainedGuard` (`Revoke` / `Close`); `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`, while unwinding `ExportGuard` or pre-detach `SessionGuard` retains the live export or `KernelSession` (`Evidence::Interrupted`) at `TeardownStage::Detach` (`detached = false`, `forceable = true`) and other `Leaving`/`ExportLeaving` panics move to retained custody instead of leaving the entry active (`Busy`) | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs), [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
 | A poisoned registry authorizes no further product operation | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
-| A daemon that ends closes every bound Workspace (`close_bound`), the registry lock released first. An export is stopped first and revoked once its threads joined; one a call still serves is let go of: nothing is revoked or closed, its last thread releases the kernel, and its engine mount stays recorded for `store.repair_mount_holders`. The Store's producer handle returns its ordinals last, then the overlay owner stops | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
+| A daemon that ends closes every bound Workspace (`close_bound`), the registry lock released first. An export is stopped first and revoked once its threads joined; its Workspace is closed once that revoke succeeded, and one whose mount the revoke did not release stays open, as it does after teardown's Revoke stage; a Workspace that teardown or a failed Attach already kept at Revoke stays open as well. An export a call still serves is let go of: nothing is revoked or closed, its last thread releases the kernel, and its engine mount stays recorded for `store.repair_mount_holders`. The Store's producer handle returns its ordinals last, then the overlay owner stops | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) |
 
 ## Mount and Attach
 
@@ -120,16 +120,21 @@ differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
 
 ## Commit against a mount that kept a failed request
 
-A FUSE session or an NFS export that panicked or retained a request
-([FUSE](../kernel-routes/fuse.md), [NFS](../kernel-routes/nfs.md)) holds what
-a Commit would capture. `Commit` answers at the first window it meets, with
-code `Failed` at `commit:kernel` and no Commit custody:
+A FUSE session that retained a request (a failed or a panicked one), or an
+NFS export that panicked a call or keeps a failed mutation whose ticket still
+owes its reply attempt
+([FUSE](../kernel-routes/fuse.md), [NFS](../kernel-routes/nfs.md)), holds
+what a Commit would capture or wait for. `Commit` answers at the first
+window it meets, with code `Failed` at `commit:kernel` and no Commit
+custody. A FUSE mount that merely ended (an outside unmount, an abort, a
+detach) with nothing retained refuses no Commit, and neither does a failed
+NFS mutation that owes no reply attempt:
 
 | Window | Answer | Source |
 | --- | --- | --- |
-| Admission, under the registry lock and in this order: an export or session kept in teardown custody; an activity that is not `Idle`; a route with a terminal or retained request failure | Its `Retained` custody; the admission refusal above; `commit:kernel`, naming the route | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
+| Admission, under the registry lock and in this order: an export or session kept in teardown custody; an activity that is not `Idle`; a FUSE session that retained a request; an export that panicked a call or owes a ticket | Its `Retained` custody; the admission refusal above; `commit:kernel`, naming the route | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
 | After the export's flush and the writeback drain (a drain that fails keeps its own answer), before the capture: a request the route retained while this Commit drained | `commit:kernel`; the activity returns to `Idle` | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) |
-| The capture's readiness wait, owed the reply attempt of a request the route then lost: `MountServices::request_retained` marks the Workspace, and the waiting capture is refused `OwnerError::KernelRequestRetained` | `commit:kernel` (`workspace mount retained a failed or panicked kernel request`); nothing captured | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`operations/kernel.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/kernel.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| The capture's readiness wait, owed the reply attempt of a request the route then lost: `MountServices::request_retained` marks the Workspace, and the waiting capture is refused `OwnerError::KernelRequestRetained`. Revoking that mount clears the mark immediately when no reply ticket is pending, or as soon as the last pending ticket's reply attempt is recorded (an orphaned ticket that never settles keeps the refusal) | `commit:kernel` (`workspace mount retained a failed or panicked kernel request`); nothing captured | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`operations/kernel.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/operations/kernel.rs), [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | After the entry settled, for an `UpToDate` answer only: a request the route retained while the Commit ran (checked inside that settlement lock so concurrent Unmount cannot race) | `commit:kernel` instead of the answer, since nothing of that Commit is unsettled | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 
 The refusal lasts as long as the mount: a fenced export still stops at a
