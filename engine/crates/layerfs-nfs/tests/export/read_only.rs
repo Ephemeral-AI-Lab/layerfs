@@ -533,6 +533,77 @@ fn a_large_directory_keeps_its_names_and_its_references() {
 }
 
 #[test]
+fn a_name_keeps_its_cookie_and_continues_whatever_the_verifier() {
+    // A macOS client keeps one cookie verifier per directory, the last any
+    // reply carried, and zeroes it when it drops its listing cache, while
+    // each process resumes at the cookie of its own earlier reply. It also
+    // caches listing blocks by their first cookie and finds a reader's
+    // position by searching them for its cookie, so a block read again, by
+    // a new enumeration or at the same cookie, must carry the same cookies.
+    // Several rustc processes listing a `deps` folder cargo writes into
+    // (parallel cargo on a host mount) met both: the export answered
+    // NFS3ERR_STALE or NFS3ERR_BAD_COOKIE, or a re-read block carried new
+    // cookies and the client skipped the rest of it, and rustc missed
+    // crates (E0463).
+    let base = temp("verifiers");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.serve(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID);
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let (many, _) = client.lookup(&root, b"many").unwrap();
+    let pairs = |entries: &[client::Entry]| -> Vec<(Vec<u8>, u64)> {
+        entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.cookie))
+            .collect()
+    };
+    for plus in [false, true] {
+        let (first, mine, eof) = client.readdir(&many, 0, 0, 1024, plus).unwrap();
+        assert!(!eof, "plus={plus}");
+        let (again, theirs, _) = client.readdir(&many, 0, 0, 1024, plus).unwrap();
+        assert_ne!(mine, theirs, "two enumerations, two verifiers");
+        assert_eq!(
+            pairs(&again),
+            pairs(&first),
+            "a new enumeration, the same cookies"
+        );
+        let mut names: Vec<Vec<u8>> = first.iter().map(|entry| entry.name.clone()).collect();
+        let mut cookie = first.last().unwrap().cookie;
+        // Continue with the other enumeration's verifier, with 0 and with
+        // its own, in turn; read each block twice, the second time at a
+        // budget that ends it elsewhere.
+        for step in 0.. {
+            let sent = [theirs, 0, mine][step % 3];
+            let (entries, _, eof) = client
+                .readdir(&many, cookie, sent, 1024, plus)
+                .unwrap_or_else(|status| panic!("cookie {cookie}, verifier {sent}: {status}"));
+            let (shorter, _, _) = client.readdir(&many, cookie, sent, 600, plus).unwrap();
+            assert!(!shorter.is_empty() && shorter.len() < entries.len() || eof);
+            assert_eq!(
+                pairs(&shorter),
+                pairs(&entries)[..shorter.len()],
+                "the same block read again, the same cookies"
+            );
+            names.extend(entries.iter().map(|entry| entry.name.clone()));
+            if eof {
+                break;
+            }
+            cookie = entries.last().unwrap().cookie;
+        }
+        let unique: BTreeSet<&Vec<u8>> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "no duplicate (plus={plus})");
+        assert_eq!(names.len(), MANY + 2, "every name (plus={plus})");
+    }
+    drop(client);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn cookies_refusals_and_stale_handles() {
     let base = temp("protocol");
     let tree = base.join("tree");
@@ -552,11 +623,13 @@ fn cookies_refusals_and_stale_handles() {
         assert_eq!(entries.len(), MANY + 2, "plus={plus}");
         assert!(calls > 10, "{calls} calls (plus={plus})");
     }
-    // A verifier the export never issued, and a budget too small for one entry.
-    assert_eq!(
-        client.readdir(&many, 5, 0xdead_beef, 4096, false),
-        Err(BAD_COOKIE)
-    );
+    // A cookie no enumeration published, whatever the verifier.
+    for verifier in [0, 0xdead_beef] {
+        assert_eq!(
+            client.readdir(&many, u64::MAX, verifier, 4096, false),
+            Err(BAD_COOKIE)
+        );
+    }
     // Missing names, a foreign handle and every changing procedure.
     assert_eq!(client.lookup(&root, b"absent").map(|_| ()), Err(NOENT));
     // Both LOOKUP answers carry the directory's attributes.

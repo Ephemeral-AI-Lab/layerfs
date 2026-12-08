@@ -36,6 +36,15 @@ pub const RECENT_KEPT: u64 = 64;
 
 /// A name in one directory: (directory serial, name bytes).
 pub(crate) type Named = (u64, Vec<u8>);
+/// What one client directory cookie stands for.
+pub(crate) struct Cookie {
+    /// The listed directory and the name the cookie follows.
+    pub name: Named,
+    /// The latest descriptor that published the name.
+    pub handle: u64,
+    /// The engine offset that descriptor published the name at.
+    pub offset: u64,
+}
 /// An EXCLUSIVE CREATE's verifier, the serial it created and its last use.
 pub(crate) type Verified = ([u8; 8], u64, u64);
 
@@ -65,6 +74,19 @@ pub(crate) struct Table {
     pub retiring_files: HashMap<u64, u64>,
     /// Directory descriptor -> (directory serial, last use).
     pub directories: HashMap<u64, (u64, u64)>,
+    /// The client cookie of each listed name: (directory serial, name) ->
+    /// cookie. A name keeps its cookie in every enumeration and every reply
+    /// (see [`Kernel::continuing`]).
+    pub cookie_names: HashMap<Named, u64>,
+    /// Client cookie -> the name it stands for, and the latest open
+    /// descriptor that published that name with the engine offset it
+    /// published it at.
+    pub cookies: HashMap<u64, Cookie>,
+    /// The last client cookie handed out; client cookies start above the
+    /// dots' 1 and 2.
+    pub cookie_last: u64,
+    /// Entries [`Table::cookies`] kept after its last pruning.
+    pub cookies_pruned: usize,
     /// Silly-renamed inodes: (directory, client name) -> serial. Their
     /// descriptors are never evicted; their source name is gone.
     pub silly: HashMap<Named, u64>,

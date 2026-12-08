@@ -1,10 +1,15 @@
 //! READDIR and READDIRPLUS over the engine's published directory cookies.
 //!
-//! The NFS cookie is the engine's kernel offset (1 for `.`, 2 for `..`, then
-//! the offsets the engine publishes) on one implicit directory descriptor,
-//! named to the client by `cookieverf`. Cookie 0 opens a fresh descriptor and
-//! a fresh verifier. A verifier whose descriptor was closed, or an offset a
-//! rewind retired, is `NFS3ERR_BAD_COOKIE`; the client then lists again from 0.
+//! The engine lists a directory on one implicit descriptor at kernel
+//! offsets (1 for `.`, 2 for `..`, then the offsets it publishes). Cookie 0
+//! opens a fresh descriptor, whose handle is the reply's `cookieverf`. The
+//! client cookie of a listed name is not its engine offset: it is the
+//! export's cookie for that name, the same in every enumeration and every
+//! reply, and a continuation reads on after that name on the latest open
+//! descriptor that published it, whatever verifier the client sends (see
+//! [`Kernel::continuing`] for the macOS client this serves). A cookie whose
+//! name no open descriptor published, or an engine offset a rewind retired,
+//! is `NFS3ERR_BAD_COOKIE`; the client then lists again from 0.
 //!
 //! One reply carries at most one engine window: exactly the names that fit
 //! the client's byte budget are published. A window that listed the
@@ -137,13 +142,7 @@ impl Entries {
 /// The encoded `READDIR3resok`/`READDIRPLUS3resok` body after the status,
 /// or the failure status.
 pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
-    let handle = if request.cookie == 0 {
-        kernel.open_directory(request.serial)?
-    } else {
-        kernel
-            .directory(request.serial, request.verifier)
-            .ok_or(Status::BadCookie)?
-    };
+    let (handle, offset) = kernel.continuing(request.serial, request.cookie, request.verifier)?;
     let (services, id) = kernel.request()?;
     let stream = wait(DirectoryStream::prepare(
         services,
@@ -151,7 +150,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         id,
         request.serial,
         handle,
-        request.cookie,
+        offset,
         request.plus,
     ))
     .map_err(directory_failure)?;
@@ -198,10 +197,12 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
                 usize::MAX
             };
             let mut accepted = 0;
+            let mut published = Vec::new();
             let mut handed: Vec<(ViewStat, Vec<u8>)> = Vec::new();
             let mut listed_directories = Vec::new();
             for (entry, cookie) in batch.entries().take(prefix) {
-                if !entries.push_entry(kernel, handed_out, entry, cookie) {
+                let client_cookie = kernel.name_cookie(request.serial, &entry.name);
+                if !entries.push_entry(kernel, handed_out, entry, client_cookie) {
                     break;
                 }
                 if let Some(stat) = entry.stat.as_ref().filter(|_| handed_out) {
@@ -212,6 +213,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
                     listed_directories.push(entry.serial);
                 }
                 accepted += 1;
+                published.push((client_cookie, entry.name.clone(), cookie));
             }
             let at_end = batch.at_end(accepted);
             if handed_out {
@@ -220,6 +222,9 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             let directory = batch.directory().cloned();
             // Publishing ends this reply's window even when names remain.
             drop(wait(batch.accept(accepted)).map_err(directory_failure)?);
+            // Recorded before the reply is sent: the client may continue at
+            // any of these cookies, on any connection, with any verifier.
+            kernel.published_cookies(request.serial, handle, published);
             kernel.refresh_listed_parents(request.serial, &listed_directories);
             // Each handed-out handle keeps exactly one reference, recorded
             // after the visit that took it, as a LOOKUP records its own.
