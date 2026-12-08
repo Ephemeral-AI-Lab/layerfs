@@ -66,6 +66,8 @@ pub(crate) fn join(parent: &str, name: &str) -> String {
 impl Service {
     /// The uncommitted changes of one bound Workspace, or `None` when clean.
     pub(crate) fn dirty(&self, token: WorkspaceToken) -> Result<Option<DirtyReport>, Failure> {
+        #[cfg(target_os = "macos")]
+        self.sync_apfs(token)?;
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             bound(&entries, token)?.workspace.clone()

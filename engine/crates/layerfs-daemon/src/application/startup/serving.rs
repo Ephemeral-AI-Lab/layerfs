@@ -65,16 +65,23 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
             .ok()
             .and_then(|line| Helper::words(&line))
     };
+    let mut nfs_override = false;
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
+        nfs_override = true;
     }
     if let Some(unmount) = helper(NFS_UNMOUNT) {
         mounter.unmount = unmount;
+        nfs_override = true;
     }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
+        nfs_override = true;
     }
-    mounter.flush = helper(NFS_FLUSH);
+    if let Some(flush) = helper(NFS_FLUSH) {
+        mounter.flush = Some(flush);
+        nfs_override = true;
+    }
     let mut config = ExportServingConfig::new(
         mounts.to_owned(),
         setup.command_uid,
@@ -84,10 +91,29 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     // The companions' scratch lives in the daemon's own directory, which
     // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
     // mount home may be shared with other daemons.
-    let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
-    config.spill_root = own
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Overlay parent"))?
-        .join(SPILL);
+    let own = Path::new(&setup.overlay)
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Overlay parent"))?;
+    config.spill_root = own.join(SPILL);
+    #[cfg(target_os = "macos")]
+    if !nfs_override && crate::workspace::apfs::ApfsCache::available() {
+        // Share immutable per-root APFSX base images across Sandboxes under
+        // `<machine>/apfs-cache` when `own` lives under `.../run/...`; fall
+        // back to `own/apfs-cache` for standalone tests.
+        let cache_root = own
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "run"))
+            .and_then(Path::parent)
+            .map_or_else(|| own.join("apfs-cache"), |p| p.join("apfs-cache"));
+        config.apfs = Some(Arc::new(crate::workspace::apfs::ApfsCache::new(
+            cache_root,
+            own.join("apfs"),
+            config.helper_wait,
+        )));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = nfs_override;
     let serving = ExportServing::start(config);
     // Only this daemon's own leftovers go; another daemon's mounts under a
     // shared mount home are never touched.

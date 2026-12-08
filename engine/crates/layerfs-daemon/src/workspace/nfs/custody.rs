@@ -18,9 +18,16 @@ use layerfs_protocol::daemon::{
 };
 use std::{fmt, sync::Arc};
 
+/// Serving kernel backend owned by an [`Exported`] entry.
+pub(crate) enum ExportBackend {
+    Nfs(Arc<Server>),
+    #[cfg(target_os = "macos")]
+    Apfs(Arc<super::super::apfs::ApfsExport>),
+}
+
 /// A serving export and the mount the host client holds of it.
 pub(crate) struct Exported {
-    pub server: Arc<Server>,
+    pub backend: ExportBackend,
     pub mount: KernelMount,
     pub ready: ReadyMount,
     pub tracked: bool,
@@ -104,11 +111,19 @@ impl fmt::Debug for ExportKept {
 }
 impl fmt::Debug for Exported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exported")
-            .field("address", &self.server.local_addr())
-            .field("mount", &self.mount)
-            .field("held", &self.server.held())
-            .finish()
+        let mut s = f.debug_struct("Exported");
+        match &self.backend {
+            ExportBackend::Nfs(server) => {
+                s.field("address", &server.local_addr())
+                    .field("mount", &self.mount)
+                    .field("held", &server.held());
+            }
+            #[cfg(target_os = "macos")]
+            ExportBackend::Apfs(apfs) => {
+                s.field("apfs", apfs).field("mount", &self.mount);
+            }
+        }
+        s.finish()
     }
 }
 
@@ -123,7 +138,11 @@ impl Service {
     pub fn export_held(&self, token: WorkspaceToken) -> Option<Released> {
         let entries = self.entries.lock().ok()?;
         match &super::super::registry::bound(&entries, token).ok()?.kernel {
-            Kernel::Exported(exported) => Some(exported.server.held()),
+            Kernel::Exported(exported) => match &exported.backend {
+                ExportBackend::Nfs(server) => Some(server.held()),
+                #[cfg(target_os = "macos")]
+                ExportBackend::Apfs(_) => None,
+            },
             _ => None,
         }
     }
@@ -137,7 +156,7 @@ impl Service {
         let Ok(binding) = bound_mut(&mut entries, token) else {
             return;
         };
-        let work = super::export::work(&exported.server);
+        let work = super::export::backend_work(&exported.backend);
         let ready = exported.ready.clone();
         binding.kernel = Kernel::ExportKept(Box::new(ExportKept {
             ready: Some(ready),
@@ -156,7 +175,11 @@ impl Service {
         binding.enter(activity);
         binding.epoch = binding.epoch.saturating_add(1);
     }
-    pub(super) fn settle_kept(&self, token: WorkspaceToken, kept: ExportKept) -> Failure {
+    pub(in crate::workspace) fn settle_kept(
+        &self,
+        token: WorkspaceToken,
+        kept: ExportKept,
+    ) -> Failure {
         let custody = kept.custody(token);
         self.settle(
             token,
@@ -165,7 +188,7 @@ impl Service {
         );
         Failure::Retained(Box::new(custody))
     }
-    pub(super) fn keep_export(
+    pub(in crate::workspace) fn keep_export(
         &self,
         token: WorkspaceToken,
         stage: TeardownStage,
@@ -179,7 +202,7 @@ impl Service {
                 ready: Some(exported.ready.clone()),
                 stage,
                 detail,
-                work: Some(super::export::work(&exported.server)),
+                work: Some(super::export::backend_work(&exported.backend)),
                 exported: Some(Box::new(exported)),
                 evidence: Box::new(()),
                 forced,

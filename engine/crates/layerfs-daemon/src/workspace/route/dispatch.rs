@@ -381,6 +381,17 @@ impl Service {
                 self.phase(token, "invalidate");
                 self.invalidate(token, &workspace, *shown, *installed)
             }
+            Ok(CommitSuccess {
+                replaced: None,
+                history: Some(layerfs_history::CommitOutcome::Committed { record, .. }),
+                ..
+            }) => {
+                #[cfg(target_os = "macos")]
+                self.note_apfs_committed(token, record.root);
+                #[cfg(not(target_os = "macos"))]
+                let _ = record;
+                Ok(())
+            }
             _ => Ok(()),
         };
         #[cfg(feature = "daemon-fault")]

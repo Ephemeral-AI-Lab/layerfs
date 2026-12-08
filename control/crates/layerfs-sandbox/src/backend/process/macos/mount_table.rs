@@ -17,6 +17,7 @@ use std::{
 
 const MOUNT: &str = "/sbin/mount";
 const UMOUNT: &str = "/sbin/umount";
+const HDIUTIL: &str = "/usr/bin/hdiutil";
 const UNMOUNT_WAIT: Duration = Duration::from_secs(60);
 const REAP_WAIT: Duration = Duration::from_secs(5);
 const OUTPUT: usize = 2048;
@@ -69,8 +70,12 @@ pub(crate) fn mount_line(line: &str) -> Option<(PathBuf, String)> {
 pub(crate) use layerfs_os::process::mount_table;
 
 /// Forces the mount at `point` off once; a point no longer mounted is done.
+/// If `point` was backed by an attached disk image (ASIF APFSX Workspace), the
+/// backing disk image device is detached too so crashed daemons leak no
+/// `/dev/diskN` nodes.
 pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     RETAINED.reap();
+    let image_dev = disk_image_for_mount(point);
     let mut child = Command::new(UMOUNT)
         .arg("-f")
         .arg(point)
@@ -147,6 +152,9 @@ pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     };
     unmount_output(&mut stderr, &mut output);
     if status.success() || !mount_points()?.iter().any(|p| p == point) {
+        if let Some(dev) = image_dev {
+            let _ = self::output(HDIUTIL, &["detach", "-force", &dev]);
+        }
         return Ok(());
     }
     Err(io::Error::other(format!(
@@ -162,4 +170,44 @@ fn unmount_output(stderr: &mut Option<std::process::ChildStderr>, output: &mut V
     if let Ok(count) = pipe.read(&mut bytes) {
         output.extend_from_slice(&bytes[..count.min(OUTPUT - output.len())]);
     }
+}
+
+/// If `point` is mounted from an attached macOS disk image, returns the
+/// whole-disk `/dev/diskN` node from `hdiutil info` so it can be detached
+/// after `umount -f`. Never matches non-image physical disks.
+fn disk_image_for_mount(point: &Path) -> Option<String> {
+    let (ok, table) = output(MOUNT, &[]).ok()?;
+    if !ok {
+        return None;
+    }
+    let dev = table.lines().find_map(|line| {
+        let (src, rest) = line.split_once(" on ")?;
+        let (mnt, said) = rest.rsplit_once(" (")?;
+        let fs = said.split([',', ')']).next().unwrap_or("").trim();
+        (Path::new(mnt) == point && fs == "apfs" && src.starts_with("/dev/disk"))
+            .then(|| src.to_owned())
+    })?;
+    let (ok, info) = output(HDIUTIL, &["info"]).ok()?;
+    if !ok {
+        return None;
+    }
+    for block in info.split("================================================") {
+        let mut whole: Option<String> = None;
+        let mut matched = false;
+        for line in block.lines() {
+            let tok = line.split_whitespace().next().unwrap_or("");
+            if tok.starts_with("/dev/disk") {
+                if whole.is_none() {
+                    whole = Some(tok.to_owned());
+                }
+                if tok == dev {
+                    matched = true;
+                }
+            }
+        }
+        if matched {
+            return whole;
+        }
+    }
+    None
 }

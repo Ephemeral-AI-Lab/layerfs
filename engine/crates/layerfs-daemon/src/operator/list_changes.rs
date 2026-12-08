@@ -127,8 +127,13 @@ impl VisibleBase<'_> {
 }
 
 pub(super) fn selected(service: &Service, args: &SdkValue) -> Result<Arc<BoundWorkspace>> {
+    let path = text(args, "path")?;
+    #[cfg(target_os = "macos")]
     service
-        .operator_workspace(text(args, "path")?)
+        .sync_apfs_by_directory(path)
+        .map_err(|e| args::failed(format!("{e:?}")))?;
+    service
+        .operator_workspace(path)
         .map_err(|e| args::failed(format!("{e:?}")))
 }
 

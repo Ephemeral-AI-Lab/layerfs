@@ -1,4 +1,6 @@
 //! Bounded kernel control over a direct Store and one local overlay owner.
+#[cfg(target_os = "macos")]
+pub(crate) mod apfs;
 mod failure;
 #[cfg(feature = "daemon-fault")]
 pub mod fault;

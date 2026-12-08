@@ -28,7 +28,7 @@
 //!   also how an export kept at Detach for a mount still listed is finished.
 //!   A helper that outlives its KILL goes to the retained queue, whose one
 //!   background thread polls it (no call waits for it).
-pub(crate) use super::custody::{ExportGuard, ExportKept, ExportLeaving, Exported};
+pub(crate) use super::custody::{ExportBackend, ExportGuard, ExportKept, ExportLeaving, Exported};
 use super::{
     super::{
         kernel::{Kernel, MountPoint},
@@ -51,100 +51,14 @@ use std::{
     sync::Arc,
 };
 
-/// Largest write and read the export negotiates: FSINFO's `wtmax`/`rtmax`
-/// (`layerfs_nfs::TRANSFER_WINDOW`, 256 KiB = one engine write window) and the
-/// `rsize`/`wsize` it asks the host client to mount with. One source: the
-/// receipt, the mount options and FSINFO cannot drift apart.
-const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
 pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
+pub use super::mounter::Mounter;
+use super::mounter::{flush_default, refresh, WINDOW};
 
 /// Stale inodes one install refreshes through the mount point at most.
 pub const REFRESHED: usize = 4096;
 /// `0` turns the post-install refresh off (see [`Service::installed_export`]).
 pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
-
-/// One mode-preserving chmod of each path below `root`, through the host's
-/// NFS client, in order and at most once each. A symbolic link (chmod would
-/// follow it), a path that is gone and a path that now names another inode
-/// than its serial are skipped. Each chmod asks the mode the client shows
-/// and is marked with exactly that mode first, so the export answers it
-/// without a change; a client chmod to another mode is still applied, and
-/// stays (see `layerfs_nfs::kernel::refresh`). Stops when the export is gone.
-fn refresh(root: &std::path::Path, refresher: &layerfs_nfs::Refresher, paths: &[(u64, PathBuf)]) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for (serial, path) in paths {
-        let path = root.join(path);
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || metadata.ino() != *serial {
-            continue;
-        }
-        let mode = metadata.mode() & 0o7777;
-        if !refresher.arm(*serial, mode) {
-            return;
-        }
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-    }
-}
-/// How the host's NFS client mounts, flushes and unmounts an export.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Mounter {
-    pub mount: Helper,
-    pub unmount: Helper,
-    pub force: Helper,
-    /// Writes back what the client buffered before a Commit; `sync_volume_np`
-    /// of the export directory on macOS (its failure refuses the Commit) or
-    /// `sync(2)` elsewhere when absent.
-    pub flush: Option<Helper>,
-}
-impl Mounter {
-    /// The host's own client: `mount_nfs` on macOS (no root needed), the
-    /// Linux NFS client elsewhere (root, as the daemon is in its container).
-    /// The macOS mount is soft (an export that ended fails calls after the
-    /// retries instead of hanging them) and hidden from Finder (`nobrowse`).
-    /// `dumbtimer,timeo=300` keeps a slow answer from failing as a timeout:
-    /// against a loopback server the round-trip estimator settles near its
-    /// floor, and a soft call then gave up within seconds. `mutejukebox`
-    /// keeps an `NFS3ERR_JUKEBOX` answer from raising the "server not
-    /// responding" dialog. A dead export still fails calls (connection
-    /// refused), within seconds. `noatime` stops the client from updating the
-    /// access time: this export keeps one timestamp and shows it as atime,
-    /// mtime and ctime alike, and `layerfs-nfs` decodes and drops a SETATTR's
-    /// access time, so the update would cost one SETATTR per file a read or a
-    /// scan touches and change nothing.
-    pub fn host() -> Self {
-        let helper = |words: &[&str]| Helper(words.iter().map(|w| (*w).to_owned()).collect());
-        if cfg!(target_os = "macos") {
-            // `rsize`/`wsize` ask for the window FSINFO declares; the client
-            // clamps to the smaller of the two.
-            let options = format!(
-                "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
-            );
-            Self {
-                mount: helper(&["/sbin/mount_nfs", "-o", &options, "127.0.0.1:/", "{dir}"]),
-                unmount: helper(&["/sbin/umount", "{dir}"]),
-                force: helper(&["/sbin/umount", "-f", "{dir}"]),
-                flush: None,
-            }
-        } else {
-            Self {
-                mount: helper(&[
-                    "mount",
-                    "-t",
-                    "nfs",
-                    "-o",
-                    "vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60",
-                    "127.0.0.1:/",
-                    "{dir}",
-                ]),
-                unmount: helper(&["umount", "{dir}"]),
-                force: helper(&["umount", "-f", "-l", "{dir}"]),
-                flush: None,
-            }
-        }
-    }
-}
 /// Declared NFS serving inputs, assembled once by the application.
 #[derive(Clone, Debug)]
 pub struct ExportServingConfig {
@@ -178,6 +92,9 @@ pub struct ExportServingConfig {
     /// nothing of one daemon lives in it. [`Self::new`] keeps
     /// `<mounts>/.appledouble` for tests and examples that own their home.
     pub spill_root: PathBuf,
+    /// Optional macOS APFSX ASIF CoW backend (`None` keeps loopback NFSv3).
+    #[cfg(target_os = "macos")]
+    pub(crate) apfs: Option<Arc<super::super::apfs::ApfsCache>>,
 }
 impl ExportServingConfig {
     pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
@@ -192,6 +109,8 @@ impl ExportServingConfig {
             reap_wait: REAP_WAIT,
             mount_table: None,
             spill_root: mounts.join(".appledouble"),
+            #[cfg(target_os = "macos")]
+            apfs: None,
             mounts,
         }
     }
@@ -223,7 +142,7 @@ impl ExportServing {
     /// the home the daemon owns, never from the mount itself: see [`listed`].
     /// The folder holding the mount point stands in for the mount home, so
     /// an adopted point is judged the same way as one in the home.
-    fn is_mounted(&self, directory: &str) -> std::io::Result<bool> {
+    pub(in crate::workspace) fn is_mounted(&self, directory: &str) -> std::io::Result<bool> {
         let directory = std::path::Path::new(directory);
         let home = directory.parent().unwrap_or(&self.config.mounts);
         let points = mounted_under(home, self.config.mount_table.as_deref())?;
@@ -244,11 +163,25 @@ impl ExportServing {
     /// mounts and folders a daemon that ended left are cleared by its
     /// launcher, which recorded them.
     pub fn reclaim(&self) -> Vec<String> {
-        let spill = self.spill_root();
-        match std::fs::remove_dir_all(spill) {
-            Ok(()) => vec![format!("removed leftovers under {}", spill.display())],
+        let mut out = match std::fs::remove_dir_all(self.spill_root()) {
+            Ok(()) => vec![format!(
+                "removed leftovers under {}",
+                self.spill_root().display()
+            )],
             Err(_) => Vec::new(),
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(apfs) = self.config.apfs.as_ref() {
+            out.extend(apfs.reclaim_work());
         }
+        out
+    }
+}
+pub(super) fn backend_work(backend: &ExportBackend) -> MountWork {
+    match backend {
+        ExportBackend::Nfs(server) => work(server),
+        #[cfg(target_os = "macos")]
+        ExportBackend::Apfs(apfs) => apfs.work(),
     }
 }
 /// The maintained counters of a serving export.
@@ -277,7 +210,7 @@ pub(crate) fn block(kernel: &Kernel) -> Option<MountStatus> {
             phase: MountPhase::Ready,
             ready: Some(exported.ready.clone()),
             detached: false,
-            work: Some(work(&exported.server)),
+            work: Some(backend_work(&exported.backend)),
         },
         Kernel::ExportLeaving(leaving) => MountStatus {
             phase: leaving.phase,
@@ -294,7 +227,12 @@ pub(crate) fn block(kernel: &Kernel) -> Option<MountStatus> {
         _ => return None,
     })
 }
-fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u16) -> ReadyMount {
+pub(in crate::workspace) fn receipt(
+    token: WorkspaceToken,
+    directory: String,
+    mount: KernelMount,
+    port: u16,
+) -> ReadyMount {
     ReadyMount {
         token,
         directory,
@@ -318,7 +256,11 @@ fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u
         },
     }
 }
-fn kernel_failure(code: ControlCode, phase: &'static str, detail: impl Into<String>) -> Failure {
+pub(in crate::workspace) fn kernel_failure(
+    code: ControlCode,
+    phase: &'static str,
+    detail: impl Into<String>,
+) -> Failure {
     Failure::Kernel(Box::new(super::super::receipts::KernelFailure {
         code,
         phase,
@@ -327,7 +269,7 @@ fn kernel_failure(code: ControlCode, phase: &'static str, detail: impl Into<Stri
     }))
 }
 /// Where a failed export Attach leaves the entry.
-enum Stop {
+pub(in crate::workspace) enum Stop {
     Unattached(Failure),
     Unknown(Failure),
     Retained(Box<ExportKept>),
@@ -392,6 +334,10 @@ impl Service {
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
     ) -> Result<Exported, Stop> {
+        #[cfg(target_os = "macos")]
+        if let Some(apfs) = serving.config.apfs.as_ref() {
+            return self.attach_apfs(serving, apfs, (token, name, target), workspace);
+        }
         let config = &serving.config;
         let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
             .map_err(Stop::Unattached)?;
@@ -501,7 +447,7 @@ impl Service {
                     detail,
                     work: Some(work(&server)),
                     exported: Some(Box::new(Exported {
-                        server: Arc::new(server),
+                        backend: ExportBackend::Nfs(Arc::new(server)),
                         mount,
                         ready: receipt(token, text, mount, port),
                         tracked: false,
@@ -524,7 +470,7 @@ impl Service {
             }
         }
         Ok(Exported {
-            server: Arc::new(server),
+            backend: ExportBackend::Nfs(Arc::new(server)),
             mount,
             ready: receipt(token, text.clone(), mount, port),
             tracked: serving.is_mounted(&text).unwrap_or(false),
@@ -533,7 +479,7 @@ impl Service {
     }
     /// No client mount and no export of this attempt remains: revoke its
     /// engine mount so the entry returns to Unattached.
-    fn unwind_export(
+    pub(in crate::workspace) fn unwind_export(
         &self,
         workspace: &BoundWorkspace,
         mount: KernelMount,
@@ -559,14 +505,31 @@ impl Service {
     /// export closes its implicit file descriptors. Runs outside the
     /// registry lock; a Workspace without an export has nothing to flush.
     pub(crate) fn flush_export(&self, token: WorkspaceToken) -> Result<(), Failure> {
-        let (server, directory) = {
+        let (backend, workspace, directory) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            match &super::super::registry::bound(&entries, token)?.kernel {
-                Kernel::Exported(exported) => {
-                    (exported.server.clone(), exported.ready.directory.clone())
-                }
+            let value = super::super::registry::bound(&entries, token)?;
+            match &value.kernel {
+                Kernel::Exported(exported) => (
+                    match &exported.backend {
+                        ExportBackend::Nfs(s) => ExportBackend::Nfs(s.clone()),
+                        #[cfg(target_os = "macos")]
+                        ExportBackend::Apfs(a) => ExportBackend::Apfs(a.clone()),
+                    },
+                    value.workspace.clone(),
+                    exported.ready.directory.clone(),
+                ),
                 _ => return Ok(()),
             }
+        };
+        #[cfg(target_os = "macos")]
+        if let ExportBackend::Apfs(apfs) = backend {
+            apfs.sync_to_overlay(&workspace)
+                .map_err(|detail| kernel_failure(ControlCode::Failed, "commit:flush", detail))?;
+            return Ok(());
+        }
+        let _ = workspace;
+        let ExportBackend::Nfs(server) = backend else {
+            unreachable!()
         };
         let Some(serving) = self.export.as_ref() else {
             return Ok(());
@@ -609,14 +572,30 @@ impl Service {
         shown: layerfs_content::ObjectId,
         installed: layerfs_content::ObjectId,
     ) -> Result<bool, Failure> {
-        let (server, directory) = {
+        let (backend, directory) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             match &super::super::registry::bound(&entries, token)?.kernel {
-                Kernel::Exported(exported) => {
-                    (exported.server.clone(), exported.ready.directory.clone())
-                }
+                Kernel::Exported(exported) => (
+                    match &exported.backend {
+                        ExportBackend::Nfs(s) => ExportBackend::Nfs(s.clone()),
+                        #[cfg(target_os = "macos")]
+                        ExportBackend::Apfs(a) => ExportBackend::Apfs(a.clone()),
+                    },
+                    exported.ready.directory.clone(),
+                ),
                 _ => return Ok(false),
             }
+        };
+        #[cfg(target_os = "macos")]
+        if let ExportBackend::Apfs(apfs) = backend {
+            apfs.apply_installed(workspace, installed)
+                .map_err(|detail| {
+                    kernel_failure(ControlCode::Failed, "commit:invalidate", detail)
+                })?;
+            return Ok(true);
+        }
+        let ExportBackend::Nfs(server) = backend else {
+            unreachable!()
         };
         server.installed().map_err(|failure| {
             kernel_failure(
@@ -662,7 +641,11 @@ impl Service {
             .export
             .as_ref()
             .map(|s| pick(&s.config.mounter).clone());
-        let port = exported.server.local_addr().port();
+        let port = match &exported.backend {
+            ExportBackend::Nfs(server) => server.local_addr().port(),
+            #[cfg(target_os = "macos")]
+            ExportBackend::Apfs(_) => unreachable!("detach_helper called on apfs"),
+        };
         let ran = match &helper {
             Some(h) => {
                 self.export
@@ -684,6 +667,10 @@ impl Service {
         mut export_guard: ExportGuard<'_>,
         prior: Activity,
     ) -> Result<Success, Failure> {
+        #[cfg(target_os = "macos")]
+        if matches!(export_guard.exported().backend, ExportBackend::Apfs(_)) {
+            return self.unmount_apfs(token, workspace, export_guard, prior);
+        }
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
         match ran {
             Ran::Done => {}
@@ -737,14 +724,21 @@ impl Service {
         exported: Exported,
         forced: Option<ForcedFacts>,
     ) -> Result<MountWork, Failure> {
-        self.export_phase(token, MountPhase::Draining, Some(work(&exported.server)));
+        self.export_phase(
+            token,
+            MountPhase::Draining,
+            Some(backend_work(&exported.backend)),
+        );
         let Exported {
-            server,
+            backend,
             mount,
             ready,
             tracked,
             adopted,
         } = exported;
+        let ExportBackend::Nfs(server) = backend else {
+            unreachable!("teardown_export called on non-nfs backend");
+        };
         let (released, stopped) = match Arc::try_unwrap(server) {
             Ok(mut server) => {
                 let released = server.shutdown();
@@ -757,7 +751,7 @@ impl Service {
                     TeardownStage::Requests,
                     "export still shared by a running control step".into(),
                     Exported {
-                        server,
+                        backend: ExportBackend::Nfs(server),
                         mount,
                         ready,
                         tracked,
@@ -801,7 +795,12 @@ impl Service {
             .ok();
         Ok(stopped)
     }
-    fn export_phase(&self, token: WorkspaceToken, phase: MountPhase, work: Option<MountWork>) {
+    pub(in crate::workspace) fn export_phase(
+        &self,
+        token: WorkspaceToken,
+        phase: MountPhase,
+        work: Option<MountWork>,
+    ) {
         if let Ok(mut entries) = self.entries.lock() {
             if let Ok(binding) = bound_mut(&mut entries, token) {
                 if let Kernel::ExportLeaving(leaving) = &mut binding.kernel {
@@ -860,6 +859,10 @@ impl Service {
                 ..facts.clone()
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
+            #[cfg(target_os = "macos")]
+            if matches!(export_guard.exported().backend, ExportBackend::Apfs(_)) {
+                return self.force_apfs(token, workspace, export_guard, facts);
+            }
             let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
             match ran {
                 Ran::Done => {}
@@ -959,22 +962,7 @@ pub(crate) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Exported, F
     *kernel = Kernel::ExportLeaving(Box::new(ExportLeaving {
         ready: exported.ready.clone(),
         phase,
-        work: work(&exported.server),
+        work: backend_work(&exported.backend),
     }));
     Ok(exported)
-}
-
-/// The export volume's own flush on macOS. A failed `sync_volume_np` refuses
-/// the Commit, as a failed flush helper does: `sync(2)` may return before the
-/// writes are flushed, so it cannot stand in for the waited flush.
-#[cfg(target_os = "macos")]
-fn flush_default(directory: &std::path::Path) -> Result<(), String> {
-    layerfs_os::process::sync_volume_wait(directory)
-        .map_err(|error| format!("sync_volume_np({}): {error}", directory.display()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn flush_default(_directory: &std::path::Path) -> Result<(), String> {
-    nix::unistd::sync();
-    Ok(())
 }

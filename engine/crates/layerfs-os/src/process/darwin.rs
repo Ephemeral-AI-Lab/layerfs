@@ -185,3 +185,36 @@ pub fn sync_volume_wait(path: &Path) -> io::Result<()> {
         _ => Err(io::Error::last_os_error()),
     }
 }
+
+/// Copy-on-write clone `src` to `dst` on APFS (`clonefile(src, dst, 0)`).
+#[allow(unsafe_code)]
+pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
+    extern "C" {
+        fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32)
+            -> libc::c_int;
+    }
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "src contains interior NUL"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dst contains interior NUL"))?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings alive for the call.
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Sets both atime and mtime of `path` without following symlinks (`utimensat`).
+pub fn set_mtime_nofollow(path: &Path, seconds: i64, nanoseconds: u32) -> io::Result<()> {
+    let ts = nix::sys::time::TimeSpec::new(seconds, i64::from(nanoseconds));
+    nix::sys::stat::utimensat(
+        nix::fcntl::AT_FDCWD,
+        path,
+        &ts,
+        &ts,
+        nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+    )
+    .map_err(io::Error::from)
+}

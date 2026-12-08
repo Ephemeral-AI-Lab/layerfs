@@ -20,7 +20,7 @@ mod retained;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
-pub use darwin::{boot, processes, stat, sync_volume_wait};
+pub use darwin::{boot, clonefile, processes, set_mtime_nofollow, stat, sync_volume_wait};
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;

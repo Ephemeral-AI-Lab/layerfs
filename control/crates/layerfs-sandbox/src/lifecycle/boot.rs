@@ -507,9 +507,15 @@ fn launch_options(
     _: &Host,
     mount_home: Option<PathBuf>,
 ) -> Result<ProviderLaunchOptions, SdkRefusal> {
+    let mut environment = Vec::new();
+    if let Ok(route) = std::env::var("LAYERFS_MACOS_ROUTE") {
+        if !route.is_empty() && !route.contains('\0') {
+            environment.push(("LAYERFS_MACOS_ROUTE".to_owned(), route));
+        }
+    }
     Ok(ProviderLaunchOptions::Local {
         command_identity: identity,
-        environment: Vec::new(),
+        environment,
         mount_home,
     })
 }

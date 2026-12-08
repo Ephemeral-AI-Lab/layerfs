@@ -2,13 +2,13 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-How the kernel reaches a mounted Workspace: route-neutral mount ports, then FUSE or a loopback NFSv3 export, with the cache-coherence rules both keep.
+How the kernel reaches a mounted Workspace: route-neutral mount ports for FUSE and loopback NFSv3, plus the macOS native Case-Sensitive APFS (ASIF) CoW route, with the cache-coherence rules each keeps.
 
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
-| Crates | `layerfs-vfs` (the mount ports, `ports/`), `layerfs-fuse`, `layerfs-nfs` |
-| Source | [`layerfs-vfs/src/ports`](../../../../engine/crates/layerfs-vfs/src/ports), [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src), [`layerfs-nfs/src`](../../../../engine/crates/layerfs-nfs/src), [pinned fuser fork](fuse.md#fuser-git-dependency) |
+| Crates | `layerfs-vfs` (the mount ports, `ports/`), `layerfs-fuse`, `layerfs-nfs`, `layerfs-daemon` (`workspace/apfs/`) |
+| Source | [`layerfs-vfs/src/ports`](../../../../engine/crates/layerfs-vfs/src/ports), [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src), [`layerfs-nfs/src`](../../../../engine/crates/layerfs-nfs/src), [`workspace/apfs`](../../../../engine/crates/layerfs-daemon/src/workspace/apfs), [pinned fuser fork](fuse.md#fuser-git-dependency) |
 | Uses | [Workspace](../workspace/README.md), [Overlay](../overlay/README.md) |
 | Used by | [Daemon](../daemon/README.md) |
 | Flows | [A Workspace session](../../flows/workspace.md) |
@@ -48,12 +48,50 @@ One engine mount of a Workspace is served by exactly one route. The daemon
 chooses it, attaches it and tears it down. The route per platform is the
 `kernel` field of [`control/SUPPORT.json`](../../../../control/SUPPORT.json),
 generated from [`support.rs`](../../../../control/crates/layerfs-machine/src/table/support.rs):
-`"nfs"` for the macOS `host` platform only; `"fuse"` for macOS docker,
-apple-container and lima and for Linux `host` and docker; `null` (unsupported)
-for every other row, Windows included
+`"nfs"` for the macOS `host` platform only (served in-kernel via the native
+Case-Sensitive APFS ASIF CoW backend by default, or loopback NFSv3 when
+`LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper overrides are set); `"fuse"`
+for macOS docker, apple-container and lima and for Linux `host` and docker;
+`null` (unsupported) for every other row, Windows included
 ([Control: Machines](../../control/machines/README.md)). A daemon launched for
 host mode on Linux takes `fuse-user` instead: FUSE mounted for an ordinary
 user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
+
+### macOS native APFSX ASIF route (`workspace/apfs/`)
+
+On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
+(`APFSX`) sparse disk-image (`ASIF`) CoW route when `/usr/sbin/diskutil`,
+`/sbin/newfs_apfs`, `/sbin/mount_apfs`, `/sbin/umount`, and `/usr/bin/hdiutil`
+are present and neither `LAYERFS_MACOS_ROUTE=nfs` nor any `LAYERFS_NFS_*`
+helper override is configured:
+
+- **Content-addressed base cache (`<machine>/apfs-cache`, LRU 16 roots):** On
+  first mount of a committed root `ObjectId`, the daemon clones a blank 64 GiB
+  virtual-size `ASIF` `APFSX` template via `clonefile(2)`, materializes the
+  exact `BaseView` tree (regular files, hard links, symlinks, modes, mtimes),
+  and writes a binary `LFSAPFS1` manifest (`image.rs`, `materialize.rs`,
+  `manifest.rs`). Subsequent mounts of the same root across any Sandbox clone
+  the cached base image in O(1) via `clonefile(2)`, preserving exact `st_ino`
+  values (so `.git/index` stays warm).
+- **Direct in-kernel serving:** Each Workspace mounts its cloned `ws-<ns>.asif`
+  directly at the selected mount point (default or explicit `--path`) with
+  `nobrowse,noatime`. Ordinary reads, writes, `stat`, `readdir`, `git`, and
+  application WAL SQLite run directly in the macOS APFS kernel driver without
+  loopback TCP or per-call daemon RPC.
+- **Incremental Overlay sync & Commit (`sync.rs`, `serving.rs`, `service.rs`):**
+  Before `workspace status`, `dirty`, `list_changes`, `list_changed`,
+  `get_storage`, and `commit`, the daemon diffs the mounted APFSX tree against
+  its manifest and streams only changed entries into the Workspace's `Overlay`
+  via `Workspace::prepare_mutation` (`Operation::Create`, `Write`, `Link`,
+  `Mkdir`, `Symlink`, `SetAttributes`, `Unlink`, `Rmdir`). A merged Commit that
+  installs another root reconciles the live APFSX tree before returning; a clean
+  fast-forward Commit whose Workspace detaches unmodified promotes `ws-<ns>.asif`
+  into the base-image cache.
+- **Teardown & crash cleanup:** Normal unmount runs `/sbin/umount` (reversibly
+  returning `Busy` if open descriptors exist) then `hdiutil detach`; forced
+  unmount uses `umount -f` and `hdiutil detach -force`. Crash recovery in
+  `layerfs-sandbox` (`macos/mount_table.rs`) detaches backing disk-image nodes
+  discovered via `hdiutil info` after `umount -f`.
 
 ## What it does
 
@@ -171,7 +209,7 @@ stable media.
 | STATFS / FSSTAT | Fixed declared values (2^30 blocks and files), not capacity | [`inline.rs`](../../../../engine/crates/layerfs-fuse/src/request/inline.rs), [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
 | NFS record and WRITE | `RECORD_LIMIT` 2 MiB per RPC record; `WRITE_LIMIT` 1 MiB per WRITE call | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mutation.rs) |
 | NFS synthetic kernel | 65,536 lookup references (default), 1,024 file and 256 directory descriptors | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
-| Application WAL SQLite database in an NFS Workspace (macOS) | First query fails `SQLITE_CANTOPEN` (14); convert to `journal_mode=DELETE` before import | [NFS](nfs.md) |
+| Application WAL SQLite database in an NFS Workspace (macOS) | Supported natively on the default macOS APFSX route; on the loopback NFS fallback (`LAYERFS_MACOS_ROUTE=nfs`), first query fails `SQLITE_CANTOPEN` (14) — convert to `journal_mode=DELETE` before import | [NFS](nfs.md) |
 | FUSE route outside Linux | `attributes`, `mount`, `request` and `session` build on Linux only | [`lib.rs`](../../../../engine/crates/layerfs-fuse/src/lib.rs) |
 
 ## Demonstration
