@@ -1,7 +1,7 @@
 //! `Service` attach, direct commit, inspection, unmount and forced teardown
 //! for macOS APFSX sparse-raw Workspaces.
 use super::{
-    image::{strip_macos_fseventsd, ApfsCache, DetachOutcome},
+    image::{ApfsCache, DetachOutcome},
     lazy_http::LazyHttpServer,
     manifest::Manifest,
     materialize::{join_rel, materialize_root},
@@ -271,10 +271,7 @@ impl Service {
         };
 
         let known_manifest = prebuilt_manifest.or(cached_manifest);
-        let has_user_fseventsd = known_manifest
-            .as_ref()
-            .is_some_and(|m| m.entries.contains_key(b".fseventsd".as_slice()));
-        if let Err(detail) = cache.mount_volume(&vol_dev, &directory, has_user_fseventsd) {
+        if let Err(detail) = cache.mount_volume(&vol_dev, &directory) {
             let _ = cache.eject_device(&dev_node, true);
             if let Some(ref srv) = lazy_server {
                 srv.stop();
@@ -292,12 +289,7 @@ impl Service {
         let mut manifest = match known_manifest {
             Some(m) => m,
             None => match materialize_root(&base, operation.ports(), &directory) {
-                Ok(m) => {
-                    if !m.entries.contains_key(b".fseventsd".as_slice()) {
-                        strip_macos_fseventsd(&directory);
-                    }
-                    m
-                }
+                Ok(m) => m,
                 Err(detail) => {
                     let _ = cache.detach_image(&directory, &dev_node, true);
                     if let Some(ref srv) = lazy_server {
@@ -349,7 +341,6 @@ impl Service {
             root_id,
             manifest,
             promote_on_clean,
-            !had_whiteouts,
         ));
         Ok(Exported {
             backend: ExportBackend::Apfs(apfs),

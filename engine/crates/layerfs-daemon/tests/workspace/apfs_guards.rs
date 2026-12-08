@@ -1,0 +1,419 @@
+//! Regression guards for macOS APFSX direct scan/commit/refresh correctness (F1–F6).
+
+#[allow(dead_code, clippy::duplicate_mod)]
+#[path = "../support/installed_store.rs"]
+mod installed;
+
+use layerfs_content::file::read_all;
+use layerfs_daemon::application::internals::apfs::{
+    diff_live, is_clean_against_manifest, plan_direct_commit, produce_direct_root,
+    refresh_toggled_entries, scan_live, DirectPlan, LiveScan, Manifest,
+};
+use layerfs_daemon::store::CommitOptions;
+use layerfs_history::WorkspaceId;
+use layerfs_storage::ReservationBlocks;
+use layerfs_store_service::store::open::open_store_observed;
+use layerfs_store_service::store::BindRequest;
+use layerfs_store_service::{Owner, OwnerConfig};
+use layerfs_telemetry::timer::Timing;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions, Permissions};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "layerfs-apfs-guard-{tag}-{}-{}",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn manifest_from_live(root_serial: u64, live: &LiveScan, base: &layerfs_vfs::BaseView) -> Manifest {
+    let mut entries = BTreeMap::new();
+    for (rel, entry) in &live.entries {
+        let mut copy = entry.clone();
+        if let Some(serial) = lookup_serial(base, root_serial, rel) {
+            copy.serial = serial;
+        }
+        entries.insert(rel.clone(), copy);
+    }
+    Manifest {
+        root_serial,
+        root_mode: live.root_mode,
+        root_mtime_sec: live.root_mtime_sec,
+        root_mtime_nsec: live.root_mtime_nsec,
+        entries,
+    }
+}
+
+fn lookup_serial(base: &layerfs_vfs::BaseView, root_serial: u64, rel: &[u8]) -> Option<u64> {
+    let mut dir = root_serial;
+    for part in rel.split(|b| *b == b'/') {
+        let mut after: Option<Vec<u8>> = None;
+        let mut found = None;
+        loop {
+            let page = base
+                .list_after_bytes(dir, after.as_deref(), 256, 65536)
+                .ok()?;
+            if page.entries.is_empty() {
+                break;
+            }
+            if let Some((_, serial)) = page
+                .entries
+                .iter()
+                .find(|(name, _)| name.as_str().as_bytes() == part)
+            {
+                found = Some(*serial);
+                break;
+            }
+            after = page
+                .entries
+                .last()
+                .map(|(n, _)| n.as_str().as_bytes().to_vec());
+        }
+        dir = found?;
+    }
+    Some(dir)
+}
+
+#[test]
+fn f1_concurrent_large_file_write_never_poisons_file_digest() {
+    let fixture = installed::Fixture::built("apfs-f1-race", |src| {
+        fs::write(src.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let bound = opened
+        .store
+        .bind(
+            owner.client(),
+            BindRequest {
+                branch: fixture.branch,
+                workspace: WorkspaceId::from_authority([71; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+
+    let work_dir = fixture.directory.join("work");
+    let scratch = fixture.directory.join("scratch");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(work_dir.join("seed.txt"), b"seed\n").unwrap();
+
+    let op = bound.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let live0 = scan_live(&work_dir).unwrap();
+    let mut manifest = manifest_from_live(base.root().root_inode().serial(), &live0, &base);
+    drop(op);
+
+    let len = 4 * 1024 * 1024;
+    let mut payloads_a = Vec::new();
+    for round in 0..6u8 {
+        let mut a = vec![round.wrapping_add(0x31); len];
+        for (i, byte) in a.iter_mut().enumerate().skip(4096) {
+            *byte = ((i * 131 + round as usize * 17) & 0xff) as u8;
+        }
+        a[..4096].fill(b'A');
+        let mut b = a.clone();
+        b[..4096].fill(b'B');
+
+        let name = format!("big_{round}.bin");
+        let path = work_dir.join(&name);
+        fs::write(&path, &a).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_w = Arc::clone(&stop);
+        let path_w = path.clone();
+        let a_slice = a[..4096].to_vec();
+        let b_slice = b[..4096].to_vec();
+        let writer = std::thread::spawn(move || {
+            let mut file = OpenOptions::new().write(true).open(&path_w).unwrap();
+            let mut flip = false;
+            while !stop_w.load(Ordering::Acquire) {
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(if flip { &a_slice } else { &b_slice })
+                    .unwrap();
+                flip = !flip;
+                std::thread::sleep(Duration::from_micros(150));
+            }
+        });
+
+        let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+        else {
+            panic!("expected changed plan on round {round}");
+        };
+        let next_manifest = plan.next_manifest.clone();
+        let work_c = work_dir.clone();
+        let scratch_c = scratch.clone();
+        bound
+            .commit_direct(
+                &CommitOptions {
+                    message: Some(format!("race-{round}")),
+                    ..Default::default()
+                },
+                true,
+                move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+            )
+            .unwrap();
+        stop.store(true, Ordering::Release);
+        writer.join().unwrap();
+        manifest = next_manifest;
+        payloads_a.push((round, a));
+    }
+
+    for (round, expected_a) in &payloads_a {
+        fs::write(work_dir.join(format!("probe_{round}.bin")), expected_a).unwrap();
+    }
+    let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan for probes");
+    };
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("probes".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+        )
+        .unwrap();
+
+    let op = bound.operation().unwrap();
+    let base2 = op.workspace().base().unwrap();
+    let root2 = base2.root().root_inode().serial();
+    for (round, expected_a) in &payloads_a {
+        let name = format!("probe_{round}.bin");
+        let serial = lookup_serial(&base2, root2, name.as_bytes()).unwrap();
+        let inode = base2.inode(serial).unwrap().value;
+        let mut out = Vec::new();
+        Timing::disabled("apfs.f1.read", |scope| {
+            read_all(
+                op.ports(),
+                inode.content_root,
+                &mut out,
+                scope.child("file"),
+            )
+        })
+        .0
+        .unwrap();
+        assert_eq!(out.len(), expected_a.len(), "{name} length mismatch");
+        assert_eq!(
+            &out[..4096],
+            &expected_a[..4096],
+            "{name} poisoned via file_digest"
+        );
+    }
+
+    drop(op);
+    bound.close().unwrap();
+    owner.stop().unwrap();
+    drop(opened);
+}
+
+#[test]
+fn f2_f5_scan_live_reads_nested_chmod_000_and_644_dirs_with_symlinks_and_restores() {
+    let tmp = TempDir::new("f2-f5");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("d1/d2")).unwrap();
+    fs::write(root.join("d1/d2/f.txt"), b"v1\n").unwrap();
+    symlink("d2/f.txt", root.join("d1/sym")).unwrap();
+    fs::create_dir_all(root.join("p1/p2")).unwrap();
+    fs::write(root.join("p1/p2/g.txt"), b"g1\n").unwrap();
+    symlink("g.txt", root.join("p1/p2/gsym")).unwrap();
+
+    let live0 = scan_live(root).unwrap();
+    let manifest = Manifest {
+        root_serial: 1,
+        root_mode: live0.root_mode,
+        root_mtime_sec: live0.root_mtime_sec,
+        root_mtime_nsec: live0.root_mtime_nsec,
+        entries: live0.entries,
+    };
+
+    fs::write(root.join("d1/d2/f.txt"), b"v2-changed\n").unwrap();
+    fs::write(root.join("p1/p2/g.txt"), b"g2-changed\n").unwrap();
+    fs::set_permissions(root.join("p1/p2"), Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(root.join("p1"), Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(root.join("d1"), Permissions::from_mode(0o000)).unwrap();
+
+    let diff = diff_live(root, &manifest).unwrap();
+    let changed: Vec<&str> = diff.paths.iter().map(|c| c.path.as_str()).collect();
+    assert!(
+        changed.contains(&"/d1/d2/f.txt"),
+        "missed /d1/d2/f.txt: {changed:?}"
+    );
+    assert!(
+        changed.contains(&"/p1/p2/g.txt"),
+        "missed /p1/p2/g.txt: {changed:?}"
+    );
+    assert!(changed.contains(&"/d1"), "missed /d1 mode: {changed:?}");
+    assert!(changed.contains(&"/p1"), "missed /p1 mode: {changed:?}");
+
+    assert_eq!(
+        fs::symlink_metadata(root.join("d1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o000
+    );
+    assert_eq!(
+        fs::symlink_metadata(root.join("p1"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    fs::set_permissions(root.join("d1"), Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(root.join("p1"), Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(root.join("p1/p2"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    fs::set_permissions(root.join("p1/p2"), Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn f3_open_fd_same_size_overwrite_detected_before_close() {
+    let tmp = TempDir::new("f3");
+    let root = tmp.path();
+    let path = root.join("a.txt");
+    fs::write(&path, vec![b'f'; 8192]).unwrap();
+
+    let live0 = scan_live(root).unwrap();
+    let manifest = Manifest {
+        root_serial: 1,
+        root_mode: live0.root_mode,
+        root_mtime_sec: live0.root_mtime_sec,
+        root_mtime_nsec: live0.root_mtime_nsec,
+        entries: live0.entries,
+    };
+
+    let mut held = OpenOptions::new().write(true).open(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(2));
+    held.seek(SeekFrom::Start(0)).unwrap();
+    held.write_all(&[b'Q'; 4096]).unwrap();
+    held.flush().unwrap();
+
+    assert!(
+        !is_clean_against_manifest(root, &manifest).unwrap(),
+        "held-fd same-size overwrite must mark workspace dirty"
+    );
+    let diff = diff_live(root, &manifest).unwrap();
+    assert_eq!(
+        diff.paths
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect::<Vec<_>>(),
+        vec![("/a.txt", "Modified")]
+    );
+    drop(held);
+}
+
+#[test]
+fn f4_refresh_toggled_entries_never_swallows_concurrent_0200_writes() {
+    let tmp = TempDir::new("f4");
+    let root = tmp.path();
+    fs::write(root.join("cw.txt"), b"old\n").unwrap();
+    fs::set_permissions(root.join("cw.txt"), Permissions::from_mode(0o200)).unwrap();
+    fs::write(root.join("secret.txt"), b"sec\n").unwrap();
+    fs::set_permissions(root.join("secret.txt"), Permissions::from_mode(0o000)).unwrap();
+
+    let live0 = scan_live(root).unwrap();
+    let mut next_manifest = Manifest {
+        root_serial: 1,
+        root_mode: live0.root_mode,
+        root_mtime_sec: live0.root_mtime_sec,
+        root_mtime_nsec: live0.root_mtime_nsec,
+        entries: live0.entries,
+    };
+
+    std::thread::sleep(Duration::from_millis(2));
+    fs::write(root.join("cw.txt"), b"NEW-CONTENT\n").unwrap();
+    fs::set_permissions(root.join("secret.txt"), Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(root.join("secret.txt"), Permissions::from_mode(0o000)).unwrap();
+
+    refresh_toggled_entries(root, &[], &[b"secret.txt".to_vec()], &mut next_manifest);
+
+    let diff = diff_live(root, &next_manifest).unwrap();
+    let changed: Vec<&str> = diff.paths.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(changed, vec!["/cw.txt"]);
+    fs::set_permissions(root.join("secret.txt"), Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(root.join("cw.txt"), Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn f6_user_fseventsd_no_log_preserved_and_reported() {
+    let tmp = TempDir::new("f6");
+    let root = tmp.path();
+    let live0 = scan_live(root).unwrap();
+    let manifest = Manifest {
+        root_serial: 1,
+        root_mode: live0.root_mode,
+        root_mtime_sec: live0.root_mtime_sec,
+        root_mtime_nsec: live0.root_mtime_nsec,
+        entries: live0.entries,
+    };
+
+    fs::create_dir(root.join(".fseventsd")).unwrap();
+    fs::write(root.join(".fseventsd/no_log"), b"keep\n").unwrap();
+
+    let diff = diff_live(root, &manifest).unwrap();
+    let items: Vec<(&str, &str)> = diff
+        .paths
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind))
+        .collect();
+    assert_eq!(
+        items,
+        vec![("/.fseventsd", "Added"), ("/.fseventsd/no_log", "Added"),]
+    );
+    assert_eq!(fs::read(root.join(".fseventsd/no_log")).unwrap(), b"keep\n");
+}

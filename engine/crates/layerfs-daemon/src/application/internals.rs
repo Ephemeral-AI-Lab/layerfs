@@ -23,3 +23,14 @@ pub use super::table::Table;
 
 #[doc(hidden)]
 pub use crate::operator::list_changes::changes_of;
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod apfs {
+    pub use crate::workspace::apfs::commit::produce_direct_root;
+    pub use crate::workspace::apfs::inspect::{diff_live, ApfsChange, ApfsDiffSummary};
+    pub use crate::workspace::apfs::manifest::{EntryKind, Manifest, ManifestEntry};
+    pub use crate::workspace::apfs::plan::{plan_direct_commit, ChangePlan, DirectPlan};
+    pub use crate::workspace::apfs::scan::{is_clean_against_manifest, scan_live, LiveScan};
+    pub use crate::workspace::apfs::serving::refresh_toggled_entries;
+}

@@ -797,3 +797,136 @@ fn workspace_changes_pages_every_change_once() {
         ],
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn host_apfsx_preserves_open_fd_pwrite_restricted_dirs_and_user_fseventsd() {
+    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+        return;
+    };
+    let home = home_with_project("apfsx-r1");
+    let _guard = Leftovers(home.clone());
+    ok(
+        &home,
+        "machine.update",
+        &[
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("daemon", t(&daemon)),
+        ],
+    );
+    let ws = home.join("r1-ws");
+    std::fs::create_dir(&ws).unwrap();
+    let mounted = ok(
+        &home,
+        "workspace.mount",
+        &mount(&[
+            ("name", t("r1")),
+            ("host", SdkValue::Bool(true)),
+            ("path", t(&ws.display().to_string())),
+        ]),
+    );
+    assert_eq!(
+        mounted.get_text("workspace"),
+        Some("host:r1"),
+        "{mounted:?}"
+    );
+
+    std::fs::create_dir(ws.join(".fseventsd")).unwrap();
+    std::fs::write(ws.join(".fseventsd/no_log"), b"keep\n").unwrap();
+    std::fs::create_dir_all(ws.join("p1/p2")).unwrap();
+    std::fs::write(ws.join("p1/p2/g.txt"), b"v1\n").unwrap();
+    std::fs::write(ws.join("a.txt"), vec![b'f'; 8192]).unwrap();
+    ok(
+        &home,
+        "workspace.commit",
+        &[("workspace", t("host:r1")), ("message", t("seed"))],
+    );
+
+    std::thread::sleep(Duration::from_millis(5));
+    std::fs::write(ws.join("p1/p2/g.txt"), b"v2-changed\n").unwrap();
+    std::fs::set_permissions(ws.join("p1"), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    use std::io::{Seek, Write};
+    let mut held = std::fs::OpenOptions::new()
+        .write(true)
+        .open(ws.join("a.txt"))
+        .unwrap();
+    held.seek(std::io::SeekFrom::Start(0)).unwrap();
+    held.write_all(&[b'Q'; 4096]).unwrap();
+    held.flush().unwrap();
+
+    let changes = ok(&home, "workspace.changes", &[("workspace", t("host:r1"))]);
+    let SdkValue::List(items) = changes.get("items").unwrap() else {
+        panic!("expected items list: {changes:?}");
+    };
+    let paths: Vec<&str> = items.iter().filter_map(|i| i.get_text("path")).collect();
+    assert!(
+        paths.contains(&"/p1/p2/g.txt"),
+        "missed /p1/p2/g.txt: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"/a.txt"),
+        "missed open-fd overwrite /a.txt: {paths:?}"
+    );
+
+    let committed = ok(
+        &home,
+        "workspace.commit",
+        &[
+            ("workspace", t("host:r1")),
+            ("message", t("open-fd-and-644")),
+        ],
+    );
+    assert_ne!(
+        committed.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{committed:?}"
+    );
+    assert!(committed.get_text("commit").is_some(), "{committed:?}");
+    drop(held);
+
+    let read_a = ok(
+        &home,
+        "file.read",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/a.txt")),
+        ],
+    );
+    assert!(
+        read_a.get_text("text").unwrap().starts_with("QQQQQQ"),
+        "open-fd overwrite missing from commit"
+    );
+    let read_g = ok(
+        &home,
+        "file.read",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/p1/p2/g.txt")),
+        ],
+    );
+    assert_eq!(read_g.get_text("text"), Some("v2-changed\n"));
+    let read_fse = ok(
+        &home,
+        "file.read",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("dev")),
+            ("path", t("/.fseventsd/no_log")),
+        ],
+    );
+    assert_eq!(read_fse.get_text("text"), Some("keep\n"));
+
+    let _ = std::fs::set_permissions(ws.join("p1"), std::fs::Permissions::from_mode(0o755));
+    ok(
+        &home,
+        "workspace.unmount",
+        &[
+            ("workspace", t("host:r1")),
+            ("discard", SdkValue::Bool(true)),
+        ],
+    );
+}

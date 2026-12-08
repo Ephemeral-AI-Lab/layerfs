@@ -37,7 +37,7 @@ static NEXT_ORD: AtomicU64 = AtomicU64::new(1);
 
 /// Runs inside `BoundWorkspace::commit_direct`'s single producer thread to
 /// construct all new/changed objects and produce the new `FilesystemRootId`.
-pub(crate) fn produce_direct_root(
+pub fn produce_direct_root(
     work_dir: &Path,
     scratch_root: &Path,
     plan: &ChangePlan,
@@ -79,6 +79,18 @@ pub(crate) fn produce_direct_root(
     };
 
     let mut restored_dirs: Vec<(PathBuf, SavedMeta)> = Vec::new();
+    if let Ok(root_meta) = fs::symlink_metadata(work_dir) {
+        let orig_mode = root_meta.mode() & 0o1777;
+        if orig_mode & 0o100 == 0 {
+            let saved = (
+                orig_mode,
+                root_meta.mtime(),
+                u32::try_from(root_meta.mtime_nsec()).unwrap_or(0),
+            );
+            let _ = fs::set_permissions(work_dir, Permissions::from_mode(orig_mode | 0o500));
+            restored_dirs.push((work_dir.to_path_buf(), saved));
+        }
+    }
     for dir_rel in &plan.temp_dirs {
         let dir_path = join_os_path(work_dir, dir_rel);
         if let Ok(meta) = fs::symlink_metadata(&dir_path) {
@@ -487,24 +499,32 @@ fn construct_large_file(
 
         file.seek(SeekFrom::Start(0))
             .map_err(|_| content_err(ContentError::Io))?;
+        let mut reader = HashingReader {
+            inner: BufReader::with_capacity(HASH_BUF_BYTES, &mut file),
+            hasher: blake3::Hasher::new(),
+            len: 0,
+        };
         let built = Timing::disabled("apfs.commit.large", |scope| {
             construct_stream(
                 ctx.policy,
                 ctx.capacities,
-                BufReader::with_capacity(HASH_BUF_BYTES, &mut file),
+                &mut reader,
                 consumer,
                 scope.child("file"),
             )
         })
         .0
         .map_err(content_err)?;
-        pending_digests.push(FileDigestRow {
-            root: built.root.to_bytes(),
-            length: built.logical_len,
-            digest,
-        });
-        if pending_digests.len() >= FILE_DIGEST_WINDOW {
-            flush_digests(ctx, pending_digests)?;
+        let digest2 = *reader.hasher.finalize().as_bytes();
+        if built.logical_len == reader.len {
+            pending_digests.push(FileDigestRow {
+                root: built.root.to_bytes(),
+                length: built.logical_len,
+                digest: digest2,
+            });
+            if pending_digests.len() >= FILE_DIGEST_WINDOW {
+                flush_digests(ctx, pending_digests)?;
+            }
         }
         Ok(built.root)
     })();
@@ -527,6 +547,23 @@ fn flush_digests(
         pending.clear();
     }
     Ok(())
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    len: u64,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.len += n as u64;
+        }
+        Ok(n)
+    }
 }
 
 fn patch_metadata(

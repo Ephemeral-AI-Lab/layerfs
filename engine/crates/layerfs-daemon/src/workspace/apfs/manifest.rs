@@ -12,7 +12,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"LFSAPFS1";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum EntryKind {
+pub enum EntryKind {
     File = 1,
     Dir = 2,
     Symlink = 3,
@@ -33,17 +33,17 @@ impl EntryKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ManifestEntry {
-    pub(crate) serial: u64,
-    pub(crate) kind: EntryKind,
-    pub(crate) mode: u32,
-    pub(crate) size: u64,
-    pub(crate) mtime_sec: i64,
-    pub(crate) mtime_nsec: u32,
-    pub(crate) ctime_sec: i64,
-    pub(crate) ctime_nsec: u32,
-    pub(crate) apfs_ino: u64,
-    pub(crate) link_target: Option<Vec<u8>>,
+pub struct ManifestEntry {
+    pub serial: u64,
+    pub kind: EntryKind,
+    pub mode: u32,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: u32,
+    pub ctime_sec: i64,
+    pub ctime_nsec: u32,
+    pub apfs_ino: u64,
+    pub link_target: Option<Vec<u8>>,
 }
 
 impl ManifestEntry {
@@ -129,38 +129,15 @@ impl ManifestEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Manifest {
-    pub(crate) root_serial: u64,
-    pub(crate) root_mode: u32,
-    pub(crate) root_mtime_sec: i64,
-    pub(crate) root_mtime_nsec: u32,
-    pub(crate) entries: BTreeMap<Vec<u8>, ManifestEntry>,
+pub struct Manifest {
+    pub root_serial: u64,
+    pub root_mode: u32,
+    pub root_mtime_sec: i64,
+    pub root_mtime_nsec: u32,
+    pub entries: BTreeMap<Vec<u8>, ManifestEntry>,
 }
 
 impl Manifest {
-    /// Highest `(ctime_sec, ctime_nsec)` across all entries in this manifest.
-    pub(crate) fn max_ctime(&self) -> (i64, u32) {
-        let mut best = (0i64, 0u32);
-        for entry in self.entries.values() {
-            let ts = (entry.ctime_sec, entry.ctime_nsec);
-            if ts > best {
-                best = ts;
-            }
-        }
-        best
-    }
-
-    /// True if two or more manifest file entries share the same `apfs_ino`.
-    pub(crate) fn has_hardlinks(&self) -> bool {
-        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
-        for entry in self.entries.values() {
-            if entry.kind == EntryKind::File && !seen.insert(entry.apfs_ino) {
-                return true;
-            }
-        }
-        false
-    }
-
     pub(crate) fn write_file(&self, path: &Path) -> io::Result<()> {
         let mut buf = Vec::with_capacity(64 + self.entries.len() * 80);
         buf.extend_from_slice(MAGIC);

@@ -1,37 +1,34 @@
 //! Live state and control hooks for a mounted macOS APFSX sparse-raw Workspace.
 use super::{
     commit::produce_direct_root,
-    image::{strip_macos_fseventsd, ApfsCache, DetachOutcome},
+    image::{ApfsCache, DetachOutcome},
     inspect::{
         build_dirty_report, diff_live, has_conflict_markers, ApfsDiffSummary, OverlayDirtyContext,
     },
     lazy_http::LazyHttpServer,
-    manifest::{EntryKind, Manifest, ManifestEntry},
+    manifest::{EntryKind, Manifest},
     materialize::reset_to_installed,
     plan::{join_os_path, plan_direct_commit, DirectPlan},
     scan::is_clean_against_manifest,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
-use layerfs_os::process::{volume_mod_stamp, VolModStamp};
 use layerfs_protocol::daemon::{DirtyReport, MountWork, WorkspaceToken};
 use std::{
+    collections::HashSet,
     fmt, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 struct ApfsState {
     manifest: Manifest,
     base_root: ObjectId,
     clean_commit_root: Option<ObjectId>,
-    clean_vol: Option<VolModStamp>,
-    search_since: Option<(i64, u32)>,
-    commit_pre_vol: Option<VolModStamp>,
 }
 
 /// One mounted macOS APFSX Workspace owned by `Exported`.
@@ -56,14 +53,7 @@ impl ApfsExport {
         base_root: ObjectId,
         manifest: Manifest,
         promote_on_clean: Option<ObjectId>,
-        capture_clean_vol: bool,
     ) -> Self {
-        let clean_vol = if capture_clean_vol {
-            volume_mod_stamp(&mount_point).ok()
-        } else {
-            None
-        };
-        let search_since = compute_search_since(&manifest);
         Self {
             dev_node,
             mount_point,
@@ -74,19 +64,9 @@ impl ApfsExport {
                 manifest,
                 base_root,
                 clean_commit_root: promote_on_clean,
-                clean_vol,
-                search_since,
-                commit_pre_vol: None,
             }),
             syncs: AtomicU64::new(0),
         }
-    }
-
-    fn is_vol_clean(&self, state: &ApfsState) -> bool {
-        let Some(expected) = state.clean_vol else {
-            return false;
-        };
-        volume_mod_stamp(&self.mount_point).ok() == Some(expected)
     }
 
     pub(crate) fn work(&self) -> MountWork {
@@ -110,22 +90,11 @@ impl ApfsExport {
     /// Scans `mount_point` against `Manifest` and prepares a direct-commit
     /// plan while holding no overlay write locks.
     pub(crate) fn prepare_commit(&self, workspace: &BoundWorkspace) -> Result<DirectPlan, String> {
-        let mut state = self
+        let state = self
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        if self.is_vol_clean(&state) {
-            self.syncs.fetch_add(1, Ordering::Relaxed);
-            return Ok(DirectPlan::Unchanged);
-        }
-        let pre_vol = volume_mod_stamp(&self.mount_point).ok();
-        let plan = plan_direct_commit(
-            &self.mount_point,
-            &state.manifest,
-            state.search_since,
-            workspace,
-        )?;
-        state.commit_pre_vol = pre_vol;
+        let plan = plan_direct_commit(&self.mount_point, &state.manifest, workspace)?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
@@ -152,6 +121,7 @@ impl ApfsExport {
             DirectPlan::Changed(change_plan) => {
                 let mut next_manifest = change_plan.next_manifest.clone();
                 let temp_dirs = change_plan.temp_dirs.clone();
+                let toggled_files = change_plan.toggled_files.clone();
                 let scratch_root = self
                     .image_path
                     .parent()
@@ -161,28 +131,17 @@ impl ApfsExport {
                     produce_direct_root(&work_dir, &scratch_root, &change_plan, ctx, consumer)
                 })?;
 
-                // If fast-forward published, advance Manifest in place (refreshing
-                // ctimes on any `chmod 000` files/dirs whose perms were briefly toggled).
                 if res.replaced.is_none() {
                     if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
                         res.history
                     {
-                        let toggled = refresh_toggled_entries(
+                        refresh_toggled_entries(
                             &self.mount_point,
                             &temp_dirs,
+                            &toggled_files,
                             &mut next_manifest,
                         );
-                        let post_vol = volume_mod_stamp(&self.mount_point).ok();
-                        let search_since = compute_search_since(&next_manifest);
                         if let Ok(mut state) = self.state.lock() {
-                            let pre_vol = state.commit_pre_vol.take();
-                            state.clean_vol =
-                                if !toggled && post_vol.is_some() && post_vol == pre_vol {
-                                    post_vol
-                                } else {
-                                    None
-                                };
-                            state.search_since = search_since;
                             state.manifest = next_manifest;
                             state.base_root = record.root;
                             state.clean_commit_root = if self.lazy_server.is_none() {
@@ -205,10 +164,7 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        if self.is_vol_clean(&state) {
-            return Ok(ApfsDiffSummary::empty());
-        }
-        diff_live(&self.mount_point, &state.manifest, state.search_since)
+        diff_live(&self.mount_point, &state.manifest)
     }
 
     /// Builds a `DirtyReport` directly from APFSX state without overlay staging.
@@ -222,15 +178,7 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        let vol_clean = self.is_vol_clean(&state);
-        build_dirty_report(
-            token,
-            &self.mount_point,
-            &state.manifest,
-            state.search_since,
-            vol_clean,
-            overlay,
-        )
+        build_dirty_report(token, &self.mount_point, &state.manifest, overlay)
     }
 
     pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
@@ -256,11 +204,6 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
-        if !manifest.entries.contains_key(b".fseventsd".as_slice()) {
-            strip_macos_fseventsd(&self.mount_point);
-        }
-        state.clean_vol = volume_mod_stamp(&self.mount_point).ok();
-        state.search_since = compute_search_since(&manifest);
         state.manifest = manifest;
         state.base_root = installed;
         state.clean_commit_root = if self.lazy_server.is_none() {
@@ -273,8 +216,6 @@ impl ApfsExport {
 
     /// Checks right before a detach whether this image represents an uncached
     /// clean committed/cold root that should be promoted into `apfs-cache`.
-    /// Skips promotion for lazy HTTP+Shadow mounts and skips the tree scan
-    /// completely (`0.015 ms`) when `volstat` matches the clean stamp.
     pub(crate) fn prepare_promote_before_detach(&self) -> Option<(ObjectId, Manifest)> {
         if self.lazy_server.is_some() {
             return None;
@@ -284,9 +225,7 @@ impl ApfsExport {
         if self.cache.has_cached_root(root) {
             return None;
         }
-        if self.is_vol_clean(&state)
-            || is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false)
-        {
+        if is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false) {
             Some((root, state.manifest.clone()))
         } else {
             None
@@ -323,48 +262,75 @@ impl ApfsExport {
     }
 }
 
-fn compute_search_since(manifest: &Manifest) -> Option<(i64, u32)> {
-    let max_c = manifest.max_ctime();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let now_ts = (now.as_secs() as i64, now.subsec_nanos());
-    if now_ts <= max_c {
-        return None;
-    }
-    let next = if max_c.1 >= 999_999_999 {
-        (max_c.0.saturating_add(1), 0)
-    } else {
-        (max_c.0, max_c.1 + 1)
-    };
-    Some(next)
-}
-
-fn refresh_toggled_entries(
+/// Refreshes `ctime` only on entries whose permissions commit actually toggled,
+/// and only while live `(ino, mode, size, mtime)` still match the committed plan
+/// so concurrent writes to unreadable files are never swallowed.
+pub fn refresh_toggled_entries(
     work_dir: &Path,
     temp_dirs: &[Vec<u8>],
+    toggled_files: &[Vec<u8>],
     manifest: &mut Manifest,
-) -> bool {
-    let mut toggled = false;
+) {
     for rel in temp_dirs {
         if let Some(entry) = manifest.entries.get_mut(rel) {
             if entry.kind == EntryKind::Dir && entry.mode & 0o100 == 0 {
-                toggled = true;
                 let full = join_os_path(work_dir, rel);
                 if let Ok(meta) = fs::symlink_metadata(&full) {
-                    *entry = ManifestEntry::from_meta(entry.serial, EntryKind::Dir, &meta, None);
+                    if meta.is_dir()
+                        && meta.ino() == entry.apfs_ino
+                        && (meta.mode() & 0o1777) == entry.mode
+                    {
+                        entry.ctime_sec = meta.ctime();
+                        entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+                    }
                 }
             }
         }
     }
-    for (rel, entry) in manifest.entries.iter_mut() {
-        if entry.kind == EntryKind::File && entry.mode & 0o400 == 0 {
-            toggled = true;
-            let full = join_os_path(work_dir, rel);
-            if let Ok(meta) = fs::symlink_metadata(&full) {
-                *entry = ManifestEntry::from_meta(entry.serial, EntryKind::File, &meta, None);
+
+    let mut refreshed_inos: HashSet<u64> = HashSet::new();
+    for rel in toggled_files {
+        let Some(entry) = manifest.entries.get_mut(rel) else {
+            continue;
+        };
+        if entry.kind != EntryKind::File || entry.mode & 0o400 != 0 {
+            continue;
+        }
+        let full = join_os_path(work_dir, rel);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.is_file()
+            && meta.ino() == entry.apfs_ino
+            && (meta.mode() & 0o777) == entry.mode
+            && meta.size() == entry.size
+            && meta.mtime() == entry.mtime_sec
+            && u32::try_from(meta.mtime_nsec()).unwrap_or(0) == entry.mtime_nsec
+        {
+            entry.ctime_sec = meta.ctime();
+            entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+            refreshed_inos.insert(entry.apfs_ino);
+        }
+    }
+    if !refreshed_inos.is_empty() {
+        for (rel, entry) in manifest.entries.iter_mut() {
+            if entry.kind == EntryKind::File && refreshed_inos.contains(&entry.apfs_ino) {
+                let full = join_os_path(work_dir, rel);
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    if meta.is_file()
+                        && meta.ino() == entry.apfs_ino
+                        && (meta.mode() & 0o777) == entry.mode
+                        && meta.size() == entry.size
+                        && meta.mtime() == entry.mtime_sec
+                        && u32::try_from(meta.mtime_nsec()).unwrap_or(0) == entry.mtime_nsec
+                    {
+                        entry.ctime_sec = meta.ctime();
+                        entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+                    }
+                }
             }
         }
     }
-    toggled
 }
 
 impl fmt::Debug for ApfsExport {

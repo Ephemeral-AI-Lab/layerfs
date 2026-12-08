@@ -101,18 +101,22 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   - Names outside the NFD-invariant UTF-8 / 62 GiB synthetic subset (such as
     NFD-decomposing precomposed Unicode or negative mtimes) fall back cleanly
     to pipelined batched POSIX extraction (`materialize.rs`).
-- **`volstat` + `searchfs(2)` incremental diffing & direct Commit (`scan.rs`,
+- **Parallel live `getattrlistbulk(2)` diffing & direct Commit (`scan.rs`,
   `plan.rs`, `commit.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**
-  `ApfsExport` records the nanosecond volume modification stamp
-  (`getattrlist(2)` `ATTR_CMN_MODTIME | ATTR_VOL_INFO | ATTR_VOL_FILECOUNT |
-  ATTR_VOL_DIRCOUNT`, ~15 µs) and `st_ctime` watermark whenever the mounted
-  tree matches its manifest. Clean `status`, clean `unmount` dirty checks,
-  UpToDate `commit`, and cache-promotion checks verify `volstat` in ~15 µs with
-  zero directory traversal. When dirty, `searchfs(2)` (`ATTR_CMN_CHGTIME`)
-  scans only modified inodes/directories in-kernel (`13–38 ms` on 9,000 inodes)
-  and builds an O(changed) `DirectPlan` / `ApfsDiffSummary`, falling back
-  cleanly to work-stealing parallel `getattrlistbulk(2)` (`scan_live`) on
-  directory creation/removal, hardlinks, overflow, or backward clock jumps.
+  Every `status`, `dirty`, clean-promotion, and `commit` inspection scans live
+  kernel vnodes via work-stealing parallel `getattrlistbulk(2)` (`scan_live`,
+  up to 8 threads reusing 64 KiB scratch buffers) rather than `volstat` or
+  `searchfs(2)`, ensuring same-size in-place writes on open file descriptors
+  and edits under restricted ancestor directories (`chmod 000` / `chmod 644`)
+  are always captured, and temporarily elevating restricted directories
+  (`orig | 0o500`) until all descendants finish before restoring original modes
+  and `mtime`s deepest-first. User-created `/.fseventsd` trees are left intact
+  and tracked as normal entries.
+  Large-file `file_digest` recording (`construct_large_file`) wraps the Pass-2
+  stream fed into `construct_stream` with a live BLAKE3 `HashingReader` so
+  concurrent modifications never pair a stale Pass-1 digest with new chunks,
+  and `refresh_toggled_entries` refreshes `ctime` only on entries toggled by
+  that commit whose live `(ino, mode, size, mtime)` still match the plan.
   Commit runs directly through `BoundWorkspace::commit_direct` (single
   construction producer thread, bounded `pipeline` queue, `Staging` cache,
   `FileBacking` ordering spill, BLAKE3 whole-file reuse, fused publication,

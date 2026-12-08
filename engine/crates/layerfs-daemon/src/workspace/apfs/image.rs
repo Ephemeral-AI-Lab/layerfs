@@ -420,12 +420,7 @@ impl ApfsCache {
     /// permanently skips the volume (zero `.fseventsd` pollution), then
     /// immediately calls `mount_apfs -o update,...` to clear `MNT_UNION` and
     /// restore 1.00x non-union APFS metadata performance.
-    pub(crate) fn mount_volume(
-        &self,
-        vol_dev: &str,
-        mount_point: &Path,
-        has_user_fseventsd: bool,
-    ) -> Result<(), String> {
+    pub(crate) fn mount_volume(&self, vol_dev: &str, mount_point: &Path) -> Result<(), String> {
         let mnt_str = path_str(mount_point)?;
         let empty_dir = fs::read_dir(mount_point).is_ok_and(|mut rd| rd.next().is_none());
         if empty_dir {
@@ -447,9 +442,6 @@ impl ApfsCache {
                 &["-o", "nobrowse,noatime,noowners", vol_dev, mnt_str],
                 self.helper_wait,
             )?;
-        }
-        if !has_user_fseventsd {
-            strip_macos_fseventsd(mount_point);
         }
         Ok(())
     }
@@ -680,43 +672,6 @@ fn eject_images_under(dir: &Path, limit: Duration) {
                 }
             }
         }
-    }
-}
-
-/// True when `path` is a macOS `fseventsd`-injected `.fseventsd` directory
-/// containing only `fseventsd` metadata files (never user files).
-pub(crate) fn is_macos_fseventsd_dir(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if !meta.is_dir() {
-        return false;
-    }
-    let Ok(rd) = fs::read_dir(path) else {
-        return false;
-    };
-    for entry in rd {
-        let Ok(entry) = entry else { return false };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return false;
-        };
-        let is_fse_file = name == "fseventsd-uuid"
-            || name == "no_log"
-            || (name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !is_fse_file {
-            return false;
-        }
-    }
-    true
-}
-
-/// Removes the `.fseventsd` directory macOS `fseventsd` creates once on volume
-/// mount; once removed, `fseventsd` never recreates it for that mount.
-pub(crate) fn strip_macos_fseventsd(mount_point: &Path) {
-    let fsev = mount_point.join(".fseventsd");
-    if is_macos_fseventsd_dir(&fsev) {
-        let _ = fs::remove_dir_all(&fsev);
     }
 }
 

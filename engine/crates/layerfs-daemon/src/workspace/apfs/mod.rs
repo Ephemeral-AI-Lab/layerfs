@@ -4,9 +4,8 @@
 //! synthesized APFSX images over local `.raw` or loopback HTTP/1.1 + `.shadow`)
 //! via in-process `DiskImages2.framework` and `mount_apfs` (`union -> update`),
 //! serves all filesystem calls in-kernel at native APFS speed, performs
-//! `volstat` + `searchfs(2)` incremental Commit construction and inspection
-//! without staging payloads through `overlay.sqlite`, and tears down via
-//! `unmount(2)` + `DKIOCEJECT`.
+//! `getattrlistbulk(2)` live Commit construction and inspection without staging
+//! payloads through `overlay.sqlite`, and tears down via `unmount(2)` + `DKIOCEJECT`.
 pub(crate) mod commit;
 pub(crate) mod image;
 pub(crate) mod inspect;

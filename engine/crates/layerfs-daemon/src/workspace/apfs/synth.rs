@@ -105,8 +105,8 @@ pub(crate) fn synthesize_root(
         return Ok(SynthOutcome::Fallback);
     }
 
-    // Stamp `st_ctime` 2 seconds in the past so any post-mount mutation
-    // strictly exceeds `searchfs(2)` cutoff without false positives.
+    // Deterministic pre-mount ctime keeps APFSX stat fingerprints consistent
+    // and preserves `.git/index` stat caches across cold synthesized mounts.
     let now_dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();

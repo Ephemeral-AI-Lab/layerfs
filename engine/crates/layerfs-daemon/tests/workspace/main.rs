@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod apfs_guards;
 mod control_root;
 mod databases;
 mod doctor_registry;
