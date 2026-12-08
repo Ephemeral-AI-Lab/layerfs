@@ -522,9 +522,8 @@ impl Service {
             }
         };
         #[cfg(target_os = "macos")]
-        if let ExportBackend::Apfs(apfs) = backend {
-            apfs.sync_to_overlay(&workspace)
-                .map_err(|detail| kernel_failure(ControlCode::Failed, "commit:flush", detail))?;
+        if let ExportBackend::Apfs(_) = backend {
+            let _ = workspace;
             return Ok(());
         }
         let _ = workspace;

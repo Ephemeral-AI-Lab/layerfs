@@ -126,7 +126,7 @@ impl BoundWorkspace {
                 || None,
                 || (),
                 &CommitOptions::default(),
-                CommitVia::Workspace,
+                (CommitVia::Workspace, false),
                 timing,
             )
         });
@@ -175,7 +175,7 @@ impl BoundWorkspace {
         staged: impl Fn() -> Option<Arc<ConstructedObjects>>,
         published: impl FnOnce(),
         options: &CommitOptions,
-        via: CommitVia,
+        (via, has_external_changes): (CommitVia, bool),
         timing: &TimingScope<'_, Active>,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let force = options.force;
@@ -202,7 +202,8 @@ impl BoundWorkspace {
                 self.job(|job_client: &crate::OwnerClient, job_route| job_client.state(job_route))
                     .map_err(CommitError::Owner)
             })?;
-            if state.dirty_inodes == 0
+            if !has_external_changes
+                && state.dirty_inodes == 0
                 && state.dirty_directory_entries == 0
                 && state.captured.is_none()
                 && state.consolidating.is_none()

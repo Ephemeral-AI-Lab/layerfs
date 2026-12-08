@@ -82,3 +82,80 @@ fn the_boot_id_is_the_sysctl_tools_boot_session_uuid() {
         u128::from_str_radix(&hex, 16).unwrap()
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn read_dir_bulk_matches_lstat_fields() {
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::{symlink, MetadataExt, PermissionsExt},
+    };
+    let dir = std::env::temp_dir().join(format!("layerfs-bulk-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    fs::write(&file, b"hello world").unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+    let zero = dir.join("zero.txt");
+    fs::write(&zero, b"x").unwrap();
+    fs::set_permissions(&zero, Permissions::from_mode(0o000)).unwrap();
+    let sub = dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::set_permissions(&sub, Permissions::from_mode(0o1755)).unwrap();
+    let link = dir.join("ln");
+    symlink("a.txt", &link).unwrap();
+
+    let bulk = process::read_dir_bulk(&dir).unwrap();
+    assert_eq!(bulk.len(), 4);
+    for entry in &bulk {
+        let name = std::str::from_utf8(&entry.name).unwrap();
+        let meta = fs::symlink_metadata(dir.join(name)).unwrap();
+        assert_eq!(entry.ino, meta.ino(), "ino mismatch for {name}");
+        assert_eq!(
+            entry.mtime_sec,
+            meta.mtime(),
+            "mtime_sec mismatch for {name}"
+        );
+        assert_eq!(
+            entry.mtime_nsec,
+            meta.mtime_nsec() as u32,
+            "mtime_nsec mismatch for {name}"
+        );
+        assert_eq!(
+            entry.ctime_sec,
+            meta.ctime(),
+            "ctime_sec mismatch for {name}"
+        );
+        assert_eq!(
+            entry.ctime_nsec,
+            meta.ctime_nsec() as u32,
+            "ctime_nsec mismatch for {name}"
+        );
+        assert_eq!(
+            entry.mode & 0o1777,
+            meta.mode() & 0o1777,
+            "mode mismatch for {name}: bulk={:#o} lstat={:#o}",
+            entry.mode,
+            meta.mode()
+        );
+        if meta.is_file() {
+            assert_eq!(entry.kind, process::BulkEntryKind::File);
+            assert_eq!(entry.size, meta.size());
+        } else if meta.is_dir() {
+            assert_eq!(entry.kind, process::BulkEntryKind::Dir);
+        } else if meta.file_type().is_symlink() {
+            assert_eq!(entry.kind, process::BulkEntryKind::Symlink);
+        }
+    }
+    fs::set_permissions(&zero, Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&sub, Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mount_table_fast_lists_root_and_dev() {
+    let text = process::mount_table().unwrap();
+    assert!(text.contains(" on / (apfs)"), "table: {text}");
+    assert!(text.contains(" on /dev (devfs)"), "table: {text}");
+}

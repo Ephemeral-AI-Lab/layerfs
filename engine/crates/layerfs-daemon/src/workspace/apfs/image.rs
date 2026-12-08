@@ -1,27 +1,30 @@
-//! ASIF Case-Sensitive APFS (`APFSX`) base image cache and attach/detach
-//! lifecycle for macOS native Workspaces.
-use super::{manifest::Manifest, materialize::materialize_root};
+//! Sparse raw Case-Sensitive APFS (`APFSX`, `CRawDiskImage`) base image cache
+//! and fast attach/mount/unmount/eject lifecycle for macOS native Workspaces.
+use super::manifest::Manifest;
 use layerfs_content::ObjectId;
-use layerfs_vfs::BaseView;
 use nix::fcntl::{Flock, FlockArg};
+use nix::libc;
 use std::{
+    fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
 
-const DISKUTIL: &str = "/usr/sbin/diskutil";
 const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 const MOUNT_APFS: &str = "/sbin/mount_apfs";
-const UMOUNT: &str = "/sbin/umount";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const ROUTE_ENV: &str = "LAYERFS_MACOS_ROUTE";
-const VIRTUAL_SIZE: &str = "64g";
+/// Sparse virtual capacity of each APFSX image (~4 MiB physical when empty).
+const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
-/// macOS `EBUSY` exit code returned by `hdiutil detach` on an in-use volume.
 const EBUSY_EXIT: i32 = 16;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
@@ -39,11 +42,82 @@ struct CmdOut {
     text: String,
 }
 
+struct ReaperInner {
+    tx: Option<mpsc::Sender<PathBuf>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct FileReaper {
+    inner: Mutex<ReaperInner>,
+}
+
+impl FileReaper {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(ReaperInner {
+                tx: None,
+                handle: None,
+            }),
+        }
+    }
+
+    fn unlink(&self, path: PathBuf) {
+        let Ok(mut guard) = self.inner.lock() else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        if guard.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            match std::thread::Builder::new()
+                .name("layerfs-apfs-reaper".into())
+                .spawn(move || {
+                    while let Ok(p) = rx.recv() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }) {
+                Ok(handle) => {
+                    guard.tx = Some(tx);
+                    guard.handle = Some(handle);
+                }
+                Err(_) => {
+                    drop(guard);
+                    let _ = fs::remove_file(&path);
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &guard.tx {
+            if tx.send(path.clone()).is_err() {
+                drop(guard);
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+impl Drop for FileReaper {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.tx.take();
+            if let Some(handle) = guard.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for FileReaper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileReaper")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ApfsCache {
     cache_root: PathBuf,
     work_root: PathBuf,
     helper_wait: Duration,
+    reaper: Arc<FileReaper>,
 }
 
 impl ApfsCache {
@@ -52,29 +126,39 @@ impl ApfsCache {
             cache_root,
             work_root,
             helper_wait,
+            reaper: Arc::new(FileReaper::new()),
         }
     }
 
-    /// True when the macOS ASIF APFSX toolchain is present and not disabled
-    /// via `LAYERFS_MACOS_ROUTE=nfs`.
+    /// Queues an already-detached per-Workspace sparse raw image for deletion
+    /// off the unmount reply path; joined cleanly on `ApfsCache::drop`.
+    pub(crate) fn unlink_async(&self, path: PathBuf) {
+        self.reaper.unlink(path);
+    }
+
+    /// True when the macOS APFSX toolchain is present and not disabled via
+    /// `LAYERFS_MACOS_ROUTE=nfs`.
     pub(crate) fn available() -> bool {
         if std::env::var(ROUTE_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("nfs")) {
             return false;
         }
-        Path::new(DISKUTIL).is_file()
-            && Path::new(NEWFS_APFS).is_file()
+        Path::new(NEWFS_APFS).is_file()
             && Path::new(MOUNT_APFS).is_file()
-            && Path::new(UMOUNT).is_file()
             && Path::new(HDIUTIL).is_file()
     }
 
     pub(crate) fn workspace_image_path(&self, namespace: i64) -> PathBuf {
-        self.work_root.join(format!("ws-{namespace}.asif"))
+        self.work_root.join(format!("ws-{namespace}.raw"))
     }
 
-    /// Reclaims stale per-daemon workspace ASIF images left by a previous
-    /// crashed daemon of this exact directory.
+    /// Reclaims stale per-daemon workspace images left by a previous crashed
+    /// daemon of this exact directory, ejecting any attached disk devices
+    /// before removing backing files.
     pub(crate) fn reclaim_work(&self) -> Vec<String> {
+        if !self.work_root.exists() {
+            return Vec::new();
+        }
+        eject_images_under(&self.work_root, self.helper_wait);
         match fs::remove_dir_all(&self.work_root) {
             Ok(()) => vec![format!(
                 "removed apfs leftovers under {}",
@@ -96,9 +180,26 @@ impl ApfsCache {
         let hex = hex_id(root_id);
         let dir = self.roots_dir();
         (
-            dir.join(format!("{hex}.asif")),
+            dir.join(format!("{hex}.raw")),
             dir.join(format!("{hex}.manifest")),
         )
+    }
+
+    /// Fast lock-free check whether `root_id` already has a cached base image.
+    pub(crate) fn has_cached_root(&self, root_id: ObjectId) -> bool {
+        let (img, man) = self.root_paths(root_id);
+        img.is_file() && man.is_file()
+    }
+
+    /// Returns `(image_path, manifest_path)` if `root_id` is already cached.
+    pub(crate) fn cached_base_paths(&self, root_id: ObjectId) -> Option<(PathBuf, PathBuf)> {
+        let (img, man) = self.root_paths(root_id);
+        if img.is_file() && man.is_file() {
+            touch_lru(&man);
+            Some((img, man))
+        } else {
+            None
+        }
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
@@ -112,10 +213,12 @@ impl ApfsCache {
         Ok(())
     }
 
-    fn ensure_template(&self) -> Result<PathBuf, String> {
+    /// Ensures the blank formatted Case-Sensitive APFS sparse raw template
+    /// exists once per machine cache (~4 MiB on disk).
+    pub(crate) fn ensure_template(&self) -> Result<PathBuf, String> {
         self.ensure_dirs()
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join("template.asif");
+        let template = self.cache_root.join("template.raw");
         if template.is_file() {
             return Ok(template);
         }
@@ -126,36 +229,36 @@ impl ApfsCache {
         }
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_img = self.cache_root.join(format!("template-{pid}-{seq}.asif"));
+        let tmp_img = self.cache_root.join(format!("template-{pid}-{seq}.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
-            run_checked(
-                DISKUTIL,
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_img)
+                .map_err(|e| format!("create template raw: {e}"))?;
+            file.set_len(VIRTUAL_BYTES)
+                .map_err(|e| format!("size template raw: {e}"))?;
+            drop(file);
+            let out = run_checked(
+                HDIUTIL,
                 &[
-                    "image",
-                    "create",
-                    "blank",
-                    "--format",
-                    "ASIF",
-                    "--size",
-                    VIRTUAL_SIZE,
-                    "--fs",
-                    "None",
+                    "attach",
+                    "-imagekey",
+                    "diskimage-class=CRawDiskImage",
+                    "-nomount",
+                    "-noverify",
+                    "-noautofsck",
                     path_str(&tmp_img)?,
                 ],
                 self.helper_wait,
             )?;
-            let out = run_checked(
-                DISKUTIL,
-                &["image", "attach", "--noMount", path_str(&tmp_img)?],
-                self.helper_wait,
-            )?;
             let dev = parse_disk_dev(&out)?;
             let fmt_res = run_checked(NEWFS_APFS, &["-e", "-v", "LayerFS", &dev], self.helper_wait);
-            let det_res = run_checked(HDIUTIL, &["detach", &dev], self.helper_wait);
+            let ej_res = self.eject_device(&dev, false);
             fmt_res?;
-            det_res?;
+            ej_res?;
             fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
             Ok(())
         })();
@@ -167,181 +270,133 @@ impl ApfsCache {
         Ok(template)
     }
 
-    /// Returns a cached (or newly materialized) ASIF APFSX base image and its
-    /// `Manifest` for `root_id`.
-    pub(crate) fn prepare_base(
+    /// CoW-clones `src_raw` to `ws_raw` via `clonefile(2)` and attaches it
+    /// with `-nomount`. Returns `(whole_disk_dev, apfs_volume_dev)`.
+    pub(crate) fn attach_raw(
         &self,
-        root_id: ObjectId,
-        base: &BaseView,
-    ) -> Result<(PathBuf, Manifest), String> {
-        self.ensure_dirs()
-            .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let (img_path, man_path) = self.root_paths(root_id);
-        if img_path.is_file() && man_path.is_file() {
-            if let Ok(manifest) = Manifest::read_file(&man_path) {
-                touch_lru(&man_path);
-                return Ok((img_path, manifest));
-            }
-        }
-        let hex = hex_id(root_id);
-        let _lock = lock_file(&self.locks_dir().join(format!("{hex}.lock")))
-            .map_err(|e| format!("lock base {hex}: {e}"))?;
-        if img_path.is_file() && man_path.is_file() {
-            if let Ok(manifest) = Manifest::read_file(&man_path) {
-                touch_lru(&man_path);
-                return Ok((img_path, manifest));
-            }
-        }
-        let template = self.ensure_template()?;
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_img = self.roots_dir().join(format!("{hex}-{pid}-{seq}.tmp.asif"));
-        let tmp_man = self
-            .roots_dir()
-            .join(format!("{hex}-{pid}-{seq}.tmp.manifest"));
-        let tmp_mnt = self.cache_root.join(format!("build-{pid}-{seq}"));
-        let _ = fs::remove_file(&tmp_img);
-        let _ = fs::remove_file(&tmp_man);
-        let _ = fs::remove_dir_all(&tmp_mnt);
-
-        let result = (|| -> Result<Manifest, String> {
-            layerfs_os::process::clonefile(&template, &tmp_img)
-                .map_err(|e| format!("clonefile template: {e}"))?;
-            fs::create_dir_all(&tmp_mnt).map_err(|e| format!("mkdir build mnt: {e}"))?;
-            let out = run_checked(
-                DISKUTIL,
-                &["image", "attach", "--noMount", path_str(&tmp_img)?],
-                self.helper_wait,
-            )?;
-            let (dev, vol) = parse_attached_devs(&out)?;
-            let mount_res = run_checked(
-                MOUNT_APFS,
-                &["-o", "nobrowse,noatime,noowners", &vol, path_str(&tmp_mnt)?],
-                self.helper_wait,
-            );
-            if let Err(err) = mount_res {
-                let _ = run_checked(HDIUTIL, &["detach", "-force", &dev], self.helper_wait);
-                let _ = fs::remove_dir(&tmp_mnt);
-                return Err(err);
-            }
-            strip_macos_fseventsd(&tmp_mnt);
-            let mat_res = materialize_root(base, &tmp_mnt);
-            if let Ok(ref manifest) = mat_res {
-                if !manifest.entries.contains_key(b".fseventsd".as_slice()) {
-                    strip_macos_fseventsd(&tmp_mnt);
-                }
-            }
-            let umnt_res = run_checked(UMOUNT, &[path_str(&tmp_mnt)?], self.helper_wait);
-            let det_res = run_checked(HDIUTIL, &["detach", &dev], self.helper_wait);
-            let _ = fs::remove_dir(&tmp_mnt);
-            let manifest = mat_res?;
-            umnt_res?;
-            det_res?;
-
-            manifest
-                .write_file(&tmp_man)
-                .map_err(|e| format!("write manifest: {e}"))?;
-            fs::rename(&tmp_img, &img_path).map_err(|e| format!("rename base image: {e}"))?;
-            fs::rename(&tmp_man, &man_path).map_err(|e| format!("rename base manifest: {e}"))?;
-            self.evict_lru();
-            Ok(manifest)
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_img);
-            let _ = fs::remove_file(&tmp_man);
-            let _ = fs::remove_dir(&tmp_mnt);
-        }
-        let manifest = result?;
-        Ok((img_path, manifest))
-    }
-
-    /// Clones `base_asif` to `ws_asif` (CoW) and attaches it directly at
-    /// `mount_point`. Returns the attached whole-disk device path (e.g.
-    /// `/dev/disk4`).
-    pub(crate) fn attach_workspace(
-        &self,
-        base_asif: &Path,
-        ws_asif: &Path,
-        mount_point: &Path,
-        has_user_fseventsd: bool,
-    ) -> Result<String, String> {
-        if let Some(parent) = ws_asif.parent() {
+        src_raw: &Path,
+        ws_raw: &Path,
+    ) -> Result<(String, String), String> {
+        if let Some(parent) = ws_raw.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir apfs work: {e}"))?;
         }
-        let _ = fs::remove_file(ws_asif);
-        layerfs_os::process::clonefile(base_asif, ws_asif)
+        let _ = fs::remove_file(ws_raw);
+        layerfs_os::process::clonefile(src_raw, ws_raw)
             .map_err(|e| format!("clonefile workspace image: {e}"))?;
         let attach = run_checked(
-            DISKUTIL,
+            HDIUTIL,
             &[
-                "image",
                 "attach",
-                "--nobrowse",
-                "--mountOptions",
-                "nobrowse,noatime",
-                "--mountPoint",
-                path_str(mount_point)?,
-                path_str(ws_asif)?,
+                "-imagekey",
+                "diskimage-class=CRawDiskImage",
+                "-nomount",
+                "-noverify",
+                "-noautofsck",
+                path_str(ws_raw)?,
             ],
             self.helper_wait,
         );
         match attach {
-            Ok(out) => match parse_disk_dev(&out) {
-                Ok(dev) => {
-                    if !has_user_fseventsd {
-                        strip_macos_fseventsd(mount_point);
-                    }
-                    Ok(dev)
-                }
+            Ok(out) => match parse_attached_devs(&out) {
+                Ok(pair) => Ok(pair),
                 Err(err) => {
-                    let _ = fs::remove_file(ws_asif);
+                    if let Ok(dev) = parse_disk_dev(&out) {
+                        let _ = self.eject_device(&dev, true);
+                    }
+                    let _ = fs::remove_file(ws_raw);
                     Err(err)
                 }
             },
             Err(err) => {
-                let _ = fs::remove_file(ws_asif);
+                let _ = fs::remove_file(ws_raw);
                 Err(err)
             }
         }
     }
 
-    /// Detaches an attached APFSX disk image via `/sbin/umount [-f]` followed
-    /// by `hdiutil detach [-force]`. A busy normal `umount` leaves the mount
-    /// and backing disk untouched (reversible).
+    /// Mounts an already-attached APFS volume device at `mount_point`.
+    /// Passing `union` over a verified-empty mount directory causes macOS
+    /// `fseventsd` to skip the mount cleanly (zero `.fseventsd` pollution and
+    /// faster clean unmount) while all filesystem operations still execute
+    /// exclusively on the upper APFSX volume.
+    pub(crate) fn mount_volume(
+        &self,
+        vol_dev: &str,
+        mount_point: &Path,
+        has_user_fseventsd: bool,
+    ) -> Result<(), String> {
+        let empty_dir = fs::read_dir(mount_point).is_ok_and(|mut rd| rd.next().is_none());
+        let opts = if empty_dir {
+            "nobrowse,noatime,noowners,union"
+        } else {
+            "nobrowse,noatime,noowners"
+        };
+        run_checked(
+            MOUNT_APFS,
+            &["-o", opts, vol_dev, path_str(mount_point)?],
+            self.helper_wait,
+        )?;
+        if !has_user_fseventsd {
+            strip_macos_fseventsd(mount_point);
+        }
+        Ok(())
+    }
+
+    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` via
+    /// `DKIOCEJECT` (falling back to `hdiutil detach` only if the kernel raw
+    /// device reports busy/error after unmount already succeeded).
+    /// A busy normal `unmount(2)` leaves the mount and disk untouched.
     pub(crate) fn detach_image(
         &self,
         mount_point: &Path,
         dev_node: &str,
         force: bool,
     ) -> DetachOutcome {
-        if let Ok(mp) = path_str(mount_point) {
-            let uargs: &[&str] = if force { &["-f", mp] } else { &[mp] };
-            match run_bounded(UMOUNT, uargs, self.helper_wait) {
-                Ok(CmdOut { success: true, .. }) => {}
-                Ok(CmdOut {
-                    success: false,
-                    code,
-                    text,
-                }) => {
-                    let lower = text.to_ascii_lowercase();
-                    if lower.contains("not currently mounted")
-                        || lower.contains("no such file")
-                        || lower.contains("not mounted")
-                    {
-                        // Already unmounted; still detach the backing disk.
-                    } else if code == Some(EBUSY_EXIT)
-                        || lower.contains("busy")
-                        || lower.contains("in use")
-                        || lower.contains("resource")
-                    {
-                        return DetachOutcome::Busy(text);
-                    } else if !force {
-                        return DetachOutcome::Failed(text);
-                    }
+        match layerfs_os::process::unmount_path(mount_point, force) {
+            Ok(()) => {}
+            Err(err) => match err.raw_os_error() {
+                Some(libc::EINVAL) | Some(libc::ENOENT) => {
+                    // Already unmounted; still eject the backing virtual disk.
                 }
-                Err(err) => return DetachOutcome::Failed(err),
+                Some(libc::EBUSY) => {
+                    return DetachOutcome::Busy(format!(
+                        "unmount({}): {err}",
+                        mount_point.display()
+                    ));
+                }
+                _ if !force => {
+                    return DetachOutcome::Failed(format!(
+                        "unmount({}): {err}",
+                        mount_point.display()
+                    ));
+                }
+                _ => {}
+            },
+        }
+        match self.eject_device(dev_node, force) {
+            Ok(()) => DetachOutcome::Detached,
+            Err(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("busy") || lower.contains("in use") || lower.contains("resource")
+                {
+                    DetachOutcome::Busy(detail)
+                } else {
+                    DetachOutcome::Failed(detail)
+                }
             }
+        }
+    }
+
+    /// Ejects an unmounted virtual disk device via direct `DKIOCEJECT`, with a
+    /// fallback to `hdiutil detach [-force]` if the raw device was transiently
+    /// held open by `diskarbitrationd`.
+    pub(crate) fn eject_device(&self, dev_node: &str, force: bool) -> Result<(), String> {
+        match layerfs_os::process::eject_disk(dev_node) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENXIO)) => {
+                return Ok(());
+            }
+            Err(_) => {}
         }
         let args: &[&str] = if force {
             &["detach", "-force", dev_node]
@@ -349,65 +404,67 @@ impl ApfsCache {
             &["detach", dev_node]
         };
         match run_bounded(HDIUTIL, args, self.helper_wait) {
-            Ok(CmdOut { success: true, .. }) => DetachOutcome::Detached,
+            Ok(CmdOut { success: true, .. }) => Ok(()),
             Ok(CmdOut {
                 success: false,
                 code,
                 text,
             }) => {
                 let lower = text.to_ascii_lowercase();
-                if code == Some(EBUSY_EXIT)
-                    || lower.contains("busy")
-                    || lower.contains("in use")
-                    || lower.contains("resource")
-                {
-                    DetachOutcome::Busy(text)
-                } else if lower.contains("no such file")
+                if lower.contains("no such file")
                     || lower.contains("not mounted")
                     || lower.contains("couldn't find")
                 {
-                    DetachOutcome::Detached
+                    Ok(())
+                } else if code == Some(EBUSY_EXIT) {
+                    Err(format!("device busy: {text}"))
                 } else {
-                    DetachOutcome::Failed(text)
+                    Err(text)
                 }
             }
-            Err(err) => DetachOutcome::Failed(err),
+            Err(err) => Err(err),
         }
     }
 
-    /// Promotes a cleanly detached, uncommitted-free Workspace image into the
-    /// base-image cache under `root_id`, preserving its exact APFSX inodes.
+    /// Promotes a cleanly detached, unmodified Workspace image into the base
+    /// cache under `root_id`, preserving its exact APFSX inodes.
     pub(crate) fn promote_clean_image(
         &self,
-        ws_asif: &Path,
+        ws_raw: &Path,
         manifest: &Manifest,
         root_id: ObjectId,
     ) {
+        if self.ensure_dirs().is_err() {
+            let _ = fs::remove_file(ws_raw);
+            return;
+        }
         let (img_path, man_path) = self.root_paths(root_id);
         if img_path.is_file() && man_path.is_file() {
-            let _ = fs::remove_file(ws_asif);
+            let _ = fs::remove_file(ws_raw);
             return;
         }
         let hex = hex_id(root_id);
         let Ok(_lock) = lock_file(&self.locks_dir().join(format!("{hex}.lock"))) else {
-            let _ = fs::remove_file(ws_asif);
+            let _ = fs::remove_file(ws_raw);
             return;
         };
         if img_path.is_file() && man_path.is_file() {
-            let _ = fs::remove_file(ws_asif);
+            let _ = fs::remove_file(ws_raw);
             return;
         }
-        let tmp_man = self
-            .roots_dir()
-            .join(format!("{hex}-{}.promote.manifest", std::process::id()));
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp_man = self.roots_dir().join(format!(
+            "{hex}-{}-{seq}.promote.manifest",
+            std::process::id()
+        ));
         if manifest.write_file(&tmp_man).is_ok()
-            && fs::rename(ws_asif, &img_path).is_ok()
+            && fs::rename(ws_raw, &img_path).is_ok()
             && fs::rename(&tmp_man, &man_path).is_ok()
         {
             self.evict_lru();
         } else {
             let _ = fs::remove_file(&tmp_man);
-            let _ = fs::remove_file(ws_asif);
+            let _ = fs::remove_file(ws_raw);
         }
     }
 
@@ -418,7 +475,7 @@ impl ApfsCache {
         let mut items: Vec<(SystemTime, PathBuf, PathBuf)> = Vec::new();
         for entry in rd.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("asif") {
+            if path.extension().and_then(|e| e.to_str()) != Some("raw") {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -442,6 +499,62 @@ impl ApfsCache {
         for (_, img, man) in items.into_iter().take(drop_n) {
             let _ = fs::remove_file(img);
             let _ = fs::remove_file(man);
+        }
+    }
+}
+
+/// Detaches any disk image still attached in `hdiutil info` whose backing path
+/// lies under `dir`, before deleting `dir`.
+fn eject_images_under(dir: &Path, limit: Duration) {
+    let Ok(CmdOut {
+        success: true,
+        text,
+        ..
+    }) = run_bounded(HDIUTIL, &["info"], limit)
+    else {
+        return;
+    };
+    let mut prefixes = vec![dir.to_path_buf()];
+    if let Ok(real) = dir.canonicalize() {
+        if real != dir {
+            prefixes.push(real);
+        }
+    }
+    for block in text.split("================================================") {
+        let mut matched = false;
+        let mut whole: Option<String> = None;
+        let mut mounts: Vec<PathBuf> = Vec::new();
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("image-path") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    let p = Path::new(val.trim());
+                    if prefixes.iter().any(|pre| p.starts_with(pre)) {
+                        matched = true;
+                    }
+                }
+            }
+            let trimmed = line.trim();
+            if trimmed.starts_with("/dev/disk") {
+                let mut parts = trimmed.split('\t');
+                if let Some(dev) = parts.next().map(str::trim) {
+                    if whole.is_none() {
+                        whole = Some(dev.to_owned());
+                    }
+                }
+                if let Some(mp) = parts.nth(1).map(str::trim).filter(|s| !s.is_empty()) {
+                    mounts.push(PathBuf::from(mp));
+                }
+            }
+        }
+        if matched {
+            for mp in mounts {
+                let _ = layerfs_os::process::unmount_path(&mp, true);
+            }
+            if let Some(dev) = whole {
+                if layerfs_os::process::eject_disk(&dev).is_err() {
+                    let _ = run_bounded(HDIUTIL, &["detach", "-force", &dev], limit);
+                }
+            }
         }
     }
 }
@@ -519,7 +632,7 @@ fn parse_disk_dev(output: &str) -> Result<String, String> {
         .lines()
         .find_map(|line| line.split_whitespace().next())
         .filter(|tok| tok.starts_with("/dev/disk"))
-        .ok_or_else(|| format!("unexpected diskutil attach output: {}", output.trim()))?;
+        .ok_or_else(|| format!("unexpected attach output: {}", output.trim()))?;
     Ok(dev.to_owned())
 }
 
@@ -527,10 +640,19 @@ fn parse_attached_devs(output: &str) -> Result<(String, String), String> {
     let whole = parse_disk_dev(output)?;
     let vol = output
         .lines()
-        .find(|line| line.contains("Apple_APFS_Volume"))
+        .find(|line| {
+            line.contains("41504653-0000-11AA-AA11-0030654") || line.contains("Apple_APFS_Volume")
+        })
         .and_then(|line| line.split_whitespace().next())
         .filter(|tok| tok.starts_with("/dev/disk"))
-        .ok_or_else(|| format!("missing APFS volume in diskutil output: {}", output.trim()))?;
+        .or_else(|| {
+            output
+                .lines()
+                .rev()
+                .filter_map(|line| line.split_whitespace().next())
+                .find(|tok| tok.starts_with("/dev/disk") && tok.contains('s'))
+        })
+        .ok_or_else(|| format!("missing APFS volume in attach output: {}", output.trim()))?;
     Ok((whole, vol.to_owned()))
 }
 
@@ -559,7 +681,7 @@ fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, Stri
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(2));
             }
             Ok(None) => {
                 let _ = child.kill();

@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-How the kernel reaches a mounted Workspace: route-neutral mount ports for FUSE and loopback NFSv3, plus the macOS native Case-Sensitive APFS (ASIF) CoW route, with the cache-coherence rules each keeps.
+How the kernel reaches a mounted Workspace: route-neutral mount ports for FUSE and loopback NFSv3, plus the macOS native Case-Sensitive APFS (`APFSX`, sparse `CRawDiskImage`) CoW route, with the cache-coherence rules each keeps.
 
 | | |
 | --- | --- |
@@ -49,7 +49,7 @@ chooses it, attaches it and tears it down. The route per platform is the
 `kernel` field of [`control/SUPPORT.json`](../../../../control/SUPPORT.json),
 generated from [`support.rs`](../../../../control/crates/layerfs-machine/src/table/support.rs):
 `"nfs"` for the macOS `host` platform only (served in-kernel via the native
-Case-Sensitive APFS ASIF CoW backend by default, or loopback NFSv3 when
+Case-Sensitive APFS sparse-raw CoW backend by default, or loopback NFSv3 when
 `LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper overrides are set); `"fuse"`
 for macOS docker, apple-container and lima and for Linux `host` and docker;
 `null` (unsupported) for every other row, Windows included
@@ -57,41 +57,62 @@ for macOS docker, apple-container and lima and for Linux `host` and docker;
 host mode on Linux takes `fuse-user` instead: FUSE mounted for an ordinary
 user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 
-### macOS native APFSX ASIF route (`workspace/apfs/`)
+### macOS native APFSX sparse-raw route (`workspace/apfs/`)
 
 On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
-(`APFSX`) sparse disk-image (`ASIF`) CoW route when `/usr/sbin/diskutil`,
-`/sbin/newfs_apfs`, `/sbin/mount_apfs`, `/sbin/umount`, and `/usr/bin/hdiutil`
-are present and neither `LAYERFS_MACOS_ROUTE=nfs` nor any `LAYERFS_NFS_*`
-helper override is configured:
+(`APFSX`) sparse raw disk-image (`CRawDiskImage`) CoW route when
+`/sbin/newfs_apfs`, `/sbin/mount_apfs`, and `/usr/bin/hdiutil` are present and
+neither `LAYERFS_MACOS_ROUTE=nfs` nor any `LAYERFS_NFS_*` helper override is
+configured:
 
 - **Content-addressed base cache (`<machine>/apfs-cache`, LRU 16 roots):** On
-  first mount of a committed root `ObjectId`, the daemon clones a blank 64 GiB
-  virtual-size `ASIF` `APFSX` template via `clonefile(2)`, materializes the
-  exact `BaseView` tree (regular files, hard links, symlinks, modes, mtimes),
-  and writes a binary `LFSAPFS1` manifest (`image.rs`, `materialize.rs`,
-  `manifest.rs`). Subsequent mounts of the same root across any Sandbox clone
-  the cached base image in O(1) via `clonefile(2)`, preserving exact `st_ino`
-  values (so `.git/index` stays warm).
-- **Direct in-kernel serving:** Each Workspace mounts its cloned `ws-<ns>.asif`
+  cold first mount of a committed root `ObjectId`, the daemon clones a blank
+  64 GiB virtual-size sparse `RAW` `APFSX` template via `clonefile(2)`,
+  attaches it once with `hdiutil attach -imagekey diskimage-class=CRawDiskImage
+  -nomount -noverify -noautofsck`, mounts it via `mount_apfs`, and extracts the
+  `BaseView` tree directly into the live mount point using pipelined batched
+  `AuthenticatedObjects::read_canonical_batch` reads with parallel whole-file /
+  multi-file chunked writers and sequential buffered streaming (without
+  pre-allocating `set_len` holes) for single large chunked files (`image.rs`,
+  `materialize.rs`, `manifest.rs`). When that Workspace
+  unmounts unmodified, its `ws-<ns>.raw` image and binary `LFSAPFS1` manifest
+  are atomically promoted into `<machine>/apfs-cache/roots/` so subsequent
+  mounts across any Sandbox clone the cached image in O(1) via `clonefile(2)`
+  (preserving exact `st_ino` values so `.git/index` stays warm) while
+  overlapping attach with manifest load and `kernel_mount`.
+- **Direct in-kernel serving:** Each Workspace mounts its cloned `ws-<ns>.raw`
   directly at the selected mount point (default or explicit `--path`) with
-  `nobrowse,noatime`. Ordinary reads, writes, `stat`, `readdir`, `git`, and
-  application WAL SQLite run directly in the macOS APFS kernel driver without
-  loopback TCP or per-call daemon RPC.
-- **Incremental Overlay sync & Commit (`sync.rs`, `serving.rs`, `service.rs`):**
-  Before `workspace status`, `dirty`, `list_changes`, `list_changed`,
-  `get_storage`, and `commit`, the daemon diffs the mounted APFSX tree against
-  its manifest and streams only changed entries into the Workspace's `Overlay`
-  via `Workspace::prepare_mutation` (`Operation::Create`, `Write`, `Link`,
-  `Mkdir`, `Symlink`, `SetAttributes`, `Unlink`, `Rmdir`). A merged Commit that
-  installs another root reconciles the live APFSX tree before returning; a clean
-  fast-forward Commit whose Workspace detaches unmodified promotes `ws-<ns>.asif`
-  into the base-image cache.
-- **Teardown & crash cleanup:** Normal unmount runs `/sbin/umount` (reversibly
-  returning `Busy` if open descriptors exist) then `hdiutil detach`; forced
-  unmount uses `umount -f` and `hdiutil detach -force`. Crash recovery in
-  `layerfs-sandbox` (`macos/mount_table.rs`) detaches backing disk-image nodes
-  discovered via `hdiutil info` after `umount -f`.
+  `nobrowse,noatime,noowners,union` (when the mount directory is verified empty,
+  causing macOS `fseventsd` to skip the mount cleanly with zero `.fseventsd`
+  injection while all filesystem calls run exclusively on the upper APFSX
+  volume). Ordinary reads, writes, `stat`, `readdir`, `git`, and application
+  WAL SQLite run directly in the macOS APFS kernel driver without loopback TCP
+  or per-call daemon RPC.
+- **Direct Commit & `getattrlistbulk` inspection (`scan.rs`, `plan.rs`,
+  `commit.rs`, `inspect.rs`, `serving.rs`, `service.rs`):** `workspace status`
+  (`list_changed`), `dirty`, `list_changes`, `get_storage`, and `commit` diff
+  the mounted APFSX tree against its manifest using work-stealing parallel
+  `getattrlistbulk(2)` (`layerfs-os::process::read_dir_bulk_into`, reusing one
+  buffer per worker) without staging file payloads through `overlay.sqlite`;
+  control-plane `Service::status` stays O(1). Commit runs directly through
+  `BoundWorkspace::commit_direct` (the same single construction producer thread,
+  bounded `pipeline` queue, `Staging` cache, `FileBacking` ordering spill,
+  fused publication, 3-way merge, validation and install path as
+  `commit_captured`), using BLAKE3 whole-file `StoreDigests::file_roots` reuse
+  for files at or above `small_file_threshold_bytes` and single-pass streaming
+  into `Save`. A merged Commit that installs another root reconciles the live
+  APFSX tree before returning; a clean fast-forward Commit whose Workspace
+  detaches unmodified promotes `ws-<ns>.raw` into the base-image cache.
+- **Teardown & crash cleanup:** Normal unmount calls `unmount(2)` directly
+  (reversibly returning `Busy` on `EBUSY`) followed by `DKIOCEJECT` on
+  `/dev/rdiskN` (falling back to `hdiutil detach` only on transient raw-device
+  errors); forced unmount uses `MNT_FORCE` and `DKIOCEJECT` / `hdiutil detach
+  -force`. Non-promoted detached workspace images are queued to an RAII
+  `FileReaper` joined on `ApfsCache::drop` after `rmdir(mount_point)` completes
+  synchronously. Mount-table checks use non-blocking `getfsstat(MNT_NOWAIT)`.
+  Crash recovery in `layerfs-sandbox` (`macos/mount_table.rs`, `macos/mounts.rs`)
+  ejects both mounted and unmounted disk images under the Sandbox directory
+  before removing its folder.
 
 ## What it does
 

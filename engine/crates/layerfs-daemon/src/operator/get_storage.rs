@@ -13,14 +13,37 @@ pub(crate) fn overlay(service: &Service, args: &SdkValue) -> Answer {
     let op = workspace.operation().map_err(args::failed)?;
     let resources = op.overlay().resources().map_err(args::failed)?;
     let c = resources.counts;
+    #[cfg(target_os = "macos")]
+    let (apfs_inodes, apfs_entries, apfs_payload) = {
+        let path = layerfs_store_service::families::args::text(args, "path")?;
+        match service
+            .apfs_export_by_directory(path)
+            .map_err(|e| args::failed(format!("{e:?}")))?
+        {
+            Some((apfs, _)) => {
+                let diff = apfs.diff_summary().map_err(args::failed)?;
+                (
+                    diff.dirty_inodes,
+                    diff.dirty_entries,
+                    diff.dirty_payload_bytes,
+                )
+            }
+            None => (0, 0, 0),
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (apfs_inodes, apfs_entries, apfs_payload) = (0u64, 0u64, 0u64);
+    let inodes = c.inode_rows.saturating_add(apfs_inodes);
+    let entries = c.directory_entry_rows.saturating_add(apfs_entries);
+    let payload = c.payload_bytes.saturating_add(apfs_payload);
     Ok(SdkValue::map([
-        ("inodes", SdkValue::Int(c.inode_rows as i64)),
-        ("entries", SdkValue::Int(c.directory_entry_rows as i64)),
-        ("payload", SdkValue::Int(c.payload_bytes as i64)),
+        ("inodes", SdkValue::Int(inodes as i64)),
+        ("entries", SdkValue::Int(entries as i64)),
+        ("payload", SdkValue::Int(payload as i64)),
         ("metadata", SdkValue::Null),
         (
             "metadataRows",
-            SdkValue::Int((c.inode_rows + c.directory_entry_rows + c.operation_record_rows) as i64),
+            SdkValue::Int((inodes + entries + c.operation_record_rows) as i64),
         ),
         ("changes", SdkValue::Null),
     ]))

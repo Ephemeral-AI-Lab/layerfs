@@ -128,10 +128,6 @@ impl VisibleBase<'_> {
 
 pub(super) fn selected(service: &Service, args: &SdkValue) -> Result<Arc<BoundWorkspace>> {
     let path = text(args, "path")?;
-    #[cfg(target_os = "macos")]
-    service
-        .sync_apfs_by_directory(path)
-        .map_err(|e| args::failed(format!("{e:?}")))?;
     service
         .operator_workspace(path)
         .map_err(|e| args::failed(format!("{e:?}")))
@@ -319,8 +315,61 @@ fn scan(
 }
 
 pub(crate) fn changes(service: &Service, args: &SdkValue) -> Answer {
+    #[cfg(target_os = "macos")]
+    {
+        let path = text(args, "path")?;
+        if let Some((apfs, workspace)) = service
+            .apfs_export_by_directory(path)
+            .map_err(|e| args::failed(format!("{e:?}")))?
+        {
+            return apfs_changes(&apfs, &workspace, args);
+        }
+    }
     let workspace = selected(service, args)?;
     changes_of(service, &workspace, args)
+}
+
+#[cfg(target_os = "macos")]
+fn apfs_changes(
+    apfs: &crate::workspace::apfs::ApfsExport,
+    workspace: &BoundWorkspace,
+    args: &SdkValue,
+) -> Answer {
+    let (limit, pos) = paging(args)?;
+    let diff = apfs.diff_summary().map_err(args::failed)?;
+    let pending = workspace
+        .pending_conflicts()
+        .map_err(args::failed)?
+        .unwrap_or_default();
+    let (mut seen, mut items, mut spent, mut more) = (0u64, Vec::new(), 0usize, false);
+    for change in diff.paths {
+        if seen < pos {
+            seen += 1;
+            continue;
+        }
+        if items.len() == limit
+            || spent + change.path.len() + 96
+                > layerfs_store_service::filesystem::text::window::BYTES
+        {
+            more = true;
+            break;
+        }
+        let markers = change.kind != "Removed"
+            && pending.contains(&change.path)
+            && apfs.has_markers(&change.path);
+        spent += change.path.len() + 96;
+        items.push(SdkValue::map([
+            ("path", SdkValue::text(change.path)),
+            ("kind", SdkValue::text(change.kind)),
+            ("markers", SdkValue::Bool(markers)),
+        ]));
+    }
+    let next = args::next_page(pos, items.len(), more);
+    Ok(SdkValue::map([
+        ("items", SdkValue::List(items)),
+        ("hasMore", SdkValue::Bool(!matches!(next, SdkValue::Null))),
+        ("nextPagePos", next),
+    ]))
 }
 
 /// `changes` over an already selected Workspace; a test binds one directly.

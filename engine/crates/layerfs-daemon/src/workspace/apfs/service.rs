@@ -1,9 +1,9 @@
-//! `Service` attach, sync, commit-promotion, unmount and forced teardown for
-//! macOS APFSX ASIF Workspaces.
+//! `Service` attach, direct commit, inspection, unmount and forced teardown
+//! for macOS APFSX sparse-raw Workspaces.
 use super::{
-    image::{ApfsCache, DetachOutcome},
+    image::{strip_macos_fseventsd, ApfsCache, DetachOutcome},
     manifest::Manifest,
-    materialize::join_rel,
+    materialize::{join_rel, materialize_root},
     serving::ApfsExport,
 };
 use crate::store::BoundWorkspace;
@@ -16,7 +16,6 @@ use crate::workspace::{
     registry::{bound, bound_mut, Entry},
     Failure, Service, Success,
 };
-use layerfs_content::ObjectId;
 use layerfs_overlay::CleanupState;
 use layerfs_protocol::daemon::{
     Activity, ControlCode, DetachDisposition, ForceUnmounted, ForcedCleanup, ForcedFacts,
@@ -32,9 +31,17 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) type ApfsTarget = (Arc<ApfsExport>, Arc<BoundWorkspace>);
+
 impl Service {
-    /// Attaches a macOS Workspace as a CoW-cloned Case-Sensitive APFS (ASIF)
-    /// volume directly at the selected mount point (default or `--path`).
+    /// Attaches a macOS Workspace as a CoW-cloned Case-Sensitive APFS (`APFSX`)
+    /// sparse raw volume directly at the selected mount point (default or `--path`).
+    ///
+    /// - Cache hit: overlaps `clonefile + hdiutil attach` with Manifest load,
+    ///   serial preparation and `kernel_mount`, then mounts via `mount_apfs`.
+    /// - Cache miss (cold first mount): attaches `template.raw` ONCE and
+    ///   materializes directly into `mount_point` (hot UBC, zero double-attach),
+    ///   promoting the image into `apfs-cache` upon clean unmount.
     pub(in crate::workspace) fn attach_apfs(
         &self,
         serving: &ExportServing,
@@ -81,73 +88,165 @@ impl Service {
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
         let root_serial = base.root().root_inode().serial();
         let root_id = base.identity().0;
-        if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
-            let failure = match operation.ports().failure() {
-                Ok(Some(cause)) => match cause.as_ref() {
-                    crate::store::PortError::History(error) => Failure::History(error.clone()),
-                    _ => Failure::Workspace(error),
-                },
-                Ok(None) | Err(_) => Failure::Workspace(error),
-            };
-            return Err(unknown(failure));
-        }
-        let (base_asif, mut manifest) = cache.prepare_base(root_id, &base).map_err(|detail| {
-            Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
-        })?;
-        drop(operation);
 
-        if let Err(error) = (!adopted).then(|| fs::create_dir(&directory)).transpose() {
-            return Err(Stop::Unattached(kernel_failure(
-                ControlCode::Failed,
-                "attach:directory",
-                format!("mount directory {text}: {error}"),
-            )));
-        }
-        let mount = match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
-            client.kernel_mount(route, root_serial)
-        }) {
-            Ok(mount) => mount,
-            Err(failure) => {
-                remove(&directory);
-                return Err(unknown(failure));
+        let cached = cache.cached_base_paths(root_id);
+        let src_raw = match &cached {
+            Some((base_raw, _)) => base_raw.clone(),
+            None => cache.ensure_template().map_err(|detail| {
+                Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
+            })?,
+        };
+        let ws_raw = cache.workspace_image_path(token.namespace);
+
+        // Overlap `clonefile + hdiutil attach` with Manifest load, serial
+        // preparation, mount dir creation, and overlay `kernel_mount`.
+        let (attach_res, prep_res) = std::thread::scope(|scope| {
+            let cache_ref = cache.as_ref();
+            let src_ref = &src_raw;
+            let ws_ref = &ws_raw;
+            let attach_handle = std::thread::Builder::new()
+                .name("layerfs-apfs-attach".into())
+                .spawn_scoped(scope, move || cache_ref.attach_raw(src_ref, ws_ref));
+
+            let prep = (|| -> Result<(Option<Manifest>, layerfs_overlay::KernelMount), Stop> {
+                let cached_manifest = match &cached {
+                    Some((_, man_path)) => Manifest::read_file(man_path).ok(),
+                    None => None,
+                };
+                if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
+                    let failure = match operation.ports().failure() {
+                        Ok(Some(cause)) => match cause.as_ref() {
+                            crate::store::PortError::History(error) => {
+                                Failure::History(error.clone())
+                            }
+                            _ => Failure::Workspace(error),
+                        },
+                        Ok(None) | Err(_) => Failure::Workspace(error),
+                    };
+                    return Err(unknown(failure));
+                }
+                if let Err(error) = (!adopted).then(|| fs::create_dir(&directory)).transpose() {
+                    return Err(Stop::Unattached(kernel_failure(
+                        ControlCode::Failed,
+                        "attach:directory",
+                        format!("mount directory {text}: {error}"),
+                    )));
+                }
+                let mount = match self
+                    .job(workspace.route(), |client: &crate::OwnerClient, route| {
+                        client.kernel_mount(route, root_serial)
+                    }) {
+                    Ok(mount) => mount,
+                    Err(failure) => {
+                        remove(&directory);
+                        return Err(unknown(failure));
+                    }
+                };
+                Ok((cached_manifest, mount))
+            })();
+
+            let attach_out = match attach_handle {
+                Ok(h) => h
+                    .join()
+                    .unwrap_or_else(|_| Err("apfs attach thread panicked".to_owned())),
+                Err(e) => Err(format!("spawn apfs attach thread: {e}")),
+            };
+            (attach_out, prep)
+        });
+
+        let (cached_manifest, mount) = match prep_res {
+            Ok(pair) => pair,
+            Err(stop) => {
+                if let Ok((dev, _)) = attach_res {
+                    let _ = cache.eject_device(&dev, true);
+                    let _ = fs::remove_file(&ws_raw);
+                }
+                return Err(stop);
             }
         };
 
-        let ws_asif = cache.workspace_image_path(token.namespace);
-        let has_user_fseventsd = manifest.entries.contains_key(b".fseventsd".as_slice());
-        let dev_node =
-            match cache.attach_workspace(&base_asif, &ws_asif, &directory, has_user_fseventsd) {
-                Ok(dev) => dev,
-                Err(detail) => {
-                    remove(&directory);
-                    return Err(self.unwind_export(
-                        workspace,
-                        mount,
-                        None,
-                        kernel_failure(ControlCode::Failed, "attach:mount", detail),
-                    ));
-                }
-            };
+        let (dev_node, vol_dev) = match attach_res {
+            Ok(pair) => pair,
+            Err(detail) => {
+                remove(&directory);
+                return Err(self.unwind_export(
+                    workspace,
+                    mount,
+                    None,
+                    kernel_failure(ControlCode::Failed, "attach:mount", detail),
+                ));
+            }
+        };
 
-        if let Err(detail) = self.apply_bind_whiteouts(workspace, &directory, &mut manifest) {
-            let _ = cache.detach_image(&directory, &dev_node, true);
-            let _ = fs::remove_file(&ws_asif);
+        let is_warm = cached_manifest.is_some();
+        let has_user_fseventsd = cached_manifest
+            .as_ref()
+            .is_some_and(|m| m.entries.contains_key(b".fseventsd".as_slice()));
+        if let Err(detail) = cache.mount_volume(&vol_dev, &directory, has_user_fseventsd) {
+            let _ = cache.eject_device(&dev_node, true);
+            let _ = fs::remove_file(&ws_raw);
             remove(&directory);
             return Err(self.unwind_export(
                 workspace,
                 mount,
                 None,
-                kernel_failure(ControlCode::Failed, "attach:apfs", detail),
+                kernel_failure(ControlCode::Failed, "attach:mount", detail),
             ));
         }
+
+        let mut manifest = match cached_manifest {
+            Some(m) => m,
+            None => match materialize_root(&base, operation.ports(), &directory) {
+                Ok(m) => {
+                    if !m.entries.contains_key(b".fseventsd".as_slice()) {
+                        strip_macos_fseventsd(&directory);
+                    }
+                    m
+                }
+                Err(detail) => {
+                    let _ = cache.detach_image(&directory, &dev_node, true);
+                    let _ = fs::remove_file(&ws_raw);
+                    remove(&directory);
+                    return Err(self.unwind_export(
+                        workspace,
+                        mount,
+                        None,
+                        kernel_failure(ControlCode::Failed, "attach:apfs", detail),
+                    ));
+                }
+            },
+        };
+        drop(operation);
+
+        let had_whiteouts = match self.apply_bind_whiteouts(workspace, &directory, &mut manifest) {
+            Ok(had) => had,
+            Err(detail) => {
+                let _ = cache.detach_image(&directory, &dev_node, true);
+                let _ = fs::remove_file(&ws_raw);
+                remove(&directory);
+                return Err(self.unwind_export(
+                    workspace,
+                    mount,
+                    None,
+                    kernel_failure(ControlCode::Failed, "attach:apfs", detail),
+                ));
+            }
+        };
+
+        let promote_on_clean = if !is_warm && !had_whiteouts {
+            Some(root_id)
+        } else {
+            None
+        };
 
         let apfs = Arc::new(ApfsExport::new(
             dev_node,
             directory,
-            ws_asif,
+            ws_raw,
             cache.clone(),
             root_id,
             manifest,
+            promote_on_clean,
         ));
         Ok(Exported {
             backend: ExportBackend::Apfs(apfs),
@@ -160,18 +259,19 @@ impl Service {
 
     /// Removes from the freshly mounted APFSX volume any base paths hidden by
     /// `remove_file` marker whiteouts that `bind` wrote into the overlay.
+    /// Returns `Ok(true)` if any whiteout was applied.
     fn apply_bind_whiteouts(
         &self,
         workspace: &BoundWorkspace,
         mount_point: &Path,
         manifest: &mut Manifest,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let route = workspace.route();
         let state = self
             .job(route, |client, route| client.observe_state(route))
             .map_err(|e| format!("apfs bind state: {e:?}"))?;
         if state.dirty_directory_entries == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let mut dir_paths: HashMap<u64, Vec<u8>> = HashMap::new();
         dir_paths.insert(manifest.root_serial, Vec::new());
@@ -198,6 +298,9 @@ impl Service {
                 }
             }
         }
+        if hidden.is_empty() {
+            return Ok(false);
+        }
         for rel in hidden {
             let full = join_rel_path(mount_point, &rel);
             if let Ok(meta) = fs::symlink_metadata(&full) {
@@ -213,71 +316,46 @@ impl Service {
                 k != &rel
                     && !(k.len() > rel.len()
                         && k.starts_with(&rel)
-                        && k.as_bytes_at(rel.len()) == Some(b'/'))
+                        && k.get(rel.len()).copied() == Some(b'/'))
             });
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Synchronizes an APFSX-mounted Workspace into its overlay; no-op for NFS
-    /// or unattached Workspaces.
-    pub(crate) fn sync_apfs(&self, token: WorkspaceToken) -> Result<(), Failure> {
-        let found = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            let value = bound(&entries, token)?;
-            match &value.kernel {
-                Kernel::Exported(exported) => match &exported.backend {
-                    ExportBackend::Apfs(apfs) => Some((apfs.clone(), value.workspace.clone())),
-                    ExportBackend::Nfs(_) => None,
-                },
-                _ => None,
-            }
-        };
-        if let Some((apfs, workspace)) = found {
-            apfs.sync_to_overlay(&workspace)
-                .map_err(|detail| kernel_failure(ControlCode::Failed, "apfs:sync", detail))?;
-        }
-        Ok(())
+    /// Returns the `ApfsExport` attached to `token`, if any.
+    pub(crate) fn apfs_export(
+        &self,
+        token: WorkspaceToken,
+    ) -> Result<Option<Arc<ApfsExport>>, Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound(&entries, token)?;
+        Ok(match &value.kernel {
+            Kernel::Exported(exported) => match &exported.backend {
+                ExportBackend::Apfs(apfs) => Some(apfs.clone()),
+                ExportBackend::Nfs(_) => None,
+            },
+            _ => None,
+        })
     }
 
-    /// Synchronizes the APFSX Workspace mounted at `directory`, if any.
-    pub(crate) fn sync_apfs_by_directory(&self, directory: &str) -> Result<(), Failure> {
-        let found = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            entries.values().find_map(|entry| match entry {
-                Entry::Bound(value) => match &value.kernel {
-                    Kernel::Exported(exported) if exported.ready.directory == directory => {
-                        match &exported.backend {
-                            ExportBackend::Apfs(apfs) => {
-                                Some((apfs.clone(), value.workspace.clone()))
-                            }
-                            ExportBackend::Nfs(_) => None,
-                        }
-                    }
-                    _ => None,
-                },
-                Entry::Binding => None,
-            })
-        };
-        if let Some((apfs, workspace)) = found {
-            apfs.sync_to_overlay(&workspace)
-                .map_err(|detail| kernel_failure(ControlCode::Failed, "apfs:sync", detail))?;
-        }
-        Ok(())
-    }
-
-    /// Records a clean fast-forward Commit on an APFSX Workspace so an
-    /// unmodified detach promotes its image into the base cache.
-    pub(crate) fn note_apfs_committed(&self, token: WorkspaceToken, new_root: ObjectId) {
-        if let Ok(entries) = self.entries.lock() {
-            if let Ok(value) = bound(&entries, token) {
-                if let Kernel::Exported(exported) = &value.kernel {
-                    if let ExportBackend::Apfs(apfs) = &exported.backend {
-                        apfs.note_committed(new_root);
+    /// Returns the `(ApfsExport, BoundWorkspace)` mounted at `directory`, if any.
+    pub(crate) fn apfs_export_by_directory(
+        &self,
+        directory: &str,
+    ) -> Result<Option<ApfsTarget>, Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        Ok(entries.values().find_map(|entry| match entry {
+            Entry::Bound(value) => match &value.kernel {
+                Kernel::Exported(exported) if exported.ready.directory == directory => {
+                    match &exported.backend {
+                        ExportBackend::Apfs(apfs) => Some((apfs.clone(), value.workspace.clone())),
+                        ExportBackend::Nfs(_) => None,
                     }
                 }
-            }
-        }
+                _ => None,
+            },
+            Entry::Binding => None,
+        }))
     }
 
     pub(crate) fn unmount_apfs(
@@ -324,7 +402,9 @@ impl Service {
             }
         }
         let exported = export_guard.disarm();
-        self.teardown_apfs(token, &workspace, exported, promote, None)?;
+        let adopted = exported.adopted;
+        apfs.finish_after_detach(promote, adopted);
+        self.teardown_apfs_control(token, &workspace, exported, None)?;
         self.close(token, &workspace, None, None, true)
     }
 
@@ -369,7 +449,9 @@ impl Service {
         }
         facts.detach = DetachDisposition::Detached;
         let exported = export_guard.disarm();
-        let work = self.teardown_apfs(token, &workspace, exported, None, Some(facts.clone()))?;
+        let adopted = exported.adopted;
+        apfs.finish_after_detach(None, adopted);
+        let work = self.teardown_apfs_control(token, &workspace, exported, Some(facts.clone()))?;
         let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
         let (cleanup, observation_failure) = match self
             .owner
@@ -407,19 +489,17 @@ impl Service {
         )
     }
 
-    fn teardown_apfs(
+    fn teardown_apfs_control(
         &self,
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
         exported: Exported,
-        promote: Option<(ObjectId, Manifest)>,
         forced: Option<ForcedFacts>,
     ) -> Result<MountWork, Failure> {
         let Exported {
             backend,
             mount,
             ready,
-            adopted,
             ..
         } = exported;
         let apfs = match backend {
@@ -428,7 +508,6 @@ impl Service {
         };
         let work = apfs.work();
         self.export_phase(token, MountPhase::Draining, Some(work));
-        apfs.finish_after_detach(promote, adopted);
         if let Err(failure) = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
             client.kernel_revoke(route, mount)
         }) {
@@ -452,16 +531,6 @@ impl Service {
             }
         }
         Ok(work)
-    }
-}
-
-trait ByteAt {
-    fn as_bytes_at(&self, index: usize) -> Option<u8>;
-}
-
-impl ByteAt for Vec<u8> {
-    fn as_bytes_at(&self, index: usize) -> Option<u8> {
-        self.get(index).copied()
     }
 }
 

@@ -1,5 +1,6 @@
 //! Compact manifest mapping materialized APFSX paths to LayerFS serials and
 //! stat fingerprints for fast incremental diffing.
+use layerfs_os::process::{BulkEntry, BulkEntryKind};
 use std::{
     collections::BTreeMap,
     fs::{self, Metadata},
@@ -73,6 +74,39 @@ impl ManifestEntry {
             apfs_ino: meta.ino(),
             link_target,
         }
+    }
+
+    pub(crate) fn from_bulk(
+        serial: u64,
+        entry: &BulkEntry,
+        link_target: Option<Vec<u8>>,
+    ) -> Option<Self> {
+        let kind = match entry.kind {
+            BulkEntryKind::File => EntryKind::File,
+            BulkEntryKind::Dir => EntryKind::Dir,
+            BulkEntryKind::Symlink => EntryKind::Symlink,
+            BulkEntryKind::Other => return None,
+        };
+        let mode_mask = match kind {
+            EntryKind::Dir => 0o1777,
+            EntryKind::File | EntryKind::Symlink => 0o777,
+        };
+        Some(Self {
+            serial,
+            kind,
+            mode: entry.mode & mode_mask,
+            size: if kind == EntryKind::File {
+                entry.size
+            } else {
+                0
+            },
+            mtime_sec: entry.mtime_sec,
+            mtime_nsec: entry.mtime_nsec,
+            ctime_sec: entry.ctime_sec,
+            ctime_nsec: entry.ctime_nsec,
+            apfs_ino: entry.ino,
+            link_target,
+        })
     }
 
     /// True when the on-disk stat matches this manifest fingerprint.

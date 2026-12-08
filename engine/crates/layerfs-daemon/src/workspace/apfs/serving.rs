@@ -1,16 +1,21 @@
-//! Live state and control hooks for a mounted macOS APFSX ASIF Workspace.
+//! Live state and control hooks for a mounted macOS APFSX sparse-raw Workspace.
 use super::{
+    commit::produce_direct_root,
     image::{strip_macos_fseventsd, ApfsCache, DetachOutcome},
-    manifest::Manifest,
+    inspect::{
+        build_dirty_report, diff_live, has_conflict_markers, ApfsDiffSummary, OverlayDirtyContext,
+    },
+    manifest::{EntryKind, Manifest, ManifestEntry},
     materialize::reset_to_installed,
-    sync::{is_clean_against_manifest, sync_to_overlay},
+    plan::{join_os_path, plan_direct_commit, DirectPlan},
+    scan::is_clean_against_manifest,
 };
-use crate::store::BoundWorkspace;
-use layerfs_content::ObjectId;
-use layerfs_protocol::daemon::MountWork;
+use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
+use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
+use layerfs_protocol::daemon::{DirtyReport, MountWork, WorkspaceToken};
 use std::{
     fmt, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -23,7 +28,7 @@ struct ApfsState {
     clean_commit_root: Option<ObjectId>,
 }
 
-/// One mounted macOS APFSX ASIF Workspace owned by `Exported`.
+/// One mounted macOS APFSX sparse-raw Workspace owned by `Exported`.
 pub(crate) struct ApfsExport {
     dev_node: String,
     mount_point: PathBuf,
@@ -41,6 +46,7 @@ impl ApfsExport {
         cache: Arc<ApfsCache>,
         base_root: ObjectId,
         manifest: Manifest,
+        promote_on_clean: Option<ObjectId>,
     ) -> Self {
         Self {
             dev_node,
@@ -50,7 +56,7 @@ impl ApfsExport {
             state: Mutex::new(ApfsState {
                 manifest,
                 base_root,
-                clean_commit_root: None,
+                clean_commit_root: promote_on_clean,
             }),
             syncs: AtomicU64::new(0),
         }
@@ -74,28 +80,94 @@ impl ApfsExport {
         }
     }
 
-    /// Synchronizes all uncommitted APFSX modifications into the Workspace's
-    /// overlay before `status`, `dirty`, `list_changes`, or `commit`.
-    pub(crate) fn sync_to_overlay(&self, workspace: &BoundWorkspace) -> Result<bool, String> {
-        let mut state = self
+    /// Scans `mount_point` against `Manifest` and prepares a direct-commit
+    /// plan while holding no overlay write locks.
+    pub(crate) fn prepare_commit(&self, workspace: &BoundWorkspace) -> Result<DirectPlan, String> {
+        let state = self
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let changed = sync_to_overlay(&self.mount_point, workspace, &mut state.manifest)?;
-        if changed {
-            state.clean_commit_root = None;
-        }
+        let plan = plan_direct_commit(&self.mount_point, &state.manifest, workspace)?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        Ok(changed)
+        Ok(plan)
     }
 
-    /// Marks `new_root` as committed cleanly on this APFSX image so an
-    /// unmodified detach can promote the image into the base-image cache.
-    pub(crate) fn note_committed(&self, new_root: ObjectId) {
-        if let Ok(mut state) = self.state.lock() {
-            state.base_root = new_root;
-            state.clean_commit_root = Some(new_root);
+    /// Runs a prepared direct-from-APFSX Commit without staging payloads into
+    /// the Workspace overlay. Updates `Manifest` only after publication succeeds.
+    pub(crate) fn execute_commit(
+        &self,
+        workspace: &BoundWorkspace,
+        options: &CommitOptions,
+        plan: DirectPlan,
+    ) -> Result<CommitSuccess, Box<CommitFailure>> {
+        let work_dir = self.mount_point.clone();
+        match plan {
+            DirectPlan::Unchanged => workspace.commit_direct(options, false, |ctx, _| {
+                let local_root = ObjectId::from_bytes(&ctx.capture.base_root).map_err(|error| {
+                    crate::store::CommitError::Content {
+                        error,
+                        provider: None,
+                    }
+                })?;
+                Ok(FilesystemRootId(local_root))
+            }),
+            DirectPlan::Changed(change_plan) => {
+                let mut next_manifest = change_plan.next_manifest.clone();
+                let temp_dirs = change_plan.temp_dirs.clone();
+                let scratch_root = self
+                    .image_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(std::env::temp_dir);
+                let res = workspace.commit_direct(options, true, move |ctx, consumer| {
+                    produce_direct_root(&work_dir, &scratch_root, &change_plan, ctx, consumer)
+                })?;
+
+                // If fast-forward published, advance Manifest in place (refreshing
+                // ctimes on any `chmod 000` files/dirs whose perms were briefly toggled).
+                if res.replaced.is_none() {
+                    if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
+                        res.history
+                    {
+                        refresh_toggled_entries(&self.mount_point, &temp_dirs, &mut next_manifest);
+                        if let Ok(mut state) = self.state.lock() {
+                            state.manifest = next_manifest;
+                            state.base_root = record.root;
+                            state.clean_commit_root = Some(record.root);
+                        }
+                    }
+                }
+                Ok(res)
+            }
         }
+    }
+
+    /// Computes live APFSX uncommitted diffs without touching `overlay.sqlite`.
+    pub(crate) fn diff_summary(&self) -> Result<ApfsDiffSummary, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "apfs state lock poisoned".to_owned())?;
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        diff_live(&self.mount_point, &state.manifest)
+    }
+
+    /// Builds a `DirtyReport` directly from APFSX state without overlay staging.
+    pub(crate) fn dirty_report(
+        &self,
+        token: WorkspaceToken,
+        overlay: OverlayDirtyContext<'_>,
+    ) -> Result<Option<DirtyReport>, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "apfs state lock poisoned".to_owned())?;
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        build_dirty_report(token, &self.mount_point, &state.manifest, overlay)
+    }
+
+    pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
+        has_conflict_markers(&self.mount_point, rel_slash_path)
     }
 
     /// Reconciles the live APFSX tree when a merged Commit installed a root
@@ -116,7 +188,7 @@ impl ApfsExport {
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let manifest = reset_to_installed(&base, &self.mount_point)?;
+        let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
         if !manifest.entries.contains_key(b".fseventsd".as_slice()) {
             strip_macos_fseventsd(&self.mount_point);
         }
@@ -126,12 +198,15 @@ impl ApfsExport {
         Ok(())
     }
 
-    /// Checks right before a normal detach whether the mounted tree is still
-    /// byte-for-byte identical to the last committed root so its image can be
-    /// promoted into the base cache after detach.
+    /// Checks right before a detach whether this image represents an uncached
+    /// clean committed/cold root that should be promoted into `apfs-cache`.
+    /// Skips the tree scan completely (`0 ms`) whenever the root is already cached.
     pub(crate) fn prepare_promote_before_detach(&self) -> Option<(ObjectId, Manifest)> {
         let state = self.state.lock().ok()?;
         let root = state.clean_commit_root?;
+        if self.cache.has_cached_root(root) {
+            return None;
+        }
         if is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false) {
             Some((root, state.manifest.clone()))
         } else {
@@ -144,20 +219,41 @@ impl ApfsExport {
             .detach_image(&self.mount_point, &self.dev_node, force)
     }
 
-    /// Disposes or promotes the detached ASIF image and removes the mount dir
-    /// unless it was an explicit adopted `--path` target.
+    /// Disposes or promotes the detached sparse raw image and removes the mount
+    /// dir unless it was an explicit adopted `--path` target.
     pub(crate) fn finish_after_detach(&self, promote: Option<(ObjectId, Manifest)>, adopted: bool) {
+        if !adopted {
+            let _ = fs::remove_dir(&self.mount_point);
+        }
         match promote {
             Some((root, manifest)) => {
                 self.cache
                     .promote_clean_image(&self.image_path, &manifest, root);
             }
             None => {
-                let _ = fs::remove_file(&self.image_path);
+                self.cache.unlink_async(self.image_path.clone());
             }
         }
-        if !adopted {
-            let _ = fs::remove_dir(&self.mount_point);
+    }
+}
+
+fn refresh_toggled_entries(work_dir: &Path, temp_dirs: &[Vec<u8>], manifest: &mut Manifest) {
+    for rel in temp_dirs {
+        if let Some(entry) = manifest.entries.get_mut(rel) {
+            if entry.kind == EntryKind::Dir && entry.mode & 0o100 == 0 {
+                let full = join_os_path(work_dir, rel);
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    *entry = ManifestEntry::from_meta(entry.serial, EntryKind::Dir, &meta, None);
+                }
+            }
+        }
+    }
+    for (rel, entry) in manifest.entries.iter_mut() {
+        if entry.kind == EntryKind::File && entry.mode & 0o400 == 0 {
+            let full = join_os_path(work_dir, rel);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                *entry = ManifestEntry::from_meta(entry.serial, EntryKind::File, &meta, None);
+            }
         }
     }
 }

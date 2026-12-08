@@ -2,6 +2,7 @@
 //! settlement.
 pub mod captured;
 pub mod digests;
+pub mod direct;
 pub(crate) mod fused;
 pub mod hints;
 pub(crate) mod live;

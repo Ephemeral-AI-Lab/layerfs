@@ -147,14 +147,44 @@ impl Service {
             }),
             Request::Status(token) => self.status(*token),
             Request::Cleanup(token) => self.cleanup(*token),
-            Request::Commit(control) => self.commit(control.token, |workspace, writeback| {
-                workspace.commit_captured(&CommitOptions {
-                    force: control.force,
-                    message: control.message.clone(),
-                    expected: control.expected,
-                    writeback,
+            Request::Commit(control) => {
+                #[cfg(target_os = "macos")]
+                if let Some(apfs) = self.apfs_export(control.token)? {
+                    let apfs_exec = apfs.clone();
+                    return self.commit_with(
+                        control.token,
+                        move |workspace| {
+                            apfs.prepare_commit(workspace).map_err(|detail| {
+                                super::super::nfs::export::kernel_failure(
+                                    ControlCode::Failed,
+                                    "commit:flush",
+                                    detail,
+                                )
+                            })
+                        },
+                        move |workspace, writeback, plan| {
+                            apfs_exec.execute_commit(
+                                workspace,
+                                &CommitOptions {
+                                    force: control.force,
+                                    message: control.message.clone(),
+                                    expected: control.expected,
+                                    writeback,
+                                },
+                                plan,
+                            )
+                        },
+                    );
+                }
+                self.commit(control.token, |workspace, writeback| {
+                    workspace.commit_captured(&CommitOptions {
+                        force: control.force,
+                        message: control.message.clone(),
+                        expected: control.expected,
+                        writeback,
+                    })
                 })
-            }),
+            }
             Request::Unmount(control) => self.unmount(*control),
             Request::ForceUnmount {
                 token,
@@ -320,6 +350,18 @@ impl Service {
         token: WorkspaceToken,
         run: impl FnOnce(&BoundWorkspace, bool) -> Result<CommitSuccess, Box<CommitFailure>>,
     ) -> Result<Success, Failure> {
+        self.commit_with(
+            token,
+            |_| Ok(()),
+            |workspace, writeback, ()| run(workspace, writeback),
+        )
+    }
+    fn commit_with<P>(
+        &self,
+        token: WorkspaceToken,
+        prepare: impl FnOnce(&BoundWorkspace) -> Result<P, Failure>,
+        run: impl FnOnce(&BoundWorkspace, bool, P) -> Result<CommitSuccess, Box<CommitFailure>>,
+    ) -> Result<Success, Failure> {
         // Retained custody of an earlier Commit gets its one resolution
         // first, after a writeback mount's drain; unresolved, it refuses this
         // Commit as admission would. A failed `fsync` of that drain is in the
@@ -335,6 +377,14 @@ impl Service {
             custody.disarm();
             return Err(failure);
         }
+        let prepared = match prepare(&workspace) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                self.settle_activity(token, Activity::Idle);
+                custody.disarm();
+                return Err(failure);
+            }
+        };
         // Writeback mount: the kernel's dirty pages are written out first,
         // then a refused write-out since the last Commit is its answer.
         self.phase(token, "drain");
@@ -351,7 +401,8 @@ impl Service {
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::CommitPublish);
         let notifier = self.entry_notifier(token, writeback);
-        let result = workspace.with_entry_notifier(notifier, || run(&workspace, writeback));
+        let result =
+            workspace.with_entry_notifier(notifier, || run(&workspace, writeback, prepared));
         // Persist any known publication immediately so unwinding during kernel
         // invalidation or post-run hooks preserves `LocalFailure` + `published`.
         let published = match &result {
@@ -380,17 +431,6 @@ impl Service {
             }) => {
                 self.phase(token, "invalidate");
                 self.invalidate(token, &workspace, *shown, *installed)
-            }
-            Ok(CommitSuccess {
-                replaced: None,
-                history: Some(layerfs_history::CommitOutcome::Committed { record, .. }),
-                ..
-            }) => {
-                #[cfg(target_os = "macos")]
-                self.note_apfs_committed(token, record.root);
-                #[cfg(not(target_os = "macos"))]
-                let _ = record;
-                Ok(())
             }
             _ => Ok(()),
         };

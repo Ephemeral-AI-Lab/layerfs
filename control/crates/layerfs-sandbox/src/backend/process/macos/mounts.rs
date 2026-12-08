@@ -44,6 +44,7 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
     if !under(directory)?.is_empty() {
         return Err(io::Error::other("a mount under the local Sandbox remains"));
     }
+    super::mount_table::eject_images_under(directory);
     if let Some(home) = linked_home(directory) {
         if let Ok(entries) = std::fs::read_dir(&home) {
             for entry in entries.flatten() {

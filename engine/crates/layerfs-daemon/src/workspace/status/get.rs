@@ -34,8 +34,6 @@ impl Service {
         Ok(success)
     }
     pub(crate) fn status(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        #[cfg(target_os = "macos")]
-        self.sync_apfs(token)?;
         let (workspace, binding, activity, epoch, published, kernel) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;

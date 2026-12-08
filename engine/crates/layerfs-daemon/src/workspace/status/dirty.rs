@@ -66,8 +66,6 @@ pub(crate) fn join(parent: &str, name: &str) -> String {
 impl Service {
     /// The uncommitted changes of one bound Workspace, or `None` when clean.
     pub(crate) fn dirty(&self, token: WorkspaceToken) -> Result<Option<DirtyReport>, Failure> {
-        #[cfg(target_os = "macos")]
-        self.sync_apfs(token)?;
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             bound(&entries, token)?.workspace.clone()
@@ -77,6 +75,35 @@ impl Service {
         let state = self.job(route, |client, route| client.state(route))?;
         let pending = workspace.pending_conflicts().map_err(Failure::Workspace)?;
         let moved = state.base_root != *binding.effective_root.as_bytes();
+        #[cfg(target_os = "macos")]
+        if let Some(apfs) = self.apfs_export(token)? {
+            let has_cap = state.captured.is_some() || state.consolidating.is_some();
+            let apfs_report = apfs
+                .dirty_report(
+                    token,
+                    crate::workspace::apfs::inspect::OverlayDirtyContext {
+                        dirty_inodes: state.dirty_inodes,
+                        dirty_entries: state.dirty_directory_entries,
+                        has_capture_or_consolidating: has_cap,
+                        moved,
+                        pending: pending.as_deref(),
+                    },
+                )
+                .map_err(|detail| {
+                    Failure::Kernel(Box::new(crate::workspace::receipts::KernelFailure {
+                        code: layerfs_protocol::daemon::ControlCode::Failed,
+                        phase: "apfs:dirty",
+                        detail,
+                        evidence: None,
+                    }))
+                })?;
+            if state.dirty_inodes == 0 && state.dirty_directory_entries == 0 {
+                return Ok(apfs_report);
+            }
+            if apfs_report.is_some() {
+                return Ok(apfs_report);
+            }
+        }
         // A failed Commit's capture being folded back (`consolidating`) holds
         // changes the active counts no longer show, as Commit's own up-to-date
         // check knows (#679 review).

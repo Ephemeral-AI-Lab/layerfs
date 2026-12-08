@@ -43,9 +43,17 @@ fn page(args: &SdkValue) -> Result<Option<Page>, String> {
 
 pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
     let page = page(args).map_err(args::failed)?;
-    let workspace = selected(service, args)?;
-    let activity = service.operator_activity(text(args, "path")?);
+    let path = text(args, "path")?;
+    let activity = service.operator_activity(path);
     let under = args.get_text("under");
+    #[cfg(target_os = "macos")]
+    if let Some((apfs, _)) = service
+        .apfs_export_by_directory(path)
+        .map_err(|e| args::failed(format!("{e:?}")))?
+    {
+        return apfs_changed(&apfs, under, page.as_ref(), activity);
+    }
+    let workspace = selected(service, args)?;
     let found = service
         .changed(&workspace, under, page.as_ref())
         .map_err(|e| args::failed(format!("{e:?}")))?;
@@ -58,14 +66,7 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             ])
         })
         .collect();
-    let (word, phase, since) = match activity {
-        Some((activity, phase, since)) => (
-            SdkValue::text(format!("{activity:?}")),
-            SdkValue::opt_text(Some(phase).filter(|phase| !phase.is_empty())),
-            SdkValue::Int(since),
-        ),
-        None => (SdkValue::Null, SdkValue::Null, SdkValue::Null),
-    };
+    let (word, phase, since) = format_activity(activity);
     Ok(SdkValue::map([
         ("entries", SdkValue::List(entries)),
         ("partial", SdkValue::Bool(found.partial)),
@@ -73,6 +74,81 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             "next",
             SdkValue::opt_text(found.next.map(|next| next.text())),
         ),
+        ("activity", word),
+        ("activityPhase", phase),
+        ("activitySinceMs", since),
+    ]))
+}
+
+fn format_activity(
+    activity: Option<(layerfs_protocol::daemon::Activity, &'static str, i64)>,
+) -> (SdkValue, SdkValue, SdkValue) {
+    match activity {
+        Some((activity, phase, since)) => (
+            SdkValue::text(format!("{activity:?}")),
+            SdkValue::opt_text(Some(phase).filter(|phase| !phase.is_empty())),
+            SdkValue::Int(since),
+        ),
+        None => (SdkValue::Null, SdkValue::Null, SdkValue::Null),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apfs_changed(
+    apfs: &crate::workspace::apfs::ApfsExport,
+    under: Option<&str>,
+    page: Option<&Page>,
+    activity: Option<(layerfs_protocol::daemon::Activity, &'static str, i64)>,
+) -> Answer {
+    let diff = apfs.diff_summary().map_err(args::failed)?;
+    let prefix = under.map(|u| {
+        let trimmed = u.trim_matches('/');
+        if trimmed.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{trimmed}")
+        }
+    });
+    let filtered: Vec<_> = diff
+        .paths
+        .into_iter()
+        .filter(|c| match &prefix {
+            None => true,
+            Some(p) if p == "/" => true,
+            Some(p) => {
+                c.path == *p
+                    || (c.path.len() > p.len()
+                        && c.path.starts_with(p.as_str())
+                        && c.path.as_bytes()[p.len()] == b'/')
+            }
+        })
+        .collect();
+    let start = match page.and_then(|p| p.from.as_ref()) {
+        Some(Position::Inode(idx)) => (*idx as usize).min(filtered.len()),
+        _ => 0,
+    };
+    let limit = page.map_or(ROWS, |p| p.rows);
+    let end = start.saturating_add(limit).min(filtered.len());
+    let partial = end < filtered.len();
+    let next = partial.then(|| Position::Inode(end as u64).text());
+    let entries = filtered[start..end]
+        .iter()
+        .map(|c| {
+            SdkValue::map([
+                ("path", SdkValue::Text(c.path.clone())),
+                ("change", SdkValue::text(c.lower_kind())),
+                (
+                    "type",
+                    SdkValue::text(if c.is_dir { "dir" } else { "file" }),
+                ),
+            ])
+        })
+        .collect();
+    let (word, phase, since) = format_activity(activity);
+    Ok(SdkValue::map([
+        ("entries", SdkValue::List(entries)),
+        ("partial", SdkValue::Bool(partial)),
+        ("next", SdkValue::opt_text(next)),
         ("activity", word),
         ("activityPhase", phase),
         ("activitySinceMs", since),

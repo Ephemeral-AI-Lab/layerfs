@@ -70,9 +70,9 @@ impl CapturedLogical {
 /// The Save's sink, and beside it the namespace objects this attempt
 /// constructed. They stay with the attempt: nothing is placed in the shared
 /// cache here, and a refused object ends construction as it did.
-struct Staging<'s, 'a, 'c> {
-    sink: SaveSink<'s, 'a>,
-    constructed: Option<&'c mut ConstructedObjects>,
+pub(super) struct Staging<'s, 'a, 'c> {
+    pub(super) sink: SaveSink<'s, 'a>,
+    pub(super) constructed: Option<&'c mut ConstructedObjects>,
 }
 impl FinalizedConsumer for Staging<'_, '_, '_> {
     fn accept(&mut self, object: FinalizedObject) -> ContentResult<()> {
@@ -140,7 +140,7 @@ impl BoundWorkspace {
                     }
                 },
                 options,
-                via,
+                (via, false),
                 timing,
             )
         });

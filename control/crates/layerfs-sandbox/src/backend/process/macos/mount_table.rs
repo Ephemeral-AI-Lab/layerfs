@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MOUNT: &str = "/sbin/mount";
 const UMOUNT: &str = "/sbin/umount";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const UNMOUNT_WAIT: Duration = Duration::from_secs(60);
@@ -42,12 +41,9 @@ fn output(program: &str, args: &[&str]) -> io::Result<(bool, String)> {
     ))
 }
 
-/// Every mount point now, from `mount`'s `<what> on <point> (<options>)`.
+/// Every mount point now, from `getfsstat(MNT_NOWAIT)` (`<what> on <point> (<options>)`).
 pub(crate) fn mount_points() -> io::Result<Vec<PathBuf>> {
-    let (ran, text) = output(MOUNT, &[])?;
-    if !ran {
-        return Err(io::Error::other("mount listing failed"));
-    }
+    let text = mount_table()?;
     Ok(text.lines().filter_map(mount_point).collect())
 }
 
@@ -153,7 +149,9 @@ pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     unmount_output(&mut stderr, &mut output);
     if status.success() || !mount_points()?.iter().any(|p| p == point) {
         if let Some(dev) = image_dev {
-            let _ = self::output(HDIUTIL, &["detach", "-force", &dev]);
+            if layerfs_os::process::eject_disk(&dev).is_err() {
+                let _ = self::output(HDIUTIL, &["detach", "-force", &dev]);
+            }
         }
         return Ok(());
     }
@@ -176,10 +174,7 @@ fn unmount_output(stderr: &mut Option<std::process::ChildStderr>, output: &mut V
 /// whole-disk `/dev/diskN` node from `hdiutil info` so it can be detached
 /// after `umount -f`. Never matches non-image physical disks.
 fn disk_image_for_mount(point: &Path) -> Option<String> {
-    let (ok, table) = output(MOUNT, &[]).ok()?;
-    if !ok {
-        return None;
-    }
+    let table = mount_table().ok()?;
     let dev = table.lines().find_map(|line| {
         let (src, rest) = line.split_once(" on ")?;
         let (mnt, said) = rest.rsplit_once(" (")?;
@@ -210,4 +205,44 @@ fn disk_image_for_mount(point: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Ejects any disk image listed in `hdiutil info` whose backing file lives
+/// under `directory` (e.g. left by a crashed/killed daemon before deleting its
+/// folder), avoiding orphaned `/dev/diskN` nodes.
+pub(crate) fn eject_images_under(directory: &Path) {
+    let Ok((true, info)) = output(HDIUTIL, &["info"]) else {
+        return;
+    };
+    let mut prefixes = vec![directory.to_path_buf()];
+    if let Ok(real) = directory.canonicalize() {
+        if real != directory {
+            prefixes.push(real);
+        }
+    }
+    for block in info.split("================================================") {
+        let mut matched = false;
+        let mut whole: Option<String> = None;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("image-path") {
+                if let Some((_, val)) = rest.split_once(':') {
+                    let p = Path::new(val.trim());
+                    if prefixes.iter().any(|pre| p.starts_with(pre)) {
+                        matched = true;
+                    }
+                }
+            }
+            let tok = line.split_whitespace().next().unwrap_or("");
+            if tok.starts_with("/dev/disk") && whole.is_none() {
+                whole = Some(tok.to_owned());
+            }
+        }
+        if matched {
+            if let Some(dev) = whole {
+                if layerfs_os::process::eject_disk(&dev).is_err() {
+                    let _ = output(HDIUTIL, &["detach", "-force", &dev]);
+                }
+            }
+        }
+    }
 }

@@ -218,3 +218,385 @@ pub fn set_mtime_nofollow(path: &Path, seconds: i64, nanoseconds: u32) -> io::Re
     )
     .map_err(io::Error::from)
 }
+
+/// Sets both atime and mtime of an already-open file descriptor (`futimens`).
+pub fn set_mtime_fd(file: &std::fs::File, seconds: i64, nanoseconds: u32) -> io::Result<()> {
+    let ts = nix::sys::time::TimeSpec::new(seconds, i64::from(nanoseconds));
+    nix::sys::stat::futimens(file, &ts, &ts).map_err(io::Error::from)
+}
+
+/// Unmounts `path` directly via `unmount(2)` (`MNT_FORCE` when `force` is true).
+#[allow(unsafe_code)]
+pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+    let flags = if force { libc::MNT_FORCE } else { 0 };
+    // SAFETY: `c_path` is a valid NUL-terminated C string alive for the call.
+    let rc = unsafe { libc::unmount(c_path.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Ejects an unmounted virtual disk image device (`/dev/diskN` or `/dev/rdiskN`)
+/// directly via `DKIOCEJECT` (`_IO('d', 21)`) on its raw character device.
+#[allow(unsafe_code)]
+pub fn eject_disk(dev_node: &str) -> io::Result<()> {
+    const DKIOCEJECT: libc::c_ulong = 0x2000_6415;
+    let raw = if let Some(rest) = dev_node.strip_prefix("/dev/disk") {
+        format!("/dev/rdisk{rest}")
+    } else if dev_node.starts_with("/dev/rdisk") {
+        dev_node.to_owned()
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unexpected disk device path: {dev_node}"),
+        ));
+    };
+    let c_raw = CString::new(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains interior NUL"))?;
+    // SAFETY: `c_raw` is a valid NUL-terminated C string; `open` returns an fd
+    // or -1; `ioctl(DKIOCEJECT)` takes no extra argument; `close` closes the fd.
+    let fd = unsafe { libc::open(c_raw.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::ioctl(fd, DKIOCEJECT) };
+    let err = if rc == 0 {
+        None
+    } else {
+        Some(io::Error::last_os_error())
+    };
+    unsafe { libc::close(fd) };
+    match err {
+        None => Ok(()),
+        Some(e) => Err(e),
+    }
+}
+
+/// Non-blocking kernel mount table listing (`getfsstat(..., MNT_NOWAIT)`) in
+/// `/sbin/mount` line format (`<from> on <on> (<fs>)\n`), spawning no process.
+#[allow(unsafe_code)]
+pub fn mount_table_fast() -> io::Result<String> {
+    // SAFETY: null buffer queries the current mount count without waiting.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cap = (count as usize).saturating_add(16);
+    let mut entries: Vec<std::mem::MaybeUninit<libc::statfs>> =
+        vec![std::mem::MaybeUninit::zeroed(); cap];
+    let bufsize = i32::try_from(cap.saturating_mul(std::mem::size_of::<libc::statfs>()))
+        .map_err(|_| invalid("getfsstat buffer size"))?;
+    // SAFETY: `entries` holds `bufsize` bytes of `libc::statfs`.
+    let got = unsafe { libc::getfsstat(entries.as_mut_ptr().cast(), bufsize, libc::MNT_NOWAIT) };
+    if got < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let got = (got as usize).min(cap);
+    let mut out = String::with_capacity(got * 96);
+    for slot in &entries[..got] {
+        // SAFETY: `getfsstat` initialized the first `got` entries.
+        let st = unsafe { slot.assume_init_ref() };
+        let from = c_char_lossy(&st.f_mntfromname);
+        let on = c_char_lossy(&st.f_mntonname);
+        let fs = c_char_lossy(&st.f_fstypename);
+        out.push_str(&from);
+        out.push_str(" on ");
+        out.push_str(&on);
+        out.push_str(" (");
+        out.push_str(&fs);
+        out.push_str(")\n");
+    }
+    Ok(out)
+}
+
+fn c_char_lossy(buf: &[libc::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Entry kind reported by `getattrlistbulk(2)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BulkEntryKind {
+    /// Regular file (`VREG`).
+    File,
+    /// Directory (`VDIR`).
+    Dir,
+    /// Symbolic link (`VLNK`).
+    Symlink,
+    /// Any other filesystem object type.
+    Other,
+}
+
+/// One directory entry returned by [`read_dir_bulk`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BulkEntry {
+    /// Raw entry filename bytes (never `.` or `..`).
+    pub name: Vec<u8>,
+    /// Object kind (`VREG`, `VDIR`, `VLNK`, or `Other`).
+    pub kind: BulkEntryKind,
+    /// Full POSIX mode bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    /// Logical file size in bytes (0 for directories).
+    pub size: u64,
+    /// Modification time seconds.
+    pub mtime_sec: i64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
+    /// Status-change time seconds.
+    pub ctime_sec: i64,
+    /// Status-change time nanoseconds.
+    pub ctime_nsec: u32,
+    /// Volume-local inode number (`ATTR_CMN_FILEID`).
+    pub ino: u64,
+}
+
+/// Reads every entry of `dir` along with its `stat` attributes in batched
+/// `getattrlistbulk(2)` calls, avoiding per-entry `lstat(2)` syscalls.
+pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut entries = Vec::new();
+    read_dir_bulk_into(dir, &mut buf, &mut entries)?;
+    Ok(entries)
+}
+
+/// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
+/// output vector `entries` across directories to avoid per-directory allocations.
+#[allow(unsafe_code)]
+pub fn read_dir_bulk_into(
+    dir: &Path,
+    buf: &mut Vec<u8>,
+    entries: &mut Vec<BulkEntry>,
+) -> io::Result<()> {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+    const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
+    const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+    const FSOPT_NOFOLLOW: u64 = 0x1;
+    const VREG: u32 = 1;
+    const VDIR: u32 = 2;
+    const VLNK: u32 = 5;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    extern "C" {
+        fn getattrlistbulk(
+            dirfd: libc::c_int,
+            attr_list: *mut AttrList,
+            attr_buf: *mut libc::c_void,
+            buffer_size: libc::size_t,
+            options: u64,
+        ) -> libc::c_int;
+    }
+
+    entries.clear();
+    if buf.len() < 32 * 1024 {
+        buf.resize(64 * 1024, 0);
+    }
+
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "dir contains interior NUL"))?;
+    // SAFETY: `c_dir` is NUL-terminated; returned fd is closed on all exits.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut al = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_RETURNED_ATTRS
+            | ATTR_CMN_NAME
+            | ATTR_CMN_OBJTYPE
+            | ATTR_CMN_MODTIME
+            | ATTR_CMN_CHGTIME
+            | ATTR_CMN_ACCESSMASK
+            | ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: ATTR_FILE_DATALENGTH,
+        forkattr: 0,
+    };
+    let result = (|| -> io::Result<()> {
+        loop {
+            // SAFETY: `al` matches Darwin `struct attrlist` (24 bytes); `buf` is
+            // writable for `buf.len()` bytes; `fd` is a valid open directory fd.
+            let count = unsafe {
+                getattrlistbulk(
+                    fd,
+                    &mut al,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    FSOPT_NOFOLLOW,
+                )
+            };
+            if count < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if count == 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            for _ in 0..count {
+                let rec_len = read_u32_ne(buf, offset)? as usize;
+                if rec_len < 24 || offset.saturating_add(rec_len) > buf.len() {
+                    return Err(invalid("getattrlistbulk record length"));
+                }
+                let rec = &buf[offset..offset + rec_len];
+                offset += rec_len;
+
+                let ret_common = read_u32_ne(rec, 4)?;
+                let ret_file = read_u32_ne(rec, 16)?;
+                let mut cur = 24usize;
+
+                let name = if ret_common & ATTR_CMN_NAME != 0 {
+                    let data_off = read_i32_ne(rec, cur)?;
+                    let data_len = read_u32_ne(rec, cur + 4)? as usize;
+                    let start = cur
+                        .checked_add_signed(data_off as isize)
+                        .ok_or_else(|| invalid("getattrlistbulk name offset"))?;
+                    let end = start.saturating_add(data_len);
+                    if end > rec.len() {
+                        return Err(invalid("getattrlistbulk name bounds"));
+                    }
+                    cur += 8;
+                    let raw = &rec[start..end];
+                    let trimmed = match raw.iter().position(|&b| b == 0) {
+                        Some(nul) => &raw[..nul],
+                        None => raw,
+                    };
+                    trimmed.to_vec()
+                } else {
+                    return Err(invalid("getattrlistbulk missing name"));
+                };
+
+                let kind = if ret_common & ATTR_CMN_OBJTYPE != 0 {
+                    let raw_kind = read_u32_ne(rec, cur)?;
+                    cur += 4;
+                    match raw_kind {
+                        VREG => BulkEntryKind::File,
+                        VDIR => BulkEntryKind::Dir,
+                        VLNK => BulkEntryKind::Symlink,
+                        _ => BulkEntryKind::Other,
+                    }
+                } else {
+                    return Err(invalid("getattrlistbulk missing objtype"));
+                };
+
+                let (mtime_sec, mtime_nsec) = if ret_common & ATTR_CMN_MODTIME != 0 {
+                    let sec = read_i64_ne(rec, cur)?;
+                    let nsec = read_i64_ne(rec, cur + 8)?;
+                    cur += 16;
+                    (sec, u32::try_from(nsec).unwrap_or(0))
+                } else {
+                    (0, 0)
+                };
+
+                let (ctime_sec, ctime_nsec) = if ret_common & ATTR_CMN_CHGTIME != 0 {
+                    let sec = read_i64_ne(rec, cur)?;
+                    let nsec = read_i64_ne(rec, cur + 8)?;
+                    cur += 16;
+                    (sec, u32::try_from(nsec).unwrap_or(0))
+                } else {
+                    (0, 0)
+                };
+
+                let mode = if ret_common & ATTR_CMN_ACCESSMASK != 0 {
+                    let m = read_u32_ne(rec, cur)?;
+                    cur += 4;
+                    m & 0o7777
+                } else {
+                    0
+                };
+
+                let ino = if ret_common & ATTR_CMN_FILEID != 0 {
+                    let id = read_u64_ne(rec, cur)?;
+                    cur += 8;
+                    id
+                } else {
+                    0
+                };
+
+                let size = if ret_file & ATTR_FILE_DATALENGTH != 0 {
+                    let sz = read_i64_ne(rec, cur)?;
+                    u64::try_from(sz).unwrap_or(0)
+                } else {
+                    0
+                };
+
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                entries.push(BulkEntry {
+                    name,
+                    kind,
+                    mode,
+                    size,
+                    mtime_sec,
+                    mtime_nsec,
+                    ctime_sec,
+                    ctime_nsec,
+                    ino,
+                });
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: `fd` was opened above and is closed once here.
+    unsafe { libc::close(fd) };
+    result
+}
+
+fn read_u32_ne(buf: &[u8], off: usize) -> io::Result<u32> {
+    let slice = buf
+        .get(off..off + 4)
+        .ok_or_else(|| invalid("bulk attr u32 bounds"))?;
+    Ok(u32::from_ne_bytes(slice.try_into().unwrap()))
+}
+
+fn read_i32_ne(buf: &[u8], off: usize) -> io::Result<i32> {
+    let slice = buf
+        .get(off..off + 4)
+        .ok_or_else(|| invalid("bulk attr i32 bounds"))?;
+    Ok(i32::from_ne_bytes(slice.try_into().unwrap()))
+}
+
+fn read_u64_ne(buf: &[u8], off: usize) -> io::Result<u64> {
+    let slice = buf
+        .get(off..off + 8)
+        .ok_or_else(|| invalid("bulk attr u64 bounds"))?;
+    Ok(u64::from_ne_bytes(slice.try_into().unwrap()))
+}
+
+fn read_i64_ne(buf: &[u8], off: usize) -> io::Result<i64> {
+    let slice = buf
+        .get(off..off + 8)
+        .ok_or_else(|| invalid("bulk attr i64 bounds"))?;
+    Ok(i64::from_ne_bytes(slice.try_into().unwrap()))
+}

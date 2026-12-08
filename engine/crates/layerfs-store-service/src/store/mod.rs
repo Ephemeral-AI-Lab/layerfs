@@ -19,6 +19,7 @@ pub use super::workspace::bind::request::{
     BindError, BindIntent, BindPhase, BindRefusal, BindRequest, BindSuccess, CloseError,
     NamedBindRequest,
 };
+pub use super::workspace::commit::direct::DirectConstruct;
 pub use super::workspace::commit::outcome::{
     CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitPhase, CommitSuccess,
     MergeReport, ReleasedOwner,
