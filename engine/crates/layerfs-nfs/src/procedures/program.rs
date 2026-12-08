@@ -265,6 +265,28 @@ pub fn call(
         _ => Err(Accept::ProcedureUnavailable),
     }
 }
+
+/// Appends the failure shape of `procedure` with `NFS3ERR_IO` (RFC 1813
+/// `*3resfail`) to an accepted reply, for a call served without the kernel.
+/// NULL has no result to fail and an unknown procedure is no NFS call: both
+/// are refused at the RPC level.
+pub(crate) fn terminal_io(procedure: u32, out: &mut Writer) -> Result<(), Accept> {
+    // A `post_op_attr` and each half of a `wcc_data` are one absent optional.
+    let absent = match procedure {
+        0 => return Err(Accept::SystemErr),
+        1 => 0,
+        3..=6 | 16..=20 => 1,
+        2 | 7..=13 | 21 => 2,
+        15 => 3,
+        14 => 4,
+        _ => return Err(Accept::ProcedureUnavailable),
+    };
+    out.u32(Status::Io.code());
+    for _ in 0..absent {
+        out.bool(false);
+    }
+    Ok(())
+}
 /// The serial of the call's handle argument; a handle that is not accepted is
 /// the procedure's own failure status, not an RPC refusal.
 fn handle(kernel: &Kernel, arguments: &mut Reader<'_>) -> Result<Result<u64, Status>, Garbage> {

@@ -20,13 +20,13 @@ use client::{
     Client, How, Set, ACCES, EXIST, INVAL, ISDIR, JUKEBOX, NAMETOOLONG, NOENT, NOTDIR, NOTEMPTY,
     NOTSUPP, NOT_SYNC, OK, PERM, STALE,
 };
-use layerfs_daemon::Mounted;
+use layerfs_daemon::{store::CommitError, Mounted, OwnerError, ServiceClass};
 use std::{
     fs,
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, mpsc, Arc},
     time::Duration,
 };
 
@@ -34,6 +34,7 @@ const UID: u32 = 501;
 const GID: u32 = 20;
 const FILE_SYNC: u32 = 2;
 const NOSPC: u32 = 28;
+const IO: u32 = 5;
 const LINUX_SILLY: &[u8] = b".nfs00000000000012ab00000001";
 const MAC_SILLY: &[u8] = b".nfs.20051025.b896";
 
@@ -56,6 +57,14 @@ fn pattern(seed: u32, length: usize) -> Vec<u8> {
     (0..length)
         .map(|n| (n as u32).wrapping_mul(31).wrapping_add(seed * 97) as u8)
         .collect()
+}
+/// Waits for `condition` to hold, for five seconds at most.
+fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let settled = std::time::Instant::now() + Duration::from_secs(5);
+    while !condition() && std::time::Instant::now() < settled {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(condition(), "{what}");
 }
 /// The files an export spilled into `dir`, and their bytes.
 fn spilled(dir: &Path) -> (usize, u64) {
@@ -1963,6 +1972,186 @@ fn rename_over_an_existing_target_and_commit_avoid_redundant_owner_jobs_and_orph
 
     drop(c);
     let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// A WRITE of two windows whose second panics before its visit: the first
+/// window is published and keeps its ticket until the reply was received.
+#[test]
+fn two_window_write_panic_notifies_retained_before_reply_and_releases_ticket_after() {
+    let base = temp("write-window-panic");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+
+    // The first window publishes and holds its ticket; the second panics
+    // before its visit.
+    let window = layerfs_overlay::WRITE_WINDOW;
+    *watch.panic_write_at.lock().unwrap() = Some(window as u64);
+    let sent = watch.wire.counts.lock().unwrap().0;
+    assert_eq!(
+        c.write(&file, 0, &pattern(3, 2 * window)).map(|_| OK),
+        Err(IO)
+    );
+    // The Workspace was told while the client still waited for the reply.
+    assert_eq!(
+        *watch.retained_notified.lock().unwrap(),
+        vec![(sent + 1, sent)]
+    );
+    assert_eq!(watch.published.load(Ordering::Acquire), 1);
+    assert!(server.terminal());
+    assert_eq!(server.panicked_calls(), 1);
+    assert!(server.commit_refused());
+    // The published window's ticket is released only now, after the reply.
+    until("the published window's ticket is released", || {
+        watch.released_after.load(Ordering::Acquire) == 1
+    });
+    assert_eq!(
+        watch.released_before.load(Ordering::Acquire),
+        0,
+        "{:?}",
+        watch.log.lock().unwrap()
+    );
+    assert_eq!(server.retained_mutations(), 0);
+    assert_eq!(c.getattr(&file).map(|_| OK), Err(IO));
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+/// A ticket release that panics after the client's reply: that reply stands
+/// alone, the export is fenced, and a Commit waiting for the ticket's reply
+/// attempt is refused instead of waiting for it.
+#[test]
+fn reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_and_wakes_capture() {
+    let base = temp("reply-attempted-panic");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(spy::Retaining {
+            inner: Arc::new(Mounted(rig.bound.clone())),
+            bound: rig.bound.clone(),
+        }),
+        watch: watch.clone(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = rig.export_services(listener, services, UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+    let (file, _) = c.walk_to(&root, "README.md").unwrap();
+
+    let (release_parked, release_parked_signal) = mpsc::channel();
+    let (go_on, go_on_signal) = mpsc::channel();
+    *watch.pause_reply.lock().unwrap() = Some(spy::PauseMutation {
+        entered: release_parked,
+        proceed: go_on_signal,
+    });
+    watch.panic_reply_attempted.store(true, Ordering::Release);
+    let before = *watch.wire.counts.lock().unwrap();
+    let (count, _, _, _) = c.write(&file, 0, &pattern(5, 100_000)).unwrap();
+    assert_eq!(count as usize, 100_000);
+    assert_eq!(
+        *watch.wire.counts.lock().unwrap(),
+        (before.0 + 1, before.1 + 1)
+    );
+    let mut parked = false;
+    until("the ticket's release waits before the export", || {
+        parked |= release_parked_signal.try_recv().is_ok();
+        parked
+    });
+    // The reply stands as sent; the release of its ticket is still owed.
+    assert!(!server.terminal());
+    assert_eq!(watch.released_after.load(Ordering::Acquire), 1);
+    assert_eq!(
+        rig.bound
+            .operation()
+            .unwrap()
+            .overlay()
+            .resources()
+            .unwrap()
+            .counts
+            .reply_tickets,
+        1
+    );
+    let (refused, answered) = mpsc::channel();
+    let bound = rig.bound.clone();
+    let commit = std::thread::spawn(move || {
+        let _ = refused.send(
+            bound
+                .commit_captured(&layerfs_daemon::store::CommitOptions::default())
+                .map(|_| ()),
+        );
+    });
+    // No Capture passes a ticket whose reply attempt is still owed. Observe
+    // readiness re-checks directly instead of guessing from `!is_finished()`.
+    let ws_client = rig.client.workspace_client(rig.bound.route()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let general = || ws_client.diagnostics().unwrap().jobs[ServiceClass::General as usize];
+    let mut observed_wait = false;
+    while std::time::Instant::now() < deadline {
+        let before = general();
+        ws_client.resources().unwrap();
+        let check_end = std::time::Instant::now() + Duration::from_secs(1);
+        while general() < before + 2
+            && std::time::Instant::now() < check_end
+            && !commit.is_finished()
+        {
+            std::thread::yield_now();
+        }
+        if general() >= before + 2 && !commit.is_finished() {
+            observed_wait = true;
+            break;
+        }
+        assert!(!commit.is_finished(), "Commit exited before ticket release");
+    }
+    assert!(observed_wait, "Commit did not park in Capture readiness");
+    drop(ws_client);
+    go_on.send(()).unwrap();
+    until("the export is fenced", || server.terminal());
+    assert_eq!(server.panicked_calls(), 1);
+    let failure = answered
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(
+            failure.error,
+            CommitError::Owner(OwnerError::Unattempted { ref cause, .. })
+                if matches!(**cause, OwnerError::KernelRequestRetained)
+        ),
+        "{failure:?}"
+    );
+    drop(commit.join());
+    assert_eq!(
+        *watch.retained_notified.lock().unwrap(),
+        vec![(before.0 + 1, before.1 + 1)]
+    );
+    assert_eq!(watch.released_before.load(Ordering::Acquire), 0);
+    // No second reply followed the WRITE's on this socket.
+    assert_eq!(c.getattr(&file).map(|_| OK), Err(IO));
+
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.panicked_calls, 1);
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();

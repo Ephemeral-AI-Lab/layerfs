@@ -25,4 +25,6 @@ mod server;
 
 pub use kernel::Released;
 pub use procedures::program::TRANSFER_WINDOW;
-pub use server::{Count, ExportConfig, Refresher, Server};
+pub use server::{
+    Count, ExportConfig, Refresher, Server, ShutdownError, Unjoined, Unstopped, DEFAULT_DRAIN_WAIT,
+};

@@ -171,6 +171,10 @@ impl<T> ServiceReply<T> {
 /// request's services observe its mount's fence.
 pub trait MountServices: Send + Sync {
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError>;
+    /// A kernel request was retained without its reply or panicked, so the
+    /// confirmation it owes may never come. A Capture waiting on that
+    /// confirmation stops waiting; no reply or disposal follows from here.
+    fn request_retained(&self) {}
 }
 /// One kernel request's original operations. No concrete daemon command,
 /// completion, registry or application configuration crosses this boundary.

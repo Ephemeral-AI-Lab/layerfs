@@ -211,17 +211,27 @@ impl Service {
     pub(super) fn is_ending(&self) -> bool {
         self.ending.load(Ordering::Acquire)
     }
-    pub(super) fn admit(
+    /// The admission a Commit needs: no retained kernel custody, no admitted
+    /// operation, and a kernel route that still serves what it captures.
+    pub(super) fn admit_commit(
         &self,
         token: WorkspaceToken,
-        activity: Activity,
     ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
+        retained_kernel(&value.kernel, token)?;
         idle(value)?;
-        value.enter(activity);
+        check_live_kernel(&value.kernel)?;
+        value.enter(Activity::Committing);
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
+    }
+    /// Whether an admitted Commit may still capture: its kernel route kept
+    /// serving while the Commit drained, and retained no request since.
+    pub(super) fn check_commit_kernel(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let value = bound(&entries, token)?;
+        check_binding_kernel(&value.kernel, token)
     }
 }
 pub(super) fn bound(
@@ -271,25 +281,63 @@ fn check(value: &Binding, token: WorkspaceToken) -> Result<(), Failure> {
 impl Service {
     /// A daemon that ends normally gives every bound Workspace back before
     /// its process goes: the unmount path releases the Store-side mount
-    /// intent, so a stopped daemon cannot leave a permanent `MountsActive`,
-    /// and the Store's producer handle returns its kept ordinals.
+    /// intent, so a stopped daemon cannot leave a permanent `MountsActive`.
+    /// The registry lock is released before any Workspace is touched, and
+    /// the Store's producer handle returns its kept ordinals last.
     pub(crate) fn close_bound(&self) {
-        let workspaces: Vec<Arc<BoundWorkspace>> = match self.entries.lock() {
-            Ok(mut entries) => std::mem::take(&mut *entries)
-                .into_iter()
-                .filter_map(|(_, entry)| match entry {
-                    Entry::Bound(binding) => Some(binding.workspace),
-                    Entry::Binding => None,
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+        let taken = match self.entries.lock() {
+            Ok(mut entries) => std::mem::take(&mut *entries),
+            Err(_) => BTreeMap::new(),
         };
         self.changes.bump();
-        for workspace in workspaces {
-            let _ = workspace.close();
+        for (_, entry) in taken {
+            let Entry::Bound(binding) = entry else {
+                continue;
+            };
+            let Binding {
+                kernel, workspace, ..
+            } = *binding;
+            self.close_binding(kernel, workspace);
         }
         // Their last producer handle returns its kept ordinals (#768).
         self.store.release_producer();
+    }
+    /// An export that stopped has its engine mount revoked and its Workspace
+    /// closed. One still serving a call keeps both: the kernel is given back
+    /// when that call ends, and the mount record stays for the Store's
+    /// call `store.repair_mount_holders`.
+    fn close_binding(&self, kernel: Kernel, workspace: Arc<BoundWorkspace>) {
+        match kernel {
+            Kernel::Exported(exported) => self.close_export(*exported, workspace),
+            Kernel::ExportKept(kept) => {
+                if let Some(exported) = kept.exported {
+                    self.close_export(*exported, workspace);
+                } else {
+                    let _ = workspace.close();
+                }
+            }
+            kernel => {
+                drop(kernel);
+                let _ = workspace.close();
+            }
+        }
+    }
+    fn close_export(
+        &self,
+        exported: super::nfs::custody::Exported,
+        workspace: Arc<BoundWorkspace>,
+    ) {
+        let super::nfs::custody::Exported { server, mount, .. } = exported;
+        match server.try_shutdown() {
+            Ok(_released) => {
+                let _ = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+                    client.kernel_revoke(route, mount)
+                });
+                let _ = workspace.close();
+            }
+            // Still running or release failed; keep the handle without revoking or closing.
+            Err(_err) => drop(server),
+        }
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn retain_panicked_kernel(
@@ -368,6 +416,7 @@ impl Service {
             binding.kernel = Kernel::ExportKept(Box::new(super::nfs::custody::ExportKept {
                 ready: Some(leaving.ready),
                 stage,
+                detached: matches!(leaving.phase, MountPhase::Draining),
                 detail: "export teardown panicked".into(),
                 work: Some(leaving.work),
                 exported: None,
@@ -441,16 +490,49 @@ pub(super) fn idle(value: &Binding) -> Result<(), Failure> {
     }
 }
 
+/// Retained kernel custody answers before ordinary activity admission: the
+/// kernel half keeps exactly what its last operation left.
+pub(super) fn retained_kernel(kernel: &Kernel, token: WorkspaceToken) -> Result<(), Failure> {
+    match kernel {
+        Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
+        #[cfg(target_os = "linux")]
+        Kernel::Retained(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
+        _ => Ok(()),
+    }
+}
+/// Combined retained-custody and live-route check under the registry lock.
+pub(super) fn check_binding_kernel(kernel: &Kernel, token: WorkspaceToken) -> Result<(), Failure> {
+    retained_kernel(kernel, token)?;
+    check_live_kernel(kernel)
+}
+/// Whether the kernel route of `kernel` still serves what a Commit
+/// captures. A FUSE session or an export that retained or panicked a request
+/// holds custody the capture cannot read.
+fn check_live_kernel(kernel: &Kernel) -> Result<(), Failure> {
+    let failed = |route: &str| {
+        Failure::kernel(
+            ControlCode::Failed,
+            "commit:kernel",
+            format!("{route} has a terminal or retained request failure"),
+        )
+    };
+    match kernel {
+        Kernel::Exported(exported) if exported.server.commit_refused() => Err(failed("NFS export")),
+        #[cfg(target_os = "linux")]
+        Kernel::Ready(attached) => match attached.session.facts().work {
+            Err(_) => Err(failed("mounted FUSE session")),
+            Ok(work) if work.terminal || work.retained > 0 => Err(failed("mounted FUSE session")),
+            Ok(_) => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
 /// The admission a kernel Attach needs: no retained custody, no admitted
 /// operation and no kernel connection. A second Attach is refused here,
 /// with no side effect.
 pub(super) fn attachable(token: WorkspaceToken, value: &Binding) -> Result<(), Failure> {
-    #[cfg(target_os = "linux")]
-    if let Kernel::Retained(kept) = &value.kernel {
-        return Err(Failure::Retained(Box::new(kept.custody(token))));
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = token;
+    retained_kernel(&value.kernel, token)?;
     idle(value)?;
     if !matches!(value.kernel, Kernel::Unattached) {
         return Err(Failure::kernel(

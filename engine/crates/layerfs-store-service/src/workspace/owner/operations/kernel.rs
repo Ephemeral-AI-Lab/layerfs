@@ -1,4 +1,5 @@
 //! Direct kernel visits and ownership changes on the Workspace connection.
+use super::super::jobs::Context;
 use crate::{OwnerClient, OwnerError, ServiceClass};
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
@@ -105,9 +106,47 @@ impl OwnerClient {
         })
     }
     pub fn kernel_revoke(&self, route: Route, mount: KernelMount) -> Result<(), OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.revoke_kernel_mount(mount)
-        })
+        let shared = match &self.context {
+            Context::Roster(pool) => {
+                return pool.client(route.namespace())?.kernel_revoke(route, mount)
+            }
+            Context::Workspace(shared) => shared,
+        };
+        let pending = self.call(route, ServiceClass::General, None, move |db| {
+            db.revoke_kernel_mount(mount)?;
+            Ok(db.reply_tickets_pending())
+        })?;
+        // A mount revoked with no pending reply ticket cannot hold a Capture:
+        // clear the stale mount-scoped flag so failed Attach or teardown never
+        // blocks a later healthy mount on the same Workspace.
+        if !pending && shared.route.get() == Some(&route) {
+            let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.kernel_request_retained = false;
+            drop(state);
+            shared.changed.notify_all();
+        }
+        Ok(())
+    }
+    /// Records that a kernel request was retained or panicked: a Capture
+    /// waiting for the reply attempt it owes is refused at its next check.
+    /// Not a job: nothing ran, and no outcome is answered.
+    pub fn kernel_request_retained(&self, route: Route) {
+        let shared = match &self.context {
+            Context::Roster(pool) => {
+                if let Ok(client) = pool.client(route.namespace()) {
+                    client.kernel_request_retained(route);
+                }
+                return;
+            }
+            Context::Workspace(shared) => shared,
+        };
+        if shared.route.get() != Some(&route) {
+            return;
+        }
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kernel_request_retained = true;
+        drop(state);
+        shared.changed.notify_all();
     }
     pub fn kernel_directory_visit(
         &self,

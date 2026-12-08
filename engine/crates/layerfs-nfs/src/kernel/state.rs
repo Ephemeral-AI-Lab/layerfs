@@ -177,6 +177,9 @@ pub struct Kernel {
     /// ticket): kept, never released or undone on a guess, as the FUSE
     /// connection retains them.
     pub(super) retained: Mutex<Vec<MutationFailure>>,
+    /// The same failures, counted for readers that must not wait for the
+    /// kernel's lock.
+    pub(super) retained_count: AtomicUsize,
     /// Keep macOS AppleDouble (`._*`) names out of the Workspace: a regular
     /// file lives in the export alone (see [`crate::apple_double`]), any
     /// other kind is refused.
@@ -214,6 +217,7 @@ impl Kernel {
             files_drained: Condvar::new(),
             requests: AtomicU64::new(1),
             retained: Mutex::default(),
+            retained_count: AtomicUsize::new(0),
             refuse_apple_double: false,
             companions: Mutex::default(),
             lookups_held: LOOKUPS_HELD,
@@ -257,10 +261,30 @@ impl Kernel {
     }
     /// Keeps a failed mutation's remaining custody.
     pub(crate) fn retain(&self, failure: MutationFailure) {
+        self.retained_count.fetch_add(1, Ordering::AcqRel);
         self.retained
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .push(failure);
+        self.services.request_retained();
+    }
+    /// Failed mutations still holding engine custody, without the kernel's lock.
+    pub fn retained_count(&self) -> usize {
+        self.retained_count.load(Ordering::Acquire)
+    }
+    /// Lookup references collected over the export's life, without the
+    /// kernel's lock.
+    pub fn collected_lookups(&self) -> u64 {
+        self.collected.load(Ordering::Relaxed)
+    }
+    /// Refuses every later acquiring call of this mount before its attempt.
+    pub(crate) fn stop_fence(&self) {
+        self.fence.stop();
+    }
+    /// A call was lost with custody it may still owe a reply attempt for: a
+    /// Capture waiting for that attempt stops waiting.
+    pub(crate) fn notify_request_retained(&self) {
+        self.services.request_retained();
     }
     pub fn request(&self) -> Result<(Arc<dyn RequestServices>, u64), Status> {
         let services = self.services.request(&self.fence).map_err(failure)?;

@@ -32,6 +32,9 @@ pub enum OwnerError {
     },
     Overlay(OverlayError),
     Stopped,
+    /// A kernel request was retained or panicked, so the reply attempt a
+    /// Capture waits for may never come. Refused before any effect.
+    KernelRequestRetained,
     Retained(Arc<OwnerError>),
     /// The retained maintenance failure, refusing a capture whose fold-back
     /// can no longer run.
@@ -350,6 +353,12 @@ impl OwnerClient {
                 drop(state);
                 shared.changed.notify_all();
                 return Err(refuse(cause, action));
+            }
+            if matches!(ready, Some(Readiness::Capture)) && state.kernel_request_retained {
+                state.front(ready, &mut fronted, false);
+                drop(state);
+                shared.changed.notify_all();
+                return Err(refuse(OwnerError::KernelRequestRetained, action));
             }
             if state.behind_frontier(class) {
                 shared.hand_back(false);

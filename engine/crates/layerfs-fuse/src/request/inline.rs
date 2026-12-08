@@ -59,33 +59,29 @@ impl KernelFilesystem {
         let serial = self.identity.serial(inode);
         let services = self.services.clone();
         let fence = self.fence.clone();
-        self.serve(
-            permit,
-            Box::pin(async move {
-                let outcome = async {
-                    let serial =
-                        serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
-                    let started = std::time::Instant::now();
-                    let forgotten = services.forget(mount, serial, count, None).await;
-                    crate::request::charge(crate::request::Phase::Forget, started);
-                    drop(forgotten?);
-                    Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
-                }
-                .await;
-                match outcome {
-                    Ok(()) => RequestDisposition::Complete,
-                    Err(error) => failed(
-                        request,
-                        mount,
-                        KernelInput::Forget {
-                            inode: inode.0,
-                            count,
-                        },
-                        error,
-                    ),
-                }
-            }),
-        );
+        self.serve_no_reply(permit, move || async move {
+            let outcome = async {
+                let serial = serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
+                let services = services.request(&fence)?;
+                let started = std::time::Instant::now();
+                let forgotten = services.forget(mount, serial, count, None).await;
+                crate::request::charge(crate::request::Phase::Forget, started);
+                drop(forgotten?);
+                Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
+            }
+            .await;
+            match outcome {
+                Ok(()) => RequestDisposition::Complete,
+                Err(error) => failed(
+                    request,
+                    mount,
+                    KernelInput::Forget {
+                        inode: inode.0,
+                        count,
+                    },
+                    error,
+                ),
+            }
+        });
     }
 }

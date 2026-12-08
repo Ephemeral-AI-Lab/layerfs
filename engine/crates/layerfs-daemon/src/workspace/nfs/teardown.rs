@@ -79,6 +79,7 @@ impl Service {
                 return Err(self.keep_export(
                     token,
                     TeardownStage::Detach,
+                    false,
                     format!("client unmount: {detail}"),
                     exported,
                     None,
@@ -121,22 +122,57 @@ impl Service {
             tracked,
             adopted,
         } = exported;
-        let (released, stopped) = match Arc::try_unwrap(server) {
-            Ok(mut server) => (server.shutdown(), work(&server)),
-            Err(server) => {
-                return Err(self.keep_export(
+        let (released, stopped) = match server.try_shutdown() {
+            Ok(released) => (released, work(&server)),
+            // A call is still served: the export keeps its kernel and the
+            // engine mount stays, so nothing is revoked or closed here.
+            Err(layerfs_nfs::ShutdownError::Unjoined(unjoined)) => {
+                let wait = self
+                    .export
+                    .as_ref()
+                    .map_or(layerfs_nfs::DEFAULT_DRAIN_WAIT, |s| s.config.drain_wait);
+                return Err(self.settle_kept(
                     token,
-                    TeardownStage::Requests,
-                    "export still shared by a running control step".into(),
-                    Exported {
-                        server,
-                        mount,
-                        ready,
-                        tracked,
-                        adopted,
+                    ExportKept {
+                        stage: TeardownStage::Join,
+                        detached: true,
+                        detail: format!("export did not drain within {wait:?}: {unjoined:?}"),
+                        work: Some(work(&server)),
+                        exported: Some(Box::new(Exported {
+                            server,
+                            mount,
+                            ready: ready.clone(),
+                            tracked,
+                            adopted,
+                        })),
+                        ready: Some(ready),
+                        evidence: Box::new(unjoined),
+                        forced,
                     },
-                    forced,
-                ))
+                ));
+            }
+            // All threads exited, then `Kernel::release` panicked: keep custody
+            // at Lane and never revoke or close the engine mount.
+            Err(layerfs_nfs::ShutdownError::ReleasePanicked) => {
+                return Err(self.settle_kept(
+                    token,
+                    ExportKept {
+                        stage: TeardownStage::Lane,
+                        detached: true,
+                        detail: "export kernel release panicked during teardown".into(),
+                        work: Some(work(&server)),
+                        exported: Some(Box::new(Exported {
+                            server,
+                            mount,
+                            ready: ready.clone(),
+                            tracked,
+                            adopted,
+                        })),
+                        ready: Some(ready),
+                        evidence: Box::new(layerfs_nfs::ShutdownError::ReleasePanicked),
+                        forced,
+                    },
+                ));
             }
         };
         if let Err(failure) = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
@@ -147,6 +183,7 @@ impl Service {
                 ExportKept {
                     ready: Some(ready),
                     stage: TeardownStage::Revoke,
+                    detached: true,
                     detail: failure.wire().detail,
                     work: None,
                     exported: None,
@@ -250,6 +287,7 @@ impl Service {
                     return Err(self.keep_export(
                         token,
                         TeardownStage::Detach,
+                        false,
                         format!("forced client unmount: {detail}"),
                         exported,
                         Some(facts),

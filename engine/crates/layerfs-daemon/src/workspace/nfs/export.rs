@@ -24,7 +24,7 @@ use super::{
     },
     helper::{listed, mounted_under, Helpers, Ran},
 };
-use layerfs_nfs::{ExportConfig, Released, Server};
+use layerfs_nfs::{ExportConfig, Released, Server, ShutdownError, Unstopped};
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
     Activity, ControlCode, MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, Reply,
@@ -146,6 +146,10 @@ pub struct ExportServingConfig {
     pub refuse_apple_double: bool,
     /// Lookup references one export keeps before collecting.
     pub lookups_held: usize,
+    /// How long a stop waits for the export's accept loop and connection
+    /// threads to end before the export is kept unjoined. Production value
+    /// [`layerfs_nfs::DEFAULT_DRAIN_WAIT`].
+    pub drain_wait: std::time::Duration,
     /// How long one client helper may run before it is killed and reported
     /// as unknown. Production value [`HELPER_WAIT`].
     pub helper_wait: std::time::Duration,
@@ -174,6 +178,7 @@ impl ExportServingConfig {
             mounter,
             refuse_apple_double: true,
             lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
+            drain_wait: layerfs_nfs::DEFAULT_DRAIN_WAIT,
             helper_wait: HELPER_WAIT,
             reap_wait: REAP_WAIT,
             mount_table: None,
@@ -239,21 +244,20 @@ impl ExportServing {
 }
 /// The maintained counters of a serving export.
 pub(super) fn work(server: &Server) -> MountWork {
-    let held = server.held();
     let served = server.counters().iter().map(|count| count.calls).sum();
     MountWork {
         loops_configured: 1,
         loops_entered: 1,
         loops_exited: u16::from(server.exited()),
         loops_joined: u16::from(server.joined()),
-        active: 0,
-        retained: u32::try_from(held.retained).unwrap_or(u32::MAX),
+        active: u32::try_from(server.active()).unwrap_or(u32::MAX),
+        retained: u32::try_from(server.retained_mutations()).unwrap_or(u32::MAX),
         completed: served,
         served,
         inline: 0,
         refused: 0,
         terminal: 0,
-        forget_units: held.collected,
+        forget_units: server.collected_lookups(),
     }
 }
 /// The status block of an export-owning entry.
@@ -274,7 +278,7 @@ pub(crate) fn block(kernel: &Kernel) -> Option<MountStatus> {
         Kernel::ExportKept(kept) => MountStatus {
             phase: MountPhase::Retained,
             ready: kept.ready.clone(),
-            detached: matches!(kept.stage, TeardownStage::Revoke | TeardownStage::Close),
+            detached: kept.detached,
             work: kept.work,
         },
         _ => return None,
@@ -456,16 +460,14 @@ impl Service {
             refuse_apple_double: config.refuse_apple_double,
             lookups_held: config.lookups_held,
             companion_spill_dir: Some(serving.companion_spill_dir(token)),
+            drain_wait: config.drain_wait,
             ..ExportConfig::writable(config.command_uid, config.command_gid)
         };
-        let started = TcpListener::bind((config.listen, 0)).and_then(|listener| {
-            Server::start(
-                listener,
-                Arc::new(crate::Mounted(workspace.clone())),
-                mount,
-                export,
-            )
-        });
+        let mounted = Arc::new(crate::Mounted(workspace.clone()));
+        #[cfg(feature = "daemon-fault")]
+        let mounted = crate::workspace::fault::wrap_mount(mounted);
+        let started = TcpListener::bind((config.listen, 0))
+            .and_then(|listener| Server::start(listener, mounted, mount, export));
         let server = match started {
             Ok(server) => server,
             Err(error) => {
@@ -488,6 +490,7 @@ impl Service {
                 return Err(Stop::Retained(Box::new(ExportKept {
                     ready: None,
                     stage: TeardownStage::Detach,
+                    detached: false,
                     detail,
                     work: Some(work(&server)),
                     exported: Some(Box::new(Exported {
@@ -502,9 +505,48 @@ impl Service {
                 })));
             }
             Ran::Busy(detail) | Ran::Failed(detail) => {
-                let released = server.stop();
+                let stopped = server.try_stop();
                 remove(&directory);
                 drop(std::fs::remove_dir(serving.spill_root()));
+                let released = match stopped {
+                    Ok(released) => released,
+                    // No client mount attached, and the export did not end cleanly:
+                    // kept with its engine mount at Join or Lane.
+                    Err(Unstopped { server, error }) => {
+                        let (stage, detail, evidence): (_, _, Box<dyn std::fmt::Debug + Send>) =
+                            match error {
+                                ShutdownError::Unjoined(unjoined) => (
+                                    TeardownStage::Join,
+                                    format!(
+                                        "export did not drain within {:?}: {unjoined:?}",
+                                        config.drain_wait
+                                    ),
+                                    Box::new(unjoined),
+                                ),
+                                ShutdownError::ReleasePanicked => (
+                                    TeardownStage::Lane,
+                                    "export kernel release panicked during attach unwind".into(),
+                                    Box::new(error),
+                                ),
+                            };
+                        return Err(Stop::Retained(Box::new(ExportKept {
+                            stage,
+                            detached: true,
+                            detail,
+                            work: Some(work(&server)),
+                            exported: Some(Box::new(Exported {
+                                server: Arc::new(server),
+                                mount,
+                                ready: receipt(token, text, mount, port),
+                                tracked: false,
+                                adopted,
+                            })),
+                            ready: None,
+                            evidence,
+                            forced: None,
+                        })));
+                    }
+                };
                 return Err(self.unwind_export(
                     workspace,
                     mount,
@@ -537,6 +579,7 @@ impl Service {
             Err(revoke) => Stop::Retained(Box::new(ExportKept {
                 ready: None,
                 stage: TeardownStage::Revoke,
+                detached: true,
                 detail: revoke.wire().detail,
                 work: None,
                 exported: None,

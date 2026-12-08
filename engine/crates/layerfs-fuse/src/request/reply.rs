@@ -1,5 +1,5 @@
 //! Pinned fuser consumes replies once; send/delivery outcomes are unavailable.
-use super::{accounting::Accounting, terminal};
+use super::{accounting::Accounting, state::ReplySlot, terminal};
 use crate::{
     attributes::{refusal, Identity},
     RequestDisposition,
@@ -26,31 +26,21 @@ pub(super) enum ReadReply {
     Entry(ReplyEntry),
     Attr(ReplyAttr),
     Open(ReplyOpen, bool),
-    Data(ReplyData, u64, u32),
+    Data(ReplyData),
     Link(ReplyData),
 }
 impl ReadReply {
-    pub fn data_input(&self) -> Option<ReadDataInput> {
-        match self {
-            Self::Data(_, offset, length) => Some(ReadDataInput::File {
-                offset: *offset,
-                length: *length,
-            }),
-            Self::Link(_) => Some(ReadDataInput::Link),
-            _ => None,
-        }
-    }
     pub fn error(self, error: Errno) {
         match self {
             Self::Entry(reply) => reply.error(error),
             Self::Attr(reply) => reply.error(error),
             Self::Open(reply, _) => reply.error(error),
-            Self::Data(reply, ..) | Self::Link(reply) => reply.error(error),
+            Self::Data(reply) | Self::Link(reply) => reply.error(error),
         }
     }
     #[allow(clippy::too_many_arguments)]
     pub async fn serve(
-        self,
+        slot: ReplySlot<Self>,
         services: Arc<dyn RequestServices>,
         fence: Fence,
         mount: KernelMount,
@@ -58,33 +48,35 @@ impl ReadReply {
         protected: u64,
         handle: Option<u64>,
         operation: KernelReadOperation,
+        data: Option<ReadDataInput>,
         identity: Identity,
         accounting: Arc<Accounting>,
     ) -> RequestDisposition {
-        let (reply, input) = match self {
-            Self::Data(reply, offset, length) => (reply, ReadDataInput::File { offset, length }),
-            Self::Link(reply) => (reply, ReadDataInput::Link),
-            reply => {
-                return reply
-                    .attributes(
-                        services, fence, mount, request, protected, handle, operation, identity,
-                        accounting,
-                    )
-                    .await
-            }
+        let Some(input) = data else {
+            return Self::attributes(
+                slot, services, fence, mount, request, protected, handle, operation, identity,
+                accounting,
+            )
+            .await;
         };
         // Nothing is held in the engine after the visit: the reply ends it.
         match KernelData::read(services, mount, request, protected, handle, input).await {
             Ok(Ok(data)) => {
-                reply.data(data.bytes());
+                if let Some(Self::Data(reply) | Self::Link(reply)) = slot.take() {
+                    reply.data(data.bytes());
+                }
                 RequestDisposition::Complete
             }
             Ok(Err(reason)) => {
-                reply.error(refusal(reason));
+                if let Some(reply) = slot.take() {
+                    reply.error(refusal(reason));
+                }
                 RequestDisposition::Complete
             }
             Err(error) => {
-                reply.error(terminal::errno(error.fenced(), error.stale()));
+                if let Some(reply) = slot.take() {
+                    reply.error(terminal::errno(error.fenced(), error.stale()));
+                }
                 terminal::read(&fence, error).await
             }
         }
@@ -92,7 +84,7 @@ impl ReadReply {
     /// LOOKUP, GETATTR, OPEN and OPENDIR: one decided inode and its reply.
     #[allow(clippy::too_many_arguments)]
     async fn attributes(
-        self,
+        slot: ReplySlot<Self>,
         services: Arc<dyn RequestServices>,
         fence: Fence,
         mount: KernelMount,
@@ -108,60 +100,65 @@ impl ReadReply {
             {
                 Ok(answer) => answer,
                 Err(error) => {
-                    self.error(terminal::errno(error.fenced(), error.stale()));
+                    if let Some(reply) = slot.take() {
+                        reply.error(terminal::errno(error.fenced(), error.stale()));
+                    }
                     return terminal::read(&fence, error).await;
                 }
             };
         let value = match answer.value() {
             Ok(value) => value,
             Err(reason) => {
-                match self {
-                    // A missing name is a negative entry the kernel keeps for
-                    // TTL. It takes no lookup reference. Every create, link,
-                    // mkdir, symlink and rename through the mount replaces it
-                    // in the kernel, and a merged install invalidates every
-                    // added name (`control/invalidate.rs`).
-                    Self::Entry(reply) if reason == Refusal::Missing => {
-                        accounting.lookup_missing();
-                        reply.entry_with_ttls(&Duration::ZERO, &TTL, &missing(), Generation(0));
+                if let Some(reply) = slot.take() {
+                    match reply {
+                        // A missing name is a negative entry the kernel keeps for
+                        // TTL. It takes no lookup reference. Every create, link,
+                        // mkdir, symlink and rename through the mount replaces it
+                        // in the kernel, and a merged install invalidates every
+                        // added name (`control/invalidate.rs`).
+                        Self::Entry(reply) if reason == Refusal::Missing => {
+                            accounting.lookup_missing();
+                            reply.entry_with_ttls(&Duration::ZERO, &TTL, &missing(), Generation(0));
+                        }
+                        reply => reply.error(refusal(reason)),
                     }
-                    reply => reply.error(refusal(reason)),
                 }
                 return dispose(answer).await;
             }
         };
-        match self {
-            Self::Open(reply, directory) => {
-                let handle = if directory {
-                    value.directory.map(|value| value.owner_id())
-                } else {
-                    value.file.map(|value| value.owner_id())
-                };
-                let Some(handle) = handle else {
-                    reply.error(Errno::EIO);
-                    return RequestDisposition::Retained(Box::new(answer.retain(Box::new(
-                        std::io::Error::other("successful kernel open has no handle"),
-                    ))));
-                };
-                reply.opened(FileHandle(handle), open_flags());
-            }
-            reply => {
-                let attributes = match identity.attributes(&value.stat) {
-                    Ok(attributes) => attributes,
-                    Err(error) => {
-                        reply.error(error);
-                        return RequestDisposition::Retained(Box::new(
-                            answer
-                                .retain(Box::new(std::io::Error::from_raw_os_error(error.code()))),
-                        ));
+        if let Some(reply) = slot.take() {
+            match reply {
+                Self::Open(reply, directory) => {
+                    let handle = if directory {
+                        value.directory.map(|value| value.owner_id())
+                    } else {
+                        value.file.map(|value| value.owner_id())
+                    };
+                    let Some(handle) = handle else {
+                        reply.error(Errno::EIO);
+                        return RequestDisposition::Retained(Box::new(answer.retain(Box::new(
+                            std::io::Error::other("successful kernel open has no handle"),
+                        ))));
+                    };
+                    reply.opened(FileHandle(handle), open_flags());
+                }
+                reply => {
+                    let attributes = match identity.attributes(&value.stat) {
+                        Ok(attributes) => attributes,
+                        Err(error) => {
+                            reply.error(error);
+                            return RequestDisposition::Retained(Box::new(answer.retain(
+                                Box::new(std::io::Error::from_raw_os_error(error.code())),
+                            )));
+                        }
+                    };
+                    match reply {
+                        Self::Entry(reply) => {
+                            reply.entry(&TTL, &attributes, Generation(mount.owner_id()))
+                        }
+                        Self::Attr(reply) => reply.attr(&TTL, &attributes),
+                        _ => unreachable!("data is served before, opens above"),
                     }
-                };
-                match reply {
-                    Self::Entry(reply) => {
-                        reply.entry(&TTL, &attributes, Generation(mount.owner_id()))
-                    }
-                    Self::Attr(reply) => reply.attr(&TTL, &attributes),
-                    _ => unreachable!("data is served before, opens above"),
                 }
             }
         }

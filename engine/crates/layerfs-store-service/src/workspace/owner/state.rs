@@ -25,6 +25,9 @@ pub struct State {
     /// Merged Commits between their check of the active rows and their
     /// install (`hold.rs` `MutationHold`): mutations wait behind them.
     pub mutation_holds: u32,
+    /// A kernel request of this Workspace was retained or panicked, so the
+    /// reply attempt a Capture waits for may never come.
+    pub kernel_request_retained: bool,
 }
 pub struct Shared {
     pub namespace: i64,
@@ -74,6 +77,7 @@ impl Shared {
                 captures_waiting: 0,
                 installs_waiting: 0,
                 mutation_holds: 0,
+                kernel_request_retained: false,
             }),
             changed: Condvar::new(),
             held: AtomicU32::new(0),

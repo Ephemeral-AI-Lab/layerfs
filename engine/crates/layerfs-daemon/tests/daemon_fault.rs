@@ -1,25 +1,40 @@
 //! Injected-panic recovery tests for `layerfs-daemon` and `layerfs-store-service`
-//! reclaim (#214), compiled only when the `daemon-fault` feature is enabled:
+//! reclaim (#214), and for a kernel route that panicked or still serves a
+//! request (#215), compiled only when the `daemon-fault` feature is enabled:
 //! `cargo test -p layerfs-daemon --features daemon-fault --test daemon_fault`
 #![cfg(feature = "daemon-fault")]
+#[path = "../../layerfs-nfs/tests/support/client.rs"]
+#[allow(dead_code)]
+mod client;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
+#[path = "support/request_retained.rs"]
+#[allow(dead_code)]
+mod request_retained;
 #[path = "../../layerfs-store-service/tests/support/sdk.rs"]
 #[allow(dead_code)]
 mod support;
 
+use client::{Client, NFS};
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::fault::{arm, arm_reclaim, FaultPoint, ReclaimFaultPoint};
+use layerfs_daemon::workspace::fault::{
+    arm, arm_pause, arm_reclaim, FaultPoint, PauseSite, ReclaimFaultPoint,
+};
 use layerfs_daemon::workspace::{
-    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
+    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service, Success,
 };
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
+use layerfs_nfs::protocol::{
+    rpc::{write_record, Records},
+    xdr::Writer,
+};
 use layerfs_protocol::daemon::{
-    Activity, CommitControl, ControlCode, DetachDisposition, Reply, Request, TeardownStage,
-    UnmountControl, WorkspaceToken,
+    Activity, CommitControl, ControlCode, DetachDisposition, MountPhase, MountStatus, ReadyMount,
+    Reply, Request, TeardownStage, UnmountControl, WorkspaceStatus, WorkspaceToken,
 };
 use layerfs_vfs::{Operation, Outcome, Position, Time};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +44,10 @@ static TEST_SERIAL: Mutex<()> = Mutex::new(());
 const LANE: &str = "lane";
 const WRITE: usize = 128 * 1024;
 const SIZE: usize = 8 * WRITE;
+/// `NFS3ERR_IO`: the reply a fenced export gives every call.
+const IO: u32 = 5;
+const UID: u32 = 501;
+const GID: u32 = 20;
 
 struct Fixture {
     sdk: support::Fixture,
@@ -616,6 +635,700 @@ fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
         logged.contains("force "),
         "expected force helper call in {logged}"
     );
+    drop(service);
+    sdk.cleanup();
+}
+
+/// One Workspace attached over the NFS route: the export serves on loopback
+/// and a recording helper stands in for the host's client mount.
+struct Exported {
+    sdk: support::Fixture,
+    service: Arc<Service>,
+    token: WorkspaceToken,
+    ready: ReadyMount,
+    overlay: PathBuf,
+    /// One line per helper the daemon ran.
+    log: PathBuf,
+}
+
+/// Mounts and attaches Workspace `[id; 32]` of the forked lane over the NFS
+/// route. A stop of its export waits `drain_wait` for a call still served.
+fn exported(label: &str, id: u8, drain_wait: Duration) -> Exported {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let sdk = support::Fixture::new(label, |source| {
+        std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    sdk.fork(LANE);
+    let mounts = sdk.host.directory.join("nfs-mounts");
+    let log = sdk.host.directory.join("nfs-helpers.log");
+    std::fs::create_dir_all(&mounts).unwrap();
+    let helper = |what: &str| {
+        Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {what} {{port}} {{dir}} >> {}", log.display()),
+        ])
+    };
+    let mounter = Mounter {
+        mount: helper("mount"),
+        unmount: helper("unmount"),
+        force: helper("force"),
+        flush: Some(helper("flush")),
+    };
+    let mut config = ExportServingConfig::new(mounts, UID, GID, mounter);
+    config.drain_wait = drain_wait;
+    let export = Arc::new(ExportServing::start(config));
+    let service = Arc::new(Service::with_export(
+        sdk.service.store.clone(),
+        &sdk.owner,
+        export,
+    ));
+    let bound = service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
+            branch: BranchId::named(
+                LayerStackId::from_authority([23; 16]),
+                &HistoryName::new(LANE).unwrap(),
+            ),
+        })
+        .unwrap();
+    let Reply::Bound { token, .. } = bound.reply else {
+        panic!("unexpected mount reply: {:?}", bound.reply);
+    };
+    let attached = service.execute_control(&Request::Attach(token)).unwrap();
+    let Reply::Ready(ready) = attached.reply else {
+        panic!("unexpected attach reply: {:?}", attached.reply);
+    };
+    let overlay = sdk
+        .host
+        .directory
+        .join(format!("{}.sqlite", token.namespace));
+    Exported {
+        sdk,
+        service,
+        token,
+        ready: *ready,
+        overlay,
+        log,
+    }
+}
+
+impl Exported {
+    fn address(&self) -> SocketAddr {
+        SocketAddr::from((
+            Ipv4Addr::LOCALHOST,
+            u16::try_from(self.ready.receipt.mount_id).unwrap(),
+        ))
+    }
+    fn commit(&self) -> Result<Success, Failure> {
+        self.service
+            .execute_control(&Request::Commit(CommitControl {
+                token: self.token,
+                force: false,
+                message: None,
+                expected: None,
+            }))
+    }
+    fn unmount(&self, discard: bool) -> Result<Success, Failure> {
+        self.service
+            .execute_control(&Request::Unmount(UnmountControl {
+                token: self.token,
+                discard,
+            }))
+    }
+    fn status(&self) -> WorkspaceStatus {
+        let status = self
+            .service
+            .execute_control(&Request::Status(self.token))
+            .unwrap();
+        let Reply::Status(state) = status.reply else {
+            panic!("unexpected status reply: {:?}", status.reply);
+        };
+        *state
+    }
+}
+
+/// One CALL record with AUTH_UNIX credentials, as a kernel client sends it.
+fn call_record(program: u32, procedure: u32, arguments: &[u8]) -> Writer {
+    let mut credential = Writer::new();
+    credential.u32(0).opaque(b"test").u32(UID).u32(GID).u32(0);
+    let mut call = Writer::new();
+    call.u32(0x215)
+        .u32(0)
+        .u32(2)
+        .u32(program)
+        .u32(3)
+        .u32(procedure);
+    call.u32(1).opaque(credential.as_bytes());
+    call.u32(0).u32(0);
+    call.fixed(arguments);
+    call
+}
+
+/// The custody of an export kept unjoined: its client mount is gone and its
+/// stop ended at `Join`.
+fn kept_join(what: &str, answer: Result<Success, Failure>) {
+    match answer {
+        Err(Failure::Retained(custody)) => assert!(
+            custody.stage == TeardownStage::Join && custody.detached,
+            "{what}: expected Retained custody at Join, detached, got: {custody:?}"
+        ),
+        other => panic!("{what}: expected Retained custody at Join, got: {other:?}"),
+    }
+}
+
+#[test]
+fn nfs_request_panic_fences_export_and_refuses_commit_at_commit_kernel() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exported = exported("daemon-fault-nfs-panic", 9, layerfs_nfs::DEFAULT_DRAIN_WAIT);
+    let mut client = Client::connect(exported.address(), UID, GID);
+    let root = client.mnt("/");
+    let _guard = arm(FaultPoint::NfsRequestPanic);
+    assert_eq!(client.getattr(&root), Err(IO));
+    // Fenced: a later call is answered without the kernel.
+    assert_eq!(client.getattr(&root), Err(IO));
+
+    let refused = |what: &str| {
+        assert_eq!(
+            request_retained::commit_kernel(exported.commit()),
+            "NFS export has a terminal or retained request failure",
+            "{what}: Commit must refuse at commit:kernel"
+        );
+        let state = exported.status();
+        assert_eq!(
+            state.activity,
+            Activity::Idle,
+            "{what}: a refused Commit keeps no custody"
+        );
+        assert!(state.published.is_none(), "{what}: nothing was published");
+    };
+    refused("a clean Workspace's Commit");
+    request_retained::create_local(&exported.service, exported.token, "local.txt");
+    refused("a dirty Workspace's Commit");
+    refused("the second Commit");
+
+    let unmounted = exported
+        .unmount(true)
+        .expect("a fenced export still stops and its Workspace closes");
+    assert_eq!(unmounted.reply, Reply::Unmounted(exported.token));
+    assert!(!exported.overlay.exists());
+    drop(client);
+    let Exported { sdk, service, .. } = exported;
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_unjoined_teardown_retains_immutable_join_custody_and_releases_on_drop() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exported = exported("daemon-fault-nfs-unjoined", 10, Duration::from_millis(100));
+    let route = exported
+        .service
+        .operation(exported.token)
+        .unwrap()
+        .workspace()
+        .route();
+    let ws_client = exported.sdk.owner.client().workspace_client(route).unwrap();
+    let baseline_entries = ws_client.resources().unwrap().open.kernel_entries;
+    let mut client = Client::connect(exported.address(), UID, GID);
+    let root = client.mnt("/");
+    let (seed, _) = client.lookup(&root, b"seed.txt").unwrap();
+    assert_eq!(client.read(&seed, 0, 4096), Ok((b"seed\n".to_vec(), true)));
+    let held = |when: &str| {
+        let open = ws_client.resources().unwrap().open;
+        assert!(
+            open.kernel_entries > baseline_entries && open.file_handles > 0,
+            "{when}: the export holds kernel entries {} and file handles {}, baseline {baseline_entries}",
+            open.kernel_entries,
+            open.file_handles
+        );
+    };
+    held("after the read");
+    request_retained::create_local(&exported.service, exported.token, "local.txt");
+    let pause = arm_pause(PauseSite::NfsObserve);
+    let address = exported.address();
+    let paused = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let mut arguments = Writer::new();
+        arguments.opaque(&root);
+        write_record(
+            &mut stream,
+            call_record(NFS, 1, arguments.as_bytes()).as_bytes(),
+        )
+        .unwrap();
+        // The export is stopped while the call waits: it is never answered.
+        let _ = Records::new().read(&mut stream);
+    });
+    pause.entered();
+
+    let refused = exported.unmount(false).unwrap();
+    assert!(
+        matches!(refused.reply, Reply::Dirty(_)),
+        "an uncommitted change refuses the unmount: {:?}",
+        refused.reply
+    );
+    kept_join("the unmount", exported.unmount(true));
+    assert!(exported.overlay.exists());
+    held("after the unjoined unmount");
+
+    let state = exported.status();
+    assert_eq!(state.activity, Activity::Uncertain);
+    let kernel = state.kernel.expect("retained NFS export status");
+    assert!(
+        matches!(
+            &kernel,
+            MountStatus {
+                phase: MountPhase::Retained,
+                detached: true,
+                ..
+            }
+        ),
+        "a kept export is Retained, its client mount unmounted: {kernel:?}"
+    );
+    let retained = exported
+        .service
+        .retained_export(exported.token)
+        .unwrap()
+        .expect("kept export");
+    assert!(
+        retained.contains("stage: Join") && retained.contains("detached: true"),
+        "{retained}"
+    );
+
+    // Nothing later settles this custody: every terminal and Commit call
+    // answers with it, and no helper runs.
+    let helpers = std::fs::read_to_string(&exported.log).unwrap();
+    let force = |relinquish_unknown: bool| {
+        exported.service.execute_control(&Request::ForceUnmount {
+            token: exported.token,
+            relinquish_unknown,
+        })
+    };
+    kept_join("the repeated non-discard unmount", exported.unmount(false));
+    kept_join("the repeated unmount", exported.unmount(true));
+    kept_join("ForceUnmount", force(false));
+    kept_join("ForceUnmount relinquishing the unknown", force(true));
+    kept_join("the Commit", exported.commit());
+    assert_eq!(
+        std::fs::read_to_string(&exported.log).unwrap(),
+        helpers,
+        "no helper ran for the kept export"
+    );
+    assert!(exported.overlay.exists());
+    held("after the repeated calls");
+
+    // A daemon that ends lets go of the export's thread; it does not wait.
+    drop(client);
+    let Exported {
+        sdk,
+        service,
+        overlay,
+        ..
+    } = exported;
+    let dropping = Instant::now();
+    drop(service);
+    assert!(
+        dropping.elapsed() < Duration::from_secs(1),
+        "the service must not wait for the paused call"
+    );
+    held("after the service dropped");
+    assert!(overlay.exists());
+    pause.resume();
+    until("the export's last thread gives the kernel back", || {
+        let open = ws_client.resources().unwrap().open;
+        open.kernel_entries == baseline_entries && open.file_handles == 0
+    });
+    assert!(overlay.exists());
+    request_retained::answered("the paused client", paused);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_mutation_panic_wakes_commit_waiting_in_capture_readiness() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exported = exported(
+        "daemon-fault-nfs-capture",
+        11,
+        layerfs_nfs::DEFAULT_DRAIN_WAIT,
+    );
+    let route = exported
+        .service
+        .operation(exported.token)
+        .unwrap()
+        .workspace()
+        .route();
+    let ws_client = exported.sdk.owner.client().workspace_client(route).unwrap();
+    request_retained::create_local(&exported.service, exported.token, "local.txt");
+
+    // MKDIR applied its change, which owes a reply attempt until the call
+    // is answered: the Capture of a Commit waits for it.
+    let pause = arm_pause(PauseSite::MountMutateAfterApplied);
+    let address = exported.address();
+    let making = std::thread::spawn(move || {
+        let mut client = Client::connect(address, UID, GID);
+        let root = client.mnt("/");
+        client.mkdir(&root, b"made", 0o755).map(|_| ())
+    });
+    pause.entered();
+    let service = Arc::clone(&exported.service);
+    let token = exported.token;
+    let committing = std::thread::spawn(move || {
+        service.execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+    });
+    assert!(
+        request_retained::capture_parked(&ws_client, &committing),
+        "the Commit must wait in its Capture readiness"
+    );
+    // A Workspace client holds its overlay's backing, and its file.
+    drop(ws_client);
+
+    pause.panic_now();
+    let woke = Instant::now();
+    let commit = request_retained::answered("the parked Commit", committing);
+    let detail = request_retained::commit_kernel(commit);
+    assert!(
+        woke.elapsed() < Duration::from_secs(5),
+        "the panicked request must wake the parked Commit at once"
+    );
+    assert_eq!(
+        detail,
+        "workspace mount retained a failed or panicked kernel request"
+    );
+    assert_eq!(
+        request_retained::answered("the panicked mutation's client", making),
+        Err(IO)
+    );
+    let state = exported.status();
+    assert_eq!(state.activity, Activity::Idle, "no Commit custody leaks");
+    assert!(state.published.is_none());
+
+    let unmounted = exported
+        .unmount(true)
+        .expect("a fenced export still stops and its Workspace closes");
+    assert_eq!(unmounted.reply, Reply::Unmounted(exported.token));
+    assert!(!exported.overlay.exists());
+    let Exported { sdk, service, .. } = exported;
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_release_panic_keeps_lane_custody_and_never_revokes_mount() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exported = exported(
+        "daemon-fault-nfs-release-panic",
+        12,
+        layerfs_nfs::DEFAULT_DRAIN_WAIT,
+    );
+    let route = exported
+        .service
+        .operation(exported.token)
+        .unwrap()
+        .workspace()
+        .route();
+    let ws_client = exported.sdk.owner.client().workspace_client(route).unwrap();
+    let baseline = ws_client.resources().unwrap().open.kernel_entries;
+
+    let mut client = Client::connect(exported.address(), UID, GID);
+    let root = client.mnt("/");
+    let (seed, _) = client.lookup(&root, b"seed.txt").unwrap();
+    assert_eq!(client.read(&seed, 0, 4096), Ok((b"seed\n".to_vec(), true)));
+    drop(client);
+
+    let _guard = arm(FaultPoint::NfsClosePanic);
+    let err = exported
+        .unmount(true)
+        .expect_err("panicked Kernel::release must fail unmount");
+    let kept_lane = |what: &str, result: Result<Success, Failure>| match result {
+        Err(Failure::Retained(custody)) => {
+            assert_eq!(custody.stage, TeardownStage::Lane, "{what}: {custody:?}");
+            assert!(custody.detached, "{what}: {custody:?}");
+        }
+        other => panic!("{what}: expected Retained(Lane), got {other:?}"),
+    };
+    kept_lane("initial unmount", Err(err));
+    kept_lane("repeated non-discard unmount", exported.unmount(false));
+    kept_lane("repeated discard unmount", exported.unmount(true));
+    kept_lane(
+        "ForceUnmount",
+        exported.service.execute_control(&Request::ForceUnmount {
+            token: exported.token,
+            relinquish_unknown: true,
+        }),
+    );
+    kept_lane("Commit", exported.commit());
+
+    let open = ws_client.resources().unwrap().open;
+    assert!(
+        open.kernel_entries > baseline && open.file_handles > 0,
+        "engine mount must keep unreleased handles: {open:?}"
+    );
+    assert!(exported.overlay.exists());
+
+    let Exported { sdk, service, .. } = exported;
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_unmount_completes_while_export_held_diagnostics_runs() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let exported = exported(
+        "daemon-fault-nfs-export-held",
+        13,
+        layerfs_nfs::DEFAULT_DRAIN_WAIT,
+    );
+    let stop_polling = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::clone(&stop_polling);
+    let diag_service = Arc::clone(&exported.service);
+    let token = exported.token;
+    let poller = std::thread::spawn(move || {
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = diag_service.export_held(token);
+            std::thread::yield_now();
+        }
+    });
+    let outcome = exported.unmount(true);
+    stop_polling.store(true, std::sync::atomic::Ordering::Release);
+    poller.join().unwrap();
+    let success = outcome.expect("concurrent export_held must not trap export in Retained");
+    assert_eq!(success.reply, Reply::Unmounted(exported.token));
+    assert!(!exported.overlay.exists());
+    let Exported { sdk, service, .. } = exported;
+    drop(service);
+    sdk.cleanup();
+}
+
+#[test]
+fn nfs_uptodate_commit_racing_unmount_never_returns_missing() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    for round in 0..8u8 {
+        let sdk = support::Fixture::new(
+            &format!("daemon-fault-nfs-uptodate-race-{round}"),
+            |source| {
+                std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+                1
+            },
+        );
+        sdk.fork(LANE);
+        let mounts = sdk.host.directory.join("nfs-mounts");
+        let ctrl = sdk.host.directory.join("race-ctrl");
+        std::fs::create_dir_all(&mounts).unwrap();
+        std::fs::create_dir_all(&ctrl).unwrap();
+        let in_flush = ctrl.join("in_flush");
+        let go_flush = ctrl.join("go_flush");
+        let flush_script = format!(
+            ": > '{in_flush}'; while [ ! -f '{go_flush}' ]; do :; done",
+            in_flush = in_flush.display(),
+            go_flush = go_flush.display(),
+        );
+        let noop = |what: &str| {
+            Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo {what} >/dev/null"),
+            ])
+        };
+        let mounter = Mounter {
+            mount: noop("mount"),
+            unmount: noop("unmount"),
+            force: noop("force"),
+            flush: Some(Helper(vec!["sh".into(), "-c".into(), flush_script])),
+        };
+        let export = Arc::new(ExportServing::start(ExportServingConfig::new(
+            mounts, UID, GID, mounter,
+        )));
+        let service = Arc::new(Service::with_export(
+            sdk.service.store.clone(),
+            &sdk.owner,
+            export,
+        ));
+        let Reply::Bound { token, .. } = service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([20 + round; 32]).unwrap(),
+                branch: BranchId::named(
+                    LayerStackId::from_authority([23; 16]),
+                    &HistoryName::new(LANE).unwrap(),
+                ),
+            })
+            .unwrap()
+            .reply
+        else {
+            panic!("unexpected mount reply");
+        };
+        assert!(matches!(
+            service
+                .execute_control(&Request::Attach(token))
+                .unwrap()
+                .reply,
+            Reply::Ready(_)
+        ));
+
+        let commit_service = Arc::clone(&service);
+        let committing = std::thread::spawn(move || {
+            commit_service.execute_control(&Request::Commit(CommitControl {
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            }))
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !in_flush.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            in_flush.exists(),
+            "round {round}: Commit did not enter flush"
+        );
+
+        let unmount_service = Arc::clone(&service);
+        let unmounting = std::thread::spawn(move || loop {
+            match unmount_service.execute_control(&Request::Unmount(UnmountControl {
+                token,
+                discard: true,
+            })) {
+                Ok(done) => return done,
+                Err(Failure::Rejected(ControlCode::Busy, _)) => std::thread::yield_now(),
+                Err(other) => panic!("round {round}: unexpected unmount outcome: {other:?}"),
+            }
+        });
+        std::fs::write(&go_flush, b"go").unwrap();
+
+        let commit = committing.join().unwrap();
+        let unmounted = unmounting.join().unwrap();
+        assert_eq!(unmounted.reply, Reply::Unmounted(token));
+        let success = commit.unwrap_or_else(|other| {
+            panic!(
+                "round {round}: admitted UpToDate Commit raced with Unmount into error: {other:?}"
+            )
+        });
+        assert!(matches!(success.reply, Reply::Committed(_)));
+        drop(service);
+        sdk.cleanup();
+    }
+}
+
+#[test]
+fn nfs_failed_attach_panic_clears_capture_fence_after_revoke() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let sdk = support::Fixture::new("daemon-fault-nfs-failed-attach", |source| {
+        std::fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    sdk.fork(LANE);
+    let mounts = sdk.host.directory.join("nfs-mounts");
+    let control = sdk.host.directory.join("attach-ctrl");
+    std::fs::create_dir_all(&mounts).unwrap();
+    std::fs::create_dir_all(&control).unwrap();
+    let fail_marker = control.join("fail_once");
+    let port_file = control.join("port");
+    let go_file = control.join("go");
+
+    let mount_script = format!(
+        "if [ ! -f '{fail}' ]; then : > '{fail}'; echo {{port}} > '{port}.tmp' && mv '{port}.tmp' '{port}'; while [ ! -f '{go}' ]; do sleep 0.01; done; exit 1; fi",
+        fail = fail_marker.display(),
+        port = port_file.display(),
+        go = go_file.display(),
+    );
+    let helper = |what: &str| {
+        Helper(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo {what} >/dev/null"),
+        ])
+    };
+    let mounter = Mounter {
+        mount: Helper(vec!["sh".into(), "-c".into(), mount_script]),
+        unmount: helper("unmount"),
+        force: helper("force"),
+        flush: Some(helper("flush")),
+    };
+    let config = ExportServingConfig::new(mounts, UID, GID, mounter);
+    let export = Arc::new(ExportServing::start(config));
+    let service = Arc::new(Service::with_export(
+        sdk.service.store.clone(),
+        &sdk.owner,
+        export,
+    ));
+    let bound = service
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([15; 32]).unwrap(),
+            branch: BranchId::named(
+                LayerStackId::from_authority([23; 16]),
+                &HistoryName::new(LANE).unwrap(),
+            ),
+        })
+        .unwrap();
+    let Reply::Bound { token, .. } = bound.reply else {
+        panic!("unexpected mount reply: {:?}", bound.reply);
+    };
+
+    let attach_service = Arc::clone(&service);
+    let attaching =
+        std::thread::spawn(move || attach_service.execute_control(&Request::Attach(token)));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !port_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let port: u16 = std::fs::read_to_string(&port_file)
+        .expect("mount helper emitted NFS port")
+        .trim()
+        .parse()
+        .unwrap();
+
+    // Panic a kernel call while mount helper is still running before failing.
+    let _panic_guard = arm(FaultPoint::NfsRequestPanic);
+    let mut rogue = Client::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), UID, GID);
+    let root = rogue.mnt("/");
+    assert_eq!(rogue.getattr(&root).map(|_| 0u32), Err(IO));
+    drop(rogue);
+
+    std::fs::write(&go_file, b"go").unwrap();
+    let attach_err = request_retained::answered("failing first attach", attaching)
+        .expect_err("first attach must fail after helper exit 1");
+    assert!(
+        matches!(&attach_err, Failure::Kernel(k) if k.phase == "attach:mount"),
+        "expected attach:mount failure, got {attach_err:?}"
+    );
+
+    // Re-attaching the same Workspace with a clean mount must clear the stale
+    // capture fence once the revoked failed mount had no pending reply tickets.
+    let second_attach = service
+        .execute_control(&Request::Attach(token))
+        .expect("healthy second attach must succeed");
+    assert!(matches!(second_attach.reply, Reply::Ready(_)));
+    request_retained::create_local(&service, token, "recovered.txt");
+    let committed = service
+        .execute_control(&Request::Commit(CommitControl {
+            token,
+            force: false,
+            message: Some("after recovered attach".into()),
+            expected: None,
+        }))
+        .expect("Commit on new healthy mount must not stay blocked by failed Attach panic");
+    assert!(
+        matches!(committed.reply, Reply::Committed(_)),
+        "expected Committed, got {:?}",
+        committed.reply
+    );
+
+    let unmounted = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: false,
+        }))
+        .unwrap();
+    assert_eq!(unmounted.reply, Reply::Unmounted(token));
     drop(service);
     sdk.cleanup();
 }

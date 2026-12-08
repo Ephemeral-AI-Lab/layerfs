@@ -2,7 +2,8 @@
 use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
-    terminal, KernelFilesystem,
+    state::{KernelFilesystem, ReplySlot},
+    terminal,
 };
 use crate::{attributes::Identity, RequestDisposition};
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyDirectory, ReplyEmpty, Request};
@@ -32,9 +33,11 @@ impl KernelFilesystem {
         let fence = self.fence.clone();
         let identity = self.identity;
         let request = req.unique().0;
-        self.serve(
+        self.serve_reply(
             permit,
-            Box::pin(async move {
+            reply,
+            ReplyDirectory::error,
+            move |slot| async move {
                 let input = KernelInput::Directory {
                     inode: inode.0,
                     handle: handle.0,
@@ -54,34 +57,44 @@ impl KernelFilesystem {
                 }
                 .await;
                 match prepared {
-                    Ok(Ok(stream)) => enumerate(reply, stream, identity, &fence).await,
+                    Ok(Ok(stream)) => enumerate(slot, stream, identity, &fence).await,
                     // An offset from before the handle's last rewind: the
                     // visit recorded nothing and nothing is retained.
                     Ok(Err(failure)) if failure.rewound() => {
-                        reply.error(Errno::EINVAL);
+                        if let Some(reply) = slot.take() {
+                            reply.error(Errno::EINVAL);
+                        }
                         RequestDisposition::Complete
                     }
                     // The open directory's serial was dropped by an install:
                     // this request alone answers ESTALE.
                     Ok(Err(failure)) if failure.stale() => {
-                        reply.error(Errno::ESTALE);
+                        if let Some(reply) = slot.take() {
+                            reply.error(Errno::ESTALE);
+                        }
                         terminal::directory(&fence, failure).await
                     }
                     // The typed failure still owns whatever was acquired.
                     Ok(Err(failure)) if failure.fenced() => {
-                        reply.error(terminal::STOPPED);
+                        if let Some(reply) = slot.take() {
+                            reply.error(terminal::STOPPED);
+                        }
                         terminal::directory(&fence, failure).await
                     }
                     Ok(Err(failure)) => {
-                        reply.error(Errno::EIO);
+                        if let Some(reply) = slot.take() {
+                            reply.error(Errno::EIO);
+                        }
                         failed(request, mount, input, Box::new(failure))
                     }
                     Err(error) => {
-                        reply.error(Errno::EIO);
+                        if let Some(reply) = slot.take() {
+                            reply.error(Errno::EIO);
+                        }
                         failed(request, mount, input, error)
                     }
                 }
-            }),
+            },
         );
     }
     pub(super) fn release_directory(
@@ -101,72 +114,93 @@ impl KernelFilesystem {
         let fence = self.fence.clone();
         let serial = self.identity.serial(inode);
         let request = req.unique().0;
-        self.serve(
-            permit,
-            Box::pin(async move {
-                let outcome = async {
-                    let serial =
-                        serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
-                    // One owner job finds the open descriptor and closes it.
-                    // It only gives back, so a stopped mount never refuses it.
-                    let started = std::time::Instant::now();
-                    let closed = services.close_directory(mount, serial, handle.0).await;
-                    crate::request::charge(crate::request::Phase::CloseDirectory, started);
-                    drop(closed?);
-                    Ok::<_, ServiceError>(())
-                }
-                .await;
-                match outcome {
-                    Ok(()) => {
+        self.serve_reply(permit, reply, ReplyEmpty::error, move |slot| async move {
+            let outcome = async {
+                let serial = serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
+                let services = services.request(&fence)?;
+                // One owner job finds the open descriptor and closes it.
+                // It only gives back, so a stopped mount never refuses it.
+                let started = std::time::Instant::now();
+                let closed = services.close_directory(mount, serial, handle.0).await;
+                crate::request::charge(crate::request::Phase::CloseDirectory, started);
+                drop(closed?);
+                Ok::<_, ServiceError>(())
+            }
+            .await;
+            match outcome {
+                Ok(()) => {
+                    if let Some(reply) = slot.take() {
                         reply.ok();
-                        RequestDisposition::Complete
                     }
-                    Err(error) => {
-                        reply.error(Errno::EIO);
-                        failed(
-                            request,
-                            mount,
-                            KernelInput::Release {
-                                inode: inode.0,
-                                handle: handle.0,
-                                directory: true,
-                            },
-                            error,
-                        )
-                    }
+                    RequestDisposition::Complete
                 }
-            }),
-        );
+                Err(error) => {
+                    if let Some(reply) = slot.take() {
+                        reply.error(Errno::EIO);
+                    }
+                    failed(
+                        request,
+                        mount,
+                        KernelInput::Release {
+                            inode: inode.0,
+                            handle: handle.0,
+                            directory: true,
+                        },
+                        error,
+                    )
+                }
+            }
+        });
     }
 }
 async fn enumerate(
-    mut reply: ReplyDirectory,
+    slot: ReplySlot<ReplyDirectory>,
     mut stream: DirectoryStream,
     identity: Identity,
     fence: &Fence,
 ) -> RequestDisposition {
     let mut reply_bytes = 0;
-    for (name, serial, cookie) in stream.dots() {
-        let inode = match identity.inode(serial) {
-            Ok(inode) => inode,
-            Err(error) => {
-                reply.error(error);
-                return RequestDisposition::Retained(Box::new(
-                    stream.retain(Box::new(io::Error::from_raw_os_error(error.code()))),
-                ));
+    enum DotsFill {
+        Ok,
+        Full,
+        Error(Errno),
+    }
+    let dots = slot
+        .with_mut(|reply| {
+            for (name, serial, cookie) in stream.dots() {
+                let inode = match identity.inode(serial) {
+                    Ok(inode) => inode,
+                    Err(error) => return DotsFill::Error(error),
+                };
+                if add(
+                    reply,
+                    &mut reply_bytes,
+                    inode,
+                    cookie,
+                    FileType::Directory,
+                    OsStr::new(name),
+                ) {
+                    return DotsFill::Full;
+                }
             }
-        };
-        if add(
-            &mut reply,
-            &mut reply_bytes,
-            inode,
-            cookie,
-            FileType::Directory,
-            OsStr::new(name),
-        ) {
-            reply.ok();
+            DotsFill::Ok
+        })
+        .unwrap_or(DotsFill::Full);
+    match dots {
+        DotsFill::Ok => {}
+        DotsFill::Full => {
+            if let Some(reply) = slot.take() {
+                reply.ok();
+            }
             return RequestDisposition::Complete;
+        }
+        DotsFill::Error(error) => {
+            if let Some(reply) = slot.take() {
+                reply.error(error);
+            }
+            return RequestDisposition::Retained(Box::new(
+                stream.retain(Box::new(io::Error::from_raw_os_error(error.code()))),
+            ));
         }
     }
     loop {
@@ -174,44 +208,51 @@ async fn enumerate(
             // Nothing is held in the engine after the visits: the reply
             // ends the request.
             Ok(DirectoryStep::End(_)) => {
-                reply.ok();
+                if let Some(reply) = slot.take() {
+                    reply.ok();
+                }
                 return RequestDisposition::Complete;
             }
             Ok(DirectoryStep::Batch(batch)) => batch,
             Err(error) => {
-                reply.error(terminal::errno(error.fenced(), error.stale()));
+                if let Some(reply) = slot.take() {
+                    reply.error(terminal::errno(error.fenced(), error.stale()));
+                }
                 return terminal::directory(fence, error).await;
             }
         };
-        let mut accepted = 0;
-        let mut conversion_error = None;
-        for (entry, cookie) in batch.entries() {
-            let inode = match identity.inode(entry.serial) {
-                Ok(inode) => inode,
-                Err(error) => {
-                    conversion_error = Some(error);
-                    break;
+        let (accepted, conversion_error) = slot
+            .with_mut(|reply| {
+                let mut accepted = 0;
+                for (entry, cookie) in batch.entries() {
+                    let inode = match identity.inode(entry.serial) {
+                        Ok(inode) => inode,
+                        Err(error) => return (accepted, Some(error)),
+                    };
+                    let kind = match entry.kind {
+                        InodeKind::Directory => FileType::Directory,
+                        InodeKind::RegularFile => FileType::RegularFile,
+                        InodeKind::Symlink => FileType::Symlink,
+                    };
+                    if add(
+                        reply,
+                        &mut reply_bytes,
+                        inode,
+                        cookie,
+                        kind,
+                        OsStr::from_bytes(&entry.name),
+                    ) {
+                        break;
+                    }
+                    accepted += 1;
                 }
-            };
-            let kind = match entry.kind {
-                InodeKind::Directory => FileType::Directory,
-                InodeKind::RegularFile => FileType::RegularFile,
-                InodeKind::Symlink => FileType::Symlink,
-            };
-            if add(
-                &mut reply,
-                &mut reply_bytes,
-                inode,
-                cookie,
-                kind,
-                OsStr::from_bytes(&entry.name),
-            ) {
-                break;
-            }
-            accepted += 1;
-        }
+                (accepted, None)
+            })
+            .unwrap_or((0, None));
         if let Some(error) = conversion_error {
-            reply.error(error);
+            if let Some(reply) = slot.take() {
+                reply.error(error);
+            }
             return RequestDisposition::Retained(Box::new(
                 batch.retain(Box::new(io::Error::from_raw_os_error(error.code()))),
             ));
@@ -221,7 +262,9 @@ async fn enumerate(
             // A fenced publication published nothing: the offered entries
             // are never sent. Any other failure here is retained.
             Err(error) => {
-                reply.error(terminal::errno(error.fenced(), error.stale()));
+                if let Some(reply) = slot.take() {
+                    reply.error(terminal::errno(error.fenced(), error.stale()));
+                }
                 return terminal::directory(fence, error).await;
             }
         };

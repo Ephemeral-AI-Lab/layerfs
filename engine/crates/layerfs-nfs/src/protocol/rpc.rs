@@ -31,6 +31,8 @@ pub enum Accept {
     },
     ProcedureUnavailable,
     GarbageArguments,
+    /// The call could not be run for a reason outside the protocol.
+    SystemErr,
 }
 /// The caller's identity as AUTH_UNIX states it. AUTH_NONE has none.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -319,6 +321,7 @@ pub fn accepted(xid: u32, status: Accept) -> Writer {
         Accept::ProgramMismatch { low, high } => reply.u32(2).u32(low).u32(high),
         Accept::ProcedureUnavailable => reply.u32(3),
         Accept::GarbageArguments => reply.u32(4),
+        Accept::SystemErr => reply.u32(5),
     };
     reply
 }

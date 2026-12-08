@@ -37,6 +37,9 @@ impl MountServices for Mounted {
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError> {
         request(&self.0, fence)
     }
+    fn request_retained(&self) {
+        self.0.kernel_request_retained();
+    }
 }
 /// One kernel request's services over `workspace`, under `fence`.
 pub fn request(

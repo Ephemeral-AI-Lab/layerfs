@@ -199,6 +199,9 @@ impl Service {
             }
         };
         let config = &serving.config;
+        let mounted = Arc::new(crate::Mounted(workspace.clone()));
+        #[cfg(feature = "daemon-fault")]
+        let mounted = crate::workspace::fault::wrap_mount(mounted);
         let attached = KernelSession::attach(
             SessionConfig {
                 directory: point.path,
@@ -212,7 +215,7 @@ impl Service {
                 writeback,
             },
             queue,
-            Arc::new(crate::Mounted(workspace.clone())),
+            mounted,
             Identity {
                 root,
                 uid: config.command_uid,
