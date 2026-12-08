@@ -2,9 +2,10 @@
 //! brought to the current format. An upgraded Store has `commit.attempt`
 //! where `ADD COLUMN` appended it (PostgreSQL after `history_serial`;
 //! SQLite's d-appended variant at the end), not where a new Store has it,
-//! so every text the fused path sends must name its columns. Two fused
-//! Commits per Store (the second with a parent line), each found by its
-//! attempt with its attempt stored, and the Branch's snapshot read back.
+//! so every text the fused path sends must name its columns; `author`
+//! (#1104) ends the table after it. Two fused Commits per Store (the second
+//! with a parent line and an author), each found by its attempt with its
+//! attempt and author stored, and the Branch's snapshot read back.
 //!
 //! PostgreSQL needs `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it); the
 //! SQLite cases always run.
@@ -38,7 +39,7 @@ fn lib_dev(history: &HistoryProvider) -> BranchSnapshot {
 
 /// Two fused Commits on `lib/dev`, each checked by its attempt.
 fn two_fused(label: &str, history: &HistoryProvider) {
-    for seed in [41u8, 42] {
+    for (seed, author) in [(41u8, None), (42, Some("agent-a"))] {
         let snapshot = lib_dev(history);
         let attempt = CommitAttempt::from_bytes([seed; 16]);
         let request = CommitRequest {
@@ -52,6 +53,7 @@ fn two_fused(label: &str, history: &HistoryProvider) {
             second_parent: None,
             meta: CommitMeta {
                 attempt: Some(attempt),
+                author: author.map(str::to_owned),
                 ..CommitMeta::new(CommitVia::Workspace)
             },
             force: false,
@@ -68,6 +70,16 @@ fn two_fused(label: &str, history: &HistoryProvider) {
         let found = history.commit_by_attempt(attempt).unwrap().unwrap();
         assert_eq!(found.id, record.id, "{label}: found by its attempt");
         assert_eq!(found.meta.attempt, Some(attempt), "{label}: attempt stored");
+        assert_eq!(
+            found.meta.author.as_deref(),
+            author,
+            "{label}: author stored"
+        );
+        assert_eq!(
+            history.commit(record.id).unwrap().as_ref(),
+            Some(&found),
+            "{label}"
+        );
         let now = lib_dev(history);
         assert_eq!(now.branch.head_commit, Some(record.id), "{label}: head");
         assert_eq!(now.effective_root, support::root(seed), "{label}: root");

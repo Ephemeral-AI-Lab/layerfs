@@ -14,11 +14,24 @@ list; a fixture is never edited once committed. `new-step` freezes the current
 schema text before a format change and captures its fixture with the parent
 build.
 
+With `--upgrade` the older build is a schema-older build with the same call
+surface: it creates the Store (SQLite on the host, or a PostgreSQL connect) and
+writes up to the merge, then the `--cli` build runs `layerfs store upgrade`
+and writes the rest, so the fixture holds the rows an upgrade step left
+(variants such as `3-upgraded`). `--format` names the schema version the
+captured Store must have (2 for SQLite and 3 for PostgreSQL when left out).
+
 Usage:
   store_format.py capture --engine sqlite --cli OLD/bin/layerfs --out fixtures/store-formats/sqlite/v2
   store_format.py capture --engine postgresql --cli OLD/bin/layerfs --out fixtures/store-formats/postgresql/v3
   store_format.py capture --engine sqlite --create-cli OLDER/layerfs --cli OLD/bin/layerfs \
       --out fixtures/store-formats/sqlite/v2/d-appended
+  store_format.py capture --engine sqlite --format 3 --create-cli OLDER/layerfs --upgrade \
+      --cli OLD/bin/layerfs --out fixtures/store-formats/sqlite/v3/3-upgraded
+  store_format.py capture-upgraded --engine sqlite --from sqlite/v2 --source PARENT-CHECKOUT \
+      --out fixtures/store-formats/sqlite/v3/3-upgraded
+  store_format.py capture-upgraded --engine postgresql --from postgresql/v3 --source PARENT-CHECKOUT \
+      --pg-url postgresql://HOST:PORT/postgres?sslmode=disable --out fixtures/store-formats/postgresql/v4/4-upgraded
   store_format.py verify-hashes
   store_format.py new-step --engine sqlite --version 3 --cli PARENT/bin/layerfs
 """
@@ -72,6 +85,7 @@ class Cli:
     """One old `layerfs` command against one scratch home; one attempt per call."""
 
     def __init__(self, path: Path, home: Path, bundle: Path | None, flags: tuple = ("--detail", "--json")) -> None:
+        self.engine = "sqlite"
         self.path = path
         self.flags = flags
         self.env = dict(os.environ, LAYERFS_ROOT=str(home))
@@ -87,6 +101,11 @@ class Cli:
         answer = json.loads(out) if out else {}
         answer["_exit"] = p.returncode
         return answer
+
+    def usage(self, *call: str) -> str:
+        """The build's usage line for `call`, to tell call surfaces apart."""
+        p = subprocess.run([str(self.path), "help", *call], capture_output=True, env=self.env, timeout=CALL_TIMEOUT)
+        return p.stdout.decode(errors="replace")
 
     def pages(self, *args: str) -> list[dict]:
         items: list[dict] = []
@@ -182,8 +201,18 @@ def commit_id(answer: dict) -> str:
     return c["id"] if isinstance(c, dict) else c
 
 
-def scenario(cli: Cli, store: str, machine: str, work: Path, seed: int, first: Cli | None = None) -> dict:
-    """Run the history; returns notable Commits by name. `first`, an older build, writes up to the merge."""
+def scenario(
+    cli: Cli,
+    store: str,
+    machine: str,
+    work: Path,
+    seed: int,
+    first: Cli | None = None,
+    upgrade: bool = False,
+    host_workspace: bool = False,
+) -> dict:
+    """Run the history; returns notable Commits by name. `first`, an older build, writes up to the merge;
+    with `upgrade` it has the current call surface and `cli` upgrades the Store before its first write."""
     ev: dict = {}
     web, lib = f"{store}/web", f"{store}/lib"
     make_web(work / "web", seed)
@@ -207,18 +236,29 @@ def scenario(cli: Cli, store: str, machine: str, work: Path, seed: int, first: C
     a("file", "mv", web, "feature", "/src/util.py", "/src/helpers.py", "-m", "rename util")
     a("file", "mkdir", web, "feature", "/feature-empty", "-m", "empty folder")
     a("file", "rm", web, "feature", "/debug.log", "-m", "drop ignored log")
-    recursive = [] if first else ["--recursive"]  # the older build removes a folder without the flag
+    # the legacy older build removes a folder without the flag
+    recursive = [] if first and not upgrade else ["--recursive"]
     ev["feature_rm_dir"] = commit_id(a("file", "rm", web, "feature", "/build", *recursive, "-m", "drop build"))
     # web: other diverges, then merges into feature (two parents)
     fork(web, "other")
     fw(web, "other", "/other.txt", b"from the other Branch\n", "other file", by=a)
     fw(web, "other", "/notes/other-config.json", config_text(5, seed), "other config", by=a)
-    # from here on `cli` writes; its first call opens the older build's Store and migrates it
+    # from here on `cli` writes; its first call opens the older build's Store and migrates it,
+    # or, with `upgrade`, it first brings the Store to its format with `store upgrade`
+    if upgrade:
+        up = cli("store", "upgrade", store)
+        ev["upgrade"] = {k: up.get(k) for k in ("outcome", "format_before", "format_after", "steps")}
+        if up.get("outcome") != "upgraded":
+            raise SystemExit(f"store upgrade did not upgrade: {up}")
     merge = cli("branch", "merge", web, "feature", "other", "-m", "merge other into feature")
     ev["merge"] = merge["commit"]
     ev["merge_second_parent"] = merge.get("second_parent")
-    if first:
+    if first and host_workspace:
+        pass  # the Store stays on this host, where its Workspace is mounted
+    elif first and cli.engine == "sqlite":
         cli("store", "move", store, machine)  # its Sandbox needs the Store on the machine
+    elif first:
+        cli("store", "attach", store, "--machine", machine)
     ev["publish_feature"] = cli("branch", "publish", web, "feature")["commit"]
     # web: a forced publish displaces main's head
     init = ev["web_init"]
@@ -239,7 +279,14 @@ def scenario(cli: Cli, store: str, machine: str, work: Path, seed: int, first: C
         raise SystemExit(f"store compact rebuilt nothing: {compact}")
     # web: Workspace Commits through a mounted Workspace in a Sandbox
     cli("branch", "fork", web, "ws")
-    cli("sandbox", "create", web, "box", "--machine", machine, "--mount", "ws")
+    box = "host" if host_workspace else "box"
+    if host_workspace:  # a Workspace on this host itself, no Sandbox
+        cli("workspace", "mount", web, "ws", "--host")
+    elif "--mount" in cli.usage("sandbox", "create"):
+        cli("sandbox", "create", web, "box", "--machine", machine, "--mount", "ws")
+    else:  # later builds mount a Workspace with its own call
+        cli("sandbox", "create", "box", "--machine", machine)
+        cli("workspace", "mount", web, "ws", "--sandbox", "box")
     steps = [
         "printf 'workspace edit\\n' >> README.md",
         "ln src/app.py src/app-link2.py",
@@ -254,23 +301,26 @@ def scenario(cli: Cli, store: str, machine: str, work: Path, seed: int, first: C
     ]
 
     def ex(cmd: str) -> None:
-        a = cli("workspace", "exec", "box:ws", cmd)
+        a = cli("workspace", "exec", f"{box}:ws", cmd)
         if a.get("exit_code") != 0:
             raise SystemExit(f"workspace exec {cmd!r} answered {a}")
 
     ex(" && ".join(steps))
-    ev["ws_commit_1"] = cli("workspace", "commit", "box:ws", "-m", "workspace edits")["commit"]
+    ev["ws_commit_1"] = cli("workspace", "commit", f"{box}:ws", "-m", "workspace edits")["commit"]
     for v in (6, 7):
         ex(f"printf %s {sh_quote(config_text(v, seed).decode())} > notes/config.json")
-        ev[f"ws_commit_config_v{v}"] = cli("workspace", "commit", "box:ws", "-m", f"workspace config v{v}")["commit"]
+        ev[f"ws_commit_config_v{v}"] = cli("workspace", "commit", f"{box}:ws", "-m", f"workspace config v{v}")[
+            "commit"
+        ]
     # a forced Workspace Commit over a head that moved since the mount
     ev["ws_moved_head"] = fw(web, "ws", "/moved.txt", b"written beside the Workspace\n", "moved head")
     ex("printf 'forced\\n' > forced.txt && rm -f notes/other-config.json")
-    forced_ws = cli("workspace", "commit", "box:ws", "-m", "forced Workspace Commit", "--force")
+    forced_ws = cli("workspace", "commit", f"{box}:ws", "-m", "forced Workspace Commit", "--force")
     ev["ws_forced"] = forced_ws["commit"]
     ev["ws_forced_displaced"] = forced_ws.get("displaced")
-    cli("workspace", "unmount", "box:ws")
-    cli("sandbox", "remove", "box")
+    cli("workspace", "unmount", f"{box}:ws")
+    if not host_workspace:
+        cli("sandbox", "remove", "box")
     # a Branch removed after the compaction keeps its name taken in the fixture
     cli("branch", "fork", web, "dropped", "feature")
     fw(web, "dropped", "/dropped.txt", b"on a removed Branch\n", "dropped data")
@@ -369,6 +419,14 @@ def store_schema() -> str:
     return rows[0]
 
 
+# SQLite `PRAGMA user_version` ranges of each schema version (layouts 0-2, with and without acquisition).
+SQLITE_VERSIONS = {
+    2: (*range(36, 39), *range(42, 45)),
+    3: (*range(56, 59), *range(62, 65)),
+    4: (*range(76, 79), *range(82, 85)),
+}
+
+
 def old_build(cli_path: Path) -> dict:
     runtime = cli_path.resolve().parent.parent
     found = sorted(runtime.glob("bundle/*/bundle.json"))
@@ -389,19 +447,53 @@ def created_by(cli_path: Path) -> dict:
     return {"commit": head.stdout.decode().strip() or None, "version": version[-1] if version else None}
 
 
+def home_dir(root: Path) -> Path:
+    """The home under a root: `<root>/home` in later builds, the root itself before."""
+    return root / "home" if (root / "home" / "layerfs.json").exists() else root
+
+
 def release(cli: Cli, home: Path) -> list[str]:
     """Stop the scratch home's machine and remove the Docker resources named with its id, and only those."""
-    prefix = "layerfs-" + json.loads((home / "layerfs.json").read_text())["id"][:8] + "-"
+    home_id = json.loads((home_dir(home) / "layerfs.json").read_text())["id"]
+    prefixes = ("layerfs-" + home_id[:8] + "-", "layerfs-" + home_id[:16] + "-")  # earlier and later builds
     cli("machine", "stop", "docker", ok=False)
     removed = []
     for kind, fmt in (("container", "{{.Names}}"), ("volume", "{{.Name}}")):
         listing = ["ps", "-a"] if kind == "container" else ["volume", "ls"]
         names = docker(*listing, "--format", fmt).stdout.decode().split()
-        for name in (n for n in names if n.startswith(prefix)):
+        for name in (n for n in names if n.startswith(prefixes)):
             docker(*(["rm", "-f"] if kind == "container" else ["volume", "rm"]), name)
             removed.append(f"{kind} {name}")
     log(f"removed {removed}")
     return removed
+
+
+def settle_host_store(db: Path, wait: float = 180.0) -> str:
+    """Waits for the host Workspace's Store daemon to end by itself once idle (nothing stops it), then, if it
+    left `-wal`/`-shm` (builds before c0d4560274 do), checkpoints them into the file with stock SQLite and
+    closes it. Answers the manifest note."""
+    deadline = time.time() + wait
+    while True:
+        holders = subprocess.run(["lsof", "-t", str(db)], capture_output=True, check=False).stdout.split()
+        if not holders:
+            break
+        if time.time() > deadline:
+            raise SystemExit(f"the Store is still held by {holders} after {wait:.0f}s")
+        time.sleep(2)
+    left = sorted(p.name for p in db.parent.iterdir() if p.name.startswith("store.sqlite-"))
+    if not left:
+        return "the host Store daemon ended by itself once idle and left store.sqlite closed"
+    con = sqlite3.connect(db)
+    busy, frames, moved = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    con.close()
+    if busy or frames != moved:
+        raise SystemExit(f"the checkpoint did not complete: busy {busy}, {moved} of {frames} frames")
+    return (
+        f"the host Store daemon ended by itself once idle but left {', '.join(left)} (fixed on main by "
+        f"c0d4560274); with nothing holding the Store, stock SQLite {sqlite3.sqlite_version} ran "
+        f"`PRAGMA wal_checkpoint(TRUNCATE)` ({frames} committed WAL frames moved into store.sqlite) and closed it, "
+        "which removed both; nothing else was written"
+    )
 
 
 def capture_host_machine(cli: Cli) -> str:
@@ -428,10 +520,15 @@ def capture(args: argparse.Namespace) -> None:
         Path(args.bundle) if args.bundle else next(iter(sorted(cli_path.parent.parent.glob("bundle/linux-*"))), None)
     )
     cli = Cli(cli_path, home, bundle)
+    cli.engine = args.engine
+    expected = args.format or (2 if args.engine == "sqlite" else 3)
+    if args.upgrade and not args.create_cli:
+        raise SystemExit("--upgrade needs --create-cli, the older build the Store is upgraded from")
     log(f"scratch home {home}")
     cli("home", "init")
     machine = args.machine
-    cli("machine", "start", machine)
+    if not args.host_workspace:
+        cli("machine", "start", machine)
     store = "fx"
     notes = [
         (
@@ -446,10 +543,29 @@ def capture(args: argparse.Namespace) -> None:
     first = None
     if args.create_cli:
         # the older build writes into the home the newer one made: it names machines as the newer one reads
-        first = Cli(Path(args.create_cli).expanduser().resolve(), home, None, flags=())
-        if args.engine != "sqlite":
-            raise SystemExit("--create-cli captures a sqlite Store only")
-        first("store", "create", store)
+        first = Cli(
+            Path(args.create_cli).expanduser().resolve(), home, None, flags=("--detail", "--json") if args.upgrade else ()
+        )
+        # builds before LAYERFS_ROOT read LAYERFS_HOME, the home folder itself; never let one fall back to ~/.layerfs
+        first.env["LAYERFS_HOME"] = str(home_dir(home))
+        if args.engine != "sqlite" and not args.upgrade:
+            raise SystemExit("--create-cli captures a sqlite Store only, unless with --upgrade")
+        if args.engine == "postgresql":
+            if not args.pg_url:
+                raise SystemExit("--pg-url is needed for postgresql")
+            first("store", "connect", store, args.pg_url, "--user", "postgres", "--password-stdin", stdin=b"trust\n")
+        else:
+            first("store", "create", store)
+    if first and args.upgrade:
+        notes += [
+            (
+                f"the Store was created and written up to the merge by the schema-older build in created_by "
+                f"({'a sqlite Store on native' if args.engine == 'sqlite' else 'a PostgreSQL connect'}); old_build "
+                "then ran `layerfs store upgrade` on it (scenario.events.upgrade) and wrote the rest"
+                + (", after moving it to the machine" if args.engine == "sqlite" else ", after attaching the machine")
+            ),
+        ]
+    elif first:
         notes += [
             (
                 "the Store was created and written up to the merge by the older build in created_by, its only "
@@ -458,21 +574,35 @@ def capture(args: argparse.Namespace) -> None:
             ),
         ]
     elif args.engine == "sqlite":
-        cli("store", "create", store, "--machine", machine)
+        cli("store", "create", store, *([] if args.host_workspace else ["--machine", machine]))
     else:
         if not args.pg_url:
             raise SystemExit("--pg-url is needed for postgresql")
         cli("store", "connect", store, args.pg_url, "--user", "postgres", "--password-stdin", stdin=b"trust\n")
-        cli("store", "attach", store, "--machine", machine)
+        cli("store", "attach", store, "--machine", capture_host_machine(cli) if args.host_workspace else machine)
+    if args.host_workspace:
+        machine = capture_host_machine(cli)
+        notes.append(
+            f"the Store stayed on this host ({machine}) and the Workspace Commits went through a Workspace mounted on "
+            "it (`workspace mount --host`, Sandbox `host`): no machine ran"
+        )
     t0 = time.time()
-    events = scenario(cli, store, machine, scratch / "work", args.seed, first)
+    events = scenario(cli, store, machine, scratch / "work", args.seed, first, args.upgrade, args.host_workspace)
     log(f"scenario done in {time.time() - t0:.0f}s")
     projects = describe(cli, store, scratch)
     out.mkdir(parents=True, exist_ok=True)
     manifest: dict = {"engine": args.engine}
     if args.engine == "sqlite":
-        cli("store", "move", store, capture_host_machine(cli))
-        db = home / "store" / store / "store.sqlite"
+        here = capture_host_machine(cli)
+        placed = {row["store"]: row.get("machine") for row in cli("store", "list")["items"]}
+        if placed.get(store) != here:
+            cli("store", "move", store, here)
+        found = sorted(home.rglob(f"store/{store}/store.sqlite"))
+        if len(found) != 1:
+            raise SystemExit(f"expected one moved Store file, found {found}")
+        db = found[0]
+        if args.host_workspace:
+            notes.append(settle_host_store(db))
         leftovers = [p.name for p in db.parent.iterdir() if p.name.startswith("store.sqlite-")]
         if leftovers:
             raise SystemExit(f"the moved Store is not closed: {leftovers}")
@@ -489,13 +619,17 @@ def capture(args: argparse.Namespace) -> None:
                 f"history_meta: sha256(schema_source) {hashes['source']}, sha256(schema_definition) "
                 f"{hashes['definition']}"
             )
-        manifest |= {"format": "sqlite-schema-2", "user_version": version, "journal_mode": journal}
+        manifest |= {"format": f"sqlite-schema-{expected}", "user_version": version, "journal_mode": journal}
         notes.append(
-            f"store.sqlite is the file the old build's `store move {store} native` left: closed, no -wal or -shm, "
-            f"journal_mode {journal} in its header"
+            (
+                f"store.sqlite is the Store's file on this host once nothing held it: closed, no -wal or -shm, "
+                if args.host_workspace
+                else f"store.sqlite is the file the old build's `store move {store} native` left: closed, no -wal or -shm, "
+            )
+            + f"journal_mode {journal} in its header"
         )
-        if not (36 <= version <= 38 or 42 <= version <= 44):
-            raise SystemExit(f"user_version {version} is not a schema-2 Store")
+        if version not in SQLITE_VERSIONS.get(expected, ()):
+            raise SystemExit(f"user_version {version} is not a schema-{expected} Store")
     else:
         schema = store_schema()
         version = int(psql(f"SELECT schema_version FROM {schema}.history_meta"))
@@ -521,8 +655,8 @@ def capture(args: argparse.Namespace) -> None:
             "search_path": f"the Store lives in schema {schema}; open it with that schema as the product does",
             "server": psql("SHOW server_version"),
         }
-        if version != 3:
-            raise SystemExit(f"schema_version {version} is not PostgreSQL schema 3")
+        if version != expected:
+            raise SystemExit(f"schema_version {version} is not PostgreSQL schema {expected}")
     manifest |= {
         "old_build": old_build(cli_path),
         **({"created_by": created_by(Path(args.create_cli))} if args.create_cli else {}),
@@ -547,6 +681,172 @@ def capture(args: argparse.Namespace) -> None:
         release(cli, home)
         shutil.rmtree(scratch, ignore_errors=True)
     log(f"fixture written to {out}")
+
+
+# ---------------------------------------------------------------- upgraded variants
+
+UPGRADER_MAIN = r"""
+// Runs the parent build's own `store upgrade` engine function on one Store
+// and prints its report as JSON: store_format.py capture-upgraded.
+use layerfs_persistence::upgrade::{upgrade_postgresql, upgrade_sqlite, UpgradeRequest};
+use std::sync::atomic::AtomicBool;
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cancel = AtomicBool::new(false);
+    let request = UpgradeRequest { cancel: &cancel, failpoint: None };
+    let report = match args[1].as_str() {
+        "sqlite" => upgrade_sqlite(std::path::Path::new(&args[2]), &request, &mut |_| {}),
+        _ => upgrade_postgresql(&args[2], &args[3], &request, &mut |_| {}),
+    }
+    .unwrap_or_else(|e| panic!("upgrade refused: {e:?}"));
+    let steps: Vec<String> = report.steps.iter().map(|s| format!("{s:?}")).collect();
+    let warnings: Vec<String> = report.warnings.iter().map(|s| format!("{s:?}")).collect();
+    println!(
+        "{{\"outcome\":\"{:?}\",\"engine\":\"{}\",\"format_before\":{},\"format_after\":{},\"steps\":[{}],\"warnings\":[{}]}}",
+        report.outcome, report.engine, report.format_before, report.format_after, steps.join(","), warnings.join(",")
+    );
+}
+"""
+
+
+def upgrader(source: Path) -> Path:
+    """Builds the upgrader against the parent build's checkout `source` (its own Cargo.lock, offline)."""
+    crate = source / "target" / "store-format-upgrader"
+    (crate / "src").mkdir(parents=True, exist_ok=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "store-format-upgrader"\nversion = "0.0.0"\nedition = "2021"\npublish = false\n'
+        f'[dependencies]\nlayerfs-persistence = {{ path = "{source / "engine/crates/layerfs-persistence"}" }}\n'
+        "[workspace]\n"
+    )
+    (crate / "src" / "main.rs").write_text(UPGRADER_MAIN)
+    shutil.copyfile(source / "Cargo.lock", crate / "Cargo.lock")
+    p = subprocess.run(
+        ["cargo", "+1.85.1", "build", "--quiet", "--offline"],
+        cwd=crate,
+        env=dict(os.environ, CARGO_TARGET_DIR=str(source / "target")),
+        capture_output=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        raise SystemExit(f"the upgrader did not build: {p.stderr.decode(errors='replace')[-3000:]}")
+    return source / "target" / "debug" / "store-format-upgrader"
+
+
+def git_head(path: Path) -> dict:
+    head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, check=False)
+    dirty = subprocess.run(["git", "-C", str(path), "status", "--porcelain"], capture_output=True, check=False)
+    return {"commit": head.stdout.decode().strip() or None, "dirty": bool(dirty.stdout.strip())}
+
+
+def capture_upgraded(args: argparse.Namespace) -> None:
+    """A fixture of an upgrade step's output: the frozen fixture `--from` (a real old build's Store), brought
+    forward by the parent build's own `store upgrade` engine function, built from its checkout `--source`.
+    Its heads and Commits are the source fixture's, so its manifest keeps the source's answers."""
+    source_dir = FIXTURES / args.from_
+    out = Path(args.out).resolve()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out} is not empty; a fixture is frozen once written")
+    checkout = Path(args.source).expanduser().resolve()
+    build = git_head(checkout)
+    if build["dirty"]:
+        raise SystemExit(f"{checkout} has uncommitted changes; build the upgrader from a clean checkout")
+    tool = upgrader(checkout)
+    manifest = json.loads((source_dir / "manifest.json").read_text())
+    store_name = "store.sqlite" if args.engine == "sqlite" else "store.sql"
+    sidecars_note = None
+    out.mkdir(parents=True, exist_ok=True)
+    if args.engine == "sqlite":
+        db = out / "store.sqlite"
+        shutil.copyfile(source_dir / "store.sqlite", db)
+        run = subprocess.run([str(tool), "sqlite", str(db)], capture_output=True, check=False)
+        if run.returncode != 0:
+            raise SystemExit(f"the upgrade failed: {run.stderr.decode(errors='replace')}")
+        report = json.loads(run.stdout)
+        wal, shm = out / "store.sqlite-wal", out / "store.sqlite-shm"
+        sidecars_note = None
+        if wal.exists() and wal.stat().st_size == 0:
+            # macOS keeps an empty -wal and its -shm after the last close (load.rs says so too); empty, it
+            # holds nothing, and nothing has the Store open
+            wal.unlink()
+            shm.unlink(missing_ok=True)
+            sidecars_note = (
+                "the upgrade closed the Store on macOS, whose SQLite keeps an empty -wal and its -shm after the "
+                "last close; the -wal was 0 bytes, so both were removed and store.sqlite holds every change"
+            )
+        leftovers = [p.name for p in out.iterdir() if p.name.startswith("store.sqlite-")]
+        if leftovers:
+            raise SystemExit(f"the upgraded Store is not closed: {leftovers}")
+        con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        journal = con.execute("PRAGMA journal_mode").fetchone()[0]
+        con.close()
+        expected = report["format_after"]
+        if version not in SQLITE_VERSIONS.get(expected, ()):
+            raise SystemExit(f"user_version {version} is not a schema-{expected} Store")
+        manifest |= {"format": f"sqlite-schema-{expected}", "user_version": version, "journal_mode": journal}
+    else:
+        if not args.pg_url:
+            raise SystemExit("--pg-url is needed for postgresql")
+        schema = manifest["schema"]
+        database = "store_format_upgraded"
+        psql(f"DROP DATABASE IF EXISTS {database}")
+        psql(f"CREATE DATABASE {database}")
+        docker("exec", "-i", PG_CONTAINER, "psql", "-U", "postgres", "-d", database, "-q", "-v", "ON_ERROR_STOP=1",
+               stdin=(source_dir / "store.sql").read_bytes())  # fmt: skip
+        base = args.pg_url.split("?")[0].rsplit("/", 1)[0].replace("postgresql://", "postgresql://postgres@", 1)
+        url = f"{base}/{database}?sslmode=disable"
+        run = subprocess.run([str(tool), "postgresql", url, schema], capture_output=True, check=False)
+        if run.returncode != 0:
+            raise SystemExit(f"the upgrade failed: {run.stderr.decode(errors='replace')}")
+        report = json.loads(run.stdout)
+        version = int(psql(f"SELECT schema_version FROM {schema}.history_meta", db=database))
+        expected = report["format_after"]
+        if version != expected:
+            raise SystemExit(f"schema_version {version} is not PostgreSQL schema {expected}")
+        dump = docker(
+            "exec", PG_CONTAINER, "pg_dump", "-U", "postgres", "-d", database,
+            f"--schema={schema}", "--no-owner", "--no-privileges",
+        ).stdout  # fmt: skip
+        (out / "store.sql").write_bytes(dump)
+        psql("DROP DATABASE IF EXISTS restore_check")
+        psql("CREATE DATABASE restore_check")
+        docker("exec", "-i", PG_CONTAINER, "psql", "-U", "postgres", "-d", "restore_check", "-q",
+               "-v", "ON_ERROR_STOP=1", stdin=dump)  # fmt: skip
+        restored = int(psql(f"SELECT schema_version FROM {schema}.history_meta", db="restore_check"))
+        psql("DROP DATABASE restore_check")
+        psql(f"DROP DATABASE {database}")
+        if restored != version:
+            raise SystemExit("the dump did not restore")
+        manifest |= {"format": f"postgresql-schema-{version}", "schema_version": version}
+        manifest["restore"] = dict(manifest.get("restore", {}), server=psql("SHOW server_version"))
+    if report["outcome"].lower() != "upgraded":
+        raise SystemExit(f"the upgrade answered {report}")
+    manifest["upgraded"] = {
+        "from": f"fixtures/store-formats/{args.from_}",
+        "from_sha256": sha256_file(source_dir / store_name),
+        "by": {
+            "commit": build["commit"],
+            "function": f"layerfs_persistence::upgrade::upgrade_{args.engine}",
+            "built": "store_format.py's upgrader against that checkout's layerfs-persistence and Cargo.lock",
+        },
+        "report": report,
+    }
+    manifest["captured_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    manifest["notes"] = [
+        (
+            f"the Store of fixtures/store-formats/{args.from_} (written by old_build), upgraded in place by the "
+            f"parent build's own `store upgrade` engine function ({manifest['upgraded']['by']['function']} at "
+            f"{build['commit'][:12]}), the function `layerfs store upgrade` and `backup restore` run; nothing else "
+            "was written, so every head and Commit below is the source fixture's"
+        ),
+        (
+            "no CLI could carry it: a newer build opens no home an older build made, `backup restore` refuses "
+            "macOS, and `store connect` refuses an older PostgreSQL Store before saving it"
+        ),
+    ] + ([sidecars_note] if args.engine == "sqlite" and sidecars_note else []) + manifest.get("notes", [])
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    write_sums()
+    log(f"fixture written to {out}: {report}")
 
 
 # ---------------------------------------------------------------- hashes
@@ -624,6 +924,19 @@ def main() -> None:
         p.add_argument(
             "--pg-url", help="postgresql://HOST:PORT/postgres?sslmode=disable (no user; trust auth, role postgres)"
         )
+        p.add_argument(
+            "--format", type=int, help="the schema version the captured Store must have (sqlite 2, postgresql 3)"
+        )
+        p.add_argument(
+            "--upgrade",
+            action="store_true",
+            help="the --create-cli build is schema-older with the same surface; --cli runs store upgrade, then writes",
+        )
+        p.add_argument(
+            "--host-workspace",
+            action="store_true",
+            help="keep the Store on this host and mount the scenario's Workspace here (`--host`); no machine",
+        )
         p.add_argument("--seed", type=int, default=SEED)
         p.add_argument("--keep", action="store_true", help="keep the scratch home and machine")
 
@@ -636,6 +949,13 @@ def main() -> None:
     n.add_argument("--version", type=int, required=True, help="the format version being frozen")
     n.add_argument("--step-dir", default="engine/crates/layerfs-persistence/src/upgrade")
     n.set_defaults(func=new_step)
+    u = sub.add_parser("capture-upgraded", help="bring a frozen fixture forward with the parent build's upgrade")
+    u.add_argument("--engine", choices=("sqlite", "postgresql"), required=True)
+    u.add_argument("--from", dest="from_", required=True, help="the source fixture, as sqlite/v2")
+    u.add_argument("--source", required=True, help="a clean checkout of the parent build")
+    u.add_argument("--pg-url", help="postgresql://HOST:PORT/postgres?sslmode=disable (trust auth, role postgres)")
+    u.add_argument("--out", required=True)
+    u.set_defaults(func=capture_upgraded)
     v = sub.add_parser("verify-hashes", help="check fixtures/store-formats against SHA256SUMS")
     v.set_defaults(func=verify_hashes)
     args = ap.parse_args()

@@ -532,6 +532,7 @@ impl Run {
         })));
         let (outcome, mut phase) = Phase::measure(opened, || {
             workspace.commit_captured(&CommitOptions {
+                author: None,
                 force: false,
                 message: Some(name.to_owned()),
                 expected: None,

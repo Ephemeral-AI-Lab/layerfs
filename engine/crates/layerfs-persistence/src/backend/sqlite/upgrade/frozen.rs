@@ -1,8 +1,10 @@
-//! Step 2 -> 3's frozen texts (#804 rule 5): the schema-2 source variant (d)
+//! The steps' frozen texts (#804 rule 5): the schema-2 source variant (d)
 //! every installed schema-2 build recorded (91635f51f8 through dcd0fa2c30,
-//! byte-identical), and the schema-3 source the step records. Shipped SQL
-//! copied once and never edited (rule 9); nothing here reads the current
-//! schema constants, so recognition never drifts when the DDL changes.
+//! byte-identical), the schema-3 source step 2 -> 3 records and every
+//! schema-3 build wrote, and the schema-4 source step 3 -> 4 records
+//! (#1104). Shipped SQL copied once and never edited (rule 9); nothing here
+//! reads the current schema constants, so recognition never drifts when the
+//! DDL changes.
 use std::cell::RefCell;
 
 /// Schema 2 (d), in the order the engine concatenated its scripts.
@@ -27,6 +29,9 @@ mod v2 {
 
 /// Schema 3's history script; its other scripts are schema 2's unchanged.
 const V3_HISTORY: &str = include_str!("../../../../sql/upgrade/sqlite/v3/history.sql");
+/// Schema 4's history script (#1104); its other scripts are schema 2's
+/// unchanged.
+const V4_HISTORY: &str = include_str!("../../../../sql/upgrade/sqlite/v4/history.sql");
 
 /// The position columns the schema-2 open migrations appended to a Store
 /// written before them (`schema.rs` `POSITION_COLUMNS` as of dcd0fa2c30):
@@ -66,8 +71,16 @@ pub(crate) const ATTEMPT_INDEX: &str =
 const COMMIT_LAST: &str = "history_serial INTEGER NOT NULL DEFAULT 0";
 /// What `ADD COLUMN` inserts after [`COMMIT_LAST`].
 const ATTEMPT_TEXT: &str = ", attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16)";
+/// The column step 3 -> 4 appends (#1104), as `ALTER TABLE` writes it.
+pub(crate) const ADD_AUTHOR: &str = "ALTER TABLE \"commit\" ADD COLUMN author TEXT \
+CHECK(author IS NULL OR length(CAST(author AS BLOB)) BETWEEN 1 AND 255)";
+/// What `ADD COLUMN` inserts after the last `commit` column of a schema-3
+/// Store: [`COMMIT_LAST`] in a fresh one, [`ATTEMPT_TEXT`] after it in one
+/// step 2 -> 3 brought forward.
+const AUTHOR_TEXT: &str =
+    ", author TEXT CHECK(author IS NULL OR length(CAST(author AS BLOB)) BETWEEN 1 AND 255)";
 
-/// `(acquisition tables, layout 0/1/2)` of a schema-2 or 3 `user_version`.
+/// `(acquisition tables, layout 0/1/2)` of a schema-2, 3 or 4 `user_version`.
 pub(crate) fn selection(user_version: i64) -> (bool, i64) {
     let offset = (user_version - 16) % 20;
     (offset >= 6, offset % 6)
@@ -107,6 +120,12 @@ pub(crate) fn source_v3(user_version: i64) -> String {
     compose(user_version, V3_HISTORY).concat()
 }
 
+/// The source step 3 -> 4 records for a Store of schema-4 `user_version`
+/// (76–78, 82–84): exactly what a fresh schema-4 Store records.
+pub(crate) fn source_v4(user_version: i64) -> String {
+    compose(user_version, V4_HISTORY).concat()
+}
+
 /// One `sqlite_schema` row: `(type, name, sql)`.
 pub(crate) type Row = (String, String, String);
 
@@ -127,6 +146,35 @@ pub(crate) fn rows_v2(user_version: i64) -> Result<(Vec<Row>, Vec<Row>), rusqlit
         scratch.execute_batch(alter)?;
     }
     Ok((fresh, rows(&scratch)?))
+}
+
+/// The schema rows a fresh schema-3 Store of `user_version` (56–58, 62–64)
+/// has, built from the frozen scripts in a private in-memory database.
+pub(crate) fn rows_v3(user_version: i64) -> Result<Vec<Row>, rusqlite::Error> {
+    let scratch = rusqlite::Connection::open_in_memory()?;
+    for script in compose(user_version, V3_HISTORY) {
+        scratch.execute_batch(&script)?;
+    }
+    rows(&scratch)
+}
+
+/// Which variant of a schema-3 Store of `user_version` the live rows are:
+/// every row byte-identical to a fresh schema-3 Store's (`"3"`), or the rows
+/// step 2 -> 3 left from either schema-2 variant ([`recognize_rows`] of the
+/// two after [`rows_after`]: `"3-upgraded"`). `None` for anything else.
+pub(crate) fn recognize_v3(
+    live: &[Row],
+    user_version: i64,
+) -> Result<Option<&'static str>, rusqlite::Error> {
+    if live == rows_v3(user_version)? {
+        return Ok(Some("3"));
+    }
+    let old = user_version - 20;
+    let (fresh, migrated) = rows_v2(old)?;
+    let upgraded = rows_after(&fresh, old, user_version)
+        .zip(rows_after(&migrated, old, user_version))
+        .and_then(|(fresh, migrated)| recognize_rows(live, &fresh, &migrated));
+    Ok(upgraded.map(|_| "3-upgraded"))
 }
 
 /// The rows of `connection`'s schema in the order the engine records them.
@@ -175,18 +223,38 @@ pub(crate) fn recognize_rows(
     same.then_some("d-appended")
 }
 
-/// The exact rows step 2 -> 3 leaves, from the exact rows before: `commit`
-/// gains [`ATTEMPT_TEXT`] right after its last column, the two version
-/// CHECKs read the new `user_version`, and [`ATTEMPT_INDEX`] is added in
-/// its sorted place. `None` when a row does not hold the text once.
+/// The exact rows the steps from `user_version` `old` to `new` leave, from
+/// the exact rows before, one step at a time (`+20` each). Step 2 -> 3:
+/// `commit` gains [`ATTEMPT_TEXT`] right after its last column and
+/// [`ATTEMPT_INDEX`] is added in its sorted place. Step 3 -> 4: `commit`
+/// gains [`AUTHOR_TEXT`] right after its last column. Each step's two
+/// version CHECKs read its new `user_version`. `None` when a row does not
+/// hold the text once.
 pub(crate) fn rows_after(before: &[Row], old: i64, new: i64) -> Option<Vec<Row>> {
+    let mut rows = before.to_vec();
+    let mut from = old;
+    while from < new {
+        rows = step_rows_after(&rows, from, from + 20)?;
+        from += 20;
+    }
+    (from == new).then_some(rows)
+}
+
+/// [`rows_after`] for one step, `old` to `new = old + 20`.
+fn step_rows_after(before: &[Row], old: i64, new: i64) -> Option<Vec<Row>> {
     let once = |sql: &str, from: &str, to: &str| {
         (sql.matches(from).count() == 1).then(|| sql.replacen(from, to, 1))
     };
+    let attempt_step = matches!(old, 36..=38 | 42..=44);
+    let appended = format!("{COMMIT_LAST}{ATTEMPT_TEXT}");
     let mut after = Vec::with_capacity(before.len() + 1);
     for (kind, name, sql) in before {
         let sql = match (kind.as_str(), name.as_str()) {
-            ("table", "commit") => once(sql, COMMIT_LAST, &format!("{COMMIT_LAST}{ATTEMPT_TEXT}"))?,
+            ("table", "commit") if attempt_step => once(sql, COMMIT_LAST, &appended)?,
+            ("table", "commit") => match sql.matches(&appended).count() {
+                1 => once(sql, &appended, &format!("{appended}{AUTHOR_TEXT}"))?,
+                _ => once(sql, COMMIT_LAST, &format!("{COMMIT_LAST}{AUTHOR_TEXT}"))?,
+            },
             ("table", "store_policy" | "history_meta") => once(
                 sql,
                 &format!("CHECK(schema_version={old})"),
@@ -196,11 +264,13 @@ pub(crate) fn rows_after(before: &[Row], old: i64, new: i64) -> Option<Vec<Row>>
         };
         after.push((kind.clone(), name.clone(), sql));
     }
-    after.push((
-        "index".to_owned(),
-        "commit_attempt".to_owned(),
-        ATTEMPT_INDEX.to_owned(),
-    ));
+    if attempt_step {
+        after.push((
+            "index".to_owned(),
+            "commit_attempt".to_owned(),
+            ATTEMPT_INDEX.to_owned(),
+        ));
+    }
     after.sort_by(|a, b| (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes())));
     Some(after)
 }

@@ -23,8 +23,9 @@ use support::Temp;
 const STORE_ENV: &str = "LAYERFS_UPGRADE_CRASH_STORE";
 const FAILPOINT_ENV: &str = "LAYERFS_UPGRADE_CRASH_FAILPOINT";
 const GATE_ENV: &str = "LAYERFS_UPGRADE_CRASH_GATE";
-/// `BEGIN IMMEDIATE`, step 2 -> 3's eleven statements, `COMMIT`.
-const STATEMENTS: u32 = 13;
+/// `BEGIN IMMEDIATE`, step 2 -> 3's eleven statements, step 3 -> 4's ten,
+/// `COMMIT`.
+const STATEMENTS: u32 = 23;
 
 /// The child body, run only by the parent's re-exec: on its own it is
 /// NOT_RUN.
@@ -171,12 +172,12 @@ fn crash_sweep(variant: &str, folder: &str) {
         let format = sqlite_format(&store).unwrap();
         assert_eq!(
             format.version,
-            Some(if committed { 3 } else { 2 }),
+            Some(if committed { 4 } else { 2 }),
             "failpoint {n}"
         );
         assert_eq!(
             user_version(&store),
-            if committed { 62 } else { 42 },
+            if committed { 82 } else { 42 },
             "failpoint {n}"
         );
         let request = UpgradeRequest {
@@ -195,7 +196,7 @@ fn crash_sweep(variant: &str, folder: &str) {
             "failpoint {n}: {:?}",
             report.warnings
         );
-        assert_eq!(user_version(&store), 62);
+        assert_eq!(user_version(&store), 82);
         assert_eq!(read_heads(&store).unwrap(), heads, "failpoint {n}");
     }
 }

@@ -130,6 +130,7 @@ fn committed_of(fixture: &support::Fixture, id: u8, writes: usize) -> (BoundWork
     });
     let committed = workspace
         .commit_captured(&CommitOptions {
+            author: None,
             force: false,
             message: Some("new file".into()),
             expected: None,

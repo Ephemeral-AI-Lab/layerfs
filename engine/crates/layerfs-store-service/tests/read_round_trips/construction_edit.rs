@@ -81,6 +81,7 @@ fn mounted_write(opened: &rt::Opened, path: &str, offset: u64, bytes: &[u8]) {
     overlay.release_base_source(route, source).unwrap();
     drop(operation);
     let options = CommitOptions {
+        author: None,
         force: false,
         message: Some("mounted write".into()),
         expected: None,

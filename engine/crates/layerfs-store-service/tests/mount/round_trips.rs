@@ -727,6 +727,7 @@ impl Opened {
     fn commit(&self, workspace: &BoundWorkspace) -> CommitOutcome {
         let success = workspace
             .commit_captured(&CommitOptions {
+                author: None,
                 force: false,
                 message: Some("round trips".to_owned()),
                 expected: None,
@@ -918,6 +919,7 @@ fn merge_scenarios(
     let commit = |workspace: &BoundWorkspace| {
         workspace
             .commit_captured(&CommitOptions {
+                author: None,
                 force: false,
                 message: Some("merge validation".to_owned()),
                 expected: None,

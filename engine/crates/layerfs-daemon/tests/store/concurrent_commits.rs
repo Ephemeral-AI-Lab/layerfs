@@ -120,6 +120,7 @@ fn commit_together(
                     barrier.wait();
                     service
                         .execute_control(&Request::Commit(CommitControl {
+                            author: None,
                             token,
                             force: false,
                             message: None,

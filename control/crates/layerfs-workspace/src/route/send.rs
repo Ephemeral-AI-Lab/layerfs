@@ -108,6 +108,8 @@ pub struct CommitRequest {
     /// The Commit the Branch's head must be: its id, or a prefix of 8 or
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
+    /// Who makes the Commit (#1104).
+    pub author: Option<String>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -496,6 +498,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         path: Some(at.path.clone()),
         force: request.force,
         expected: request.expected.clone(),
+        author: request.author.clone(),
     };
     changing(events, at, call, request.message.clone())
 }

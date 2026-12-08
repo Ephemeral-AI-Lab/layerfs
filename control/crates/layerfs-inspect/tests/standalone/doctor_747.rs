@@ -219,6 +219,7 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     // its Commit's outcome is not known: the daemon keeps custody
     let uncertain = harness.service.execute(
         &Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,

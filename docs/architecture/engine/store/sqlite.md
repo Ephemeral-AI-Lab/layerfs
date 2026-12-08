@@ -43,7 +43,7 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | Open | Steps | Source |
 | --- | --- | --- |
 | `create` | platform check; policy and catalog config valid; `create_new` (an existing file refuses); schema scripts, `application_id`, `user_version`, `store_policy` and `history_meta` rows | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
-| `open_writable` | `user_version` 56–58 or 62–64, schema version 3 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`); 36–38 and 42–44 (schema version 2, no Commit attempt) get `SchemaVersion2` (naming `layerfs store upgrade <store>`, see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
+| `open_writable` | `user_version` 76–78 or 82–84, schema version 4 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`; #1104: `commit.author`); 56–58 and 62–64 (schema version 3, no Commit author) get `SchemaVersion3` and 36–38 and 42–44 (schema version 2, no Commit attempt) `SchemaVersion2`, each (naming `layerfs store upgrade <store>`, see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
 | `open_read_only` | same checks, no migrations; every write refused before `BEGIN` | same |
 | `open_diagnostic` | read-only, never changes journal or checkpoint settings; see [Diagnostics](diagnostics.md) | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
@@ -665,7 +665,11 @@ from one thread.
 
 ## Format upgrade
 
-`upgrade_sqlite` (#804 §5.1) brings a schema-2 Store to schema 3 in place
+`upgrade_sqlite` (#804 §5.1) brings a schema-2 or schema-3 Store to schema 4
+(#1104: step 3 → 4 runs `ADD COLUMN author` with its 1 to 255 byte CHECK
+and moves the versions and the recorded source on by 20, as step 2 → 3
+does; it recognizes a fresh schema-3 Store, variant `3`, and one step
+2 → 3 left, variant `3-upgraded`) in place
 ([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
 It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's

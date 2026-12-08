@@ -422,13 +422,16 @@ impl Session {
             // version 1) kept one row per inode value and binding hint;
             // schema version 2 (#91) keeps them in blocks. Versions 36 to 38
             // and 42 to 44 (schema version 2) record no Commit attempt;
-            // schema version 3 (#776 R1) does. Such a Store is refused here,
-            // never misread or converted.
+            // schema version 3 (#776 R1) does. Versions 56 to 58 and 62 to
+            // 64 (schema version 3) record no Commit author; schema version
+            // 4 (#1104) does. Such a Store is refused here, never misread or
+            // converted.
             let acquisition = match stored {
-                56..=58 => crate::SqliteAcquisitionSchema::Absent,
-                62..=64 => crate::SqliteAcquisitionSchema::Tables,
+                76..=78 => crate::SqliteAcquisitionSchema::Absent,
+                82..=84 => crate::SqliteAcquisitionSchema::Tables,
                 16..=18 | 22..=24 => return Err(BackendError::SchemaVersion1),
                 36..=38 | 42..=44 => return Err(BackendError::SchemaVersion2),
+                56..=58 | 62..=64 => return Err(BackendError::SchemaVersion3),
                 _ => {
                     return Err(if diagnostic {
                         BackendError::UnsupportedSchemaVersion(stored)
@@ -438,8 +441,8 @@ impl Session {
                 }
             };
             let layout = match stored - acquisition.version_offset() {
-                56 => crate::SqlitePackLayout::Monolithic,
-                57 => crate::SqlitePackLayout::GroupRows,
+                76 => crate::SqlitePackLayout::Monolithic,
+                77 => crate::SqlitePackLayout::GroupRows,
                 _ => crate::SqlitePackLayout::GroupRowsIndexed,
             };
             (layout, acquisition)

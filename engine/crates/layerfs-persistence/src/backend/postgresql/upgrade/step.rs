@@ -1,7 +1,8 @@
-//! The PostgreSQL chain and its one step, 3 -> 4 (#804 §4, §5.2 step 3):
-//! `commit.attempt` and its partial unique index, purely additive. A step
-//! here appends its statements to message 2's text; the server runs the
-//! whole text as one transaction.
+//! The PostgreSQL chain (#804 §4, §5.2 step 3): step 3 -> 4 adds
+//! `commit.attempt` and its partial unique index, step 4 -> 5 adds
+//! `commit.author` (#1104); both purely additive. A step here appends its
+//! statements to message 2's text; the server runs the whole text as one
+//! transaction.
 use super::check::Check;
 use super::frozen::{self, VERSION_CHECKS};
 use crate::upgrade::{Step, UpgradeError};
@@ -13,6 +14,10 @@ pub(crate) struct Context {
     pub(crate) version: i64,
     /// Whether the Store has Init's acquisition tables (its recorded variant).
     pub(crate) acquisition: bool,
+    /// Whether the schema-4 `commit` columns are in the order step 3 -> 4
+    /// leaves (`attempt` after `history_serial`): set when step 3 -> 4
+    /// runs, or when step 4 -> 5 recognizes such a Store.
+    pub(crate) upgraded: bool,
     /// The statements so far.
     pub(crate) text: String,
 }
@@ -22,15 +27,25 @@ pub(crate) struct Context {
 pub(crate) const FLOOR: i64 = 3;
 
 /// The PostgreSQL chain, oldest first.
-pub(crate) fn steps() -> [Step<Context>; 1] {
-    [Step {
-        from: 3,
-        to: 4,
-        raw: &[(3, 4)],
-        variants: &[frozen::VARIANT],
-        recognize: recognize_3,
-        apply: apply_3,
-    }]
+pub(crate) fn steps() -> [Step<Context>; 2] {
+    [
+        Step {
+            from: 3,
+            to: 4,
+            raw: &[(3, 4)],
+            variants: &[frozen::VARIANT],
+            recognize: recognize_3,
+            apply: apply_3,
+        },
+        Step {
+            from: 4,
+            to: 5,
+            raw: &[(4, 5)],
+            variants: &frozen::VARIANTS_4,
+            recognize: recognize_4,
+            apply: apply_4,
+        },
+    ]
 }
 
 /// Step 3 -> 4 accepts the Store exactly when both version cells say 3, it
@@ -59,29 +74,100 @@ fn recognize_3(context: &mut Context) -> Result<Option<&'static str>, UpgradeErr
     Ok(exact.then_some(frozen::VARIANT))
 }
 
-/// Step 3 -> 4's statements. Each version CHECK is dropped before its row
-/// is updated and added after, since adding `CHECK (schema_version = 4)`
-/// validates the existing row.
+/// Step 3 -> 4's statements.
 fn apply_3(context: &mut Context) -> Result<(), UpgradeError> {
+    context.text.push_str(
+        "ALTER TABLE \"commit\" ADD COLUMN attempt bytea \
+         CHECK (attempt IS NULL OR octet_length(attempt) = 16);\n\
+         CREATE UNIQUE INDEX commit_attempt ON \"commit\" (attempt) WHERE attempt IS NOT NULL;\n",
+    );
     let source = frozen::source_v4(context.acquisition);
     let columns = frozen::columns_v4(context.acquisition);
+    record(context, 4, &source, &columns)?;
+    context.upgraded = true;
+    Ok(())
+}
+
+/// Which step 4 -> 5 variant message 1 read, with whether the Store has
+/// the acquisition tables and whether its columns are in step 3 -> 4's
+/// order: both version cells say 4, it records the schema-4 source (with
+/// or without the acquisition tables), its recorded definition is its live
+/// one and that is either schema-4 definition, the attempt index is
+/// present and both version CHECKs carry their generated names.
+pub(crate) fn variant_4(check: &Check) -> Option<(&'static str, bool, bool)> {
+    if check.meta_version != 4 || check.policy_version != Some(4) {
+        return None;
+    }
+    let acquisition = [true, false]
+        .into_iter()
+        .find(|&a| check.source_sha256 == frozen::sha256_hex(&frozen::source_v4(a)))?;
+    if check.recorded_definition != check.live_definition
+        || !check.attempt_index
+        || check.gc_ops != 0
+        || check.version_checks != 2
+    {
+        return None;
+    }
+    [
+        (false, frozen::VARIANTS_4[0]),
+        (true, frozen::VARIANTS_4[1]),
+    ]
+    .into_iter()
+    .find(|&(upgraded, _)| check.live_definition == frozen::columns_v4_of(acquisition, upgraded))
+    .map(|(upgraded, variant)| (variant, acquisition, upgraded))
+}
+
+/// Step 4 -> 5 accepts the schema-4 Store message 1 read when
+/// [`variant_4`] names it, or, in one chain from schema 3, the exact
+/// schema-4 target step 3 -> 4 just wrote (variant `4-upgraded`).
+fn recognize_4(context: &mut Context) -> Result<Option<&'static str>, UpgradeError> {
+    if context.version != 4 {
+        return Ok(None);
+    }
+    if context.check.meta_version == 3 {
+        return Ok(context.upgraded.then_some(frozen::VARIANTS_4[1]));
+    }
+    Ok(
+        variant_4(&context.check).map(|(variant, acquisition, upgraded)| {
+            context.acquisition = acquisition;
+            context.upgraded = upgraded;
+            variant
+        }),
+    )
+}
+
+/// Step 4 -> 5's statements (#1104): `author` appended as the table's last
+/// column, whichever schema-4 order the Store has.
+fn apply_4(context: &mut Context) -> Result<(), UpgradeError> {
+    context.text.push_str(
+        "ALTER TABLE \"commit\" ADD COLUMN author text \
+         CHECK (author IS NULL OR octet_length(author) BETWEEN 1 AND 255);\n",
+    );
+    let source = frozen::source_v5(context.acquisition);
+    let columns = frozen::columns_v5(context.acquisition, context.upgraded);
+    record(context, 5, &source, &columns)
+}
+
+/// The version record every step ends with: `history_meta` (version,
+/// `source`, `columns` and the next incarnation) and `store_policy` at
+/// version `to`. Each version CHECK is dropped before its row is updated
+/// and added after, since adding `CHECK (schema_version = <to>)` validates
+/// the existing row.
+fn record(context: &mut Context, to: i64, source: &str, columns: &str) -> Result<(), UpgradeError> {
     let (meta, meta_check) = VERSION_CHECKS[0];
     let (policy, policy_check) = VERSION_CHECKS[1];
     context.text.push_str(&format!(
-        "ALTER TABLE \"commit\" ADD COLUMN attempt bytea \
-         CHECK (attempt IS NULL OR octet_length(attempt) = 16);\n\
-         CREATE UNIQUE INDEX commit_attempt ON \"commit\" (attempt) WHERE attempt IS NOT NULL;\n\
-         ALTER TABLE {meta} DROP CONSTRAINT {meta_check};\n\
-         UPDATE {meta} SET schema_version = 4, schema_source = {}, schema_definition = {}, \
+        "ALTER TABLE {meta} DROP CONSTRAINT {meta_check};\n\
+         UPDATE {meta} SET schema_version = {to}, schema_source = {}, schema_definition = {}, \
          catalog_incarnation = catalog_incarnation + 1 WHERE id = 1;\n\
-         ALTER TABLE {meta} ADD CONSTRAINT {meta_check} CHECK (schema_version = 4);\n\
+         ALTER TABLE {meta} ADD CONSTRAINT {meta_check} CHECK (schema_version = {to});\n\
          ALTER TABLE {policy} DROP CONSTRAINT {policy_check};\n\
-         UPDATE {policy} SET schema_version = 4 WHERE id = 1;\n\
-         ALTER TABLE {policy} ADD CONSTRAINT {policy_check} CHECK (schema_version = 4);\n",
-        literal(&source)?,
-        literal(&columns)?
+         UPDATE {policy} SET schema_version = {to} WHERE id = 1;\n\
+         ALTER TABLE {policy} ADD CONSTRAINT {policy_check} CHECK (schema_version = {to});\n",
+        literal(source)?,
+        literal(columns)?
     ));
-    context.version = 4;
+    context.version = to;
     Ok(())
 }
 

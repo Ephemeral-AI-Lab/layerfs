@@ -64,6 +64,7 @@ fn foldback_against_commit_stream() {
                 fs::write(dir.join("keep/stay.txt"), format!("stay-X{written}\n")).unwrap();
                 written += 1;
                 let done = service.execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,

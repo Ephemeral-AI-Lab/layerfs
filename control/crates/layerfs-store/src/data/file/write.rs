@@ -103,6 +103,7 @@ pub(super) fn base(branch: &str, guard: &Guard) -> Args {
     let mut args = Args::default();
     args.text("branch", branch)
         .opt("message", guard.message.as_deref())
+        .opt("author", guard.author.as_deref())
         .opt("expected", guard.expected.as_deref())
         .opt("parentFloor", guard.parent_floor.as_deref());
     args

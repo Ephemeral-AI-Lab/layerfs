@@ -8,7 +8,7 @@ use layerfs_content::ObjectId;
 use layerfs_history::{
     error::MovedState, BranchId, BranchRecord, BranchSnapshot, CommitId, CommitMeta, CommitOutcome,
     CommitRecord, CommitVia, HistoryName, LayerId, LayerStackId, NodeId, WorkspaceId,
-    MAXIMUM_MESSAGE_BYTES,
+    MAXIMUM_AUTHOR_BYTES, MAXIMUM_MESSAGE_BYTES,
 };
 pub(crate) fn history<T>(value: layerfs_history::HistoryResult<T>) -> Result<T, ControlError> {
     value.map_err(|_| ControlError("history control value"))
@@ -152,7 +152,7 @@ pub(crate) fn put_commit(out: &mut Writer, value: &CommitRecord) -> Result<(), C
     put_node(out, value.second_parent)?;
     put_meta(out, &value.meta)
 }
-/// Commit metadata: Branch, via, agent, call, merge origin and time.
+/// Commit metadata: Branch, via, message, author, merge origin and time.
 pub(crate) fn put_meta(out: &mut Writer, value: &CommitMeta) -> Result<(), ControlError> {
     out.byte(u8::from(value.branch.is_some()))?;
     if let Some(branch) = value.branch {
@@ -163,6 +163,13 @@ pub(crate) fn put_meta(out: &mut Writer, value: &CommitMeta) -> Result<(), Contr
     if let Some(text) = &value.message {
         if text.len() > MAXIMUM_MESSAGE_BYTES {
             return Err(ControlError("Commit message"));
+        }
+        out.blob(text.as_bytes())?;
+    }
+    out.byte(u8::from(value.author.is_some()))?;
+    if let Some(text) = &value.author {
+        if text.len() > MAXIMUM_AUTHOR_BYTES {
+            return Err(ControlError("Commit author"));
         }
         out.blob(text.as_bytes())?;
     }
@@ -196,10 +203,16 @@ pub(crate) fn meta(input: &mut Reader<'_>) -> Result<CommitMeta, ControlError> {
         }
     };
     let message = text()?;
+    let author = if boolean(input)? {
+        Some(input.text(MAXIMUM_AUTHOR_BYTES)?)
+    } else {
+        None
+    };
     Ok(CommitMeta {
         branch,
         via,
         message,
+        author,
         merged_from: node(input)?,
         time_ms: i64::from_be_bytes(input.array()?),
         statistics: layerfs_history::CommitStatistics {

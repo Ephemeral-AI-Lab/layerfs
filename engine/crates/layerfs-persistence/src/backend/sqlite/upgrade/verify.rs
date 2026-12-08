@@ -251,7 +251,7 @@ fn open_validation(
     Ok(())
 }
 
-/// The engine selection of a schema-3 `user_version`.
+/// The engine selection of a schema-3 or 4 `user_version`.
 pub(crate) fn selection(user_version: i64) -> (SqlitePackLayout, SqliteAcquisitionSchema) {
     let (acquisition, layout) = frozen::selection(user_version);
     let layout = match layout {

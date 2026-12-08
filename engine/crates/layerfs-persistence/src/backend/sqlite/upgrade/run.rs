@@ -23,7 +23,7 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     let (application_id, user_version) = read_header(path)?;
     let header = classify(application_id, user_version);
     let variant = match header {
-        Header::Schema(2) => recorded_variant(path, user_version),
+        Header::Schema(2 | 3) => recorded_variant(path, user_version),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -33,8 +33,9 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     })
 }
 
-/// The recorded-source variant of a schema-2 Store, as step 2 -> 3 would
-/// recognize it (`"d"` or `"d-appended"`). When the WAL holds no committed
+/// The recorded-source variant of a schema-2 or 3 Store, as its step would
+/// recognize it (`"d"` or `"d-appended"`; `"3"` or `"3-upgraded"`). When
+/// the WAL holds no committed
 /// frame the main file is the whole state and is read on an immutable
 /// connection (no lock, no sidecar); otherwise on a plain read-only
 /// connection, which sees the WAL. Evidence only: an unreadable Store is no
@@ -58,8 +59,17 @@ fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
         )
         .ok()?;
     let live = frozen::rows(&connection).ok()?;
-    if source != frozen::source_v2(user_version) || definition != frozen::definition(&live) {
+    let expected = match user_version {
+        56..=58 | 62..=64 => frozen::source_v3(user_version),
+        _ => frozen::source_v2(user_version),
+    };
+    if source != expected || definition != frozen::definition(&live) {
         return None;
+    }
+    if expected == frozen::source_v3(user_version) {
+        return frozen::recognize_v3(&live, user_version)
+            .ok()?
+            .map(str::to_owned);
     }
     let (fresh, migrated) = frozen::rows_v2(user_version).ok()?;
     frozen::recognize_rows(&live, &fresh, &migrated).map(str::to_owned)

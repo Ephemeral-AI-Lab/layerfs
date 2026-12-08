@@ -297,7 +297,7 @@ pub(crate) fn derive_record_at(
     })
 }
 
-/// The 19 values of a Commit row, in `commit_insert_commit` order.
+/// The 20 values of a Commit row, in `commit_insert_commit` order.
 pub(crate) fn insert_params(
     record: &CommitRecord,
     serial: u64,
@@ -329,6 +329,7 @@ pub(crate) fn insert_params(
             .meta
             .attempt
             .map(|attempt| attempt.to_bytes().to_vec()),
+        record.meta.author.clone(),
     ])
 }
 

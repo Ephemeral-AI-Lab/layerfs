@@ -517,9 +517,10 @@ fn a_pre_2_0_store_is_refused_at_open() {
              ALTER TABLE store_policy DROP CONSTRAINT store_policy_schema_version_check",
         )
         .unwrap();
-    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1) is
-    // refused by its own name too.
-    for version in [2, 3] {
+    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1) and
+    // version 4 (before each Commit could record its author, #1104) are
+    // refused by their own names too, naming `store upgrade`.
+    for version in [2, 3, 4] {
         store
             .admin()
             .batch_execute(&format!(
@@ -536,7 +537,9 @@ fn a_pre_2_0_store_is_refused_at_open() {
             ] {
                 assert!(
                     matches!(&opened, Some(PersistenceError::Refused { status })
-                        if status.starts_with(&name)),
+                        if status.starts_with(&name)
+                            && layerfs_persistence::outdated_store(status).is_some()
+                            && layerfs_persistence::upgradable_store(status) == (version > 2)),
                     "{version} {check:?}: {opened:?}"
                 );
             }

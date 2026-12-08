@@ -59,6 +59,7 @@ fn commit_drain_status_loops_with_writers() {
             while !stop.load(Ordering::SeqCst) {
                 let request = match kind {
                     "commit" => Request::Commit(CommitControl {
+                        author: None,
                         token,
                         force: false,
                         message: None,
@@ -196,6 +197,7 @@ fn unmount_race(label: &str, writeback: bool) {
                 }
                 let done = match which {
                     "commit" => service.execute_control(&Request::Commit(CommitControl {
+                        author: None,
                         token,
                         force: false,
                         message: None,

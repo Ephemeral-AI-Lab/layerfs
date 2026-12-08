@@ -38,8 +38,9 @@ pub(crate) fn check(
     let migrated = schema_rows(&trusted, &work)?;
     let migrated_definition = definition(&migrated)?;
     // A Store `store upgrade` brought from schema 2 (#804) has `attempt`
-    // appended after every other `commit` column, after the position columns
-    // too when the Store had been position-migrated: admitted the same way.
+    // appended after every other `commit` column but `author`, after the
+    // position columns too when the Store had been position-migrated:
+    // admitted the same way.
     let upgraded = with_attempt_appended(&shipped_scripts(selection)?, &work)?;
     let upgraded_definition = definition(&upgraded)?;
     reappend_attempt(&trusted)?;
@@ -140,7 +141,8 @@ fn with_attempt_appended(
 }
 
 /// Drops `commit.attempt` (and its index) and adds both back, so the column
-/// ends the column list as `ALTER TABLE ... ADD COLUMN` writes it.
+/// ends the column list as `ALTER TABLE ... ADD COLUMN` writes it, before
+/// `author`, which `store upgrade` appended after it.
 fn reappend_attempt(scratch: &rusqlite::Connection) -> Result<(), BackendError> {
     let index =
         "CREATE UNIQUE INDEX commit_attempt ON \"commit\"(attempt) WHERE attempt IS NOT NULL";
@@ -149,6 +151,18 @@ fn reappend_attempt(scratch: &rusqlite::Connection) -> Result<(), BackendError> 
             "DROP INDEX commit_attempt; ALTER TABLE \"commit\" DROP COLUMN attempt; \
              ALTER TABLE \"commit\" ADD COLUMN attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16); \
              {index}"
+        ))
+        .map_err(rows::error)?;
+    reappend_author(scratch)
+}
+
+/// Drops `commit.author` (#1104) and adds it back, so it ends the column
+/// list as `store upgrade`'s `ALTER TABLE ... ADD COLUMN` writes it.
+fn reappend_author(scratch: &rusqlite::Connection) -> Result<(), BackendError> {
+    scratch
+        .execute_batch(&format!(
+            "ALTER TABLE \"commit\" DROP COLUMN author; {}",
+            crate::backend::sqlite::upgrade::frozen::ADD_AUTHOR
         ))
         .map_err(rows::error)
 }

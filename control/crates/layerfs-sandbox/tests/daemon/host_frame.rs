@@ -63,6 +63,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         path: Some("w".to_owned()),
         force: Some(true),
         expected: None,
+        author: None,
     };
     let frame = print(&encode(&sent(commit, Message::Text("m".to_owned()))).unwrap());
     assert!(
@@ -147,6 +148,7 @@ fn a_frame_reads_back_to_its_request() {
             path: Some("/w".to_owned()),
             force: None,
             expected: Some("ab".repeat(33)),
+            author: Some("agent-a".to_owned()),
         },
         Call::Unmount {
             path: Some("/w".to_owned()),
@@ -202,6 +204,7 @@ fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
         path: Some("w".to_owned()),
         force: None,
         expected: None,
+        author: None,
     };
     let refusal = encode(&sent(commit, Message::NotText)).err().unwrap();
     assert_eq!(
