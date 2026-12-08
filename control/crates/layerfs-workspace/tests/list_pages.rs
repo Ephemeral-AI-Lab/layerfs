@@ -86,11 +86,12 @@ fn worker_seeks_in_effective_name_order_and_observes_atomic_old_writer_changes()
         assert_eq!(rows(&answer, "items", "workspace"), [format!("s:ws{i:03}")]);
         assert_eq!(answer.get("more"), Some(&SdkValue::Bool(i < 127)));
     }
-    // Replace an existing ID's JSON atomically as an older writer would.
+    // Replace an existing ID's JSON atomically as an older writer would:
+    // ordered by its path, shown by its id, the handle its unmount takes.
     let file = fx.record("s", 1, None, "/old/name");
     assert_eq!(
         rows(&worker(&fx.0, &["s"], None, 1), "items", "workspace"),
-        ["s:/old/name"]
+        [format!("s:{:064x}", 1)]
     );
     std::fs::remove_file(file).unwrap();
     assert_eq!(

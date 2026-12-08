@@ -60,6 +60,31 @@ fn a_process_is_gone_only_on_proof() {
     .gone());
 }
 
+/// After a reboot the recorded id may belong to another user's process,
+/// which this user cannot read (macOS refuses `proc_pidinfo` on pid 1 to
+/// anyone but root): another boot read without error is proof whatever the
+/// process read answers, while the same boot and an unreadable process
+/// prove nothing.
+#[test]
+fn another_boot_is_gone_even_when_the_id_cannot_be_read() {
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    let init = LocalProcess {
+        pid: 1,
+        start: 0,
+        boot: me.boot.map(|boot| boot ^ 1),
+    };
+    assert!(init.gone());
+    let refused =
+        process::stat(1).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+    if refused {
+        assert!(!LocalProcess {
+            boot: me.boot,
+            ..init
+        }
+        .gone());
+    }
+}
+
 #[test]
 fn the_process_table_lists_this_process_in_its_group() {
     let me = std::process::id();

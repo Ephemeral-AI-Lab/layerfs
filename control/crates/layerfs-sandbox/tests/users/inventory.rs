@@ -515,7 +515,8 @@ fn a_free_store_s_ended_host_daemon_is_forgotten() {
 /// was lost (it crashed). While a Workspace record of its Store is left,
 /// that Workspace may hold uncommitted changes, so the daemon still holds
 /// its Store and its machine: a Store call refuses `InUse`, naming the
-/// Workspace, with the unmount that forgets it as its fix. Once no record
+/// Workspace, with the unmount that forgets it as its fix while its overlay
+/// holds no change, and no fix once it does. Once no record
 /// of its Store is left it holds neither (the Store call forgets it then:
 /// `tests/lifecycle/orphan_forget.rs`), except while a start or mount
 /// holds its turn.
@@ -562,10 +563,11 @@ fn a_lost_host_daemon_holds_its_store_while_its_workspaces_are_recorded() {
     )
     .write(&json)
     .unwrap();
-    let kept = built_ins::lost_keeping(&dir, "docs").expect("lost");
+    assert!(built_ins::lost(&dir, "docs"));
+    let kept = built_ins::left_behind(&dir, "docs").expect("gone");
     let kept: Vec<_> = kept.iter().filter_map(|w| w.name()).collect();
     assert_eq!(kept, ["w"]);
-    assert!(!built_ins::lost(&dir, "docs") && !built_ins::ended(&dir, "docs"));
+    assert!(!built_ins::ended(&dir, "docs"));
     // it holds its Store and its machine while that record is left
     let of = inventory::sandboxes_of_store(&home, "docs").unwrap();
     assert!(of.contains(&"host".to_owned()), "{of:?}");
@@ -576,7 +578,7 @@ fn a_lost_host_daemon_holds_its_store_while_its_workspaces_are_recorded() {
     let refusal = inventory::store_idle(&home, "docs").unwrap_err();
     assert_eq!(refusal.code, "InUse", "{refusal:?}");
     assert!(
-        refusal.message.contains("was lost") && refusal.message.contains("host:w"),
+        refusal.message.contains("is gone") && refusal.message.contains("host:w"),
         "{refusal:?}"
     );
     assert!(!refusal.message.contains("never removed"), "{refusal:?}");
@@ -591,19 +593,90 @@ fn a_lost_host_daemon_holds_its_store_while_its_workspaces_are_recorded() {
         Some(&SdkValue::List(vec![SdkValue::text("host:w")])),
         "{refusal:?}"
     );
-    // `project delete` of its project: the same Workspace and fix
+    // `project delete` of its project: the same Workspace and fix, never
+    // one of another project of the Store
+    let other = dir
+        .join("workspace")
+        .join(format!("{}.json", "0d".repeat(32)));
+    layerfs_sandbox::record::WorkspaceRecord::mounted(
+        "0d".repeat(32),
+        Some("x"),
+        ("api", "docs"),
+        ("main", home.join("x").to_str().unwrap()),
+        2,
+    )
+    .write(&other)
+    .unwrap();
     let refusal = inventory::can_remove_project(&home, "docs/web").unwrap_err();
     assert_eq!(refusal.code, "Busy", "{refusal:?}");
     assert!(refusal.message.contains("host:w"), "{refusal:?}");
+    assert!(!refusal.message.contains("host:x"), "{refusal:?}");
     assert_eq!(
         refusal.detail.get_text("fix"),
         Some("layerfs workspace unmount host:w"),
         "{refusal:?}"
     );
     assert!(json.is_file() && records.is_dir() && daemon.is_dir());
-    // its Workspace forgotten (as its unmount does): it holds nothing
+    // a record with no name is named by its id, the handle its unmount
+    // takes; its overlay, the empty template every overlay starts as, holds
+    // no change, so the plain unmount is the fix
+    let nameless_id = "0e".repeat(32);
+    let nameless = dir.join("workspace").join(format!("{nameless_id}.json"));
+    layerfs_sandbox::record::WorkspaceRecord::mounted(
+        nameless_id.clone(),
+        None,
+        ("web", "docs"),
+        ("main", home.join("n").to_str().unwrap()),
+        3,
+    )
+    .write(&nameless)
+    .unwrap();
+    let overlay = daemon.join("overlay/3.sqlite");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&overlay).unwrap();
+    db.execute_batch(include_str!(
+        "../../../../../engine/crates/layerfs-overlay/sql/schema.sql"
+    ))
+    .unwrap();
+    drop(db);
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    let unmount = format!("layerfs workspace unmount host:{nameless_id}");
+    assert!(
+        refusal.message.contains(&format!("host:{nameless_id}")),
+        "{refusal:?}"
+    );
+    let fix = refusal.detail.get_text("fix").unwrap_or_default();
+    assert!(fix.split(" && ").any(|step| step == unmount), "{refusal:?}");
+    assert!(!refusal.message.contains("--discard"), "{refusal:?}");
+    // with a change in it, that unmount would refuse `Dirty`: no fix, the
+    // message names `--discard`, which drops the change, and the next
+    // field `unsaved` names the Workspace; the overlay is left as it was
+    let db = rusqlite::Connection::open(&overlay).unwrap();
+    db.execute("INSERT INTO fs_entry VALUES (1, x'61', 1, 2, 0)", [])
+        .unwrap();
+    drop(db);
+    let bytes = std::fs::read(&overlay).unwrap();
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(refusal.detail.get_text("fix"), None, "{refusal:?}");
+    assert!(
+        refusal.message.contains(&format!("`{unmount} --discard`")),
+        "{refusal:?}"
+    );
+    let next = refusal.detail.get("next").unwrap();
+    assert_eq!(
+        next.get("unsaved"),
+        Some(&SdkValue::List(vec![SdkValue::text(format!(
+            "host:{nameless_id}"
+        ))])),
+        "{refusal:?}"
+    );
+    assert_eq!(std::fs::read(&overlay).unwrap(), bytes);
+    std::fs::remove_file(&overlay).unwrap();
+    std::fs::remove_file(&nameless).unwrap();
+    // its Workspaces forgotten (as their unmount does): it holds nothing
     std::fs::remove_file(&json).unwrap();
-    assert!(built_ins::lost(&dir, "docs"));
+    std::fs::remove_file(&other).unwrap();
+    assert_eq!(built_ins::left_behind(&dir, "docs"), Some(Vec::new()));
     assert_eq!(
         inventory::sandboxes_of_store(&home, "docs").unwrap(),
         Vec::<String>::new()
@@ -649,7 +722,7 @@ fn a_host_daemon_not_proven_gone_holds_its_store() {
             me.boot.unwrap()
         ),
     );
-    assert!(built_ins::lost_keeping(&dir, "docs").is_none());
+    assert!(built_ins::left_behind(&dir, "docs").is_none());
     assert!(!built_ins::lost(&dir, "docs"));
     let of = inventory::sandboxes_of_store(&home, "docs").unwrap();
     assert!(of.contains(&"host".to_owned()), "{of:?}");

@@ -286,17 +286,25 @@ fn free(
 }
 
 /// The Workspace `path` names, by its name when it is not absolute (the
-/// `<sandbox>:<name>` form, #536 C3): the path of the Workspace record in
-/// the Sandbox's folder that carries the name. Refused `NotMounted` when
-/// none does.
+/// `<sandbox>:<name>` form, #536 C3) or by its record's id (`<sandbox>:<id>`,
+/// the handle of a record without a name): the path of the Workspace
+/// record in the Sandbox's folder that carries the name or the id. Refused
+/// `NotMounted` when none does.
 pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRefusal> {
     let Some(name) = path.filter(|path| !path.starts_with('/')) else {
         return Ok(path.map(str::to_owned));
     };
-    let name = WorkspaceName::parse(name)?;
+    let id = layerfs_home::names::is_workspace_id(name);
+    let name = match id {
+        true => WorkspaceName::listed(name.to_owned()),
+        false => WorkspaceName::parse(name)?,
+    };
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
-    let found = (layerfs_sandbox::record::discovery::workspaces(&directory)?.into_iter())
-        .find(|(_, record)| record.name() == Some(name.as_str()));
+    let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
+    let found = records.into_iter().find(|(_, record)| match id {
+        true => record.id() == Some(name.as_str()),
+        false => record.name() == Some(name.as_str()),
+    });
     let Some((_, record)) = found else {
         let sandbox = host.sandbox.as_deref().unwrap_or("");
         return Err(layerfs_home::reply::outcome::refused(

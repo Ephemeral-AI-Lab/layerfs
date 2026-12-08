@@ -3,7 +3,10 @@
 //! one mount request (no separate operation, no window between them). A
 //! Sandbox runs at most one daemon per Store (D9): the live daemon of the
 //! call's Store (`host.store`) is used; else one found gone (it crashed,
-//! its Workspaces with it) is reclaimed first; then that Store's daemon is
+//! its Workspaces with it) is reclaimed first, unless its process is not
+//! proven gone (`Busy`) or a Workspace of it keeps the overlay it left
+//! (`InUse`, naming it: a mount never deletes changes no Commit took);
+//! then that Store's daemon is
 //! started once in the Sandbox's environment, holding at most K
 //! Workspaces. Run under the Sandbox folder's guard, which the mount holds.
 use crate::lifecycle::registry::{self, SandboxState};

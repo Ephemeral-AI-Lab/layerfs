@@ -10,7 +10,7 @@
 //! layout (3), or one whose name this home does not give, is forgotten by
 //! `sandbox remove`, which removes its records alone. Nothing is retried on
 //! the caller's behalf.
-use crate::record::{DaemonRecord, SandboxRecord};
+use crate::record::{DaemonRecord, SandboxRecord, WorkspaceRecord};
 use crate::route::daemon::refusal;
 use crate::route::machine::{Deploy, Host, Started};
 use crate::Sandbox;
@@ -806,16 +806,90 @@ pub(crate) fn clear_inside(
     }
 }
 
+/// What a reclaim of the daemon of Store `store` in Sandbox `sandbox`
+/// (folder `directory`) needs before any effect. Its recorded process must
+/// be proven gone (`discovery::may_run`; a reopen reads a process it cannot
+/// look at as gone): else `Busy`, nothing reclaimed, whose message says
+/// the process may run or could not be read, and how to look at it. No Workspace of that Store
+/// may still have changes in the overlay the daemon left
+/// (`discovery::kept_overlays`): some may be changes no Commit took, which
+/// the reclaim would delete with the daemon's folder. Each refuses
+/// `InUse`, named in the message, `detail.related` and the next field
+/// `workspaces` (`<sandbox>:<name>`, or `<sandbox>:<id>` for one with no
+/// name), nothing reclaimed. No call can commit those changes any more,
+/// and only `layerfs workspace unmount <ws> --discard` (which drops them)
+/// frees each, so the message names that command and there is no `fix`:
+/// a fix never drops changes. A Workspace whose overlay holds none goes
+/// with the reclaim, without a word.
+fn reclaimable((sandbox, directory): (&str, &Path), store: &str) -> Result<(), SdkRefusal> {
+    use layerfs_home::reply::outcome::{shell_word, with_next};
+    if let Some(value) = crate::record::discovery::daemon_record(directory, store)? {
+        if crate::record::discovery::may_run(&value) {
+            let pid = crate::record::reopen::recorded_process(&value)
+                .map(|process| process.pid.to_string())
+                .unwrap_or_default();
+            return Err(refused(
+                "Busy",
+                format!(
+                    "the daemon of Store {store} in Sandbox {sandbox} answers no call, but its \
+                     process {pid} is not proven gone: it runs, or the process under that id \
+                     could not be read (another user's, or a failed read); nothing was \
+                     reclaimed: look at it (`ps -p {pid}`), stop it if it is a LayerFS daemon, \
+                     then mount again"
+                ),
+            ));
+        }
+    }
+    let kept = crate::record::discovery::kept_overlays(directory, store)?;
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let handle = |record: &WorkspaceRecord| {
+        format!(
+            "{sandbox}:{}",
+            record.name().or(record.id()).unwrap_or_default()
+        )
+    };
+    let shown: Vec<String> = kept.iter().map(handle).collect();
+    let discards: Vec<String> = (shown.iter())
+        .map(|name| format!("`layerfs workspace unmount {} --discard`", shell_word(name)))
+        .collect();
+    let mut refusal = refused(
+        "InUse",
+        format!(
+            "the daemon of Store {store} in Sandbox {sandbox} is gone, and Workspaces of it \
+             keep changes in its overlay ({}): some may be changes no Commit took, which no \
+             call can take any more; {} drops them and frees the Store; nothing was reclaimed",
+            shown.join(", "),
+            discards.join(", ")
+        ),
+    );
+    let related = (shown.iter())
+        .map(|name| {
+            SdkValue::map([
+                ("kind", SdkValue::text("workspace")),
+                ("name", SdkValue::text(name)),
+            ])
+        })
+        .collect();
+    refusal.detail = SdkValue::map([("related", SdkValue::List(related))]);
+    let listed = shown.iter().map(SdkValue::text).collect();
+    Err(with_next(refusal, "workspaces", SdkValue::List(listed)))
+}
+
 /// Reclaims the daemon of the call's Store in the Sandbox it names, found
 /// gone (it crashed, its Workspaces with it): the mount points its
 /// Workspace records name are cleared ([`crate::Daemon::clear_mounts`]),
 /// then one Delete of its folder, then its records and those of its
 /// Workspaces, under the Sandbox folder's guard, which the caller holds
 /// (`route::place`). Its Store's mount intents are not ended here: nothing
-/// proves its mounts dead to the Store.
+/// proves its mounts dead to the Store. Before any effect ([`reclaimable`]):
+/// a recorded process not proven gone refuses it `Busy`, and a Workspace
+/// whose overlay the daemon left holding changes refuses it `InUse`.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
+    reclaimable((id, &directory), store)?;
     let (records, points): (Vec<_>, Vec<_>) = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))

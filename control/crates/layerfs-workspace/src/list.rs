@@ -55,19 +55,24 @@ struct Row {
 }
 
 /// The row of Workspace record `record` of Sandbox `sandbox` (of project
-/// `project`). A record from before every Workspace had a name is named by
-/// its path.
+/// `project`). A record from before every Workspace had a name is ordered
+/// by its path, as the page index keys it, and shown by its id, the handle
+/// its unmount takes (`<sandbox>:<id>`), or by its path when the worker
+/// that kept it sent no id (an earlier build).
 fn row(sandbox: &str, record: &SdkValue) -> Row {
     // records layout 4: each Workspace names its own project
     let project = record.get_text("project");
     let name = (record.get_text("name").or(record.get_text("path")))
         .unwrap_or("")
         .to_owned();
+    let handle = (record.get_text("name"))
+        .or(record.get_text("id"))
+        .unwrap_or(&name);
     let mounted = record.get_int("created").map_or(SdkValue::Null, |ms| {
         SdkValue::Text(layerfs_home::reply::time::iso(ms))
     });
     let item = SdkValue::map([
-        ("workspace", SdkValue::Text(format!("{sandbox}:{name}"))),
+        ("workspace", SdkValue::Text(format!("{sandbox}:{handle}"))),
         ("branch", record.get("branch").cloned().unwrap_or_default()),
         ("sandbox", SdkValue::text(sandbox)),
         ("project", SdkValue::opt_text(project)),
@@ -140,8 +145,8 @@ impl Page {
     }
 }
 
-/// The records a Sandbox folder `dir` holds, each `{ name, branch, path,
-/// created }`.
+/// The records a Sandbox folder `dir` holds, each `{ name, id, project,
+/// branch, path, created }`.
 fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
     let found = discovery::workspaces(dir)?;
     Ok(found.iter().map(|(_, record)| shown(record)).collect())
@@ -150,6 +155,7 @@ fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
 fn shown(record: &WorkspaceRecord) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::opt_text(record.name())),
+        ("id", SdkValue::opt_text(record.id())),
         ("project", SdkValue::opt_text(record.qualified())),
         ("branch", SdkValue::opt_text(record.branch())),
         ("path", SdkValue::opt_text(record.path())),

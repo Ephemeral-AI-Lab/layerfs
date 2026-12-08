@@ -47,21 +47,29 @@ impl LocalProcess {
             Err(_) => false,
         }
     }
-    /// True only when this process is proven gone: this kernel answers that
-    /// no process has its id, or one under its id was read and is another
-    /// (its start time, or its boot read without error, differs) or has
-    /// ended (a zombie or a dead entry). A read that fails for any other
+    /// True only when this process is proven gone: its boot ended (this
+    /// kernel's boot, read without error, differs from the recorded one,
+    /// whatever runs under its id now), this kernel answers that no process
+    /// has its id, or one under its id was read and is another (its start
+    /// time differs) or has ended (a zombie or a dead entry). The boot is
+    /// asked first: after a reboot the id may belong to another user's
+    /// process, which cannot be read. A read that fails for any other
     /// reason (a permission refusal, a boot id that cannot be read) proves
     /// nothing, so it is false, where [`Self::alive`] would also be false:
     /// what deletes a process's state on its absence asks this, never
-    /// `!alive()`.
+    /// `!alive()`. A read that answers no such process is checked once
+    /// more by signal 0 ([`absent`]): macOS's read also answers it when the
+    /// call failed without an error number, which proves nothing.
     pub fn gone(self) -> bool {
+        if self
+            .boot
+            .is_some_and(|recorded| boot().is_ok_and(|now| now != recorded))
+        {
+            return true;
+        }
         match stat(self.pid) {
-            Err(error) => error.kind() == io::ErrorKind::NotFound,
-            Ok(stat) if stat.start != self.start || stat.ended() => true,
-            Ok(_) => self
-                .boot
-                .is_some_and(|recorded| boot().is_ok_and(|now| now != recorded)),
+            Err(error) => error.kind() == io::ErrorKind::NotFound && absent(self.pid),
+            Ok(stat) => stat.start != self.start || stat.ended(),
         }
     }
     /// Sends `signal` once, only after this exact process was observed alive.
@@ -80,6 +88,18 @@ impl LocalProcess {
             Err(errno) => Err(errno.into()),
         }
     }
+}
+
+/// Whether this kernel answers that no process has id `id`: signal 0
+/// (`kill(id, 0)`, which delivers nothing) refused `ESRCH`. A process of
+/// another user (`EPERM`) or a zombie exists.
+fn absent(id: u32) -> bool {
+    pid(id).is_ok_and(|id| {
+        matches!(
+            nix::sys::signal::kill(id, None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    })
 }
 
 /// What this kernel says of one process.

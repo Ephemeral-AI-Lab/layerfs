@@ -4,8 +4,11 @@
 //! list`), settled as an unmount settles them. A record of another Store is
 //! left alone; a command still running, or a mount point still mounted,
 //! refuses it `Busy`, and `force` cancels the commands first (and forces a
-//! mount off, on macOS here); an overlay the dead daemon left refuses it
-//! `Dirty` until `--discard`; the unmount record and its lease go with it.
+//! mount off, on macOS here); an overlay the dead daemon left holding
+//! changes refuses it `Dirty` until `--discard`, and one that holds none
+//! (the empty template every overlay starts as) goes with the records; the
+//! unmount record and its lease go with it. A record with no name is
+//! unmounted by its id (`host:<id>`).
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::discovery;
@@ -285,6 +288,92 @@ fn an_overlay_the_dead_daemon_left_needs_discard() {
     std::fs::write(&overlay, b"").unwrap();
     let answer = unmount(&home, "agent").unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    assert!(!overlay.exists());
+}
+
+/// An overlay at `path` as a daemon starts one, a copy of the overlay
+/// crate's schema with no rows; `changed` adds a directory entry, a change.
+fn overlay_at(path: &Path, changed: bool) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../../engine/crates/layerfs-overlay/sql/schema.sql"
+    ))
+    .unwrap();
+    if changed {
+        db.execute("INSERT INTO fs_entry VALUES (1, x'61', 1, 2, 0)", [])
+            .unwrap();
+    }
+}
+
+/// Every overlay starts as a copy of the empty template: one the daemon
+/// never wrote a change to holds none, and goes with the records without
+/// `--discard`; one with a change refuses `Dirty`, survives the refusal
+/// byte for byte, and goes only with `--discard`.
+#[test]
+fn only_an_overlay_holding_changes_needs_discard() {
+    let home = home("template");
+    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
+    overlay_at(&overlay, false);
+    let answer = unmount(&home, "agent").unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    assert_eq!(left(&home), ["peer"]);
+    assert!(!overlay.exists());
+    let home = self::home("changed");
+    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
+    overlay_at(&overlay, true);
+    let bytes = std::fs::read(&overlay).unwrap();
+    let refused = unmount(&home, "agent").unwrap_err();
+    assert_eq!(refused.code, "Dirty", "{refused:?}");
+    assert_eq!(
+        refused.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:agent --discard"),
+        "{refused:?}"
+    );
+    // read only: the same bytes, and no journal beside it
+    assert_eq!(std::fs::read(&overlay).unwrap(), bytes);
+    let beside: Vec<_> = std::fs::read_dir(overlay.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(beside, ["7.sqlite"]);
+    assert_eq!(left(&home), ["agent", "peer"]);
+    let answer = unmount_with(&home, "agent", true, false).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    assert!(!overlay.exists());
+}
+
+/// A record with no name (one mounted before every mount had a name) is
+/// listed as `host:<id>`, and that handle unmounts it; an id no record has
+/// is `NotMounted`.
+#[test]
+fn a_nameless_record_is_unmounted_by_its_id() {
+    let home = home("nameless");
+    let id = layerfs_protocol::sdk::hex(&[4; 32]);
+    let folder = home.join("nameless");
+    std::fs::create_dir_all(&folder).unwrap();
+    let directory = paths::sandbox_dir(&home, SANDBOX);
+    WorkspaceRecord::mounted(
+        id.clone(),
+        None,
+        ("api", "shop"),
+        ("main", folder.to_str().unwrap()),
+        8,
+    )
+    .write(&directory.join("workspace").join(format!("{id}.json")))
+    .unwrap();
+    let handle = layerfs_home::names::WorkspaceRef::parse(&format!("host:{id}")).unwrap();
+    assert_eq!(handle.at.as_str(), id);
+    let unknown = layerfs_protocol::sdk::hex(&[5; 32]);
+    let refused = unmount(&home, &unknown).unwrap_err();
+    assert_eq!(refused.code, "NotMounted", "{refused:?}");
+    let answer = unmount(&home, &id).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    let ids: Vec<_> = (discovery::workspaces(&directory).unwrap().into_iter())
+        .filter_map(|(_, record)| record.id().map(str::to_owned))
+        .collect();
+    assert!(!ids.contains(&id), "{ids:?}");
+    assert_eq!(left(&home), ["agent", "peer"]);
 }
 
 /// A 1 MiB HFS+ image attached at `point` (`hdiutil`, as this user): a

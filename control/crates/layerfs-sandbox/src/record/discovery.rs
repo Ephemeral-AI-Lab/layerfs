@@ -518,9 +518,10 @@ pub fn workspace_token(
 /// - its commands refuse it `Busy`, or with `force` are cancelled first
 ///   (D-10, [`crate::exec::settle::settle`]);
 /// - its overlay ([`overlay_left`]): while the dead daemon's run folder
-///   still has it, it may hold changes no Commit took, which no call can
-///   take any more: it refuses `Dirty`, or with `discard` (or `force`) is
-///   removed with the records;
+///   still has it holding changes ([`holds_changes`]), they may be changes
+///   no Commit took, which no call can take any more: it refuses `Dirty`,
+///   or with `discard` (or `force`) is removed with the records; one that
+///   holds none goes with the records, as an unmount's overlay goes;
 /// - its mount point ([`clear_point`]): on a process Sandbox (every macOS
 ///   one, and the host environment on Linux, as `reclaim_daemon` decides),
 ///   one still in this kernel's mount table refuses it `Busy`, or with
@@ -534,7 +535,8 @@ pub fn workspace_token(
 /// caller's), and so are any mount rows the daemon left in a PostgreSQL
 /// Store (`layerfs store repair-mount-holders` clears them). The daemon's
 /// own record is not reclaimed here: the next placement of its Store does
-/// that (`reclaim_daemon`), or, in the host environment, a Store call once
+/// that (`reclaim_daemon`, refused while another Workspace keeps changes
+/// in its overlay), or, in the host environment, a Store call once
 /// no Workspace record of that Store is left
 /// (`built_ins::forget_held_by_none`). True when a record went; false when
 /// the Store's daemon runs, or no record of that Store names `path`.
@@ -553,12 +555,14 @@ pub fn forget_orphan(host: &Host, path: &str, discard: bool, force: bool) -> Res
         return Ok(false);
     };
     forget_settled((id, &directory), (&json, &record), force)?;
-    let overlay = overlay_left(&directory, &host.store, &record)?;
+    let overlay = overlay_file(&directory, &host.store, &record)?;
     if let (Some(overlay), false) = (&overlay, discard || force) {
-        return Err(dirty(id, &record, overlay));
+        if holds_changes(overlay) {
+            return Err(dirty(id, &record, overlay));
+        }
     }
     if let Some(point) = record.path() {
-        let name = record.name().unwrap_or(point);
+        let name = record.name().or(record.id()).unwrap_or(point);
         clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
     }
     // its commands' output files, beside the environment's log
@@ -580,10 +584,20 @@ pub fn forget_orphan(host: &Host, path: &str, discard: bool, force: bool) -> Res
 /// The overlay file of forgotten Workspace `record` that the run folder of
 /// Sandbox folder `directory`'s daemon of Store `store` still holds
 /// (`overlay/<namespace>.sqlite`, the daemon's private copy of the
-/// Workspace's changes), when it is there and not empty. The run folder is
-/// the daemon record's, or, with none, `daemon/<store>/` in the
+/// Workspace's changes), when it holds changes ([`holds_changes`]).
+pub(crate) fn overlay_left(
+    directory: &Path,
+    store: &str,
+    record: &WorkspaceRecord,
+) -> Result<Option<PathBuf>> {
+    let overlay = overlay_file(directory, store, record)?;
+    Ok(overlay.filter(|overlay| holds_changes(overlay)))
+}
+/// The overlay file of Workspace `record` in the run folder of Sandbox
+/// folder `directory`'s daemon of Store `store`, when it is there. The run
+/// folder is the daemon record's, or, with none, `daemon/<store>/` in the
 /// environment's run folder.
-fn overlay_left(
+fn overlay_file(
     directory: &Path,
     store: &str,
     record: &WorkspaceRecord,
@@ -602,30 +616,71 @@ fn overlay_left(
     };
     let overlay = run.join("overlay").join(format!("{namespace}.sqlite"));
     match fs::symlink_metadata(&overlay) {
-        Ok(meta) if meta.len() == 0 => Ok(None),
         Ok(_) => Ok(Some(overlay)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(failed(error)),
     }
 }
+/// Whether overlay file `overlay`, which no daemon serves, holds changes:
+/// a row in any of its tables but `cleanup_task` (the daemon's pending
+/// cleanups of rows; the tables are those of
+/// `engine/crates/layerfs-overlay/sql/schema.sql`, listed from the file
+/// itself so a later schema's tables count too). Every overlay starts as a
+/// copy of the empty template and the daemon writes rows only for a
+/// change, so one that never changed holds none. Rows a Commit took stay
+/// until the daemon retires them, so a Workspace that crashed soon after
+/// its Commit is still taken to hold changes: never the other way. It is
+/// read once, read-only (`SQLITE_OPEN_READ_ONLY`: no journal, no write);
+/// a file that cannot be opened or read (not SQLite, torn by the crash,
+/// locked) holds changes; an empty file holds none.
+pub(crate) fn holds_changes(overlay: &Path) -> bool {
+    use rusqlite::{Connection, OpenFlags};
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let read = |db: &Connection| -> rusqlite::Result<bool> {
+        let mut tables = db.prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'cleanup_task'",
+        )?;
+        let names = (tables.query_map([], |row| row.get::<_, String>(0))?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for name in names {
+            let quoted = name.replace('"', "\"\"");
+            let query = format!("SELECT EXISTS (SELECT 1 FROM \"{quoted}\")");
+            if db.query_row(&query, [], |row| row.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Connection::open_with_flags(overlay, flags)
+        .and_then(|db| read(&db))
+        .unwrap_or(true)
+}
+/// The detail field that marks a refusal about a Workspace whose daemon is
+/// gone (an orphan's `Dirty`): its fix is its own, never `workspace
+/// commit`, which no daemon can serve.
+pub const DAEMON_GONE: &str = "daemonGone";
 /// `Dirty`: the overlay `overlay` of Workspace `record` in Sandbox
-/// `sandbox` outlived its daemon, so changes no Commit took may be in it;
-/// the fix forgets it with them (`--discard`).
+/// `sandbox` outlived its daemon holding changes, some of which no Commit
+/// may have taken; the fix forgets it with them (`--discard`, the only
+/// step left: no daemon can commit them). Marked [`DAEMON_GONE`].
 fn dirty(sandbox: &str, record: &WorkspaceRecord, overlay: &Path) -> SdkRefusal {
-    let name = record.name().or(record.path()).unwrap_or_default();
+    let name = record.name().or(record.id()).unwrap_or_default();
     let refusal = refused(
         "Dirty",
         format!(
-            "Workspace {sandbox}:{name}'s daemon is gone, and its overlay {} is left: it may \
-             hold changes no Commit took, which no call can take any more; nothing was removed",
+            "Workspace {sandbox}:{name}'s daemon is gone, and its overlay {} holds changes: \
+             some may be changes no Commit took, which no call can take any more, and \
+             --discard drops them; nothing was removed",
             overlay.display()
         ),
     );
-    let refusal = layerfs_home::reply::outcome::with_next(
+    let mut refusal = layerfs_home::reply::outcome::with_next(
         refusal,
         "overlay",
         SdkValue::text(overlay.display().to_string()),
     );
+    refusal.detail =
+        layerfs_home::record::file::with_field(refusal.detail, DAEMON_GONE, SdkValue::Bool(true));
     layerfs_home::reply::outcome::with_fix(
         refusal,
         format!(
@@ -661,12 +716,28 @@ fn daemon_runs(host: &Host, directory: &Path, store: &str) -> Result<bool> {
     };
     match crate::record::reopen::recorded_daemon(host, host.sandbox()?, &value)?.reopen() {
         Ok(_) => Ok(true),
-        Err(failure) if failure.container_stopped() => {
-            let process = crate::record::reopen::recorded_process(&value);
-            Ok(process.is_ok_and(|process| !process.gone()))
-        }
+        Err(failure) if failure.container_stopped() => Ok(may_run(&value)),
         Err(failure) => Err(crate::route::daemon::refusal::wire(failure)),
     }
+}
+/// Whether daemon record `value`, found stopped, may still run: it names
+/// a local process that is not proven gone (`LocalProcess::gone`: one that
+/// cannot be looked at is taken to run). A record naming no local process
+/// identity is left to the reopen that found it stopped.
+pub(crate) fn may_run(value: &DaemonRecord) -> bool {
+    crate::record::reopen::recorded_process(value).is_ok_and(|process| !process.gone())
+}
+/// The Workspace records of Store `store` in Sandbox folder `directory`
+/// whose overlay its gone daemon left holding changes ([`overlay_left`]):
+/// changes no Commit took may be in them.
+pub(crate) fn kept_overlays(directory: &Path, store: &str) -> Result<Vec<WorkspaceRecord>> {
+    let mut kept = Vec::new();
+    for (_, record) in workspaces(directory)? {
+        if record.store() == Some(store) && overlay_left(directory, store, &record)?.is_some() {
+            kept.push(record);
+        }
+    }
+    Ok(kept)
 }
 /// What must hold before Workspace record `json` (`record`) of a daemon
 /// that no longer runs is forgotten in Sandbox `sandbox`'s folder

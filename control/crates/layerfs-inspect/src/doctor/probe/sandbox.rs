@@ -21,7 +21,7 @@ use super::Probe;
 use crate::doctor::verdict::{Blocked, Reason, Status, Verdict};
 use crate::node::kind::{Id, Kind};
 use layerfs_home::reply::state::{Reason as StateReason, State};
-use layerfs_os::process::{self, LocalProcess};
+use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::SandboxRecord;
 use std::path::Path;
@@ -288,27 +288,20 @@ enum Observation {
 }
 
 /// Whether `expected` runs on this kernel, the same process by its start
-/// time and boot.
+/// time and boot (`LocalProcess::alive`), is proven gone
+/// (`LocalProcess::gone`: another boot, no process under its id, or
+/// another or ended one there), or neither (a read that failed proves
+/// nothing).
 fn observed(expected: LocalProcess) -> Observation {
     if expected.pid == 0 || expected.pid > i32::MAX as u32 {
         return Observation::Gone;
     }
-    match process::stat(expected.pid) {
-        Ok(stat) => match process::boot() {
-            Ok(boot)
-                if !stat.ended() && stat.start == expected.start && Some(boot) == expected.boot =>
-            {
-                Observation::Present
-            }
-            Ok(_) => Observation::Gone,
-            Err(_) => Observation::Unknown,
-        },
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
-        {
-            Observation::Gone
-        }
-        Err(_) => Observation::Unknown,
+    if expected.alive() {
+        Observation::Present
+    } else if expected.gone() {
+        Observation::Gone
+    } else {
+        Observation::Unknown
     }
 }
 

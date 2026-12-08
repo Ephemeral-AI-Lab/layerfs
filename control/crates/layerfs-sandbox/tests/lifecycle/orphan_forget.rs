@@ -1,13 +1,16 @@
 //! A host daemon that was lost (its recorded process is gone, its log has
-//! no idle marker) with a Workspace record of its Store left: that
-//! Workspace may hold uncommitted changes in the overlay the daemon left,
-//! so the Store stays held and a Store call refuses `InUse`, naming it,
-//! with the unmount that forgets it as its fix. That unmount refuses
-//! `Dirty` while the overlay is there, and forgets it with `--discard`;
-//! then the Store call goes through and deletes the daemon as
-//! `reclaim_daemon` deletes one (its run folder and record folder go, its
-//! entry leaves the host record). A daemon whose recorded process, or the
-//! process its run folder notes, runs is neither lost nor forgotten.
+//! no idle marker) with a Workspace record of its Store left: the Store
+//! stays held and a Store call refuses `InUse`, naming it. When the overlay
+//! the daemon left holds changes (some may be uncommitted), the refusal
+//! has no fix and names `--discard`, the Store's next placement
+//! (`reclaim_daemon`) refuses `InUse` the same way and reclaims nothing,
+//! and the unmount refuses `Dirty` until `--discard`; then the Store call
+//! goes through and deletes the daemon as `reclaim_daemon` deletes one (its
+//! run folder and record folder go, its entry leaves the host record). An
+//! overlay that holds no change (the empty template every overlay starts
+//! as) is the fix's plain unmount, and the placement reclaims it without a
+//! word. A daemon whose recorded process, or the process its run folder
+//! notes, runs is neither lost, reclaimed nor forgotten.
 //!
 //! Nothing runs a daemon: an ended `sleep` stands for the dead one, and
 //! this test process for a live one.
@@ -124,6 +127,21 @@ fn lost_home(tag: &str, process: LocalProcess) -> (PathBuf, Host, PathBuf, PathB
     (home, host, folder, run)
 }
 
+/// An overlay at `path` as a daemon starts one, a copy of the overlay
+/// crate's schema with no rows; `changed` adds a directory entry, a change.
+fn overlay_at(path: &Path, changed: bool) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(include_str!(
+        "../../../../../engine/crates/layerfs-overlay/sql/schema.sql"
+    ))
+    .unwrap();
+    if changed {
+        db.execute("INSERT INTO fs_entry VALUES (1, x'61', 1, 2, 0)", [])
+            .unwrap();
+    }
+}
+
 /// The names of the Workspace records left in host folder `folder`.
 fn left(folder: &Path) -> Vec<String> {
     (discovery::workspaces(folder).unwrap().into_iter())
@@ -136,23 +154,52 @@ fn a_lost_daemon_s_workspace_holds_its_store_until_its_unmount_forgets_it() {
     let (home, host, folder, run) = lost_home("lost", ended());
     // its overlay of `w`, with changes no Commit took
     let overlay = run.join("overlay").join("1.sqlite");
-    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
-    std::fs::write(&overlay, b"changes").unwrap();
-    assert!(!built_ins::lost(&folder, "docs"));
+    overlay_at(&overlay, true);
+    let bytes = std::fs::read(&overlay).unwrap();
+    // lost, but its Workspace's record keeps the Store held
+    assert!(built_ins::lost(&folder, "docs"));
+    assert_eq!(
+        built_ins::left_behind(&folder, "docs").map(|kept| kept.len()),
+        Some(1)
+    );
     assert_eq!(
         inventory::sandboxes_of_store(&home, "docs").unwrap(),
         [HOST_ENVIRONMENT]
     );
-    // a Store call refuses, naming the Workspace and its unmount
+    // a Store call refuses, naming the Workspace and the one step that
+    // frees it, which drops its changes: no fix
     let refusal = inventory::store_idle(&home, "docs").unwrap_err();
     assert_eq!(refusal.code, "InUse", "{refusal:?}");
-    assert!(refusal.message.contains("host:w"), "{refusal:?}");
+    assert!(
+        refusal
+            .message
+            .contains("`layerfs workspace unmount host:w --discard`"),
+        "{refusal:?}"
+    );
+    assert_eq!(refusal.detail.get_text("fix"), None, "{refusal:?}");
+    let unsaved = refusal
+        .detail
+        .get("next")
+        .and_then(|next| next.get("unsaved"));
     assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs workspace unmount host:w"),
+        unsaved,
+        Some(&SdkValue::List(vec![t("host:w")])),
         "{refusal:?}"
     );
     assert!(run.is_dir() && discovery::daemon_record(&folder, "docs").unwrap().is_some());
+    // the Store's next placement refuses too, and reclaims nothing
+    let placed = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs").unwrap_err();
+    assert_eq!(placed.code, "InUse", "{placed:?}");
+    assert!(
+        placed
+            .message
+            .contains("`layerfs workspace unmount host:w --discard`"),
+        "{placed:?}"
+    );
+    assert_eq!(placed.detail.get_text("fix"), None, "{placed:?}");
+    assert!(run.is_dir() && left(&folder) == ["w"]);
+    // the changes survive every refusal, byte for byte
+    assert_eq!(std::fs::read(&overlay).unwrap(), bytes);
     // the unmount refuses `Dirty` while the overlay is there
     let dirty = discovery::forget_orphan(&host, "w", false, false).unwrap_err();
     assert_eq!(dirty.code, "Dirty", "{dirty:?}");
@@ -162,10 +209,12 @@ fn a_lost_daemon_s_workspace_holds_its_store_until_its_unmount_forgets_it() {
         "{dirty:?}"
     );
     assert_eq!(left(&folder), ["w"]);
+    assert_eq!(std::fs::read(&overlay).unwrap(), bytes);
     // discarded: the Workspace and its overlay are forgotten
     assert!(discovery::forget_orphan(&host, "w", true, false).unwrap());
     assert!(left(&folder).is_empty() && !overlay.exists());
     assert!(built_ins::lost(&folder, "docs"));
+    assert_eq!(built_ins::left_behind(&folder, "docs"), Some(Vec::new()));
     // the Store call goes through and deletes the daemon
     inventory::store_idle(&home, "docs").unwrap();
     let recorded = std::fs::read_to_string(paths::sandbox_record(&home, HOST_ENVIRONMENT)).unwrap();
@@ -175,22 +224,59 @@ fn a_lost_daemon_s_workspace_holds_its_store_until_its_unmount_forgets_it() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A Workspace whose overlay holds no change: the Store call's fix is its
+/// plain unmount, and the Store's next placement reclaims the daemon with
+/// it, without a word.
+#[test]
+fn an_unchanged_workspace_of_a_lost_daemon_goes_without_discard() {
+    let (home, host, folder, run) = lost_home("unchanged", ended());
+    let overlay = run.join("overlay").join("1.sqlite");
+    overlay_at(&overlay, false);
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(refusal.code, "InUse", "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:w"),
+        "{refusal:?}"
+    );
+    assert!(!refusal.message.contains("--discard"), "{refusal:?}");
+    // reading it changed nothing: still the template, no journal beside it
+    let names: Vec<_> = std::fs::read_dir(overlay.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["1.sqlite"]);
+    // the placement reclaims the daemon, its Workspace with it
+    layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs").unwrap();
+    assert!(left(&folder).is_empty());
+    assert!(!run.exists() && discovery::daemon_record(&folder, "docs").unwrap().is_none());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_live_recorded_daemon_is_neither_lost_nor_forgotten() {
     let me = LocalProcess::observe(std::process::id()).unwrap();
     let (home, host, folder, _run) = lost_home("live", me);
-    assert!(built_ins::lost_keeping(&folder, "docs").is_none());
+    assert!(built_ins::left_behind(&folder, "docs").is_none());
     assert!(!built_ins::lost(&folder, "docs"));
     assert_eq!(
         inventory::sandboxes_of_store(&home, "docs").unwrap(),
         [HOST_ENVIRONMENT]
     );
+    // a placement that read it as gone reclaims nothing, and says how to
+    // look at the process
+    let placed = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs").unwrap_err();
+    assert_eq!(placed.code, "Busy", "{placed:?}");
+    assert!(
+        placed.message.contains(&format!("`ps -p {}`", me.pid)),
+        "{placed:?}"
+    );
+    assert_eq!(left(&folder), ["w"]);
     let refusal = inventory::store_idle(&home, "docs").unwrap_err();
     assert_eq!(refusal.code, "InUse", "{refusal:?}");
     assert!(refusal.message.contains("never removed"), "{refusal:?}");
     // its Workspace is not forgotten: the daemon runs
-    let forgot = discovery::forget_orphan(&host, "w", true, true);
-    assert!(!matches!(forgot, Ok(true)), "{forgot:?}");
+    assert_eq!(discovery::forget_orphan(&host, "w", true, true), Ok(false));
     assert_eq!(left(&folder), ["w"]);
     assert!(discovery::daemon_record(&folder, "docs").unwrap().is_some());
     std::fs::remove_dir_all(&home).unwrap();
@@ -207,7 +293,7 @@ fn a_noted_live_process_keeps_a_daemon_alive() {
     )
     .unwrap();
     std::fs::remove_dir_all(folder.join("workspace")).unwrap();
-    assert!(built_ins::lost_keeping(&folder, "docs").is_none());
+    assert!(built_ins::left_behind(&folder, "docs").is_none());
     assert!(!built_ins::lost(&folder, "docs"));
     assert_eq!(
         inventory::sandboxes_of_store(&home, "docs").unwrap(),
@@ -224,5 +310,36 @@ fn a_noted_live_process_keeps_a_daemon_alive() {
     )
     .unwrap();
     assert!(built_ins::lost(&folder, "docs"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A daemon whose log ends with the idle marker ended itself: it is never
+/// taken for a lost one (it is not deleted as one), and with no Workspace
+/// record left it holds nothing; one left keeps its Store held, and a
+/// Store call forgets neither it nor the daemon's overlays.
+#[test]
+fn an_idle_ended_daemon_is_never_taken_for_a_lost_one() {
+    let (home, _host, folder, run) = lost_home("ended", ended());
+    std::fs::write(
+        run.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\nLAYERFS_DAEMON_IDLE_EXIT\n",
+    )
+    .unwrap();
+    let overlay = run.join("overlay").join("1.sqlite");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(&overlay, b"changes").unwrap();
+    assert!(built_ins::ended(&folder, "docs"));
+    assert!(!built_ins::lost(&folder, "docs"));
+    // its Workspace record left: still held, nothing forgotten
+    let kept = built_ins::left_behind(&folder, "docs").unwrap();
+    assert_eq!(kept.len(), 1);
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(refusal.code, "InUse", "{refusal:?}");
+    assert!(overlay.is_file() && run.is_dir());
+    // with none left it holds nothing and is forgotten
+    std::fs::remove_dir_all(folder.join("workspace")).unwrap();
+    assert_eq!(built_ins::left_behind(&folder, "docs"), Some(Vec::new()));
+    inventory::store_idle(&home, "docs").unwrap();
+    assert!(!run.exists() && !discovery::daemon_dir(&folder, "docs").exists());
     std::fs::remove_dir_all(&home).unwrap();
 }
