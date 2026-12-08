@@ -631,17 +631,19 @@ class FaultRun(unittest.TestCase):
         self.run_fault(runner, host=LINUX)
         self.assertEqual(
             runner.ran("--bin", "layerfs"),
-            [[
-                "cargo",
-                "+1.85.1",
-                "build",
-                "--locked",
-                "-p",
-                "layerfs-cli",
-                "--bin",
-                "layerfs",
-                "--message-format=json",
-            ]],
+            [
+                [
+                    "cargo",
+                    "+1.85.1",
+                    "build",
+                    "--locked",
+                    "-p",
+                    "layerfs-cli",
+                    "--bin",
+                    "layerfs",
+                    "--message-format=json",
+                ]
+            ],
         )
         self.assertEqual(
             [options["env"]["LAYERFS_CLI"] for _, options in runner.recorded("--test-reporter=tap", MCP_SUITE)],

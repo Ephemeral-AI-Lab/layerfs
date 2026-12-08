@@ -1326,10 +1326,14 @@ class PanicBoundaryTests(unittest.TestCase):
         for source in (
             "fn connection(stream: TcpStream, shared: &Shared) {}\n",
             "fn serve_record(shared: &Shared, record: &[u8]) -> io::Result<()>;",
-            "trait Foo { fn serve_record(shared: &Shared) -> io::Result<()>; }\n"
-            "fn unrelated() { catch_unwind(AssertUnwindSafe(|| { answer(); tickets.replied(); })); }\n",
-            "trait Bar { fn run_reserved<J>(&self, job: J) where J: FnOnce() + Send; }\n"
-            "fn other() { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); }\n",
+            (
+                "trait Foo { fn serve_record(shared: &Shared) -> io::Result<()>; }\n"
+                "fn unrelated() { catch_unwind(AssertUnwindSafe(|| { answer(); tickets.replied(); })); }\n"
+            ),
+            (
+                "trait Bar { fn run_reserved<J>(&self, job: J) where J: FnOnce() + Send; }\n"
+                "fn other() { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); }\n"
+            ),
             "struct serve_record;\n",
             "fn serve_records(shared: &Shared) {}\n",
         ):
