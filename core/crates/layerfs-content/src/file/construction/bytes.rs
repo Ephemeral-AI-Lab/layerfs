@@ -172,11 +172,23 @@ pub fn begin_whole_file_object(
 /// This is the envelope-only form used when a stored FULL record is
 /// reconstructed: the payload length is already validated by the caller.
 pub fn encode_whole_file_payload(raw: &[u8]) -> ContentResult<Vec<u8>> {
-    let mut value = Vec::with_capacity(WHOLE_VALUE_HEADER + raw.len());
-    value.extend_from_slice(WHOLE_MAGIC);
-    value.extend_from_slice(&WHOLE_VERSION.to_be_bytes());
-    value.extend_from_slice(raw);
-    encode_bytes_object(&value)
+    let value_len = WHOLE_VALUE_HEADER
+        .checked_add(raw.len())
+        .ok_or(ContentError::LengthOverflow)?;
+    let total = crate::object::canonical_len(value_len)?;
+    let value_len_u32 = u32::try_from(value_len).map_err(|_| ContentError::LengthOverflow)?;
+    let payload_len_u32 = u32::try_from(value_len + crate::object::VALUE_LEN_BYTES)
+        .map_err(|_| ContentError::LengthOverflow)?;
+    let mut canonical = Vec::with_capacity(total);
+    canonical.extend_from_slice(&crate::object::OBJECT_MAGIC);
+    canonical.push(crate::object::BYTES_KIND);
+    canonical.extend_from_slice(&payload_len_u32.to_be_bytes());
+    canonical.extend_from_slice(&value_len_u32.to_be_bytes());
+    canonical.extend_from_slice(WHOLE_MAGIC);
+    canonical.extend_from_slice(&WHOLE_VERSION.to_be_bytes());
+    canonical.extend_from_slice(raw);
+    debug_assert_eq!(canonical.len(), total);
+    Ok(canonical)
 }
 
 /// Inspects an authenticated file root.

@@ -3,53 +3,35 @@
 //! unmount stay with the Sandbox driver (layerfs-project#112 split them from
 //! this file).
 pub use super::darwin_parse::{
-    set_mtime_fd, set_mtime_nofollow, BulkEntry, BulkEntryKind, SearchHit, SearchOutcome,
-    VolModStamp,
+    set_mtime_fd, set_mtime_nofollow, BulkEntry, BulkEntryKind, BulkEntryRef, SearchHit,
+    SearchOutcome, VolModStamp,
 };
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, parse_bulk_records, parse_search_records,
-        parse_vol_stamp, uuid, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID,
-        ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_PARENTID,
-        ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
-        ATTR_VOL_INFO,
+        c_char_lossy, cpath, from_info, invalid, pack_search_ts, parse_boottime,
+        parse_search_records, parse_vol_stamp, uuid, visit_bulk_records, AttrList,
+        ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME,
+        ATTR_CMN_OBJTYPE, ATTR_CMN_PARENTID, ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH,
+        ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT, ATTR_VOL_INFO,
     },
     Stat,
 };
 use nix::libc;
-use std::{ffi::CString, io, os::fd::AsRawFd, path::Path, sync::OnceLock};
+use std::{
+    ffi::CString,
+    io,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    path::Path,
+    sync::{
+        atomic::{AtomicI32, AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+};
 
 /// Wait for volume writeback completion (`SYNC_VOLUME_WAIT = 0x02` in macOS
 /// SDK `<unistd.h>`).
 const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
-const ATTR_BIT_MAP_COUNT: u16 = 5;
 const FSOPT_NOFOLLOW: u64 = 0x1;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct AttrList {
-    bitmapcount: u16,
-    reserved: u16,
-    commonattr: u32,
-    volattr: u32,
-    dirattr: u32,
-    fileattr: u32,
-    forkattr: u32,
-}
-
-impl AttrList {
-    const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
-        Self {
-            bitmapcount: ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr,
-            volattr,
-            dirattr: 0,
-            fileattr,
-            forkattr: 0,
-        }
-    }
-}
 
 /// The value of kernel variable `name` into `buffer` (`sysctlbyname`), or
 /// its failure; answers how many bytes the kernel wrote.
@@ -158,16 +140,8 @@ pub fn boot() -> io::Result<u128> {
 
 fn boottime() -> io::Result<u128> {
     let mut raw = [0u8; std::mem::size_of::<libc::timeval>()];
-    let bad = || invalid("kern.boottime");
-    if sysctl("kern.boottime", &mut raw)? != raw.len() {
-        return Err(bad());
-    }
-    let (sec, rest) = raw.split_at(std::mem::size_of::<libc::time_t>());
-    let usec = &rest[..std::mem::size_of::<libc::suseconds_t>()];
-    let sec = libc::time_t::from_ne_bytes(sec.try_into().map_err(|_| bad())?);
-    let usec = libc::suseconds_t::from_ne_bytes(usec.try_into().map_err(|_| bad())?);
-    let sec = u128::try_from(sec).map_err(|_| bad())?;
-    Ok(sec * 1_000_000 + u128::try_from(usec).map_err(|_| bad())?)
+    let n = sysctl("kern.boottime", &mut raw)?;
+    parse_boottime(&raw[..n])
 }
 
 /// Flush buffered writes on the volume containing `path` and wait for
@@ -295,14 +269,86 @@ pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
     Ok(entries)
 }
 
-/// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
-/// output vector `entries` across directories.
+/// Opens `dir` as a non-followed directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
 #[allow(unsafe_code)]
-pub fn read_dir_bulk_into(
-    dir: &Path,
+pub fn open_dir_fd(dir: &Path) -> io::Result<OwnedFd> {
+    let c_dir = cpath(dir)?;
+    // SAFETY: `c_dir` is NUL-terminated; returned fd is wrapped in `OwnedFd`.
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Opens child directory `name` relative to `parent_fd` via `openat(2)`.
+#[allow(unsafe_code)]
+pub fn open_dir_at(parent_fd: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
+    let c_name = CString::new(name).map_err(|_| invalid("directory name contains NUL"))?;
+    // SAFETY: `c_name` is NUL-terminated; returned fd is wrapped in `OwnedFd`.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened valid file descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Reads the target of symlink `name` relative to `parent_fd` via `readlinkat(2)`.
+#[allow(unsafe_code)]
+pub fn readlink_at(parent_fd: RawFd, name: &[u8]) -> io::Result<Vec<u8>> {
+    let c_name = CString::new(name).map_err(|_| invalid("symlink name contains NUL"))?;
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0u8; cap];
+        // SAFETY: `c_name` is NUL-terminated and `buf` is writable for `cap` bytes.
+        let n =
+            unsafe { libc::readlinkat(parent_fd, c_name.as_ptr(), buf.as_mut_ptr().cast(), cap) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = n as usize;
+        if len < cap {
+            buf.truncate(len);
+            return Ok(buf);
+        }
+        cap = cap.saturating_mul(2).min(64 * 1024);
+        if len >= 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "symlink target exceeds 64 KiB",
+            ));
+        }
+    }
+}
+
+/// Enables kernel sequential read-ahead (`F_RDAHEAD`) on `file`.
+#[allow(unsafe_code)]
+pub fn enable_readahead(file: &std::fs::File) {
+    // SAFETY: `file` owns a valid open descriptor; `F_RDAHEAD` takes an integer flag.
+    let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1) };
+}
+
+/// Streams every entry of an already-open directory descriptor via
+/// `getattrlistbulk(2)` without allocating per-entry filename buffers.
+#[allow(unsafe_code)]
+pub fn visit_dir_bulk_fd<E>(
+    fd: RawFd,
     buf: &mut Vec<u8>,
-    entries: &mut Vec<BulkEntry>,
-) -> io::Result<()> {
+    mut on_entry: impl FnMut(BulkEntryRef<'_>) -> Result<(), E>,
+) -> Result<Result<(), E>, io::Error> {
     extern "C" {
         fn getattrlistbulk(
             dirfd: libc::c_int,
@@ -313,20 +359,8 @@ pub fn read_dir_bulk_into(
         ) -> libc::c_int;
     }
 
-    entries.clear();
     if buf.len() < 32 * 1024 {
         buf.resize(64 * 1024, 0);
-    }
-    let c_dir = cpath(dir)?;
-    // SAFETY: `c_dir` is NUL-terminated; returned fd is closed on all exits.
-    let fd = unsafe {
-        libc::open(
-            c_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
     }
     let mut al = AttrList::new(
         ATTR_CMN_RETURNED_ATTRS
@@ -339,32 +373,64 @@ pub fn read_dir_bulk_into(
         0,
         ATTR_FILE_DATALENGTH,
     );
-    let result = (|| -> io::Result<()> {
-        loop {
-            // SAFETY: `al` matches Darwin `struct attrlist` (24 bytes); `buf` is
-            // writable for `buf.len()` bytes; `fd` is a valid open directory fd.
-            let count = unsafe {
-                getattrlistbulk(
-                    fd,
-                    &mut al,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    FSOPT_NOFOLLOW,
-                )
-            };
-            if count < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if count == 0 {
-                break;
-            }
-            parse_bulk_records(buf, count as usize, entries)?;
+    loop {
+        // SAFETY: `al` matches Darwin `struct attrlist` (24 bytes); `buf` is
+        // writable for `buf.len()` bytes; `fd` is a valid open directory fd.
+        let count = unsafe {
+            getattrlistbulk(
+                fd,
+                &mut al,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                FSOPT_NOFOLLOW,
+            )
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
         }
+        if count == 0 {
+            break;
+        }
+        if let Err(err) = visit_bulk_records(buf, count as usize, &mut on_entry)? {
+            return Ok(Err(err));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Reads every entry of an already-open directory descriptor via `getattrlistbulk(2)`.
+pub fn read_dir_bulk_fd(
+    fd: RawFd,
+    buf: &mut Vec<u8>,
+    entries: &mut Vec<BulkEntry>,
+) -> io::Result<()> {
+    entries.clear();
+    let _ = visit_dir_bulk_fd::<std::convert::Infallible>(fd, buf, |e| {
+        entries.push(BulkEntry {
+            name: e.name.to_vec(),
+            kind: e.kind,
+            mode: e.mode,
+            size: e.size,
+            mtime_sec: e.mtime_sec,
+            mtime_nsec: e.mtime_nsec,
+            ctime_sec: e.ctime_sec,
+            ctime_nsec: e.ctime_nsec,
+            ino: e.ino,
+        });
         Ok(())
-    })();
-    // SAFETY: `fd` was opened above and is closed once here.
-    unsafe { libc::close(fd) };
-    result
+    })?;
+    Ok(())
+}
+
+/// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
+/// output vector `entries` across directories.
+pub fn read_dir_bulk_into(
+    dir: &Path,
+    buf: &mut Vec<u8>,
+    entries: &mut Vec<BulkEntry>,
+) -> io::Result<()> {
+    let fd = open_dir_fd(dir)?;
+    read_dir_bulk_fd(fd.as_raw_fd(), buf, entries)
 }
 
 /// Reads the volume modification timestamp and object counts for `path` in ~15 µs.
@@ -448,15 +514,8 @@ pub fn search_changed_since(
         0,
         0,
     );
-    let pack_ts = |sec: i64, nsec: i64| -> [u8; 20] {
-        let mut p = [0u8; 20];
-        p[0..4].copy_from_slice(&20u32.to_ne_bytes());
-        p[4..12].copy_from_slice(&sec.to_ne_bytes());
-        p[12..20].copy_from_slice(&nsec.to_ne_bytes());
-        p
-    };
-    let mut p1 = pack_ts(since_sec, since_nsec as i64);
-    let mut p2 = pack_ts(since_sec.saturating_add(86_400 * 365 * 50), 999_999_999);
+    let mut p1 = pack_search_ts(since_sec, since_nsec as i64);
+    let mut p2 = pack_search_ts(since_sec.saturating_add(86_400 * 365 * 50), 999_999_999);
     let mut buf = vec![0u8; 256 * 1024];
     let mut sb = FsSearchBlock {
         returnattrs: &mut ret_attrs,
@@ -629,6 +688,7 @@ pub fn di2_attach(
         let m1c: unsafe extern "C" fn(Ptr, Ptr, *const libc::c_char) -> Ptr =
             std::mem::transmute(s.objc_msg_send);
         let mb: unsafe extern "C" fn(Ptr, Ptr, i8) = std::mem::transmute(s.objc_msg_send);
+        let mu64: unsafe extern "C" fn(Ptr, Ptr, u64) = std::mem::transmute(s.objc_msg_send);
         let mv: unsafe extern "C" fn(Ptr, Ptr) = std::mem::transmute(s.objc_msg_send);
         let mi2: unsafe extern "C" fn(Ptr, Ptr, Ptr, *mut Ptr) -> Ptr =
             std::mem::transmute(s.objc_msg_send);
@@ -677,6 +737,10 @@ pub fn di2_attach(
                 return Err(io::Error::other(ns_err_text(err, m0, mutf, sel)));
             }
             mb(params, sel(b"setAutoMount:\0"), 0);
+            if target.starts_with("http://") || target.starts_with("https://") {
+                mb(params, sel(b"setOnDiskCache:\0"), 0);
+                mu64(params, sel(b"setBlockSize:\0"), 4096);
+            }
             let ok = matt(
                 di2_cls,
                 sel(b"attachWithParams:handle:error:\0"),
@@ -752,7 +816,7 @@ fn iokit_find_apfs_volume(s: &Di2Symbols, whole_bsd: &str) -> Option<String> {
             return None;
         }
         let mut found = None;
-        for _ in 0..2000 {
+        for attempt in 0..2000u32 {
             let matching = (s.io_service_matching)(c"AppleAPFSVolume".as_ptr());
             let mut iter: u32 = 0;
             if !matching.is_null() && (s.io_get_matching)(0, matching, &mut iter) == 0 {
@@ -789,7 +853,12 @@ fn iokit_find_apfs_volume(s: &Di2Symbols, whole_bsd: &str) -> Option<String> {
             if found.is_some() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            let wait = if attempt < 25 {
+                std::time::Duration::from_micros(200)
+            } else {
+                std::time::Duration::from_millis(1)
+            };
+            std::thread::sleep(wait);
         }
         (s.cf_release)(key);
         found
@@ -815,4 +884,108 @@ unsafe fn io_bsd_name(s: &Di2Symbols, entry: u32, key: CPtr) -> Option<String> {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
+}
+
+type TermHook = (u64, Box<dyn FnOnce() + Send + 'static>);
+static TERM_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+static TERM_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static TERM_HOOKS: OnceLock<Mutex<Vec<TermHook>>> = OnceLock::new();
+static TERM_INSTALLED: OnceLock<()> = OnceLock::new();
+
+#[allow(unsafe_code)]
+extern "C" fn term_signal_handler(_sig: libc::c_int) {
+    let fd = TERM_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `write(2)` on a non-blocking pipe fd is async-signal-safe.
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn ensure_term_handler() {
+    TERM_INSTALLED.get_or_init(|| {
+        let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        // SAFETY: both pipe fds are valid; set FD_CLOEXEC and O_NONBLOCK on writer.
+        unsafe {
+            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            let fl = libc::fcntl(fds[1], libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(fds[1], libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
+        }
+        TERM_PIPE_WR.store(fds[1], Ordering::Release);
+        let read_fd = fds[0];
+        let _ = std::thread::Builder::new()
+            .name("layerfs-term-cleanup".into())
+            .spawn(move || {
+                let mut byte = 0u8;
+                loop {
+                    // SAFETY: `read_fd` stays open for the lifetime of the process.
+                    let n = unsafe { libc::read(read_fd, (&mut byte as *mut u8).cast(), 1) };
+                    if n > 0 {
+                        break;
+                    }
+                    if n < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return;
+                }
+                if let Some(hooks) = TERM_HOOKS.get() {
+                    let list: Vec<TermHook> =
+                        std::mem::take(&mut *hooks.lock().unwrap_or_else(|e| e.into_inner()));
+                    for (_, cb) in list {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+                    }
+                }
+                // SAFETY: restore default SIGTERM disposition and re-raise SIGTERM.
+                unsafe {
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    libc::raise(libc::SIGTERM);
+                }
+            });
+        // SAFETY: install async-signal-safe SIGTERM handler only if currently SIG_DFL.
+        unsafe {
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut prev) == 0
+                && prev.sa_sigaction == libc::SIG_DFL
+            {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = term_signal_handler as *const () as usize;
+                act.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut act.sa_mask);
+                libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+/// Registers a process-termination cleanup hook (run on `SIGTERM` before
+/// re-raising `SIGTERM` with `SIG_DFL`) and returns its handle id.
+pub fn register_term_cleanup(cb: Box<dyn FnOnce() + Send + 'static>) -> u64 {
+    let id = TERM_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let hooks = TERM_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    hooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, cb));
+    ensure_term_handler();
+    id
+}
+
+/// Removes a previously registered `SIGTERM` cleanup hook on normal drop.
+pub fn unregister_term_cleanup(id: u64) {
+    if let Some(hooks) = TERM_HOOKS.get() {
+        hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _)| *k != id);
+    }
 }

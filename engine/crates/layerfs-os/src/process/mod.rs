@@ -23,10 +23,12 @@ mod retained;
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
 pub use darwin::{
-    boot, clonefile, di2_attach, eject_disk, mount_table_fast, processes, read_dir_bulk,
-    read_dir_bulk_into, search_changed_since, set_mtime_fd, set_mtime_nofollow,
-    sparse_data_extents, stat, sync_volume_wait, unmount_path, volume_mod_stamp, BulkEntry,
-    BulkEntryKind, SearchHit, SearchOutcome, VolModStamp,
+    boot, clonefile, di2_attach, eject_disk, enable_readahead, mount_table_fast, open_dir_at,
+    open_dir_fd, processes, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into, readlink_at,
+    register_term_cleanup, search_changed_since, set_mtime_fd, set_mtime_nofollow,
+    sparse_data_extents, stat, sync_volume_wait, unmount_path, unregister_term_cleanup,
+    visit_dir_bulk_fd, volume_mod_stamp, BulkEntry, BulkEntryKind, BulkEntryRef, SearchHit,
+    SearchOutcome, VolModStamp,
 };
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]

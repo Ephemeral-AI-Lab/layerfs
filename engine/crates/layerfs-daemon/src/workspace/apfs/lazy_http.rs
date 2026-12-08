@@ -2,14 +2,20 @@
 //! zero-materialization `DiskImages2` APFSX mounts.
 //!
 //! Serves synthesized APFSX metadata blocks directly from RAM and file data
-//! extents lazily from the LayerFS Store through a bounded 32 MiB (4 × 8 MiB)
-//! single-flight window cache.
+//! extents lazily from the LayerFS Store through a bounded 48 MiB (12 × 4 MiB)
+//! single-flight window cache with parallel multi-reader lookahead prefetch.
 use super::{
     synth::{LazyExtent, LazyFileSource, LazyImageBacking},
     synth_btree::BLK_SIZE,
 };
-use crate::store::BoundWorkspace;
-use layerfs_content::{file::FileView, AuthenticatedObjects, ObjectId};
+use crate::store::{AuxStoreReader, BoundWorkspace};
+use layerfs_content::{
+    file::{
+        mapping::{PageCache, RangeCursor},
+        FileView,
+    },
+    AuthenticatedObjects, ObjectId,
+};
 use layerfs_telemetry::timer::Timing;
 use std::{
     collections::{HashSet, VecDeque},
@@ -22,10 +28,38 @@ use std::{
     thread::JoinHandle,
 };
 
-const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_WINDOWS: usize = 4;
+const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WINDOWS: usize = 12;
+const PREFETCH_AHEAD: u64 = 6;
 const MAX_VIEWS: usize = 16;
 const STREAM_CHUNK: usize = 1024 * 1024;
+
+struct WorkerIo {
+    aux: Option<AuxStoreReader>,
+    aux_tried: bool,
+    pages: PageCache,
+}
+
+impl WorkerIo {
+    fn new() -> Self {
+        Self {
+            aux: None,
+            aux_tried: false,
+            pages: PageCache::new(),
+        }
+    }
+
+    fn ensure_aux_and_pages(
+        &mut self,
+        workspace: &BoundWorkspace,
+    ) -> (Option<&AuxStoreReader>, &mut PageCache) {
+        if !self.aux_tried {
+            self.aux_tried = true;
+            self.aux = workspace.open_aux_reader().ok().flatten();
+        }
+        (self.aux.as_ref(), &mut self.pages)
+    }
+}
 
 type WindowKey = (ObjectId, u64);
 
@@ -60,7 +94,7 @@ impl LazyStoreReader {
             ),
             prefetch: (
                 Mutex::new(PrefetchState {
-                    queue: VecDeque::with_capacity(4),
+                    queue: VecDeque::with_capacity(PREFETCH_AHEAD as usize * 2),
                     stop: false,
                 }),
                 Condvar::new(),
@@ -69,34 +103,38 @@ impl LazyStoreReader {
     }
 
     fn schedule_prefetch(&self, root: ObjectId, file_size: u64, base_win: u64) {
-        let mut to_add = Vec::with_capacity(2);
-        for step in 1..=2u64 {
-            let w = base_win + step;
-            if w.saturating_mul(WINDOW_BYTES) >= file_size {
-                break;
-            }
-            let key = (root, w);
-            if let Ok(guard) = self.windows.0.lock() {
-                if guard.in_flight.contains(&key) || guard.entries.iter().any(|(k, _)| *k == key) {
-                    continue;
+        let mut to_add = Vec::with_capacity(PREFETCH_AHEAD as usize);
+        {
+            let guard = self.windows.0.lock().ok();
+            for step in 1..=PREFETCH_AHEAD {
+                let w = base_win + step;
+                if w.saturating_mul(WINDOW_BYTES) >= file_size {
+                    break;
                 }
+                let key = (root, w);
+                if let Some(ref g) = guard {
+                    if g.in_flight.contains(&key) || g.entries.iter().any(|(k, _)| *k == key) {
+                        continue;
+                    }
+                }
+                to_add.push((root, file_size, w));
             }
-            to_add.push((root, file_size, w));
         }
         if to_add.is_empty() {
             return;
         }
         if let Ok(mut pg) = self.prefetch.0.lock() {
             if !pg.stop {
+                let cap = PREFETCH_AHEAD as usize;
                 for job in to_add {
                     if !pg.queue.contains(&job) {
-                        if pg.queue.len() >= 2 {
+                        while pg.queue.len() >= cap {
                             pg.queue.pop_front();
                         }
                         pg.queue.push_back(job);
                     }
                 }
-                self.prefetch.1.notify_one();
+                self.prefetch.1.notify_all();
             }
         }
     }
@@ -111,6 +149,7 @@ impl LazyStoreReader {
 
     fn prefetch_loop(&self) {
         let (lock, cv) = &self.prefetch;
+        let mut worker = WorkerIo::new();
         loop {
             let job = {
                 let Ok(mut guard) = lock.lock() else { return };
@@ -125,7 +164,7 @@ impl LazyStoreReader {
                     guard = g;
                 }
             };
-            let _ = self.read_window_inner(job.0, job.1, job.2, false);
+            let _ = self.read_window_inner(job.0, job.1, job.2, false, &mut worker);
         }
     }
 
@@ -165,8 +204,9 @@ impl LazyStoreReader {
         root: ObjectId,
         file_size: u64,
         win_idx: u64,
+        worker: &mut WorkerIo,
     ) -> io::Result<Arc<Vec<u8>>> {
-        self.read_window_inner(root, file_size, win_idx, true)
+        self.read_window_inner(root, file_size, win_idx, true, worker)
     }
 
     fn read_window_inner(
@@ -175,6 +215,7 @@ impl LazyStoreReader {
         file_size: u64,
         win_idx: u64,
         allow_prefetch: bool,
+        worker: &mut WorkerIo,
     ) -> io::Result<Arc<Vec<u8>>> {
         let key = (root, win_idx);
         let (lock, cv) = &self.windows;
@@ -202,21 +243,45 @@ impl LazyStoreReader {
                     .map_err(|_| io::Error::other("cache poisoned"))?;
             }
         }
+        // Trigger lookahead immediately while this miss is being fetched so
+        // peer prefetch workers saturate all cores without waiting on window 0.
+        if allow_prefetch {
+            self.schedule_prefetch(root, file_size, win_idx);
+        }
 
         let fetched = (|| -> io::Result<Arc<Vec<u8>>> {
-            let op = self
-                .workspace
-                .operation()
-                .map_err(|e| io::Error::other(format!("lazy store operation: {e}")))?;
-            let view = self.get_view(root, op.ports())?;
             let start = win_idx * WINDOW_BYTES;
             let end = (start + WINDOW_BYTES).min(file_size);
             let mut buf = Vec::with_capacity((end - start) as usize);
-            Timing::disabled("apfs.lazy.read", |scope| {
-                view.read_range(op.ports(), start..end, &mut buf, scope)
-            })
-            .0
-            .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
+            let op_fallback;
+            let (aux_opt, pages) = worker.ensure_aux_and_pages(&self.workspace);
+            let objects: &dyn AuthenticatedObjects = match aux_opt {
+                Some(aux) => aux,
+                None => {
+                    op_fallback = self
+                        .workspace
+                        .operation()
+                        .map_err(|e| io::Error::other(format!("lazy store operation: {e}")))?;
+                    op_fallback.ports()
+                }
+            };
+            let view = self.get_view(root, objects)?;
+            if let Ok(Some(state)) = view.file_state() {
+                Timing::disabled("apfs.lazy.read", |scope| {
+                    let mut cursor = RangeCursor::new(objects, state, pages, scope)?;
+                    cursor.read_ahead_to(file_size);
+                    cursor.read_segment(start..end, &mut buf, pages)?;
+                    Ok::<(), layerfs_content::ContentError>(())
+                })
+                .0
+                .map_err(|e| io::Error::other(format!("lazy read_segment: {e}")))?;
+            } else {
+                Timing::disabled("apfs.lazy.read", |scope| {
+                    view.read_range(objects, start..end, &mut buf, scope)
+                })
+                .0
+                .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
+            }
             Ok(Arc::new(buf))
         })();
 
@@ -230,9 +295,6 @@ impl LazyStoreReader {
             }
             cv.notify_all();
         }
-        if allow_prefetch && fetched.is_ok() {
-            self.schedule_prefetch(root, file_size, win_idx);
-        }
         fetched
     }
 
@@ -242,12 +304,13 @@ impl LazyStoreReader {
         file_size: u64,
         mut file_off: u64,
         dst: &mut [u8],
+        worker: &mut WorkerIo,
     ) -> io::Result<()> {
         let mut written = 0usize;
         while written < dst.len() {
             let win_idx = file_off / WINDOW_BYTES;
             let win_off = (file_off % WINDOW_BYTES) as usize;
-            let win = self.read_window(root, file_size, win_idx)?;
+            let win = self.read_window(root, file_size, win_idx, worker)?;
             let avail = win.len().saturating_sub(win_off);
             let take = avail.min(dst.len() - written);
             if take == 0 {
@@ -272,13 +335,17 @@ struct SharedState {
 
 enum DirectSlice {
     Window(Arc<Vec<u8>>, usize, usize),
-    Inline(Arc<[u8]>, usize, usize),
 }
 
 impl SharedState {
     /// Zero-copy fast path when `[start..start+len]` lies entirely inside one
     /// file extent (not overlapping any metadata block) and one cache window.
-    fn try_direct_slice(&self, start: u64, len: u64) -> Option<io::Result<DirectSlice>> {
+    fn try_direct_slice(
+        &self,
+        start: u64,
+        len: u64,
+        worker: &mut WorkerIo,
+    ) -> Option<io::Result<DirectSlice>> {
         if len == 0 {
             return None;
         }
@@ -306,32 +373,26 @@ impl SharedState {
             return None;
         }
         let file_off = ext.file_offset + (start - ext_start);
-        match &ext.source {
-            LazyFileSource::Inline(bytes) => {
-                let s = file_off as usize;
-                let e = s + len as usize;
-                (e <= bytes.len()).then(|| Ok(DirectSlice::Inline(bytes.clone(), s, e)))
-            }
-            LazyFileSource::StoreRoot(root) => {
-                let w0 = file_off / WINDOW_BYTES;
-                let w1 = (file_off + len - 1) / WINDOW_BYTES;
-                if w0 != w1 {
-                    return None;
-                }
-                let win_off = (file_off % WINDOW_BYTES) as usize;
-                match self.reader.read_window(*root, ext.file_size, w0) {
-                    Ok(win) if win_off + len as usize <= win.len() => Some(Ok(
-                        DirectSlice::Window(win, win_off, win_off + len as usize),
-                    )),
-                    Ok(_) => None,
-                    Err(e) => Some(Err(e)),
-                }
-            }
+        let LazyFileSource::StoreRoot(root) = &ext.source;
+        let w0 = file_off / WINDOW_BYTES;
+        let w1 = (file_off + len - 1) / WINDOW_BYTES;
+        if w0 != w1 {
+            return None;
+        }
+        let win_off = (file_off % WINDOW_BYTES) as usize;
+        match self.reader.read_window(*root, ext.file_size, w0, worker) {
+            Ok(win) if win_off + len as usize <= win.len() => Some(Ok(DirectSlice::Window(
+                win,
+                win_off,
+                win_off + len as usize,
+            ))),
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
         }
     }
 
     /// Fills `dst` with exact virtual disk bytes starting at byte offset `start`.
-    fn fill_range(&self, start: u64, dst: &mut [u8]) -> io::Result<()> {
+    fn fill_range(&self, start: u64, dst: &mut [u8], worker: &mut WorkerIo) -> io::Result<()> {
         dst.fill(0);
         let len = dst.len() as u64;
         if len == 0 {
@@ -378,23 +439,14 @@ impl SharedState {
                 let file_off = ext.file_offset + (ov_start - ext_disk_start);
                 let dst_off = (ov_start - start) as usize;
                 let n = (ov_end - ov_start) as usize;
-                match &ext.source {
-                    LazyFileSource::Inline(bytes) => {
-                        let s = file_off as usize;
-                        let e = (s + n).min(bytes.len());
-                        if e > s {
-                            dst[dst_off..dst_off + (e - s)].copy_from_slice(&bytes[s..e]);
-                        }
-                    }
-                    LazyFileSource::StoreRoot(root) => {
-                        self.reader.copy_file_range(
-                            *root,
-                            ext.file_size,
-                            file_off,
-                            &mut dst[dst_off..dst_off + n],
-                        )?;
-                    }
-                }
+                let LazyFileSource::StoreRoot(root) = &ext.source;
+                self.reader.copy_file_range(
+                    *root,
+                    ext.file_size,
+                    file_off,
+                    &mut dst[dst_off..dst_off + n],
+                    worker,
+                )?;
             }
             idx += 1;
         }
@@ -407,7 +459,7 @@ pub(crate) struct LazyHttpServer {
     addr: SocketAddr,
     state: Arc<SharedState>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
-    prefetch_thread: Mutex<Option<JoinHandle<()>>>,
+    prefetch_threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl LazyHttpServer {
@@ -428,11 +480,27 @@ impl LazyHttpServer {
             sockets: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
         });
-        let st_pf = state.clone();
-        let pf_handle = std::thread::Builder::new()
-            .name("layerfs-apfs-prefetch".into())
-            .spawn(move || st_pf.reader.prefetch_loop())
-            .map_err(|e| format!("spawn lazy apfs prefetch: {e}"))?;
+        let pf_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 4);
+        let mut pf_handles = Vec::with_capacity(pf_count);
+        for idx in 0..pf_count {
+            let st_pf = state.clone();
+            match std::thread::Builder::new()
+                .name(format!("layerfs-apfs-prefetch-{idx}"))
+                .spawn(move || st_pf.reader.prefetch_loop())
+            {
+                Ok(h) => pf_handles.push(h),
+                Err(e) => {
+                    state.reader.stop_prefetch();
+                    for h in pf_handles {
+                        let _ = h.join();
+                    }
+                    return Err(format!("spawn lazy apfs prefetch: {e}"));
+                }
+            }
+        }
         let st = state.clone();
         let handle = match std::thread::Builder::new()
             .name("layerfs-apfs-http-acc".into())
@@ -441,7 +509,9 @@ impl LazyHttpServer {
             Ok(h) => h,
             Err(e) => {
                 state.reader.stop_prefetch();
-                let _ = pf_handle.join();
+                for h in pf_handles {
+                    let _ = h.join();
+                }
                 return Err(format!("spawn lazy apfs http accept: {e}"));
             }
         };
@@ -449,7 +519,7 @@ impl LazyHttpServer {
             addr,
             state,
             accept_thread: Mutex::new(Some(handle)),
-            prefetch_thread: Mutex::new(Some(pf_handle)),
+            prefetch_threads: Mutex::new(pf_handles),
         })
     }
 
@@ -482,8 +552,8 @@ impl LazyHttpServer {
                 let _ = h.join();
             }
         }
-        if let Ok(mut guard) = self.prefetch_thread.lock() {
-            if let Some(h) = guard.take() {
+        if let Ok(mut guard) = self.prefetch_threads.lock() {
+            for h in guard.drain(..) {
                 let _ = h.join();
             }
         }
@@ -527,6 +597,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     let mut req_buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let mut out_buf = Vec::new();
+    let mut worker = WorkerIo::new();
     let total = state.backing.total_bytes;
 
     loop {
@@ -577,13 +648,10 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     let hdr = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
                     );
-                    if let Some(direct) = state.try_direct_slice(start, len) {
+                    if let Some(direct) = state.try_direct_slice(start, len, &mut worker) {
                         match direct {
                             Ok(DirectSlice::Window(win, s, e)) => {
                                 write_all_pair(&mut stream, hdr.as_bytes(), &win[s..e])
-                            }
-                            Ok(DirectSlice::Inline(bytes, s, e)) => {
-                                write_all_pair(&mut stream, hdr.as_bytes(), &bytes[s..e])
                             }
                             Err(e) => Err(e),
                         }
@@ -592,7 +660,11 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                         let total_len = hdr_len + len as usize;
                         out_buf.resize(total_len, 0);
                         out_buf[..hdr_len].copy_from_slice(hdr.as_bytes());
-                        match state.fill_range(start, &mut out_buf[hdr_len..total_len]) {
+                        match state.fill_range(
+                            start,
+                            &mut out_buf[hdr_len..total_len],
+                            &mut worker,
+                        ) {
                             Ok(()) => stream.write_all(&out_buf[..total_len]),
                             Err(e) => Err(e),
                         }
@@ -600,7 +672,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                         if stream.write_all(hdr.as_bytes()).is_err() {
                             return;
                         }
-                        stream_range(&mut stream, &state, start, len, &mut out_buf)
+                        stream_range(&mut stream, &state, start, len, &mut out_buf, &mut worker)
                     }
                 }
                 Some(Err(())) => write!(
@@ -615,7 +687,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                     if hdr_res.is_err() {
                         return;
                     }
-                    stream_range(&mut stream, &state, 0, total, &mut out_buf)
+                    stream_range(&mut stream, &state, 0, total, &mut out_buf, &mut worker)
                 }
             },
             _ => write!(
@@ -661,13 +733,14 @@ fn stream_range(
     mut pos: u64,
     mut rem: u64,
     buf: &mut Vec<u8>,
+    worker: &mut WorkerIo,
 ) -> io::Result<()> {
     while rem > 0 {
         let chunk = (rem as usize).min(STREAM_CHUNK);
         if buf.len() != chunk {
             buf.resize(chunk, 0);
         }
-        state.fill_range(pos, buf)?;
+        state.fill_range(pos, buf, worker)?;
         stream.write_all(buf)?;
         pos += chunk as u64;
         rem -= chunk as u64;

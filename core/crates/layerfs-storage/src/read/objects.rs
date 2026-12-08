@@ -170,66 +170,106 @@ impl ReadState {
             if end - start >= 8 && cohort_bytes >= crate::policy::PACK_LIMIT {
                 // Parallelize independent FULL/STORED Chunk & WholeFile decoding
                 // + BLAKE3 verification across CPU cores when packs are already cached.
-                let mut tasks: Vec<(
-                    usize,
-                    usize,
-                    crate::location::ObjectLocation,
-                    crate::encoding::GroupSlice<'_>,
-                )> = Vec::new();
-                for (offset, &position) in order[start..end].iter().enumerate() {
-                    let root = roots[position];
-                    if matches!(
-                        root.role,
-                        layerfs_content::ObjectRole::Chunk | layerfs_content::ObjectRole::WholeFile
-                    ) {
-                        if let Ok(Some(selected)) =
-                            self.packs.group(source, root.pack_id, root.group_number)
+                #[cfg(target_os = "macos")]
+                {
+                    let mut meta: Vec<(usize, usize)> = Vec::new();
+                    let mut tasks: Vec<(
+                        crate::location::ObjectLocation,
+                        crate::work_pool::OwnedGroup,
+                    )> = Vec::new();
+                    for (offset, &position) in order[start..end].iter().enumerate() {
+                        let root = roots[position];
+                        if matches!(
+                            root.role,
+                            layerfs_content::ObjectRole::Chunk
+                                | layerfs_content::ObjectRole::WholeFile
+                        ) {
+                            if let Ok(Some(owned)) =
+                                self.packs
+                                    .owned_group(source, root.pack_id, root.group_number)
+                            {
+                                meta.push((offset, position));
+                                tasks.push((root, owned));
+                            }
+                        }
+                    }
+                    if tasks.len() >= 8 {
+                        let decoded =
+                            crate::work_pool::decode_independent_batch(tasks, *capacities)?;
+                        for ((offset, position), canonical) in
+                            meta.into_iter().zip(decoded.into_iter())
                         {
-                            tasks.push((offset, position, root, selected));
+                            if let Some(canonical) = canonical {
+                                out[position] = canonical;
+                                parallel_done[offset] = true;
+                            }
                         }
                     }
                 }
-                if tasks.len() >= 8 {
-                    let workers = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(2, 6)
-                        .min(tasks.len() / 4)
-                        .max(1);
-                    let mut decoded: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
-                    let chunk_size = tasks.len().div_ceil(workers);
-                    std::thread::scope(|scope| -> StorageResult<()> {
-                        for (idx, (t_slice, o_slice)) in tasks
-                            .chunks(chunk_size)
-                            .zip(decoded.chunks_mut(chunk_size))
-                            .enumerate()
-                        {
-                            std::thread::Builder::new()
-                                .name(format!("layerfs-read-decode-{idx}"))
-                                .spawn_scoped(scope, move || {
-                                    let mut ws = None;
-                                    for ((_, _, root, selected), slot) in
-                                        t_slice.iter().zip(o_slice.iter_mut())
-                                    {
-                                        if let Ok(Some(canonical)) =
-                                            crate::encoding::decode_independent_record(
-                                                *selected, root, capacities, &mut ws,
-                                            )
-                                        {
-                                            *slot = Some(canonical);
-                                        }
-                                    }
-                                })
-                                .map_err(StorageError::Io)?;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let mut tasks: Vec<(
+                        usize,
+                        usize,
+                        crate::location::ObjectLocation,
+                        crate::encoding::GroupSlice<'_>,
+                    )> = Vec::new();
+                    for (offset, &position) in order[start..end].iter().enumerate() {
+                        let root = roots[position];
+                        if matches!(
+                            root.role,
+                            layerfs_content::ObjectRole::Chunk
+                                | layerfs_content::ObjectRole::WholeFile
+                        ) {
+                            if let Ok(Some(selected)) =
+                                self.packs.group(source, root.pack_id, root.group_number)
+                            {
+                                tasks.push((offset, position, root, selected));
+                            }
                         }
-                        Ok(())
-                    })?;
-                    for ((offset, position, _, _), canonical) in
-                        tasks.into_iter().zip(decoded.into_iter())
-                    {
-                        if let Some(canonical) = canonical {
-                            out[position] = canonical;
-                            parallel_done[offset] = true;
+                    }
+                    if tasks.len() >= 8 {
+                        let workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(2, 6)
+                            .min(tasks.len() / 4)
+                            .max(1);
+                        let mut decoded: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
+                        let chunk_size = tasks.len().div_ceil(workers);
+                        std::thread::scope(|scope| -> StorageResult<()> {
+                            for (idx, (t_slice, o_slice)) in tasks
+                                .chunks(chunk_size)
+                                .zip(decoded.chunks_mut(chunk_size))
+                                .enumerate()
+                            {
+                                std::thread::Builder::new()
+                                    .name(format!("layerfs-read-decode-{idx}"))
+                                    .spawn_scoped(scope, move || {
+                                        let mut ws = None;
+                                        for ((_, _, root, selected), slot) in
+                                            t_slice.iter().zip(o_slice.iter_mut())
+                                        {
+                                            if let Ok(Some(canonical)) =
+                                                crate::encoding::decode_independent_record(
+                                                    *selected, root, capacities, &mut ws,
+                                                )
+                                            {
+                                                *slot = Some(canonical);
+                                            }
+                                        }
+                                    })
+                                    .map_err(StorageError::Io)?;
+                            }
+                            Ok(())
+                        })?;
+                        for ((offset, position, _, _), canonical) in
+                            tasks.into_iter().zip(decoded.into_iter())
+                        {
+                            if let Some(canonical) = canonical {
+                                out[position] = canonical;
+                                parallel_done[offset] = true;
+                            }
                         }
                     }
                 }

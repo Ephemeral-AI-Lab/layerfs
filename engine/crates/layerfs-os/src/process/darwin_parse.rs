@@ -15,9 +15,57 @@ pub(super) const ATTR_VOL_INFO: u32 = 0x8000_0000;
 pub(super) const ATTR_VOL_FILECOUNT: u32 = 0x0000_0400;
 pub(super) const ATTR_VOL_DIRCOUNT: u32 = 0x0000_0800;
 pub(super) const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+const ATTR_BIT_MAP_COUNT: u16 = 5;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct AttrList {
+    pub bitmapcount: u16,
+    pub reserved: u16,
+    pub commonattr: u32,
+    pub volattr: u32,
+    pub dirattr: u32,
+    pub fileattr: u32,
+    pub forkattr: u32,
+}
+
+impl AttrList {
+    pub(super) const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
+        Self {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr,
+            volattr,
+            dirattr: 0,
+            fileattr,
+            forkattr: 0,
+        }
+    }
+}
+
+pub(super) fn parse_boottime(raw: &[u8]) -> io::Result<u128> {
+    let bad = || invalid("kern.boottime");
+    if raw.len() != std::mem::size_of::<libc::timeval>() {
+        return Err(bad());
+    }
+    let (sec, rest) = raw.split_at(std::mem::size_of::<libc::time_t>());
+    let usec = &rest[..std::mem::size_of::<libc::suseconds_t>()];
+    let sec = libc::time_t::from_ne_bytes(sec.try_into().map_err(|_| bad())?);
+    let usec = libc::suseconds_t::from_ne_bytes(usec.try_into().map_err(|_| bad())?);
+    let sec = u128::try_from(sec).map_err(|_| bad())?;
+    Ok(sec * 1_000_000 + u128::try_from(usec).map_err(|_| bad())?)
+}
+
+pub(super) fn pack_search_ts(sec: i64, nsec: i64) -> [u8; 20] {
+    let mut p = [0u8; 20];
+    p[0..4].copy_from_slice(&20u32.to_ne_bytes());
+    p[4..12].copy_from_slice(&sec.to_ne_bytes());
+    p[12..20].copy_from_slice(&nsec.to_ne_bytes());
+    p
+}
 
 /// Entry kind reported by `getattrlistbulk(2)` and `searchfs(2)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +78,29 @@ pub enum BulkEntryKind {
     Symlink,
     /// Any other filesystem object type.
     Other,
+}
+
+/// One borrowed directory entry yielded by [`super::visit_dir_bulk_fd`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BulkEntryRef<'a> {
+    /// Raw entry filename bytes borrowed from the `getattrlistbulk(2)` buffer.
+    pub name: &'a [u8],
+    /// Object kind (`VREG`, `VDIR`, `VLNK`, or `Other`).
+    pub kind: BulkEntryKind,
+    /// Full POSIX mode bits (`st_mode & 0o7777`).
+    pub mode: u32,
+    /// Logical file size in bytes (0 for directories).
+    pub size: u64,
+    /// Modification time seconds.
+    pub mtime_sec: i64,
+    /// Modification time nanoseconds.
+    pub mtime_nsec: u32,
+    /// Status-change time seconds.
+    pub ctime_sec: i64,
+    /// Status-change time nanoseconds.
+    pub ctime_nsec: u32,
+    /// Volume-local inode number (`ATTR_CMN_FILEID`).
+    pub ino: u64,
 }
 
 /// One directory entry returned by [`super::read_dir_bulk`].
@@ -182,7 +253,7 @@ fn read_i64_ne(buf: &[u8], off: usize) -> io::Result<i64> {
     Ok(i64::from_ne_bytes(s.try_into().unwrap()))
 }
 
-fn read_attr_name(rec: &[u8], off: usize) -> io::Result<Vec<u8>> {
+fn read_attr_name_ref(rec: &[u8], off: usize) -> io::Result<&[u8]> {
     let data_off = read_i32_ne(rec, off)?;
     let data_len = read_u32_ne(rec, off + 4)? as usize;
     let start = off
@@ -192,16 +263,16 @@ fn read_attr_name(rec: &[u8], off: usize) -> io::Result<Vec<u8>> {
         .get(start..start.saturating_add(data_len))
         .ok_or_else(|| invalid("attr name bounds"))?;
     Ok(match raw.iter().position(|&b| b == 0) {
-        Some(nul) => raw[..nul].to_vec(),
-        None => raw.to_vec(),
+        Some(nul) => &raw[..nul],
+        None => raw,
     })
 }
 
-pub(super) fn parse_bulk_records(
+pub(super) fn visit_bulk_records<E>(
     buf: &[u8],
     count: usize,
-    entries: &mut Vec<BulkEntry>,
-) -> io::Result<()> {
+    mut on_entry: impl FnMut(BulkEntryRef<'_>) -> Result<(), E>,
+) -> Result<Result<(), E>, io::Error> {
     let mut offset = 0usize;
     for _ in 0..count {
         let rec_len = read_u32_ne(buf, offset)? as usize;
@@ -213,7 +284,7 @@ pub(super) fn parse_bulk_records(
         let (ret_common, ret_file) = (read_u32_ne(rec, 4)?, read_u32_ne(rec, 16)?);
         let mut cur = 24usize;
         let name = if ret_common & ATTR_CMN_NAME != 0 {
-            let n = read_attr_name(rec, cur)?;
+            let n = read_attr_name_ref(rec, cur)?;
             cur += 8;
             n
         } else {
@@ -268,7 +339,7 @@ pub(super) fn parse_bulk_records(
         if name == b"." || name == b".." {
             continue;
         }
-        entries.push(BulkEntry {
+        if let Err(err) = on_entry(BulkEntryRef {
             name,
             kind,
             mode,
@@ -278,9 +349,11 @@ pub(super) fn parse_bulk_records(
             ctime_sec,
             ctime_nsec,
             ino,
-        });
+        }) {
+            return Ok(Err(err));
+        }
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 pub(super) fn parse_vol_stamp(buf: &[u8]) -> io::Result<VolModStamp> {
@@ -310,7 +383,7 @@ pub(super) fn parse_search_records(
         let rec = &buf[pos..pos + rec_len];
         pos += rec_len;
         hits.push(SearchHit {
-            name: read_attr_name(rec, 4)?,
+            name: read_attr_name_ref(rec, 4)?.to_vec(),
             kind: obj_kind(read_u32_ne(rec, 12)?),
             ino: read_u64_ne(rec, 16)?,
             parent_ino: read_u64_ne(rec, 24)?,

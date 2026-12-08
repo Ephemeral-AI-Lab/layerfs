@@ -4,7 +4,7 @@
 use super::{
     manifest::{EntryKind, Manifest},
     plan::join_os_path,
-    scan::{matches_manifest, scan_live},
+    scan::{matches_manifest, scan_diff, scan_live, ScanDiffOutcome},
 };
 use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
 use std::{
@@ -43,6 +43,60 @@ pub struct ApfsDiffSummary {
 
 /// Computes all path-level changes between `manifest` and the live APFSX tree.
 pub fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiffSummary, String> {
+    match scan_diff(work_dir, manifest)? {
+        ScanDiffOutcome::Clean => return Ok(ApfsDiffSummary::empty()),
+        ScanDiffOutcome::Delta {
+            root_mode,
+            upserted,
+            ..
+        } => {
+            let mut dirty_inodes = 0u64;
+            let mut dirty_entries = 0u64;
+            let mut dirty_payload_bytes = 0u64;
+            let mut changes: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
+
+            if root_mode != manifest.root_mode {
+                dirty_inodes += 1;
+                changes.insert("/".to_owned(), ("Modified", true));
+            }
+            for (rel, cur) in upserted {
+                let path = format!("/{}", String::from_utf8_lossy(&rel));
+                match manifest.entries.get(&rel) {
+                    None => {
+                        dirty_inodes += 1;
+                        dirty_entries += 1;
+                        if cur.kind == EntryKind::File {
+                            dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
+                        }
+                        changes.insert(path, ("Added", cur.kind == EntryKind::Dir));
+                    }
+                    Some(old) => {
+                        dirty_inodes += 1;
+                        if cur.kind != old.kind || cur.apfs_ino != old.apfs_ino {
+                            dirty_entries += 1;
+                        }
+                        if cur.kind == EntryKind::File {
+                            dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
+                        }
+                        changes.insert(path, ("Modified", cur.kind == EntryKind::Dir));
+                    }
+                }
+            }
+            let mut paths: Vec<ApfsChange> = changes
+                .into_iter()
+                .map(|(path, (kind, is_dir))| ApfsChange { path, kind, is_dir })
+                .collect();
+            paths.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+            return Ok(ApfsDiffSummary {
+                dirty_inodes,
+                dirty_entries,
+                dirty_payload_bytes,
+                paths,
+            });
+        }
+        ScanDiffOutcome::HasRemovals => {}
+    }
+
     let live = scan_live(work_dir)?;
     if matches_manifest(&live, manifest) {
         return Ok(ApfsDiffSummary::empty());

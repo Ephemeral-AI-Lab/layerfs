@@ -28,11 +28,18 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc,
+    },
 };
 
 const SMALL_BATCH: usize = 256;
+const MEDIUM_BATCH: usize = 64;
+const WAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HASH_BUF_BYTES: usize = 1024 * 1024;
+const LARGE_READ_BYTES: usize = 4 * 1024 * 1024;
+const LARGE_OVERLAP_MIN: u64 = 4 * 1024 * 1024;
 static NEXT_ORD: AtomicU64 = AtomicU64::new(1);
 
 /// Runs inside `BoundWorkspace::commit_direct`'s single producer thread to
@@ -112,84 +119,94 @@ pub fn produce_direct_root(
         let mut pending_digests: Vec<FileDigestRow> = Vec::with_capacity(FILE_DIGEST_WINDOW);
         let digest_floor = ctx.policy.small_file_threshold_bytes();
 
-        // Only query `file_roots` for medium files at or above `digest_floor`
-        // (files below `digest_floor` are never stored in `file_digest`).
+        // Partition small (< digest_floor) and medium (digest_floor..=SMALL_FILE_MAX)
+        // file tasks for bounded parallel wave reading.
+        let mut small_indices: Vec<usize> = Vec::new();
         let mut digest_indices: Vec<usize> = Vec::new();
         for (idx, task) in plan.tasks.iter().enumerate() {
             match task {
                 InodeTask::NewFile { size, .. }
-                    if *size >= digest_floor && *size <= SMALL_FILE_MAX =>
-                {
-                    digest_indices.push(idx);
-                }
-                InodeTask::ModifiedFile {
+                | InodeTask::ModifiedFile {
                     size,
                     mode_only: false,
                     ..
-                } if *size >= digest_floor && *size <= SMALL_FILE_MAX => {
-                    digest_indices.push(idx);
+                } => {
+                    if *size < digest_floor {
+                        small_indices.push(idx);
+                    } else if *size <= SMALL_FILE_MAX {
+                        digest_indices.push(idx);
+                    }
                 }
                 _ => {}
             }
         }
 
-        struct LoadedDigest {
-            idx: usize,
-            bytes: Vec<u8>,
-            digest: [u8; 32],
-            pred_id: Option<ObjectId>,
-        }
         let mut medium_roots: HashMap<usize, ObjectId> =
             HashMap::with_capacity(digest_indices.len());
-        for wave in digest_indices.chunks(SMALL_BATCH) {
-            let mut loaded: Vec<LoadedDigest> = Vec::with_capacity(wave.len());
-            let mut keys: Vec<([u8; 32], u64)> = Vec::with_capacity(wave.len());
+        let mut offset = 0usize;
+        while offset < digest_indices.len() {
+            let mut end = offset;
+            let mut wave_bytes = 0u64;
+            while end < digest_indices.len() && end - offset < MEDIUM_BATCH {
+                let sz = task_file_size(&plan.tasks[digest_indices[end]]);
+                if end > offset && wave_bytes + sz > WAVE_MAX_BYTES {
+                    break;
+                }
+                wave_bytes += sz;
+                end += 1;
+            }
+            let wave = &digest_indices[offset..end];
+            offset = end;
+
+            let mut specs: Vec<(&[u8], u32, u64, Option<ObjectId>)> =
+                Vec::with_capacity(wave.len());
             for &idx in wave {
-                let (rel, mode, pred_id) = match &plan.tasks[idx] {
+                let (rel, mode, size, pred_id) = match &plan.tasks[idx] {
                     InodeTask::NewFile {
                         rel,
                         mode,
+                        size,
                         predecessor_serial,
                         ..
                     } => (
                         rel.as_slice(),
                         *mode,
+                        *size,
                         predecessor_serial
                             .and_then(|s| base_map.get(&s))
                             .map(|v| v.content_root),
                     ),
                     InodeTask::ModifiedFile {
-                        serial, rel, mode, ..
+                        serial,
+                        rel,
+                        mode,
+                        size,
+                        ..
                     } => (
                         rel.as_slice(),
                         *mode,
+                        *size,
                         base_map.get(serial).map(|v| v.content_root),
                     ),
                     _ => unreachable!(),
                 };
-                let full_path = join_os_path(work_dir, rel);
-                let bytes =
-                    read_file_bytes(&full_path, mode).map_err(|_| content_err(ContentError::Io))?;
-                let digest = *blake3::hash(&bytes).as_bytes();
-                keys.push((digest, bytes.len() as u64));
-                loaded.push(LoadedDigest {
-                    idx,
-                    bytes,
-                    digest,
-                    pred_id,
-                });
+                specs.push((rel, mode, size, pred_id));
             }
+            let loaded = read_wave_parallel(work_dir, &specs, true, 4)
+                .map_err(|_| content_err(ContentError::Io))?;
+            let keys: Vec<([u8; 32], u64)> = loaded
+                .iter()
+                .map(|(bytes, digest)| (digest.unwrap_or([0; 32]), bytes.len() as u64))
+                .collect();
             let found_roots = ctx
                 .digests
                 .file_roots(&keys)
                 .map_err(CommitError::Workspace)?;
-            for (item, existing) in loaded.into_iter().zip(found_roots) {
-                let LoadedDigest {
-                    idx,
-                    bytes,
-                    digest,
-                    pred_id,
-                } = item;
+            for ((&idx, (_, _, _, pred_id)), ((bytes, digest), existing)) in wave
+                .iter()
+                .zip(specs.into_iter())
+                .zip(loaded.into_iter().zip(found_roots))
+            {
                 let root = if let Some(raw) = existing {
                     ObjectId::from_bytes(&raw).map_err(content_err)?
                 } else {
@@ -209,7 +226,7 @@ pub fn produce_direct_root(
                     pending_digests.push(FileDigestRow {
                         root: built.root.to_bytes(),
                         length: built.logical_len,
-                        digest,
+                        digest: digest.unwrap_or([0; 32]),
                     });
                     if pending_digests.len() >= FILE_DIGEST_WINDOW {
                         flush_digests(ctx, &mut pending_digests)?;
@@ -217,6 +234,84 @@ pub fn produce_direct_root(
                     built.root
                 };
                 medium_roots.insert(idx, root);
+            }
+        }
+
+        let mut small_roots: HashMap<usize, ObjectId> = if small_indices.len() >= 16 {
+            HashMap::with_capacity(small_indices.len())
+        } else {
+            HashMap::new()
+        };
+        if small_indices.len() >= 16 {
+            let mut s_off = 0usize;
+            while s_off < small_indices.len() {
+                let mut end = s_off;
+                let mut wave_bytes = 0u64;
+                while end < small_indices.len() && end - s_off < SMALL_BATCH {
+                    let sz = task_file_size(&plan.tasks[small_indices[end]]);
+                    if end > s_off && wave_bytes + sz > WAVE_MAX_BYTES {
+                        break;
+                    }
+                    wave_bytes += sz;
+                    end += 1;
+                }
+                let wave = &small_indices[s_off..end];
+                s_off = end;
+
+                let mut specs: Vec<(&[u8], u32, u64, Option<ObjectId>)> =
+                    Vec::with_capacity(wave.len());
+                for &idx in wave {
+                    let (rel, mode, size, pred_id) = match &plan.tasks[idx] {
+                        InodeTask::NewFile {
+                            rel,
+                            mode,
+                            size,
+                            predecessor_serial,
+                            ..
+                        } => (
+                            rel.as_slice(),
+                            *mode,
+                            *size,
+                            predecessor_serial
+                                .and_then(|s| base_map.get(&s))
+                                .map(|v| v.content_root),
+                        ),
+                        InodeTask::ModifiedFile {
+                            serial,
+                            rel,
+                            mode,
+                            size,
+                            ..
+                        } => (
+                            rel.as_slice(),
+                            *mode,
+                            *size,
+                            base_map.get(serial).map(|v| v.content_root),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    specs.push((rel, mode, size, pred_id));
+                }
+                let loaded = read_wave_parallel(work_dir, &specs, false, 16)
+                    .map_err(|_| content_err(ContentError::Io))?;
+                for ((&idx, (_, _, _, pred_id)), (bytes, _)) in
+                    wave.iter().zip(specs.into_iter()).zip(loaded.into_iter())
+                {
+                    let pred = pred_id.map(|id| PredecessorBase::new(ctx.objects, id));
+                    let built = Timing::disabled("apfs.commit.small", |scope| {
+                        construct_bytes_with_predecessor(
+                            ctx.policy,
+                            ctx.capacities,
+                            &bytes,
+                            pred,
+                            consumer,
+                            scope.child("file"),
+                        )
+                    })
+                    .0
+                    .map_err(content_err)?;
+                    small_roots.insert(idx, built.root);
+                }
             }
         }
 
@@ -312,11 +407,13 @@ pub fn produce_direct_root(
                     mtime_nsec,
                     predecessor_serial,
                 } => {
-                    let content_root = if let Some(&root) = medium_roots.get(&idx) {
+                    let content_root = if let Some(&root) = small_roots.get(&idx) {
+                        root
+                    } else if let Some(&root) = medium_roots.get(&idx) {
                         root
                     } else if *size < digest_floor {
                         let full_path = join_os_path(work_dir, rel);
-                        let bytes = read_file_bytes(&full_path, *mode)
+                        let bytes = read_file_bytes(&full_path, *mode, *size)
                             .map_err(|_| content_err(ContentError::Io))?;
                         let pred = predecessor_serial
                             .and_then(|s| base_map.get(&s))
@@ -374,11 +471,13 @@ pub fn produce_direct_root(
                     ))?;
                     let content_root = if *mode_only {
                         stored.content_root
+                    } else if let Some(&root) = small_roots.get(&idx) {
+                        root
                     } else if let Some(&root) = medium_roots.get(&idx) {
                         root
                     } else if *size < digest_floor {
                         let full_path = join_os_path(work_dir, rel);
-                        let bytes = read_file_bytes(&full_path, *mode)
+                        let bytes = read_file_bytes(&full_path, *mode, *size)
                             .map_err(|_| content_err(ContentError::Io))?;
                         let pred = Some(PredecessorBase::new(ctx.objects, stored.content_root));
                         Timing::disabled("apfs.commit.small", |scope| {
@@ -473,22 +572,10 @@ fn construct_large_file(
 ) -> Result<ObjectId, CommitError> {
     let (mut file, restore) =
         open_read_file(path, mode).map_err(|_| content_err(ContentError::Io))?;
+    layerfs_os::process::enable_readahead(&file);
     let res = (|| -> Result<ObjectId, CommitError> {
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; HASH_BUF_BYTES];
-        let mut actual_len = 0u64;
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|_| content_err(ContentError::Io))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            actual_len += n as u64;
-        }
-        let digest = *hasher.finalize().as_bytes();
-        let _ = expected_size;
+        let (digest, actual_len) =
+            hash_file_pass1(&mut file, expected_size).map_err(|_| content_err(ContentError::Io))?;
         let existing = ctx
             .digests
             .file_roots(&[(digest, actual_len)])
@@ -499,24 +586,12 @@ fn construct_large_file(
 
         file.seek(SeekFrom::Start(0))
             .map_err(|_| content_err(ContentError::Io))?;
-        let mut reader = HashingReader {
-            inner: BufReader::with_capacity(HASH_BUF_BYTES, &mut file),
-            hasher: blake3::Hasher::new(),
-            len: 0,
+        let (built, digest2, read_len) = if actual_len >= LARGE_OVERLAP_MIN {
+            construct_stream_async_hash(&mut file, ctx, consumer)?
+        } else {
+            construct_stream_sync_hash(&mut file, ctx, consumer)?
         };
-        let built = Timing::disabled("apfs.commit.large", |scope| {
-            construct_stream(
-                ctx.policy,
-                ctx.capacities,
-                &mut reader,
-                consumer,
-                scope.child("file"),
-            )
-        })
-        .0
-        .map_err(content_err)?;
-        let digest2 = *reader.hasher.finalize().as_bytes();
-        if built.logical_len == reader.len {
+        if built.logical_len == read_len {
             pending_digests.push(FileDigestRow {
                 root: built.root.to_bytes(),
                 length: built.logical_len,
@@ -534,6 +609,272 @@ fn construct_large_file(
         let _ = layerfs_os::process::set_mtime_nofollow(path, m_s, m_ns);
     }
     res
+}
+
+fn hash_file_inline(file: &mut File) -> io::Result<([u8; 32], u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    let mut actual_len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        actual_len += n as u64;
+    }
+    Ok((*hasher.finalize().as_bytes(), actual_len))
+}
+
+fn hash_file_pass1(file: &mut File, expected_size: u64) -> io::Result<([u8; 32], u64)> {
+    if expected_size < LARGE_OVERLAP_MIN {
+        return hash_file_inline(file);
+    }
+
+    let (data_tx, data_rx) = mpsc::sync_channel::<io::Result<(Vec<u8>, usize)>>(2);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(3);
+    for _ in 0..3 {
+        let _ = free_tx.send(vec![0u8; LARGE_READ_BYTES]);
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut actual_len = 0u64;
+    let file_ref = &mut *file;
+    let spawned: Option<io::Result<()>> = std::thread::scope(|s| {
+        let reader_handle = std::thread::Builder::new()
+            .name("layerfs-apfs-hash-read".to_owned())
+            .spawn_scoped(s, move || {
+                while let Ok(mut buf) = free_rx.recv() {
+                    match file_ref.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if data_tx.send(Ok((buf, n))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = data_tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            });
+        if reader_handle.is_err() {
+            return None;
+        }
+        while let Ok(item) = data_rx.recv() {
+            match item {
+                Ok((buf, n)) => {
+                    hasher.update(&buf[..n]);
+                    actual_len += n as u64;
+                    let _ = free_tx.send(buf);
+                }
+                Err(e) => {
+                    drop(free_tx);
+                    drop(data_rx);
+                    return Some(Err(e));
+                }
+            }
+        }
+        drop(free_tx);
+        Some(Ok(()))
+    });
+    match spawned {
+        Some(res) => {
+            res?;
+            Ok((*hasher.finalize().as_bytes(), actual_len))
+        }
+        None => hash_file_inline(file),
+    }
+}
+
+fn construct_stream_sync_hash(
+    file: &mut File,
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+) -> Result<(layerfs_content::file::ConstructedFile, [u8; 32], u64), CommitError> {
+    let mut reader = HashingReader {
+        inner: BufReader::with_capacity(HASH_BUF_BYTES, file),
+        hasher: blake3::Hasher::new(),
+        len: 0,
+    };
+    let built = Timing::disabled("apfs.commit.large", |scope| {
+        construct_stream(
+            ctx.policy,
+            ctx.capacities,
+            &mut reader,
+            consumer,
+            scope.child("file"),
+        )
+    })
+    .0
+    .map_err(content_err)?;
+    let d = *reader.hasher.finalize().as_bytes();
+    Ok((built, d, reader.len))
+}
+
+fn construct_stream_async_hash(
+    file: &mut File,
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+) -> Result<(layerfs_content::file::ConstructedFile, [u8; 32], u64), CommitError> {
+    let (tx, rx) = mpsc::sync_channel::<(Arc<Vec<u8>>, usize)>(4);
+    let spawned = std::thread::scope(|s| {
+        let Ok(hasher_handle) = std::thread::Builder::new()
+            .name("layerfs-apfs-f1-hash".to_owned())
+            .spawn_scoped(s, move || {
+                let mut hasher = blake3::Hasher::new();
+                while let Ok((buf, n)) = rx.recv() {
+                    hasher.update(&buf[..n]);
+                }
+                *hasher.finalize().as_bytes()
+            })
+        else {
+            return None;
+        };
+        let mut reader = AsyncHashingReader {
+            inner: file,
+            tx: Some(tx),
+            current: None,
+            len: 0,
+        };
+        let built = Timing::disabled("apfs.commit.large", |scope| {
+            construct_stream(
+                ctx.policy,
+                ctx.capacities,
+                &mut reader,
+                consumer,
+                scope.child("file"),
+            )
+        })
+        .0
+        .map_err(content_err);
+        let read_len = reader.len;
+        drop(reader);
+        let digest2 = match hasher_handle.join() {
+            Ok(d) => d,
+            Err(_) => return Some(Err(content_err(ContentError::Io))),
+        };
+        Some(built.map(|b| (b, digest2, read_len)))
+    });
+    match spawned {
+        Some(res) => res,
+        None => construct_stream_sync_hash(file, ctx, consumer),
+    }
+}
+
+struct AsyncHashingReader<'a> {
+    inner: &'a mut File,
+    tx: Option<mpsc::SyncSender<(Arc<Vec<u8>>, usize)>>,
+    current: Option<(Arc<Vec<u8>>, usize, usize)>,
+    len: u64,
+}
+
+impl Read for AsyncHashingReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some((ref arc, ref mut pos, end)) = self.current {
+            if *pos < end {
+                let take = (end - *pos).min(out.len());
+                out[..take].copy_from_slice(&arc[*pos..*pos + take]);
+                *pos += take;
+                return Ok(take);
+            }
+        }
+        let mut buf = self
+            .current
+            .take()
+            .and_then(|(arc, _, _)| Arc::try_unwrap(arc).ok())
+            .unwrap_or_else(|| vec![0u8; HASH_BUF_BYTES]);
+        if buf.len() != HASH_BUF_BYTES {
+            buf.resize(HASH_BUF_BYTES, 0);
+        }
+        let n = self.inner.read(&mut buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let arc = Arc::new(buf);
+        if let Some(ref tx) = self.tx {
+            tx.send((Arc::clone(&arc), n))
+                .map_err(|_| io::Error::other("f1 hasher exited"))?;
+        }
+        self.len += n as u64;
+        let take = n.min(out.len());
+        out[..take].copy_from_slice(&arc[..take]);
+        self.current = Some((arc, take, n));
+        Ok(take)
+    }
+}
+
+fn task_file_size(task: &InodeTask) -> u64 {
+    match *task {
+        InodeTask::NewFile { size, .. } | InodeTask::ModifiedFile { size, .. } => size,
+        _ => 0,
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn read_wave_parallel(
+    work_dir: &Path,
+    specs: &[(&[u8], u32, u64, Option<ObjectId>)],
+    compute_hash: bool,
+    min_parallel: usize,
+) -> io::Result<Vec<(Vec<u8>, Option<[u8; 32]>)>> {
+    if specs.len() < min_parallel {
+        let mut out = Vec::with_capacity(specs.len());
+        for &(rel, mode, size, _) in specs {
+            let full = join_os_path(work_dir, rel);
+            let bytes = read_file_bytes(&full, mode, size)?;
+            let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
+            out.push((bytes, digest));
+        }
+        return Ok(out);
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6)
+        .min(specs.len());
+    let chunk_size = specs.len().div_ceil(threads);
+    let mut slots: Vec<Option<io::Result<(Vec<u8>, Option<[u8; 32]>)>>> =
+        (0..specs.len()).map(|_| None).collect();
+    std::thread::scope(|s| {
+        for (idx, (spec_chunk, out_chunk)) in specs
+            .chunks(chunk_size)
+            .zip(slots.chunks_mut(chunk_size))
+            .enumerate()
+        {
+            let _ = std::thread::Builder::new()
+                .name(format!("layerfs-apfs-read-{idx}"))
+                .spawn_scoped(s, move || {
+                    for (&(rel, mode, size, _), slot) in spec_chunk.iter().zip(out_chunk.iter_mut())
+                    {
+                        let full = join_os_path(work_dir, rel);
+                        let res = read_file_bytes(&full, mode, size).map(|bytes| {
+                            let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
+                            (bytes, digest)
+                        });
+                        *slot = Some(res);
+                    }
+                });
+        }
+    });
+    let mut out = Vec::with_capacity(specs.len());
+    for (idx, slot) in slots.into_iter().enumerate() {
+        let item = match slot {
+            Some(res) => res?,
+            None => {
+                let (rel, mode, size, _) = specs[idx];
+                let full = join_os_path(work_dir, rel);
+                let bytes = read_file_bytes(&full, mode, size)?;
+                let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
+                (bytes, digest)
+            }
+        };
+        out.push(item);
+    }
+    Ok(out)
 }
 
 fn flush_digests(
@@ -606,9 +947,12 @@ fn content_err(error: ContentError) -> CommitError {
 
 type SavedMeta = (u32, i64, u32);
 
-fn read_file_bytes(path: &Path, mode: u32) -> io::Result<Vec<u8>> {
+fn read_file_bytes(path: &Path, mode: u32, size_hint: u64) -> io::Result<Vec<u8>> {
     let (mut file, restore) = open_read_file(path, mode)?;
-    let mut buf = Vec::new();
+    let cap = usize::try_from(size_hint)
+        .unwrap_or(0)
+        .min(SMALL_FILE_MAX as usize);
+    let mut buf = Vec::with_capacity(cap);
     let res = file.read_to_end(&mut buf);
     drop(file);
     if let Some((orig_mode, m_s, m_ns)) = restore {

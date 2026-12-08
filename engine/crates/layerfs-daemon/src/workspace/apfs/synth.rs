@@ -18,8 +18,8 @@ use super::{
         r_u32, r_u64, w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK,
     },
 };
+use crate::store::StorePorts;
 use layerfs_content::{
-    file::{classify, whole_file_payload, FileContent},
     filesystem::{
         tree::attribute::{read_portable, AttributeReadWork, PortableMetadata},
         SymlinkTarget,
@@ -30,7 +30,6 @@ use layerfs_content::{
 use layerfs_vfs::BaseView;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -91,9 +90,10 @@ struct SymNode {
 pub(crate) fn synthesize_root(
     template: &ApfsTemplate,
     base: &BaseView,
-    objects: &dyn AuthenticatedObjects,
-    inline_budget_bytes: u64,
+    ports: &StorePorts,
+    _inline_budget_bytes: u64,
 ) -> Result<SynthOutcome, String> {
+    let objects: &dyn AuthenticatedObjects = ports;
     let root_serial = base.root().root_inode().serial();
     let root_val = base
         .inode(root_serial)
@@ -256,46 +256,27 @@ pub(crate) fn synthesize_root(
         }
     }
 
-    // 3. Classify every unique file `content_root` in deduplicated batched waves
-    //    (zero chunk payload reads for `Chunked` files!).
+    // 3. Resolve logical lengths of every unique file `content_root` via
+    //    `file_lengths` metadata lookup (ZERO `WholeFile` pack reads, ZERO
+    //    decompression, and ZERO BLAKE3!). Local `.raw` synthesis later reads
+    //    and writes payloads in parallel across independent Store readers;
+    //    lazy HTTP mounts read zero payloads until accessed.
     let mut unique_roots: Vec<ObjectId> = Vec::new();
-    let mut root_info: HashMap<ObjectId, (u64, LazyFileSource)> = HashMap::new();
+    let mut root_sizes: HashMap<ObjectId, u64> = HashMap::new();
     for f in &files {
-        if root_info
-            .insert(
-                f.content_root,
-                (0, LazyFileSource::StoreRoot(f.content_root)),
-            )
-            .is_none()
-        {
+        if root_sizes.insert(f.content_root, 0).is_none() {
             unique_roots.push(f.content_root);
         }
     }
-    let mut inline_used = 0u64;
     for wave in unique_roots.chunks(ROOT_BATCH) {
-        let raws = objects
-            .read_canonical_batch(wave)
-            .map_err(|e| format!("synth classify roots: {e}"))?;
-        for (&oid, canonical) in wave.iter().zip(raws) {
-            match classify(&canonical).map_err(|e| format!("classify file root: {e}"))? {
-                FileContent::WholeFile { .. } => {
-                    let payload = whole_file_payload(&canonical)
-                        .map_err(|e| format!("whole file payload: {e}"))?
-                        .ok_or("expected whole file payload")?;
-                    let sz = payload.len() as u64;
-                    let source = if sz > 0 && inline_used.saturating_add(sz) <= inline_budget_bytes
-                    {
-                        inline_used += sz;
-                        LazyFileSource::Inline(Arc::from(payload))
-                    } else {
-                        LazyFileSource::StoreRoot(oid)
-                    };
-                    root_info.insert(oid, (sz, source));
-                }
-                FileContent::Chunked(state) => {
-                    root_info.insert(oid, (state.logical_len, LazyFileSource::StoreRoot(oid)));
-                }
-            }
+        let lengths = ports
+            .file_lengths(wave)
+            .map_err(|e| format!("synth file_lengths: {e}"))?;
+        if lengths.len() != wave.len() {
+            return Err("synth file_lengths cardinality mismatch".to_owned());
+        }
+        for (&oid, len) in wave.iter().zip(lengths) {
+            root_sizes.insert(oid, len);
         }
     }
 
@@ -371,7 +352,8 @@ pub(crate) fn synthesize_root(
     let max_data_blk = template.total_chunks * BLOCKS_PER_CHUNK;
     let mut total_data_bytes = 0u64;
     for f in &files {
-        let (size, source) = root_info[&f.content_root].clone();
+        let size = root_sizes[&f.content_root];
+        let source = LazyFileSource::StoreRoot(f.content_root);
         total_data_bytes = total_data_bytes.saturating_add(size);
         let mod_ns = ts_ns(f.mtime_sec, f.mtime_nsec);
         let chg_ns = mod_ns.min(build_ns);

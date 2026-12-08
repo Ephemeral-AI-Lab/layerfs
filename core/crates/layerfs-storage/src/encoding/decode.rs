@@ -8,6 +8,8 @@
 //! is decoded only against the exact base payload the resolver reconstructed and
 //! authenticated; there is no trial decode and no fallback.
 
+use std::borrow::Cow;
+
 use layerfs_content::encode_whole_file_payload;
 use layerfs_content::file::mapping::encode_chunk_object;
 use layerfs_content::ObjectRole;
@@ -158,11 +160,11 @@ pub(crate) fn decode_independent_record(
     if parsed.tag == record::PREFIX_TAG {
         return Ok(None);
     }
-    let raw = if record::is_stored(parsed.tag) {
+    let raw: Cow<'_, [u8]> = if record::is_stored(parsed.tag) {
         if parsed.frame.len() != parsed.raw_length || parsed.raw_length == 0 {
             return Err(StorageError::Integrity("stored record length"));
         }
-        parsed.frame.to_vec()
+        Cow::Borrowed(parsed.frame)
     } else {
         let ws = match workspace {
             Some(ws) => ws,
@@ -172,7 +174,7 @@ pub(crate) fn decode_independent_record(
             PackLane::Chunk => CodecProfile::chunk(),
             _ => CodecProfile::whole_file(capacities),
         };
-        ws.decompress(profile, parsed.frame, parsed.raw_length)?
+        Cow::Owned(ws.decompress(profile, parsed.frame, parsed.raw_length)?)
     };
     let canonical = match lane {
         PackLane::Chunk => encode_chunk_object(&raw)?,
@@ -319,15 +321,15 @@ pub(crate) fn decode_selected_group(
     }
 }
 
-fn decode_payload(
+fn decode_payload<'a>(
     lane: PackLane,
     tag: u8,
     raw_length: usize,
-    frame: &[u8],
+    frame: &'a [u8],
     base: Option<&[u8]>,
     capacities: &StorageCapacities,
     workspace: &mut DecompressionWorkspace,
-) -> StorageResult<Vec<u8>> {
+) -> StorageResult<Cow<'a, [u8]>> {
     if record::is_stored(tag) {
         // A stored record is the payload: its bytes are returned as they stand,
         // and the declared raw length is checked against them rather than trusted.
@@ -339,15 +341,19 @@ fn decode_payload(
         if frame.len() != raw_length || raw_length == 0 {
             return Err(StorageError::Integrity("stored record length"));
         }
-        return Ok(frame.to_vec());
+        return Ok(Cow::Borrowed(frame));
     }
     let profile = match lane {
         PackLane::Chunk => CodecProfile::chunk(),
         _ => CodecProfile::whole_file(capacities),
     };
     match (tag == record::PREFIX_TAG, base) {
-        (true, Some(base)) => workspace.decompress_prefix(profile, frame, raw_length, base),
-        (false, None) => workspace.decompress(profile, frame, raw_length),
+        (true, Some(base)) => Ok(Cow::Owned(
+            workspace.decompress_prefix(profile, frame, raw_length, base)?,
+        )),
+        (false, None) => Ok(Cow::Owned(
+            workspace.decompress(profile, frame, raw_length)?,
+        )),
         (true, None) => Err(StorageError::Integrity("prefix record without base bytes")),
         (false, Some(_)) => Err(StorageError::Integrity("FULL record with base bytes")),
     }

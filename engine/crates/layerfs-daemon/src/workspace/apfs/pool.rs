@@ -1,0 +1,486 @@
+//! In-daemon 16 KiB APFSX multi-volume container pool (for empty/tiny roots)
+//! and clean-volume warm-attached cache (for instant same-daemon re-mounts).
+//!
+//! Every attached backing disk image owned by this module is guaranteed to be
+//! ejected on both normal daemon drop (`ApfsPool::drop`) and `SIGTERM` (via
+//! `layerfs_os::process::register_term_cleanup`), leaking zero `/dev/diskN` nodes.
+
+use super::{
+    image::{run_checked_pub, ApfsCache},
+    manifest::Manifest,
+};
+use layerfs_content::ObjectId;
+use std::{
+    collections::VecDeque,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::{Duration, Instant},
+};
+
+const NEWFS_APFS: &str = "/sbin/newfs_apfs";
+const MAX_PARKED_VOLUMES: usize = 2;
+const MAX_RETIRED_SLICES: usize = 12;
+const MAX_CONTAINER_SLICES: u32 = 16;
+const MAX_CONTAINER_PHYSICAL_BYTES: u64 = 64 * 1024 * 1024;
+
+static NEXT_CONTAINER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One isolated APFSX volume leased from a daemon-owned 16 KiB ASIF container.
+#[derive(Clone, Debug)]
+pub(crate) struct PooledLease {
+    pub(crate) container_id: u64,
+    pub(crate) dev_node: String,
+    pub(crate) vol_dev: String,
+    pub(crate) image_path: PathBuf,
+    pub(crate) reused: bool,
+}
+
+/// One cleanly unmounted local APFSX volume kept attached in the daemon for
+/// near-instant re-mount of the same immutable `root_id`.
+pub(crate) struct ParkedVolume {
+    pub(crate) root_id: ObjectId,
+    pub(crate) dev_node: String,
+    pub(crate) vol_dev: String,
+    pub(crate) image_path: PathBuf,
+    pub(crate) manifest: Manifest,
+}
+
+struct EmptyContainer {
+    id: u64,
+    whole_dev: String,
+    container_dev: String,
+    image_path: PathBuf,
+    ready_vols: Vec<(String, bool)>,
+    next_slice: u32,
+    active: usize,
+    retired_slices: usize,
+    retiring: bool,
+    precreating: bool,
+}
+
+struct PoolInner {
+    containers: Mutex<Vec<EmptyContainer>>,
+    parked: Mutex<VecDeque<ParkedVolume>>,
+    closed: AtomicBool,
+    helper_wait: Duration,
+}
+
+impl PoolInner {
+    fn shutdown_all(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let containers: Vec<EmptyContainer> = {
+            let mut guard = self.containers.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let parked: Vec<ParkedVolume> = {
+            let mut guard = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        for c in containers {
+            eject_best_effort(&c.whole_dev);
+            let _ = fs::remove_file(&c.image_path);
+        }
+        for p in parked {
+            eject_best_effort(&p.dev_node);
+            let _ = fs::remove_file(&p.image_path);
+        }
+    }
+}
+
+pub(crate) struct ApfsPool {
+    inner: Arc<PoolInner>,
+    term_hook: Mutex<Option<u64>>,
+}
+
+impl std::fmt::Debug for ApfsPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApfsPool")
+    }
+}
+
+impl ApfsPool {
+    pub(crate) fn new(helper_wait: Duration) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                containers: Mutex::new(Vec::new()),
+                parked: Mutex::new(VecDeque::new()),
+                closed: AtomicBool::new(false),
+                helper_wait,
+            }),
+            term_hook: Mutex::new(None),
+        }
+    }
+
+    fn ensure_term_hook(&self) {
+        let mut slot = self.term_hook.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let weak: Weak<PoolInner> = Arc::downgrade(&self.inner);
+        let id = layerfs_os::process::register_term_cleanup(Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.shutdown_all();
+            }
+        }));
+        *slot = Some(id);
+    }
+
+    /// Immediately ejects every pooled container and parked clean volume.
+    pub(crate) fn shutdown(&self) {
+        self.inner.shutdown_all();
+    }
+
+    /// Pops a cleanly parked already-attached volume matching `root_id`, if any.
+    pub(crate) fn take_parked(&self, root_id: ObjectId) -> Option<ParkedVolume> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut parked = self.inner.parked.lock().ok()?;
+        let pos = parked.iter().position(|v| v.root_id == root_id)?;
+        parked.remove(pos)
+    }
+
+    /// Parks a cleanly unmounted local volume for instant reuse by the next
+    /// mount of `root_id` in this daemon (bounded to `MAX_PARKED_VOLUMES`).
+    pub(crate) fn park_clean(&self, vol: ParkedVolume, cache: &ApfsCache) {
+        if self.inner.closed.load(Ordering::Acquire) {
+            let _ = cache.eject_device(&vol.dev_node, false);
+            cache.unlink_async(vol.image_path);
+            return;
+        }
+        self.ensure_term_hook();
+        let evicted = {
+            let Ok(mut parked) = self.inner.parked.lock() else {
+                let _ = cache.eject_device(&vol.dev_node, false);
+                cache.unlink_async(vol.image_path);
+                return;
+            };
+            let mut out = Vec::new();
+            // Keep at most one parked volume per root_id.
+            if let Some(pos) = parked.iter().position(|v| v.root_id == vol.root_id) {
+                if let Some(old) = parked.remove(pos) {
+                    out.push(old);
+                }
+            }
+            parked.push_back(vol);
+            while parked.len() > MAX_PARKED_VOLUMES {
+                if let Some(old) = parked.pop_front() {
+                    out.push(old);
+                }
+            }
+            out
+        };
+        for old in evicted {
+            let _ = cache.eject_device(&old.dev_node, false);
+            cache.unlink_async(old.image_path);
+        }
+    }
+
+    /// Leases an empty Case-Sensitive 16 KiB APFSX volume from an already-attached
+    /// daemon pool container, creating/attaching a fresh 16 KiB ASIF container on
+    /// first use (or when existing containers are retiring/full).
+    pub(crate) fn acquire_empty(&self, cache: &ApfsCache) -> Result<PooledLease, String> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err("apfs pool closed".to_owned());
+        }
+        self.ensure_term_hook();
+
+        // 1. Fast path: pop an already-formatted ready slice or allocate a new
+        //    slice on an existing non-retiring container.
+        enum Action {
+            Ready(PooledLease, bool),
+            CreateSlice {
+                id: u64,
+                whole_dev: String,
+                container_dev: String,
+                image_path: PathBuf,
+                slice: u32,
+            },
+            NewContainer,
+        }
+
+        let action = {
+            let mut containers = self
+                .inner
+                .containers
+                .lock()
+                .map_err(|_| "apfs pool poisoned".to_owned())?;
+            let mut chosen = Action::NewContainer;
+            for c in containers.iter_mut() {
+                if c.retiring {
+                    continue;
+                }
+                if let Some((vol_dev, reused)) = c.ready_vols.pop() {
+                    c.active += 1;
+                    let want_precreate = c.ready_vols.is_empty()
+                        && !c.precreating
+                        && c.next_slice <= MAX_CONTAINER_SLICES;
+                    if want_precreate {
+                        c.precreating = true;
+                    }
+                    chosen = Action::Ready(
+                        PooledLease {
+                            container_id: c.id,
+                            dev_node: c.whole_dev.clone(),
+                            vol_dev,
+                            image_path: c.image_path.clone(),
+                            reused,
+                        },
+                        want_precreate,
+                    );
+                    break;
+                }
+                if c.next_slice <= MAX_CONTAINER_SLICES {
+                    let slice = c.next_slice;
+                    c.next_slice += 1;
+                    c.active += 1;
+                    chosen = Action::CreateSlice {
+                        id: c.id,
+                        whole_dev: c.whole_dev.clone(),
+                        container_dev: c.container_dev.clone(),
+                        image_path: c.image_path.clone(),
+                        slice,
+                    };
+                    break;
+                }
+            }
+            chosen
+        };
+
+        match action {
+            Action::Ready(lease, want_precreate) => {
+                if want_precreate {
+                    self.spawn_precreate(lease.container_id);
+                }
+                return Ok(lease);
+            }
+            Action::CreateSlice {
+                id,
+                whole_dev,
+                container_dev,
+                image_path,
+                slice,
+            } => {
+                match add_apfs_slice(&container_dev, slice, self.inner.helper_wait) {
+                    Ok(vol_dev) => {
+                        return Ok(PooledLease {
+                            container_id: id,
+                            dev_node: whole_dev,
+                            vol_dev,
+                            image_path,
+                            reused: false,
+                        });
+                    }
+                    Err(_) => {
+                        // Mark container retiring and fall through to attach a fresh one.
+                        if let Ok(mut containers) = self.inner.containers.lock() {
+                            if let Some(c) = containers.iter_mut().find(|c| c.id == id) {
+                                c.active = c.active.saturating_sub(1);
+                                c.retiring = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Action::NewContainer => {}
+        }
+
+        // 2. Attach a new 16 KiB ASIF container cloned from template-16k.asif.
+        let (tpl_img, ext) = cache.ensure_asif_template()?;
+        let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
+        let pool_img = cache.pool_image_path(id, ext);
+        let (whole_dev, vol_dev) = cache.attach_local(&tpl_img, &pool_img)?;
+        let Some(container_dev) = container_dev_from_vol(&vol_dev) else {
+            let _ = cache.eject_device(&whole_dev, true);
+            let _ = fs::remove_file(&pool_img);
+            return Err(format!("unexpected APFS volume device {vol_dev}"));
+        };
+        let lease = PooledLease {
+            container_id: id,
+            dev_node: whole_dev.clone(),
+            vol_dev,
+            image_path: pool_img.clone(),
+            reused: false,
+        };
+        let should_precreate = {
+            let mut containers = self
+                .inner
+                .containers
+                .lock()
+                .map_err(|_| "apfs pool poisoned".to_owned())?;
+            if self.inner.closed.load(Ordering::Acquire) {
+                drop(containers);
+                let _ = cache.eject_device(&whole_dev, true);
+                let _ = fs::remove_file(&pool_img);
+                return Err("apfs pool closed".to_owned());
+            }
+            containers.push(EmptyContainer {
+                id,
+                whole_dev,
+                container_dev,
+                image_path: pool_img,
+                ready_vols: Vec::new(),
+                next_slice: 2,
+                active: 1,
+                retired_slices: 0,
+                retiring: false,
+                precreating: true,
+            });
+            true
+        };
+        if should_precreate {
+            self.spawn_precreate(id);
+        }
+        Ok(lease)
+    }
+
+    /// Releases a previously leased pooled volume after `unmount(2)` succeeded.
+    /// If `clean_empty` is true, returns the volume to `ready_vols` immediately;
+    /// otherwise retires the slice and rotates the container once idle & heavy.
+    pub(crate) fn release_empty(&self, lease: PooledLease, clean_empty: bool, cache: &ApfsCache) {
+        let mut to_eject: Option<(String, PathBuf)> = None;
+        if let Ok(mut containers) = self.inner.containers.lock() {
+            if let Some(pos) = containers.iter().position(|c| c.id == lease.container_id) {
+                let c = &mut containers[pos];
+                c.active = c.active.saturating_sub(1);
+                if clean_empty && !c.retiring && !self.inner.closed.load(Ordering::Acquire) {
+                    c.ready_vols.push((lease.vol_dev, true));
+                } else {
+                    c.retired_slices += 1;
+                    let phys_bytes = fs::metadata(&c.image_path)
+                        .map(|m| m.blocks().saturating_mul(512))
+                        .unwrap_or(0);
+                    if c.retired_slices >= MAX_RETIRED_SLICES
+                        || phys_bytes > MAX_CONTAINER_PHYSICAL_BYTES
+                        || (c.ready_vols.is_empty() && c.next_slice > MAX_CONTAINER_SLICES)
+                    {
+                        c.retiring = true;
+                    }
+                }
+                if c.retiring && c.active == 0 && !c.precreating {
+                    let removed = containers.remove(pos);
+                    to_eject = Some((removed.whole_dev, removed.image_path));
+                }
+            }
+        }
+        if let Some((whole, img)) = to_eject {
+            let cache_bg = cache.clone();
+            let _ = std::thread::Builder::new()
+                .name("layerfs-apfs-retire".into())
+                .spawn(move || {
+                    let _ = cache_bg.eject_device(&whole, false);
+                    cache_bg.unlink_async(img);
+                });
+        }
+    }
+
+    fn spawn_precreate(&self, container_id: u64) {
+        let weak = Arc::downgrade(&self.inner);
+        let _ = std::thread::Builder::new()
+            .name("layerfs-apfs-precreate".into())
+            .spawn(move || {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                if inner.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let plan = {
+                    let Ok(mut containers) = inner.containers.lock() else {
+                        return;
+                    };
+                    let Some(c) = containers.iter_mut().find(|c| c.id == container_id) else {
+                        return;
+                    };
+                    if c.retiring || c.next_slice > MAX_CONTAINER_SLICES {
+                        c.precreating = false;
+                        return;
+                    }
+                    let slice = c.next_slice;
+                    c.next_slice += 1;
+                    (c.container_dev.clone(), slice)
+                };
+                let created = add_apfs_slice(&plan.0, plan.1, inner.helper_wait);
+                let mut to_eject = None;
+                if let Ok(mut containers) = inner.containers.lock() {
+                    if let Some(pos) = containers.iter().position(|c| c.id == container_id) {
+                        let c = &mut containers[pos];
+                        c.precreating = false;
+                        if inner.closed.load(Ordering::Acquire) {
+                            let removed = containers.remove(pos);
+                            to_eject = Some((removed.whole_dev, removed.image_path));
+                        } else {
+                            match created {
+                                Ok(vol) if !c.retiring => c.ready_vols.push((vol, false)),
+                                _ => {
+                                    if c.retiring && c.active == 0 {
+                                        let removed = containers.remove(pos);
+                                        to_eject = Some((removed.whole_dev, removed.image_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((whole, img)) = to_eject {
+                    eject_best_effort(&whole);
+                    let _ = fs::remove_file(&img);
+                }
+            });
+    }
+}
+
+impl Drop for ApfsPool {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.term_hook.lock() {
+            if let Some(id) = slot.take() {
+                layerfs_os::process::unregister_term_cleanup(id);
+            }
+        }
+        self.inner.shutdown_all();
+    }
+}
+
+fn container_dev_from_vol(vol_dev: &str) -> Option<String> {
+    let rest = vol_dev.strip_prefix("/dev/disk")?;
+    let (disk_num, slice_num) = rest.split_once('s')?;
+    if disk_num.is_empty()
+        || !disk_num.bytes().all(|b| b.is_ascii_digit())
+        || slice_num.is_empty()
+        || !slice_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("/dev/disk{disk_num}"))
+}
+
+fn add_apfs_slice(container_dev: &str, slice: u32, wait: Duration) -> Result<String, String> {
+    let label = format!("LayerFS-{slice}");
+    run_checked_pub(NEWFS_APFS, &["-A", "-e", "-v", &label, container_dev], wait)?;
+    let vol_dev = format!("{container_dev}s{slice}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !Path::new(&vol_dev).exists() {
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for APFS volume {vol_dev}"));
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    Ok(vol_dev)
+}
+
+fn eject_best_effort(dev_node: &str) {
+    if layerfs_os::process::eject_disk(dev_node).is_err() {
+        let _ = std::process::Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force", dev_node])
+            .env("LC_ALL", "C")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}

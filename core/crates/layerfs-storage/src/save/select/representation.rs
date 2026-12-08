@@ -24,6 +24,7 @@ impl State<'_> {
         &mut self,
         object: &FinalizedObject,
         base: Option<ObjectId>,
+        mut precomputed_full: Option<(StorageResult<EncodedRecord>, SaveProfile)>,
     ) -> StorageResult<()> {
         for reference in object.references() {
             if !self.packer.pending(*reference)
@@ -66,13 +67,19 @@ impl State<'_> {
             if proposed
                 .is_some_and(|id| self.packer.pending(id) || self.packer.location(id).is_some())
             {
-                let record = prepare_full(
-                    object.canonical(),
-                    object.role(),
-                    &self.storage.capacities(),
-                    &mut self.compression,
-                    &mut self.profile,
-                )?;
+                let record = match precomputed_full.take() {
+                    Some((res, profile)) => {
+                        self.profile.accumulate(profile);
+                        res?
+                    }
+                    None => prepare_full(
+                        object.canonical(),
+                        object.role(),
+                        &self.storage.capacities(),
+                        &mut self.compression,
+                        &mut self.profile,
+                    )?,
+                };
                 if prefix_cannot_win(record.lane, record.record.len())
                     || self.declared_acquired(object.role(), &advisory[..declared])?
                 {
@@ -121,6 +128,12 @@ impl State<'_> {
         {
             self.flush_signatures()?;
             self.register_ready(false)?;
+        }
+        if full.is_none() {
+            if let Some((res, profile)) = precomputed_full.take() {
+                self.profile.accumulate(profile);
+                full = Some(res?);
+            }
         }
         let view = WaveSource {
             fetch: &self.storage.source,

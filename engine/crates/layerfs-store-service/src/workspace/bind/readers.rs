@@ -258,6 +258,32 @@ impl ReadSet {
             }
         }
     }
+    /// Opens an ephemeral independent read-only Store reader for local SQLite
+    /// parallel bulk reads. Returns `Ok(None)` for shared (PostgreSQL) Stores.
+    pub(crate) fn open_aux(&self) -> StorageResult<Option<StoreReader>> {
+        if self.shared {
+            return Ok(None);
+        }
+        let index = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| StorageError::Integrity("reader set poisoned"))?;
+            if state.stopping {
+                return Err(StorageError::Aborted);
+            }
+            let index = state.next;
+            state.next = index
+                .checked_add(1)
+                .ok_or(StorageError::Integrity("reader identity exhausted"))?;
+            index
+        };
+        let reader = (self.factory)(index)?;
+        if reader.storage.policy() != self.policy {
+            return Err(StorageError::Integrity("aux reader policy"));
+        }
+        Ok(Some(reader))
+    }
     pub fn admit(&self) -> Result<(), ReadAdmissionError> {
         let state = self
             .state

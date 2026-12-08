@@ -1,6 +1,6 @@
 //! Compact manifest mapping materialized APFSX paths to LayerFS serials and
 //! stat fingerprints for fast incremental diffing.
-use layerfs_os::process::{BulkEntry, BulkEntryKind};
+use layerfs_os::process::{BulkEntryKind, BulkEntryRef};
 use std::{
     collections::BTreeMap,
     fs::{self, Metadata},
@@ -76,9 +76,9 @@ impl ManifestEntry {
         }
     }
 
-    pub(crate) fn from_bulk(
+    pub(crate) fn from_bulk_ref(
         serial: u64,
-        entry: &BulkEntry,
+        entry: BulkEntryRef<'_>,
         link_target: Option<Vec<u8>>,
     ) -> Option<Self> {
         let kind = match entry.kind {
@@ -107,6 +107,32 @@ impl ManifestEntry {
             apfs_ino: entry.ino,
             link_target,
         })
+    }
+
+    /// Zero-allocation comparison against a borrowed `BulkEntryRef` (for non-symlinks).
+    pub(crate) fn matches_bulk_ref(&self, entry: BulkEntryRef<'_>) -> bool {
+        let kind = match entry.kind {
+            BulkEntryKind::File => EntryKind::File,
+            BulkEntryKind::Dir => EntryKind::Dir,
+            BulkEntryKind::Symlink => EntryKind::Symlink,
+            BulkEntryKind::Other => return false,
+        };
+        let mode_mask = match kind {
+            EntryKind::Dir => 0o1777,
+            EntryKind::File | EntryKind::Symlink => 0o777,
+        };
+        if self.kind != kind || self.apfs_ino != entry.ino || self.mode != (entry.mode & mode_mask)
+        {
+            return false;
+        }
+        if kind == EntryKind::Dir {
+            return true;
+        }
+        self.size == entry.size
+            && self.mtime_sec == entry.mtime_sec
+            && self.mtime_nsec == entry.mtime_nsec
+            && self.ctime_sec == entry.ctime_sec
+            && self.ctime_nsec == entry.ctime_nsec
     }
 
     /// True when the on-disk stat matches this manifest fingerprint.

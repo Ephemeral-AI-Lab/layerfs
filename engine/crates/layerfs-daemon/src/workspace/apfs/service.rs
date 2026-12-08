@@ -5,6 +5,7 @@ use super::{
     lazy_http::LazyHttpServer,
     manifest::Manifest,
     materialize::{join_rel, materialize_root},
+    pool::PooledLease,
     serving::ApfsExport,
     synth::{synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
 };
@@ -91,101 +92,185 @@ impl Service {
         let root_serial = base.root().root_inode().serial();
         let root_id = base.identity().0;
 
-        let cached = cache.cached_base_paths(root_id);
-        let (ws_img, src_for_attach, lazy_server, prebuilt_manifest, is_warm) =
-            if let Some((base_img, man_path)) = cached {
-                let ext = if base_img.extension().and_then(|e| e.to_str()) == Some("asif") {
-                    "asif"
-                } else {
-                    "raw"
-                };
-                let ws_img = cache.workspace_image_path(token.namespace, ext);
-                (ws_img, Some((base_img, Some(man_path))), None, None, true)
+        enum AttachSource {
+            Parked {
+                dev_node: String,
+                vol_dev: String,
+                ws_img: PathBuf,
+                manifest: Manifest,
+            },
+            PooledEmpty,
+            CloneLocal {
+                ws_img: PathBuf,
+                src_img: PathBuf,
+                man_path: Option<PathBuf>,
+                is_warm: bool,
+            },
+            ExistingLocal {
+                ws_img: PathBuf,
+                manifest: Manifest,
+            },
+            LazyHttp {
+                ws_shadow: PathBuf,
+                server: LazyHttpServer,
+                manifest: Manifest,
+            },
+        }
+
+        let source = if let Some(parked) = cache.pool().take_parked(root_id) {
+            AttachSource::Parked {
+                dev_node: parked.dev_node,
+                vol_dev: parked.vol_dev,
+                ws_img: parked.image_path,
+                manifest: parked.manifest,
+            }
+        } else if is_tiny_flat_root(&base, root_serial, operation.ports()) {
+            AttachSource::PooledEmpty
+        } else if let Some((base_img, man_path)) = cache.cached_base_paths(root_id) {
+            let ext = if base_img.extension().and_then(|e| e.to_str()) == Some("asif") {
+                "asif"
             } else {
-                // Cold cache miss: distinguish empty root (fast ASIF template),
-                // synthetic local `.raw` (<= 64 MiB), synthetic lazy HTTP+Shadow
-                // (> 64 MiB, zero eager file materialization), and fallback.
-                let is_empty_root = base
-                    .list_after_bytes(root_serial, None, 1, 4096)
-                    .map(|p| p.entries.is_empty())
-                    .unwrap_or(false);
-                if is_empty_root {
-                    let (tpl_img, ext) = cache.ensure_asif_template().map_err(|detail| {
-                        Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
-                    })?;
-                    let ws_img = cache.workspace_image_path(token.namespace, ext);
-                    (ws_img, Some((tpl_img, None)), None, None, false)
-                } else {
-                    let synth_try = cache.load_template().and_then(|(tpl_path, tpl)| {
-                        synthesize_root(&tpl, &base, operation.ports(), LOCAL_SYNTH_MAX_BYTES)
-                            .map(|out| (tpl_path, out))
-                    });
-                    match synth_try {
-                        Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
-                            if img.prefers_local_raw() {
-                                let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                img.write_local_raw(&tpl_path, &ws_img, operation.ports())
-                                    .map_err(|detail| {
-                                        let _ = fs::remove_file(&ws_img);
-                                        Stop::Unattached(kernel_failure(
-                                            ControlCode::Failed,
-                                            "attach:apfs",
-                                            detail,
-                                        ))
-                                    })?;
-                                (ws_img, None, None, Some(img.manifest), false)
-                            } else {
-                                let ws_shadow =
-                                    cache.workspace_image_path(token.namespace, "shadow");
-                                let server =
-                                    LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
-                                        .map_err(|detail| {
-                                            Stop::Unattached(kernel_failure(
-                                                ControlCode::Failed,
-                                                "attach:apfs",
-                                                detail,
-                                            ))
-                                        })?;
-                                (ws_shadow, None, Some(server), Some(img.manifest), false)
-                            }
-                        }
-                        Ok((_, SynthOutcome::Fallback)) | Err(_) => {
-                            let tpl_raw = cache.ensure_template().map_err(|detail| {
+                "raw"
+            };
+            let ws_img = cache.workspace_image_path(token.namespace, ext);
+            AttachSource::CloneLocal {
+                ws_img,
+                src_img: base_img,
+                man_path: Some(man_path),
+                is_warm: true,
+            }
+        } else {
+            // Cold cache miss: synthetic local `.raw` (<= cutoff), synthetic lazy
+            // HTTP+Shadow (> cutoff, zero eager file materialization), or fallback.
+            let synth_try = cache.load_template().and_then(|(tpl_path, tpl)| {
+                synthesize_root(&tpl, &base, operation.ports(), LOCAL_SYNTH_MAX_BYTES)
+                    .map(|out| (tpl_path, out))
+            });
+            match synth_try {
+                Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
+                    if img.prefers_local_raw() {
+                        let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                        img.write_local_raw(&tpl_path, &ws_img, workspace, operation.ports())
+                            .map_err(|detail| {
+                                let _ = fs::remove_file(&ws_img);
                                 Stop::Unattached(kernel_failure(
                                     ControlCode::Failed,
                                     "attach:apfs",
                                     detail,
                                 ))
                             })?;
-                            let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                            (ws_img, Some((tpl_raw, None)), None, None, false)
+                        AttachSource::ExistingLocal {
+                            ws_img,
+                            manifest: img.manifest,
+                        }
+                    } else {
+                        let ws_shadow = cache.workspace_image_path(token.namespace, "shadow");
+                        let server =
+                            LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
+                                .map_err(|detail| {
+                                    Stop::Unattached(kernel_failure(
+                                        ControlCode::Failed,
+                                        "attach:apfs",
+                                        detail,
+                                    ))
+                                })?;
+                        AttachSource::LazyHttp {
+                            ws_shadow,
+                            server,
+                            manifest: img.manifest,
                         }
                     }
                 }
+                Ok((_, SynthOutcome::Fallback)) | Err(_) => {
+                    let tpl_raw = cache.ensure_template().map_err(|detail| {
+                        Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
+                    })?;
+                    let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                    AttachSource::CloneLocal {
+                        ws_img,
+                        src_img: tpl_raw,
+                        man_path: None,
+                        is_warm: false,
+                    }
+                }
+            }
+        };
+
+        let is_parked = matches!(source, AttachSource::Parked { .. });
+        let (mut ws_img, warm_man_path, mut prebuilt_manifest, mut lazy_server, is_warm) =
+            match &source {
+                AttachSource::Parked { ws_img, .. } => (ws_img.clone(), None, None, None, true),
+                AttachSource::PooledEmpty => (PathBuf::new(), None, None, None, false),
+                AttachSource::CloneLocal {
+                    ws_img,
+                    man_path,
+                    is_warm,
+                    ..
+                } => (ws_img.clone(), man_path.clone(), None, None, *is_warm),
+                AttachSource::ExistingLocal { ws_img, .. } => {
+                    (ws_img.clone(), None, None, None, false)
+                }
+                AttachSource::LazyHttp { ws_shadow, .. } => {
+                    (ws_shadow.clone(), None, None, None, false)
+                }
             };
+        let mut source_opt = Some(source);
+        let attach_plan = match source_opt.take().expect("source") {
+            AttachSource::Parked {
+                dev_node,
+                vol_dev,
+                ws_img: p_img,
+                manifest,
+            } => {
+                ws_img = p_img;
+                prebuilt_manifest = Some(manifest);
+                Err((dev_node, vol_dev, None::<PooledLease>))
+            }
+            AttachSource::PooledEmpty => Ok((None, None, true)),
+            AttachSource::CloneLocal { src_img, .. } => Ok((Some(src_img), None, false)),
+            AttachSource::ExistingLocal { manifest, .. } => {
+                prebuilt_manifest = Some(manifest);
+                Ok((None, None, false))
+            }
+            AttachSource::LazyHttp {
+                server, manifest, ..
+            } => {
+                let url = server.url();
+                lazy_server = Some(server);
+                prebuilt_manifest = Some(manifest);
+                Ok((None, Some(url), false))
+            }
+        };
 
-        let lazy_url = lazy_server.as_ref().map(LazyHttpServer::url);
-        let warm_man_path = src_for_attach.as_ref().and_then(|(_, mp)| mp.clone());
-        let clone_src_path = src_for_attach.as_ref().map(|(src, _)| src.clone());
-
-        // Overlap in-process `DiskImages2` attach with Manifest load, serial
-        // preparation, mount dir creation, and overlay `kernel_mount`.
+        // Overlap in-process `DiskImages2` attach (or pool lease) with Manifest
+        // load, serial preparation, mount dir creation, and overlay `kernel_mount`.
         let (attach_res, prep_res) = std::thread::scope(|scope| {
             let cache_ref = cache.as_ref();
             let ws_ref = &ws_img;
-            let clone_ref = clone_src_path.as_deref();
-            let url_ref = lazy_url.as_deref();
-            let attach_handle = std::thread::Builder::new()
-                .name("layerfs-apfs-attach".into())
-                .spawn_scoped(scope, move || {
-                    if let Some(url) = url_ref {
-                        cache_ref.attach_lazy_http(url, ws_ref)
-                    } else if let Some(src) = clone_ref {
-                        cache_ref.attach_local(src, ws_ref)
-                    } else {
-                        cache_ref.attach_existing(ws_ref)
-                    }
-                });
+            let attach_handle = match attach_plan {
+                Err(ready) => Ok(EitherAttach::Immediate(ready)),
+                Ok((clone_src, lazy_url, use_pool)) => std::thread::Builder::new()
+                    .name("layerfs-apfs-attach".into())
+                    .spawn_scoped(
+                        scope,
+                        move || -> Result<(String, String, Option<PooledLease>), String> {
+                            if use_pool {
+                                let lease = cache_ref.pool().acquire_empty(cache_ref)?;
+                                Ok((lease.dev_node.clone(), lease.vol_dev.clone(), Some(lease)))
+                            } else if let Some(url) = lazy_url.as_deref() {
+                                let (d, v) = cache_ref.attach_lazy_http(url, ws_ref)?;
+                                Ok((d, v, None))
+                            } else if let Some(src) = clone_src.as_deref() {
+                                let (d, v) = cache_ref.attach_local(src, ws_ref)?;
+                                Ok((d, v, None))
+                            } else {
+                                let (d, v) = cache_ref.attach_existing(ws_ref)?;
+                                Ok((d, v, None))
+                            }
+                        },
+                    )
+                    .map(EitherAttach::Spawned),
+            };
 
             let prep = (|| -> Result<(Option<Manifest>, layerfs_overlay::KernelMount), Stop> {
                 let cached_manifest = match warm_man_path.as_deref() {
@@ -231,7 +316,8 @@ impl Service {
             })();
 
             let attach_out = match attach_handle {
-                Ok(h) => h
+                Ok(EitherAttach::Immediate(ready)) => Ok(ready),
+                Ok(EitherAttach::Spawned(h)) => h
                     .join()
                     .unwrap_or_else(|_| Err("apfs attach thread panicked".to_owned())),
                 Err(e) => Err(format!("spawn apfs attach thread: {e}")),
@@ -242,24 +328,32 @@ impl Service {
         let (cached_manifest, mount) = match prep_res {
             Ok(pair) => pair,
             Err(stop) => {
-                if let Ok((dev, _)) = attach_res {
-                    let _ = cache.eject_device(&dev, true);
+                if let Ok((dev, _, pooled)) = attach_res {
+                    if let Some(lease) = pooled {
+                        cache.pool().release_empty(lease, true, cache);
+                    } else {
+                        let _ = cache.eject_device(&dev, true);
+                    }
                 }
                 if let Some(ref srv) = lazy_server {
                     srv.stop();
                 }
-                let _ = fs::remove_file(&ws_img);
+                if !ws_img.as_os_str().is_empty() {
+                    let _ = fs::remove_file(&ws_img);
+                }
                 return Err(stop);
             }
         };
 
-        let (dev_node, vol_dev) = match attach_res {
-            Ok(pair) => pair,
+        let (dev_node, vol_dev, pooled_lease) = match attach_res {
+            Ok(triple) => triple,
             Err(detail) => {
                 if let Some(ref srv) = lazy_server {
                     srv.stop();
                 }
-                let _ = fs::remove_file(&ws_img);
+                if !ws_img.as_os_str().is_empty() {
+                    let _ = fs::remove_file(&ws_img);
+                }
                 remove(&directory);
                 return Err(self.unwind_export(
                     workspace,
@@ -269,14 +363,22 @@ impl Service {
                 ));
             }
         };
+        if let Some(ref lease) = pooled_lease {
+            ws_img = lease.image_path.clone();
+        }
 
         let known_manifest = prebuilt_manifest.or(cached_manifest);
-        if let Err(detail) = cache.mount_volume(&vol_dev, &directory) {
-            let _ = cache.eject_device(&dev_node, true);
+        let clear_union = !is_parked && !pooled_lease.as_ref().is_some_and(|l| l.reused);
+        if let Err(detail) = cache.mount_volume(&vol_dev, &directory, clear_union) {
+            if let Some(lease) = pooled_lease {
+                cache.pool().release_empty(lease, true, cache);
+            } else {
+                let _ = cache.eject_device(&dev_node, true);
+                let _ = fs::remove_file(&ws_img);
+            }
             if let Some(ref srv) = lazy_server {
                 srv.stop();
             }
-            let _ = fs::remove_file(&ws_img);
             remove(&directory);
             return Err(self.unwind_export(
                 workspace,
@@ -291,11 +393,16 @@ impl Service {
             None => match materialize_root(&base, operation.ports(), &directory) {
                 Ok(m) => m,
                 Err(detail) => {
-                    let _ = cache.detach_image(&directory, &dev_node, true);
+                    if let Some(lease) = pooled_lease {
+                        let _ = cache.unmount_only(&directory, true);
+                        cache.pool().release_empty(lease, false, cache);
+                    } else {
+                        let _ = cache.detach_image(&directory, &dev_node, true);
+                        let _ = fs::remove_file(&ws_img);
+                    }
                     if let Some(ref srv) = lazy_server {
                         srv.stop();
                     }
-                    let _ = fs::remove_file(&ws_img);
                     remove(&directory);
                     return Err(self.unwind_export(
                         workspace,
@@ -311,11 +418,16 @@ impl Service {
         let had_whiteouts = match self.apply_bind_whiteouts(workspace, &directory, &mut manifest) {
             Ok(had) => had,
             Err(detail) => {
-                let _ = cache.detach_image(&directory, &dev_node, true);
+                if let Some(lease) = pooled_lease {
+                    let _ = cache.unmount_only(&directory, true);
+                    cache.pool().release_empty(lease, false, cache);
+                } else {
+                    let _ = cache.detach_image(&directory, &dev_node, true);
+                    let _ = fs::remove_file(&ws_img);
+                }
                 if let Some(ref srv) = lazy_server {
                     srv.stop();
                 }
-                let _ = fs::remove_file(&ws_img);
                 remove(&directory);
                 return Err(self.unwind_export(
                     workspace,
@@ -326,7 +438,8 @@ impl Service {
             }
         };
 
-        let promote_on_clean = if !is_warm && !had_whiteouts && lazy_server.is_none() {
+        let allow_park = !had_whiteouts && lazy_server.is_none() && pooled_lease.is_none();
+        let promote_on_clean = if !is_warm && allow_park {
             Some(root_id)
         } else {
             None
@@ -334,10 +447,13 @@ impl Service {
 
         let apfs = Arc::new(ApfsExport::new(
             dev_node,
+            vol_dev,
             directory,
             ws_img,
             cache.clone(),
             lazy_server,
+            pooled_lease,
+            allow_park,
             root_id,
             manifest,
             promote_on_clean,
@@ -458,13 +574,14 @@ impl Service {
         workspace: Arc<BoundWorkspace>,
         mut export_guard: ExportGuard<'_>,
         prior: Activity,
+        discard: bool,
     ) -> Result<Success, Failure> {
         let apfs = match &export_guard.exported().backend {
             ExportBackend::Apfs(apfs) => apfs.clone(),
             ExportBackend::Nfs(_) => unreachable!("unmount_apfs called on nfs"),
         };
-        let promote = apfs.prepare_promote_before_detach();
-        match apfs.detach(false) {
+        let plan = apfs.prepare_detach_plan(discard);
+        match apfs.detach(false, plan.park_root.is_some()) {
             DetachOutcome::Detached => {}
             DetachOutcome::Busy(detail) => {
                 let exported = export_guard.disarm();
@@ -497,7 +614,7 @@ impl Service {
         }
         let exported = export_guard.disarm();
         let adopted = exported.adopted;
-        apfs.finish_after_detach(promote, adopted);
+        apfs.finish_after_detach(Some(plan), adopted);
         self.teardown_apfs_control(token, &workspace, exported, None)?;
         self.close(token, &workspace, None, None, true)
     }
@@ -513,7 +630,7 @@ impl Service {
             ExportBackend::Apfs(apfs) => apfs.clone(),
             ExportBackend::Nfs(_) => unreachable!("force_apfs called on nfs"),
         };
-        match apfs.detach(true) {
+        match apfs.detach(true, false) {
             DetachOutcome::Detached => {}
             other => {
                 let gone = export_guard.exported().tracked
@@ -626,6 +743,59 @@ impl Service {
         }
         Ok(work)
     }
+}
+
+type AttachedTarget = (String, String, Option<PooledLease>);
+
+enum EitherAttach<'scope> {
+    Immediate(AttachedTarget),
+    Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
+}
+
+/// True when `base` has 0..=16 flat root entries (no subdirectories) and total
+/// regular-file bytes <= 1 MiB, making the 16 KiB ASIF multi-volume pool both
+/// instant to materialize (~0.3 ms) and 2.3x faster than native APFS for writes.
+fn is_tiny_flat_root(
+    base: &layerfs_vfs::BaseView,
+    root_serial: u64,
+    ports: &crate::store::StorePorts,
+) -> bool {
+    let Ok(page) = base.list_after_bytes(root_serial, None, 17, 4096) else {
+        return false;
+    };
+    if page.entries.is_empty() {
+        return true;
+    }
+    if page.entries.len() > 16 || page.continuation.is_some() {
+        return false;
+    }
+    let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
+    let Ok(inodes) = base.values(&serials) else {
+        return false;
+    };
+    let mut file_roots = Vec::new();
+    for entry in inodes {
+        let Some(inode) = entry else {
+            return false;
+        };
+        match inode.kind {
+            layerfs_content::inode_leaf::InodeKind::Directory => return false,
+            layerfs_content::inode_leaf::InodeKind::RegularFile => {
+                file_roots.push(inode.content_root);
+            }
+            layerfs_content::inode_leaf::InodeKind::Symlink => {}
+        }
+    }
+    if file_roots.is_empty() {
+        return true;
+    }
+    let Ok(lengths) = ports.file_lengths(&file_roots) else {
+        return false;
+    };
+    let total: u64 = lengths
+        .into_iter()
+        .fold(0u64, |acc, n| acc.saturating_add(n));
+    total <= 1024 * 1024
 }
 
 fn join_rel_path(root: &Path, rel: &[u8]) -> PathBuf {

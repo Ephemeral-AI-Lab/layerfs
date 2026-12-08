@@ -288,6 +288,10 @@ impl Service {
         for workspace in workspaces {
             let _ = workspace.close();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(export) = &self.export {
+            export.shutdown_apfs();
+        }
         // Their last producer handle returns its kept ordinals (#768).
         self.store.release_producer();
     }

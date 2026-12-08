@@ -469,6 +469,14 @@ impl Store {
     pub fn close_reader(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
         self.readers.close(workspace)
     }
+    /// Opens an ephemeral independent read-only Store reader for local SQLite
+    /// parallel bulk reads (`None` on shared/networked PostgreSQL Stores).
+    pub fn open_aux_reader(&self) -> StorageResult<Option<super::AuxStoreReader>> {
+        self.readers
+            .open_aux()?
+            .map(super::AuxStoreReader::new)
+            .transpose()
+    }
     pub(crate) fn reader(
         &self,
         workspace: Option<WorkspaceId>,

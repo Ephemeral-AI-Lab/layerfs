@@ -686,3 +686,271 @@ fn g1_parallel_scan_error_restores_all_restricted_dir_modes_and_mtimes() {
         fs::set_permissions(root.join(rel), Permissions::from_mode(0o755)).unwrap();
     }
 }
+
+#[test]
+fn r6_scan_diff_clean_delta_and_removals_commit_roundtrip() {
+    let fixture = installed::Fixture::built("apfs-r6-delta", |src| {
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        fs::write(src.join("seed.txt"), b"seed\n").unwrap();
+        fs::write(src.join("a/b/keep.txt"), b"keep\n").unwrap();
+        4
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let bound = opened
+        .store
+        .bind(
+            owner.client(),
+            BindRequest {
+                branch: fixture.branch,
+                workspace: WorkspaceId::from_authority([75; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+
+    let work_dir = fixture.directory.join("work");
+    let scratch = fixture.directory.join("scratch");
+    fs::create_dir_all(work_dir.join("a/b")).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(work_dir.join("seed.txt"), b"seed\n").unwrap();
+    fs::write(work_dir.join("a/b/keep.txt"), b"keep\n").unwrap();
+
+    let op = bound.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let live0 = scan_live(&work_dir).unwrap();
+    let mut manifest = manifest_from_live(base.root().root_inode().serial(), &live0, &base);
+    drop(op);
+
+    // 1. Clean path
+    assert!(is_clean_against_manifest(&work_dir, &manifest).unwrap());
+    assert!(diff_live(&work_dir, &manifest).unwrap().paths.is_empty());
+    assert!(matches!(
+        plan_direct_commit(&work_dir, &manifest, &bound).unwrap(),
+        DirectPlan::Unchanged
+    ));
+
+    // 2. Delta path (modify existing + add nested dir, file, symlink, hardlink)
+    fs::write(work_dir.join("seed.txt"), b"seed-v2\n").unwrap();
+    fs::create_dir_all(work_dir.join("added/sub")).unwrap();
+    fs::write(work_dir.join("added/sub/new.txt"), b"hello-r6\n").unwrap();
+    fs::hard_link(
+        work_dir.join("added/sub/new.txt"),
+        work_dir.join("added/sub/link.txt"),
+    )
+    .unwrap();
+    symlink("../b/keep.txt", work_dir.join("added/sym")).unwrap();
+
+    assert!(!is_clean_against_manifest(&work_dir, &manifest).unwrap());
+    let delta_diff = diff_live(&work_dir, &manifest).unwrap();
+    let got: Vec<(&str, &str)> = delta_diff
+        .paths
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind))
+        .collect();
+    assert!(got.contains(&("/seed.txt", "Modified")), "got={got:?}");
+    assert!(got.contains(&("/added", "Added")), "got={got:?}");
+    assert!(
+        got.contains(&("/added/sub/new.txt", "Added")),
+        "got={got:?}"
+    );
+    assert!(
+        got.contains(&("/added/sub/link.txt", "Added")),
+        "got={got:?}"
+    );
+    assert!(got.contains(&("/added/sym", "Added")), "got={got:?}");
+
+    let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan on delta");
+    };
+    let next_manifest = plan.next_manifest.clone();
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("r6-delta".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+        )
+        .unwrap();
+    manifest = next_manifest;
+    assert!(is_clean_against_manifest(&work_dir, &manifest).unwrap());
+
+    // 3. Removal path (exercises HasRemovals fallback)
+    fs::remove_file(work_dir.join("a/b/keep.txt")).unwrap();
+    let rem_diff = diff_live(&work_dir, &manifest).unwrap();
+    assert_eq!(rem_diff.paths.len(), 1);
+    assert_eq!(rem_diff.paths[0].path, "/a/b/keep.txt");
+    assert_eq!(rem_diff.paths[0].kind, "Removed");
+
+    let DirectPlan::Changed(plan2) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan on removal");
+    };
+    let next_manifest2 = plan2.next_manifest.clone();
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("r6-remove".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan2, ctx, consumer),
+        )
+        .unwrap();
+    assert!(is_clean_against_manifest(&work_dir, &next_manifest2).unwrap());
+
+    // 4. Verify AuxStoreReader reads committed content independently
+    let aux = bound.open_aux_reader().unwrap().expect("sqlite aux reader");
+    let op = bound.operation().unwrap();
+    let base2 = op.workspace().base().unwrap();
+    let root2 = base2.root().root_inode().serial();
+    let s1 = lookup_serial(&base2, root2, b"added/sub/new.txt").unwrap();
+    let s2 = lookup_serial(&base2, root2, b"added/sub/link.txt").unwrap();
+    assert_eq!(s1, s2, "hardlinks must share one serial");
+    assert!(lookup_serial(&base2, root2, b"a/b/keep.txt").is_none());
+    let inode = base2.inode(s1).unwrap().value;
+    let mut out = Vec::new();
+    Timing::disabled("apfs.r6.aux", |scope| {
+        read_all(&aux, inode.content_root, &mut out, scope.child("file"))
+    })
+    .0
+    .unwrap();
+    assert_eq!(out, b"hello-r6\n");
+
+    drop(op);
+    drop(aux);
+    bound.close().unwrap();
+    owner.stop().unwrap();
+    drop(opened);
+}
+
+#[test]
+fn r6_parallel_small_file_wave_commit_preserves_bytes_and_0200_mode() {
+    let fixture = installed::Fixture::built("apfs-r6-wave", |src| {
+        fs::write(src.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let bound = opened
+        .store
+        .bind(
+            owner.client(),
+            BindRequest {
+                branch: fixture.branch,
+                workspace: WorkspaceId::from_authority([76; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+
+    let work_dir = fixture.directory.join("work");
+    let scratch = fixture.directory.join("scratch");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    fs::write(work_dir.join("seed.txt"), b"seed\n").unwrap();
+
+    let op = bound.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let live0 = scan_live(&work_dir).unwrap();
+    let manifest = manifest_from_live(base.root().root_inode().serial(), &live0, &base);
+    drop(op);
+
+    for i in 0..32u32 {
+        let p = work_dir.join(format!("f_{i:02}.txt"));
+        fs::write(
+            &p,
+            format!("payload-{i:02}-{}", "x".repeat(i as usize * 17)),
+        )
+        .unwrap();
+        if i == 7 {
+            fs::set_permissions(&p, Permissions::from_mode(0o200)).unwrap();
+        }
+    }
+
+    let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan for 32 small files");
+    };
+    let mut next_manifest = plan.next_manifest.clone();
+    let temp_dirs = plan.temp_dirs.clone();
+    let toggled = plan.toggled_files.clone();
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("r6-wave".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+        )
+        .unwrap();
+    refresh_toggled_entries(&work_dir, &temp_dirs, &toggled, &mut next_manifest);
+    assert!(is_clean_against_manifest(&work_dir, &next_manifest).unwrap());
+
+    let meta7 = fs::symlink_metadata(work_dir.join("f_07.txt")).unwrap();
+    assert_eq!(meta7.mode() & 0o777, 0o200, "0200 file mode must restore");
+    let _ = fs::set_permissions(work_dir.join("f_07.txt"), Permissions::from_mode(0o644));
+
+    let op = bound.operation().unwrap();
+    let base2 = op.workspace().base().unwrap();
+    let root2 = base2.root().root_inode().serial();
+    for i in 0..32u32 {
+        let name = format!("f_{i:02}.txt");
+        let serial = lookup_serial(&base2, root2, name.as_bytes()).unwrap();
+        let inode = base2.inode(serial).unwrap().value;
+        let mut out = Vec::new();
+        Timing::disabled("apfs.r6.wave", |scope| {
+            read_all(
+                op.ports(),
+                inode.content_root,
+                &mut out,
+                scope.child("file"),
+            )
+        })
+        .0
+        .unwrap();
+        let expected = format!("payload-{i:02}-{}", "x".repeat(i as usize * 17));
+        assert_eq!(out, expected.as_bytes(), "mismatch for {name}");
+    }
+
+    drop(op);
+    bound.close().unwrap();
+    owner.stop().unwrap();
+    drop(opened);
+}

@@ -134,6 +134,13 @@ impl BoundWorkspace {
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
     }
+    /// Opens an ephemeral independent read-only Store reader for parallel local
+    /// reads (`None` on shared/networked PostgreSQL Stores).
+    pub fn open_aux_reader(
+        &self,
+    ) -> layerfs_storage::StorageResult<Option<crate::store::AuxStoreReader>> {
+        self.store.open_aux_reader()
+    }
     /// One lookup in published history on this Workspace's own reader, the
     /// one its bind read the snapshot on, so the mount opens no other
     /// session (#768). It sees what is published when it runs.

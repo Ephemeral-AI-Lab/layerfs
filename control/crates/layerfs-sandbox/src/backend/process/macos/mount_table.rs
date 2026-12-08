@@ -224,7 +224,10 @@ pub(crate) fn eject_images_under(directory: &Path) {
         let mut matched = false;
         let mut whole: Option<String> = None;
         for line in block.lines() {
-            if let Some(rest) = line.strip_prefix("image-path") {
+            if let Some(rest) = line
+                .strip_prefix("image-path")
+                .or_else(|| line.strip_prefix("shadow-path"))
+            {
                 if let Some((_, val)) = rest.split_once(':') {
                     let p = Path::new(val.trim());
                     if prefixes.iter().any(|pre| p.starts_with(pre)) {

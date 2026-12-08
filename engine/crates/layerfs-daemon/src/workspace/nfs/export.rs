@@ -185,6 +185,13 @@ impl ExportServing {
         }
         out
     }
+    /// Ejects any pooled APFSX containers or parked clean volumes before daemon exit.
+    #[cfg(target_os = "macos")]
+    pub(in crate::workspace) fn shutdown_apfs(&self) {
+        if let Some(apfs) = self.config.apfs.as_ref() {
+            apfs.pool().shutdown();
+        }
+    }
 }
 pub(super) fn backend_work(backend: &ExportBackend) -> MountWork {
     match backend {
@@ -674,11 +681,14 @@ impl Service {
         workspace: Arc<BoundWorkspace>,
         mut export_guard: ExportGuard<'_>,
         prior: Activity,
+        discard: bool,
     ) -> Result<Success, Failure> {
         #[cfg(target_os = "macos")]
         if matches!(export_guard.exported().backend, ExportBackend::Apfs(_)) {
-            return self.unmount_apfs(token, workspace, export_guard, prior);
+            return self.unmount_apfs(token, workspace, export_guard, prior, discard);
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = discard;
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
         match ran {
             Ran::Done => {}

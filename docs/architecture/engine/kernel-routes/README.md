@@ -65,59 +65,88 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 `LAYERFS_NFS_*` helper override is configured:
 
 - **In-process DiskImages2 attach & `union -> update` mount (`image.rs`,
-  `layerfs-os/process/darwin.rs`):** Virtual disk images attach in-process via
-  `DiskImages2.framework` (`DIAttachParams`, `autoMount = NO`, zero `hdiutil`
-  subprocess) and resolve their synthesized `AppleAPFSVolume` BSD node through
-  IOKit (`~1–3 ms`), backed by macOS `diskimagesiod` shared-memory direct I/O
-  instead of legacy `CRawDiskImage` (`diskimages-helper`). Each Workspace mounts
-  at the selected mount point (default or explicit `--path`) with
+  `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images attach
+  in-process via `DiskImages2.framework` (`DIAttachParams`, `autoMount = NO`,
+  `setOnDiskCache:NO` and `setBlockSize:4096` for loopback HTTP targets, zero
+  `hdiutil` subprocess) and resolve their synthesized `AppleAPFSVolume` BSD
+  node through IOKit (`200 µs` initial polling, `~1–3 ms`), backed by macOS
+  `diskimagesiod` shared-memory direct I/O instead of legacy `CRawDiskImage`
+  (`diskimages-helper`). Each Workspace mounts at the selected mount point
+  (default or explicit `--path`) with
   `mount_apfs -o nobrowse,noatime,noowners,union` (when the directory is
-  verified empty, causing `fseventsd` to skip the volume permanently with zero
+  verified empty, causing `fseventsd` to skip the volume with zero
   `.fseventsd` pollution), immediately followed by
-  `mount_apfs -o update,nobrowse,noatime,noowners` to clear `MNT_UNION` and
-  restore full non-union APFS metadata speed.
-- **Synthetic APFSX cold mounts & zero-materialization lazy HTTP+Shadow
-  (`synth.rs`, `synth_btree.rs`, `synth_template.rs`, `lazy_http.rs`,
-  `service.rs`):** On a cold cache miss for committed root `ObjectId`:
-  - **Empty roots** clone a blank 64 GiB `template.asif` (formatted once via
-    `diskutil image create --format ASIF` + `newfs_apfs -e`, falling back to
-    `template.raw`) for full DiskImages2 ASIF write throughput (`seq_write_1g`
-    and `cp_5000`).
-  - **Non-empty roots** load the cached sparse blocks of `template.raw`
+  `mount_apfs -o update,nobrowse,noatime,noowners` on freshly attached volumes
+  to clear `MNT_UNION` and restore full non-union APFS metadata speed (reused
+  pooled/parked volumes keep `union` so fast remounts never race `fseventsd`).
+- **16 KiB ASIF multi-volume pool, warm parked clean volumes & synthetic APFSX
+  (`pool.rs`, `synth.rs`, `synth_btree.rs`, `synth_template.rs`,
+  `lazy_http.rs`, `service.rs`):**
+  - **Warm parked clean volume cache (`pool.rs`):** When a local non-lazy
+    Workspace is cleanly unmounted (already verified live via `dirty()` inside
+    `Service::unmount`), the daemon may unmount the APFS volume
+    (`unmount(2)`) while keeping the block device attached in a bounded LRU
+    cache (up to 2 clean volumes, also promoting into `apfs-cache` via
+    `clonefile(2)` when needed) so the next mount of the same committed root
+    skips `DIAttachParams` and mounts in `~25–40 ms`. `Service::close_bound()`,
+    `ApfsPool::drop`, and a `SIGTERM` self-pipe handler (`register_term_cleanup`)
+    all eject every pooled and parked disk before exit.
+  - **Empty and tiny flat roots (`0..=16` root files `<= 1 MiB`, no
+    subdirectories):** Served from a 16 KiB-block ASIF container pool
+    (`template-16k.asif` formatted with `newfs_apfs -e -b 16384`, adding fresh
+    APFS slices via `newfs_apfs -A -e` with background pre-provisioning and
+    off-path container rotation after 12 retired slices or `> 64 MiB` physical
+    usage), giving instant mount and full 16 KiB APFSX write throughput
+    (`seq_write_1g` and `cp_5000`).
+  - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in
+    O(1) via `clonefile(2)` (LRU 16 roots).
+  - **Cold non-empty roots** load the cached sparse blocks of `template.raw`
     (`SEEK_DATA`/`SEEK_HOLE`) and synthesize valid Fletcher-64-sealed
     multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees directly from
-    `BaseView` (handling NFD-invariant UTF-8 filenames, hardlinks via
-    `SIBLING_LINK`/`SIBLING_MAP`, symlinks, `chmod 000`, and deterministic
-    `st_ino` / `change_time = min(mtime, now - 2s)` so `.git/index` stays warm
-    across remounts). Trees `<= 160 MiB` (`LOCAL_SYNTH_MAX_BYTES`) write
-    sequentially into a local `ws-<ns>.raw` image and promote into
-    `<machine>/apfs-cache/roots/` (LRU 16 roots) on clean unmount so subsequent
-    warm mounts clone in O(1) via `clonefile(2)`. Trees `> 160 MiB` (e.g.
-    1 GiB+ files/repos) attach with **zero eager file materialization** via a
-    multithreaded loopback HTTP/1.1 Keep-Alive Range server (`lazy_http.rs`,
-    bounded 32 MiB 4×8 MiB single-flight window cache with 2-window lookahead
-    prefetch and zero-copy `write_vectored` responses) paired with a local
+    `BaseView`, resolving regular-file sizes via batched `file_lengths()`
+    without reading file payloads during synthesis (handling NFD-invariant
+    UTF-8 filenames, hardlinks via `SIBLING_LINK`/`SIBLING_MAP`, symlinks,
+    `chmod 000`, and deterministic `st_ino` / `change_time = min(mtime, now - 2s)`
+    so `.git/index` stays warm across remounts). Trees `<= 160 MiB`
+    (`LOCAL_SYNTH_MAX_BYTES`) materialize payloads into a local `ws-<ns>.raw`
+    image across 2–6 parallel independent SQLite `AuxStoreReader` workers
+    (`write_all_at` + batched `read_canonical_batch` + `RangeCursor`), then
+    promote into `<machine>/apfs-cache/roots/` on clean unmount. Trees
+    `> 160 MiB` (e.g. 1 GiB+ files/repos) attach with **zero eager file
+    materialization** via a multithreaded loopback HTTP/1.1 Keep-Alive Range
+    server (`lazy_http.rs`, bounded 48 MiB 12×4 MiB single-flight window cache
+    with 6-window parallel lookahead across up to 4 independent `AuxStoreReader`
+    prefetch workers and zero-copy `write_vectored` responses) paired with a local
     DiskImages2 CoW `.shadow` file (never promoted as a standalone base image).
   - Names outside the NFD-invariant UTF-8 / 62 GiB synthetic subset (such as
     NFD-decomposing precomposed Unicode or negative mtimes) fall back cleanly
     to pipelined batched POSIX extraction (`materialize.rs`).
-- **Parallel live `getattrlistbulk(2)` diffing & direct Commit (`scan.rs`,
-  `plan.rs`, `commit.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**
-  Every `status`, `dirty`, clean-promotion, and `commit` inspection scans live
-  kernel vnodes via work-stealing parallel `getattrlistbulk(2)` (`scan_live`,
-  up to 8 threads reusing 64 KiB scratch buffers) rather than `volstat` or
+- **Parallel `openat(2)` + `getattrlistbulk(2)` streaming diff & direct Commit
+  (`scan.rs`, `plan.rs`, `commit.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**
+  Every `status`, `dirty`, clean-promotion, and `commit` inspection walks live
+  kernel vnodes via work-stealing `openat(2)` + `getattrlistbulk(2)`
+  (`scan_diff` / `scan_live`, up to 8 threads keeping open FDs bounded to tree
+  depth and reusing 64 KiB scratch buffers) rather than `volstat` or
   `searchfs(2)`, ensuring same-size in-place writes on open file descriptors
   and edits under restricted ancestor directories (`chmod 000` / `chmod 644`)
   are always captured, and temporarily elevating restricted directories
   (`orig | 0o500`) until all descendants finish (or abort on a worker or
   top-level `readlink` error) before restoring original modes and `mtime`s
-  deepest-first. User-created `/.fseventsd` trees are left intact
-  and tracked as normal entries.
-  Large-file `file_digest` recording (`construct_large_file`) wraps the Pass-2
-  stream fed into `construct_stream` with a live BLAKE3 `HashingReader` so
-  concurrent modifications never pair a stale Pass-1 digest with new chunks,
-  and `refresh_toggled_entries` refreshes `ctime` only on entries toggled by
-  that commit whose live `(ino, mode, size, mtime)` still match the plan.
+  deepest-first. When zero manifest entries were removed (exact pigeonhole
+  proof), `scan_diff` allocates nothing for unchanged entries, `diff_live` and
+  `plan_direct_commit_fast` operate in `O(|changed|)`, and `ManifestDelta`
+  patches the live `Manifest` in place on commit without cloning unchanged
+  entries. User-created `/.fseventsd` trees are left intact and tracked as
+  normal entries.
+  Large-file `file_digest` recording (`construct_large_file`) enables kernel
+  read-ahead (`F_RDAHEAD`), overlaps Pass-1 reads with BLAKE3 hashing, and
+  feeds Pass-2 into `construct_stream` through an overlapped
+  `AsyncHashingReader` so concurrent modifications never pair a stale Pass-1
+  digest with new chunks while hiding F1 hashing latency; small/medium file
+  waves read in bounded parallel batches before feeding the single construction
+  producer thread in deterministic task order. `refresh_toggled_entries`
+  refreshes `ctime` only on entries toggled by that commit whose live
+  `(ino, mode, size, mtime)` still match the plan.
   Commit runs directly through `BoundWorkspace::commit_direct` (single
   construction producer thread, bounded `pipeline` queue, `Staging` cache,
   `FileBacking` ordering spill, BLAKE3 whole-file reuse, fused publication,
@@ -125,15 +154,17 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `overlay.sqlite`.
 - **Teardown & crash cleanup:** Normal unmount calls `unmount(2)` directly
   (reversibly returning `Busy` on `EBUSY` while keeping any `LazyHttpServer`
-  alive) followed by `DKIOCEJECT` on `/dev/rdiskN` (falling back to `hdiutil
-  detach` only on transient raw-device errors) and clean shutdown/join of any
+  alive) followed either by returning a pooled slice / parking a verified-clean
+  volume or by `DKIOCEJECT` on `/dev/rdiskN` (falling back to `hdiutil detach`
+  only on transient raw-device errors) and clean shutdown/join of any
   `LazyHttpServer` after disk ejection; forced unmount uses `MNT_FORCE` and
-  `DKIOCEJECT` / `hdiutil detach -force`. Non-promoted detached workspace
-  images (`.raw`, `.asif`, `.shadow`) are queued to an RAII `FileReaper` joined
-  on `ApfsCache::drop` after `rmdir(mount_point)` completes synchronously.
-  Mount-table checks use non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim
-  (`reclaim_work`) and `layerfs-sandbox` crash cleanup match both `image-path`
-  and `shadow-path` to eject attached images before removing workspace folders.
+  `DKIOCEJECT` / `hdiutil detach -force` (never parking or promoting).
+  Non-promoted detached workspace images (`.raw`, `.asif`, `.shadow`) are
+  queued to an RAII `FileReaper` joined on `ApfsCache::drop` after
+  `rmdir(mount_point)` completes synchronously. Mount-table checks use
+  non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim (`reclaim_work`) and
+  `layerfs-sandbox` crash cleanup match both `image-path` and `shadow-path` to
+  eject attached images before removing workspace folders.
 
 ## What it does
 

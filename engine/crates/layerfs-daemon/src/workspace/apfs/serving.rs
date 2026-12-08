@@ -8,14 +8,15 @@ use super::{
     lazy_http::LazyHttpServer,
     manifest::{EntryKind, Manifest},
     materialize::reset_to_installed,
-    plan::{join_os_path, plan_direct_commit, DirectPlan},
+    plan::{join_os_path, plan_direct_commit_fast, DirectPlan},
+    pool::{ParkedVolume, PooledLease},
     scan::is_clean_against_manifest,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_protocol::daemon::{DirtyReport, MountWork, WorkspaceToken};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt, fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -31,13 +32,23 @@ struct ApfsState {
     clean_commit_root: Option<ObjectId>,
 }
 
+pub(crate) struct DetachPlan {
+    pub(crate) manifest: Option<Manifest>,
+    pub(crate) promote_root: Option<ObjectId>,
+    pub(crate) park_root: Option<ObjectId>,
+    pub(crate) clean_empty_pool: bool,
+}
+
 /// One mounted macOS APFSX Workspace owned by `Exported`.
 pub(crate) struct ApfsExport {
     dev_node: String,
+    vol_dev: String,
     mount_point: PathBuf,
     image_path: PathBuf,
     cache: Arc<ApfsCache>,
     lazy_server: Option<LazyHttpServer>,
+    pooled: Option<PooledLease>,
+    allow_park: bool,
     state: Mutex<ApfsState>,
     syncs: AtomicU64,
 }
@@ -46,20 +57,26 @@ impl ApfsExport {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dev_node: String,
+        vol_dev: String,
         mount_point: PathBuf,
         image_path: PathBuf,
         cache: Arc<ApfsCache>,
         lazy_server: Option<LazyHttpServer>,
+        pooled: Option<PooledLease>,
+        allow_park: bool,
         base_root: ObjectId,
         manifest: Manifest,
         promote_on_clean: Option<ObjectId>,
     ) -> Self {
         Self {
             dev_node,
+            vol_dev,
             mount_point,
             image_path,
             cache,
             lazy_server,
+            pooled,
+            allow_park,
             state: Mutex::new(ApfsState {
                 manifest,
                 base_root,
@@ -94,7 +111,7 @@ impl ApfsExport {
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let plan = plan_direct_commit(&self.mount_point, &state.manifest, workspace)?;
+        let plan = plan_direct_commit_fast(&self.mount_point, &state.manifest, workspace)?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
         Ok(plan)
     }
@@ -118,8 +135,22 @@ impl ApfsExport {
                 })?;
                 Ok(FilesystemRootId(local_root))
             }),
-            DirectPlan::Changed(change_plan) => {
-                let mut next_manifest = change_plan.next_manifest.clone();
+            DirectPlan::Changed(mut change_plan) => {
+                let manifest_delta = change_plan.manifest_delta.take();
+                let next_full = if manifest_delta.is_none() {
+                    Some(std::mem::replace(
+                        &mut change_plan.next_manifest,
+                        Manifest {
+                            root_serial: 0,
+                            root_mode: 0,
+                            root_mtime_sec: 0,
+                            root_mtime_nsec: 0,
+                            entries: BTreeMap::new(),
+                        },
+                    ))
+                } else {
+                    None
+                };
                 let temp_dirs = change_plan.temp_dirs.clone();
                 let toggled_files = change_plan.toggled_files.clone();
                 let scratch_root = self
@@ -135,20 +166,25 @@ impl ApfsExport {
                     if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
                         res.history
                     {
-                        refresh_toggled_entries(
-                            &self.mount_point,
-                            &temp_dirs,
-                            &toggled_files,
-                            &mut next_manifest,
-                        );
                         if let Ok(mut state) = self.state.lock() {
-                            state.manifest = next_manifest;
+                            if let Some(delta) = manifest_delta {
+                                delta.apply_to(&mut state.manifest);
+                            } else if let Some(full) = next_full {
+                                state.manifest = full;
+                            }
+                            refresh_toggled_entries(
+                                &self.mount_point,
+                                &temp_dirs,
+                                &toggled_files,
+                                &mut state.manifest,
+                            );
                             state.base_root = record.root;
-                            state.clean_commit_root = if self.lazy_server.is_none() {
-                                Some(record.root)
-                            } else {
-                                None
-                            };
+                            state.clean_commit_root =
+                                if self.lazy_server.is_none() && self.pooled.is_none() {
+                                    Some(record.root)
+                                } else {
+                                    None
+                                };
                         }
                     }
                 }
@@ -206,7 +242,7 @@ impl ApfsExport {
         let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
         state.manifest = manifest;
         state.base_root = installed;
-        state.clean_commit_root = if self.lazy_server.is_none() {
+        state.clean_commit_root = if self.lazy_server.is_none() && self.pooled.is_none() {
             Some(installed)
         } else {
             None
@@ -214,28 +250,72 @@ impl ApfsExport {
         Ok(())
     }
 
-    /// Checks right before a detach whether this image represents an uncached
-    /// clean committed/cold root that should be promoted into `apfs-cache`.
-    pub(crate) fn prepare_promote_before_detach(&self) -> Option<(ObjectId, Manifest)> {
+    /// Decides right before a normal detach whether this volume can be promoted
+    /// into `apfs-cache`, parked in the daemon's warm volume cache, or returned
+    /// cleanly to the empty pool.
+    ///
+    /// When `discard` is false, `Service::unmount` already verified the live
+    /// tree clean via `dirty()` immediately prior inside the same unmount call,
+    /// avoiding a duplicate full-tree walk. When `discard` is true, never scans
+    /// merely to park a volume; scans only when an uncached clean root is
+    /// eligible for `apfs-cache` promotion.
+    pub(crate) fn prepare_detach_plan(&self, discard: bool) -> DetachPlan {
+        let empty = || DetachPlan {
+            manifest: None,
+            promote_root: None,
+            park_root: None,
+            clean_empty_pool: false,
+        };
+        let Ok(state) = self.state.lock() else {
+            return empty();
+        };
+        if self.pooled.is_some() {
+            let clean_empty_pool = !discard && state.manifest.entries.is_empty();
+            return DetachPlan {
+                manifest: None,
+                promote_root: None,
+                park_root: None,
+                clean_empty_pool,
+            };
+        }
         if self.lazy_server.is_some() {
-            return None;
+            return empty();
         }
-        let state = self.state.lock().ok()?;
-        let root = state.clean_commit_root?;
-        if self.cache.has_cached_root(root) {
-            return None;
+        let promote_root = state
+            .clean_commit_root
+            .filter(|root| !self.cache.has_cached_root(*root));
+        if !discard {
+            let park_root = self.allow_park.then_some(state.base_root);
+            if promote_root.is_none() && park_root.is_none() {
+                return empty();
+            }
+            return DetachPlan {
+                manifest: Some(state.manifest.clone()),
+                promote_root,
+                park_root,
+                clean_empty_pool: false,
+            };
         }
-        if is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false) {
-            Some((root, state.manifest.clone()))
-        } else {
-            None
+        if let Some(root) = promote_root {
+            if is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false) {
+                return DetachPlan {
+                    manifest: Some(state.manifest.clone()),
+                    promote_root: Some(root),
+                    park_root: None,
+                    clean_empty_pool: false,
+                };
+            }
         }
+        empty()
     }
 
-    pub(crate) fn detach(&self, force: bool) -> DetachOutcome {
-        let out = self
-            .cache
-            .detach_image(&self.mount_point, &self.dev_node, force);
+    pub(crate) fn detach(&self, force: bool, keep_attached: bool) -> DetachOutcome {
+        let out = if self.pooled.is_some() || (!force && keep_attached) {
+            self.cache.unmount_only(&self.mount_point, force)
+        } else {
+            self.cache
+                .detach_image(&self.mount_point, &self.dev_node, force)
+        };
         if matches!(out, DetachOutcome::Detached) {
             if let Some(ref srv) = self.lazy_server {
                 srv.stop();
@@ -244,18 +324,51 @@ impl ApfsExport {
         out
     }
 
-    /// Disposes or promotes the detached sparse raw image and removes the mount
-    /// dir unless it was an explicit adopted `--path` target.
-    pub(crate) fn finish_after_detach(&self, promote: Option<(ObjectId, Manifest)>, adopted: bool) {
+    /// Disposes, parks, releases, or promotes the detached image and removes
+    /// the mount dir unless it was an explicit adopted `--path` target.
+    pub(crate) fn finish_after_detach(&self, plan: Option<DetachPlan>, adopted: bool) {
         if !adopted {
             let _ = fs::remove_dir(&self.mount_point);
         }
-        match promote {
-            Some((root, manifest)) => {
+        if let Some(lease) = &self.pooled {
+            let clean_empty = plan.as_ref().is_some_and(|p| p.clean_empty_pool);
+            self.cache
+                .pool()
+                .release_empty(lease.clone(), clean_empty, &self.cache);
+            return;
+        }
+        let Some(plan) = plan else {
+            self.cache.unlink_async(self.image_path.clone());
+            return;
+        };
+        let DetachPlan {
+            manifest,
+            promote_root,
+            park_root,
+            ..
+        } = plan;
+        match (park_root, promote_root, manifest) {
+            (Some(park_root), prom_opt, Some(manifest)) => {
+                if let Some(prom_root) = prom_opt {
+                    self.cache
+                        .promote_clean_image_cloned(&self.image_path, &manifest, prom_root);
+                }
+                self.cache.pool().park_clean(
+                    ParkedVolume {
+                        root_id: park_root,
+                        dev_node: self.dev_node.clone(),
+                        vol_dev: self.vol_dev.clone(),
+                        image_path: self.image_path.clone(),
+                        manifest,
+                    },
+                    &self.cache,
+                );
+            }
+            (None, Some(root), Some(manifest)) => {
                 self.cache
                     .promote_clean_image(&self.image_path, &manifest, root);
             }
-            None => {
+            _ => {
                 self.cache.unlink_async(self.image_path.clone());
             }
         }

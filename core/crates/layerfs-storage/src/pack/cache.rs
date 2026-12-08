@@ -3,12 +3,12 @@ use crate::{policy, StorageError, StorageResult};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Debug)]
 struct Entry {
-    body: Vec<u8>,
+    body: Arc<Vec<u8>>,
     info: Option<crate::location::PackInfo>,
     unit: Option<(
         crate::pack::layout::PackHeader,
@@ -89,7 +89,7 @@ impl PackCache {
         let next = self.clock.get().saturating_add(1);
         self.clock.set(next);
         entry.touched.set(next);
-        Some(&entry.body)
+        Some(entry.body.as_ref())
     }
     /// Current owned body bytes, separately from metadata and decode buffers.
     pub fn retained_bytes(&self) -> usize {
@@ -108,7 +108,7 @@ impl PackCache {
     pub fn remove(&mut self, id: &i64) -> Option<Vec<u8>> {
         let entry = self.entries.remove(&(*id, None))?;
         self.retained -= entry.body.len();
-        Some(entry.body)
+        Some(Arc::try_unwrap(entry.body).unwrap_or_else(|arc| (*arc).clone()))
     }
     /// Evicts unrelated bodies before acquiring a bounded physical cohort.
     /// Requested hits cannot be displaced by that cohort's misses. Duplicate
@@ -186,7 +186,7 @@ impl PackCache {
         self.entries.insert(
             (id, None),
             Entry {
-                body,
+                body: Arc::new(body),
                 info: None,
                 unit: None,
                 parsed: OnceLock::new(),
@@ -198,7 +198,52 @@ impl PackCache {
     fn remove_entry(&mut self, key: (i64, Option<usize>)) -> Option<Vec<u8>> {
         let entry = self.entries.remove(&key)?;
         self.retained -= entry.body.len();
-        Some(entry.body)
+        Some(Arc::try_unwrap(entry.body).unwrap_or_else(|arc| (*arc).clone()))
+    }
+    /// Clones an `Arc` handle to a cached encoded group for parallel decoding.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn owned_group(
+        &self,
+        source: &dyn crate::location::Source,
+        id: i64,
+        number: usize,
+    ) -> StorageResult<Option<crate::work_pool::OwnedGroup>> {
+        let entry = self
+            .entries
+            .get(&(id, None))
+            .or_else(|| self.entries.get(&(id, Some(number))));
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if let Some(info) = entry.info {
+            source.validate_cached_pack(info)?;
+        }
+        let next = self.clock.get().saturating_add(1);
+        self.clock.set(next);
+        entry.touched.set(next);
+        if let Some((header, view)) = entry.unit {
+            Ok(Some(crate::work_pool::OwnedGroup {
+                header,
+                view,
+                body: Arc::clone(&entry.body),
+                is_unit: true,
+            }))
+        } else {
+            let (header, views) = entry.parsed_directory()?;
+            source.note_pack_directory_validation(1, header.group_count);
+            let view = *views
+                .get(number)
+                .ok_or(StorageError::Integrity("group ordinal"))?;
+            if entry.body.get(view.start..view.end).is_none() {
+                return Err(StorageError::Integrity("group body range"));
+            }
+            Ok(Some(crate::work_pool::OwnedGroup {
+                header: *header,
+                view,
+                body: Arc::clone(&entry.body),
+                is_unit: false,
+            }))
+        }
     }
     /// Borrows a complete encoded group from a whole body or an authenticated
     /// selected unit. Descriptor/eligibility checks precede every unit hit.
@@ -515,7 +560,7 @@ impl PackCache {
         self.entries.insert(
             (info.pack_id, Some(number)),
             Entry {
-                body,
+                body: Arc::new(body),
                 info: Some(info),
                 unit: Some((header, view)),
                 parsed: OnceLock::new(),

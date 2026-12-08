@@ -1,14 +1,20 @@
 //! Parsed blank APFSX template (`template.raw`) and synthesized virtual/local
 //! image backing types shared by `synth.rs` and `lazy_http.rs`.
 use super::{manifest::Manifest, synth_btree::BLK_SIZE};
-use layerfs_content::{file::FileView, AuthenticatedObjects, ObjectId};
+use crate::store::BoundWorkspace;
+use layerfs_content::{
+    file::{
+        mapping::{PageCache, RangeCursor},
+        FileView,
+    },
+    AuthenticatedObjects, ObjectId,
+};
 use layerfs_telemetry::timer::Timing;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     os::unix::fs::FileExt,
     path::Path,
-    sync::Arc,
 };
 
 pub(super) const BLOCKS_PER_CHUNK: u64 = 32_768;
@@ -237,9 +243,7 @@ impl ApfsTemplate {
 /// Source of bytes for one contiguous APFS file extent in a virtual image.
 #[derive(Clone)]
 pub(crate) enum LazyFileSource {
-    /// Small `WholeFile` payload already read during root classification.
-    Inline(Arc<[u8]>),
-    /// `Chunked` or uncached file served on demand from the LayerFS Store.
+    /// File served on demand from the LayerFS Store by its content root `ObjectId`.
     StoreRoot(ObjectId),
 }
 
@@ -276,11 +280,14 @@ impl SynthesizedImage {
     }
 
     /// Clones `template_path` to `dst_raw` and writes every synthesized metadata
-    /// block plus all file data extents sequentially into `dst_raw`.
+    /// block plus all file data extents into `dst_raw` (parallelizing payload
+    /// reads and `pwrite`s across independent read-only Store connections when
+    /// available on local SQLite Stores).
     pub(crate) fn write_local_raw(
         &self,
         template_path: &Path,
         dst_raw: &Path,
+        workspace: &BoundWorkspace,
         objects: &dyn AuthenticatedObjects,
     ) -> Result<(), String> {
         if let Some(parent) = dst_raw.parent() {
@@ -320,16 +327,155 @@ impl SynthesizedImage {
         }
         flush_run(run_start, &mut run_buf)?;
 
-        let mut data_start: Option<u64> = None;
-        let mut data_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
-        let mut cur_end_blk = 0u64;
-        let mut views: HashMap<ObjectId, FileView> = HashMap::new();
-        for ext in &self.backing.extents {
+        let extents = &self.backing.extents;
+        if extents.is_empty() {
+            return Ok(());
+        }
+        let want_workers = if extents.len() >= 16 || self.total_data_bytes >= 512 * 1024 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 6)
+                .min(extents.len())
+        } else {
+            1
+        };
+        let supports_aux = want_workers > 1 && matches!(workspace.open_aux_reader(), Ok(Some(_)));
+        if !supports_aux {
+            return write_extent_slice(&file, extents, objects);
+        }
+
+        // Partition extents evenly by total byte volume so large files don't
+        // bunch onto one worker; each worker opens its own local SQLite reader.
+        let total_blocks: u64 = extents.iter().map(|e| e.num_blocks).sum();
+        let target_per_worker = total_blocks.div_ceil(want_workers as u64).max(1);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(want_workers);
+        let mut start_idx = 0usize;
+        for w in 0..want_workers {
+            if start_idx >= extents.len() {
+                break;
+            }
+            if w + 1 == want_workers {
+                ranges.push((start_idx, extents.len()));
+                break;
+            }
+            let mut acc = 0u64;
+            let mut end_idx = start_idx;
+            while end_idx < extents.len() && (acc < target_per_worker || end_idx == start_idx) {
+                acc += extents[end_idx].num_blocks;
+                end_idx += 1;
+            }
+            ranges.push((start_idx, end_idx));
+            start_idx = end_idx;
+        }
+
+        let file_ref = &file;
+        std::thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(ranges.len());
+            for (idx, (s, e)) in ranges.into_iter().enumerate() {
+                let slice = &extents[s..e];
+                let h = std::thread::Builder::new()
+                    .name(format!("layerfs-synth-write-{idx}"))
+                    .spawn_scoped(scope, move || -> Result<(), String> {
+                        let aux = workspace
+                            .open_aux_reader()
+                            .map_err(|err| format!("open aux synth reader: {err}"))?;
+                        match aux {
+                            Some(reader) => write_extent_slice(file_ref, slice, &reader),
+                            None => {
+                                let op = workspace
+                                    .operation()
+                                    .map_err(|err| format!("open synth operation: {err}"))?;
+                                write_extent_slice(file_ref, slice, op.ports())
+                            }
+                        }
+                    })
+                    .map_err(|err| format!("spawn synth writer: {err}"))?;
+                handles.push(h);
+            }
+            let mut first_err = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Ok(Err(_)) => {}
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some("synth writer thread panicked".to_owned())
+                    }
+                    Err(_) => {}
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+fn write_extent_slice(
+    file: &File,
+    extents: &[LazyExtent],
+    objects: &dyn AuthenticatedObjects,
+) -> Result<(), String> {
+    const ROOT_WAVE_MAX: usize = 128;
+    const ROOT_WAVE_BYTES: u64 = 2 * 1024 * 1024;
+    const WRITE_BUF_MAX: usize = 2 * 1024 * 1024;
+
+    let mut data_start: Option<u64> = None;
+    let mut data_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
+    let mut cur_end_blk = 0u64;
+    let mut pages = PageCache::new();
+    let flush = |start: Option<u64>, buf: &mut Vec<u8>| -> Result<(), String> {
+        if let Some(s) = start {
+            if !buf.is_empty() {
+                file.write_all_at(buf, s * (BLK_SIZE as u64))
+                    .map_err(|e| format!("write synth data at blk {s}: {e}"))?;
+                buf.clear();
+            }
+        }
+        Ok(())
+    };
+
+    let mut pos = 0usize;
+    while pos < extents.len() {
+        // Prefetch one bounded wave of distinct Store roots in one batched call.
+        let mut wave_ids: Vec<ObjectId> = Vec::new();
+        let mut wave_seen: HashMap<ObjectId, usize> = HashMap::new();
+        let mut wave_bytes = 0u64;
+        let mut end = pos;
+        while end < extents.len() && wave_ids.len() < ROOT_WAVE_MAX {
+            let ext = &extents[end];
+            let LazyFileSource::StoreRoot(root) = ext.source;
+            if let std::collections::hash_map::Entry::Vacant(e) = wave_seen.entry(root) {
+                let est = ext.file_size.min(256 * 1024);
+                if !wave_ids.is_empty() && wave_bytes.saturating_add(est) > ROOT_WAVE_BYTES {
+                    break;
+                }
+                let idx = wave_ids.len();
+                e.insert(idx);
+                wave_ids.push(root);
+                wave_bytes = wave_bytes.saturating_add(est);
+            }
+            end += 1;
+        }
+        let mut views: Vec<Option<FileView>> = Vec::with_capacity(wave_ids.len());
+        if !wave_ids.is_empty() {
+            let raws = objects
+                .read_canonical_batch(&wave_ids)
+                .map_err(|err| format!("read synth file roots: {err}"))?;
+            for (root, canonical) in wave_ids.into_iter().zip(raws) {
+                let v = FileView::from_canonical(root, canonical)
+                    .map_err(|err| format!("classify synth file root: {err}"))?;
+                views.push(Some(v));
+            }
+        }
+        for ext in &extents[pos..end] {
             let ext_bytes = (ext.num_blocks as usize) * BLK_SIZE;
             if data_start.is_some()
-                && (ext.start_block != cur_end_blk || data_buf.len() + ext_bytes > 2 * 1024 * 1024)
+                && (ext.start_block != cur_end_blk || data_buf.len() + ext_bytes > WRITE_BUF_MAX)
             {
-                flush_run(data_start, &mut data_buf)?;
+                flush(data_start, &mut data_buf)?;
                 data_start = None;
             }
             if data_start.is_none() {
@@ -340,30 +486,25 @@ impl SynthesizedImage {
                 .saturating_sub(ext.file_offset)
                 .min(ext_bytes as u64) as usize;
             let before = data_buf.len();
-            match &ext.source {
-                LazyFileSource::Inline(bytes) => {
-                    let s = ext.file_offset as usize;
-                    data_buf.extend_from_slice(&bytes[s..s + valid_len]);
-                }
-                LazyFileSource::StoreRoot(root) => {
-                    let view = match views.entry(*root) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            let canonical = objects
-                                .read_canonical(*root)
-                                .map_err(|err| format!("read synth file root: {err}"))?;
-                            let v = FileView::from_canonical(*root, canonical)
-                                .map_err(|err| format!("classify synth file root: {err}"))?;
-                            e.insert(v)
-                        }
-                    };
-                    let range = ext.file_offset..ext.file_offset + valid_len as u64;
-                    Timing::disabled("apfs.synth.read", |scope| {
-                        view.read_range(objects, range, &mut data_buf, scope)
-                    })
-                    .0
-                    .map_err(|err| format!("read synth file range: {err}"))?;
-                }
+            let LazyFileSource::StoreRoot(root) = &ext.source;
+            let idx = wave_seen[root];
+            let view = views[idx].as_ref().expect("prefetched view");
+            let range = ext.file_offset..ext.file_offset + valid_len as u64;
+            if let Ok(Some(state)) = view.file_state() {
+                Timing::disabled("apfs.synth.read", |scope| {
+                    let mut cursor = RangeCursor::new(objects, state, &mut pages, scope)?;
+                    cursor.read_ahead_to(ext.file_size);
+                    cursor.read_segment(range, &mut data_buf, &mut pages)?;
+                    Ok::<(), layerfs_content::ContentError>(())
+                })
+                .0
+                .map_err(|err| format!("read synth chunked range: {err}"))?;
+            } else {
+                Timing::disabled("apfs.synth.read", |scope| {
+                    view.read_range(objects, range, &mut data_buf, scope)
+                })
+                .0
+                .map_err(|err| format!("read synth file range: {err}"))?;
             }
             let written = data_buf.len() - before;
             if written < ext_bytes {
@@ -371,9 +512,10 @@ impl SynthesizedImage {
             }
             cur_end_blk = ext.start_block + ext.num_blocks;
         }
-        flush_run(data_start, &mut data_buf)?;
-        Ok(())
+        pos = end;
     }
+    flush(data_start, &mut data_buf)?;
+    Ok(())
 }
 
 fn omap_lookup_leaf(blk: &[u8; BLK_SIZE], target_oid: u64) -> Option<u64> {

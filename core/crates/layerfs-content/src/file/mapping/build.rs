@@ -394,6 +394,42 @@ pub(crate) fn build_streaming_with_predecessor<R: Read>(
     if let Some(cursor) = predecessor.as_mut() {
         builder.set_page_hints(cursor.page_hints()?);
     }
+    #[cfg(target_os = "macos")]
+    if predecessor.is_none() {
+        const CHUNK_WAVE: usize = 64;
+        let mut pending: Vec<Vec<u8>> = Vec::with_capacity(CHUNK_WAVE);
+        let flush_wave = |pending: &mut Vec<Vec<u8>>,
+                          builder: &mut ExtentBuilder,
+                          consumer: &mut dyn FinalizedConsumer|
+         -> ContentResult<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::replace(pending, Vec::with_capacity(CHUNK_WAVE));
+            for (object, len) in super::chunk_pool::finalize_chunks(batch)? {
+                let id = object.id();
+                consumer.accept(object)?;
+                builder.build.chunks = add(builder.build.chunks, 1)?;
+                builder.push_extent(ExtentSlice::new(id, 0, len)?, consumer)?;
+            }
+            Ok(())
+        };
+        let scanned = FastCdc::new().scan(source, |chunk| {
+            if builder.logical_len() == 0 && pending.is_empty() {
+                return builder.push_chunk(chunk, None, consumer).map(|_| ());
+            }
+            pending.push(chunk.to_vec());
+            if pending.len() >= CHUNK_WAVE {
+                flush_wave(&mut pending, &mut builder, consumer)?;
+            }
+            Ok(())
+        })?;
+        flush_wave(&mut pending, &mut builder, consumer)?;
+        if scanned.bytes_scanned != builder.logical_len() {
+            return Err(ContentError::InvalidRecord("chunk accounting"));
+        }
+        return builder.finish(consumer);
+    }
     let scanned = FastCdc::new().scan(source, |chunk| {
         let start = builder.logical_len();
         let hint = match predecessor.as_mut() {

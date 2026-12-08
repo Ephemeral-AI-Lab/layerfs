@@ -4,6 +4,7 @@
 
 mod align;
 mod build;
+mod chunk_pool;
 mod codec;
 mod extents;
 mod hints;

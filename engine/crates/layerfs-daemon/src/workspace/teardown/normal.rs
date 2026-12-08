@@ -100,7 +100,7 @@ impl Service {
         let outcome = match guarded {
             Guarded::Unattached => self.close(token, &workspace, None, None, false),
             Guarded::Export(export_guard) => {
-                self.unmount_export(token, workspace, export_guard, prior)
+                self.unmount_export(token, workspace, export_guard, prior, control.discard)
             }
             #[cfg(target_os = "linux")]
             Guarded::Session(session_guard) => {
