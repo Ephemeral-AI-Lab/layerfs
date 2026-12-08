@@ -237,6 +237,61 @@ fn postgresql_v3_fixture_upgrades_keeping_everything_and_works_afterwards() {
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
+/// INTEGRATION. `store connect` of a database that already holds the
+/// PostgreSQL schema-3 fixture: refused as an older Store whose fix is
+/// `layerfs store upgrade fx`, with the Store recorded (no projects yet);
+/// that fix then upgrades it and records its projects, and everything the
+/// old build wrote is there. (Before, the refused connect saved nothing and
+/// the fix answered `NotFound`.)
+#[test]
+fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
+    let Some(server) = Postgres::from_env() else {
+        return;
+    };
+    let db = format!("lfs_upgrade_connect_{}", std::process::id());
+    server.drop_database(&db);
+    server
+        .client("postgres")
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .unwrap();
+    server.restore(&db, &postgresql_v3());
+    let home = tempdir("pg-connect").join("home");
+    crate::root::made(&home);
+    ok(&home, "home.init", &[]);
+    let (url, user) = server.store_url(&db);
+    let connect = [
+        ("store", t("fx")),
+        ("url", t(&url)),
+        ("user", t(&user)),
+        ("password", t("unused")),
+    ];
+    let refused = call(&home, "store.connect", &connect).unwrap_err();
+    let fix = "layerfs store upgrade fx";
+    assert_eq!(refused.code, "Unsupported", "{refused:?}");
+    assert_eq!(refused.detail.get_text("code"), Some("OldStore"));
+    assert_eq!(refused.detail.get_text("fix"), Some(fix));
+    if built(&home, "fx") {
+        assert_eq!(format(&home), section(Some(3), 4, "outdated", Some(fix)));
+        let projects = home.join("store/fx/project");
+        assert!(
+            std::fs::read_dir(&projects).map_or(true, |mut dir| dir.next().is_none()),
+            "no project is recorded before the upgrade"
+        );
+        let (answer, _) = upgrade(&home);
+        assert_eq!(answer.get_text("outcome"), Some("upgraded"), "{answer:?}");
+        assert_eq!(
+            answer.get("warnings"),
+            Some(&SdkValue::List(vec![])),
+            "{answer:?}"
+        );
+        assert_eq!(format(&home), section(Some(4), 4, "current", None));
+        matches_manifest(&home, &manifest("postgresql/v3"), true);
+    }
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    server.drop_database(&db);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
 /// Sets `PRAGMA user_version` of Store `store`'s closed file: the header
 /// alone, which is all `--with format` reads.
 fn set_user_version(home: &Path, store: &str, version: i64) {

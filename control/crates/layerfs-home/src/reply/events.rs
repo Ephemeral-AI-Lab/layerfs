@@ -298,6 +298,10 @@ impl Events<'_> {
         std::thread::scope(|scope| {
             let (tx, rx) = mpsc::channel::<(PhaseUpdate, Option<mpsc::SyncSender<()>>)>();
             let sender = PhaseSender(tx);
+            // the phase thread works for this thread's home: a worker call
+            // made there sends this thread's home id (`disk::guest`), which
+            // a new thread does not have of its own
+            let home_id = crate::disk::guest::current_id();
             let spawned = if take_phase_thread_refusal() {
                 Err(std::io::Error::new(
                     std::io::ErrorKind::WouldBlock,
@@ -306,7 +310,10 @@ impl Events<'_> {
             } else {
                 std::thread::Builder::new()
                     .name("layerfs-phase".into())
-                    .spawn_scoped(scope, move || work(&sender))
+                    .spawn_scoped(scope, move || {
+                        let _home = crate::disk::guest::sent(home_id.as_deref());
+                        work(&sender)
+                    })
             };
             let worker = spawned.map_err(|error| {
                 refused(

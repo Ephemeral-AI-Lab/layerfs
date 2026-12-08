@@ -4,6 +4,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// A worker call made on the phase thread sends the caller's home id: the
+/// thread works for the home its caller opened (a `sandbox create` on a
+/// machine's worker was refused "the caller sent no home id" without it).
+#[test]
+fn the_phase_thread_works_for_the_callers_home() {
+    use layerfs_home::disk::guest;
+    let id = "0123456789abcdef0123456789abcdef";
+    guest::opened(id);
+    let mut sink = |_event: SdkValue| {};
+    let mut events = Events::new(&mut sink);
+    let phased = events.run_phased(Some("start"), |_tx| guest::current_id());
+    assert_eq!(phased.unwrap().as_deref(), Some(id));
+    let alive = events.run_alive("load", guest::current_id);
+    assert_eq!(alive.unwrap().as_deref(), Some(id));
+    assert_eq!(guest::current_id().as_deref(), Some(id));
+}
+
 #[test]
 fn uncounted_phases_emit_periodic_alive_ms_while_byte_phases_do_not() {
     let mut seen = Vec::new();

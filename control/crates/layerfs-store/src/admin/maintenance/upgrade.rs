@@ -215,7 +215,13 @@ pub fn upgrade_with(
     let cleaned = leftovers::clean(home, store, caller, None);
     crate::data::project::export::sweep_dead_staging(home, store, None);
     let projects = crate::data::project::record::settle::settle_store_projects(home, store);
-    Ok([cleaned, projects]
+    // a PostgreSQL Store connected while its format was older has no
+    // project records yet: the upgraded schema now lists them
+    let found = match postgres {
+        true => crate::backend::postgresql::connect::record_projects(home, store),
+        false => Ok(()),
+    };
+    Ok([cleaned, projects, found]
         .into_iter()
         .filter_map(|done| done.err())
         .fold(answer, |answer, failure| warned(answer, &failure.message)))

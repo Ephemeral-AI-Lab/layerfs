@@ -868,10 +868,14 @@ fn reporting(
 ) -> Outcome {
     let (sender, received) = std::sync::mpsc::channel();
     host.started = Some(sender.clone());
+    // the runner serves the same request: it keeps the home id the request
+    // carried (`disk::guest`), which is this thread's
+    let home_id = layerfs_home::disk::guest::current_id();
     std::thread::scope(|scope| {
         let ran = std::thread::Builder::new()
             .name("layerfs-exec-report".into())
             .spawn_scoped(scope, move || {
+                let _home = layerfs_home::disk::guest::sent(home_id.as_deref());
                 // its end is told even when the runner panics
                 let _ended = Ended(sender);
                 runner(host, call)

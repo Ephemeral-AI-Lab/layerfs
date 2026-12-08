@@ -222,7 +222,11 @@ pub fn prepare(home_dir: &Path, request: &StoreConnect) -> Result<Option<Update>
 /// `Exists`) and the writes only: the password, then
 /// the record. A database whose id another Store of this home holds is
 /// `Exists`. Once saved, the check's reach is this
-/// computer's (`here`); a refused connect records nothing. A dry run stops
+/// computer's (`here`); a refused connect records nothing, except a schema
+/// of an older format that `store upgrade` brings forward (PostgreSQL 3,
+/// #804): it is recorded with no projects and the open's refusal answered,
+/// so its fix, `layerfs store upgrade <store>`, finds the Store, and the
+/// upgrade records its projects ([`record_projects`]). A dry run stops
 /// after the check, before any schema is made, and answers [`tested`]:
 /// `here.empty` says the database has no Store schema yet.
 pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
@@ -291,11 +295,17 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     let record = record.with_new_login_revision()?;
     let directory = paths::store_dir(home_dir, name);
     // the projects the schema holds become this home's project records; a
-    // schema that does not open is not connected
+    // schema that does not open is not connected, unless only its format is
+    // older and `store upgrade` brings it forward: that one is connected
+    // with no projects, and the refusal answered once it is saved
     let open = OpenArgs::dialled(home_dir, name, &record, probe);
-    let listed = crate::admin::open::service::with_service(&open, |service| {
+    let listed = match crate::admin::open::service::with_service(&open, |service| {
         listing::listed(service, false)
-    })?;
+    }) {
+        Ok(listed) => Ok(listed),
+        Err(refusal) if upgradable(&refusal) => Err(refusal),
+        Err(refusal) => return Err(refusal),
+    };
     let lock = layerfs_home::lock::home::take(home_dir)?;
     if paths::store_record(home_dir, name).exists() {
         return Err(refused("Exists", format!("a Store named {name} exists")));
@@ -322,6 +332,14 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         }
         return Err(refusal);
     }
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(outdated) => {
+            drop(lock);
+            crate::admin::status::observed::record(home_dir, name, None, &reach);
+            return Err(outdated);
+        }
+    };
     let mut projects = Vec::new();
     for project in listed {
         let stack = SdkValue::text(hex(&project.stack.to_bytes()));
@@ -331,6 +349,33 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     drop(lock);
     crate::admin::status::observed::record(home_dir, name, None, &reach);
     Ok(answer(&record, "connected", Some(&projects)))
+}
+
+/// Whether an open refused `refusal` only because its schema is of an older
+/// format `store upgrade` brings to the latest.
+fn upgradable(refusal: &SdkRefusal) -> bool {
+    refusal.code == crate::admin::status::state::OLD_STORE
+        && layerfs_persistence::upgradable_store(&refusal.message)
+}
+
+/// Records the projects connected Store `name`'s schema holds that this
+/// home has no record of, as a first connect does: after `store upgrade` of
+/// a Store connected while its format was older (and so with no projects).
+/// A project already recorded is left as it is.
+pub fn record_projects(home_dir: &Path, name: &str) -> Result<()> {
+    let record = StoreRecord::of(home_dir, name)?;
+    let open = OpenArgs::of_record(home_dir, name, &record)?;
+    let listed = crate::admin::open::service::with_service(&open, |service| {
+        listing::listed(service, false)
+    })?;
+    let _lock = layerfs_home::lock::home::take(home_dir)?;
+    for project in listed {
+        if ProjectRecord::read(home_dir, name, &project.name)?.is_none() {
+            let stack = SdkValue::text(hex(&project.stack.to_bytes()));
+            ProjectRecord::found(name, &project.name, stack).write(home_dir)?;
+        }
+    }
+    Ok(())
 }
 
 /// A dry run's answer: `{ ok, outcome: tested, store, url, here, machines
