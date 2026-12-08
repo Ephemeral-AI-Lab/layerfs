@@ -91,6 +91,7 @@ fn setup(
             }
         })));
         let done = service.execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -317,6 +318,7 @@ fn foldback_while_head_moves() {
                 written += 1;
                 let done = service.execute_control(&layerfs_protocol::daemon::Request::Commit(
                     layerfs_protocol::daemon::CommitControl {
+                        author: None,
                         token,
                         force: false,
                         message: None,

@@ -279,6 +279,7 @@ impl Control {
     }
     fn commit(&mut self, token: WorkspaceToken) {
         match self.call(Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: Some("host mode".into()),

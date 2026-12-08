@@ -649,6 +649,7 @@ impl Service {
 /// One Workspace Commit, as the daemon's `workspace.commit` runs it.
 pub fn commit(workspace: &BoundWorkspace) -> Result<CommitSuccess, Box<CommitFailure>> {
     workspace.commit_captured(&CommitOptions {
+        author: None,
         force: false,
         message: Some("adversary".to_owned()),
         expected: None,
@@ -660,6 +661,7 @@ pub fn commit(workspace: &BoundWorkspace) -> Result<CommitSuccess, Box<CommitFai
 /// on the separate path (the held-lane connection on PostgreSQL).
 pub fn commit_forced(workspace: &BoundWorkspace) -> Result<CommitSuccess, Box<CommitFailure>> {
     workspace.commit_captured(&CommitOptions {
+        author: None,
         force: true,
         message: Some("adversary forced".to_owned()),
         expected: None,

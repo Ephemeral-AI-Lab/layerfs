@@ -98,6 +98,7 @@ fn parallel_workspace_commits_keep_distinct_captures_and_one_admission_each() {
             }
             let result = service.execute_control(&layerfs_protocol::daemon::Request::Commit(
                 layerfs_protocol::daemon::CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,

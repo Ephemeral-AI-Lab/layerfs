@@ -69,13 +69,14 @@ pub fn call(
             ref path,
             force,
             ref expected,
+            ref author,
         } => {
             let path = serve::by_name(&host, path.as_deref())?;
             let force = force.unwrap_or(false);
             serve::commit_with(
                 &host,
                 path.as_deref(),
-                (force, expected.as_deref()),
+                (force, expected.as_deref(), author.as_deref()),
                 (
                     &mut |id, name| {
                         let op = StoreOp::ListBranches {

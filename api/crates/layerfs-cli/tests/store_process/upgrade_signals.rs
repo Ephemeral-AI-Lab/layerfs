@@ -780,7 +780,7 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
     let Some(home_commit) = fixture_home("commit") else {
         return;
     };
-    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 13);
+    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 23);
     child.kill().unwrap();
     common::ended(&mut child);
     settle_dead_op(&home_commit, true);

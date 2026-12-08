@@ -168,6 +168,7 @@ fn change(workspace: &BoundWorkspace, tag: &str, files: usize) {
 
 fn refused_commit(workspace: &BoundWorkspace) -> Verdict {
     verdict(&workspace.commit_captured(&CommitOptions {
+        author: None,
         force: false,
         message: Some(REFUSE.into()),
         expected: None,

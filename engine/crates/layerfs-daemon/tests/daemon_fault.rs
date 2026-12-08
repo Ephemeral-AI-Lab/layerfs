@@ -146,6 +146,7 @@ fn commit(fixture: &Fixture, token: WorkspaceToken) {
     let done = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,
@@ -184,6 +185,7 @@ fn commit_panic_clears_committing_and_allows_force_unmount() {
             fixture
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,
@@ -232,6 +234,7 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
             fixture
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    author: None,
                     token,
                     force: false,
                     message: None,
@@ -273,6 +276,7 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
     let retry_commit = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: None,

@@ -302,6 +302,7 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
         changes,
         run::WriteOptions {
             message: args.get_text("message"),
+            author: args.get_text("author"),
             expected: args.get_text("expected"),
             show_changes: args.get_bool("showChanges"),
             parent_floor: args.get_text("parentFloor"),

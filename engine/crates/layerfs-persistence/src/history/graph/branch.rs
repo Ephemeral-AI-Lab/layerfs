@@ -149,7 +149,7 @@ impl SnapshotRows {
     }
     /// The Branch's head Commit, when it has one and its row exists.
     pub(crate) fn head(&self) -> HistoryResult<Option<CommitRecord>> {
-        self.part(12..30).as_ref().map(commit_row).transpose()
+        self.part(12..31).as_ref().map(commit_row).transpose()
     }
 }
 
@@ -195,7 +195,7 @@ fn snapshot_of(mut rows: Vec<Row>) -> HistoryResult<Option<SnapshotRows>> {
     let Some(row) = rows.pop() else {
         return Ok(None);
     };
-    if row.cells.len() != 30 {
+    if row.cells.len() != 31 {
         return Err(HistoryError::Integrity("catalog row"));
     }
     Ok(Some(SnapshotRows {
@@ -244,9 +244,9 @@ const CONTEXT_NAMED: &str = "read_context_named";
 const CONTEXT_NODE: &str = "read_context_node";
 
 /// Columns of a context statement's rows: the kind (0 the context row, 1 a
-/// marker row), the stack (5), the Branch (6), the Commit (18), the Layer
+/// marker row), the stack (5), the Branch (6), the Commit (19), the Layer
 /// (8), the node's serial, the recorded Branch (6) and a marker (3).
-const CONTEXT_COLUMNS: usize = 48;
+const CONTEXT_COLUMNS: usize = 49;
 
 /// A read call's context in one statement (#818 R5): PostgreSQL's
 /// [`layerfs_history::HistoryCatalog::read_context`]. The rows are one
@@ -305,11 +305,11 @@ fn context_of(rows: Vec<Row>, target: &ContextTarget) -> HistoryResult<ReadConte
         };
         context.branch = Some(branch_row(&branch)?);
     }
-    let commit = columns(&first, 12..30)
+    let commit = columns(&first, 12..31)
         .as_ref()
         .map(commit_row)
         .transpose()?;
-    let layer = columns(&first, 30..38)
+    let layer = columns(&first, 31..39)
         .as_ref()
         .map(layer_row)
         .transpose()?;
@@ -323,22 +323,22 @@ fn context_of(rows: Vec<Row>, target: &ContextTarget) -> HistoryResult<ReadConte
     // into its own result: a caller meets a bad one where it read that
     // part before, after the ownership check and the tree's open.
     let removals = || -> HistoryResult<_> {
-        let serial = unsigned(&first, 38)?;
+        let serial = unsigned(&first, 39)?;
         let mut markers = Vec::with_capacity(rows.len());
         for row in rows {
             if kind(&row)? != 1 {
                 return Err(HistoryError::Integrity("path marker"));
             }
             markers.push(PathRemovalRecord {
-                path: cell(&row, 45)?,
-                frontier_serial: unsigned(&row, 46)?,
-                removed_ms: cell::<i64>(&row, 47)?,
+                path: cell(&row, 46)?,
+                frontier_serial: unsigned(&row, 47)?,
+                removed_ms: cell::<i64>(&row, 48)?,
             });
         }
         Ok(Some((serial, markers)))
     };
     context.removals = Some(removals());
-    context.recorded = Some(columns(&first, 39..45).as_ref().map(branch_row).transpose());
+    context.recorded = Some(columns(&first, 40..46).as_ref().map(branch_row).transpose());
     Ok(context)
 }
 

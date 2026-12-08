@@ -97,6 +97,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             place: MountPlace::new(None, Some("machine-1")),
         },
         Request::Commit(CommitControl {
+            author: None,
             token,
             force: false,
             message: Some("agent".into()),

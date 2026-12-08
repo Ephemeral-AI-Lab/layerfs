@@ -378,6 +378,7 @@ fn commit_row(record: &CommitRecord, branch: Option<&str>, used: Use) -> SdkValu
         fields.push(("messageTruncated", SdkValue::Bool(cut)));
     }
     fields.extend([
+        ("author", SdkValue::opt_text(meta.author.as_deref())),
         ("branch", SdkValue::opt_text(branch)),
         (
             "parent",
@@ -437,6 +438,7 @@ fn layer_row(record: &LayerRecord, source: Option<&str>, used: Use) -> SdkValue 
         fields.push(("messageTruncated", SdkValue::Bool(false)));
     }
     fields.extend([
+        ("author", SdkValue::Null),
         ("branch", SdkValue::text(MAIN)),
         (
             "parent",

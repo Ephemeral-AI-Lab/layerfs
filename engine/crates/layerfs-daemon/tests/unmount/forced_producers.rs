@@ -580,6 +580,7 @@ fn commit(
 ) -> JoinHandle<Finished> {
     thread::spawn(move || {
         let request = Request::Commit(layerfs_protocol::daemon::CommitControl {
+            author: None,
             token,
             force: false,
             message: None,

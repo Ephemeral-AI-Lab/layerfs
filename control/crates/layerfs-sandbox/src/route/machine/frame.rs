@@ -160,12 +160,14 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             path,
             force,
             expected,
+            author,
         } => {
             fields.push(("path", opt(path)));
             fields.extend(message(sent).map(|m| ("message", m)));
             said = true;
             fields.extend(force.map(|f| ("force", SdkValue::Bool(f))));
             fields.extend(expected.as_deref().map(|e| ("expected", text(e))));
+            fields.extend(author.as_deref().map(|a| ("author", text(a))));
         }
         Call::Unmount {
             path,
@@ -364,6 +366,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
             path: text("path"),
             expected: text("expected"),
             force: flag("force"),
+            author: text("author"),
         },
         Op::Unmount => Call::Unmount {
             path: text("path"),

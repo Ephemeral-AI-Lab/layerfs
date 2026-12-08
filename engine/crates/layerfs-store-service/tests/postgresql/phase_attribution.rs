@@ -531,6 +531,7 @@ impl Run {
             &daemon_work,
             || {
                 workspace.commit_captured(&CommitOptions {
+                    author: None,
                     force: false,
                     message: Some(label.to_owned()),
                     expected: None,

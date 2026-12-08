@@ -14,7 +14,10 @@ mod unmount;
 pub use capacity::{
     AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
 };
-pub use commit::{CommitControl, ConflictReport, MergedCommit, TEXT_FIELD_LIMIT};
+pub use commit::{
+    author_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_AUTHOR_BYTES,
+    TEXT_FIELD_LIMIT,
+};
 pub use forced::{
     AbortDisposition, CommitKnowledge, DetachDisposition, ForceUnmounted, ForcedCleanup,
     ForcedFacts, ForcedOutcome,

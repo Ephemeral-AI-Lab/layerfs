@@ -70,6 +70,8 @@ pub struct BranchMerge {
     pub expected: Option<String>,
     /// The merge Commit's message.
     pub message: Option<String>,
+    /// Who makes the merge Commit (#1104).
+    pub author: Option<String>,
 }
 
 /// `branch.publish(project, branch, { at, expected, force })`.

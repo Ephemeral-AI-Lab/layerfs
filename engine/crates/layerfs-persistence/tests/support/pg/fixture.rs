@@ -16,6 +16,12 @@ pub const SCHEMA: &str = "layerfs";
 impl FixtureDb {
     /// Restores `postgresql/v3/store.sql` into database `lfs804_<tag>_<pid>`.
     pub fn restore(admin: &str, tag: &str) -> Self {
+        Self::restore_from(admin, tag, "postgresql/v3")
+    }
+
+    /// Restores the fixture in `folder` (its `store.sql`) into database
+    /// `lfs804_<tag>_<pid>`.
+    pub fn restore_from(admin: &str, tag: &str, folder: &str) -> Self {
         let name = format!("lfs804_{tag}_{}", std::process::id());
         let mut client = postgres::Client::connect(admin, postgres::NoTls).unwrap();
         client
@@ -27,7 +33,9 @@ impl FixtureDb {
         let url = format!("{admin} dbname={name}");
         let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         let dump = std::fs::read_to_string(
-            super::super::upgrade::fixtures().join("postgresql/v3/store.sql"),
+            super::super::upgrade::fixtures()
+                .join(folder)
+                .join("store.sql"),
         )
         .unwrap();
         let mut pending = String::new();

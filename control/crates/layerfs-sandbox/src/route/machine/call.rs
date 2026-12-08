@@ -206,6 +206,8 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Who makes the Commit (#1104).
+        author: Option<String>,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {

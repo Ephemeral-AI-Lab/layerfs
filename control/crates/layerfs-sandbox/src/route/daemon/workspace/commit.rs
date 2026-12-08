@@ -30,6 +30,7 @@ impl WorkspaceApi<'_> {
             token,
             force: false,
             message: None,
+            author: None,
             expected: None,
         });
         match self.exchange(request.clone())? {

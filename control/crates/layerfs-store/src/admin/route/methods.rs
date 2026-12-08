@@ -207,6 +207,7 @@ impl StoreOp<'_> {
                 .opt("name", r.into.as_deref())
                 .opt("expected", r.expected.as_deref())
                 .opt("message", r.message.as_deref())
+                .opt("author", r.author.as_deref())
                 .json("units", r.units.as_ref()),
             Self::Publish(r) => args
                 .text("branch", &r.branch)

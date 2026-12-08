@@ -1,7 +1,7 @@
 {
- "version": 25,
+ "version": 26,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -149,6 +149,14 @@
    "node": "log_tag: \"tag\"",
    "python": "log_tag=\"tag\"",
    "help": "tags this call's line in the call log, as today; a setting of the caller, not call context"
+  },
+  {
+   "name": "author",
+   "kind": "Text",
+   "cli": "--author <name>, else LAYERFS_AUTHOR=<name> (a setting)",
+   "node": "author: \"agent-a\"",
+   "python": "author=\"agent-a\"",
+   "help": "who makes the call, 1 to 255 bytes with no control character; required on every call (else LAYERFS_AUTHOR), refused InvalidInput when missing; every Commit the call makes records it"
   },
   {
    "name": "from",
@@ -4881,6 +4889,7 @@
        "sometimes": [
         "message",
         "message_truncated",
+        "author",
         "source_branch"
        ]
       },
@@ -4888,6 +4897,7 @@
        "commit",
        "message",
        "message_truncated",
+       "author",
        "source_branch",
        "branch",
        "parent",
@@ -4909,7 +4919,7 @@
        "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\"},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\"}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}",
        "main: {\"items\":[{\"commit\":\"6f0a2b9c\",\"source_branch\":\"agent\"},{\"commit\":\"32ab9e01\"}]}"
       ],
-      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
+      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"author\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"author\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
      },
      "dropped": [
       {
@@ -4972,13 +4982,15 @@
       "sometimes": [
        "branch",
        "parent",
-       "message"
+       "message",
+       "author"
       ]
      },
      "long": [
       "branch",
       "parent",
       "message",
+      "author",
       "commit",
       "second_parent",
       "base",
@@ -5000,9 +5012,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\"}"
+       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"author\":\"agent-a\"}"
       ],
-      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
+      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"author\":\"agent-a\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
      },
      "dropped": [
       {

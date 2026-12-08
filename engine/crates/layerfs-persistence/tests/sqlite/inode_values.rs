@@ -342,8 +342,13 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
         }
     }
     // Schema version 2 (36 to 38, 42 to 44) recorded no Commit attempt
-    // (#776 R1): refused by name at open, naming `store upgrade` (#804).
-    for version in [36, 37, 38, 42, 43, 44] {
+    // (#776 R1), schema version 3 (56 to 58, 62 to 64) no Commit author
+    // (#1104): refused by name at open, naming `store upgrade` (#804).
+    for (version, name) in [36, 37, 38, 42, 43, 44]
+        .map(|v| (v, "SQLite Store schema version 2"))
+        .into_iter()
+        .chain([56, 57, 58, 62, 63, 64].map(|v| (v, "SQLite Store schema version 3")))
+    {
         let temp = Temp::new("inode-values-v2-store");
         let path = temp.join("store.sqlite");
         drop(create(&path));
@@ -357,7 +362,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
         ] {
             match opened {
                 Some(PersistenceError::Refused { status }) => assert!(
-                    status.starts_with("SQLite Store schema version 2")
+                    status.starts_with(name)
                         && status.contains("layerfs store upgrade <store>")
                         && layerfs_persistence::upgradable_store(&status)
                         && layerfs_persistence::outdated_store(&status).is_some(),
@@ -400,7 +405,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 56);
+    assert_eq!(version, 76);
     SqliteHandles::open_writable(config(&path), BINDING, [73; 32]).unwrap();
 }
 

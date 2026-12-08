@@ -1344,7 +1344,8 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
 #[test]
 fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     let spec = read(SPEC);
-    assert_eq!(spec.get_int("version"), Some(25));
+    // 26: the global option `author` and the Commit's author (#1104)
+    assert_eq!(spec.get_int("version"), Some(26));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

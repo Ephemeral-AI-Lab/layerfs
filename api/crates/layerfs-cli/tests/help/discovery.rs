@@ -38,7 +38,7 @@ fn version_identifies_source_and_features_without_a_home() {
     // the Store formats this build writes (#804 §2)
     assert_eq!(
         json::print(value.get("formats").unwrap()),
-        r#"{"sqlite":3,"postgresql":4}"#
+        r#"{"sqlite":4,"postgresql":5}"#
     );
     assert!(!home.exists());
 }

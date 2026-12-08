@@ -13,9 +13,13 @@
 //! call log (#659), except for a call its table entry marks `quiet`, and
 //! with `LAYERFS_LOGS=0`.
 //!
-//! Three arguments belong to no table entry and are taken out before the
+//! Four arguments belong to no table entry and are taken out before the
 //! check: `log_tag`, and the global options of the call surface (2.0),
-//! `detail` (the long form) and `with` (the sections to add). A migrated
+//! `detail` (the long form), `with` (the sections to add) and `author`
+//! (who makes the call, #1104). Every call needs an author: the `author`
+//! argument, else `LAYERFS_AUTHOR`; a call without one is refused
+//! `InvalidInput` before any effect. Once the arguments are checked it goes
+//! back into them as `author`, so every Commit the call makes records it. A migrated
 //! call's result is shaped by [`shape`](crate::dispatch::answer::shape) into the form asked;
 //! a refusal leaves with one of the fourteen public codes
 //! ([`refusal`](crate::dispatch::answer::refusal)). A panic in a call ends
@@ -63,6 +67,10 @@ pub const DETAIL: &str = "detail";
 /// The global option that names the sections to add; no table entry
 /// declares it. The shell takes `--with a,b`, Node `with: ["a", "b"]`.
 pub const WITH: &str = "with";
+/// The global option that names who makes the call (#1104); no table entry
+/// declares it. The shell takes `--author <name>`, Node `author: "<name>"`;
+/// `LAYERFS_AUTHOR` gives it when the call does not.
+pub const AUTHOR: &str = "author";
 
 /// The home a call uses, found in its LayerFS root: `root` when given,
 /// else `LAYERFS_ROOT`, else `~/.layerfs` (O28); the root itself while it
@@ -319,6 +327,30 @@ fn take_tag(args: &mut SdkValue) -> Option<Option<String>> {
     })
 }
 
+/// The global option `author` (#1104), taken out of `args`, else
+/// `LAYERFS_AUTHOR`: 1 to [`layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES`] bytes
+/// with no control character. A call without one is refused.
+fn take_author(spec: &Call, args: &mut SdkValue) -> Result<String, SdkRefusal> {
+    let invalid = |why: String| refused("InvalidInput", format!("{}: {why}", spec.name()));
+    let author = match take(args, AUTHOR) {
+        None | Some(SdkValue::Null) => std::env::var("LAYERFS_AUTHOR").ok(),
+        Some(SdkValue::Text(author)) => Some(author),
+        Some(_) => return Err(invalid("`author` must be text".to_owned())),
+    };
+    let Some(author) = author.filter(|author| !author.is_empty()) else {
+        return Err(invalid(
+            "every call needs an author: pass --author <name> or set LAYERFS_AUTHOR".to_owned(),
+        ));
+    };
+    if !layerfs_protocol::daemon::author_is_valid(&author) {
+        return Err(invalid(format!(
+            "`author` must be 1 to {} bytes with no control character",
+            layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES
+        )));
+    }
+    Ok(author)
+}
+
 /// Whether `args` asks for the long form (`detail: true`), without taking
 /// it out: what a front end reads to print a refusal in the form asked.
 pub fn asks_detail(args: &SdkValue) -> bool {
@@ -484,11 +516,15 @@ fn scoped(
         .ok_or_else(|| refused("InvalidInput", format!("no call named `{name}`")))?;
     let mut args = args;
     let asked = take_asked(spec, &mut args)?;
+    let author = take_author(spec, &mut args)?;
     let mut args = SdkValue::Map(arguments::check(spec, args)?);
     // logged as the caller asked, before the scope rewrites the arguments
     log.argv = Some(call_log::argv(spec, &args, &asked, scope));
     if let Some(scope) = scope {
         args = scope.apply(spec, args)?;
+    }
+    if let SdkValue::Map(fields) = &mut args {
+        fields.push((AUTHOR.to_owned(), SdkValue::Text(author)));
     }
     let home = home(home_path)?;
     crate::dispatch::guard::platform_policy::check(&home, spec.policy, &args)?;

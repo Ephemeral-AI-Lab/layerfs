@@ -11,14 +11,14 @@ use std::path::{Path, PathBuf};
 
 /// The schema base of each SQLite format's `user_version` range: `+6` with
 /// the acquisition tables, `+0/1/2` for the pack layout (rule 4).
-const BASES: [(i64, i64); 3] = [(1, 16), (2, 36), (3, 56)];
+const BASES: [(i64, i64); 4] = [(1, 16), (2, 36), (3, 56), (4, 76)];
 
-/// The highest `user_version` this build knows (schema 3 with acquisition
+/// The highest `user_version` this build knows (schema 4 with acquisition
 /// tables, layout 2).
-const HIGHEST: i64 = 64;
+const HIGHEST: i64 = 84;
 
 /// `(schema, acquisition * 3 + layout)` of a `user_version` this family of
-/// encodings names: schema 1, 2 and 3, and a later schema on the same `+20`
+/// encodings names: schema 1 to 4, and a later schema on the same `+20`
 /// step. Transient (39–41, 45–47) and retired (1–15) values are not.
 pub(crate) fn decode(user_version: i64) -> Option<(i64, i64)> {
     if user_version < 16 {
@@ -51,7 +51,7 @@ pub(crate) enum Header {
     Transient,
     /// 1–15: the retired 2.0 development versions.
     Retired,
-    /// Above every encoding this build knows (> 64) but not on the `+20`
+    /// Above every encoding this build knows (> 84) but not on the `+20`
     /// scheme: written by a newer build all the same.
     Beyond,
     /// Any other value.
@@ -78,7 +78,7 @@ pub(crate) fn classify(application_id: i64, user_version: i64) -> Header {
 pub(crate) fn format(header: Header) -> Format {
     let (version, status) = match header {
         Header::Schema(SQLITE_LATEST) => (Some(SQLITE_LATEST), FormatStatus::Current),
-        Header::Schema(2) => (Some(2), FormatStatus::Outdated),
+        Header::Schema(v @ (2 | 3)) => (Some(v), FormatStatus::Outdated),
         Header::Schema(v) if v > SQLITE_LATEST => (Some(v), FormatStatus::Newer),
         Header::Beyond => (None, FormatStatus::Newer),
         Header::Schema(v) => (Some(v), FormatStatus::Unsupported),
@@ -94,10 +94,10 @@ pub(crate) fn format(header: Header) -> Format {
 }
 
 /// Why a Store of `header` is not upgraded, by name; `None` for a Store
-/// the chain takes (schema 2) or that is current.
+/// the chain takes (schema 2 or 3) or that is current.
 pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError> {
     let text = match header {
-        Header::Schema(2) | Header::Schema(SQLITE_LATEST) => return None,
+        Header::Schema(2 | 3) | Header::Schema(SQLITE_LATEST) => return None,
         Header::Foreign => "not a LayerFS SQLite Store (another application_id)".to_owned(),
         Header::Schema(1) => format!(
             "SQLite Store schema version 1 (user_version {user_version}, a 1.x Store before \
