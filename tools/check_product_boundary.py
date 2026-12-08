@@ -1609,6 +1609,8 @@ PANIC_BOUNDARIES = (
     ),
     # clippy's `redundant_closure` makes this `AssertUnwindSafe(job)`, not `|| job()`.
     ("api/crates/layerfs-node/src/control.rs", "run_reserved", ("job(",), (), True),
+    # each helper thread runs one job the same way
+    ("api/crates/layerfs-node/src/control.rs", "run_one", ("job(",), (), True),
 )
 PANIC_MISSING = "panic boundary: fn {function} is missing or has no block; its work must run inside catch_unwind"
 PANIC_ESCAPES = "panic boundary: {call} runs outside catch_unwind in {function}"

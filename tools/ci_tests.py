@@ -412,6 +412,16 @@ FAULT = (
     ),
     fault("layerfs-store", "bucket", "doctor_deadline::expired_budget_sends_no_request"),
     fault(
+        "layerfs-inspect",
+        "inspect_admission",
+        "the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline",
+    ),
+    fault(
+        "layerfs-sandbox",
+        "lifecycle",
+        "dead_daemon::a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon",
+    ),
+    fault(
         "layerfs-store",
         "backup",
         "progress::a_panic_in_the_transfer_returns_an_error_after_its_updates",
@@ -529,6 +539,12 @@ FAULT = (
         "and_unmount_stops_at_requests",
         "forget_underflow::fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps_exactly_one",
         "reader_health::fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibling",
+        requires="linux_fuse",
+    ),
+    fault(
+        "layerfs-daemon",
+        "mounted",
+        "failure_scope::a_quarantined_workspace_reader_keeps_its_failure_while_a_sibling_still_reads",
         requires="linux_fuse",
     ),
     fault(

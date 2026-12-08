@@ -1192,8 +1192,16 @@ class PanicBoundaryTests(unittest.TestCase):
         """The line of `needle`'s first occurrence in `source`."""
         return source.count("\n", 0, source.index(needle)) + 1
 
+    # `control.rs` holds two entries; a test that writes `run_reserved` alone keeps this guarded `run_one`
+    RUN_ONE = "fn run_one(&self) {\n    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));\n}\n"
+
     def findings(self, sources, include_sdk=True):
-        """The findings on a tree of the live entry files with `sources`, by path, replaced."""
+        """The findings on a tree of the live entry files with `sources`, by path, replaced. A
+        replaced `control.rs` without its own `fn run_one` gets the guarded `RUN_ONE` after it."""
+        sources = dict(sources)
+        control = sources.get(self.NODE_CONTROL)
+        if control is not None and "fn run_one" not in control:
+            sources[self.NODE_CONTROL] = control + self.RUN_ONE
         with TemporaryDirectory() as directory:
             root = Path(directory)
             for relative, *_ in PANIC_BOUNDARIES:
@@ -1373,6 +1381,18 @@ class PanicBoundaryTests(unittest.TestCase):
         ):
             with self.subTest(body=body):
                 self.assertEqual(self.findings({self.NODE_CONTROL: "fn run_reserved(&self) {\n" + body + "}\n"}), [])
+
+    def test_a_helper_thread_s_job_runs_inside_catch_unwind_too(self):
+        live = (self.REPOSITORY / self.NODE_CONTROL).read_text()
+        start = live.index("fn run_one(")
+        guarded = "let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));"
+        self.assertIn(guarded, live[start:])
+        bare = live[:start] + live[start:].replace(guarded, "job();", 1)
+        line = bare.count("\n", 0, bare.index("job();", start)) + 1
+        self.assertEqual(
+            self.findings({self.NODE_CONTROL: bare}), [self.outside(self.NODE_CONTROL, line, "job(", "run_one")]
+        )
+        self.assertEqual(self.findings({self.NODE_CONTROL: bare}, include_sdk=False), [])
 
     def test_only_the_entry_function_is_judged(self):
         # a guard in another function, or one that takes a closure built outside it, covers nothing
