@@ -691,6 +691,7 @@ fn worker_box_home(tag: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn worker_inited_project_keeps_manifest_across_move_to_native_and_back() {
     let (home, root) = worker_box_home("worker-manifest");
     let folder = tempdir("worker-manifest-folder");
@@ -742,13 +743,9 @@ fn worker_inited_project_keeps_manifest_across_move_to_native_and_back() {
     let doc = ok(
         &home,
         "project.doctor",
-        &[
-            ("project", t("shop/api")),
-            ("full", SdkValue::Bool(true)),
-            ("detail", SdkValue::Bool(true)),
-        ],
+        &[("project", t("shop/api")), ("detail", SdkValue::Bool(true))],
     );
-    assert_eq!(doc.get("ok"), Some(&SdkValue::Bool(true)), "{doc:?}");
+    assert_eq!(doc.get_text("status"), Some("ok"), "{doc:?}");
 
     ok(
         &home,
@@ -831,17 +828,9 @@ fn move_and_sandbox_repair_an_existing_incomplete_project_record() {
     let doc_before = ok(
         &home,
         "project.doctor",
-        &[
-            ("project", t("shop/api")),
-            ("full", SdkValue::Bool(true)),
-            ("detail", SdkValue::Bool(true)),
-        ],
+        &[("project", t("shop/api")), ("detail", SdkValue::Bool(true))],
     );
-    assert_eq!(
-        doc_before.get("ok"),
-        Some(&SdkValue::Bool(false)),
-        "{doc_before:?}"
-    );
+    assert_ne!(doc_before.get_text("status"), Some("ok"), "{doc_before:?}");
 
     ok(
         &home,

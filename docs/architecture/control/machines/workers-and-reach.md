@@ -769,13 +769,12 @@ lock. A worker that ends before that without a record (a signal) leaves
 the marker with the startup lock free, which reads as a failed start
 ("the worker ended before publishing its endpoints"); a held startup lock
 means the start is still in progress. `machine start` removes a leftover
-marker before it spawns the worker it waits for. While no worker listens,
-`machine.worker.endpoint` is a warning naming the failure by its cause
-(a stopped host machine: calls are refused until `layerfs machine start
-<host>`; a failed `machine start`; a failed background start: calls run
-directly), its evidence adding `start_failure`, with `layerfs machine
-start <host>` as the fix. A start that fails again is not backed off: each
-call that finds no worker tries once (an owner decision is pending).
+marker before it spawns the worker it waits for. No doctor check reports
+the record: the host machine has no worker node in the doctor's tree, so
+the host worker's endpoint check went with #900, and `machine get --with
+live` shows the worker's health, not the record. A start that fails again
+is not backed off: each call that finds no worker tries once (an owner
+decision is pending).
 
 Each such call adds one trace line, `{event: "worker.route", op, worker,
 route: "direct", reason}`, and the step `background_start` (the time from

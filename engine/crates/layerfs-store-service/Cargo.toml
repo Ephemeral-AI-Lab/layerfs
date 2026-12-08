@@ -49,6 +49,42 @@ path = "tests/standalone/commit_abort_failed_save.rs"
 name = "commit_abort_paused_commit_sweeps"
 path = "tests/standalone/commit_abort_paused_commit_sweeps.rs"
 
+[[test]]
+name = "commit_abort_release"
+path = "tests/standalone/commit_abort_release.rs"
+
+[[test]]
+name = "commit_abort_release_in_order"
+path = "tests/standalone/commit_abort_release_in_order.rs"
+
+[[test]]
+name = "commit_abort_paused_third_a"
+path = "tests/standalone/commit_abort_paused_third_a.rs"
+
+[[test]]
+name = "commit_abort_paused_third_b"
+path = "tests/standalone/commit_abort_paused_third_b.rs"
+
+[[test]]
+name = "allocators_cold_cd"
+path = "tests/standalone/allocators_cold_cd.rs"
+
+[[test]]
+name = "allocators_warm"
+path = "tests/standalone/allocators_warm.rs"
+
+[[test]]
+name = "allocators_raced"
+path = "tests/standalone/allocators_raced.rs"
+
+[[test]]
+name = "allocators_raced_b"
+path = "tests/standalone/allocators_raced_b.rs"
+
+[[test]]
+name = "allocators_raced_c"
+path = "tests/standalone/allocators_raced_c.rs"
+
 [features]
 # Test-only fault switches for reclaim thread panic recovery tests (#214).
 # Never a default feature; checked by the boundary guard.

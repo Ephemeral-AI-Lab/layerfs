@@ -1,4 +1,5 @@
 mod argv;
+mod author;
 mod backup_connect;
 mod closed_streams;
 #[path = "../support/mod.rs"]

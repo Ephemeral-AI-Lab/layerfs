@@ -353,8 +353,8 @@ kind or kernel route is an engine change, not a platform.
 The host worker transport uses three owner-only Unix sockets under the host
 machine directory: ordinary calls, streamed file writes and management. Directories may permit traversal by Sandbox processes
 without granting them read or write access. Each socket remains mode 0600.
-Doctor and `machine get --with live` report a leftover socket (no listener,
-or not yet 0600) as health `stale`, a notice on `machine.worker.endpoint`,
+`machine get --with live` reports a leftover socket (no listener, or not
+yet 0600) as health `stale` (doctor has no host worker node since #900),
 only when its locks are free (the startup lock, then `worker.lock`, each
 tried once without waiting, never created): the next start replaces it.
 While a worker holds `worker.lock` (between bind and its private mode,

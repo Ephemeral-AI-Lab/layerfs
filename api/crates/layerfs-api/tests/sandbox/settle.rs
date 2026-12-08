@@ -111,6 +111,7 @@ fn init_shop_api(home: &Path, folder: &Path) {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
     let home = tempdir("dead-ops");
     let folder = tempdir("folder");
@@ -858,7 +859,7 @@ mod with_machine {
         let script = format!(
             r#"#!/bin/sh
 if [ "$1" = "-H" ]; then shift 2; fi
-state="$(cat "{}" 2>/dev/null || echo missing)"
+state="$(cat "{state}" 2>/dev/null || echo missing)"
 case "$1" in
   version) echo "27.0.0"; exit 0 ;;
   inspect)
@@ -866,7 +867,7 @@ case "$1" in
       running) echo "running	machine-worker"; exit 0 ;;
       exited) echo "exited	machine-worker"; exit 0 ;;
       exited_and_mutate)
-        sed -i 's/"rt-before"/"rt-after"/g' "{}" 2>/dev/null || true
+        sed -i.bak 's/"rt-before"/"rt-after"/g' "{changed}" && rm -f "{changed}.bak"
         echo "exited	machine-worker"; exit 0 ;;
       fail) echo "daemon unreachable" >&2; exit 9 ;;
       *) echo "Error: No such object: $4" >&2; exit 1 ;;
@@ -874,8 +875,8 @@ case "$1" in
   *) echo "Error: No such object: $*" >&2; exit 1 ;;
 esac
 "#,
-            state_file.display(),
-            changed_sb.display()
+            state = state_file.display(),
+            changed = changed_sb.display()
         );
         std::fs::write(&docker, script).unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -614,6 +614,7 @@ fn successful_calls_clear_only_same_call_last_op() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+#[cfg(target_os = "linux")]
 struct MemS3 {
     endpoint: String,
     addr: std::net::SocketAddr,
@@ -622,17 +623,14 @@ struct MemS3 {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+// Linux only: the waiter's thread id and its blocked state come from
+// `gettid` and `/proc/self/task/<tid>/{stat,wchan}`.
+#[cfg(target_os = "linux")]
 fn thread_os_tid() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
+    u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_until_blocked(
     tid: &std::sync::atomic::AtomicU64,
     ready: impl Fn() -> bool,
@@ -645,26 +643,15 @@ fn wait_until_blocked(
     loop {
         let os_tid = tid.load(Ordering::Acquire);
         if os_tid != 0 && ready() {
-            #[cfg(target_os = "linux")]
-            {
-                let stat_path = format!("/proc/self/task/{os_tid}/stat");
-                let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
-                let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
-                let state = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().next())
-                    .unwrap_or("");
-                let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
-                if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
-                    return;
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = expect_wchan;
-                for _ in 0..1024 {
-                    std::thread::yield_now();
-                }
+            let stat_path = format!("/proc/self/task/{os_tid}/stat");
+            let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
+            let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("");
+            let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
+            if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
                 return;
             }
         }
@@ -677,11 +664,13 @@ fn wait_until_blocked(
 }
 
 /// Reports each PUT's key, then waits for a release before replying.
+#[cfg(target_os = "linux")]
 type PutGate = (
     std::sync::mpsc::Sender<String>,
     std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
 );
 
+#[cfg(target_os = "linux")]
 impl MemS3 {
     fn start(put_gate: Option<PutGate>) -> Self {
         use std::collections::HashMap;
@@ -861,6 +850,7 @@ impl MemS3 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for MemS3 {
     fn drop(&mut self) {
         self.done.store(true, std::sync::atomic::Ordering::Release);
@@ -871,6 +861,7 @@ impl Drop for MemS3 {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     use layerfs_home::disk::{paths, read_record, write_record};
@@ -992,15 +983,8 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     }
 
     let can_install = {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
     };
 
     if can_install {
@@ -1177,6 +1161,7 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sending() {
     use layerfs_home::disk::{paths, read_record, write_record};

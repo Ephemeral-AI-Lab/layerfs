@@ -359,8 +359,9 @@ fn update(
 /// asked with no lock held, so the machine records are written only if
 /// they did not change since they were read (else `Conflict`, nothing
 /// written: a `machine start` that finished meanwhile stays `running`),
-/// and the Sandboxes are marked only then (B2). A mark that fails is the
-/// call's (S4).
+/// and the Sandboxes are marked only then (B2). A Sandbox whose `runtime_id`
+/// changed since it was read (it was started again) is left as it is; a mark
+/// that fails is the call's (S4).
 pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
     use std::time::{Duration, Instant};
     const CHECK: Duration = Duration::from_secs(10);
@@ -399,7 +400,8 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
             if matches!(
                 native_runtime(home, sandbox),
                 Ok(Native::Stopped | Native::NeverStarted)
-            ) {
+            ) && runtime_unchanged(home, sandbox)?
+            {
                 mark(home, sandbox, true)?;
             }
         }
@@ -442,7 +444,17 @@ pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
         }
     }
     for sandbox in &unknown {
-        mark(home, sandbox, true)?;
+        if runtime_unchanged(home, sandbox)? {
+            mark(home, sandbox, true)?;
+        }
     }
     Ok(())
+}
+
+/// Whether `sandbox`'s record still names the runtime it was read with (a
+/// gone record counts as unchanged: [`mark`] writes nothing for it).
+fn runtime_unchanged(home: &Path, sandbox: &SandboxRecord) -> Result<bool> {
+    Ok(inventory::sandbox(home, sandbox.name())?.is_none_or(|now| {
+        now.to_record().get("runtime_id") == sandbox.to_record().get("runtime_id")
+    }))
 }

@@ -1,11 +1,10 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 //! The host machine's doctor (layerfs-project#227 §3.2) beside its worker:
 //! it starts no worker and leaves the control socket and lifetime lock as
-//! they are, whether the worker is absent, ready, stale or owned; and a
-//! Store's doctor names only an exact live worker lease as the worker's
-//! (`store.mount_holders`). The host machine has no worker node (§1.1): the
-//! worker's own state is `machine get --with live`'s. Reaches the walk (S1
-//! piece C): built `--no-run` until integration.
+//! they are, whether the worker is absent, ready, stale or owned. The host
+//! machine has no worker node (§1.1): the worker's own state is `machine get
+//! --with live`'s. Reaches the walk (S1 piece C): built `--no-run` until
+//! integration.
 
 use crate::fixture;
 
@@ -15,14 +14,13 @@ use layerfs_protocol::sdk::SdkValue;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
-use std::time::Duration;
 
 const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
 
 fn cli(home: &Fixture, words: &[&str]) -> SdkValue {
     let output = Command::new(CLI)
         .args(words)
-        .arg("--detail")
+        .args(["--detail", "--json"])
         .env("LAYERFS_ROOT", crate::root::root_of(&home.paths.home))
         .output()
         .unwrap();
@@ -61,13 +59,6 @@ fn doctor(home: &Fixture) -> SdkValue {
         "{report:?}"
     );
     report
-}
-
-fn list<'a>(value: &'a SdkValue, key: &str) -> &'a [SdkValue] {
-    match value.get(key) {
-        Some(SdkValue::List(rows)) => rows,
-        _ => panic!("{key} is absent: {value:?}"),
-    }
 }
 
 fn health(home: &Fixture) -> String {
@@ -127,48 +118,4 @@ fn the_doctor_observes_absent_ready_stale_and_owned_without_starting() {
     doctor(&home);
     drop(guard);
     assert!(home.paths.control.exists(), "the doctor changed the socket");
-}
-
-#[test]
-fn store_doctor_names_only_an_exact_live_worker_lease() {
-    let home = Fixture::new();
-    cli(&home, &["store", "create", "sample"]);
-    let mut worker = home.start();
-    let ping = home.ping();
-    let dir = paths::lease_dir(&home.paths.home, "sample");
-    fs::create_dir_all(&dir).unwrap();
-    let worker_file = dir.join(worker.pid().to_string());
-    let other_pid = std::process::id();
-    fs::write(dir.join(other_pid.to_string()), "1\n").unwrap();
-    fs::write(&worker_file, "1\n").unwrap();
-    // the Store's own node names its mount holders (`store.mount_holders`)
-    let find_holders = || {
-        let report = cli(&home, &["store", "doctor", "sample"]);
-        assert_eq!(report.get_text("id"), Some("store:sample"), "{report:?}");
-        let evidence = report
-            .get("evidence")
-            .unwrap_or_else(|| panic!("{report:?}"));
-        list(evidence, "holders").to_vec()
-    };
-    let partial = find_holders();
-    assert_eq!(partial.len(), 2);
-    assert!(partial
-        .iter()
-        .all(|row| row.get_text("kind") == Some("process")));
-
-    let exact = format!(
-        "1 {} {}\n",
-        ping.get_text("pid_start").unwrap(),
-        ping.get_text("pid_boot").unwrap()
-    );
-    fs::write(&worker_file, &exact).unwrap();
-    let holders = find_holders();
-    assert_eq!(holders.len(), 2);
-    assert_eq!(holders[0].get_int("pid"), Some(worker.pid()));
-    assert_eq!(holders[0].get_text("kind"), Some("host_worker"));
-    assert_eq!(holders[1].get_int("pid"), Some(i64::from(other_pid)));
-    assert_eq!(holders[1].get_text("kind"), Some("process"));
-    assert_eq!(fs::read_to_string(worker_file).unwrap(), exact);
-    home.drain();
-    assert!(worker.wait(Duration::from_secs(5)).success());
 }

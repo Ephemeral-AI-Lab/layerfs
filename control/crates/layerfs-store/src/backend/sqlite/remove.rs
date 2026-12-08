@@ -342,8 +342,9 @@ fn unfinished(name: &str, cause: SdkRefusal, deleted: &[String], stays: &str) ->
 }
 
 /// Deletes Store `name`'s folder, its Store file first (so a folder that
-/// cannot go has deleted the file, whose machine the answer names), then
-/// its step lock; a refusal comes with what it leaves.
+/// cannot go has deleted the file, whose machine the answer names), its
+/// record last (so the next remove still finds the Store), then its step
+/// lock; a refusal comes with what it leaves.
 fn remove_store_dir(
     home: &Path,
     name: &str,
@@ -358,7 +359,7 @@ fn remove_store_dir(
         }
         _ => {}
     }
-    std::fs::remove_dir_all(&dir)
+    empty_record_last(&dir, &paths::store_record(home, name))
         .map_err(|error| (failed(format!("{}: {error}", dir.display())), stays()))?;
     if let Some((path, lock)) = steps {
         let stays = format!("its step lock {} stays", path.display());
@@ -366,6 +367,29 @@ fn remove_store_dir(
     }
     layerfs_home::record::generation::moved(home);
     Ok(())
+}
+
+/// Deletes Store folder `dir`: every entry but its `record` first, then
+/// the record, then the folder. `remove_dir_all` deletes in listing order
+/// and stops at the first error, so a subfolder that cannot go could leave
+/// the folder without its record, and the next remove could not find the
+/// Store to finish.
+fn empty_record_last(dir: &Path, record: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path() == record {
+            continue;
+        }
+        match entry.file_type()?.is_dir() {
+            true => std::fs::remove_dir_all(entry.path())?,
+            false => std::fs::remove_file(entry.path())?,
+        }
+    }
+    match std::fs::remove_file(record) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::fs::remove_dir(dir)
 }
 
 /// What a remove answers: `left` (each sentence about what may remain)

@@ -614,18 +614,14 @@ fn a_retire_names_its_revision_and_never_fences_the_current_login() {
     assert_eq!(postgresql.get_int("stores"), Some(1), "{ping:?}");
     assert_eq!(postgresql.get_int("idle"), Some(1), "{ping:?}");
     assert_eq!(postgresql.get_int("lent"), Some(0), "{ping:?}");
-    // and so does the doctor's ping evidence
-    let report = ok(path, &["machine", "doctor", HOST_MACHINE, "--detail"]);
-    let Some(SdkValue::List(checks)) = report.get("tree").and_then(|tree| tree.get("checks"))
-    else {
-        panic!("doctor checks: {report:?}")
-    };
-    let pinged = checks
-        .iter()
-        .find(|row| row.get_text("check") == Some("machine.worker.ping"))
-        .and_then(|row| row.get("evidence"))
-        .and_then(|evidence| evidence.get("postgresql"))
-        .expect("the doctor's postgresql evidence");
+    // and so does the host machine's live worker fact (the host machine has
+    // no worker node in its doctor)
+    let machine = ok(path, &["machine", "get", HOST_MACHINE, "--with", "live"]);
+    let pinged = machine
+        .get("live")
+        .and_then(|live| live.get("worker"))
+        .and_then(|worker| worker.get("postgresql"))
+        .unwrap_or_else(|| panic!("the live worker's postgresql field: {machine:?}"));
     assert_eq!(pinged.get_int("idle"), Some(1), "{pinged:?}");
     drain(&home);
 }

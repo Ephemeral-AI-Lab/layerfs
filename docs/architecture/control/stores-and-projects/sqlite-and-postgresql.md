@@ -93,8 +93,9 @@ one holds no Store's bytes (#373 review item 6; one an earlier build
 half-removed may, and is swept and logged like any other). Under its final home and Store
 locks it sweeps again when the record names one, so a folder recorded
 meanwhile goes too, then deletes the Store's folder, its Store file first
-(a Store on a machine no call reaches goes the same way, by its records
-alone).
+and its `record.json` last, so a folder that cannot all go keeps the record
+and the next `store remove` finishes it (a Store on a machine no call
+reaches goes the same way, by its records alone).
 Every refusal there,
 after the worker's `Remove` and the leftover copies' deletes ran (a folder
 left, a home or Store lock's 120 s wait, the folder's own deletion), leaves
