@@ -43,6 +43,69 @@ pub struct KernelDirectoryListing {
     pub continuation: Option<Vec<u8>>,
     pub visited: usize,
 }
+/// Byte bound of one kernel directory reply, after subtracting fixed headers
+/// and dot entries already written. Used to size name selection and truncate
+/// to the fitting prefix before fetching attributes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelDirectoryBudget {
+    /// Remaining reply bytes available for listed directory entries.
+    pub bytes: usize,
+    /// Fixed wire bytes per entry before the name bytes.
+    pub entry_overhead: usize,
+    /// Wire alignment multiple per entry (8 for FUSE, 4 for NFS XDR).
+    pub align: usize,
+}
+impl KernelDirectoryBudget {
+    /// Wire size of one entry with `name_len` name bytes.
+    pub const fn entry_size(&self, name_len: usize) -> usize {
+        let align = if self.align == 0 { 1 } else { self.align };
+        (self.entry_overhead + name_len).next_multiple_of(align)
+    }
+    /// Upper bound on how many entries can fit in `self.bytes` (at least 1, at
+    /// most [`PAGE_ROWS`]).
+    pub const fn max_entries(&self) -> usize {
+        let min_entry = self.entry_size(1);
+        if min_entry == 0 {
+            return PAGE_ROWS;
+        }
+        let cap = self.bytes / min_entry;
+        if cap == 0 {
+            1
+        } else if cap > PAGE_ROWS {
+            PAGE_ROWS
+        } else {
+            cap
+        }
+    }
+    /// Number of entries in `names` that fit within `self.bytes`.
+    pub fn fitting_names(&self, names: &[(Vec<u8>, u64)]) -> usize {
+        let mut used = 0_usize;
+        let mut count = 0_usize;
+        for (name, _) in names {
+            let size = self.entry_size(name.len());
+            if used.saturating_add(size) > self.bytes {
+                break;
+            }
+            used += size;
+            count += 1;
+        }
+        count
+    }
+    /// Number of entries in `entries` that fit within `self.bytes`.
+    pub fn fitting_entries(&self, entries: &[KernelDirectoryEntry]) -> usize {
+        let mut used = 0_usize;
+        let mut count = 0_usize;
+        for entry in entries {
+            let size = self.entry_size(entry.name.len());
+            if used.saturating_add(size) > self.bytes {
+                break;
+            }
+            used += size;
+            count += 1;
+        }
+        count
+    }
+}
 /// Where one enumeration request reads and what its reply shows.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct KernelDirectoryRead {
@@ -52,6 +115,8 @@ pub struct KernelDirectoryRead {
     pub after: Option<Vec<u8>>,
     /// The reply shows each entry's facts (READDIRPLUS).
     pub attributes: bool,
+    /// Optional reply byte budget bounding name selection and fact fetching.
+    pub budget: Option<KernelDirectoryBudget>,
 }
 /// One READDIR reading visit as one read-only owner job.
 #[derive(Clone)]
@@ -65,6 +130,7 @@ pub struct KernelDirectoryVisit {
     /// The reply shows each entry's facts (READDIRPLUS): this visit answers
     /// from memory what it holds, and the request reads only what it left.
     attributes: bool,
+    budget: Option<KernelDirectoryBudget>,
 }
 /// What the reading visit found, as plain values its request owns.
 #[derive(Clone, Debug)]
@@ -81,6 +147,7 @@ pub struct KernelDirectoryWindow {
     /// local row: a reply's `dir_attributes` then costs no further read.
     pub directory: Option<ViewStat>,
     has_merged_names: bool,
+    budget: Option<KernelDirectoryBudget>,
 }
 /// The entries one reply may offer, in order, with their offsets.
 #[derive(Clone, Debug)]
@@ -131,6 +198,7 @@ impl Workspace {
             offset,
             after,
             attributes,
+            budget,
         } = read;
         let base = self.base()?;
         if mount.engine() != self.route().engine()
@@ -146,6 +214,7 @@ impl Workspace {
             after,
             resident: base.with_client(resident),
             attributes,
+            budget,
         })
     }
 }
@@ -178,11 +247,29 @@ impl KernelDirectoryVisit {
                 offer: None,
                 directory: None,
                 has_merged_names: false,
+                budget: self.budget,
             });
         }
-        let merged = (self.resident.identity().0.to_bytes() == page.source().root())
-            .then(|| merge(&self.resident, &page).ok())
+        let existing_len = if self.budget.is_some() {
+            db.published_kernel_cookie_len(&page)?
+        } else {
+            0
+        };
+        let merge_limit = self.budget.map_or(PAGE_ROWS, |b| {
+            b.max_entries().max(existing_len).min(PAGE_ROWS)
+        });
+        let mut merged = (self.resident.identity().0.to_bytes() == page.source().root())
+            .then(|| merge_limited(&self.resident, &page, merge_limit).ok())
             .flatten();
+        if let (Some(budget), Some(merged)) = (self.budget, merged.as_mut()) {
+            if existing_len == 0 && !merged.names.is_empty() {
+                let keep = budget.fitting_names(&merged.names).max(1);
+                if keep < merged.names.len() {
+                    merged.names.truncate(keep);
+                    merged.continuation = Some(merged.names[keep - 1].0.clone());
+                }
+            }
+        }
         let has_merged_names = merged.is_some();
         if self.attributes && page.attribute_scope().is_some() {
             if let Some(merged) = &merged {
@@ -226,6 +313,7 @@ impl KernelDirectoryVisit {
             offer,
             directory,
             has_merged_names,
+            budget: self.budget,
         })
     }
 }
@@ -262,21 +350,28 @@ impl KernelDirectoryWindow {
         self.finish_with(base, false)
     }
     /// The same for a reply that also shows what each accepted entry is, as
-    /// READDIRPLUS does. Names and kinds come first — from memory in the
-    /// reading visit, else here in one batch inode demand for each level of the
-    /// inode tree the cache does not already answer — and the offer then
-    /// truncates that window to the names this reply publishes, so only those
-    /// names' facts are read: one batch length demand for them and the same
-    /// per-level batches. A re-sent reply therefore reads nothing for a name it
-    /// will not send. Those batches are not the whole
-    /// cost of an entry:
-    /// [`base_facts`] still reads an inherited inode's non-inline metadata
-    /// root, a listed subdirectory's child-directory count and a symlink's
-    /// target once per entry that needs them, as the base route always did.
+    /// READDIRPLUS does. Names and kinds come first — trimmed to the reply
+    /// buffer's wire budget when provided — and the offer then truncates that
+    /// window to the names this reply publishes, so only those names' facts are
+    /// read in batched waves (inode values, regular-file lengths, non-inline
+    /// portable metadata roots, symlink targets, and bounded child-directory
+    /// counts). A re-sent reply therefore reads nothing for a name it will not
+    /// send.
     pub fn finish_with(
         self,
         base: Option<&BaseView>,
         attributes: bool,
+    ) -> WorkspaceResult<KernelDirectoryBatch> {
+        let budget = self.budget;
+        self.finish_with_budget(base, attributes, budget)
+    }
+    /// Same as [`Self::finish_with`], applying an explicit reply byte `budget`
+    /// to bound name selection and truncate entries before fetching facts.
+    pub fn finish_with_budget(
+        self,
+        base: Option<&BaseView>,
+        attributes: bool,
+        budget: Option<KernelDirectoryBudget>,
     ) -> WorkspaceResult<KernelDirectoryBatch> {
         let Self {
             page,
@@ -284,7 +379,16 @@ impl KernelDirectoryWindow {
             offer,
             directory,
             has_merged_names,
+            budget: initial_budget,
         } = self;
+        let effective_budget = budget.or(initial_budget);
+        let existing_len = offer
+            .as_ref()
+            .and_then(|o| o.existing())
+            .map_or(0, |(_, names)| names.len());
+        let merge_limit = effective_budget.map_or(PAGE_ROWS, |b| {
+            b.max_entries().max(existing_len).min(PAGE_ROWS)
+        });
         // The authoritative base is read at the root the visit named, and
         // only when memory did not answer the window's names or its facts.
         let undecided = attributes
@@ -300,7 +404,19 @@ impl KernelDirectoryWindow {
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
-            (_, Some(base)) => listing(base, &page, merge(base, &page)?)?.listing,
+            (_, Some(base)) => {
+                let mut merged = merge_limited(base, &page, merge_limit)?;
+                if let Some(budget) = effective_budget {
+                    if existing_len == 0 && !merged.names.is_empty() {
+                        let keep = budget.fitting_names(&merged.names).max(1);
+                        if keep < merged.names.len() {
+                            merged.names.truncate(keep);
+                            merged.continuation = Some(merged.names[keep - 1].0.clone());
+                        }
+                    }
+                }
+                listing(base, &page, merged)?.listing
+            }
             (_, None) => {
                 return Err(
                     ContentError::InvalidRecord("kernel directory window without its base").into(),
@@ -331,6 +447,15 @@ impl KernelDirectoryWindow {
                 _ => (offer.first(), Some(offer)),
             },
         };
+        if let Some(budget) = effective_budget {
+            if !entries.is_empty() {
+                let keep = budget.fitting_entries(&entries).max(1);
+                if keep < entries.len() {
+                    truncated = true;
+                    entries.truncate(keep);
+                }
+            }
+        }
         if attributes {
             if let Some(base) = base.as_deref() {
                 facts(base, &page, &mut entries)?;
@@ -366,11 +491,12 @@ impl KernelDirectoryWindow {
 }
 /// Fills the facts a reply shows for the entries that still lack them: the
 /// window's inherited serials in one batch inode demand for each level of the
-/// inode tree the cache does not already answer, and the lengths of its
-/// regular files in one batch length demand, so listing more names costs no
-/// more of either while a deeper tree costs one more inode batch per level. A
-/// local serial's facts are its current row. What
-/// [`base_facts`] still reads once per entry is not batched here.
+/// inode tree the cache does not already answer, regular-file lengths in one
+/// batch length demand, non-inline portable metadata roots and symlink targets
+/// in batched canonical reads, and child-directory link counts within an
+/// independent bounded serial budget. A cold subdirectory whose link count
+/// exceeds that budget is left with `stat = None` so the caller emits its name
+/// and real inode without attributes and a later LOOKUP derives the exact count.
 fn facts(
     base: &BaseView,
     page: &KernelDirectoryPage,
@@ -384,14 +510,39 @@ fn facts(
         .filter(|serial| seen.insert(*serial))
         .collect();
     let found = inherited_values(base, page, entries, &inherited)?;
+    let mut portable_items = Vec::new();
+    let mut symlink_roots = Vec::new();
+    let mut dir_values = Vec::new();
+    for value in found.values() {
+        if value.metadata_root.root().is_some() {
+            portable_items.push((value.metadata_root, value.kind));
+        }
+        match value.kind {
+            InodeKind::Symlink => symlink_roots.push(value.content_root),
+            InodeKind::Directory => dir_values.push(*value),
+            InodeKind::RegularFile => {}
+        }
+    }
+    if !portable_items.is_empty() {
+        base.client().provide_portable(&portable_items)?;
+    }
+    if !symlink_roots.is_empty() {
+        base.client().provide_canonical(&symlink_roots)?;
+    }
+    if !dir_values.is_empty() {
+        base.provide_subdirs_bounded(
+            &dir_values,
+            crate::base::link_counts::READDIRPLUS_SUBDIR_SERIAL_BUDGET,
+        )?;
+    }
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
-        entry.stat = Some(match local_row(page, entry.serial) {
-            Some(row) => ViewStat::from(row.clone()),
+        entry.stat = match local_row(page, entry.serial) {
+            Some(row) => Some(ViewStat::from(row.clone())),
             None => {
                 let value = *found.get(&entry.serial).ok_or(ContentError::PathNotFound)?;
-                base_facts(base, entry.serial, value)?
+                base_facts_bounded(base, entry.serial, value)?
             }
-        });
+        };
     }
     Ok(())
 }
@@ -455,11 +606,27 @@ fn inherited_values(
     }
     Ok(values)
 }
-/// The facts of one inherited name: its base inode, the metadata every
-/// attribute carries, its content length and, for a directory, the count its
-/// POSIX link count is derived from. The metadata root, a directory's child
-/// directory count and a symlink's target are read here one entry at a time:
-/// the base has no batch port for them, and this route adds none.
+/// The facts of one inherited name for a batched READDIRPLUS window.
+/// Returns `Ok(None)` when a listed subdirectory's child-directory count was
+/// not remembered within the window's bounded subdir-count budget so the caller
+/// can emit its name and real inode without attributes.
+fn base_facts_bounded(
+    base: &BaseView,
+    serial: u64,
+    value: InodeValue,
+) -> WorkspaceResult<Option<ViewStat>> {
+    let subdirs = match value.kind {
+        InodeKind::Directory => match base.remembered_subdirs(value)? {
+            Some(count) => count,
+            None => return Ok(None),
+        },
+        _ => 0,
+    };
+    let stat =
+        base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
+    Ok(Some(ViewStat::of_base(stat, subdirs)))
+}
+/// The facts of one inherited name from resident memory alone.
 fn base_facts(base: &BaseView, serial: u64, value: InodeValue) -> WorkspaceResult<ViewStat> {
     let stat =
         base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
@@ -508,7 +675,11 @@ struct MergedNames {
 /// One window's merged names over `base`, which must be the page's own base
 /// root. This issues no SQL and acquires no kernel lookup reference. An
 /// empty result with a continuation needs another window of the same request.
-fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedNames> {
+fn merge_limited(
+    base: &BaseView,
+    page: &KernelDirectoryPage,
+    max_entries: usize,
+) -> WorkspaceResult<MergedNames> {
     let view = SourceView {
         base: base.clone(),
         source: page.source(),
@@ -537,17 +708,21 @@ fn merge(base: &BaseView, page: &KernelDirectoryPage) -> WorkspaceResult<MergedN
             });
         }
     }
-    let listing =
-        match view.list_from_window(page.local.parent, page.after.as_deref(), page.local.clone()) {
-            // An open handle on a directory with no local row that the base no
-            // longer has: an install dropped the serial the kernel still holds.
-            Err(WorkspaceError::Content(ContentError::PathNotFound))
-                if page.local.parent_inode.is_none() =>
-            {
-                return Err(OverlayError::Stale.into());
-            }
-            listing => listing?,
-        };
+    let listing = match view.list_from_window_limited(
+        page.local.parent,
+        page.after.as_deref(),
+        page.local.clone(),
+        max_entries,
+    ) {
+        // An open handle on a directory with no local row that the base no
+        // longer has: an install dropped the serial the kernel still holds.
+        Err(WorkspaceError::Content(ContentError::PathNotFound))
+            if page.local.parent_inode.is_none() =>
+        {
+            return Err(OverlayError::Stale.into());
+        }
+        listing => listing?,
+    };
     Ok(MergedNames {
         names: listing.entries,
         continuation: listing.continuation,

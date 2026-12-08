@@ -25,6 +25,11 @@ use std::collections::BTreeMap;
 pub const DIRECTORY_COUNT_CAPACITY: usize = 16_384;
 /// Changed directories one Commit remembers counts for, one inode demand.
 pub(crate) const REMEMBERED_DIRECTORIES: usize = 256;
+/// Independent serial budget for cold child-directory link counts inside one
+/// READDIRPLUS window. Multi-level or over-budget child directories are left
+/// unverified so a later LOOKUP derives their exact count without blocking the
+/// directory listing.
+pub(crate) const READDIRPLUS_SUBDIR_SERIAL_BUDGET: usize = BaseView::PLAN_SERIALS;
 /// Bindings listed, and kinds resolved, per window of one derivation.
 const WINDOW_ENTRIES: usize = 256;
 /// Encoded row bytes per listing window. One row is at most 265 bytes.
@@ -129,6 +134,80 @@ impl BaseView {
         }
         client.remember_directory_count(value.content_root, count)?;
         Ok(count)
+    }
+    /// Returns a directory's remembered child-directory count without scanning.
+    pub(crate) fn remembered_subdirs(&self, value: InodeValue) -> ContentResult<Option<u64>> {
+        if value.kind != InodeKind::Directory {
+            return Err(ContentError::WrongLogicalRole);
+        }
+        self.client().directory_count(value.content_root)
+    }
+    /// Batch-derives child-directory counts for listed subdirectories whose root
+    /// page is a single leaf (`level == 0`) and whose cumulative children fit
+    /// within `serial_budget`. Multi-level or over-budget directories are
+    /// skipped so READDIRPLUS can omit their attributes instead of scanning
+    /// whole child directories.
+    pub(crate) fn provide_subdirs_bounded(
+        &self,
+        values: &[InodeValue],
+        serial_budget: usize,
+    ) -> ContentResult<()> {
+        let client = self.client();
+        if client.is_resident() || values.is_empty() {
+            return Ok(());
+        }
+        let mut roots: Vec<DirectoryRoot> = Vec::new();
+        for value in values {
+            if value.kind != InodeKind::Directory {
+                continue;
+            }
+            if client.directory_count(value.content_root)?.is_none() {
+                roots.push(DirectoryRoot(value.content_root));
+            }
+        }
+        roots.sort_unstable_by_key(|r| r.0);
+        roots.dedup_by_key(|r| r.0);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let shapes = root_shapes(client.as_ref(), &roots)?;
+        let mut work = DirectoryReadWork::default();
+        let mut serials = Vec::new();
+        let mut listed = Vec::new();
+        for (root, (level, count)) in roots.into_iter().zip(shapes) {
+            if count == 0 {
+                client.remember_constructed_count(root.0, 0)?;
+                continue;
+            }
+            if level != 0 || serials.len() as u64 + count > serial_budget as u64 {
+                continue;
+            }
+            let page = list_after(
+                client.as_ref(),
+                root,
+                None,
+                count as usize,
+                usize::MAX,
+                &mut work,
+            )?;
+            if page.continuation.is_none() && page.entries.len() as u64 == count {
+                listed.push((root.0, serials.len(), page.entries.len()));
+                serials.extend(page.entries.iter().map(|(_, serial)| *serial));
+            }
+        }
+        if serials.is_empty() {
+            return Ok(());
+        }
+        let child_values = self.values(&serials)?;
+        for (root, start, length) in listed {
+            let mut count = 0_u64;
+            for value in &child_values[start..start + length] {
+                let value = value.ok_or(ContentError::InvalidRecord("bound inode is absent"))?;
+                count += u64::from(value.kind == InodeKind::Directory);
+            }
+            client.remember_directory_count(root, count)?;
+        }
+        Ok(())
     }
 
     /// Remembers each changed directory's count under its content root in

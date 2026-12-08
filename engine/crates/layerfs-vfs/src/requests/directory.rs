@@ -2,7 +2,10 @@
 //! prefix, one publishing visit. Nothing is held in the engine between them
 //! or after the reply.
 use crate::ports::mount::{BaseDemandFailed, Fenced, RequestServices, ServiceError};
-use crate::{KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryWindow, ViewStat};
+use crate::{
+    KernelDirectoryBatch, KernelDirectoryBudget, KernelDirectoryEntry, KernelDirectoryWindow,
+    ViewStat,
+};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_overlay::{
     KernelDirectoryAttribute, KernelDirectoryAttributeCandidate, KernelMount, OverlayError,
@@ -22,6 +25,8 @@ pub struct DirectoryStream {
     window: Option<KernelDirectoryWindow>,
     /// The reply shows each entry's facts (READDIRPLUS).
     attributes: bool,
+    /// Available reply byte budget used to bound name selection and fact reads.
+    budget: Option<KernelDirectoryBudget>,
     ended: bool,
 }
 pub struct DirectoryBatch {
@@ -159,6 +164,24 @@ impl DirectoryStream {
         offset: u64,
         attributes: bool,
     ) -> Result<Self, DirectoryFailure> {
+        Self::prepare_with_budget(
+            services, mount, request, serial, handle, offset, attributes, None,
+        )
+        .await
+    }
+    /// Same as [`Self::prepare`], carrying the reply's remaining byte budget so
+    /// name selection and fact fetching stay within one kernel reply window.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_with_budget(
+        services: Arc<dyn RequestServices>,
+        mount: KernelMount,
+        request: u64,
+        serial: u64,
+        handle: u64,
+        offset: u64,
+        attributes: bool,
+        budget: Option<KernelDirectoryBudget>,
+    ) -> Result<Self, DirectoryFailure> {
         let mut stream = Self {
             services,
             mount,
@@ -169,6 +192,7 @@ impl DirectoryStream {
             parent: None,
             window: None,
             attributes,
+            budget,
             ended: false,
         };
         match stream.visit(None).await {
@@ -184,6 +208,11 @@ impl DirectoryStream {
             Err(reason) => Err(DirectoryFailure::new(reason, stream, None)),
         }
     }
+    /// Updates the remaining reply byte budget (for example, after dot entries
+    /// have been written to the reply buffer) before fetching window facts.
+    pub fn set_budget(&mut self, budget: KernelDirectoryBudget) {
+        self.budget = Some(budget);
+    }
     async fn visit(&mut self, after: Option<Vec<u8>>) -> Result<(), ServiceError> {
         let started = std::time::Instant::now();
         let reply = self
@@ -195,6 +224,7 @@ impl DirectoryStream {
                 self.offset,
                 after,
                 self.attributes,
+                self.budget,
             )
             .await;
         crate::requests::phase::charge(crate::requests::phase::Phase::DirectoryVisit, started);
@@ -246,7 +276,7 @@ impl DirectoryStream {
             } else {
                 None
             };
-            let batch = window.finish_with(base.as_ref(), self.attributes);
+            let batch = window.finish_with_budget(base.as_ref(), self.attributes, self.budget);
             drop(base); // Return the actual reader before another SQL job.
             crate::requests::phase::charge(crate::requests::phase::Phase::DirectoryFinish, started);
             let batch = match batch {

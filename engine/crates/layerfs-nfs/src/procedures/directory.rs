@@ -28,7 +28,7 @@ use crate::{
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_vfs::requests::{DirectoryFailure, DirectoryStep, DirectoryStream};
-use layerfs_vfs::{KernelDirectoryEntry, ViewStat};
+use layerfs_vfs::{KernelDirectoryBudget, KernelDirectoryEntry, ViewStat};
 /// One enumeration request.
 pub struct Listing {
     pub serial: u64,
@@ -144,8 +144,28 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             .directory(request.serial, request.verifier)
             .ok_or(Status::BadCookie)?
     };
+    let entry_overhead = 24
+        + if request.plus {
+            PLUS_ATTRIBUTES + PLUS_HANDLE
+        } else {
+            0
+        };
+    let dot_size = 4 + 8 + opaque_size(2) + 8 + if request.plus { 8 } else { 0 };
+    let initial_dots = match request.cookie {
+        0 => 2 * dot_size,
+        1 => dot_size,
+        _ => 0,
+    };
+    let initial_budget = KernelDirectoryBudget {
+        bytes: request
+            .budget
+            .saturating_sub(FIXED)
+            .saturating_sub(initial_dots),
+        entry_overhead,
+        align: 4,
+    };
     let (services, id) = kernel.request()?;
-    let stream = wait(DirectoryStream::prepare(
+    let mut stream = wait(DirectoryStream::prepare_with_budget(
         services,
         kernel.mount(),
         id,
@@ -153,6 +173,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         handle,
         request.cookie,
         request.plus,
+        Some(initial_budget),
     ))
     .map_err(directory_failure)?;
     let mut entries = Entries {
@@ -172,6 +193,11 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             return finish(entries, None, handle, false);
         }
     }
+    stream.set_budget(KernelDirectoryBudget {
+        bytes: entries.budget.saturating_sub(entries.used),
+        entry_overhead,
+        align: 4,
+    });
     // Handles are handed out exactly for the entries this request publishes:
     // that visit takes their kernel references, so a reused published reply
     // hands out none, and no handle is left without a reference.

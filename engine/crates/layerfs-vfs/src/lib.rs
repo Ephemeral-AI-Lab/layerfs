@@ -55,8 +55,8 @@ pub use operations::file::recognize::{
     Recognition, RecognizeWork, WriteRun, RECOGNIZE_BYTES, UNMATCHED_BYTES,
 };
 pub use operations::kernel::directory::{
-    KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
-    KernelDirectoryVisit, KernelDirectoryWindow,
+    KernelDirectoryBatch, KernelDirectoryBudget, KernelDirectoryEntry, KernelDirectoryListing,
+    KernelDirectoryRead, KernelDirectoryVisit, KernelDirectoryWindow,
 };
 pub use operations::kernel::lookup::{
     Decided, KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome,

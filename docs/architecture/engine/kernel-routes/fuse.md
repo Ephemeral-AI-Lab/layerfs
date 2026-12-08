@@ -6,7 +6,7 @@ The FUSE route of [Kernel routes](README.md): one Workspace over one `/dev/fuse`
 
 | | |
 | --- | --- |
-| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4) |
+| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/c43c6e278be9d7cf554fa76d0afdb0da4d407c0b) |
 
 `attributes`, `mount`, `request` and `session` are `#[cfg(target_os = "linux")]`;
 `coherence` and `dispatch` build everywhere

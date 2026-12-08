@@ -45,15 +45,30 @@ impl SourceView {
         after: Option<&[u8]>,
         local: DirectoryEntryWindow,
     ) -> WorkspaceResult<ViewListing> {
+        self.list_from_window_limited(parent, after, local, PAGE_ROWS)
+    }
+    pub(crate) fn list_from_window_limited(
+        &self,
+        parent: u64,
+        after: Option<&[u8]>,
+        local: DirectoryEntryWindow,
+        max_entries: usize,
+    ) -> WorkspaceResult<ViewListing> {
         if after.is_some_and(|key| key.len() > 255) {
             return Err(ContentError::PathLimitExceeded.into());
         }
         if local.source != self.source || local.parent != parent {
             return Err(ContentError::InvalidRecord("source name response").into());
         }
+        let max_entries = max_entries.clamp(1, PAGE_ROWS);
+        let base_rows = if local.active.is_empty() && local.captured.is_empty() {
+            max_entries
+        } else {
+            PAGE_ROWS
+        };
         let base = if self.inherits(parent, local.parent_inode.as_ref())? {
             self.base
-                .list_after_bytes(parent, after, PAGE_ROWS, PAGE_BYTES)?
+                .list_after_bytes(parent, after, base_rows, PAGE_BYTES)?
         } else {
             layerfs_content::filesystem::DirectoryListing {
                 entries: Vec::new(),
@@ -79,7 +94,7 @@ impl SourceView {
         let mut entries = Vec::new();
         let mut visited = 0;
         let mut last = None;
-        while visited < PAGE_ROWS {
+        while visited < PAGE_ROWS && entries.len() < max_entries {
             // A base page that ended with a continuation says nothing about
             // the names after its last one: a local key past it would skip
             // the base names between. The window stops at that last name,

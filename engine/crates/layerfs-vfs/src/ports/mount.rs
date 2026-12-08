@@ -190,6 +190,7 @@ pub trait RequestServices: Send + Sync {
     /// `attributes` is set (READDIRPLUS), the visit also answers what memory
     /// already holds of each entry's facts. It records nothing, so its
     /// request holds nothing afterwards.
+    #[allow(clippy::too_many_arguments)]
     fn directory_visit(
         &self,
         mount: KernelMount,
@@ -198,6 +199,7 @@ pub trait RequestServices: Send + Sync {
         offset: u64,
         after: Option<Vec<u8>>,
         attributes: bool,
+        budget: Option<crate::KernelDirectoryBudget>,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>>;
     /// The accepted cold READDIRPLUS prefix's current inode overrides, read
     /// in one owner visit after releasing its Store reader.

@@ -155,6 +155,120 @@ pub fn read_portable(
     Ok(metadata)
 }
 
+/// Reads the typed portable fields of multiple non-inline attribute tree roots
+/// in batched level waves and one batched value read across all roots.
+pub fn read_portable_batch(
+    reader: &dyn AuthenticatedObjects,
+    roots: &[(ObjectId, InodeKind)],
+    work: &mut AttributeReadWork,
+) -> ContentResult<Vec<PortableMetadata>> {
+    use crate::filesystem::tree::attribute::value::read_values_batch;
+
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = [
+        AttributeKey::new("portable".to_owned(), b"mode".to_vec())?,
+        AttributeKey::new("portable".to_owned(), b"mtime".to_vec())?,
+    ];
+    let mut found: Vec<[Option<ObjectId>; 2]> = vec![[None, None]; roots.len()];
+    // Each demand item is (page_id, expected_summary, Vec<(root_idx, key_idx)>).
+    type BatchDemand = (ObjectId, Option<(u8, AttributeKey)>, Vec<(usize, usize)>);
+    let mut level: Vec<BatchDemand> = Vec::with_capacity(roots.len());
+    let mut root_group: BTreeMap<ObjectId, usize> = BTreeMap::new();
+    for (ridx, &(root, _)) in roots.iter().enumerate() {
+        let pos = *root_group.entry(root).or_insert_with(|| {
+            let p = level.len();
+            level.push((root, None, Vec::new()));
+            p
+        });
+        level[pos].2.push((ridx, 0));
+        level[pos].2.push((ridx, 1));
+    }
+    let mut depth = 0_u8;
+    while !level.is_empty() {
+        if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
+            return Err(ContentError::MappingDepthExceeded);
+        }
+        let ids: Vec<ObjectId> = level.iter().map(|(id, ..)| *id).collect();
+        let pages = reader.read_canonical_batch(&ids)?;
+        if pages.len() != ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: pages.len(),
+            });
+        }
+        work.read_waves = work.read_waves.saturating_add(1);
+        let mut next: Vec<BatchDemand> = Vec::new();
+        let mut next_group: BTreeMap<(ObjectId, Option<(u8, AttributeKey)>), usize> =
+            BTreeMap::new();
+        for ((_, expected, targets), canonical) in level.into_iter().zip(pages) {
+            work.pages_read = work.pages_read.saturating_add(1);
+            let page = decode_checked(&canonical, expected.as_ref())?;
+            match page {
+                AttributePage::Leaf { entries, .. } => {
+                    for (ridx, kidx) in targets {
+                        if let Ok(position) =
+                            entries.binary_search_by(|entry| entry.key.cmp(&keys[kidx]))
+                        {
+                            found[ridx][kidx] = Some(entries[position].value_root);
+                        }
+                    }
+                }
+                AttributePage::Branch {
+                    level: page_level,
+                    children,
+                    ..
+                } => {
+                    for (ridx, kidx) in targets {
+                        let position = children.partition_point(|(key, _)| key < &keys[kidx]);
+                        if position < children.len() {
+                            let (maximum, child) = children[position].clone();
+                            let expect = Some((page_level - 1, maximum));
+                            let pos =
+                                *next_group
+                                    .entry((child, expect.clone()))
+                                    .or_insert_with(|| {
+                                        let p = next.len();
+                                        next.push((child, expect, Vec::new()));
+                                        p
+                                    });
+                            next[pos].2.push((ridx, kidx));
+                        }
+                    }
+                }
+            }
+        }
+        level = next;
+        depth = depth.saturating_add(1);
+    }
+
+    let mut value_requests = Vec::with_capacity(roots.len() * 2);
+    for pair in &found {
+        let mode_root = pair[0].ok_or(ContentError::InvalidRecord("mode missing"))?;
+        let mtime_root = pair[1].ok_or(ContentError::InvalidRecord("mtime missing"))?;
+        value_requests.push((mode_root, 4));
+        value_requests.push((mtime_root, 12));
+    }
+    let values = read_values_batch(reader, &value_requests)?;
+    work.values_read = work.values_read.saturating_add(values.len() as u64);
+
+    let mut out = Vec::with_capacity(roots.len());
+    for (idx, &(_, kind)) in roots.iter().enumerate() {
+        let mode_bytes = &values[idx * 2];
+        let mtime_bytes = &values[idx * 2 + 1];
+        let (mtime_seconds, mtime_nanoseconds) = PortableMetadata::decode_mtime(mtime_bytes)?;
+        let metadata = PortableMetadata {
+            mode: PortableMetadata::decode_mode(mode_bytes, kind)?,
+            mtime_seconds,
+            mtime_nanoseconds,
+        };
+        metadata.validate(kind)?;
+        out.push(metadata);
+    }
+    Ok(out)
+}
+
 /// Reads one opaque attribute value with an explicit bound.
 pub fn read_opaque(
     reader: &dyn AuthenticatedObjects,

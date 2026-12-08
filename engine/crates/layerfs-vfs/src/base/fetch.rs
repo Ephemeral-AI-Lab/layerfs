@@ -7,7 +7,7 @@ use layerfs_content::file::mapping::{
     READ_NAVIGATION_WAVE,
 };
 use layerfs_content::filesystem::tree::attribute::{
-    read_portable, AttributeReadWork, PortableMetadata,
+    read_portable, read_portable_batch, AttributeReadWork, PortableMetadata,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
@@ -633,6 +633,65 @@ impl CanonicalClient {
         state.work.evictions = state.work.evictions.saturating_add(evictions);
         state.work.portable_metadata_reads = state.work.portable_metadata_reads.saturating_add(1);
         Ok(metadata)
+    }
+    /// Batch-loads uncached non-inline portable metadata roots for a directory
+    /// window in level waves and remembers each decoded answer in the cache.
+    pub(crate) fn provide_portable(
+        &self,
+        items: &[(InodeMetadata, InodeKind)],
+    ) -> ContentResult<()> {
+        if self.resident || items.is_empty() {
+            return Ok(());
+        }
+        let mut missing: Vec<(ObjectId, InodeKind)> = {
+            let mut state = self.state()?;
+            let mut missing = Vec::new();
+            for &(meta, kind) in items {
+                let Some(root) = meta.root() else {
+                    continue;
+                };
+                if state.cache.portable(root, kind).is_none() {
+                    missing.push((root, kind));
+                }
+            }
+            missing.sort_unstable_by_key(|&(id, kind)| (id, kind as u8));
+            missing.dedup();
+            missing
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let decoded = read_portable_batch(self, &missing, &mut AttributeReadWork::default())?;
+        let mut state = self.state()?;
+        for ((root, kind), metadata) in missing.drain(..).zip(decoded) {
+            let evictions = state.cache.remember_portable(root, kind, metadata);
+            state.work.evictions = state.work.evictions.saturating_add(evictions);
+            state.work.portable_metadata_reads =
+                state.work.portable_metadata_reads.saturating_add(1);
+        }
+        Ok(())
+    }
+    /// Pre-loads uncached canonical objects (such as symlink targets) for a
+    /// directory window in bounded batched reads so per-entry lookups hit cache.
+    pub(crate) fn provide_canonical(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        if self.resident || ids.is_empty() {
+            return Ok(());
+        }
+        let missing: Vec<ObjectId> = {
+            let state = self.state()?;
+            let mut missing: Vec<ObjectId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !state.cache.within(*id, usize::MAX))
+                .collect();
+            missing.sort_unstable();
+            missing.dedup();
+            missing
+        };
+        for chunk in missing.chunks(DEMAND_IDS) {
+            let _ = self.read_canonical_batch(chunk)?;
+        }
+        Ok(())
     }
     /// The remembered child-directory count of one directory content root.
     pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {

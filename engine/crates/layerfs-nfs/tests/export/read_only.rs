@@ -384,6 +384,7 @@ fn readdirplus_reports_inode_edits_under_inherited_names() {
                 offset: 2,
                 after: None,
                 attributes: true,
+                budget: None,
             },
         )
         .unwrap();
