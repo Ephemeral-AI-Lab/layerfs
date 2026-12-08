@@ -11,8 +11,10 @@
 //! time is `unknown`, which is never recorded; a command it still runs
 //! then is killed with its process group and reaped by the probe's thread.
 //!
-//! The record is written only when the state word or its reason changed,
-//! and only that write moves the home's generation; when the probe
+//! The record is written only when the state word or its recorded reason
+//! changed (an `outdated` another build recorded reads as no reason, so a
+//! probe replaces it with this build's finding), and only that write moves
+//! the home's generation; when the probe
 //! answered is kept beside the record (`observed.json`), which the
 //! generation does not cover. A machine a live process holds, or whose record
 //! still has a dead `create` `op`, is not probed: live reads never
@@ -243,7 +245,8 @@ fn note(home: &Path, name: &str, found: &Found, sandboxes: usize) -> Result<Mach
     let read = || MachineRecord::of(home, name);
     let changes = |record: &MachineRecord| {
         let now = applied(record.clone(), found);
-        (word(&record.recorded(sandboxes)) != word(&now.recorded(sandboxes))).then_some(now)
+        let moved = word(&record.recorded(sandboxes)) != word(&now.recorded(sandboxes));
+        (moved || record.reason() != now.reason()).then_some(now)
     };
     let record = read()?;
     if changes(&record).is_none() {

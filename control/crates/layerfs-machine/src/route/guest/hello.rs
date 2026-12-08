@@ -35,6 +35,16 @@ impl Hello {
         }
     }
 
+    /// The worker this build expects: [`PROTOCOL`] and the bundle it
+    /// deploys (none when it has none). A machine recorded `outdated`
+    /// keeps it, since the verdict holds only for the build that made it.
+    pub fn this_build() -> Self {
+        Self {
+            protocol: Some(PROTOCOL),
+            bundle: deployed(),
+        }
+    }
+
     /// A worker's answer frame, read as a hello.
     pub fn of(frame: &SdkValue) -> Self {
         Self {

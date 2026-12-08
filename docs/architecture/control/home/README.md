@@ -335,7 +335,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | Lock or file | Guards | Wait, then | Source |
 | --- | --- | --- | --- |
 | `layerfs.lock` | record writes, name claims, Sandbox-name uniqueness | 120 s, `Unavailable` | [`lock/home.rs`](../../../../control/crates/layerfs-home/src/lock/home.rs) |
-| `machine/<m>/start.lock` | a machine start, stop, create or remove | 600 s, `Unavailable` | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
+| `machine/<m>/start.lock` | a machine start, stop, create or remove; a create makes the folder first, and removes it again when it records no machine | 600 s, `Unavailable` | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
 | `store/<s>/lock` | leases, `op` and phase writes, the Store record | 120 s, `Unavailable` | [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | `sandbox/<n>/lock` | the Sandbox and Workspace records | 120 s, `Unavailable` | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs) |
 | `sandbox/<n>/serve.lock` | a Sandbox start, Workspace mount or Sandbox removal (the discovery turn) | 60 s, `Busy` | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |

@@ -170,6 +170,33 @@ mod machines {
             outdated.message(&on_it, 2).as_deref(),
             Some("worker of another build; 2 Sandboxes are on it")
         );
+        // `outdated` holds for the build that recorded it, which the record
+        // keeps: one another build recorded (it expects another worker), or
+        // one recorded before the build was kept, is not this build's
+        // verdict, and the record reads as its recorded state
+        assert!(outdated.outdated_here());
+        let another = SdkValue::map([
+            ("protocol", SdkValue::Int(3)),
+            ("bundle", SdkValue::text("another build")),
+        ]);
+        let theirs = outdated.clone().with("outdated_by", another.clone());
+        assert!(!theirs.outdated_here());
+        assert_eq!(theirs.reason(), Some(Reason::Outdated));
+        assert_eq!(theirs.current_reason(), None);
+        assert_eq!(theirs.recorded(2), State::Ready);
+        assert_eq!(theirs.message(&theirs.recorded(2), 2), None);
+        let stopped = dev("stopped").broken_as(Reason::Outdated, "worker of another build");
+        let stopped = stopped.with("outdated_by", another);
+        assert_eq!(stopped.recorded(0), State::Stopped);
+        let earlier = machine(
+            "dev",
+            r#"{"platform":"lima","vm_name":"layerfs-0-dev","state":"running","reason":"outdated","error":"the worker is of another build"}"#,
+        );
+        assert_eq!(earlier.recorded(0), State::Ready);
+        // another reason, or a mended record, keeps no `outdated_by`
+        assert_eq!(outdated.clone().mended().field("outdated_by"), None);
+        let silent = outdated.broken_as(Reason::NotAnswering, "no answer");
+        assert_eq!(silent.field("outdated_by"), None);
         let down = dev("stopped").broken_as(Reason::EngineDown, "Docker does not answer");
         let fix = if cfg!(target_os = "macos") {
             "open -a Docker"

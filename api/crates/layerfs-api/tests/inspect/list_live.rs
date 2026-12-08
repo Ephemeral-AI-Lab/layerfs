@@ -322,6 +322,34 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     assert_eq!(mute.join().unwrap(), None);
     assert_eq!(old.join().unwrap(), Some(false));
 
+    // the `outdated` it recorded names the worker this build expects; one
+    // another build recorded is not this build's verdict: a records-only
+    // read answers the recorded state, dialling nothing, and the next live
+    // read records this build's own
+    let SdkValue::Map(mut fields) = record(&home, "old") else {
+        panic!("the record is no map");
+    };
+    let ours = fields.iter().find(|(n, _)| n == "outdated_by").cloned();
+    assert!(ours.is_some(), "{fields:?}");
+    fields.retain(|(n, _)| n != "outdated_by");
+    let another = SdkValue::map([
+        ("protocol", SdkValue::Int(3)),
+        ("bundle", SdkValue::text("another build")),
+    ]);
+    fields.push(("outdated_by".to_owned(), another));
+    write_record(&paths::machine_record(&home, "old"), &SdkValue::Map(fields)).unwrap();
+    let got = call(&home, "machine.get", &[("machine", "old")], false);
+    assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
+    assert_eq!(got.get_text("reason"), None, "{got:?}");
+    let old = endpoint(&home, "old", Meet::Old);
+    let got = call(&home, "machine.get", &[("machine", "old")], true);
+    assert_eq!(got.get_text("reason"), Some("outdated"), "{got:?}");
+    assert_eq!(
+        record(&home, "old").get("outdated_by"),
+        ours.map(|(_, v)| v).as_ref()
+    );
+    assert_eq!(old.join().unwrap(), Some(false));
+
     // a dead start op never answers unresolved and is preserved by read-only checks;
     // the next machine write settles it into `last_op`.
     let lost = SdkValue::map([
