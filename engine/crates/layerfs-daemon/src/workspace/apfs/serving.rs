@@ -10,10 +10,10 @@ use super::{
     materialize::reset_to_installed,
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan},
     pool::{ParkedVolume, PooledLease},
-    scan::is_clean_against_manifest,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
+use layerfs_os::process::{volume_mod_stamp, VolModStamp};
 use layerfs_protocol::daemon::{DirtyReport, MountWork, WorkspaceToken};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -30,6 +30,7 @@ struct ApfsState {
     manifest: Manifest,
     base_root: ObjectId,
     clean_commit_root: Option<ObjectId>,
+    pristine_vol_stamp: Option<VolModStamp>,
 }
 
 pub(crate) struct DetachPlan {
@@ -49,6 +50,7 @@ pub(crate) struct ApfsExport {
     lazy_server: Option<LazyHttpServer>,
     pooled: Option<PooledLease>,
     allow_park: bool,
+    pristine_empty_pool: bool,
     state: Mutex<ApfsState>,
     syncs: AtomicU64,
 }
@@ -64,6 +66,8 @@ impl ApfsExport {
         lazy_server: Option<LazyHttpServer>,
         pooled: Option<PooledLease>,
         allow_park: bool,
+        pristine_empty_pool: bool,
+        pristine_vol_stamp: Option<VolModStamp>,
         base_root: ObjectId,
         manifest: Manifest,
         promote_on_clean: Option<ObjectId>,
@@ -77,10 +81,12 @@ impl ApfsExport {
             lazy_server,
             pooled,
             allow_park,
+            pristine_empty_pool,
             state: Mutex::new(ApfsState {
                 manifest,
                 base_root,
                 clean_commit_root: promote_on_clean,
+                pristine_vol_stamp,
             }),
             syncs: AtomicU64::new(0),
         }
@@ -179,12 +185,11 @@ impl ApfsExport {
                                 &mut state.manifest,
                             );
                             state.base_root = record.root;
-                            state.clean_commit_root =
-                                if self.lazy_server.is_none() && self.pooled.is_none() {
-                                    Some(record.root)
-                                } else {
-                                    None
-                                };
+                            // Any committed live mutation may leave host-only APFS
+                            // state (xattrs, ACLs, BSD flags) on root/dirs/files;
+                            // never park, recycle, or promote a mutated volume.
+                            state.clean_commit_root = None;
+                            state.pristine_vol_stamp = None;
                         }
                     }
                 }
@@ -242,11 +247,8 @@ impl ApfsExport {
         let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
         state.manifest = manifest;
         state.base_root = installed;
-        state.clean_commit_root = if self.lazy_server.is_none() && self.pooled.is_none() {
-            Some(installed)
-        } else {
-            None
-        };
+        state.clean_commit_root = None;
+        state.pristine_vol_stamp = None;
         Ok(())
     }
 
@@ -254,11 +256,12 @@ impl ApfsExport {
     /// into `apfs-cache`, parked in the daemon's warm volume cache, or returned
     /// cleanly to the empty pool.
     ///
-    /// When `discard` is false, `Service::unmount` already verified the live
-    /// tree clean via `dirty()` immediately prior inside the same unmount call,
-    /// avoiding a duplicate full-tree walk. When `discard` is true, never scans
-    /// merely to park a volume; scans only when an uncached clean root is
-    /// eligible for `apfs-cache` promotion.
+    /// All three reuse/caching channels share one O(1) volume-pristine gate:
+    /// `ATTR_VOL_INFO | ATTR_CMN_MODTIME` (~15 µs) must still equal the stamp
+    /// recorded immediately after pristine mount setup, and no committed or
+    /// installed live mutation may have occurred on the volume. Any host-only
+    /// metadata write (xattr, ACL, BSD flags, root/dir metadata) advances the
+    /// APFS volume modification clock and disqualifies reuse/promotion.
     pub(crate) fn prepare_detach_plan(&self, discard: bool) -> DetachPlan {
         let empty = || DetachPlan {
             manifest: None,
@@ -269,8 +272,18 @@ impl ApfsExport {
         let Ok(state) = self.state.lock() else {
             return empty();
         };
+        if self.lazy_server.is_some() {
+            return empty();
+        }
+        let Some(initial_stamp) = state.pristine_vol_stamp else {
+            return empty();
+        };
+        if volume_mod_stamp(&self.mount_point).ok() != Some(initial_stamp) {
+            return empty();
+        }
         if self.pooled.is_some() {
-            let clean_empty_pool = !discard && state.manifest.entries.is_empty();
+            let clean_empty_pool =
+                !discard && self.pristine_empty_pool && state.manifest.entries.is_empty();
             return DetachPlan {
                 manifest: None,
                 promote_root: None,
@@ -278,35 +291,19 @@ impl ApfsExport {
                 clean_empty_pool,
             };
         }
-        if self.lazy_server.is_some() {
-            return empty();
-        }
         let promote_root = state
             .clean_commit_root
             .filter(|root| !self.cache.has_cached_root(*root));
-        if !discard {
-            let park_root = self.allow_park.then_some(state.base_root);
-            if promote_root.is_none() && park_root.is_none() {
-                return empty();
-            }
-            return DetachPlan {
-                manifest: Some(state.manifest.clone()),
-                promote_root,
-                park_root,
-                clean_empty_pool: false,
-            };
+        let park_root = (!discard && self.allow_park).then_some(state.base_root);
+        if promote_root.is_none() && park_root.is_none() {
+            return empty();
         }
-        if let Some(root) = promote_root {
-            if is_clean_against_manifest(&self.mount_point, &state.manifest).unwrap_or(false) {
-                return DetachPlan {
-                    manifest: Some(state.manifest.clone()),
-                    promote_root: Some(root),
-                    park_root: None,
-                    clean_empty_pool: false,
-                };
-            }
+        DetachPlan {
+            manifest: Some(state.manifest.clone()),
+            promote_root,
+            park_root,
+            clean_empty_pool: false,
         }
-        empty()
     }
 
     pub(crate) fn detach(&self, force: bool, keep_attached: bool) -> DetachOutcome {

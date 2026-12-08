@@ -439,8 +439,15 @@ impl Service {
         };
 
         let allow_park = !had_whiteouts && lazy_server.is_none() && pooled_lease.is_none();
+        let pristine_empty_pool =
+            !had_whiteouts && pooled_lease.is_some() && manifest.entries.is_empty();
         let promote_on_clean = if !is_warm && allow_park {
             Some(root_id)
+        } else {
+            None
+        };
+        let pristine_vol_stamp = if allow_park || pristine_empty_pool {
+            layerfs_os::process::volume_mod_stamp(&directory).ok()
         } else {
             None
         };
@@ -454,6 +461,8 @@ impl Service {
             lazy_server,
             pooled_lease,
             allow_park,
+            pristine_empty_pool,
+            pristine_vol_stamp,
             root_id,
             manifest,
             promote_on_clean,

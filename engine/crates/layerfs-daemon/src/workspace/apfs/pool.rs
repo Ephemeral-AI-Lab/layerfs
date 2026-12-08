@@ -90,6 +90,42 @@ impl PoolInner {
             let _ = fs::remove_file(&p.image_path);
         }
     }
+
+    /// Fast `SIGTERM` cleanup: ejects only idle resources (unmounted parked
+    /// volumes and pooled containers with `active == 0`) via direct
+    /// `DKIOCEJECT`. Containers still backing mounted Workspaces stay untouched
+    /// for launcher teardown, matching live non-pooled Workspaces and avoiding
+    /// slow forced detaches during signal exit.
+    fn shutdown_idle(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let idle_containers: Vec<EmptyContainer> = {
+            let mut guard = self.containers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = Vec::new();
+            let mut i = 0;
+            while i < guard.len() {
+                if guard[i].active == 0 {
+                    idle.push(guard.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            idle
+        };
+        let parked: Vec<ParkedVolume> = {
+            let mut guard = self.parked.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain(..).collect()
+        };
+        for c in idle_containers {
+            if eject_idle_only(&c.whole_dev) {
+                let _ = fs::remove_file(&c.image_path);
+            }
+        }
+        for p in parked {
+            if eject_idle_only(&p.dev_node) {
+                let _ = fs::remove_file(&p.image_path);
+            }
+        }
+    }
 }
 
 pub(crate) struct ApfsPool {
@@ -124,7 +160,7 @@ impl ApfsPool {
         let weak: Weak<PoolInner> = Arc::downgrade(&self.inner);
         let id = layerfs_os::process::register_term_cleanup(Box::new(move || {
             if let Some(inner) = weak.upgrade() {
-                inner.shutdown_all();
+                inner.shutdown_idle();
             }
         }));
         *slot = Some(id);
@@ -482,5 +518,22 @@ fn eject_best_effort(dev_node: &str) {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
+    }
+}
+
+/// Non-forcing fast eject for unmounted idle pool/parked devices during
+/// `SIGTERM`. Returns true when the disk is detached (or already gone).
+fn eject_idle_only(dev_node: &str) -> bool {
+    match layerfs_os::process::eject_disk(dev_node) {
+        Ok(()) => true,
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(nix::libc::ENOENT) | Some(nix::libc::ENXIO)
+            ) =>
+        {
+            true
+        }
+        Err(_) => false,
     }
 }

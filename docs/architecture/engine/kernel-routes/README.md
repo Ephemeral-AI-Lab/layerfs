@@ -88,9 +88,19 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     (`unmount(2)`) while keeping the block device attached in a bounded LRU
     cache (up to 2 clean volumes, also promoting into `apfs-cache` via
     `clonefile(2)` when needed) so the next mount of the same committed root
-    skips `DIAttachParams` and mounts in `~25–40 ms`. `Service::close_bound()`,
-    `ApfsPool::drop`, and a `SIGTERM` self-pipe handler (`register_term_cleanup`)
-    all eject every pooled and parked disk before exit.
+    skips `DIAttachParams` and mounts in `~30–42 ms`. All three volume reuse
+    and caching channels (parked clean volumes, pooled empty-slice reuse, and
+    `<machine>/apfs-cache` promotion) require one O(1) volume-pristine gate:
+    `ATTR_VOL_INFO | ATTR_CMN_MODTIME` (~15 µs) must still equal the stamp
+    captured immediately after pristine mount setup, and no committed or
+    installed live mutation may have occurred on the volume. Any host-only
+    metadata write (xattrs, ACLs, BSD flags, root/dir metadata) advances the
+    APFS volume clock and disqualifies the volume from parking, pooling, or
+    cache promotion. `Service::close_bound()` and `ApfsPool::drop` eject every
+    pooled and parked disk; the `SIGTERM` self-pipe handler
+    (`register_term_cleanup`) ejects only idle unmounted parked volumes and
+    containers (`active == 0`), leaving live mounted pooled containers for
+    launcher cleanup consistently with non-pooled mounts.
   - **Empty and tiny flat roots (`0..=16` root files `<= 1 MiB`, no
     subdirectories):** Served from a 16 KiB-block ASIF container pool
     (`template-16k.asif` formatted with `newfs_apfs -e -b 16384`, adding fresh
