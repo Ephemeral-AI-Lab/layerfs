@@ -354,16 +354,20 @@ FAULT = (
         "dispatch::panic_keeps_its_original_future_and_leaves_the_peer_usable",
         "dispatch::panic_in_serve_with_runs_retained_and_panic_hooks_once_without_dropping_future",
         "dispatch::retained_in_serve_with_runs_retained_hook_before_dropping_future",
+        "dispatch::panicking_hook_keeps_the_reply_hook_and_the_release_running",
     ),
     fault(
         "layerfs-nfs",
         "export",
         "fenced::terminal_io_replies_decode_cleanly_for_every_rfc1813_and_mount_class",
         "fenced::broken_stderr_pipe_still_fences_replies_io_and_releases_tickets",
+        "fenced::panicking_retained_hook_still_fences_answers_io_and_keeps_tickets",
         "lifecycle::accept_flood_during_try_shutdown_drains_within_deadline",
+        "lifecycle::accept_flood_during_try_shutdown_leaves_a_short_drain_wait_its_budget",
         "lifecycle::unjoined_try_shutdown_defers_kernel_release_until_last_worker_exits",
         "lifecycle::unjoined_export_releases_on_a_later_stop_once_its_last_call_ends",
         "lifecycle::try_shutdown_reports_release_panic_and_keeps_held_resources",
+        "lifecycle::try_shutdown_with_a_drain_wait_beyond_the_clock_stops_the_export",
         "lifecycle::try_shutdown_with_zero_drain_wait_wakes_idle_accept_loop",
         "lifecycle::try_shutdown_succeeds_while_diagnostic_arc_is_held",
     ),
@@ -371,14 +375,21 @@ FAULT = (
         "layerfs-nfs",
         "write",
         "two_window_write_panic_notifies_retained_before_reply_and_releases_ticket_after",
+        "ordinary_write_failure_is_kept_without_refusing_commit",
         "reply_attempted_panic_after_write_reply_keeps_single_reply_fences_terminal_and_wakes_capture",
+        "reply_attempted_panic_keeps_its_ticket_and_releases_the_call_s_other_tickets",
+        "panicking_retained_telling_keeps_its_ticket_and_releases_the_call_s_other_tickets",
+        "first_panicking_release_fences_the_export_before_the_rest_are_released",
+        "revoked_mount_with_owed_ticket_still_refuses_commit",
     ),
     fault(
         "layerfs-daemon",
         "daemon_fault",
         "commit_panic_clears_committing_and_allows_force_unmount",
         "make_room_panic_preserves_state_lock_and_allows_unmount",
+        "nfs_failed_attach_panic_clears_after_unrelated_local_ticket_settles",
         "nfs_failed_attach_panic_clears_capture_fence_after_revoke",
+        "nfs_failed_attach_panic_refuses_while_ticket_stays_pending_then_clears",
         "nfs_mutation_panic_wakes_commit_waiting_in_capture_readiness",
         "nfs_release_panic_keeps_lane_custody_and_never_revokes_mount",
         "nfs_request_panic_fences_export_and_refuses_commit_at_commit_kernel",
@@ -547,6 +558,7 @@ FAULT = (
     fault(
         "layerfs-daemon",
         "daemon_fault_fuse",
+        "fuse_mount_unmounted_from_outside_with_nothing_retained_keeps_commit_available",
         "fuse_post_applied_mutation_panic_wakes_commit_in_capture_and_force_unmount_stops_at_requests",
         "fuse_read_panic_sends_eio_and_refuses_commit_at_commit_kernel",
         "fuse_writeback_write_panic_during_fsync_fails_commit_at_commit_writeback",
@@ -1049,6 +1061,8 @@ def build_prerequisites(run, tally, rows, suites):
     """Build the binaries the tests launch; one that fails fails its tests at once.
     `(the rows and suites left to run, the environment their commands run with)`."""
     env = dict(os.environ)
+    # `.cargo/config.toml` gives cargo's own processes an author (#1104); these are started here.
+    env.setdefault("LAYERFS_AUTHOR", "cargo")
     if any(row.requires == "host_mount" for row in rows):
         daemon, why = build_binary(run, "layerfs-daemon", "layerfs-daemon")
         if daemon:

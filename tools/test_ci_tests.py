@@ -566,7 +566,7 @@ class FaultRun(unittest.TestCase):
         runner = RecordedRuns(failures={"layerfs-nfs": (101, "error: could not compile `layerfs-nfs`")})
         counts, printed = self.run_fault(runner)
         baseline = self.baseline()
-        self.assertEqual(counts, (baseline[0] - 10, 10, baseline[2]))
+        self.assertEqual(counts, (baseline[0] - 18, 18, baseline[2]))
         self.assertEqual(runner.ran("/t/layerfs-nfs-export-1"), [])
         self.assertEqual(runner.ran("/t/layerfs-nfs-write-1"), [])
         self.assertIn(
@@ -658,6 +658,22 @@ class FaultRun(unittest.TestCase):
         _, printed = self.run_fault(runner, host=LINUX)
         self.assertIn(f"FAILED  node {MCP_SUITE} (the cli build exit 101: error: linking failed)\n", printed)
         self.assertEqual(runner.ran("--test-reporter=tap", MCP_SUITE), [])
+
+    def test_every_test_started_here_gets_an_author_the_caller_has_not_named(self):
+        # .cargo/config.toml gives cargo's own processes one (#1104); the fault lane starts its own
+        with mock.patch.dict(os.environ):
+            os.environ.pop("LAYERFS_AUTHOR", None)
+            runner = RecordedRuns()
+            self.run_fault(runner, host=LINUX)
+        rust, node = runner.recorded("--exact"), runner.recorded("--test-reporter=tap")
+        self.assertTrue(rust and node)
+        self.assertEqual({options["env"]["LAYERFS_AUTHOR"] for _, options in rust + node}, {"cargo"})
+        # an author the caller already named stays
+        with mock.patch.dict(os.environ, {"LAYERFS_AUTHOR": "someone"}):
+            runner = RecordedRuns()
+            self.run_fault(runner, host=LINUX)
+        rust, node = runner.recorded("--exact"), runner.recorded("--test-reporter=tap")
+        self.assertEqual({options["env"]["LAYERFS_AUTHOR"] for _, options in rust + node}, {"someone"})
 
     def test_the_node_addon_is_built_before_any_suite_runs(self):
         runner = RecordedRuns()
