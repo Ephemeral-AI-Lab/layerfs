@@ -43,6 +43,19 @@ impl SandboxRecord {
     /// `machine` (records only: [`machine_state`]). See the module's doc for
     /// the order.
     pub fn status(&self, machine: &State) -> State {
+        self.status_with(machine, self.has_runtime())
+    }
+
+    /// [`Self::status`] of a worker's own record, read under the worker's
+    /// root (the doctor's worker-side probe): its machine is that worker,
+    /// which answers, and its runtime is
+    /// [`SandboxRecord::has_runtime_in_worker`]'s.
+    pub fn status_in_worker(&self) -> State {
+        self.status_with(&State::Ready, self.has_runtime_in_worker())
+    }
+
+    /// [`Self::status`] with whether its record names a runtime (`runtime`).
+    fn status_with(&self, machine: &State, runtime: bool) -> State {
         let broken = |reason| State::broken(reason, Some(&remove_fix(self.name())));
         if let Some(op) = self.op() {
             if op.standing() == Standing::Running {
@@ -56,7 +69,7 @@ impl SandboxRecord {
         if self.machine_stop_unknown() {
             return broken(Reason::Unresolved);
         }
-        if self.machine_stopped() || !self.has_runtime() {
+        if self.machine_stopped() || !runtime {
             return broken(Reason::Missing);
         }
         // a retired Sandbox's remove asks its machine's worker to forget it:

@@ -620,18 +620,26 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `path`: the daemon's answer. It is refused `Busy` while a command of the
 /// Workspace runs; `force` cancels them first (D-10). A stale command
 /// record is removed and logged. Its folder (`workspace/<id>/`) goes with
-/// it. With no daemon of its Store in the Sandbox (it ended), the record it
-/// left is forgotten instead
+/// it. With no daemon of its Store running in the Sandbox (none recorded,
+/// or the recorded one's process gone while the Sandbox's environment
+/// runs), the records it left are forgotten instead, settled as this
+/// unmount settles them: `Busy` while a command runs or its mount point is
+/// still mounted, `force` cancelling and clearing first, and `Dirty` while
+/// the dead daemon's overlay of it is left, which `discard` (or `force`)
+/// removes with the records
 /// ([`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)).
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
     let state = match sandbox(host) {
         Ok(state) => state,
-        // No daemon of its Store runs here: it ended, and the Workspace with
-        // it. A record it left is forgotten (its changes ended with it), so
-        // the Workspace leaves `workspace list`.
-        Err(refusal) if refusal.code == "NotMounted" => {
-            return match layerfs_sandbox::record::discovery::forget_orphan(host, path)? {
+        // No daemon of its Store runs here: it ended or crashed, and the
+        // Workspace with it. The records it left are forgotten (with its
+        // overlay, when `discard` lets it go), so the Workspace leaves
+        // `workspace list`.
+        Err(refusal) if orphaned(host, &refusal) => {
+            return match layerfs_sandbox::record::discovery::forget_orphan(
+                host, path, discard, force,
+            )? {
                 true => values::unmounted(&Unmounted::Closed),
                 false => Err(refusal),
             };
@@ -808,6 +816,21 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         }
     }
     outcome
+}
+
+/// Whether `refusal`, the daemon lookup's for the call's Store, says no
+/// daemon of it runs in a Sandbox whose environment does: none is recorded
+/// (`NotMounted`), or the recorded one is gone (`containerGone`) while the
+/// environment itself still runs. A gone environment keeps its refusal:
+/// `sandbox remove` reclaims it.
+fn orphaned(host: &Host, refusal: &SdkRefusal) -> bool {
+    match refusal.code.as_str() {
+        "NotMounted" => true,
+        _ if refusal.detail.get_bool("containerGone") => {
+            layerfs_sandbox::lifecycle::registry::environment(host).is_ok()
+        }
+        _ => false,
+    }
 }
 
 /// A Dirty refusal of the Workspace at `path`, with what [`dirty_fields`]

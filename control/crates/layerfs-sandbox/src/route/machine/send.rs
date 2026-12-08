@@ -543,20 +543,36 @@ fn host_op(
             // (a mount's reach check, a status's head) runs on the
             // process's one held read session, opened when one is needed;
             // exec, Commit, unmount and close open nothing. A create runs
-            // on no Store.
+            // on no Store. A sqlite Store of an older format, which this
+            // build does not open, does not stop an unmount ([`opened_for`]):
+            // the lease alone covers it then. A close here keeps the
+            // refusal, with its forced fix (a worker's close goes on).
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
                     match target.store_ref.kind() == StoreKind::Postgresql {
                         true => (Some(lease), None),
-                        false => (
-                            None,
-                            Some(layerfs_store::admin::open::cache::hold(
+                        false => {
+                            let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
-                            )?),
-                        ),
+                            );
+                            let opened = match op {
+                                Op::Unmount => opened_for(op, held)?,
+                                _ => Some(held?),
+                            };
+                            match opened {
+                                Some(path) => (None, Some(path)),
+                                None => (
+                                    Some(layerfs_store::admin::open::lease::hold(
+                                        &home,
+                                        &target.store,
+                                    )?),
+                                    None,
+                                ),
+                            }
+                        }
                     }
                 }
             };
@@ -910,16 +926,20 @@ impl Drop for Ended {
 
 /// A closed Sandbox's sqlite Store, held open here at `opened`: its log is
 /// checkpointed and truncated before the close is answered (#86).
-/// The Store a call on this side holds open while it runs, from its
-/// attempted open `held`. A close needs none: a Store of an older schema
-/// version (#776), which this build does not open, does not stop it, and
-/// each mount intent it cannot end there is named in its `left`. Every
-/// other call keeps the refusal.
+/// The Store a call holds open while it runs, from its attempted open
+/// `held`. A close and an unmount need none: a Store of an older schema
+/// version (#776), which this build does not open, does not stop them. A
+/// worker's close names each mount intent it cannot end there in its
+/// `left`; an unmount asks only the Workspace's daemon, and one whose
+/// daemon is gone is forgotten from records alone
+/// (`discovery::forget_orphan`), so `store upgrade` is not needed first.
+/// Every other call keeps the refusal. The home side asks this for an
+/// unmount alone: a close there keeps `OldStore`, with its forced fix.
 pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
     match held {
         Ok(path) => Ok(Some(path)),
         Err(refusal)
-            if op == Op::SandboxClose
+            if matches!(op, Op::SandboxClose | Op::Unmount)
                 && layerfs_store::admin::status::state::outdated_status(&refusal).is_some() =>
         {
             Ok(None)

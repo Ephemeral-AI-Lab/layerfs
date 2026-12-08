@@ -47,6 +47,23 @@ impl LocalProcess {
             Err(_) => false,
         }
     }
+    /// True only when this process is proven gone: this kernel answers that
+    /// no process has its id, or one under its id was read and is another
+    /// (its start time, or its boot read without error, differs) or has
+    /// ended (a zombie or a dead entry). A read that fails for any other
+    /// reason (a permission refusal, a boot id that cannot be read) proves
+    /// nothing, so it is false, where [`Self::alive`] would also be false:
+    /// what deletes a process's state on its absence asks this, never
+    /// `!alive()`.
+    pub fn gone(self) -> bool {
+        match stat(self.pid) {
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Ok(stat) if stat.start != self.start || stat.ended() => true,
+            Ok(_) => self
+                .boot
+                .is_some_and(|recorded| boot().is_ok_and(|now| now != recorded)),
+        }
+    }
     /// Sends `signal` once, only after this exact process was observed alive.
     pub fn signal(self, signal: Signal) -> io::Result<()> {
         if self.boot.is_none() {

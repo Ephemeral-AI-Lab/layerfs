@@ -786,17 +786,10 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
     ]))
 }
 
-/// Reclaims the daemon of the call's Store in the Sandbox it names, found
-/// gone (it crashed, its Workspaces with it): the mount points its
-/// Workspace records name are cleared ([`crate::Daemon::clear_mounts`]),
-/// then one Delete of its folder, then its records and those of its
-/// Workspaces, under the Sandbox folder's guard, which the caller holds
-/// (`route::place`). Its Store's mount intents are not ended here: nothing
-/// proves its mounts dead to the Store.
 /// Clears `points`, a dead daemon's Workspace mounts, inside the running
 /// namespaces Sandbox `id` recorded in `directory`; one that no longer runs
 /// took them with it.
-fn clear_inside(
+pub(crate) fn clear_inside(
     host: &Host,
     (id, directory): (&str, &Path),
     points: &[PathBuf],
@@ -813,6 +806,13 @@ fn clear_inside(
     }
 }
 
+/// Reclaims the daemon of the call's Store in the Sandbox it names, found
+/// gone (it crashed, its Workspaces with it): the mount points its
+/// Workspace records name are cleared ([`crate::Daemon::clear_mounts`]),
+/// then one Delete of its folder, then its records and those of its
+/// Workspaces, under the Sandbox folder's guard, which the caller holds
+/// (`route::place`). Its Store's mount intents are not ended here: nothing
+/// proves its mounts dead to the Store.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;

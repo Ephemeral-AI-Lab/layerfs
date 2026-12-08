@@ -510,3 +510,148 @@ fn a_free_store_s_ended_host_daemon_is_forgotten() {
     assert!(!daemon.exists(), "its run folder goes too");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A host daemon whose recorded process is gone without the idle marker
+/// was lost (it crashed). While a Workspace record of its Store is left,
+/// that Workspace may hold uncommitted changes, so the daemon still holds
+/// its Store and its machine: a Store call refuses `InUse`, naming the
+/// Workspace, with the unmount that forgets it as its fix. Once no record
+/// of its Store is left it holds neither (the Store call forgets it then:
+/// `tests/lifecycle/orphan_forget.rs`), except while a start or mount
+/// holds its turn.
+#[test]
+fn a_lost_host_daemon_holds_its_store_while_its_workspaces_are_recorded() {
+    use layerfs_sandbox::record::built_ins;
+    let home = home();
+    let run = home.join("run/layerfs-0-host");
+    let daemon = run.join("daemon/docs");
+    std::fs::create_dir_all(&daemon).unwrap();
+    // its log ends without the idle marker: it did not end itself
+    std::fs::write(
+        daemon.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\n",
+    )
+    .unwrap();
+    record(
+        &paths::sandbox_record(&home, "host"),
+        &format!(
+            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","environment":{{"directory":"{}"}},"daemons":[{{"store":"docs","state":"started"}}]}}"#,
+            run.display()
+        ),
+    );
+    let dir = paths::sandbox_dir(&home, "host");
+    let records = dir.join("daemon/docs");
+    // no process has this id: proven gone
+    record(
+        &records.join("record.json"),
+        &format!(
+            r#"{{"directory":"{}","pid":999999999,"start":"1","boot":"0000000000000000000000000000000a"}}"#,
+            daemon.display()
+        ),
+    );
+    // a Workspace it served
+    let id = "0c".repeat(32);
+    let json = dir.join("workspace").join(format!("{id}.json"));
+    let point = home.join("w");
+    layerfs_sandbox::record::WorkspaceRecord::mounted(
+        id.clone(),
+        Some("w"),
+        ("web", "docs"),
+        ("main", point.to_str().unwrap()),
+        1,
+    )
+    .write(&json)
+    .unwrap();
+    let kept = built_ins::lost_keeping(&dir, "docs").expect("lost");
+    let kept: Vec<_> = kept.iter().filter_map(|w| w.name()).collect();
+    assert_eq!(kept, ["w"]);
+    assert!(!built_ins::lost(&dir, "docs") && !built_ins::ended(&dir, "docs"));
+    // it holds its Store and its machine while that record is left
+    let of = inventory::sandboxes_of_store(&home, "docs").unwrap();
+    assert!(of.contains(&"host".to_owned()), "{of:?}");
+    let on = inventory::sandboxes_on(&home, HOST_MACHINE).unwrap();
+    assert!(on.contains(&"host".to_owned()), "{on:?}");
+    // the Store free of b: refused, naming the Workspace and its unmount
+    std::fs::remove_dir_all(home.join("sandbox/b")).unwrap();
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(refusal.code, "InUse", "{refusal:?}");
+    assert!(
+        refusal.message.contains("was lost") && refusal.message.contains("host:w"),
+        "{refusal:?}"
+    );
+    assert!(!refusal.message.contains("never removed"), "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:w"),
+        "{refusal:?}"
+    );
+    let next = refusal.detail.get("next").unwrap();
+    assert_eq!(
+        next.get("workspaces"),
+        Some(&SdkValue::List(vec![SdkValue::text("host:w")])),
+        "{refusal:?}"
+    );
+    // `project delete` of its project: the same Workspace and fix
+    let refusal = inventory::can_remove_project(&home, "docs/web").unwrap_err();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert!(refusal.message.contains("host:w"), "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:w"),
+        "{refusal:?}"
+    );
+    assert!(json.is_file() && records.is_dir() && daemon.is_dir());
+    // its Workspace forgotten (as its unmount does): it holds nothing
+    std::fs::remove_file(&json).unwrap();
+    assert!(built_ins::lost(&dir, "docs"));
+    assert_eq!(
+        inventory::sandboxes_of_store(&home, "docs").unwrap(),
+        Vec::<String>::new()
+    );
+    let on = inventory::sandboxes_on(&home, HOST_MACHINE).unwrap();
+    assert!(!on.contains(&"host".to_owned()), "{on:?}");
+    // while a start or mount holds its turn, it holds again
+    let turn = dir.join("serve.lock");
+    let held = std::fs::File::create(&turn).unwrap();
+    assert!(layerfs_home::lock::flock::try_lock(&held, true).unwrap());
+    let during = inventory::sandboxes_of_store(&home, "docs").unwrap();
+    layerfs_home::lock::flock::unlock(&held);
+    assert!(during.contains(&"host".to_owned()), "{during:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A host daemon whose recorded process cannot be proven gone (this
+/// process's own identity: it runs) was not lost, whatever its log says:
+/// it holds its Store, with no Workspace record at all.
+#[test]
+fn a_host_daemon_not_proven_gone_holds_its_store() {
+    use layerfs_sandbox::record::built_ins;
+    let home = home();
+    let run = home.join("run/layerfs-0-host");
+    let daemon = run.join("daemon/docs");
+    std::fs::create_dir_all(&daemon).unwrap();
+    record(
+        &paths::sandbox_record(&home, "host"),
+        &format!(
+            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","environment":{{"directory":"{}"}},"daemons":[{{"store":"docs","state":"started"}}]}}"#,
+            run.display()
+        ),
+    );
+    let dir = paths::sandbox_dir(&home, "host");
+    let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
+    record(
+        &dir.join("daemon/docs/record.json"),
+        &format!(
+            r#"{{"directory":"{}","pid":{},"start":"{}","boot":"{:032x}"}}"#,
+            daemon.display(),
+            me.pid,
+            me.start,
+            me.boot.unwrap()
+        ),
+    );
+    assert!(built_ins::lost_keeping(&dir, "docs").is_none());
+    assert!(!built_ins::lost(&dir, "docs"));
+    let of = inventory::sandboxes_of_store(&home, "docs").unwrap();
+    assert!(of.contains(&"host".to_owned()), "{of:?}");
+    let _ = std::fs::remove_dir_all(&home);
+}

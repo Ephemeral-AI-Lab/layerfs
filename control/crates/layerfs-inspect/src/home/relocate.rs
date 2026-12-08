@@ -328,16 +328,16 @@ fn nothing_runs(home: &Path) -> Result<()> {
             open.push(name);
         }
     }
-    if let Some(first) = open.first() {
-        return Err(with_fix(
-            refused(
-                "InUse",
-                format!(
-                    "host-machine Sandboxes are open: {}; remove them, then move the home",
-                    open.join(", ")
-                ),
+    if !open.is_empty() {
+        let refusal = refused(
+            "InUse",
+            format!(
+                "host-machine Sandboxes are open: {}; remove them, then move the home",
+                open.join(", ")
             ),
-            format!("layerfs sandbox remove {first}"),
+        );
+        return Err(layerfs_sandbox::status::inventory::freed_by(
+            home, refusal, &open,
         ));
     }
     Ok(())

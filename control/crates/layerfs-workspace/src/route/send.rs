@@ -513,8 +513,13 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
-    if refusal.code == "Dirty" {
+    // an orphan's `Dirty` (its daemon is gone) brings its own fix: no
+    // Commit can take its changes any more
+    if refusal.code == "Dirty" && refusal.detail.get_text("fix").is_none() {
         return with_fix(refusal, commit);
+    }
+    if refusal.code == "Dirty" {
+        return refusal;
     }
     match refusal.detail.get_text("phase") {
         Some("unmount:writeback") => {

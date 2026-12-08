@@ -4,6 +4,7 @@ mod failure_words;
 mod half_created;
 mod handed_intents;
 mod installed_repair;
+mod orphan_forget;
 mod place_evidence;
 mod settle_beside;
 mod stopped_machine;

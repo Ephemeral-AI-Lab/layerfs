@@ -89,7 +89,7 @@ fn gone(message: impl Into<String>, evidence: SdkValue) -> Verdict {
 /// machine is ready.
 fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict> {
     let state = match worker {
-        true => Ok(record.status(&State::Ready)),
+        true => Ok(record.status_in_worker()),
         false => layerfs_sandbox::status::state::state(home, record),
     };
     let state = match state {

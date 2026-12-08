@@ -204,6 +204,10 @@ another. A host daemon that died without the marker is lost as in a
 Sandbox: the next start of its Store first clears the mount points its
 Workspace records name (macOS `umount -f`), then
 removes the folders of those in its mount home; a `--path` folder stays.
+Until then each Workspace record of its Store it left keeps that Store
+held: Store calls refuse `InUse`, naming the Workspaces, with the fix
+`layerfs workspace unmount host:<name>`, which forgets each (see
+[`workspace.unmount`](#workspaceunmount)).
 
 The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. The mount binds the whole root without
@@ -520,19 +524,55 @@ custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
 recorded and answered again, some made before any teardown among them. A
 Workspace the daemon no longer knows answers `ok`
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
-A Workspace whose daemon has already ended (it crashed, or its machine
-restarted) is no longer recorded by any daemon, but its Workspace record
-stays on the machine. Unmounting it by its path or name, when the
-Sandbox runs no daemon of that Store, removes that record, its id folder
-and an empty mount folder, and answers `unmounted`. It never removes a
-record of another Store, and it removes nothing while a daemon of the
-Store runs
+A Workspace whose daemon no longer runs is not unmounted by any daemon,
+but its Workspace record stays on the machine. Unmounting it by its path
+or name forgets it instead, when the Sandbox's environment runs and no
+daemon of that Store runs there: none is recorded (the daemon ended and
+its record went), or the recorded daemon's process is proven gone (no
+process under its pid, or another start time or boot; a process that
+cannot be looked at is taken to run). A Sandbox whose environment is gone
+keeps its `NoSuchSandbox` refusal (`sandbox remove` reclaims it). The
+forgetting is settled as an unmount is, under the Sandbox folder's guard:
+an unmount of it still in flight answers as its record says; its commands
+refuse it `Busy` (`running`), or with `--force` are cancelled first
+(`Unknown` when a cancel is not confirmed). While the dead daemon's run
+folder still holds the Workspace's overlay
+(`<daemon folder>/overlay/<namespace>.sqlite`, not empty), it may hold
+changes no Commit took, which no call can take any more: without
+`--discard` (or `--force`) it refuses `Dirty`, saying the daemon is gone,
+naming the overlay (`overlay`), with the `fix` `layerfs workspace unmount
+<sandbox>:<name> --discard`; with it, the overlay and its journal files go
+with the records. An overlay that is gone or empty needs no flag. On a
+process Sandbox (every macOS one, and the host environment on Linux, the
+rule the next placement uses) its mount point, if this kernel's mount
+table still holds it (matched by its path, or its folder's real path and
+its name; the point itself is never resolved), refuses it `Busy`, naming
+the point (`mounted`), with the `fix` `layerfs workspace unmount
+<sandbox>:<name> --force`, and with `--force` is taken off as the next
+placement would take it off (`umount -f` on macOS, `fusermount3 -uz` on
+Linux); on a namespaces Sandbox, whose mounts this process cannot see, the
+point is detached inside the environment, as that placement does. Then,
+under the Sandbox lock, its commands' output files, its overlay (when
+discarded), the unmount record and lease beside its record
+(`workspace/<id>.unmount`, `.unmount-lock`), its folder `workspace/<id>/`
+with any command record, and last its record go, and it answers
+`unmounted`. The mount folder itself stays (a host `--path` folder is the
+caller's), and so does the gone daemon's own record: the next placement of
+its Store reclaims it, and in the host environment a Store call does once
+no Workspace record of that Store is left ([sandboxes](../../control/sandboxes/README.md)).
+On a PostgreSQL Store the mount rows the dead daemon held stay until
+`layerfs store repair-mount-holders` clears them. It never removes a
+record of another Store, and nothing while the Store's daemon runs
 ([`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
-`forget_orphan`).
+`forget_orphan`). An unmount needs no open Store: a sqlite Store of an
+older format, which this build refuses to open, does not refuse it on
+either side (`store upgrade` is not needed first;
+[`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)
+`opened_for`).
 
 | Refusal | When |
 | --- | --- |
-| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit` |
+| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`. For a Workspace whose daemon is gone, its overlay left: `overlay`, and the `fix` `layerfs workspace unmount <sandbox>:<name> --discard` (no Commit can take its changes) |
 | `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |

@@ -3,7 +3,11 @@
 //! `workspace mount --host` and never removed. Its daemons run as this
 //! user on this host and end themselves after an idle period (H-5): one
 //! whose process is gone and whose log ends with the daemon's idle marker
-//! has ended, not been lost, and holds its Store no longer.
+//! has ended, not been lost, and holds its Store no longer. One whose
+//! recorded process is proven gone without that marker was lost: it holds
+//! its Store and machine no longer once no Workspace record of its Store
+//! is left ([`lost`]); until then [`lost_keeping`] names those Workspaces,
+//! whose unmount forgets them.
 use super::SandboxRecord;
 use layerfs_home::names::HOST_ENVIRONMENT;
 use std::path::Path;
@@ -14,13 +18,17 @@ pub fn is_host(name: &str) -> bool {
 }
 
 /// Whether Sandbox `record` (in `home`) holds Store `store`: it records a
-/// daemon of it, which is not a host daemon that [`ended`] itself or that
-/// was [`never_recorded`].
+/// daemon of it, which is not a host daemon that [`ended`] itself, that
+/// was [`never_recorded`] or that was [`lost`] with no Workspace record
+/// left.
 pub fn holds(home: &Path, record: &SandboxRecord, store: &str) -> bool {
     let host = is_host(record.name());
     let directory = record.dir(home);
     record.daemon_of(store).is_some()
-        && !(host && (ended(&directory, store) || never_recorded(&directory, store)))
+        && !(host
+            && (ended(&directory, store)
+                || never_recorded(&directory, store)
+                || lost(&directory, store)))
 }
 
 /// Whether Sandbox `record` (in `home`) is the host environment with no
@@ -39,11 +47,56 @@ pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
 /// non-blocking try, released at once). Such an entry holds nothing; the
 /// next start of that Store reclaims its folder.
 pub fn never_recorded(directory: &Path, store: &str) -> bool {
+    dead(directory, store) && unturned(directory)
+}
+
+/// Whether the host daemon of Store `store` that host folder `directory`
+/// records was lost and holds nothing: [`lost_keeping`] with no Workspace
+/// record of that Store left in the folder. Such a daemon holds its Store
+/// and machine no longer (every in-use check that asks [`holds`] or
+/// [`idle`]: `store upgrade`, `move`, `disconnect`, `remove`, `detach`,
+/// `backup restore`, `project delete`, `machine update`, `stop`, `remove`
+/// and a home move go through), and once its Store is free
+/// [`forget_held_by_none`] reclaims it; its Store's next placement does so
+/// too (`reclaim_daemon`).
+pub fn lost(directory: &Path, store: &str) -> bool {
+    lost_keeping(directory, store).is_some_and(|kept| kept.is_empty())
+}
+
+/// The Workspace records of Store `store` in host folder `directory` when
+/// the host daemon of that Store it records was lost: its record names a
+/// process that is proven gone (`LocalProcess::gone`: no process under its
+/// id, or one whose start time or boot, read without error, differs; any
+/// read that fails proves nothing), the process its run folder notes
+/// (`daemon.process`) is proven gone or none is noted, and no placement or
+/// mount holds the folder's discovery turn (one non-blocking try, as
+/// [`never_recorded`]). `None` when it was not (it runs, it ended idle, or
+/// nothing proves it gone). Each record kept is a Workspace whose daemon
+/// died with uncommitted changes possibly left in its overlay: it holds
+/// the Store until its `workspace unmount` forgets it
+/// (`discovery::forget_orphan`, which refuses `Dirty` while its overlay is
+/// there, unless `--discard`).
+pub fn lost_keeping(directory: &Path, store: &str) -> Option<Vec<super::WorkspaceRecord>> {
+    let proven = crashed(directory, store) && !ended(directory, store);
+    if !(proven && noted_gone(directory, store) && unturned(directory)) {
+        return None;
+    }
+    let records = super::discovery::workspaces(directory).ok()?;
+    Some(
+        (records.into_iter())
+            .filter(|(_, workspace)| workspace.store() == Some(store))
+            .map(|(_, workspace)| workspace)
+            .collect(),
+    )
+}
+
+/// Whether no call holds host folder `directory`'s discovery turn
+/// (`serve.lock`, which a start holds from its `starting` entry to its
+/// record, and a mount or removal while it runs): one non-blocking try,
+/// released at once.
+fn unturned(directory: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if !dead(directory, store) {
-            return false;
-        }
         let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
         match std::fs::File::open(turn) {
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
@@ -58,14 +111,18 @@ pub fn never_recorded(directory: &Path, store: &str) -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (directory, store);
+        let _ = directory;
         false
     }
 }
 
 /// Forgets the host environment's daemon of Store `store` once it holds
-/// nothing: it ended itself idle, or it never recorded and its process is
-/// gone. Its entry leaves the record, and its folder `daemon/<store>/`
+/// nothing: it ended itself idle, it never recorded and its process is
+/// gone, or it was lost and no Workspace record of its Store is left
+/// ([`lost`]; a Store call never forgets a Workspace). A lost one is
+/// deleted as `reclaim_daemon` deletes a dead daemon: its process group is
+/// ended, the mounts under its run folder are detached, and that folder
+/// goes. Its entry leaves the record, and its folder `daemon/<store>/`
 /// goes from the record folder and from the environment's run folder (its
 /// log, setup and overlays; a mount left under it refuses, naming it), so
 /// no later call of the host environment reads or lists that Store
@@ -97,14 +154,37 @@ pub fn forget_held_by_none(
     if !free.map_err(layerfs_home::reply::outcome::failed)? {
         return Ok(());
     }
+    // lost with no Workspace record left, read with the turn held (so
+    // without [`unturned`]'s try, which this process's own lock would fail)
+    let unkept = |directory: &Path| {
+        crashed(directory, store)
+            && !ended(directory, store)
+            && noted_gone(directory, store)
+            && (super::discovery::workspaces(directory).ok())
+                .is_some_and(|records| records.iter().all(|(_, w)| w.store() != Some(store)))
+    };
     let forgot = (|| {
+        let lost = unkept(&directory);
+        if !(lost || ended(&directory, store) || dead(&directory, store)) {
+            return Ok(());
+        }
+        // a lost daemon is deleted as `reclaim_daemon` deletes one, before
+        // the Sandbox lock (its group's end can wait)
+        if lost {
+            if let Some(value) = super::discovery::daemon_record(&directory, store)? {
+                let host = crate::lifecycle::force_remove::local_host(home, HOST_ENVIRONMENT)?;
+                super::reopen::recorded_daemon(&host, HOST_ENVIRONMENT, &value)?
+                    .stopped()
+                    .delete()
+                    .map_err(crate::route::daemon::refusal::wire)?;
+            }
+        }
         let _lock = super::lock(home, HOST_ENVIRONMENT)?;
         let Some(record) = SandboxRecord::read(home, HOST_ENVIRONMENT)? else {
             return Ok(());
         };
-        if record.daemon_of(store).is_none()
-            || !(ended(&directory, store) || dead(&directory, store))
-        {
+        let gone = ended(&directory, store) || dead(&directory, store) || unkept(&directory);
+        if record.daemon_of(store).is_none() || !gone {
             return Ok(());
         }
         // its run folder `daemon/<store>/` in the environment's: a mount
@@ -137,18 +217,73 @@ pub fn forget_held_by_none(
 /// Whether host folder `directory` has no record of its daemon of Store
 /// `store` and no live process its run folder notes for it.
 fn dead(directory: &Path, store: &str) -> bool {
+    matches!(super::discovery::daemon_record(directory, store), Ok(None))
+        && !noted_alive(directory, store)
+}
+
+/// Whether host folder `directory`'s record of its daemon of Store `store`
+/// names a process that is proven gone (`LocalProcess::gone`). A record
+/// that cannot be read, or names no complete identity, is not.
+fn crashed(directory: &Path, store: &str) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if !matches!(super::discovery::daemon_record(directory, store), Ok(None)) {
+        let Ok(Some(value)) = super::discovery::daemon_record(directory, store) else {
             return false;
-        }
+        };
+        super::reopen::recorded_process(&value).is_ok_and(|process| process.gone())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, store);
+        false
+    }
+}
+
+/// Whether the process host folder `directory`'s run folder notes for its
+/// daemon of Store `store` (`daemon.process`, written at its spawn) runs;
+/// no such note is no process. One that cannot be read counts as none, as
+/// [`never_recorded`] always took it ([`noted_gone`] is the strict reading).
+fn noted_alive(directory: &Path, store: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
         let run = super::discovery::started(directory).ok().flatten();
         let run = run.as_ref().and_then(|environment| environment.directory());
         let noted = run.and_then(|run| {
             let folder = Path::new(run).join("daemon").join(store);
             crate::backend::process::instance::orphan::noted(&folder)
         });
-        !noted.is_some_and(|process| process.alive())
+        noted.is_some_and(|process| process.alive())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (directory, store);
+        true
+    }
+}
+
+/// Whether the process host folder `directory`'s run folder notes for its
+/// daemon of Store `store` is proven gone (`LocalProcess::gone`), or no
+/// note is there (the environment records no run folder, or the file does
+/// not exist). A record or note that cannot be read or parsed proves
+/// nothing: false.
+fn noted_gone(directory: &Path, store: &str) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let environment = match super::discovery::started(directory) {
+            Ok(environment) => environment,
+            Err(_) => return false,
+        };
+        let Some(run) = environment.as_ref().and_then(|e| e.directory()) else {
+            return true;
+        };
+        let folder = Path::new(run).join("daemon").join(store);
+        let note = folder.join(crate::backend::process::instance::orphan::PROCESS);
+        match std::fs::symlink_metadata(&note) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        crate::backend::process::instance::orphan::noted(&folder).is_some_and(|p| p.gone())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

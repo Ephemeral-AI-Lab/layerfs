@@ -552,13 +552,23 @@ impl SandboxRecord {
         })
     }
 
-    /// Whether its runtime started and has not ended. The home's record
-    /// names it by `id` once its create answered, and an ended runtime
-    /// leaves that `id` null ([`Self::ended`]); the side that runs it
-    /// writes its own record with [`Self::with_start`], which names its
-    /// `runtime_id` and no `id` at all (a worker's record of its Sandbox).
+    /// Whether its runtime started and has not ended, as the home's record
+    /// says it: the record names it by `id` once its create answered, and
+    /// an ended runtime leaves that `id` null ([`Self::ended`]). A home
+    /// record with a `runtime_id` and no `id` is a create still pending or
+    /// one that died before it answered (on `native` the start writes the
+    /// home's own record first): it has none.
     pub fn has_runtime(&self) -> bool {
-        self.id().is_some() || (self.fields.kept("id").is_none() && self.runtime_id().is_some())
+        self.id().is_some()
+    }
+
+    /// [`Self::has_runtime`] of a worker's own record of a Sandbox it
+    /// started, read under the worker's root: the side that runs it writes
+    /// that record with [`Self::with_start`], which names its `runtime_id`
+    /// and no `id` at all, so a `runtime_id` counts while `id` was never
+    /// written (one that `ended()` wrote, `id: null`, still has none).
+    pub fn has_runtime_in_worker(&self) -> bool {
+        self.has_runtime() || (self.fields.kept("id").is_none() && self.runtime_id().is_some())
     }
 
     /// The image it runs, as recorded.

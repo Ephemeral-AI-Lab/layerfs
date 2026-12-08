@@ -2,7 +2,8 @@
 //! Sandbox driver by layerfs-project#112) on this kernel: this process is
 //! observed with its start time and boot, another start time or boot is
 //! another process, a record without a boot is matched by id and start and
-//! never signalled, and the process table lists this process in its group.
+//! never signalled, a process is gone only on proof, and the process table
+//! lists this process in its group.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_os::process::{self, LocalProcess};
 use nix::sys::signal::Signal;
@@ -32,6 +33,31 @@ fn this_process_is_named_by_id_start_and_boot() {
     assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     // a process that is gone is not alive, and signalling it does nothing
     assert!(other_boot.signal(Signal::SIGTERM).is_ok());
+}
+
+/// `gone` needs proof: no process under the id, or another start time or
+/// boot; this running process, and a legacy record matching it, are not.
+#[test]
+fn a_process_is_gone_only_on_proof() {
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    assert!(!me.gone());
+    assert!(!LocalProcess { boot: None, ..me }.gone());
+    assert!(LocalProcess {
+        start: me.start + 1,
+        ..me
+    }
+    .gone());
+    assert!(LocalProcess {
+        boot: me.boot.map(|boot| boot ^ 1),
+        ..me
+    }
+    .gone());
+    // no process has this id (above every pid limit of both kernels)
+    assert!(LocalProcess {
+        pid: 999_999_999,
+        ..me
+    }
+    .gone());
 }
 
 #[test]

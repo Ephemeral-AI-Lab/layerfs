@@ -374,7 +374,7 @@ doctor point at).
 | Refusal | When | Source |
 | --- | --- | --- |
 | `NotFound` | the Store or project is missing (or already retired) | [`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs) |
-| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project | same |
+| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project. The host environment holds it through a lost daemon's Workspace records too: the message and the next field `workspaces` name them (`host:<name>`), and when it alone holds the `fix` unmounts each (`layerfs workspace unmount host:<name>`, which forgets it; [sandboxes](../../control/sandboxes/README.md)) | same |
 | `InUse` | a Workspace of the project is mounted (raised `MountsActive`) | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Unknown` | worker route: the answer was lost; the intent stays | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
