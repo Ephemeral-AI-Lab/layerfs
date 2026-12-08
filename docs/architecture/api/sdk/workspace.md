@@ -520,15 +520,37 @@ custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
 recorded and answered again, some made before any teardown among them. A
 Workspace the daemon no longer knows answers `ok`
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
-A Workspace whose daemon has already ended (it crashed, or its machine
-restarted) is no longer recorded by any daemon, but its Workspace record
-stays on the machine. Unmounting it by its path or name, when the
-Sandbox runs no daemon of that Store, removes that record, its id folder
-and an empty mount folder, and answers `unmounted`. It never removes a
-record of another Store, and it removes nothing while a daemon of the
-Store runs
+A Workspace whose daemon no longer runs is not unmounted by any daemon,
+but its Workspace record stays on the machine. Unmounting it by its path
+or name forgets it instead, when the Sandbox's environment runs and no
+daemon of that Store runs there: none is recorded (the daemon ended and
+its record went), or the recorded daemon's process is gone (pid, start time
+and boot). A Sandbox whose environment is gone keeps its `NoSuchSandbox`
+refusal (`sandbox remove` reclaims it). The forgetting is settled as an
+unmount is, under the Sandbox folder's guard: an unmount of it still in
+flight answers as its record says; its commands refuse it `Busy` (`running`),
+or with `--force` are cancelled first (`Unknown` when a cancel is not
+confirmed); on a process Sandbox (every macOS one, and the host
+environment on Linux) its mount point, if this kernel's mount table still
+holds it, refuses it `Busy`, naming the point (`mounted`), with the `fix`
+`layerfs workspace unmount <workspace> --force`, and with `--force` is
+taken off as the next placement would take it off (`umount -f` on macOS,
+`fusermount3 -uz` on Linux); on a namespaces Sandbox, whose mounts this
+process cannot see, the point is detached inside the environment, as that
+placement does. Then, under the Sandbox lock, its record, the unmount
+record and lease beside it (`workspace/<id>.unmount`, `.unmount-lock`) and
+its folder `workspace/<id>/` with any command record go, then its
+commands' output files, and it answers `unmounted`. The mount folder
+itself stays (a host `--path` folder is the caller's), and so does the
+gone daemon's own record: the next placement of its Store reclaims it. It
+never removes a record of another Store, and nothing while the Store's
+daemon runs
 ([`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
-`forget_orphan`).
+`forget_orphan`). An unmount needs no open Store: a sqlite Store of an
+older format, which this build refuses to open, does not refuse it
+(`store upgrade` is not needed first;
+[`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs)
+`opened_for`).
 
 | Refusal | When |
 | --- | --- |

@@ -91,6 +91,18 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The mount points of `points` (each by its path or its real path) in
+/// the mount table now.
+pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for point in points {
+        if still_mounted(point)? {
+            found.push(point.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// Whether `point` (or its real path) is a mount point now.
 fn still_mounted(point: &Path) -> io::Result<bool> {
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;

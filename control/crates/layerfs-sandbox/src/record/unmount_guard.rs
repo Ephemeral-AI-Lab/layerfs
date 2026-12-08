@@ -177,6 +177,14 @@ fn inspect(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
         }
     }
 }
+/// Refuses while an unmount of the Workspace whose unmount record is
+/// `record` is in flight (`Unmounting`, its lease held by its caller): the
+/// refusal [`inspect`] answers then. Any other record, or none, admits:
+/// what forgets a Workspace whose daemon no longer runs
+/// (`discovery::forget_orphan`) checks this first.
+pub(crate) fn in_flight(record: &std::path::Path) -> Result<(), SdkRefusal> {
+    inspect(record).map(drop)
+}
 /// The entries of the Sandbox's `workspace/` folder; none before its first
 /// Workspace.
 fn unmounts(state: &SandboxState) -> Result<Vec<std::io::Result<std::fs::DirEntry>>, SdkRefusal> {

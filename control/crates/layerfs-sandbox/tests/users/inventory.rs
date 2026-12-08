@@ -510,3 +510,98 @@ fn a_free_store_s_ended_host_daemon_is_forgotten() {
     assert!(!daemon.exists(), "its run folder goes too");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A host daemon whose recorded process is gone without the idle marker
+/// was lost (it crashed): it holds its Store and its machine no longer, so
+/// `store upgrade` and `machine update` go through while its records stay.
+/// Once its Store is free its Workspaces are forgotten with it, settled as
+/// their unmount would be: a command still running refuses `Busy`, its fix
+/// the forced unmount, and nothing is removed; once that command ended, the
+/// next check forgets the Workspace and the daemon.
+#[test]
+fn a_lost_host_daemon_holds_nothing_and_a_running_command_keeps_its_workspace() {
+    use layerfs_sandbox::record::exec::{self, ExecRecord};
+    let home = home();
+    let run = home.join("run/layerfs-0-host");
+    let daemon = run.join("daemon/docs");
+    std::fs::create_dir_all(&daemon).unwrap();
+    // its log ends without the idle marker: it did not end itself
+    std::fs::write(
+        daemon.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\n",
+    )
+    .unwrap();
+    record(
+        &paths::sandbox_record(&home, "host"),
+        &format!(
+            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","environment":{{"directory":"{}"}},"daemons":[{{"store":"docs","state":"started"}}]}}"#,
+            run.display()
+        ),
+    );
+    let dir = paths::sandbox_dir(&home, "host");
+    let records = dir.join("daemon/docs");
+    record(
+        &records.join("record.json"),
+        &format!(
+            r#"{{"directory":"{}","pid":999999999,"start":"1","boot":"0000000000000000000000000000000a"}}"#,
+            daemon.display()
+        ),
+    );
+    // a Workspace it served, with a command still running (this process
+    // owns its record)
+    let id = "0c".repeat(32);
+    let json = dir.join("workspace").join(format!("{id}.json"));
+    let point = home.join("w");
+    layerfs_sandbox::record::WorkspaceRecord::mounted(
+        id.clone(),
+        Some("w"),
+        ("web", "docs"),
+        ("main", point.to_str().unwrap()),
+        1,
+    )
+    .write(&json)
+    .unwrap();
+    let exec_id = layerfs_sandbox::exec::id::ExecId::parse("e1").unwrap();
+    let mut command = ExecRecord::new(&exec_id, &id, (point.to_str().unwrap(), Some("w")));
+    let file = exec::file(&dir, &id, "e1");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    layerfs_home::disk::write_entity(&file, &command.encode()).unwrap();
+    // lost: it holds neither its Store nor its machine
+    assert!(layerfs_sandbox::record::built_ins::lost(&dir, "docs"));
+    assert!(!layerfs_sandbox::record::built_ins::ended(&dir, "docs"));
+    assert_eq!(inventory::sandboxes_of_store(&home, "docs").unwrap(), ["b"]);
+    let on = inventory::sandboxes_on(&home, HOST_MACHINE).unwrap();
+    assert!(!on.contains(&"host".to_owned()), "{on:?}");
+    // while a start or mount holds its turn, it holds again
+    let turn = dir.join("serve.lock");
+    let held = std::fs::File::create(&turn).unwrap();
+    assert!(layerfs_home::lock::flock::try_lock(&held, true).unwrap());
+    let during = inventory::sandboxes_of_store(&home, "docs").unwrap();
+    layerfs_home::lock::flock::unlock(&held);
+    assert!(during.contains(&"host".to_owned()), "{during:?}");
+    // the Store free of b: the running command refuses forgetting its
+    // Workspace, naming the forced unmount that cancels it
+    std::fs::remove_dir_all(home.join("sandbox/b")).unwrap();
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:w --force"),
+        "{refusal:?}"
+    );
+    assert!(json.is_file() && file.is_file() && records.is_dir());
+    // its command ended (its owner gone): the next check settles its record
+    // and forgets the Workspace and the daemon
+    command.owner = SdkValue::Null;
+    layerfs_home::disk::write_entity(&file, &command.encode()).unwrap();
+    inventory::store_idle(&home, "docs").unwrap();
+    assert!(!json.exists(), "its Workspace record goes");
+    assert!(
+        !dir.join("workspace").join(&id).exists(),
+        "its command records go"
+    );
+    let host = std::fs::read_to_string(paths::sandbox_record(&home, "host")).unwrap();
+    assert!(!host.contains("\"docs\""), "{host}");
+    assert!(!records.exists() && !daemon.exists());
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -419,6 +419,23 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
         sandbox_with(false, Some(("sandbox.create", 0, true))).status(&ready),
         broken(Reason::Missing)
     );
+    // a home record a `native` start wrote its `runtime_id` into before
+    // its create answered (a create that died between the two): still no
+    // runtime, as every operation's `free()` says; only a worker's own
+    // record of a Sandbox it started counts a `runtime_id` without an `id`
+    let pending = layerfs_sandbox::record::SandboxRecord::from_record(
+        "b",
+        value(r#"{"name":"b","runtime_id":"c0ffee"}"#),
+    );
+    assert_eq!(pending.status(&ready), broken(Reason::Missing));
+    assert!(!pending.has_runtime() && pending.has_runtime_in_worker());
+    assert_eq!(pending.status_in_worker(), State::Ready);
+    // one whose runtime ended (`id: null`) has none on either side
+    let ended = layerfs_sandbox::record::SandboxRecord::from_record(
+        "b",
+        value(r#"{"name":"b","runtime_id":"c0ffee","id":null}"#),
+    );
+    assert_eq!(ended.status_in_worker(), broken(Reason::Missing));
     let lost_remove = sandbox_with(true, Some(("sandbox.remove", 0, true)));
     lost_remove.free().unwrap();
     let op = lost_remove.op().unwrap();

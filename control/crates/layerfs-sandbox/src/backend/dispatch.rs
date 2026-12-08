@@ -442,6 +442,22 @@ impl Daemon {
         }
     }
 
+    /// Which of the mount points `points` are still in this kernel's mount
+    /// table (a process environment's, which outlive their daemon), matched
+    /// as [`Self::clear_mounts`] matches them: a point is never resolved
+    /// or `stat`ed itself, which can block on a dead NFS mount.
+    pub fn mounted(points: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            process::host_os::mounts::mounted(points)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = points;
+            Ok(Vec::new())
+        }
+    }
+
     /// Reopens recorded daemon `record` in its folder `directory` while
     /// that exact process runs; it starts nothing. `process`: a process
     /// daemon (every macOS one; on Linux the host environment's), else a

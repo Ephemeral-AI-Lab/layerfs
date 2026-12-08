@@ -505,43 +505,173 @@ pub fn workspace_token(
     }
     Ok(Some(token_of(&record)?))
 }
-/// Forgets the record of Workspace `path` (its path or its name) of Store
-/// `host.store` in the Sandbox `host` names, when that Sandbox runs no
-/// daemon of the Store: the daemon ended, and every mount it served ended
-/// with it, so its record is all that is left and no daemon can unmount it.
-/// A record whose folder still holds a mount stays (`Busy`, naming the
-/// line that forces it off). True when a record went; false when the
-/// Store's daemon runs or no such record is there.
-pub fn forget_orphan(host: &Host, path: &str) -> Result<bool> {
+/// Forgets Workspace `path` (its path or its name) of Store `host.store`
+/// in the Sandbox `host` names, when that Sandbox runs no daemon of the
+/// Store: none is recorded (it ended), or the recorded one's process is
+/// gone (it crashed, and every mount it served ended with it). No daemon
+/// can unmount such a Workspace, and its records are all that is left.
+/// It is done as an unmount does it, under the Sandbox folder's guard:
+///
+/// - an unmount of it that is still in flight answers as its record says
+///   ([`forget_settled`]);
+/// - its commands refuse it `Busy`, or with `force` are cancelled first
+///   (D-10, [`crate::exec::settle::settle`]);
+/// - its mount point ([`clear_point`]): on a process Sandbox, one still in
+///   this kernel's mount table refuses it `Busy`, or with `force` is forced
+///   off as `reclaim_daemon` does; on a namespaces Sandbox, whose mounts
+///   this process cannot see, it is detached inside the environment, as
+///   `reclaim_daemon` does;
+/// - then, under the Sandbox lock, its records go ([`forget_records`]), and
+///   its commands' output files.
+///
+/// The mount folder itself is left (a host `--path` folder is the
+/// caller's). The daemon's own record is not reclaimed here: the next
+/// placement of its Store does that (`reclaim_daemon`). True when a record
+/// went; false when the Store's daemon runs, or no record of that Store
+/// names `path`.
+pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
+    let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
-    let _turn = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    if daemon_record(&directory, &host.store)?.is_some() {
+    let turn = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    if daemon_runs(host, &directory, &host.store)? {
         return Ok(false);
     }
-    for (json, record) in workspaces(&directory)? {
-        let named = record.path() == Some(path) || record.name() == Some(path);
-        if record.store() != Some(host.store.as_str()) || !named {
-            continue;
-        }
-        if let Some(at) = record.path() {
-            crate::lifecycle::create::unmounted(Path::new(at))?;
-        }
-        if let Some(id) = record.id() {
-            match fs::remove_dir_all(directory.join("workspace").join(id)) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(failed(error))
-                }
-                _ => {}
-            }
-        }
-        match fs::remove_file(&json) {
-            Ok(()) => layerfs_home::record::generation::moved_above(&json),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(failed(error)),
-        }
-        return Ok(true);
+    let found = workspaces(&directory)?.into_iter().find(|(_, record)| {
+        record.store() == Some(host.store.as_str())
+            && (record.path() == Some(path) || record.name() == Some(path))
+    });
+    let Some((json, record)) = found else {
+        return Ok(false);
+    };
+    forget_settled((id, &directory), (&json, &record), force)?;
+    if let Some(point) = record.path() {
+        clear_point(host, (id, &directory), Path::new(point), force)?;
     }
-    Ok(false)
+    {
+        let _sandbox = crate::record::lock_in(&directory, id)?;
+        forget_records(&json)?;
+    }
+    drop(turn);
+    // its commands' output files, beside the environment's log
+    if let (Some(wsid), Ok(runtime)) = (record.id(), crate::lifecycle::registry::environment(host))
+    {
+        crate::exec::output::remove(&crate::backend::select::scratch(&runtime), wsid)?;
+    }
+    Ok(true)
+}
+/// Whether the daemon of Store `store` recorded in Sandbox folder
+/// `directory` runs: its recorded process, observed once (nothing is
+/// started or signalled). None recorded, or one whose process ended, does
+/// not.
+fn daemon_runs(host: &Host, directory: &Path, store: &str) -> Result<bool> {
+    let Some(value) = daemon_record(directory, store)? else {
+        return Ok(false);
+    };
+    match crate::record::reopen::recorded_daemon(host, host.sandbox()?, &value)?.reopen() {
+        Ok(_) => Ok(true),
+        Err(failure) if failure.container_stopped() => Ok(false),
+        Err(failure) => Err(crate::route::daemon::refusal::wire(failure)),
+    }
+}
+/// What must hold before Workspace record `json` (`record`) of a daemon
+/// that no longer runs is forgotten in Sandbox `sandbox`'s folder
+/// `directory`, as before its unmount: an unmount of it still in flight
+/// (its `.unmount` record `Unmounting`, its lease held) refuses as that
+/// record says, and its commands refuse `Busy`, or with `force` are
+/// cancelled first ([`crate::exec::settle::settle`], which takes the
+/// Sandbox lock for each step). The caller holds the folder's guard.
+pub(crate) fn forget_settled(
+    (sandbox, directory): (&str, &Path),
+    (json, record): (&Path, &WorkspaceRecord),
+    force: bool,
+) -> Result<()> {
+    crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+    let Some(wsid) = record.id() else {
+        return Ok(());
+    };
+    let unreached = &mut crate::exec::settle::unreached;
+    crate::exec::settle::settle(directory, sandbox, Some(wsid), force, unreached)
+}
+/// Clears mount point `point` of a Workspace of a daemon that no longer
+/// runs in Sandbox `sandbox`'s folder `directory`. A process Sandbox's
+/// (every macOS one, and the host environment on Linux) stays in this
+/// kernel's mount table until taken off: one still there refuses `Busy`
+/// (a process may still use its folder), or with `force` is taken off
+/// ([`crate::Daemon::clear_mounts`]: forced off on macOS, detached lazily
+/// on Linux). A namespaces Sandbox's is in its own mount namespace, where
+/// this process cannot look: it is detached there, as `reclaim_daemon`
+/// does (its commands were settled first).
+fn clear_point(
+    host: &Host,
+    (sandbox, directory): (&str, &Path),
+    point: &Path,
+    force: bool,
+) -> Result<()> {
+    let points = [point.to_path_buf()];
+    #[cfg(target_os = "linux")]
+    if started(directory)?.is_some_and(|environment| environment.runtime() == Some(NAMESPACES)) {
+        let _ = force;
+        return crate::lifecycle::serve::clear_inside(host, (sandbox, directory), &points);
+    }
+    let _ = host;
+    let left = crate::Daemon::mounted(&points).map_err(failed)?;
+    if left.is_empty() {
+        return Ok(());
+    }
+    if !force {
+        let shown = point.display();
+        let refusal = refused(
+            "Busy",
+            format!(
+                "Workspace {sandbox}:{shown} is still mounted at {shown}, though no daemon serves \
+                 it: a process may still use it; nothing was removed"
+            ),
+        );
+        let refusal = layerfs_home::reply::outcome::with_next(
+            refusal,
+            "mounted",
+            SdkValue::text(shown.to_string()),
+        );
+        return Err(layerfs_home::reply::outcome::with_fix(
+            refusal,
+            format!(
+                "layerfs workspace unmount {} --force",
+                layerfs_home::reply::outcome::shell_word(&format!("{sandbox}:{shown}"))
+            ),
+        ));
+    }
+    crate::Daemon::clear_mounts(&points, Some(&directory.join("workspaces"))).map_err(|error| {
+        refused(
+            "Failed",
+            format!(
+                "clearing the mount of Workspace {sandbox}:{}: {error}",
+                point.display()
+            ),
+        )
+    })
+}
+/// Removes the records of forgotten Workspace record `json`
+/// (`workspace/<id>.json`): the unmount record and its lease beside it
+/// (`<id>.unmount`, `<id>.unmount-lock`, as `reclaim_daemon` removes the
+/// unmount record, #538: a stale one would answer a later Workspace at the
+/// same path and keep `sandbox remove` refused), its folder
+/// `workspace/<id>/` with any command record left in it, then the record
+/// itself, last, so a failure leaves it to be forgotten again. Under the
+/// Sandbox lock, which the caller holds.
+pub(crate) fn forget_records(json: &Path) -> Result<()> {
+    let gone = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
+        _ => Ok(()),
+    };
+    gone(fs::remove_file(json.with_extension("unmount")))?;
+    gone(fs::remove_file(json.with_extension("unmount-lock")))?;
+    gone(fs::remove_dir_all(json.with_extension("")))?;
+    match fs::remove_file(json) {
+        Ok(()) => layerfs_home::record::generation::moved_above(json),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
+    }
+    Ok(())
 }
 /// The Workspace records in Sandbox folder `directory`
 /// (`workspace/<id>.json`), each with its file; one its owner removed after
