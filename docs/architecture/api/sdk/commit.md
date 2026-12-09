@@ -68,8 +68,8 @@ Node    await layerfs.commit.list(project, branch, { at, limit, cursor })
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor` |
-| `items[]` short | `commit`; when set: `message`, `message_truncated`, `author`, `source_branch` |
-| `items[]` long | `commit, message, message_truncated, author, source_branch, branch, parent, second_parent, base, root, via, created_at, merged_from, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
+| `items[]` short | `commit`; when set: `message`, `message_truncated`, `caller`, `source_branch` |
+| `items[]` long | `commit, message, message_truncated, caller, source_branch, branch, parent, second_parent, base, root, via, created_at, merged_from, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Starts at the Branch's head, or at `--at` (`NotFound` when it is not in the
@@ -109,8 +109,8 @@ Node    await layerfs.commit.get(project, commit, { branch })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `branch`, `parent`, `message`, `author` |
-| long | `branch, parent, message, author, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
+| short | each when set: `branch`, `parent`, `message`, `caller` |
+| long | `branch, parent, message, caller, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | writes one call-log line; MCP `admin` |
 
 Reads one Commit of the project in one Store call, without naming its

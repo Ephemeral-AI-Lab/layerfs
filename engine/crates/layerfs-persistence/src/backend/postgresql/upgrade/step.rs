@@ -1,8 +1,9 @@
 //! The PostgreSQL chain (#804 §4, §5.2 step 3): step 3 -> 4 adds
 //! `commit.attempt` and its partial unique index, step 4 -> 5 adds
-//! `commit.author` (#1104); both purely additive. A step here appends its
-//! statements to message 2's text; the server runs the whole text as one
-//! transaction.
+//! `commit.author` (#1104); both purely additive. Step 5 -> 6 renames the
+//! column to `caller` and its CHECK constraint with it. A step here appends
+//! its statements to message 2's text; the server runs the whole text as
+//! one transaction.
 use super::check::Check;
 use super::frozen::{self, VERSION_CHECKS};
 use crate::upgrade::{Step, UpgradeError};
@@ -27,7 +28,7 @@ pub(crate) struct Context {
 pub(crate) const FLOOR: i64 = 3;
 
 /// The PostgreSQL chain, oldest first.
-pub(crate) fn steps() -> [Step<Context>; 2] {
+pub(crate) fn steps() -> [Step<Context>; 3] {
     [
         Step {
             from: 3,
@@ -44,6 +45,14 @@ pub(crate) fn steps() -> [Step<Context>; 2] {
             variants: &frozen::VARIANTS_4,
             recognize: recognize_4,
             apply: apply_4,
+        },
+        Step {
+            from: 5,
+            to: 6,
+            raw: &[(5, 6)],
+            variants: &frozen::VARIANTS_5,
+            recognize: recognize_5,
+            apply: apply_5,
         },
     ]
 }
@@ -146,6 +155,73 @@ fn apply_4(context: &mut Context) -> Result<(), UpgradeError> {
     let source = frozen::source_v5(context.acquisition);
     let columns = frozen::columns_v5(context.acquisition, context.upgraded);
     record(context, 5, &source, &columns)
+}
+
+/// Which step 5 -> 6 variant message 1 read, with whether the Store has the
+/// acquisition tables and whether its columns are in step 3 -> 4's order:
+/// both version cells say 5, it records the schema-5 source (with or
+/// without the acquisition tables), its recorded definition is its live one
+/// and that is either schema-5 definition, the attempt index is present and
+/// both version CHECKs carry their generated names.
+pub(crate) fn variant_5(check: &Check) -> Option<(&'static str, bool, bool)> {
+    if check.meta_version != 5 || check.policy_version != Some(5) {
+        return None;
+    }
+    let acquisition = [true, false]
+        .into_iter()
+        .find(|&a| check.source_sha256 == frozen::sha256_hex(&frozen::source_v5(a)))?;
+    if check.recorded_definition != check.live_definition
+        || !check.attempt_index
+        || check.gc_ops != 0
+        || check.version_checks != 2
+    {
+        return None;
+    }
+    [
+        (false, frozen::VARIANTS_5[0]),
+        (true, frozen::VARIANTS_5[1]),
+    ]
+    .into_iter()
+    .find(|&(upgraded, _)| check.live_definition == frozen::columns_v5(acquisition, upgraded))
+    .map(|(upgraded, variant)| (variant, acquisition, upgraded))
+}
+
+/// Step 5 -> 6 accepts the schema-5 Store message 1 read when
+/// [`variant_5`] names it, or, in one chain from schema 3 or 4, the exact
+/// schema-5 target the step before it just wrote: `"5-upgraded"` when
+/// `context.upgraded` is set, else `"5"`.
+fn recognize_5(context: &mut Context) -> Result<Option<&'static str>, UpgradeError> {
+    if context.version != 5 {
+        return Ok(None);
+    }
+    if matches!(context.check.meta_version, 3 | 4) {
+        let variant = match context.upgraded {
+            true => frozen::VARIANTS_5[1],
+            false => frozen::VARIANTS_5[0],
+        };
+        return Ok(Some(variant));
+    }
+    Ok(
+        variant_5(&context.check).map(|(variant, acquisition, upgraded)| {
+            context.acquisition = acquisition;
+            context.upgraded = upgraded;
+            variant
+        }),
+    )
+}
+
+/// Step 5 -> 6's statements: the column rename, then its CHECK constraint's.
+/// `RENAME COLUMN` keeps the column's position and does not rename the
+/// constraint, so an upgraded Store and a fresh schema-6 one would otherwise
+/// differ in their catalogs.
+fn apply_5(context: &mut Context) -> Result<(), UpgradeError> {
+    context.text.push_str(
+        "ALTER TABLE \"commit\" RENAME COLUMN author TO caller;\n\
+         ALTER TABLE \"commit\" RENAME CONSTRAINT commit_author_check TO commit_caller_check;\n",
+    );
+    let source = frozen::source_v6(context.acquisition);
+    let columns = frozen::columns_v6(context.acquisition, context.upgraded);
+    record(context, 6, &source, &columns)
 }
 
 /// The version record every step ends with: `history_meta` (version,

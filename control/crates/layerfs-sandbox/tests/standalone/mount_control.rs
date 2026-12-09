@@ -152,7 +152,7 @@ fn original_lost_control_reply_is_not_replayed_or_settled_by_an_observer() {
     assert_eq!(
         failure.request,
         Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -224,7 +224,7 @@ fn another_control_channel_observes_running_commit_and_refuses_unmount_before_ef
     fixture::write(&f.service, token, b'R');
     let calling = std::thread::spawn(move || {
         client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -306,7 +306,7 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
     let (token, binding) = mount(&mut client, identity(89), branch);
     fixture::write(&f.service, token, b'U');
     assert!(
-        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { author: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
+        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
     );
     let observed = status(&mut client, token);
     assert_eq!(observed.activity, Activity::Uncertain);
@@ -314,14 +314,14 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
     assert!(observed.published.is_none());
     assert!(observed.local.unwrap().captured.is_some());
     assert!(
-        matches!(f.service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl { author: None, token, force: false, message: None, expected: None })),
+        matches!(f.service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })),
         Err(layerfs_daemon::workspace::Failure::Custody(value)) if value.code == ControlCode::Unknown && value.published.is_none())
     );
     assert!(
         matches!(client.call(Request::Unmount(layerfs_protocol::daemon::UnmountControl { token, discard: true })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
     );
     assert!(
-        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { author: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
+        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
     );
     let retained = worker.join();
     assert!(retained.outcome.is_err());
@@ -381,7 +381,7 @@ fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
     fixture::write(&f.service, token, b'U');
     let reply = client
         .call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -453,7 +453,7 @@ fn status_retains_known_publication_when_the_engine_is_unavailable() {
     fixture::write(&f.service, token, b'V');
     let calling = std::thread::spawn(move || {
         let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -521,7 +521,7 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     assert!(matches!(
         f.service
             .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
-                author: None,
+                caller: None,
                 token: WorkspaceToken {
                     namespace: token.namespace + 1,
                     ..token
@@ -541,7 +541,7 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     let done = f
         .service
         .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -578,7 +578,7 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
     let again = f
         .service
         .execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -759,7 +759,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     fixture::write(&f.service, token, b'W');
     let calling = std::thread::spawn(move || {
         let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
@@ -878,7 +878,7 @@ fn an_unresolved_moved_head_failure_is_answered_and_not_dropped() {
     fixture::write(&f.service, token, b'W');
     let calling = std::thread::spawn(move || {
         let reply = client.call(Request::Commit(layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,

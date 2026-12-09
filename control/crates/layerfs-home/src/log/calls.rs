@@ -12,7 +12,8 @@
 //! [`crate::log::tail`], which the log calls of a machine and a Sandbox share,
 //! and answers each stored line as a row of the call surface (2.0): the
 //! stored format, `{ v, at, ms, client, argv, outcome, kind?, commit?,
-//! layer?, tag? }`, does not change.
+//! layer?, tag?, caller?, workspace?, workspace_id?, sandbox?, exit_code?,
+//! fast_forward? }`, does not change.
 //!
 //! The lines of `log/*.jsonl` rotate the same way ([`rotate`], under
 //! `log/rotate.lock`; layerfs-project#180), all but `log/uncertain.jsonl`.
@@ -176,8 +177,47 @@ pub struct Filter {
     pub tag: Option<String>,
     /// An outcome word (`ok`, `committed`, `refused`) or a refusal code.
     pub outcome: Option<String>,
+    /// Callers, comma-separated: the whole caller, or a prefix ending in
+    /// `_` which also matches the bare name without the `_`.
+    pub by: Option<String>,
+    /// A Workspace handle (`<sandbox>:<name>`) or record id (64 hex).
+    pub workspace: Option<String>,
     /// Lines whose `at` is at or after this time (ms).
     pub since: Option<i64>,
+}
+
+/// Checks a `--by` filter and answers its normalized form: entries split on
+/// commas and trimmed, joined with one comma. Each entry is one caller: 1
+/// to 255 bytes, no control character.
+pub fn checked_by(by: &str) -> Result<String, SdkRefusal> {
+    let entries: Vec<&str> = by.split(',').map(str::trim).collect();
+    let valid = entries.iter().all(|entry| {
+        !entry.is_empty() && entry.len() <= 255 && !entry.chars().any(char::is_control)
+    });
+    match valid {
+        true => Ok(entries.join(",")),
+        false => Err(refused(
+            "InvalidInput",
+            "`by` names callers, comma-separated: each 1 to 255 bytes, no control character",
+        )),
+    }
+}
+
+/// Whether `caller` matches one entry of a `--by` filter: the whole caller,
+/// or when the entry ends in `_` a prefix of the caller — the bare name
+/// without the `_` included, so `dsh_<root>_` matches the root and its
+/// subagents.
+pub fn by_matches(filter: &str, caller: Option<&str>) -> bool {
+    let Some(caller) = caller else {
+        return false;
+    };
+    filter
+        .split(',')
+        .map(str::trim)
+        .any(|entry| match entry.strip_suffix('_') {
+            Some(bare) => caller.starts_with(entry) || caller == bare,
+            None => caller == entry,
+        })
 }
 
 /// The call a cursor of this reader belongs to; one given to another call,
@@ -185,7 +225,15 @@ pub struct Filter {
 const CURSOR_FOR: &str = "home.log";
 
 /// The filter's text fields with their names, in one order for the cursor.
-const TEXT_FILTERS: [&str; 5] = ["call", "project", "client", "tag", "outcome"];
+const TEXT_FILTERS: [&str; 7] = [
+    "call",
+    "project",
+    "client",
+    "tag",
+    "outcome",
+    "by",
+    "workspace",
+];
 
 impl Filter {
     fn text(&mut self, name: &str) -> &mut Option<String> {
@@ -194,7 +242,9 @@ impl Filter {
             "project" => &mut self.project,
             "client" => &mut self.client,
             "tag" => &mut self.tag,
-            _ => &mut self.outcome,
+            "outcome" => &mut self.outcome,
+            "by" => &mut self.by,
+            _ => &mut self.workspace,
         }
     }
 
@@ -242,6 +292,18 @@ impl Filter {
                 tag == want
             };
             if !found {
+                return false;
+            }
+        }
+        if let Some(by) = &self.by {
+            if !by_matches(by, line.get_text("caller")) {
+                return false;
+            }
+        }
+        if let Some(workspace) = &self.workspace {
+            let named = line.get_text("workspace") == Some(workspace.as_str())
+                || line.get_text("workspace_id") == Some(workspace.as_str());
+            if !named {
                 return false;
             }
         }
@@ -366,7 +428,70 @@ fn row(line: &SdkValue) -> SdkValue {
         ("argv", copied("argv")),
         ("commit", copied("commit")),
         ("tag", copied("tag")),
+        ("caller", copied("caller")),
+        ("workspace", copied("workspace")),
+        ("workspace_id", copied("workspace_id")),
+        ("sandbox", copied("sandbox")),
+        ("exit_code", copied("exit_code")),
+        ("fast_forward", copied("fast_forward")),
     ])
+}
+
+/// The facts of one running call its log line carries beyond the `argv`:
+/// the checked caller, the Workspace handle the call named (or a mount
+/// answered), the Workspace record id a route resolved, and the Sandbox.
+/// Noted along the call's route and taken when the line is written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallFacts {
+    /// The caller the call was checked with; absent when it was refused
+    /// before the caller was read.
+    pub caller: Option<String>,
+    /// The Workspace handle, `<sandbox>:<name>`.
+    pub workspace: Option<String>,
+    /// The Workspace record id, 64 hex.
+    pub workspace_id: Option<String>,
+    /// The Sandbox the call names or runs against.
+    pub sandbox: Option<String>,
+}
+
+thread_local! {
+    static CALL_FACTS: std::cell::RefCell<CallFacts> =
+        const { std::cell::RefCell::new(CallFacts {
+            caller: None,
+            workspace: None,
+            workspace_id: None,
+            sandbox: None,
+        }) };
+}
+
+fn note(with: impl FnOnce(&mut CallFacts)) {
+    CALL_FACTS.with(|facts| with(&mut facts.borrow_mut()));
+}
+
+/// Notes the caller a call was checked with, for its call-log line.
+pub fn note_caller(caller: &str) {
+    note(|facts| facts.caller = Some(caller.to_owned()));
+}
+
+/// Notes the Workspace handle a call names or a mount answers.
+pub fn note_workspace(workspace: &str) {
+    note(|facts| facts.workspace = Some(workspace.to_owned()));
+}
+
+/// Notes the Workspace record id the route resolved the handle to.
+pub fn note_workspace_id(id: &str) {
+    note(|facts| facts.workspace_id = Some(id.to_owned()));
+}
+
+/// Notes the Sandbox a call names or runs against.
+pub fn note_sandbox(sandbox: &str) {
+    note(|facts| facts.sandbox = Some(sandbox.to_owned()));
+}
+
+/// Takes the running call's noted facts for its log line, clearing them
+/// for the next call on this thread.
+pub fn take_call_facts() -> CallFacts {
+    CALL_FACTS.with(|facts| std::mem::take(&mut *facts.borrow_mut()))
 }
 
 /// One page of the call log, newest first across `calls.jsonl` then

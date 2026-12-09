@@ -151,7 +151,7 @@ impl Service {
                 workspace.commit_captured(&CommitOptions {
                     force: control.force,
                     message: control.message.clone(),
-                    author: control.author.clone(),
+                    caller: control.caller.clone(),
                     expected: control.expected,
                     writeback,
                 })

@@ -12,15 +12,15 @@ use crate::{
     wire::{Reader, Writer, LIMIT},
 };
 use layerfs_content::merge::{Conflict, ConflictKind, Hunk, LwwDecision};
-pub use layerfs_history::MAXIMUM_AUTHOR_BYTES;
+pub use layerfs_history::MAXIMUM_CALLER_BYTES;
 use layerfs_history::{CommitId, CommitOutcome, NodeId, MAXIMUM_MESSAGE_BYTES};
 
-/// Whether `author` may be a Commit author (#1104): 1 to
-/// [`MAXIMUM_AUTHOR_BYTES`] bytes with no control character, the rule
+/// Whether `caller` may be a Commit caller (#1104): 1 to
+/// [`MAXIMUM_CALLER_BYTES`] bytes with no control character, the rule
 /// `CommitMeta::check` holds every Commit to.
-pub fn author_is_valid(author: &str) -> bool {
+pub fn caller_is_valid(caller: &str) -> bool {
     let mut meta = layerfs_history::CommitMeta::new(layerfs_history::CommitVia::Files);
-    meta.author = Some(author.to_owned());
+    meta.caller = Some(caller.to_owned());
     meta.check().is_ok()
 }
 
@@ -39,7 +39,7 @@ pub struct CommitControl {
     /// Description of the captured filesystem change.
     pub message: Option<String>,
     /// Who makes the Commit (#1104).
-    pub author: Option<String>,
+    pub caller: Option<String>,
     /// The head the Commit must be made over (`--expected`), as the Branch
     /// answers it: its head Commit, else its base Layer. The publication
     /// checks it in its own transaction; another head is `HeadMoved`.
@@ -91,10 +91,10 @@ pub(crate) fn put_commit_control(
         }
         out.blob(text.as_bytes())?;
     }
-    out.byte(u8::from(value.author.is_some()))?;
-    if let Some(text) = &value.author {
-        if text.len() > MAXIMUM_AUTHOR_BYTES {
-            return Err(ControlError("Commit author"));
+    out.byte(u8::from(value.caller.is_some()))?;
+    if let Some(text) = &value.caller {
+        if text.len() > MAXIMUM_CALLER_BYTES {
+            return Err(ControlError("Commit caller"));
         }
         out.blob(text.as_bytes())?;
     }
@@ -112,8 +112,8 @@ pub(crate) fn commit_control(input: &mut Reader<'_>) -> Result<CommitControl, Co
         }
     };
     let message = text()?;
-    let author = if boolean(input)? {
-        Some(input.text(MAXIMUM_AUTHOR_BYTES)?)
+    let caller = if boolean(input)? {
+        Some(input.text(MAXIMUM_CALLER_BYTES)?)
     } else {
         None
     };
@@ -122,7 +122,7 @@ pub(crate) fn commit_control(input: &mut Reader<'_>) -> Result<CommitControl, Co
         token,
         force,
         message,
-        author,
+        caller,
         expected,
     })
 }

@@ -1,6 +1,6 @@
 SELECT 0, s.layer_stack_id, s.name, s.scope_id, s.profile_id, s.head_layer_id,
   b.branch_id, b.layer_stack_id, b.name, b.base_layer_id, b.head_commit_id, b.forked_from_id,
-  c.commit_id, c.layer_stack_id, c.root_id, c.parent_commit_id, c.base_layer_id, c.second_parent_id, c.branch_id, c.via, c.message, c.merged_from_id, c.created_ms, c.logical, c.new_canonical, c.new_stored, c.new_metadata, c.lww, c.displaced_id, c.attempt, c.author,
+  c.commit_id, c.layer_stack_id, c.root_id, c.parent_commit_id, c.base_layer_id, c.second_parent_id, c.branch_id, c.via, c.message, c.merged_from_id, c.created_ms, c.logical, c.new_canonical, c.new_stored, c.new_metadata, c.lww, c.displaced_id, c.attempt, c.caller,
   y.layer_id, y.layer_stack_id, y.parent_layer_id, y.root_id, y.source_branch_id, y.source_commit_id, y.logical, y.overwrote_count,
   COALESCE(c.history_serial, y.history_serial),
   a.branch_id, a.layer_stack_id, a.name, a.base_layer_id, a.head_commit_id, a.forked_from_id,

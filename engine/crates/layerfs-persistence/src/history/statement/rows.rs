@@ -123,7 +123,7 @@ fn decode_commit(row: &Row, check_identity: bool) -> HistoryResult<CommitRecord>
             attempt: cell::<Option<Vec<u8>>>(row, 17)?
                 .map(|bytes| layerfs_history::CommitAttempt::from_slice(&bytes))
                 .transpose()?,
-            author: cell(row, 18)?,
+            caller: cell(row, 18)?,
         },
     };
     record.meta.check()?;

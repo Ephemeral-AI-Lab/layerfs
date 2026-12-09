@@ -16,6 +16,7 @@ use layerfs_history::records::{
     PathRemovalRequest,
 };
 use layerfs_history::{CatalogId, HistoryCatalog, LayerStackId};
+#[cfg(target_os = "linux")]
 use layerfs_persistence::internals;
 use support::pg::{
     commit, commit_request, counts, epoch, layer_request, merge_request, project, publish, url,

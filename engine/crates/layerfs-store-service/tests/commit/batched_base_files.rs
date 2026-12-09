@@ -398,7 +398,7 @@ fn measure(
     let started = Instant::now();
     let success = workspace
         .commit_captured(&CommitOptions {
-            author: None,
+            caller: None,
             force: false,
             message: Some(scenario.to_owned()),
             expected: None,

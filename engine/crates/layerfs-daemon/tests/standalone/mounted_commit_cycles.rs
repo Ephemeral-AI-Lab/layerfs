@@ -1060,7 +1060,7 @@ fn simultaneous_mounts_over_related_roots_are_isolated_and_a_stale_token_never_r
         [
             Request::Status(token),
             Request::Commit(layerfs_protocol::daemon::CommitControl {
-                author: None,
+                caller: None,
                 token,
                 force: false,
                 message: None,

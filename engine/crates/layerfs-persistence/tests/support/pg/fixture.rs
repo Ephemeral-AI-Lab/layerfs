@@ -104,13 +104,15 @@ impl FixtureDb {
                 .unwrap();
             parts.push(format!("{table}:{}", row.get::<_, String>(0)));
         }
+        // Each aggregate orders by its own value: inside an aggregate,
+        // `ORDER BY 1` sorts by the constant 1, i.e. not at all.
         let schema: String = client
             .query_one(
-                "SELECT md5(coalesce((SELECT string_agg(c.relname||'.'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnum, ',' ORDER BY 1) \
+                "SELECT md5(coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT c.relname||'.'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnum AS d \
                    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace \
-                   WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped),'') \
-                 ||coalesce((SELECT string_agg(conname||pg_get_constraintdef(oid), ',' ORDER BY 1) FROM pg_constraint WHERE connamespace=$1::text::regnamespace),'') \
-                 ||coalesce((SELECT string_agg(indexdef, ',' ORDER BY 1) FROM pg_indexes WHERE schemaname=$1),''))",
+                   WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped) s),'') \
+                 ||coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT conname||pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE connamespace=$1::text::regnamespace) s),'') \
+                 ||coalesce((SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname=$1),''))",
                 &[&SCHEMA],
             )
             .unwrap()

@@ -103,8 +103,8 @@ fn needs_w1_a_current_store_answers_current_and_changes_nothing() {
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("store"), Some("shop"));
     assert_eq!(answer.get_text("engine"), Some("sqlite"));
-    assert_eq!(answer.get_int("format_before"), Some(4));
-    assert_eq!(answer.get_int("format_after"), Some(4));
+    assert_eq!(answer.get_int("format_before"), Some(5));
+    assert_eq!(answer.get_int("format_after"), Some(5));
     assert_eq!(answer.get("steps"), Some(&SdkValue::List(Vec::new())));
     assert_eq!(answer.get("warnings"), Some(&SdkValue::List(Vec::new())));
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
@@ -157,7 +157,7 @@ fn needs_w1_the_format_section_reads_every_status() {
     };
     let file = paths::store_file(&home, "shop");
     let current = get_format(&home);
-    assert_eq!(current.get_int("version"), Some(4), "{current:?}");
+    assert_eq!(current.get_int("version"), Some(5), "{current:?}");
     assert_eq!(current.get_text("status"), Some("current"));
     assert_eq!(current.get("fix"), Some(&SdkValue::Null));
     for (raw, version, status, fix) in [
@@ -173,7 +173,7 @@ fn needs_w1_the_format_section_reads_every_status() {
         set_user_version(&file, raw);
         let format = get_format(&home);
         assert_eq!(format.get_text("status"), Some(status), "{raw}: {format:?}");
-        assert_eq!(format.get_int("latest"), Some(4));
+        assert_eq!(format.get_int("latest"), Some(5));
         if let Some(version) = version {
             assert_eq!(format.get_int("version"), Some(version), "{format:?}");
         }
@@ -364,19 +364,27 @@ fn needs_w1_a_current_postgresql_store_answers_current() {
     let answer = outcome.expect("a current PostgreSQL Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("engine"), Some("postgresql"));
-    assert_eq!(answer.get_int("format_after"), Some(5));
+    assert_eq!(answer.get_int("format_after"), Some(6));
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
     assert!(StoreRecord::of(&home, "shop").unwrap().op().is_none());
     let format = get_format(&home);
     assert_eq!(format.get_text("status"), Some("current"), "{format:?}");
-    assert_eq!(format.get_int("version"), Some(5));
+    assert_eq!(format.get_int("version"), Some(6));
 }
 
-/// The captured schema 2 SQLite fixture (`fixtures/store-formats`), never
-/// edited: tests copy it.
+/// The captured SQLite fixtures (`fixtures/store-formats`), never edited:
+/// tests copy them.
 fn fixture_v2() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../fixtures/store-formats/sqlite/v2/store.sqlite")
+}
+
+/// The captured schema 4 SQLite fixture: the format display and the
+/// worker-driven upgrade tests start from it, so the rename step is
+/// covered through the worker route too.
+fn fixture_v4() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/store-formats/sqlite/v4/store.sqlite")
 }
 
 /// The binding key the closed SQLite file at `path` records, read with the
@@ -395,17 +403,17 @@ fn binding_of(path: &Path) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// M with the captured fixture (needs W1): a real schema 2 Store reads
-/// `outdated`, version 2, fix `layerfs store upgrade shop`.
+/// M with the captured fixture (needs W1): a real schema 4 Store reads
+/// `outdated`, version 4, fix `layerfs store upgrade shop`.
 #[test]
-fn needs_w1_the_captured_schema_2_store_reads_outdated() {
+fn needs_w1_the_captured_schema_4_store_reads_outdated() {
     let Some(home) = home_with_shop("fixture-format") else {
         return;
     };
-    std::fs::copy(fixture_v2(), paths::store_file(&home, "shop")).unwrap();
+    std::fs::copy(fixture_v4(), paths::store_file(&home, "shop")).unwrap();
     let format = get_format(&home);
     assert_eq!(format.get_text("status"), Some("outdated"), "{format:?}");
-    assert_eq!(format.get_int("version"), Some(2));
+    assert_eq!(format.get_int("version"), Some(4));
     assert_eq!(format.get_text("fix"), Some("layerfs store upgrade shop"));
 }
 
@@ -443,10 +451,10 @@ fn needs_w1_a_schema_2_backup_restores_through_the_chain() {
     let loaded = layerfs_store::backup::copy::load(&driver, "fx", &destination, [5; 32])
         .unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(loaded.upgrade.outcome.word(), "upgraded");
-    assert_eq!(loaded.upgrade.steps, ["2->3", "3->4"]);
+    assert_eq!(loaded.upgrade.steps, ["2->3", "3->4", "4->5"]);
     assert!(loaded.heads.is_some());
     let format = layerfs_persistence::upgrade::sqlite_format(&destination).unwrap();
-    assert_eq!(format.version, Some(4));
+    assert_eq!(format.version, Some(5));
 }
 
 /// `store list --with stats --with format` (needs W1): a Store whose size

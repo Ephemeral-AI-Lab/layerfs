@@ -142,7 +142,7 @@ pub struct Guard {
     /// The Commit message.
     pub message: Option<String>,
     /// Who makes the Commit (#1104).
-    pub author: Option<String>,
+    pub caller: Option<String>,
     /// The lowest-level ancestor the caller may create.
     pub parent_floor: Option<String>,
 }

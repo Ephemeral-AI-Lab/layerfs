@@ -128,7 +128,7 @@ fn write(workspace: &BoundWorkspace, files: &[(&str, u64, &[u8])]) {
 
 fn options() -> CommitOptions {
     CommitOptions {
-        author: None,
+        caller: None,
         force: false,
         message: Some("pipeline".into()),
         expected: None,

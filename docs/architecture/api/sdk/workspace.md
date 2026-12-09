@@ -67,13 +67,15 @@ machine.
 Every mounted Workspace, or one Sandbox's.
 
 ```text
-CLI     layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]
-Node    await layerfs.workspace.list({ sandbox, limit, cursor })
+CLI     layerfs workspace list [--sandbox S] [--project P] [--by callers] [--limit 100] [--cursor C]
+Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `sandbox` option | name | list only this Sandbox's Workspaces |
+| `project` option | project | list only this project's Workspaces |
+| `by` option | text | list only Workspaces mounted by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list |
 | `limit` option | int | the most rows in one page, 1 to 1000; default `100` |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the filters |
 
@@ -81,8 +83,8 @@ Node    await layerfs.workspace.list({ sandbox, limit, cursor })
 | --- | --- |
 | short | `items`; when set: `next_cursor`, `not_listed` |
 | long | `items, next_cursor, not_listed` |
-| `items[]` short | `workspace`, `branch` |
-| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at` |
+| `items[]` short | `workspace`, `branch`; when set: `caller`, `running` |
+| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at, caller, running, commands` |
 | `not_listed[]` short | `sandbox`, `message`; when set: `blocked_by`, `reason` |
 | `not_listed[]` long | `sandbox, blocked_by, reason, message` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
@@ -99,7 +101,7 @@ the daemon. A record with no name (mounted before every Workspace had one)
 is listed as `<sandbox>:<id>`, its record's id, the handle `workspace
 unmount` takes for it (by its path when a worker of an earlier build sends
 no id), and ordered by its path. Rows are ordered by Sandbox, then name;
-the cursor carries `--sandbox`.
+the cursor carries `--sandbox`, `--project` and `--by`. `caller` is the mount record's caller; `running` is the running commands' exec ids, and `commands` uses the `sandbox get` command row form. When the Sandbox's exec records cannot be read, `running` and `commands` are null (unknown), as in `sandbox get`, never an empty list.
 
 The caller passes the cursor and page budget to each record owner. Each
 returns its ordered prefix and whether it found another row. The caller
@@ -126,7 +128,7 @@ facts. A matching index needs payload reads only for the page and lookahead.
 
 ```console
 $ layerfs workspace list
-{"items":[{"workspace":"tests:agent","branch":"agent"}]}
+{"items":[{"workspace":"tests:agent","branch":"agent","caller":"claude_code_agent"}]}
 ```
 
 ### workspace.mount

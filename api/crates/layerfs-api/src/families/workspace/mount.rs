@@ -77,6 +77,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         path: text("path"),
         branch: text("branch"),
         name: text("name"),
+        caller: text(crate::dispatch::CALLER),
         writeback: args.get_bool("writeback"),
         force: args.get_bool("force"),
     };

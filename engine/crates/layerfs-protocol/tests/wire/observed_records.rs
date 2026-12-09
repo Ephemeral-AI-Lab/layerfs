@@ -46,7 +46,7 @@ fn one_checked_scoped_layer_preserves_point_request_capacity() {
     let token = token();
     for request in [
         Request::Commit(CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,

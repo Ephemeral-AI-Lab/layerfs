@@ -82,7 +82,7 @@ fn phase(service: &Service, token: WorkspaceToken) -> MountPhase {
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
         .execute_control(&Request::Commit(CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: Some("over nfs".into()),

@@ -170,7 +170,7 @@ A PostgreSQL Store has no profile; its write setting is `synchronous_commit`.
 | Signature ring | 8,192 slots | [`signatures.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/signatures.rs) |
 | SQLite disk margin | a pack batch must leave `STORE_HEADROOM_BYTES` (64 MiB) after counting its bytes twice; else `Capacity` | [`headroom.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/headroom.rs) |
 | Schema version 1 Store (SQLite `user_version` 16–18, 22–24, a 1.x Store) | refused at open by name (`SchemaVersion1`); nothing converts it: `store upgrade` has no step for it and the schema-1 conversion was removed (owner, 2026-11-25, #804); PostgreSQL version 1 is `Integrity` | [`error.rs`](../../../../engine/crates/layerfs-persistence/src/backend/error.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
-| Schema version 2 Store (SQLite `user_version` 36–38, 42–44; PostgreSQL `SCHEMA_VERSION` 3), written before each Commit recorded its attempt (#776 R1) | refused at open by name (`SchemaVersion2`, `PostgresSchema3`: "not opened by this release; upgrade it in place with `layerfs store upgrade <store>`"); converted only by that call, in one transaction (see [Format upgrade](#format-upgrade)) | [`error.rs`](../../../../engine/crates/layerfs-persistence/src/backend/error.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs), [`postgresql/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
+| Outdated Store: SQLite schema version 2 (`user_version` 36–38, 42–44), 3 (56–58, 62–64) or 4 (76–78, 82–84); PostgreSQL `SCHEMA_VERSION` 3, 4 or 5; written before each Commit recorded its attempt (#776 R1), its author (#1104) or, under that name, its caller | refused at open by name (`SchemaVersion2`, `SchemaVersion3`, `SchemaVersion4`, `PostgresSchema3`, `PostgresSchema4`, `PostgresSchema5`: "not opened by this release; upgrade it in place with `layerfs store upgrade <store>`"); converted only by that call, in one transaction (see [Format upgrade](#format-upgrade)) | [`error.rs`](../../../../engine/crates/layerfs-persistence/src/backend/error.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs), [`postgresql/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
 | Work in the lane that grows with tree size, history or Branch count | a defect; lineage walks follow runs, not history length | [`records.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs) |
 
 | `BackendError` | `PersistenceError` | `HistoryError` | Meaning |
@@ -183,8 +183,8 @@ A PostgreSQL Store has no profile; its write setting is `synchronous_commit`.
 | `Capacity` | `Refused "Capacity"` | `Capacity("persistence")` | A bound or the disk margin was reached |
 | `Integrity` | `Malformed` | `Integrity("persistence")` | Stored or supplied data broke a rule |
 | `SchemaVersion1` | `Refused` (no upgrade) | `Integrity` | A schema version 1 SQLite Store |
-| `SchemaVersion2` | `Refused` (names `store upgrade`) | `Integrity` | A schema version 2 SQLite Store (no Commit attempt) |
-| `PostgresSchema2`, `PostgresSchema3` | `Refused` (version 2: create a new Store; version 3: names `store upgrade`) | `Integrity` | A PostgreSQL Store of schema version 2 or 3 |
+| `SchemaVersion2`, `SchemaVersion3`, `SchemaVersion4` | `Refused` (names `store upgrade`) | `Integrity` | A SQLite Store of schema version 2 (no Commit attempt), 3 (no Commit author) or 4 (the Commit caller still named `author`) |
+| `PostgresSchema2`, `PostgresSchema3`, `PostgresSchema4`, `PostgresSchema5` | `Refused` (version 2: create a new Store; versions 3 to 5: names `store upgrade`) | `Integrity` | A PostgreSQL Store of schema version 2, 3 (no Commit attempt), 4 (no Commit author) or 5 (the Commit caller still named `author`) |
 | `UnsupportedSchemaVersion` | `Refused` | `Unsupported` | Diagnostic open of an unknown layout |
 | `Unknown` | `Uncertain` | `UnknownOutcome` | Outcome unknown; session quarantined, its connection closed and the writer lane released ([SQLite](sqlite.md#quarantine), [PostgreSQL](postgresql.md#session)); the PostgreSQL Store service's writer and readers reopen at their next call ([writer reopen](postgresql.md#writer-reopen)) |
 
@@ -234,18 +234,23 @@ is derived from the current schema constants. Anything else is refused
 | Engine | Format (raw) | Step | Status |
 | --- | --- | --- | --- |
 | SQLite | 2 (`user_version` 36–38, 42–44) | 2 → 3: `commit.attempt` appended (`ALTER TABLE … ADD COLUMN`), `commit_attempt`, the two `schema_version=` CHECK texts rewritten, `user_version` +20, `history_meta` records the schema-3 source and the live definition | accepts source (d) (91635f51f8 through dcd0fa2c30) in two variants, each with its fixture: `d` (every row as the frozen scripts write it) and `d-appended` (the position columns the schema-2 open migrations appended end their tables; the owner's Stores) |
-| SQLite | 3 (56–58, 62–64) | — | latest |
+| SQLite | 3 (56–58, 62–64) | 3 → 4 (#1104): `commit.author` appended (`ADD COLUMN`, null or 1 to 255 bytes), the version CHECK texts rewritten, `user_version` +20, `history_meta` records the schema-4 source and the live definition | variants `3` (a fresh schema-3 Store) and `3-upgraded` (what step 2 → 3 left) |
+| SQLite | 4 (76–78, 82–84) | 4 → 5: `RENAME COLUMN author TO caller` (the column keeps its place; its CHECK is rewritten with the name), the version CHECK texts rewritten, `user_version` +20, `history_meta` records the schema-5 source and the live definition | variants `4` (a fresh schema-4 Store) and `4-upgraded` (what step 3 → 4 left) |
+| SQLite | 5 (96–98, 102–104) | — | latest |
 | SQLite | 1, transient 39–41/45–47, retired 1–15 | none | refused by name |
-| SQLite | above 64 (a LayerFS `application_id`) | none | `newer`, refused with `upgrade::NEWER` ("newer than this build"), never as outdated |
+| SQLite | above 104 (a LayerFS `application_id`) | none | `newer`, refused with `upgrade::NEWER` ("newer than this build"), never as outdated |
 | PostgreSQL | 3 | 3 → 4: `commit.attempt`, `commit_attempt`, the version CHECKs dropped and re-added, `catalog_incarnation` + 1 | accepts the source written after the `25c261b205` revert, with or without the acquisition tables |
-| PostgreSQL | 4 | — | latest |
+| PostgreSQL | 4 | 4 → 5 (#1104): `commit.author` with its 1 to 255 byte CHECK `commit_author_check`, the version CHECKs dropped and re-added, `catalog_incarnation` + 1 | variants `4` (a fresh schema-4 Store) and `4-upgraded` (what step 3 → 4 left) |
+| PostgreSQL | 5 | 5 → 6: `RENAME COLUMN author TO caller` and `RENAME CONSTRAINT commit_author_check TO commit_caller_check`, the version CHECKs dropped and re-added, `catalog_incarnation` + 1 | variants `5` (a fresh schema-5 Store) and `5-upgraded` (one the chain brought to schema 5 through step 3 → 4) |
+| PostgreSQL | 6 | — | latest |
 | PostgreSQL | 1, 2 | none | refused by name |
+| PostgreSQL | above 6 | none | `newer`, refused as newer than this build, never as outdated |
 
 The format is read without a full open (`sqlite_format`: the header as the
 newest committed WAL frame of page 1 shows it, or the main file; no lock and
 no connection; `postgresql_format`: one connect and one `SELECT`), so it
 works on a Store this build refuses. An upgraded Store's `attempt` column
-ends the `commit` column list; open compares against the Store's own live
+(and, from a schema-3 Store, its `caller` after it) ends the `commit` column list; open compares against the Store's own live
 definition, and the doctor's schema checks admit that order beside the
 shipped one ([`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/diagnostic/schema.rs),
 [`diagnostic/schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/diagnostic/schema.rs)).

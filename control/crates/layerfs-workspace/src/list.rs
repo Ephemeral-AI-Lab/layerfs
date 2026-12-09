@@ -36,15 +36,59 @@ const PAGE_BYTES: usize = 65536;
 /// What a cursor of this call says it is for.
 const CURSOR_FOR: &str = "workspace.list";
 
-/// `workspace.list({ sandbox, limit, cursor })`.
+/// `workspace.list({ sandbox, project, by, limit, cursor })`.
 #[derive(Clone, Debug, Default)]
 pub struct ListRequest {
     /// Only this Sandbox's Workspaces.
     pub sandbox: Option<String>,
+    /// Only Workspaces of this project, `<store>/<project>`.
+    pub project: Option<String>,
+    /// Only Workspaces these callers mounted, comma-separated: the whole
+    /// caller, or a prefix ending in `_` which also matches the bare name.
+    pub by: Option<String>,
     /// The most rows in one page, 1 to 1000.
     pub limit: Option<i64>,
     /// The `next_cursor` of the page before.
     pub cursor: Option<String>,
+}
+
+/// The rows `--project` and `--by` select, filtered before the page budget
+/// at each record owner.
+struct Select<'a> {
+    project: Option<&'a str>,
+    by: Option<&'a str>,
+}
+
+impl Select<'_> {
+    fn record(&self, record: &WorkspaceRecord) -> bool {
+        if let Some(project) = self.project {
+            if record.qualified().as_deref() != Some(project) {
+                return false;
+            }
+        }
+        if let Some(by) = self.by {
+            if !layerfs_home::log::calls::by_matches(by, record.caller()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The same test on a row's value form, as a worker of an earlier
+    /// build sends it (no `caller` key: its rows match no `--by`).
+    fn value(&self, value: &SdkValue) -> bool {
+        if let Some(project) = self.project {
+            if value.get_text("project") != Some(project) {
+                return false;
+            }
+        }
+        if let Some(by) = self.by {
+            if !layerfs_home::log::calls::by_matches(by, value.get_text("caller")) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// One Workspace row: its Sandbox, name and record.
@@ -71,6 +115,7 @@ fn row(sandbox: &str, record: &SdkValue) -> Row {
     let mounted = record.get_int("created").map_or(SdkValue::Null, |ms| {
         SdkValue::Text(layerfs_home::reply::time::iso(ms))
     });
+    let copied = |name: &str| record.get(name).cloned().unwrap_or_default();
     let item = SdkValue::map([
         ("workspace", SdkValue::Text(format!("{sandbox}:{handle}"))),
         ("branch", record.get("branch").cloned().unwrap_or_default()),
@@ -78,6 +123,9 @@ fn row(sandbox: &str, record: &SdkValue) -> Row {
         ("project", SdkValue::opt_text(project)),
         ("path", record.get("path").cloned().unwrap_or_default()),
         ("mounted_at", mounted),
+        ("caller", copied("caller")),
+        ("running", copied("running")),
+        ("commands", copied("commands")),
     ]);
     Row {
         sandbox: sandbox.to_owned(),
@@ -115,7 +163,13 @@ impl Page {
         true
     }
 
-    fn sandbox(&mut self, name: &str, dir: &Path, after: Option<&(String, String)>) -> Result<()> {
+    fn sandbox(
+        &mut self,
+        name: &str,
+        dir: &Path,
+        after: Option<&(String, String)>,
+        select: &Select<'_>,
+    ) -> Result<()> {
         if self.more || after.is_some_and(|(at, _)| name < at.as_str()) {
             return Ok(());
         }
@@ -127,8 +181,16 @@ impl Page {
         } else {
             self.limit - self.rows.len() + 1
         };
-        index::visit(dir, key, remaining, |record| {
-            self.push(row(name, &shown(&record)))
+        // the Sandbox's running commands, read once: each Workspace row
+        // names its own (`None` when unreadable: unknown); filtered rows
+        // cost no page budget
+        let live = layerfs_sandbox::record::exec::running(dir);
+        let filtered = |record: &WorkspaceRecord| select.record(record);
+        index::visit(dir, key, remaining, &filtered, |record| {
+            if !select.record(&record) {
+                return true;
+            }
+            self.push(row(name, &shown(&record, live.as_deref())))
         })
     }
 
@@ -146,13 +208,52 @@ impl Page {
 }
 
 /// The records a Sandbox folder `dir` holds, each `{ name, id, project,
-/// branch, path, created }`.
+/// branch, path, created, caller, running, commands }`.
 fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
     let found = discovery::workspaces(dir)?;
-    Ok(found.iter().map(|(_, record)| shown(record)).collect())
+    let live = layerfs_sandbox::record::exec::running(dir);
+    Ok((found.iter())
+        .map(|(_, record)| shown(record, live.as_deref()))
+        .collect())
 }
 
-fn shown(record: &WorkspaceRecord) -> SdkValue {
+/// `running` and `commands` are null (unknown) when the Sandbox's exec
+/// records could not be read (`live` is `None`), as in `sandbox.get`.
+fn shown(
+    record: &WorkspaceRecord,
+    live: Option<&[layerfs_sandbox::record::exec::ExecRecord]>,
+) -> SdkValue {
+    let Some(live) = live else {
+        return fields(record, SdkValue::Null, SdkValue::Null);
+    };
+    let mine: Vec<&layerfs_sandbox::record::exec::ExecRecord> = (live.iter())
+        .filter(|command| Some(command.workspace.as_str()) == record.id())
+        .collect();
+    let running = SdkValue::List(
+        (mine.iter())
+            .map(|command| SdkValue::text(&command.id))
+            .collect(),
+    );
+    let commands = SdkValue::List(
+        (mine.iter())
+            .map(|command| {
+                SdkValue::map([
+                    ("exec", SdkValue::text(&command.id)),
+                    (
+                        "started_at",
+                        SdkValue::text(layerfs_home::reply::time::iso(command.started)),
+                    ),
+                    ("program", SdkValue::opt_text(command.program.clone())),
+                    ("tag", SdkValue::opt_text(command.tag.clone())),
+                    ("caller", SdkValue::opt_text(command.caller.clone())),
+                ])
+            })
+            .collect(),
+    );
+    fields(record, running, commands)
+}
+
+fn fields(record: &WorkspaceRecord, running: SdkValue, commands: SdkValue) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::opt_text(record.name())),
         ("id", SdkValue::opt_text(record.id())),
@@ -163,6 +264,9 @@ fn shown(record: &WorkspaceRecord) -> SdkValue {
             "created",
             record.created().map_or(SdkValue::Null, SdkValue::Int),
         ),
+        ("caller", SdkValue::opt_text(record.caller())),
+        ("running", running),
+        ("commands", commands),
     ])
 }
 
@@ -198,11 +302,20 @@ pub fn in_worker(root: &Path, args: &SdkValue) -> Outcome {
                 ))
             }
         };
+        let select = Select {
+            project: args.get_text("project"),
+            by: args.get_text("by"),
+        };
         // The caller groups its globally sorted Sandbox inventory by machine.
         for name in names {
             let SdkValue::Text(name) = name else { continue };
             let checked = layerfs_home::names::SandboxName::parse(&name)?;
-            page.sandbox(&name, &paths::sandbox_dir(root, &checked), after.as_ref())?;
+            page.sandbox(
+                &name,
+                &paths::sandbox_dir(root, &checked),
+                after.as_ref(),
+                &select,
+            )?;
             if page.more {
                 break;
             }
@@ -243,8 +356,8 @@ fn not_listed(
     ])
 }
 
-/// The cursor after row `(sandbox, name)` of a call filtered by `filter`.
-fn cursor(filter: Option<&str>, last: &Row) -> String {
+/// The cursor after row `(sandbox, name)` of a call with these filters.
+fn cursor(filters: &Filters<'_>, last: &Row) -> String {
     let mut fields = vec![
         ("for".to_owned(), SdkValue::text(CURSOR_FOR)),
         (
@@ -255,15 +368,41 @@ fn cursor(filter: Option<&str>, last: &Row) -> String {
             ]),
         ),
     ];
-    fields.extend(filter.map(|sandbox| ("sandbox".to_owned(), SdkValue::text(sandbox))));
+    fields.extend(
+        filters
+            .sandbox
+            .map(|sandbox| ("sandbox".to_owned(), SdkValue::text(sandbox))),
+    );
+    fields.extend(
+        filters
+            .project
+            .map(|project| ("project".to_owned(), SdkValue::text(project))),
+    );
+    fields.extend(filters.by.map(|by| ("by".to_owned(), SdkValue::text(by))));
     json::base64(json::print(&SdkValue::Map(fields)).as_bytes())
         .trim_end_matches('=')
         .to_owned()
 }
 
-/// The place `text` names and the filter it carries; refused
-/// `InvalidInput` when it is no cursor of this call or `filter` differs.
-fn resume(text: &str, filter: Option<&str>) -> Result<((String, String), Option<String>)> {
+/// The filters a cursor carries and the call was given: `--sandbox`,
+/// `--project` and `--by`. A filter left off continues as the cursor
+/// carries it; one given again must be the same.
+#[derive(Clone, Copy, Debug, Default)]
+struct Filters<'a> {
+    sandbox: Option<&'a str>,
+    project: Option<&'a str>,
+    by: Option<&'a str>,
+}
+
+/// A cursor's place, `(sandbox, workspace-name)`, and the filters it carries,
+/// `(sandbox, project, by)`.
+type CursorPlace = (String, String);
+type CarriedFilters = (Option<String>, Option<String>, Option<String>);
+
+/// The place `text` names and the filters it carries; refused
+/// `InvalidInput` when it is no cursor of this call or a filter given
+/// differs from the one it carries.
+fn resume(text: &str, given: &Filters<'_>) -> Result<(CursorPlace, CarriedFilters)> {
     let wrong = || {
         refused(
             "InvalidInput",
@@ -276,12 +415,20 @@ fn resume(text: &str, filter: Option<&str>) -> Result<((String, String), Option<
         .and_then(|text| json::parse(&text).ok())
         .filter(|value| value.get_text("for") == Some(CURSOR_FOR))
         .ok_or_else(wrong)?;
-    let carried = made.get_text("sandbox").map(str::to_owned);
-    if filter.is_some() && filter != carried.as_deref() {
-        return Err(refused(
-            "InvalidInput",
-            "workspace.list: the cursor was made with another --sandbox",
-        ));
+    let carried = |name: &str| made.get_text(name).map(str::to_owned);
+    let (sandbox, project, by) = (carried("sandbox"), carried("project"), carried("by"));
+    for (name, carried) in [("sandbox", &sandbox), ("project", &project), ("by", &by)] {
+        let given = match name {
+            "sandbox" => given.sandbox,
+            "project" => given.project,
+            _ => given.by,
+        };
+        if given.is_some() && given != carried.as_deref() {
+            return Err(refused(
+                "InvalidInput",
+                format!("workspace.list: the cursor was made with another --{name}"),
+            ));
+        }
     }
     let place = match made.get("after") {
         Some(SdkValue::List(pair)) => match pair.as_slice() {
@@ -290,7 +437,7 @@ fn resume(text: &str, filter: Option<&str>) -> Result<((String, String), Option<
         },
         _ => return Err(wrong()),
     };
-    Ok((place, carried))
+    Ok((place, (sandbox, project, by)))
 }
 
 /// `workspace.list`: `{ items, next_cursor, not_listed }`.
@@ -302,13 +449,35 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             format!("workspace.list: `limit` is 1 to {MAX_LIMIT}"),
         ));
     }
-    let (after, filter) = match request.cursor.as_deref() {
+    let by = match request.by.as_deref() {
+        Some(by) => Some(layerfs_home::log::calls::checked_by(by)?),
+        None => None,
+    };
+    let given = Filters {
+        sandbox: request.sandbox.as_deref(),
+        project: request.project.as_deref(),
+        by: by.as_deref(),
+    };
+    let (after, carried) = match request.cursor.as_deref() {
         Some(text) => {
-            let (place, carried) = resume(text, request.sandbox.as_deref())?;
+            let (place, carried) = resume(text, &given)?;
             (Some(place), carried)
         }
-        None => (None, request.sandbox.clone()),
+        None => (
+            None,
+            (request.sandbox.clone(), request.project.clone(), by.clone()),
+        ),
     };
+    let filters = Filters {
+        sandbox: carried.0.as_deref(),
+        project: carried.1.as_deref(),
+        by: carried.2.as_deref(),
+    };
+    let select = Select {
+        project: filters.project,
+        by: filters.by,
+    };
+    let filter = filters.sandbox.map(str::to_owned);
     let mut records = match &filter {
         Some(name) => vec![layerfs_sandbox::family::sandbox_of(home, name)?],
         None => sandboxes(home)?,
@@ -342,7 +511,7 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                 Ok(Executor::Local)
             );
         if local {
-            page.sandbox(name, &record.dir(home), after.as_ref())?;
+            page.sandbox(name, &record.dir(home), after.as_ref(), &select)?;
         } else {
             asked.entry(machine.to_owned()).or_default().push(record);
         }
@@ -360,6 +529,12 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             fields.push(("after_sandbox".to_owned(), SdkValue::text(sandbox)));
             fields.push(("after_name".to_owned(), SdkValue::text(name)));
         }
+        fields.extend(
+            filters
+                .project
+                .map(|project| ("project".to_owned(), SdkValue::text(project))),
+        );
+        fields.extend(filters.by.map(|by| ("by".to_owned(), SdkValue::text(by))));
         let args = SdkValue::Map(fields);
         let answer = match executor::on_machine_read(home, &machine) {
             Ok(Executor::Worker(mut worker)) => worker.read_observed(OP, args, executor::READ),
@@ -423,13 +598,14 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                 .as_ref()
                 .is_none_or(|(s, n)| (&r.sandbox, &r.name) > (s, n))
         });
+        rows.retain(|r| select.value(&r.item));
         page.merge(rows, answer.get("more") == Some(&SdkValue::Bool(true)));
     }
     let Page {
         rows: page, more, ..
     } = page;
     let next = match (more, page.last()) {
-        (true, Some(last)) => SdkValue::Text(cursor(filter.as_deref(), last)),
+        (true, Some(last)) => SdkValue::Text(cursor(&filters, last)),
         _ => SdkValue::Null,
     };
     // the Sandboxes this page reaches: all of them once it is the last

@@ -207,10 +207,10 @@ fn parse_with(
                 switches.detail = true;
                 fields.push((layerfs_api::DETAIL.to_owned(), SdkValue::Bool(true)));
             }
-            // who makes the call (#1104); `LAYERFS_AUTHOR` when not given
-            "--author" => {
-                let author = take(&mut i)?;
-                fields.push((layerfs_api::AUTHOR.to_owned(), SdkValue::Text(author)));
+            // who makes the call (#1104); `LAYERFS_CALLER` when not given
+            "--caller" => {
+                let caller = take(&mut i)?;
+                fields.push((layerfs_api::CALLER.to_owned(), SdkValue::Text(caller)));
             }
             // `--with` may be given more than once: its sections add up
             "--with" => {
@@ -270,7 +270,7 @@ fn parse_with(
                     accepted.push("--text".to_owned());
                     accepted.push("--json".to_owned());
                     accepted.push("--detail".to_owned());
-                    accepted.push("--author".to_owned());
+                    accepted.push("--caller".to_owned());
                     if is_doctor(call) {
                         accepted.push("--fail-on".to_owned());
                     }

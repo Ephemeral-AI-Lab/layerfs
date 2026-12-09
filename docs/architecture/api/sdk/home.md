@@ -216,8 +216,8 @@ request is refused `InvalidInput`.
 The calls made against this home, newest first.
 
 ```text
-CLI     layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--since T] [--limit 200] [--cursor C]
-Node    await layerfs.home.log({ call, project, client, tag, outcome, since, limit, cursor })
+CLI     layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--by callers] [--workspace W] [--since T] [--limit 200] [--cursor C]
+Node    await layerfs.home.log({ call, project, client, tag, outcome, by, workspace, since, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
@@ -227,6 +227,8 @@ Node    await layerfs.home.log({ call, project, client, tag, outcome, since, lim
 | `client` option | name | only calls from this front end: cli, node or rust |
 | `tag` option | text | only calls made with this log tag: the whole tag, or a prefix that ends in `:` |
 | `outcome` option | text | only calls with this outcome word or refusal code |
+| `by` option | text | only calls made by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list |
+| `workspace` option | text | only calls that named this Workspace, by handle or 64-hex id |
 | `since` option | int | only calls at or after this time, in milliseconds since 1970, as today |
 | `limit` option | int | the most lines in one page, 1 to 1000; default `200` |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the filters |
@@ -235,8 +237,8 @@ Node    await layerfs.home.log({ call, project, client, tag, outcome, since, lim
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor, skipped` |
-| `items[]` short | `call`, `outcome`, `logged_at`; when set: `project`, `error` |
-| `items[]` long | `call, outcome, logged_at, project, error, duration_ms, client, argv, commit, tag` |
+| `items[]` short | `call`, `outcome`, `logged_at`, `caller`; when set: `project`, `error` |
+| `items[]` long | `call, outcome, logged_at, caller, project, error, duration_ms, client, argv, commit, tag, workspace, workspace_id, sandbox, exit_code, fast_forward` |
 | call | pages by `limit` and `cursor`; writes no call-log line; MCP `admin` |
 
 The calls made against this home, newest first, from `trace/calls.jsonl`
@@ -249,12 +251,14 @@ then `trace/calls.1.jsonl`. Every option given must match.
 | `client` | `cli`, `node` or `rust` (a line from before the Python binding was removed may say `python`) |
 | `tag` | an exact tag, or a prefix ending in `:` |
 | `outcome` | a row's `outcome` (`ok`, `refused`, a result's word such as `committed`) or its `error` (a public refusal code) |
+| `by` | each comma-separated entry matches the whole caller; one ending in `_` also matches the bare name without that `_` |
+| `workspace` | the line's Workspace handle, or its 64-hex `workspace_id` |
 | `since` | lines that started at or after this time (ms since 1970) |
 | `limit` | 1 to 1000 (`MAX_LIMIT`); default 200 (`DEFAULT_LIMIT`) |
 | `cursor` | `next_cursor` from a previous page |
 
 A stored line is `{ v, at, ms, client, argv, outcome, kind?, commit?, layer?,
-tag? }` ([the call log](../calls/README.md#the-call-log)). A row answers it
+tag?, caller?, workspace?, workspace_id?, sandbox?, exit_code?, fast_forward? }` ([the call log](../calls/README.md#the-call-log)). A row answers it
 as:
 
 | Row key | From the line |
@@ -265,6 +269,9 @@ as:
 | `project` | the first `<store>/<project>` word of `argv`, or null |
 | `error` | a refused call's code, folded to its public one; null otherwise |
 | `duration_ms`, `client`, `argv`, `commit`, `tag` | `ms`, `client`, `argv` (redacted arguments as byte counts), `commit`, `tag` |
+| `caller` | the checked caller of the call, whole; null when the call was refused before one was read |
+| `workspace`, `workspace_id`, `sandbox` | the Workspace the call named or resolved, its record id, and its Sandbox; null when none applied |
+| `exit_code`, `fast_forward` | the answer's exit code of `workspace.exec`, or fast-forward flag of `branch.merge`; null otherwise |
 
 `skipped` (long form) counts lines of the page that do not parse (a torn
 tail after a crash), which are never answered. A page ends at `limit` rows,

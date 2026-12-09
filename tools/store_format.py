@@ -104,7 +104,9 @@ class Cli:
 
     def usage(self, *call: str) -> str:
         """The build's usage line for `call`, to tell call surfaces apart."""
-        p = subprocess.run([str(self.path), "help", *call], capture_output=True, env=self.env, timeout=CALL_TIMEOUT)
+        p = subprocess.run(
+            [str(self.path), "help", *call], check=False, capture_output=True, env=self.env, timeout=CALL_TIMEOUT
+        )
         return p.stdout.decode(errors="replace")
 
     def pages(self, *args: str) -> list[dict]:
@@ -201,6 +203,36 @@ def commit_id(answer: dict) -> str:
     return c["id"] if isinstance(c, dict) else c
 
 
+def caller_option(cli: Cli) -> str | None:
+    """The build's global caller-naming option: `--caller` after the author-to-caller rename,
+    `--author` since #1104, none before it. The probe is a raw run (not `Cli.__call__`, whose JSON
+    parse a text-only build would not survive); a refused probe is a usage error and changes nothing."""
+    for flag in ("--caller", "--author"):
+        p = subprocess.run(
+            [str(cli.path), "store", "list", flag, "store_format", "--json"],
+            capture_output=True,
+            env=cli.env,
+            timeout=CALL_TIMEOUT,
+            check=False,
+        )
+        if p.returncode != 2:
+            # anything but a usage error means the option parsed: the build names callers with it
+            return flag
+    return None
+
+
+def arm_caller(cli: Cli) -> str | None:
+    """Detect the build's caller option and give its environment the matching variable when the
+    operator did not, so every call the scenario makes carries a caller and every Commit records one.
+    Answers the option for explicit per-write passing, None on a build that has none."""
+    flag = caller_option(cli)
+    cli.caller_flag = flag
+    if flag:
+        name = "LAYERFS_CALLER" if flag == "--caller" else "LAYERFS_AUTHOR"
+        cli.env[name] = cli.env.get(name) or "store_format"
+    return flag
+
+
 def scenario(
     cli: Cli,
     store: str,
@@ -221,8 +253,20 @@ def scenario(
     ev["web_init"] = commit_id(a("project", "init", web, str(work / "web")))
     ev["lib_init"] = commit_id(a("project", "init", lib, str(work / "lib")))
 
-    def fw(project: str, branch: str, path: str, data: bytes, msg: str, mode: str | None = None, by: Cli = cli) -> str:
+    def fw(
+        project: str,
+        branch: str,
+        path: str,
+        data: bytes,
+        msg: str,
+        mode: str | None = None,
+        by: Cli = cli,
+        author: str | None = None,
+    ) -> str:
         extra = ["--mode", mode] if mode else []
+        # some writes name their caller explicitly, so a fixture holds more than one non-NULL value
+        if author and getattr(by, "caller_flag", None):
+            extra += [by.caller_flag, author]
         return commit_id(by("file", "write", project, branch, path, *extra, "-m", msg, stdin=data))
 
     def fork(project: str, name: str) -> None:
@@ -231,7 +275,10 @@ def scenario(
     # web: feature with small-file versions, a move, a mkdir and deletes
     fork(web, "feature")
     for v in (2, 3, 4):
-        fw(web, "feature", "/notes/config.json", config_text(v, seed), f"config v{v}", by=a)
+        fw(
+            web, "feature", "/notes/config.json", config_text(v, seed), f"config v{v}", by=a,
+            author={2: None, 3: "fixture-alpha", 4: "fixture-beta"}[v],
+        )
     fw(web, "feature", "/src/app.py", source_text("app", 2, seed), "app v2", by=a)
     a("file", "mv", web, "feature", "/src/util.py", "/src/helpers.py", "-m", "rename util")
     a("file", "mkdir", web, "feature", "/feature-empty", "-m", "empty folder")
@@ -328,7 +375,8 @@ def scenario(
     # lib: a second project with its own Branches and versions
     cli("branch", "fork", lib, "dev")
     for v in (2, 3, 4, 5):
-        fw(lib, "dev", "/lib.c", source_text("lib", v, seed), f"lib v{v}")
+        fw(lib, "dev", "/lib.c", source_text("lib", v, seed), f"lib v{v}",
+           author="fixture-gamma" if v == 3 else None)
     fw(lib, "dev", "/tools/gen.sh", b"#!/bin/sh\necho gen v2\n", "gen v2", mode="0755")
     cli("file", "rm", lib, "dev", "/tests/test_lib.py", "-m", "drop test")
     ev["lib_publish"] = cli("branch", "publish", lib, "dev")["commit"]
@@ -512,8 +560,9 @@ def capture_host_machine(cli: Cli) -> str:
 def capture(args: argparse.Namespace) -> None:
     cli_path = Path(args.cli).expanduser().resolve()
     out = Path(args.out).resolve()
-    if out.exists() and any(out.iterdir()):
-        raise SystemExit(f"{out} is not empty; a fixture is frozen once written")
+    # the base fixture is frozen once written; variant subfolders (4-upgraded, …) may already be there
+    if out.exists() and any((out / name).exists() for name in ("store.sqlite", "store.sql", "manifest.json")):
+        raise SystemExit(f"{out} already holds a fixture; a fixture is frozen once written")
     scratch = Path(tempfile.mkdtemp(prefix="lfs-store-format-"))
     home = scratch / "home"
     # a build folder named, else the command finds the build beside itself
@@ -523,6 +572,7 @@ def capture(args: argparse.Namespace) -> None:
     if args.upgrade and not args.create_cli:
         raise SystemExit("--upgrade needs --create-cli, the older build the Store is upgraded from")
     log(f"scratch home {home}")
+    arm_caller(cli)
     cli("home", "init")
     machine = args.machine
     if not args.host_workspace:
@@ -546,6 +596,7 @@ def capture(args: argparse.Namespace) -> None:
         )
         # builds before LAYERFS_ROOT read LAYERFS_HOME, the home folder itself; never let one fall back to ~/.layerfs
         first.env["LAYERFS_HOME"] = str(home_dir(home))
+        arm_caller(first)
         if args.engine != "sqlite" and not args.upgrade:
             raise SystemExit("--create-cli captures a sqlite Store only, unless with --upgrade")
         if args.engine == "postgresql":
@@ -620,7 +671,7 @@ def capture(args: argparse.Namespace) -> None:
         manifest |= {"format": f"sqlite-schema-{expected}", "user_version": version, "journal_mode": journal}
         notes.append(
             (
-                f"store.sqlite is the Store's file on this host once nothing held it: closed, no -wal or -shm, "
+                "store.sqlite is the Store's file on this host once nothing held it: closed, no -wal or -shm, "
                 if args.host_workspace
                 else f"store.sqlite is the file the old build's `store move {store} native` left: closed, no -wal or -shm, "
             )
@@ -708,7 +759,8 @@ fn main() {
 
 
 def upgrader(source: Path) -> Path:
-    """Builds the upgrader against the parent build's checkout `source` (its own Cargo.lock, offline)."""
+    """Builds the upgrader against the parent build's checkout `source` (its own Cargo.lock, offline).
+    `CARGO_TARGET_DIR` in the environment is honoured, so a warm target makes the build cheap."""
     crate = source / "target" / "store-format-upgrader"
     (crate / "src").mkdir(parents=True, exist_ok=True)
     (crate / "Cargo.toml").write_text(
@@ -718,21 +770,35 @@ def upgrader(source: Path) -> Path:
     )
     (crate / "src" / "main.rs").write_text(UPGRADER_MAIN)
     shutil.copyfile(source / "Cargo.lock", crate / "Cargo.lock")
+    env = dict(os.environ)
+    target = env.get("CARGO_TARGET_DIR") or str(source / "target")
+    env["CARGO_TARGET_DIR"] = target
     p = subprocess.run(
         ["cargo", "+1.85.1", "build", "--quiet", "--offline"],
         cwd=crate,
-        env=dict(os.environ, CARGO_TARGET_DIR=str(source / "target")),
+        env=env,
         capture_output=True,
         check=False,
     )
     if p.returncode != 0:
         raise SystemExit(f"the upgrader did not build: {p.stderr.decode(errors='replace')[-3000:]}")
-    return source / "target" / "debug" / "store-format-upgrader"
+    binary = Path(target) / "debug" / "store-format-upgrader"
+    if not binary.is_file():
+        raise SystemExit(f"the upgrader build left no binary at {binary}")
+    return binary
 
 
 def git_head(path: Path) -> dict:
+    """The checkout's commit and whether the upgrader's build inputs differ from it: the tracked files
+    under `core/crates/` and `engine/` (layerfs-persistence's dependency tree is core crates only) plus
+    the workspace manifests. Untracked files, docs, the cargo configuration's runtime env entries and
+    edits outside those paths cannot reach the build; a rustflags change in `.cargo/config.toml` does
+    not change what the upgrade engine compiles into either, so it is the operator's call to verify."""
     head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, check=False)
-    dirty = subprocess.run(["git", "-C", str(path), "status", "--porcelain"], capture_output=True, check=False)
+    dirty = subprocess.run(
+        ["git", "-C", str(path), "status", "--porcelain", "--untracked-files=no", "--",
+         "core/crates", "engine", "Cargo.lock", "Cargo.toml"],
+        capture_output=True, check=False)
     return {"commit": head.stdout.decode().strip() or None, "dirty": bool(dirty.stdout.strip())}
 
 

@@ -152,12 +152,12 @@ impl SqlitePersistenceProfile {
 /// Explicit physical layout for a newly created embedded Store.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SqlitePackLayout {
-    /// Complete pack BLOBs (schema version 76, or 82 with acquisition tables).
+    /// Complete pack BLOBs (schema version 96, or 102 with acquisition tables).
     #[default]
     Monolithic,
-    /// Complete encoded groups in independent immutable rows (77 or 83).
+    /// Complete encoded groups in independent immutable rows (97 or 103).
     GroupRows,
-    /// Group rows with a covering index for bounded mapping validation (78 or 84).
+    /// Group rows with a covering index for bounded mapping validation (98 or 104).
     GroupRowsIndexed,
 }
 impl SqlitePackLayout {
@@ -165,26 +165,24 @@ impl SqlitePackLayout {
         matches!(self, Self::GroupRows | Self::GroupRowsIndexed)
     }
     /// The stored schema version of this layout without acquisition
-    /// tables. Versions 76 to 78 (82 to 84 with them) are schema version 4
-    /// (#1104): schema version 3's Commit attempt (#776 R1) with each
-    /// Commit's optional author. Schema version 3 (56 to 58, 62 to 64),
-    /// schema version 2 (36 to 38, 42 to 44) and schema version 1 (16 to 18,
-    /// 22 to 24) are refused at open.
+    /// tables. Versions 96 to 98 (102 to 104 with them) are schema version
+    /// 5: schema version 4's optional Commit author (#1104) named the
+    /// caller. Schema version 4 and older are refused at open.
     pub(crate) const fn version(self) -> i64 {
         match self {
-            Self::Monolithic => 76,
-            Self::GroupRows => 77,
-            Self::GroupRowsIndexed => 78,
+            Self::Monolithic => 96,
+            Self::GroupRows => 97,
+            Self::GroupRowsIndexed => 98,
         }
     }
 }
 /// Explicit creation-only selection of the initial-acquisition working tables.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SqliteAcquisitionSchema {
-    /// Schema versions 76 to 78: no acquisition tables; acquisition is unavailable.
+    /// Schema versions 96 to 98: no acquisition tables; acquisition is unavailable.
     #[default]
     Absent,
-    /// Schema versions 82 to 84: the same pack layouts with the acquisition tables.
+    /// Schema versions 102 to 104: the same pack layouts with the acquisition tables.
     Tables,
 }
 impl SqliteAcquisitionSchema {

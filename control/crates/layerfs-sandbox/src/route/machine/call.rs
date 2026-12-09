@@ -173,14 +173,18 @@ pub enum Call {
         workspaces: Option<u32>,
         target: Option<String>,
         force: bool,
+        /// The caller of the `workspace.mount` call, when it had one:
+        /// kept in the Workspace's record.
+        caller: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller
     /// that keeps the Workspace's record and the command's (#535 G4); `cwd`
     /// is a folder of the Workspace as a path from its root, `env` its
     /// `K=V` variables and `stdin` its whole standard input (call surface
-    /// 2.0); `tag` is the log tag of the call that asked for it, kept in
-    /// the command's record (layerfs-project#178).
+    /// 2.0); `tag` is the log tag of the call that asked for it, and
+    /// `caller` its caller, both kept in the command's record
+    /// (layerfs-project#178).
     Exec {
         path: Option<String>,
         directory: Option<String>,
@@ -191,6 +195,7 @@ pub enum Call {
         exec_id: Option<String>,
         workspace: Option<String>,
         tag: Option<String>,
+        caller: Option<String>,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
     /// with none every command running in the Workspace; the Workspace's
@@ -210,7 +215,7 @@ pub enum Call {
         force: Option<bool>,
         expected: Option<String>,
         /// Who makes the Commit (#1104).
-        author: Option<String>,
+        caller: Option<String>,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {

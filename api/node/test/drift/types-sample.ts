@@ -54,6 +54,7 @@ async function main(): Promise<void> {
   const stopController = new AbortController();
   await lfs.store.move("shop", "box", { signal: stopController.signal, detail: true });
   await lfs.store.list({ signal: AbortSignal.abort() });
+  await lfs.store.list({ caller: "node-caller" });
   const cancelled: Result = await lfs.workspace.cancel("shop:dev", { exec: "exec-0123456789abcdef" });
   const closed: number = close();
   const first = table[0];
@@ -100,3 +101,5 @@ void lfs.store.get("shop", { with: ["patch"] });
 void lfs.branch.commits("shop/api", "agent");
 // @ts-expect-error signal takes an AbortSignal
 void lfs.store.list({ signal: "nope" });
+// @ts-expect-error the old author option is gone
+void lfs.store.list({ author: "node-caller" });

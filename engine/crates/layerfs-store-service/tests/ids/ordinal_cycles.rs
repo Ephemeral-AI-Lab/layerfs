@@ -119,7 +119,7 @@ fn cycle(store: &TestStore, n: usize, shape: Shape) {
             close(mover);
             change(&failing, &format!("c{n}f"), files);
             let answer = verdict(&failing.commit_captured(&CommitOptions {
-                author: None,
+                caller: None,
                 force: false,
                 message: Some("only over the bound head".into()),
                 expected: Some(bound),

@@ -45,7 +45,7 @@ fn land(fixture: &support::Fixture, id: u8, bytes: &[u8]) -> CommitId {
 
 fn options(force: bool, expected: Option<CommitId>) -> CommitOptions {
     CommitOptions {
-        author: None,
+        caller: None,
         force,
         message: Some("expected".into()),
         expected: expected.map(NodeId::Commit),
@@ -107,7 +107,7 @@ fn a_moved_expected_head_is_refused_before_the_merge() {
     let theirs = land(&fixture, 62, b"theirs\n");
     let refused = workspace
         .commit_captured(&CommitOptions {
-            author: None,
+            caller: None,
             expected: Some(match bound {
                 Some(id) => NodeId::Commit(id),
                 None => NodeId::Layer(
@@ -353,7 +353,7 @@ fn a_clean_workspace_refuses_another_expected_head() {
     let workspace = live::bind(&fixture, 67, "lane");
     let refused = workspace
         .commit_captured(&CommitOptions {
-            author: None,
+            caller: None,
             expected: Some(NodeId::Layer(base_layer)),
             ..options(false, None)
         })

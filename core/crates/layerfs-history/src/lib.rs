@@ -48,6 +48,6 @@ pub use records::{
     InitStatistics, LayerHistoryRequest, LayerRecord, LayerStackRecord, MergeCommit, MergeHead,
     MergeSide, Page, PageResult, PathRemovalKind, PathRemovalOutcome, PathRemovalRecord,
     PathRemovalRequest, RecordKind, Reservation, ReserveRequest, StackInitialization,
-    StoreStatistics, FILE_DIGEST_WINDOW, MAXIMUM_AUDIT_PAGE, MAXIMUM_AUTHOR_BYTES,
+    StoreStatistics, FILE_DIGEST_WINDOW, MAXIMUM_AUDIT_PAGE, MAXIMUM_CALLER_BYTES,
     MAXIMUM_MESSAGE_BYTES, MAXIMUM_PAGE_RECORDS,
 };

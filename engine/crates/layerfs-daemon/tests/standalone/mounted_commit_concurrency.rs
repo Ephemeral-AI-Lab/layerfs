@@ -495,7 +495,7 @@ fn commit(rig: &Rig, token: WorkspaceToken, what: &str) -> CommitRecord {
     let worker = thread::spawn(move || {
         let outcome = match service.execute_control(&Request::Commit(
             layerfs_protocol::daemon::CommitControl {
-                author: None,
+                caller: None,
                 token,
                 force: false,
                 message: None,

@@ -107,7 +107,7 @@ fn main() {
         if trigger("commit").exists() {
             let at = std::time::Instant::now();
             let done = service.execute_control(&Request::Commit(CommitControl {
-                author: None,
+                caller: None,
                 token,
                 force: false,
                 message: Some("a3 over nfs".into()),

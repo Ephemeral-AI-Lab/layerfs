@@ -1,4 +1,4 @@
-//! Normative schema-5 (2.0, #1104 Commit author) live-object signatures; generated from the shipped DDL.
+//! Normative schema-6 (Commit caller) live-object signatures; generated from the shipped DDL.
 //! PostgreSQL 17 deparse, whitespace normalized; healthy DDL fixtures verify drift.
 pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "absorbed", "absorbed_depth_check", "CHECK (depth >= 1)"),
@@ -22,7 +22,7 @@ pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "branch", "branch_name_check", "CHECK (length(name) >= 1 AND length(name) <= 63 AND name ~ '^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$'::text)"),
     ("C", "branch", "branch_pkey", "PRIMARY KEY (branch_id)"),
     ("C", "commit", "commit_attempt_check", "CHECK (attempt IS NULL OR octet_length(attempt) = 16)"),
-    ("C", "commit", "commit_author_check", "CHECK (author IS NULL OR octet_length(author) >= 1 AND octet_length(author) <= 255)"),
+    ("C", "commit", "commit_caller_check", "CHECK (caller IS NULL OR octet_length(caller) >= 1 AND octet_length(caller) <= 255)"),
     ("C", "commit", "commit_base_layer_id_check", "CHECK (octet_length(base_layer_id) = 33 AND get_byte(base_layer_id, 0) = 50)"),
     ("C", "commit", "commit_branch_id_check", "CHECK (branch_id IS NULL OR octet_length(branch_id) = 17 AND get_byte(branch_id, 0) = 17)"),
     ("C", "commit", "commit_commit_id_check", "CHECK (octet_length(commit_id) = 33 AND get_byte(commit_id, 0) = 18)"),
@@ -63,7 +63,7 @@ pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "history_meta", "history_meta_id_check", "CHECK (id = 1)"),
     ("C", "history_meta", "history_meta_identity_format_check", "CHECK (identity_format = 3)"),
     ("C", "history_meta", "history_meta_pkey", "PRIMARY KEY (id)"),
-    ("C", "history_meta", "history_meta_schema_version_check", "CHECK (schema_version = 5)"),
+    ("C", "history_meta", "history_meta_schema_version_check", "CHECK (schema_version = 6)"),
     ("C", "init_entry", "init_entry_canonical_position_check", "CHECK (canonical_position > 0)"),
     ("C", "init_entry", "init_entry_content_root_check", "CHECK (octet_length(content_root) = 32)"),
     ("C", "init_entry", "init_entry_host_identity_check", "CHECK (octet_length(host_identity) = 60)"),
@@ -158,7 +158,7 @@ pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "store_policy", "store_policy_next_ordinal_check", "CHECK (next_ordinal >= 1 AND next_ordinal <= '4294967296'::bigint)"),
     ("C", "store_policy", "store_policy_next_pack_id_check", "CHECK (next_pack_id > 0)"),
     ("C", "store_policy", "store_policy_pkey", "PRIMARY KEY (id)"),
-    ("C", "store_policy", "store_policy_schema_version_check", "CHECK (schema_version = 5)"),
+    ("C", "store_policy", "store_policy_schema_version_check", "CHECK (schema_version = 6)"),
     ("C", "store_policy", "store_policy_small_file_threshold_bytes_check", "CHECK (small_file_threshold_bytes >= 131072 AND small_file_threshold_bytes <= 1048576)"),
     ("C", "store_policy", "store_policy_whole_file_delta_max_depth_check", "CHECK (whole_file_delta_max_depth >= 0 AND whole_file_delta_max_depth <= 50)"),
     ("C", "store_totals", "store_totals_canonical_check", "CHECK (canonical >= 0)"),

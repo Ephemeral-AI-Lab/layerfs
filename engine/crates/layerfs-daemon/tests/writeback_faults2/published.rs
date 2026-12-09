@@ -79,7 +79,7 @@ fn defer(rig: &rig::Rig, b: &ReadyMount) -> Deferred {
             }
         })));
         let done = service.execute_control(&Request::Commit(CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,

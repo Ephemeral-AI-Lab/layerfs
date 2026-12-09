@@ -40,6 +40,14 @@ test("index.d.ts is exactly what the call table generates", () => {
   assert.equal(manifest.exports["."].types, "./src/index.d.ts");
 });
 
+test("CallOptions names caller and no author", () => {
+  const types = readFileSync(here("../../src/index.d.ts"), "utf8");
+  assert.ok(types.includes("  caller?: string;"));
+  assert.ok(!types.includes("  author?: string;"));
+  assert.ok(types.includes("LAYERFS_CALLER"));
+  assert.ok(!types.includes("LAYERFS_AUTHOR"));
+});
+
 test("every family is a named export, as the typings declare it", () => {
   const types = readFileSync(here("../../src/index.d.ts"), "utf8");
   for (const family of families) {

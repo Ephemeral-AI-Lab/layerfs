@@ -51,15 +51,15 @@ impl Source for One<'_> {
     }
 }
 
-/// A Commit message and author are checked before any change.
+/// A Commit message and caller are checked before any change.
 fn message(args: &SdkValue) -> Result<(), layerfs_protocol::sdk::SdkRefusal> {
-    if let Some(value) = args.get("author") {
+    if let Some(value) = args.get("caller") {
         if !matches!(value, SdkValue::Null) {
-            let SdkValue::Text(author) = value else {
-                return Err(args::invalid("author must be text"));
+            let SdkValue::Text(caller) = value else {
+                return Err(args::invalid("caller must be text"));
             };
             let mut meta = layerfs_history::CommitMeta::new(layerfs_history::CommitVia::Files);
-            meta.author = Some(author.clone());
+            meta.caller = Some(caller.clone());
             meta.check().map_err(|e| args::invalid(e.to_string()))?;
         }
     }

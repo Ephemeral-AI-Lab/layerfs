@@ -81,6 +81,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         env: env(args.get("env"))?,
         stdin,
         tag: context.tag.clone(),
+        caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         scope: args.get_text(IN_PROJECT).map(str::to_owned),
     };
     let (home, events) = context.parts();

@@ -135,7 +135,7 @@ pub(super) fn commit_request(
                     .unwrap_or(NodeId::Layer(snapshot.branch.base_layer))
             }),
             lww: merge.map_or_else(Vec::new, |report| report.lww.clone()),
-            author: options.author.clone(),
+            caller: options.caller.clone(),
             attempt: Some(attempt),
             ..CommitMeta::new(via)
         },

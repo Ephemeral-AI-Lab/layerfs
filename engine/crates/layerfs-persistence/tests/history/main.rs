@@ -1,7 +1,7 @@
 mod allocation;
 mod branch_removal;
 mod commit_attempt;
-mod commit_author;
+mod commit_caller;
 mod commit_required_head;
 mod first_parent_window;
 mod fused_commit;

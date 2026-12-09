@@ -44,6 +44,8 @@ pub struct ExecRequest {
     /// The call's log tag, kept in the command's record while it runs
     /// (`sandbox.get` shows it under `running`).
     pub tag: Option<String>,
+    /// The call's caller, kept in the command's record while it runs.
+    pub caller: Option<String>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -85,8 +87,11 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         Some(workspace) => {
             let wsid = workspace.id().unwrap_or_default();
             let command = request.command.as_deref().unwrap_or("");
-            let mut kept = ExecRecord::new(&id, wsid, (&at.path, workspace.name()))
-                .started_by(request.tag.as_deref(), command);
+            let mut kept = ExecRecord::new(&id, wsid, (&at.path, workspace.name())).started_by(
+                request.tag.as_deref(),
+                request.caller.as_deref(),
+                command,
+            );
             kept.route = Route::Machine(at.record.machine().to_owned());
             let mut remote = |found: &ExecRecord, grace| {
                 layerfs_sandbox::exec::remote::remote(events, (&at.home, &at.record), found, grace)
@@ -107,6 +112,7 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         exec_id: Some(id.to_string()),
         workspace: (at.workspace.as_ref()).and_then(|w| w.id().map(str::to_owned)),
         tag: request.tag.clone(),
+        caller: request.caller.clone(),
     };
     let asked = Asked {
         call,

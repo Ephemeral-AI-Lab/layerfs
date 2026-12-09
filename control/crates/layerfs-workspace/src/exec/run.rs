@@ -40,6 +40,8 @@ pub struct Exec<'a> {
     pub workspace: Option<&'a str>,
     /// The log tag of the call that asked for it, for the command's record.
     pub tag: Option<&'a str>,
+    /// The caller of the call that asked for it, for the command's record.
+    pub caller: Option<&'a str>,
 }
 
 /// One command to its end: exit code, stdout, stderr and its stop
@@ -175,7 +177,7 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
                 .and_then(|(_, record)| record.name().map(str::to_owned));
             // its stop handle is recorded once the command runs in it
             let record = ExecRecord::new(&id, &workspace, (&directory, named.as_deref()))
-                .started_by(exec.tag, command);
+                .started_by(exec.tag, exec.caller, command);
             let unreached = &mut layerfs_sandbox::exec::settle::unreached;
             Some(Running::start(
                 &state.directory,

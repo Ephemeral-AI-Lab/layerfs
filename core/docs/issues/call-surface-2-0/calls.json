@@ -1,7 +1,7 @@
 {
- "version": 26,
+ "version": 27,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -151,12 +151,12 @@
    "help": "tags this call's line in the call log, as today; a setting of the caller, not call context"
   },
   {
-   "name": "author",
+   "name": "caller",
    "kind": "Text",
-   "cli": "--author <name>, else LAYERFS_AUTHOR=<name> (a setting)",
-   "node": "author: \"agent-a\"",
-   "python": "author=\"agent-a\"",
-   "help": "who makes the call, 1 to 255 bytes with no control character; required on every call (else LAYERFS_AUTHOR), refused InvalidInput when missing; every Commit the call makes records it"
+   "cli": "--caller <name>, else LAYERFS_CALLER=<name> (a setting)",
+   "node": "caller: \"agent-a\"",
+   "python": "caller=\"agent-a\"",
+   "help": "who makes the call, 1 to 255 bytes with no control character; required on every call (else LAYERFS_CALLER), refused InvalidInput when missing; every Commit the call makes records it"
   },
   {
    "name": "from",
@@ -2922,7 +2922,7 @@
        "a Workspace mid-Commit: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}]}",
        "--with stats: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"stats\":{\"daemon\":{\"pid\":4121,\"started_at\":\"2026-11-18T09:02:11Z\"},\"usage\":{\"cpu_ms\":8120,\"memory_bytes\":48234496,\"memory_peak_bytes\":61865984,\"memory_file_bytes\":12582912,\"pid_count\":3,\"oom_kill_count\":0},\"workspaces\":[{\"workspace\":\"tests:agent\",\"overlay_bytes\":8675328}]}}"
       ],
-      "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
+      "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null,\"caller\":\"claude_code_agent\"}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
      },
      "dropped": [
       {
@@ -2989,7 +2989,8 @@
         "exec",
         "started_at",
         "program",
-        "tag"
+        "tag",
+        "caller"
        ]
       },
       "daemons": {
@@ -3504,13 +3505,23 @@
      "badge": "new",
      "today": [],
      "help": "every mounted Workspace, or one Sandbox's",
-     "cli": "layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]",
+     "cli": "layerfs workspace list [--sandbox S] [--project P] [--by callers] [--limit 100] [--cursor C]",
      "positionals": [],
      "options": [
       {
        "name": "sandbox",
        "kind": "Name",
        "help": "list only this Sandbox's Workspaces"
+      },
+      {
+       "name": "project",
+       "kind": "Project",
+       "help": "list only this project's Workspaces"
+      },
+      {
+       "name": "by",
+       "kind": "Text",
+       "help": "list only Workspaces mounted by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list"
       },
       {
        "name": "limit",
@@ -3551,7 +3562,10 @@
         "workspace",
         "branch"
        ],
-       "sometimes": []
+       "sometimes": [
+        "caller",
+        "running"
+       ]
       },
       "long": [
        "workspace",
@@ -3559,20 +3573,23 @@
        "sandbox",
        "project",
        "path",
-       "mounted_at"
+       "mounted_at",
+       "caller",
+       "running",
+       "commands"
       ]
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]}",
-       "a Sandbox on a stopped machine: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"not_listed\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"message\":\"machine docker is stopped\"}]}",
-       "a worker did not answer: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"not_listed\":[{\"sandbox\":\"build-1\",\"reason\":\"lost\",\"message\":\"the worker of machine demo-build did not answer\"}]}",
-       "more pages: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"next_cursor\":\"dGVzdHM6YWdlbnQ\"}"
+       "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}]}",
+       "a Sandbox on a stopped machine: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"not_listed\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"message\":\"machine docker is stopped\"}]}",
+       "a worker did not answer: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"not_listed\":[{\"sandbox\":\"build-1\",\"reason\":\"lost\",\"message\":\"the worker of machine demo-build did not answer\"}]}",
+       "more pages: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"next_cursor\":\"dGVzdHM6YWdlbnQ\"}"
       ],
-      "long": "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"sandbox\":\"tests\",\"project\":\"shop/api\",\"path\":\"/workspaces/1\",\"mounted_at\":\"2026-11-18T09:02:11Z\"}],\"next_cursor\":null,\"not_listed\":[]}"
+      "long": "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"sandbox\":\"tests\",\"project\":\"shop/api\",\"path\":\"/workspaces/1\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null,\"caller\":\"claude_code_agent\"}]}],\"next_cursor\":null,\"not_listed\":[]}"
      },
      "dropped": [],
-     "new_work": "The call is new. The home's Workspace records (`workspace/<id>.json`: name, branch, path, created) cover a Sandbox on `native` and one reached directly; for every other Sandbox the machine's worker keeps them, and a new worker request must list the records of the named Sandboxes (today a worker lists Workspaces only by asking one Sandbox's daemon). One request per ready machine in the page; a machine that is not ready is not contacted. Every Workspace needs a name for its handle: the default name is new work of `workspace.mount`. `not_listed` entries are {sandbox, blocked_by | reason, message}; the long form carries both keys, one of them null.",
+     "new_work": "The call is new. The home's Workspace records (`workspace/<id>.json`: name, branch, path, created) cover a Sandbox on `native` and one reached directly; for every other Sandbox the machine's worker keeps them, and a new worker request must list the records of the named Sandboxes (today a worker lists Workspaces only by asking one Sandbox's daemon). One request per ready machine in the page; a machine that is not ready is not contacted. Every Workspace needs a name for its handle: the default name is new work of `workspace.mount`. `not_listed` entries are {sandbox, blocked_by | reason, message}; the long form carries both keys, one of them null. `running` and `commands` are null (unknown) when the Sandbox's exec records cannot be read, as in `sandbox.get`.",
      "nested": {
       "not_listed": {
        "short": {
@@ -4907,7 +4924,7 @@
        "sometimes": [
         "message",
         "message_truncated",
-        "author",
+        "caller",
         "source_branch"
        ]
       },
@@ -4915,7 +4932,7 @@
        "commit",
        "message",
        "message_truncated",
-       "author",
+       "caller",
        "source_branch",
        "branch",
        "parent",
@@ -4937,7 +4954,7 @@
        "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\"},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\"}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}",
        "main: {\"items\":[{\"commit\":\"6f0a2b9c\",\"source_branch\":\"agent\"},{\"commit\":\"32ab9e01\"}]}"
       ],
-      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"author\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"author\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
+      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"caller\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"caller\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
      },
      "dropped": [
       {
@@ -5001,14 +5018,14 @@
        "branch",
        "parent",
        "message",
-       "author"
+       "caller"
       ]
      },
      "long": [
       "branch",
       "parent",
       "message",
-      "author",
+      "caller",
       "commit",
       "second_parent",
       "base",
@@ -5030,9 +5047,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"author\":\"agent-a\"}"
+       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\"}"
       ],
-      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"author\":\"agent-a\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
+      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
      },
      "dropped": [
       {
@@ -5742,7 +5759,7 @@
       "logs.list"
      ],
      "help": "the calls made against this home, newest first",
-     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--since T] [--limit 200] [--cursor C]",
+     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--by callers] [--workspace W] [--since T] [--limit 200] [--cursor C]",
      "positionals": [],
      "options": [
       {
@@ -5769,6 +5786,16 @@
        "name": "outcome",
        "kind": "Text",
        "help": "only calls with this outcome word or refusal code"
+      },
+      {
+       "name": "by",
+       "kind": "Text",
+       "help": "only calls made by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list"
+      },
+      {
+       "name": "workspace",
+       "kind": "Text",
+       "help": "only calls that named this Workspace, by handle or 64-hex id"
       },
       {
        "name": "since",
@@ -5812,7 +5839,8 @@
        "always": [
         "call",
         "outcome",
-        "logged_at"
+        "logged_at",
+        "caller"
        ],
        "sometimes": [
         "project",
@@ -5823,21 +5851,27 @@
        "call",
        "outcome",
        "logged_at",
+       "caller",
        "project",
        "error",
        "duration_ms",
        "client",
        "argv",
        "commit",
-       "tag"
+       "tag",
+       "workspace",
+       "workspace_id",
+       "sandbox",
+       "exit_code",
+       "fast_forward"
       ]
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"project\":\"shop/api\"},{\"call\":\"workspace.commit\",\"outcome\":\"refused\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"project\":\"shop/api\",\"error\":\"Conflict\"}]}",
-       "more pages: {\"items\":[{\"call\":\"sandbox.create\",\"outcome\":\"created\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"project\":\"shop/api\"}],\"next_cursor\":\"MTc5NDc4MTM3NjU0MA\"}"
+       "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\"},{\"call\":\"workspace.commit\",\"outcome\":\"refused\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\",\"error\":\"Conflict\"}]}",
+       "more pages: {\"items\":[{\"call\":\"sandbox.create\",\"outcome\":\"created\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\"}],\"next_cursor\":\"MTc5NDc4MTM3NjU0MA\"}"
       ],
-      "long": "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"project\":\"shop/api\",\"error\":null,\"duration_ms\":41,\"client\":\"cli\",\"argv\":[\"file\",\"write\",\"shop/api\",\"agent\",\"<10 bytes>\",\"<24 bytes>\"],\"commit\":\"12d1c0ff\",\"tag\":null}],\"next_cursor\":null,\"skipped\":0}"
+      "long": "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\",\"error\":null,\"duration_ms\":41,\"client\":\"cli\",\"argv\":[\"file\",\"write\",\"shop/api\",\"agent\",\"<10 bytes>\",\"<24 bytes>\"],\"commit\":\"12d1c0ff\",\"tag\":null,\"workspace\":null,\"workspace_id\":null,\"sandbox\":null,\"exit_code\":null,\"fast_forward\":null}],\"next_cursor\":null,\"skipped\":0}"
      },
      "dropped": [
       {

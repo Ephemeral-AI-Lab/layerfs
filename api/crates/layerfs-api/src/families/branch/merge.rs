@@ -64,7 +64,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         units: args.get("units").cloned(),
         expected: text("expected"),
         message: text("message"),
-        author: text(crate::dispatch::AUTHOR),
+        caller: text(crate::dispatch::CALLER),
     };
     let (home, events) = context.parts();
     merge(home, events, &request)

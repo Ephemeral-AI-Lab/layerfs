@@ -1,5 +1,5 @@
 //! Bounded diagnostic admission projections; ordinary writer checks are unchanged.
-//! Normative schema-5 (2.0, #1104 Commit author) columns; healthy shipped-DDL fixtures detect drift.
+//! Normative schema-6 (Commit caller) columns; healthy shipped-DDL fixtures detect drift.
 const COLUMNS: &str = r#"absorbed run bytea NO
 absorbed depth bigint NO
 absorbed height bigint NO
@@ -33,7 +33,7 @@ commit lww bytea NO
 commit displaced_id bytea YES
 commit attempt bytea YES
 commit history_serial bigint NO
-commit author text YES
+commit caller text YES
 commit_lineage commit_id bytea NO
 commit_lineage run bytea NO
 commit_lineage depth bigint NO
@@ -225,8 +225,8 @@ fn projection() -> String {
         base_columns.push('\n');
     }
     // A Store `store upgrade` brought from schema 3 (#804) has `attempt`
-    // after `history_serial`, where `ADD COLUMN` appended it (and `author`
-    // after both, as every schema-5 Store has it); its recorded definition
+    // after `history_serial`, where `ADD COLUMN` appended it (and `caller`
+    // after both, as every schema-6 Store has it); its recorded definition
     // follows that real order, and both orders are admitted.
     let upgraded = |text: &str| {
         text.replace("commit attempt bytea YES\n", "").replace(

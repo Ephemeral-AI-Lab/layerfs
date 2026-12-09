@@ -192,3 +192,144 @@ fn the_worker_log_is_in_the_log_folder_of_its_root() {
         Some(&*paths::log_dir(root))
     );
 }
+
+/// The `--by` rule: a caller matches the whole entry; an entry ending in
+/// `_` is a prefix and also matches the bare name without the `_`, so
+/// `dsh_<root>_` names the root and its subagents; comma lists either way.
+#[test]
+fn the_by_filter_matches_whole_prefix_bare_and_comma_callers() {
+    let root = "dsh_0123456789abcdef0123456789abcdef";
+    let sub = "dsh_0123456789abcdef0123456789abcdef_L-B";
+    let other = "dsh_ff";
+    // whole caller
+    assert!(calls::by_matches(root, Some(root)));
+    assert!(!calls::by_matches(root, Some(sub)));
+    assert!(!calls::by_matches(root, Some(other)));
+    // a prefix ending in `_`: the root's subagents and the bare root
+    let prefix = format!("{root}_");
+    assert!(calls::by_matches(&prefix, Some(sub)));
+    assert!(calls::by_matches(&prefix, Some(root)));
+    assert!(!calls::by_matches(&prefix, Some(other)));
+    assert!(!calls::by_matches(
+        &prefix,
+        Some("dsh_0123456789abcdef0123456789abcde")
+    ));
+    // comma list, whitespace trimmed
+    assert!(calls::by_matches(&format!("nobody, {root}"), Some(root)));
+    assert!(calls::by_matches(&format!("nobody,{prefix}"), Some(sub)));
+    assert!(!calls::by_matches("nobody, anybody", Some(root)));
+    // no caller on the line matches nothing
+    assert!(!calls::by_matches(root, None));
+    // entries are validated: empty, overlong or control characters refused
+    assert!(calls::checked_by(root).is_ok());
+    assert_eq!(
+        calls::checked_by(&format!(" {root} , nobody ")).unwrap(),
+        format!("{root},nobody")
+    );
+    for bad in ["", " ", "a,,b", &"x".repeat(256), "a\nb", "a\tb"] {
+        assert!(calls::checked_by(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// `home.log` pages by `--by` and `--workspace`, the cursor carries both,
+/// a filter left off continues and one given again must be the same.
+#[test]
+fn the_call_log_pages_by_caller_and_workspace_with_their_cursor() {
+    let home = Home::new("byfilter");
+    let trace = paths::trace_dir(&home.0);
+    fs::create_dir_all(&trace).unwrap();
+    let mut written = String::new();
+    let rows = [
+        // (caller, workspace, workspace_id)
+        (
+            Some("dsh_root"),
+            Some("host:w1"),
+            Some("ab"),
+            "workspace.exec",
+        ),
+        (Some("dsh_root_task"), None, None, "file.write"),
+        (
+            Some("dsh_root"),
+            Some("host:w2"),
+            Some("cd"),
+            "workspace.exec",
+        ),
+        (None, None, None, "store.list"),
+    ];
+    for (at, (caller, workspace, wsid, call)) in rows.iter().enumerate() {
+        let (family, op) = call.split_once('.').unwrap();
+        let mut fields = vec![
+            ("v", SdkValue::Int(1)),
+            ("at", SdkValue::Int(1_000 + at as i64)),
+            ("ms", SdkValue::Int(1)),
+            ("client", SdkValue::text("cli")),
+            (
+                "argv",
+                SdkValue::List(vec![SdkValue::text(family), SdkValue::text(op)]),
+            ),
+            ("outcome", SdkValue::text("ok")),
+        ];
+        fields.extend(caller.map(|c| ("caller", SdkValue::text(c))));
+        fields.extend(workspace.map(|w| ("workspace", SdkValue::text(w))));
+        fields.extend(wsid.map(|w| ("workspace_id", SdkValue::text(w))));
+        let mut text = layerfs_home::json::print(&SdkValue::Map(
+            fields.into_iter().map(|(n, v)| (n.to_owned(), v)).collect(),
+        ));
+        text.push('\n');
+        written.push_str(&text);
+    }
+    fs::write(paths::calls_file(&home.0), &written).unwrap();
+
+    let page = |filter: calls::Filter, cursor: Option<&str>| {
+        calls::page(&home.0, &filter, cursor, None).unwrap()
+    };
+    let callers = |answer: &SdkValue| -> Vec<String> {
+        match answer.get("items") {
+            Some(SdkValue::List(items)) => items
+                .iter()
+                .map(|row| row.get_text("caller").unwrap_or("-").to_owned())
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    // newest first: task, root, root, none-row dropped by the filter
+    let by = calls::Filter {
+        by: Some("dsh_root_".to_owned()),
+        ..Default::default()
+    };
+    let answer = page(by.clone(), None);
+    assert_eq!(
+        callers(&answer),
+        vec!["dsh_root", "dsh_root_task", "dsh_root"]
+    );
+
+    // --workspace by handle and by id
+    let ws = calls::Filter {
+        workspace: Some("host:w2".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(callers(&page(ws, None)), vec!["dsh_root"]);
+    let wsid = calls::Filter {
+        workspace: Some("ab".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(callers(&page(wsid, None)), vec!["dsh_root"]);
+
+    // the cursor carries the filters: a page of one rows, continued
+    let answer = calls::page(&home.0, &by, None, Some(1)).unwrap();
+    assert_eq!(callers(&answer), vec!["dsh_root"]);
+    let cursor = answer.get_text("next_cursor").expect("a next page");
+    // the filter left off is the cursor's
+    let answer = page(calls::Filter::default(), Some(cursor));
+    assert_eq!(callers(&answer), vec!["dsh_root_task", "dsh_root"]);
+    // the same filter again is admitted
+    let answer = page(by.clone(), Some(cursor));
+    assert_eq!(callers(&answer), vec!["dsh_root_task", "dsh_root"]);
+    // a changed filter is refused
+    let changed = calls::Filter {
+        by: Some("dsh_root".to_owned()),
+        ..Default::default()
+    };
+    let refusal = calls::page(&home.0, &changed, Some(cursor), None).unwrap_err();
+    assert_eq!(refusal.code, "InvalidInput");
+}

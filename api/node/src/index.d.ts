@@ -63,7 +63,7 @@ export interface Scope {
 /** What every call's options may carry: `detail` for the long form of its
  * answer (every key, nulls included), `with` for the sections its table
  * entry lists, `log_tag`, an opaque tag (at most 128 bytes) for the
- * call's line in the home's call log, `author`, who makes the call (#1104),
+ * call's line in the home's call log, `caller`, who makes the call (#1104),
  * and `signal`, a standard `AbortSignal` to stop this call. */
 export interface CallOptions {
   detail?: boolean;
@@ -71,9 +71,9 @@ export interface CallOptions {
   log_tag?: string;
   /** Who makes the call, 1 to 255 bytes with no control character; every
    * Commit the call makes records it. Required: when left out, the
-   * process's `LAYERFS_AUTHOR` is used, and a call with neither is refused
+   * process's `LAYERFS_CALLER` is used, and a call with neither is refused
    * `InvalidInput`. */
-  author?: string;
+  caller?: string;
   /** Requests cancellation or cooperative stop for the call. */
   signal?: AbortSignal;
 }
@@ -100,12 +100,7 @@ export interface CallArg {
   repeat?: boolean;
   required?: boolean;
 }
-/**
- * One progress phase of a call (`form.phases`), in order. Where the engines
- * run different phases (`store.compact`, `store.upgrade`) the list is a sqlite
- * Store's run; a PostgreSQL `store.compact` sends `mark`, `build`, `swap`
- * (its commit point), `cleanup`.
- */
+/** One progress phase of a call (`form.phases`), in order. */
 export interface CallPhase {
   name: string;
   commit: boolean;
@@ -147,6 +142,8 @@ export interface HomeLogOptions extends CallOptions {
   client?: string;
   tag?: string;
   outcome?: string;
+  by?: string;
+  workspace?: string;
   since?: WholeNumber;
   limit?: WholeNumber;
   cursor?: string;
@@ -411,6 +408,8 @@ export interface SandboxDoctorOptions extends CallOptions {
 /** Options of `workspace.list`; an unknown option is refused. */
 export interface WorkspaceListOptions extends CallOptions {
   sandbox?: string;
+  project?: string;
+  by?: string;
   limit?: WholeNumber;
   cursor?: string;
 }

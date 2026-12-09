@@ -60,7 +60,7 @@ fn upgrade_stopped_at(
 #[test]
 fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
     for phase in ["check", "convert", "verify"] {
-        let Some(home) = sqlite_fixture_home(&format!("stop-{phase}")) else {
+        let Some(home) = sqlite_fixture_home_from(&format!("stop-{phase}"), "sqlite/v4") else {
             return;
         };
         if !built(&home, "fx") {
@@ -149,7 +149,7 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
         let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
     // at commit the request is no longer read
-    let Some(home) = sqlite_fixture_home("stop-commit") else {
+    let Some(home) = sqlite_fixture_home_from("stop-commit", "sqlite/v4") else {
         return;
     };
     let (outcome, seen) = upgrade_stopped_at(&home, "commit");
@@ -161,7 +161,7 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
         got.get("format").and_then(|f| f.get_text("status")),
         Some("current")
     );
-    matches_manifest(&home, &manifest("sqlite/v2"), false);
+    matches_manifest(&home, &manifest("sqlite/v4"), false);
     assert_settled_invariants(
         &home,
         "fx",
@@ -204,7 +204,7 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
 #[test]
 fn a_stop_settles_its_op_while_another_holder_keeps_the_store_lock() {
     use std::time::Duration;
-    let Some(home) = sqlite_fixture_home("stop-held") else {
+    let Some(home) = sqlite_fixture_home_from("stop-held", "sqlite/v4") else {
         return;
     };
     if !built(&home, "fx") {

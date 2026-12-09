@@ -24,9 +24,11 @@ const LOCK_TIMEOUT_MS: u64 = 2000;
 const CHANGED: &str = "LFU01";
 /// The SQLSTATE of a failed check before COMMIT (§7).
 const VERIFY: &str = "LFU02";
-/// `pg_get_constraintdef` of the `commit.author` CHECK step 4 -> 5 adds.
-const AUTHOR_CHECK: &str = "CHECK (((author IS NULL) OR \
-((octet_length(author) >= 1) AND (octet_length(author) <= 255))))";
+/// `pg_get_constraintdef` of the `commit.caller` CHECK after the rename:
+/// the stored expression refers to the column by number, so the server
+/// prints it with the new name.
+const CALLER_CHECK: &str = "CHECK (((caller IS NULL) OR \
+((octet_length(caller) >= 1) AND (octet_length(caller) <= 255))))";
 /// The oldest server with `sha256()` (11).
 const LEAST_SERVER: i64 = 110_000;
 
@@ -72,7 +74,7 @@ fn read(client: &mut postgres::Client, schema: &str) -> Result<Check, UpgradeErr
 fn format_of(version: i64) -> Format {
     let status = match version {
         POSTGRESQL_LATEST => FormatStatus::Current,
-        3 | 4 => FormatStatus::Outdated,
+        3..=5 => FormatStatus::Outdated,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -117,6 +119,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
             .any(|&a| checked.source_sha256 == frozen::sha256_hex(&frozen::source_v3(a)))
             .then(|| frozen::VARIANT.to_owned()),
         4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
+        5 => step::variant_5(&checked).map(|(variant, ..)| variant.to_owned()),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -131,7 +134,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
 fn refusal(checked: &Check) -> Option<UpgradeError> {
     let version = checked.meta_version;
     let text = match version {
-        3 | 4 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
+        3 | 4 | 5 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
         _ if checked.policy_version != Some(version) => format!(
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
@@ -329,10 +332,11 @@ fn message(schema: &str, key: i64, context: &Context) -> Result<String, UpgradeE
     let latest = POSTGRESQL_LATEST;
     let before_columns = literal(&match from {
         3 => frozen::columns_v3(acquisition),
-        _ => frozen::columns_v4_of(acquisition, context.upgraded),
+        4 => frozen::columns_v4_of(acquisition, context.upgraded),
+        _ => frozen::columns_v5(acquisition, context.upgraded),
     })?;
-    let after_columns = literal(&frozen::columns_v5(acquisition, context.upgraded))?;
-    let source_latest = frozen::sha256_hex(&frozen::source_v5(acquisition));
+    let after_columns = literal(&frozen::columns_v6(acquisition, context.upgraded))?;
+    let source_latest = frozen::sha256_hex(&frozen::source_v6(acquisition));
     let g = check.incarnation;
     let g_after = g + (latest - from);
     let before = "(SELECT count(*) FROM \"commit\")::text||':'||md5(\
@@ -386,8 +390,8 @@ IF NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid='commit_attempt'::reg
 AND i.indisready AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX commit_attempt ON '||quote_ident(current_schema())||'.commit USING btree (attempt) WHERE (attempt IS NOT NULL)') \
 OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_attempt_check' \
 AND convalidated AND pg_get_constraintdef(oid)='CHECK (((attempt IS NULL) OR (octet_length(attempt) = 16)))') \
-OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_author_check' \
-AND convalidated AND pg_get_constraintdef(oid)='{AUTHOR_CHECK}') \
+OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_caller_check' \
+AND convalidated AND pg_get_constraintdef(oid)='{CALLER_CHECK}') \
 {checks}THEN \
 RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-{latest} one'; END IF;\n\
 END$lfs_do$;\n\

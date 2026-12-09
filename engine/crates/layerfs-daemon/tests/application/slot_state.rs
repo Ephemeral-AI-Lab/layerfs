@@ -432,7 +432,7 @@ fn recovery_request_admits_only_the_recovery_set() {
     }));
     assert!(!recovery_request(&Request::Commit(
         layerfs_protocol::daemon::CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,
