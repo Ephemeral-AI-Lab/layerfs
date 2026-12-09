@@ -13,6 +13,29 @@ type Names = fn(home: &Path, name: &str) -> Result<Vec<String>, SdkRefusal>;
 /// An `InUse` check on machine `name` in home `home`.
 type Check = fn(home: &Path, name: &str) -> Result<(), SdkRefusal>;
 
+/// A shell script run once, as root, in a running machine's guest, never
+/// through its worker: what it does (for a refusal's message), its body
+/// and positional arguments; its stdout, or a refusal when it fails or
+/// ends with a nonzero status.
+#[cfg(feature = "machine")]
+pub type GuestScript<'a> = &'a dyn Fn(&str, &str, &[&str]) -> Result<String, SdkRefusal>;
+
+/// What became of one Sandbox a `machine.start` carried to its machine's
+/// new worker ([`MachineUsers::revive`]).
+#[cfg(feature = "machine")]
+#[derive(Debug)]
+pub enum Revived {
+    /// It runs there again; each sentence says what its start again left
+    /// undone (a daemon not reclaimed, and why).
+    Running(Vec<String>),
+    /// This home no longer records it on the machine: its record was put
+    /// back in the worker's folder, which the worker's next start sweeps as
+    /// any ended Sandbox's. The sentence says so.
+    Released(String),
+    /// It did not start again: why.
+    Refused(SdkRefusal),
+}
+
 /// What a machine call reads from and does to the Stores and Sandboxes on
 /// the machine, implemented by the crate that owns them (the Sandbox
 /// crate's `users::MACHINE`).
@@ -41,6 +64,53 @@ pub trait MachineUsers {
     fn settle_stop_unknown(&self, _home: &Path, _machine: &str) -> Result<(), SdkRefusal> {
         Ok(())
     }
+    /// `machine.start` over a worker of another build, before it stops
+    /// anything: the Workspaces mounted in the Sandboxes on machine
+    /// `machine` (`<sandbox>:<workspace>`), read from the worker's own
+    /// records through `guest` (that worker is sent nothing).
+    #[cfg(feature = "machine")]
+    fn mounted(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: GuestScript<'_>,
+    ) -> Result<Vec<String>, SdkRefusal>;
+    /// `machine.start` over a worker of another build, once nothing is
+    /// mounted and just before the old worker stops: moves aside, through
+    /// `guest`, the record of each Sandbox this home records running on
+    /// machine `machine`, so no worker's start (of any build) sweeps its
+    /// folder or run folder; answers the Sandboxes carried. All or nothing:
+    /// one that cannot be is `Failed`, every record put back.
+    #[cfg(feature = "machine")]
+    fn carry(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: GuestScript<'_>,
+    ) -> Result<Vec<String>, SdkRefusal>;
+    /// Puts back, through `guest`, the records [`Self::carry`] moved aside
+    /// for the Sandboxes `names` on machine `machine`.
+    #[cfg(feature = "machine")]
+    fn release(
+        &self,
+        home: &Path,
+        machine: &str,
+        names: &[String],
+        guest: GuestScript<'_>,
+    ) -> Result<(), SdkRefusal>;
+    /// `machine.start` once the machine's worker is this build's: starts
+    /// each of the Sandboxes `carried` again on it, in its run folder, and
+    /// records its new runtime; one this home no longer records there is
+    /// released through `guest`. Each one's outcome, in order.
+    #[cfg(feature = "machine")]
+    fn revive(
+        &self,
+        home: &Path,
+        machine: &str,
+        carried: &[String],
+        guest: GuestScript<'_>,
+        events: &mut layerfs_home::reply::events::Events<'_>,
+    ) -> Vec<(String, Revived)>;
 }
 
 /// The reads and `InUse` checks over a machine's Stores and Sandboxes.

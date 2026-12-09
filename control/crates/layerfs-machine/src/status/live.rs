@@ -11,9 +11,11 @@
 //! time is `unknown`, which is never recorded; a command it still runs
 //! then is killed with its process group and reaped by the probe's thread.
 //!
-//! The record is written only when the state word or its recorded reason
-//! changed (an `outdated` another build recorded reads as no reason, so a
-//! probe replaces it with this build's finding), and only that write moves
+//! The record is written only when the state word, its recorded reason,
+//! whether it holds this build's `outdated` or whether it holds any
+//! `outdated_by` changed (an `outdated` another build recorded reads as no
+//! reason, so a probe replaces it with this build's finding, or drops it
+//! when the worker is this build's), and only that write moves
 //! the home's generation; when the probe
 //! answered is kept beside the record (`observed.json`), which the
 //! generation does not cover. A machine a live process holds, or whose record
@@ -26,6 +28,7 @@ use crate::platform::{self as adapters, Code, Spec};
 use crate::record::adapter_spec::{self as record, refusal};
 use crate::record::machine::{MachineRecord, CREATE};
 use crate::route::{self, Endpoint, Hello};
+use crate::status::state::OUTDATED_BY;
 use crate::Related;
 use layerfs_home::disk::{self, paths};
 use layerfs_home::lock::home as lock;
@@ -246,7 +249,9 @@ fn note(home: &Path, name: &str, found: &Found, sandboxes: usize) -> Result<Mach
     let changes = |record: &MachineRecord| {
         let now = applied(record.clone(), found);
         let moved = word(&record.recorded(sandboxes)) != word(&now.recorded(sandboxes));
-        (moved || record.reason() != now.reason()).then_some(now)
+        let kept = |record: &MachineRecord| record.field(OUTDATED_BY).is_some();
+        let verdict = record.outdated_here() != now.outdated_here() || kept(record) != kept(&now);
+        (moved || verdict || record.reason() != now.reason()).then_some(now)
     };
     let record = read()?;
     if changes(&record).is_none() {

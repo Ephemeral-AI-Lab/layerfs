@@ -35,7 +35,7 @@ pub fn compact(
 ) -> Outcome {
     let store = name.as_str();
     crate::admin::maintenance::compact::compact_with(home, events, store, users.related())
-        .map_err(|refusal| with_store_fix(home, store, refusal, "compact", users))
+        .map_err(|refusal| with_store_fix(home, store, refusal, "compact"))
 }
 
 /// `store.upgrade`: brings an older-format Store to the latest format in
@@ -61,7 +61,7 @@ pub fn upgrade(
                 .message
                 .contains(layerfs_persistence::upgrade::NEWER)
         {
-            return with_store_fix(home, store, refusal, "upgrade", users);
+            return with_store_fix(home, store, refusal, "upgrade");
         }
         let kind = StoreRecord::read(home, store).ok().flatten();
         let call = match kind.and_then(|record| record.kind().ok()) {
@@ -79,15 +79,9 @@ pub fn upgrade(
 /// `refusal` of Store call `call` (`compact`, `upgrade`) on Store `store`
 /// with the fix that clears it, when it carries none (spec v19): starting a
 /// sqlite Store's machine whose worker was not reached, or replacing a
-/// worker of another build (the stop forced when Sandboxes are on the
-/// machine); the same call after a lost reply or an unresolved earlier run.
-fn with_store_fix(
-    home: &Path,
-    store: &str,
-    refusal: SdkRefusal,
-    call: &str,
-    users: &dyn StoreUsers,
-) -> SdkRefusal {
+/// worker of another build (a start, which keeps the machine's
+/// Sandboxes); the same call after a lost reply or an unresolved earlier run.
+fn with_store_fix(home: &Path, store: &str, refusal: SdkRefusal, call: &str) -> SdkRefusal {
     if refusal
         .detail
         .get(FIX)
@@ -103,9 +97,9 @@ fn with_store_fix(
     };
     let fix = match refusal.code.as_str() {
         "Unavailable" => match machine() {
+            // a start replaces a worker of another build, keeping its Sandboxes
             Some(machine) if layerfs_machine::route::is_mismatch(&refusal) => {
-                let on = users.sandboxes_on(home, &machine).map_or(0, |on| on.len());
-                Some(layerfs_machine::status::state::replace_worker(&machine, on))
+                Some(layerfs_machine::status::state::upgrade_worker(&machine))
             }
             Some(machine) => Some(format!(
                 "layerfs machine start {machine}",

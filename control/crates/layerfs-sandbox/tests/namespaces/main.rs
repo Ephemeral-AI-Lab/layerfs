@@ -6,6 +6,7 @@ mod exec_threads;
 mod image;
 mod lifecycle;
 mod protocol;
+mod revive;
 mod rootfs;
 mod rootfs_times;
 mod runtime;

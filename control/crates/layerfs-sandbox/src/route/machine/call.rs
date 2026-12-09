@@ -142,9 +142,13 @@ pub enum Call {
     /// `place` is the machine name and Sandbox generation the caller's home
     /// record minted: a worker writes them into its own record, so the
     /// mounts it places carry them (a mount there reads no home record).
+    /// `revive` starts again, in its run folder, a Sandbox the machine's
+    /// previous worker ran (`machine start` over a worker of another build,
+    /// `lifecycle::revive`); a frame carries it only when true.
     Create {
         platform: Option<String>,
         place: Option<(String, String)>,
+        revive: bool,
     },
     /// `sandbox.close(force)`; `held` names Workspaces the caller records
     /// (a Sandbox it reaches directly, #535 G4).

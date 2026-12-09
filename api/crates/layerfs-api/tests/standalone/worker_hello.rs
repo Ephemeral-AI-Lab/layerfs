@@ -137,7 +137,7 @@ fn a_worker_just_started_of_another_build_names_its_stale_bundle() {
         "protocol none",
         "/cache/layerfs/bundle/2.0.0/linux-aarch64 was sealed before this build",
         "tools/linux_bundle.py",
-        "`layerfs machine stop lima1`, then `layerfs machine start lima1`",
+        "then `layerfs machine start lima1`, which keeps its Sandboxes",
     ] {
         assert!(
             refusal.message.contains(said),

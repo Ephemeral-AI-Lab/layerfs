@@ -32,9 +32,11 @@ pub fn call(
         // the operator view of control admission and retained failures
         // (#540): a bounded read model, never a product operation
         Call::Capacity => capacity(&host),
-        Call::Create { platform, place } => {
-            crate::lifecycle::serve::create(&host, platform.as_deref(), place.as_ref())
-        }
+        Call::Create {
+            platform,
+            place,
+            revive,
+        } => crate::lifecycle::serve::create_as(&host, platform.as_deref(), place.as_ref(), revive),
         Call::Close { force, held } => {
             crate::lifecycle::serve::close(&host, force, held.as_deref().unwrap_or_default(), drain)
         }
@@ -186,8 +188,12 @@ fn every_daemon(host: &Host, call: &Call, directory: &std::path::Path) -> Outcom
             ("store".to_owned(), SdkValue::text(&store)),
             ("workspaces".to_owned(), k),
         ];
-        if host_environment && crate::record::built_ins::ended(directory, &store) {
-            // a host daemon that ended itself idle: nothing to ask
+        if (host_environment && crate::record::built_ins::ended(directory, &store))
+            || crate::lifecycle::revive::ended_with_worker(directory, &store)
+        {
+            // a host daemon that ended itself idle, or one that ended with
+            // its machine's previous worker and was not reclaimed: nothing
+            // to ask
             entry.push(("ended".to_owned(), SdkValue::Bool(true)));
             daemons.push(SdkValue::Map(entry));
             continue;

@@ -319,18 +319,16 @@ impl Worker {
 
 /// The refusal of a call whose machine's worker did not answer: the
 /// machine is stopped, or its worker ended. A worker of another build is
-/// replaced by stopping and starting its machine. Nothing was sent.
+/// replaced by a start of its machine, which keeps its Sandboxes. Nothing
+/// was sent.
 fn stopped(machine: &str, why: SdkRefusal) -> SdkRefusal {
     if route::is_mismatch(&why) {
         let message = format!(
-            "machine {machine}: {}; replace its worker with this build's: {}",
+            "machine {machine}: {}; {}, replaces its worker with this build's",
             why.message,
             route::replace_with(machine)
         );
-        let fix = format!(
-            "layerfs machine stop {machine} && layerfs machine start {machine}",
-            machine = shell_word(machine)
-        );
+        let fix = layerfs_machine::status::state::upgrade_worker(machine);
         return with_fix(SdkRefusal { message, ..why }, fix);
     }
     let refusal = refused(

@@ -317,6 +317,21 @@ impl Sandbox {
         Ok(())
     }
 
+    /// Removes its cgroup once, after a known stop, keeping its directory
+    /// and private root: a start again that failed (`lifecycle::revive`)
+    /// keeps its run folder for a later one. A group that still holds a
+    /// process is refused.
+    pub fn release(&mut self) -> Result<(), Box<WireFailure>> {
+        if self.delete_attempted || (self.init.is_some() && !self.stopped) {
+            return Err(self.invalid("namespaces cgroup release admission; known stop required"));
+        }
+        self.reap();
+        if self.init.is_some_and(LocalProcess::alive) {
+            return Err(self.invalid("namespaces Sandbox init runs again; its cgroup is kept"));
+        }
+        cgroup::remove(&self.cgroup).map_err(|error| self.io(error))
+    }
+
     /// Its init stages' output's last `lines` lines, keeping only the final
     /// `cap` bytes. Read-only and never retried.
     pub fn log_tail(&self, lines: u16, cap: usize) -> Result<Vec<u8>, Box<WireFailure>> {

@@ -62,6 +62,49 @@ impl MachineUsers for Machine {
     fn settle_stop_unknown(&self, home: &Path, machine: &str) -> Result<()> {
         crate::lifecycle::machine_stop::settle_unknown(home, machine)
     }
+
+    #[cfg(feature = "machine")]
+    fn mounted(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: layerfs_machine::GuestScript<'_>,
+    ) -> Result<Vec<String>> {
+        crate::lifecycle::carry::mounted(home, machine, guest)
+    }
+
+    #[cfg(feature = "machine")]
+    fn carry(
+        &self,
+        home: &Path,
+        machine: &str,
+        guest: layerfs_machine::GuestScript<'_>,
+    ) -> Result<Vec<String>> {
+        crate::lifecycle::carry::carry(home, machine, guest)
+    }
+
+    #[cfg(feature = "machine")]
+    fn release(
+        &self,
+        home: &Path,
+        machine: &str,
+        names: &[String],
+        guest: layerfs_machine::GuestScript<'_>,
+    ) -> Result<()> {
+        crate::lifecycle::carry::release(home, machine, names, guest)
+    }
+
+    #[cfg(feature = "machine")]
+    fn revive(
+        &self,
+        home: &Path,
+        machine: &str,
+        carried: &[String],
+        guest: layerfs_machine::GuestScript<'_>,
+        events: &mut layerfs_home::reply::events::Events<'_>,
+    ) -> Vec<(String, layerfs_machine::Revived)> {
+        crate::lifecycle::carry::revive(home, machine, carried, guest, events)
+    }
 }
 
 /// Who uses a Store or a project, and the machine reads the Store calls

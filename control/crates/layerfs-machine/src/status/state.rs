@@ -22,11 +22,16 @@
 //!
 //! `outdated` says the worker is not the one the recording build expects,
 //! so the record keeps that worker beside it (`outdated_by`, `{ protocol,
-//! bundle }`, [`crate::route::Hello::this_build`]). A read by a build that
-//! expects another worker (or of a record with no `outdated_by`, made
-//! before it was kept) does not answer it: it answers the recorded `state`,
-//! as for any other records-only read, and dials nothing. Its next live
-//! read or start finds and records its own verdict.
+//! bundle, error }`, [`crate::route::Hello::this_build`]). A read by a
+//! build that expects another worker (or of a record with no
+//! `outdated_by`, made before it was kept) does not answer it: it answers
+//! the recorded `state`, as for any other records-only read, and dials
+//! nothing. Its next live read or start finds and records its own verdict.
+//! This build records `outdated` in `outdated_by` alone, never in
+//! `reason`: a build older than `outdated_by` reads a `reason` as its own
+//! verdict, so a newer build's `outdated` showed every Sandbox blocked
+//! there and offered a forced stop (2026-12-09). A `reason: outdated` an
+//! earlier build wrote beside `outdated_by` is read as before.
 //!
 //! Built without the `machine` feature too: the caller says whether the
 //! record's platform was removed (`layerfs-sandbox`'s
@@ -67,13 +72,25 @@ pub fn start_docker() -> &'static str {
     }
 }
 
-/// The `fix` of a worker of another build (ruling R2, review fix 5): a
-/// stop and a start, the stop forced when Sandboxes are recorded on the
-/// machine (nothing can be sent through the old worker to remove them).
+/// The `fix` of a worker that runs and does not answer (`not_answering`):
+/// a stop and a start, the stop forced when Sandboxes are recorded on the
+/// machine (nothing can be sent through that worker to remove them).
 pub fn replace_worker(machine: &str, sandboxes: usize) -> String {
     let force = if sandboxes > 0 { " --force" } else { "" };
     format!(
         "layerfs machine stop {machine}{force} && layerfs machine start {machine}",
+        machine = shell_word(machine)
+    )
+}
+
+/// The `fix` of a worker of another build (`outdated`; ruling R2 replaced
+/// 2026-12-09): a start, which replaces it with this build's and starts the
+/// Sandboxes recorded on the machine again on the new one, their records,
+/// images, private roots and homes kept (`lifecycle::upgrade`). It refuses
+/// `Busy`, naming each, while a Workspace is mounted in one of them.
+pub fn upgrade_worker(machine: &str) -> String {
+    format!(
+        "layerfs machine start {machine}",
         machine = shell_word(machine)
     )
 }
@@ -98,8 +115,10 @@ pub fn settle(machine: &str, op: &Op) -> String {
 fn fix(machine: &str, reason: Reason, removed: bool, sandboxes: usize) -> Option<String> {
     match reason {
         Reason::EngineDown => Some(start_docker().to_owned()),
+        // a start replaces a worker of another build, keeping its Sandboxes
+        Reason::Outdated => Some(upgrade_worker(machine)),
         // a start does not replace a worker that runs and does not answer
-        Reason::Outdated | Reason::NotAnswering => Some(replace_worker(machine, sandboxes)),
+        Reason::NotAnswering => Some(replace_worker(machine, sandboxes)),
         Reason::Failed => Some(format!(
             "layerfs machine start {machine}",
             machine = shell_word(machine)
@@ -130,13 +149,17 @@ impl MachineRecord {
         self.text(REASON).and_then(reason_of)
     }
 
-    /// The record as broken for `reason`, with the sentence behind it;
-    /// `outdated` also keeps the worker this build expects ([`OUTDATED_BY`]).
+    /// The record as broken for `reason`, with the sentence behind it.
+    /// `outdated` goes into [`OUTDATED_BY`] alone, the worker this build
+    /// expects with the sentence (`error`), and clears `reason`: a build
+    /// that predates `outdated_by` never reads it (see the module).
     pub fn broken_as(self, reason: Reason, message: &str) -> Self {
-        let record = match reason {
-            Reason::Outdated => self.with(OUTDATED_BY, crate::route::Hello::this_build().to_sdk()),
-            _ => self.without(OUTDATED_BY),
-        };
+        if reason == Reason::Outdated {
+            let by = crate::route::Hello::this_build().to_sdk();
+            let by = layerfs_home::disk::with_field(by, "error", SdkValue::text(message));
+            return (self.without(REASON).with("error", SdkValue::Null)).with(OUTDATED_BY, by);
+        }
+        let record = self.without(OUTDATED_BY);
         let record = record.with(REASON, SdkValue::text(reason.word()));
         record.with("error", SdkValue::text(message))
     }
@@ -150,11 +173,23 @@ impl MachineRecord {
             .is_some_and(|by| crate::route::Hello::of(by) == crate::route::Hello::this_build())
     }
 
-    /// The reason the record holds that this build answers: an `outdated`
-    /// another build recorded is none ([`Self::outdated_here`]).
+    /// The reason the record holds that this build answers: `outdated`
+    /// when [`OUTDATED_BY`] is this build's verdict, with or without a
+    /// `reason` beside it; an `outdated` another build recorded is none
+    /// ([`Self::outdated_here`]).
     pub fn current_reason(&self) -> Option<Reason> {
-        self.reason()
-            .filter(|reason| *reason != Reason::Outdated || self.outdated_here())
+        match self.reason() {
+            Some(Reason::Outdated) | None => self.outdated_here().then_some(Reason::Outdated),
+            reason => reason,
+        }
+    }
+
+    /// The sentence behind this build's `outdated` verdict: the one kept in
+    /// [`OUTDATED_BY`], else (an earlier build's record) its `error`.
+    pub fn outdated_error(&self) -> Option<&str> {
+        (self.field(OUTDATED_BY))
+            .and_then(|by| by.get_text("error"))
+            .or_else(|| self.text("error"))
     }
 
     /// Whether nothing on the machine can be reached again: its record has
@@ -272,9 +307,18 @@ impl MachineRecord {
         }
         let said = self.text("error").map(str::to_owned);
         match reason {
-            Reason::Outdated if sandboxes > 0 => {
-                let said = said.unwrap_or_else(|| "its worker is from another build".to_owned());
-                Some(format!("{said}; {}", count(sandboxes)))
+            Reason::Outdated => {
+                let said = self
+                    .outdated_error()
+                    .unwrap_or("its worker is from another build");
+                Some(match sandboxes {
+                    0 => said.to_owned(),
+                    n => format!(
+                        "{said}; {}, which `layerfs machine start {}` keeps",
+                        count(n),
+                        shell_word(self.name())
+                    ),
+                })
             }
             Reason::Failed => {
                 if let Some(op) = self

@@ -28,7 +28,13 @@
 //! its own record while the machine was stopped (`sandbox remove --force`),
 //! and nothing else would reach this one. Its run folder is then no
 //! record's, and goes by the rules above. A record with no daemon, or one
-//! whose daemon may live or cannot be told, is kept.
+//! whose daemon may live or cannot be told, is kept, and so is a folder
+//! with no record: a `machine start` that replaces a worker of another
+//! build moves the record of each Sandbox it carries aside ([`CARRIED`]),
+//! so every build's start keeps that folder, and its run folder with it (its
+//! `owner` marker names a Sandbox folder with no record, as a create's
+//! does). Builds before that `machine start` (main 335e36b455 and earlier)
+//! read it the same way: this sweep is theirs, unchanged.
 //!
 //! A sweep is one attempt inside [`BOUNDS`] (20,000 directory entries or
 //! 2 s, the bounded walk the leftover listing used), and it never fails the
@@ -65,6 +71,38 @@ pub const OWNER_QUIET: Duration = Duration::from_secs(60);
 
 /// A run folder's marker naming the record folder that owns it.
 const OWNER: &str = "owner";
+
+/// Where a worker's Sandbox folder keeps its record while a `machine
+/// start` carries the Sandbox to the machine's next worker
+/// (`sandbox/<name>/carried`, the `record.json` it was, renamed): with no
+/// record the folder and its run folder are kept by every build's worker
+/// start ([`worker_start`], [`run_root`]), and the Sandbox's start again
+/// there (`lifecycle::revive`), or its remove, renames it back first.
+pub const CARRIED: &str = "carried";
+
+/// Puts back the record a `machine start` moved aside ([`CARRIED`]) in
+/// worker Sandbox folder `directory`, when the folder has none: `true`
+/// when it did. Under the folder's guard, which the caller holds.
+pub fn put_back(directory: &Path) -> std::io::Result<bool> {
+    let record = directory.join("record.json");
+    let carried = directory.join(CARRIED);
+    let file = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type().is_file())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    if file(&record)?.is_some() || file(&carried)? != Some(true) {
+        return Ok(false);
+    }
+    std::fs::rename(carried, record)?;
+    Ok(true)
+}
+
+/// Moves the record of worker Sandbox folder `directory` aside again
+/// ([`CARRIED`]), as [`put_back`] found it.
+pub fn set_aside(directory: &Path) -> std::io::Result<()> {
+    std::fs::rename(directory.join("record.json"), directory.join(CARRIED))
+}
 
 /// What one sweep is still allowed to do.
 pub struct Budget {

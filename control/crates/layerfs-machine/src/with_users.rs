@@ -55,7 +55,8 @@ pub fn get(home: &Path, name: &MachineName, live: bool, users: &dyn MachineUsers
 /// settles the intents a previous incarnation left in each Store on that
 /// machine (spec §3.1). A start that cannot confirm the old worker or record
 /// the token fails before any settle; a Store the reconcile cannot reach is
-/// left for the next start.
+/// left for the next start. A worker of another build is replaced, and the
+/// Sandboxes it carried start again on the new one ([`revive`]).
 pub fn start(
     home: &Path,
     events: &mut Events<'_>,
@@ -67,13 +68,105 @@ pub fn start(
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::start(home, name);
     }
-    let started = crate::start(home, name, users.related(), events)?;
+    let started = crate::start_with(home, name, users, events)?;
     let incarnation = record_start(home, name)?;
     // A Store the reconcile cannot reach is left for the next start.
     if let Some(incarnation) = incarnation {
         let _ = users.reconcile(home, name.as_str(), &incarnation);
     }
-    Ok(started)
+    revive(home, name, users, events, started)
+}
+
+/// The refusals of a Sandbox's start again that a later one would meet
+/// too: it is no namespaces Sandbox, its worker record is of another place
+/// or generation, or the worker holds none.
+const LASTING: [&str; 5] = [
+    "Exists",
+    "Unsupported",
+    "NoSuchSandbox",
+    "NotFound",
+    "InvalidInput",
+];
+
+/// The Sandboxes a start that replaced a worker of another build carried
+/// ([`crate::carried`]), each started again once on this build's worker
+/// (its guest reached for one to release): one that runs is dropped from
+/// the machine's record and named in the answer's `sandboxes`. One
+/// released, or refused for good ([`LASTING`]), is dropped and is a
+/// sentence of `left`, which names `sandbox remove` for the second; one
+/// that may start later stays listed, for the next start, and is a
+/// sentence of `left` too. With none carried the answer is `started` as it
+/// was.
+fn revive(
+    home: &Path,
+    name: &MachineName,
+    users: &dyn MachineUsers,
+    events: &mut Events<'_>,
+    started: SdkValue,
+) -> Outcome {
+    use crate::Revived;
+    use layerfs_home::disk::with_field;
+    use layerfs_home::reply::outcome::shell_word;
+    let carried = crate::carried(home, name.as_str())?;
+    if carried.is_empty() {
+        return Ok(started);
+    }
+    let record = crate::record::machine::MachineRecord::of(home, name.as_str())?;
+    let spec = crate::record::adapter_spec::spec(home, &record)?;
+    let guest = |what: &str, body: &str, args: &[&str]| {
+        let what = format!("{what} in machine {}'s guest", name.as_str());
+        crate::platform::dispatch::guest_script(&spec, &what, body, args)
+            .map_err(crate::record::adapter_spec::refusal)
+    };
+    let outcomes = users.revive(home, name.as_str(), &carried, &guest, events);
+    let machine = name.as_str();
+    let (mut running, mut done, mut left) = (Vec::new(), Vec::new(), Vec::new());
+    for (sandbox, revived) in outcomes {
+        let remove = format!("layerfs sandbox remove {}", shell_word(&sandbox));
+        match revived {
+            Revived::Running(undone) => {
+                let undone = undone.into_iter();
+                left.extend(
+                    undone.map(|why| format!("Sandbox {sandbox} started again, but {why}")),
+                );
+                running.push(sandbox.clone());
+                done.push(sandbox);
+            }
+            Revived::Released(why) => {
+                left.push(why);
+                done.push(sandbox);
+            }
+            Revived::Refused(why) if LASTING.contains(&why.code.as_str()) => {
+                left.push(format!(
+                    "Sandbox {sandbox} did not start again on machine {machine}'s worker, and will \
+                     not ({}: {}); its run folder stays there with its root's writable layer and \
+                     home, and `{remove}` removes them",
+                    why.code, why.message
+                ));
+                done.push(sandbox);
+            }
+            Revived::Refused(why) => left.push(format!(
+                "Sandbox {sandbox} did not start again on machine {machine}'s worker ({}: {}); \
+                 `layerfs machine start {}` tries it again, and when it fails the same way \
+                 `{remove}` removes it and its run folder",
+                why.code,
+                why.message,
+                shell_word(machine)
+            )),
+        }
+    }
+    crate::lifecycle::upgrade::uncarry(home, machine, &done)?;
+    let mut answer = match started.get_bool("unchanged") && !running.is_empty() {
+        true => crate::done(name, Some("started")),
+        false => started,
+    };
+    let running = running.into_iter().map(SdkValue::Text).collect();
+    answer = with_field(answer, "sandboxes", SdkValue::List(running));
+    if !left.is_empty() {
+        let left = left.into_iter().map(SdkValue::Text).collect();
+        answer = with_field(answer, "left", SdkValue::List(left));
+    }
+    Ok(answer)
 }
 
 /// The ordered incarnation of the start that just happened: the kernel boot

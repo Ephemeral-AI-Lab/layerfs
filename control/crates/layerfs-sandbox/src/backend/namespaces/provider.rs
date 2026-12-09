@@ -63,6 +63,28 @@ impl NamespaceProvider {
         request: LaunchRequest,
         binds: Vec<Bind>,
     ) -> Result<Sandbox, Box<LaunchFailure>> {
+        self.launched(request, binds, false)
+    }
+
+    /// [`Self::launch_with_binds`] of an environment that ended with its
+    /// machine's worker, started again in the directory it had, its root's
+    /// writable layer and home kept (`create`'s revive). A failed start
+    /// keeps the acknowledged owner, for its caller to stop, never delete.
+    pub fn relaunch_with_binds(
+        &self,
+        request: LaunchRequest,
+        binds: Vec<Bind>,
+    ) -> Result<Sandbox, Box<LaunchFailure>> {
+        self.launched(request, binds, true)
+    }
+
+    /// One start of an environment, a revive or not.
+    fn launched(
+        &self,
+        request: LaunchRequest,
+        binds: Vec<Bind>,
+        revive: bool,
+    ) -> Result<Sandbox, Box<LaunchFailure>> {
         let fail = refused;
         let ProviderLaunchOptions::Namespaces {
             command_identity,
@@ -88,6 +110,7 @@ impl NamespaceProvider {
             runtime: runtime(&request.daemon_executable),
             closed_ports,
             image_environment,
+            revive,
         };
         create::create(&self.local, &helper, &request, &options).map_err(|failure| {
             let CreateFailure {

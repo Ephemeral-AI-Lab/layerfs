@@ -257,6 +257,20 @@ pub fn start(
 /// The only call that starts a Sandbox. Failures are `Failed` or `Unknown`,
 /// never retried.
 pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>) -> Outcome {
+    create_as(host, named, place, false)
+}
+
+/// [`create`], or with `revive` the start again of a Sandbox its machine's
+/// previous worker ran (`lifecycle::revive`): only one recorded started
+/// here, at the caller's `place`, which starts again in its run folder
+/// unless its environment still runs (then answered `existing`); with
+/// none recorded it is `NoSuchSandbox`, and nothing new is started.
+pub fn create_as(
+    host: &Host,
+    named: Option<&str>,
+    place: Option<&(String, String)>,
+    revive: bool,
+) -> Outcome {
     // the platform is checked against the deployment before any effect (#529)
     let deploy = host
         .deploy()
@@ -267,67 +281,94 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
     let id = host.sandbox()?;
     enum CreatedEnv {
         Existing(Box<Started>),
-        Fresh(Arc<Sandbox>),
+        Fresh(Arc<Sandbox>, Vec<String>),
     }
     let made = (|| -> Result<CreatedEnv, SdkRefusal> {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        // a record of the retired docker backend is forgotten, as `sandbox
-        // remove` forgets it, so its name is free again (D-8): nothing it
-        // named runs
-        if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
-            let daemon = outdated
-                .layout_3_daemon()
-                .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
-            if !(outdated.retired() || daemon.retired()) {
-                return Err(crate::record::reopen::layout_3(id));
+        // a carried Sandbox's record, moved aside so no worker start sweeps
+        // it, comes back for its start again, and goes aside again when it
+        // does not start, its run folder kept for a later one
+        let restored = revive && crate::record::sweep::put_back(&directory).map_err(failed)?;
+        let made = (|| -> Result<CreatedEnv, SdkRefusal> {
+            // a record of the retired docker backend is forgotten, as `sandbox
+            // remove` forgets it, so its name is free again (D-8): nothing it
+            // named runs
+            if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
+                let daemon = outdated
+                    .layout_3_daemon()
+                    .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+                if !(outdated.retired() || daemon.retired()) {
+                    return Err(crate::record::reopen::layout_3(id));
+                }
+                discard(&directory, &daemon)?;
             }
-            discard(&directory, &daemon)?;
-        }
-        if let Some(environment) = crate::record::discovery::started(&directory)? {
-            let recorded = SandboxRecord::read_in(&directory, id)?;
-            let same_place = place.as_ref().is_some_and(|(machine, generation)| {
-                recorded.as_ref().is_some_and(|record| {
-                    record.machine() == machine && record.generation() == Some(generation.as_str())
-                })
-            });
-            if same_place {
-                let name = environment
-                    .name()
-                    .map(str::to_owned)
-                    .unwrap_or(sandbox_name(host.deploy(), id)?);
-                return Ok(CreatedEnv::Existing(Box::new(Started {
-                    sandbox: Some(id.to_owned()),
-                    name: Some(name),
-                    image: environment.image().map(str::to_owned),
-                    platform: environment.platform().map(str::to_owned),
-                    runtime: environment.runtime().map(str::to_owned),
-                    route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
-                    runtime_id: recorded
-                        .as_ref()
-                        .and_then(|r| r.runtime_id().map(str::to_owned))
-                        .or_else(|| environment.container().map(str::to_owned)),
-                    network: environment.network().map(str::to_owned),
-                    control: None,
-                    existing: true,
-                })));
+            if let Some(environment) = crate::record::discovery::started(&directory)? {
+                let recorded = SandboxRecord::read_in(&directory, id)?;
+                let same_place = place.as_ref().is_some_and(|(machine, generation)| {
+                    recorded.as_ref().is_some_and(|record| {
+                        record.machine() == machine
+                            && record.generation() == Some(generation.as_str())
+                    })
+                });
+                if same_place && revive {
+                    let started = (host, platform.as_str(), place);
+                    let revived =
+                        crate::lifecycle::revive::revive(started, &directory, &environment)?;
+                    if let Some((runtime, left)) = revived {
+                        return Ok(CreatedEnv::Fresh(runtime, left));
+                    }
+                }
+                if same_place {
+                    let name = environment
+                        .name()
+                        .map(str::to_owned)
+                        .unwrap_or(sandbox_name(host.deploy(), id)?);
+                    return Ok(CreatedEnv::Existing(Box::new(Started {
+                        sandbox: Some(id.to_owned()),
+                        name: Some(name),
+                        image: environment.image().map(str::to_owned),
+                        platform: environment.platform().map(str::to_owned),
+                        runtime: environment.runtime().map(str::to_owned),
+                        route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
+                        runtime_id: recorded
+                            .as_ref()
+                            .and_then(|r| r.runtime_id().map(str::to_owned))
+                            .or_else(|| environment.container().map(str::to_owned)),
+                        network: environment.network().map(str::to_owned),
+                        control: None,
+                        existing: true,
+                    })));
+                }
+                return Err(refused(
+                    "Exists",
+                    format!(
+                        "a Sandbox is recorded at {} on this machine; `sandbox.remove` removes it",
+                        directory.display()
+                    ),
+                ));
             }
-            return Err(refused(
-                "Exists",
-                format!(
-                    "a Sandbox is recorded at {} on this machine; `sandbox.remove` removes it",
-                    directory.display()
-                ),
-            ));
+            if revive {
+                return Err(refused(
+                    "NoSuchSandbox",
+                    format!("no Sandbox {id} is recorded on this machine to start again"),
+                ));
+            }
+            start((host, &platform, place), &directory)
+                .map(|runtime| CreatedEnv::Fresh(runtime, Vec::new()))
+        })();
+        if restored && made.is_err() {
+            let _ = crate::record::sweep::set_aside(&directory);
         }
-        start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
+        made
     })();
-    let runtime = match made {
+    let (runtime, left) = match made {
         Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
-        Ok(CreatedEnv::Fresh(runtime)) => runtime,
+        Ok(CreatedEnv::Fresh(runtime, left)) => (runtime, left),
         Err(refusal) => {
             // a worker's folder held only this call's turn; on `native` the
             // folder keeps the caller's record, which the caller removes
-            if refusal.code == "Failed" || refusal.code == "InvalidInput" {
+            let nothing = revive && refusal.code == "NoSuchSandbox";
+            if refusal.code == "Failed" || refusal.code == "InvalidInput" || nothing {
                 let _ = std::fs::remove_file(
                     directory.join(layerfs_store::data::project::record::discovery::TURN),
                 );
@@ -348,7 +389,15 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
         control: None,
         existing: false,
     };
-    Ok(started.encode())
+    // what a start again left undone (`lifecycle::revive`)
+    Ok(match left.is_empty() {
+        true => started.encode(),
+        false => layerfs_home::disk::with_field(
+            started.encode(),
+            "left",
+            SdkValue::List(left.into_iter().map(SdkValue::Text).collect()),
+        ),
+    })
 }
 
 /// The forced unmount a close runs on each Workspace its Sandbox still
@@ -395,6 +444,13 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             true => forget(&id, &directory, &daemon),
             false => forget_unread(&id, &directory, &daemon, "records layout 3"),
         };
+    }
+    // a Sandbox a `machine start` carried here and the home removed before
+    // it started again: its record, moved aside, comes back, so it is
+    // reclaimed below as any ended one is
+    if directory.join(crate::record::sweep::CARRIED).exists() {
+        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+        crate::record::sweep::put_back(&directory).map_err(failed)?;
     }
     let Some(recorded) = crate::record::discovery::started(&directory)? else {
         return Err(refused(

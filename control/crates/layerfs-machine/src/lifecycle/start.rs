@@ -3,10 +3,11 @@
 //! stopped machine and its worker and waits until it is ready; a running
 //! one answers at once, as does built-in `native`. A call that had nothing
 //! to do answers `unchanged: true` and records nothing (call surface 2.0);
-//! one that works records its `op` and reports its phases. `machine.stop`
-//! is `stop.rs`.
+//! one that works records its `op` and reports its phases. Over a worker
+//! of another build it replaces that worker, keeping the machine's
+//! Sandboxes (`upgrade.rs`). `machine.stop` is `stop.rs`.
 use super::boot::bring_up;
-use crate::Related;
+use crate::{MachineUsers, Related};
 use layerfs_home::names::MachineName;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::Outcome;
@@ -26,13 +27,29 @@ pub fn done(name: &str, changed: Option<&str>) -> SdkValue {
 
 /// `machine.start(machine)`: the machine's worker answers its secret
 /// (`unchanged: true`), or the machine and its worker are started (under
-/// its `start.lock`) and waited for. A readiness wait, not a retry.
+/// its `start.lock`) and waited for. A readiness wait, not a retry. A
+/// worker of another build is refused, naming the start that replaces it
+/// ([`start_with`]).
 pub fn start(
     home: &Path,
     name: &MachineName,
     related: Related,
     events: &mut Events<'_>,
 ) -> Outcome {
-    let started = bring_up(home, name, related, events)?;
-    Ok(done(name, started.then_some("started")))
+    let started = bring_up(home, name, related, None, events)?;
+    Ok(done(name, started))
+}
+
+/// [`start`] with the machine's users, as the call runs it: a worker of
+/// another build is replaced with this build's (`outcome: "upgraded"`),
+/// or refused `Busy` while a Workspace is mounted in one of the machine's
+/// Sandboxes (`upgrade.rs`).
+pub fn start_with(
+    home: &Path,
+    name: &MachineName,
+    users: &dyn MachineUsers,
+    events: &mut Events<'_>,
+) -> Outcome {
+    let started = bring_up(home, name, users.related(), Some(users), events)?;
+    Ok(done(name, started))
 }

@@ -75,11 +75,18 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
     let mut fields = Vec::new();
     let mut said = false;
     match call {
-        Call::Create { platform, place } => {
+        Call::Create {
+            platform,
+            place,
+            revive,
+        } => {
             fields.extend(platform.as_deref().map(|p| ("platform", text(p))));
             if let Some((machine, generation)) = place {
                 fields.push(("place_machine", text(machine)));
                 fields.push(("generation", text(generation)));
+            }
+            if *revive {
+                fields.push(("revive", SdkValue::Bool(true)));
             }
         }
         Call::Close { force, held } => {
@@ -307,6 +314,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
         Op::SandboxCreate => Call::Create {
             platform: text("platform"),
             place: text("place_machine").zip(text("generation")),
+            revive: more.get_bool("revive"),
         },
         Op::SandboxClose => Call::Close {
             force: more.get_bool("force"),

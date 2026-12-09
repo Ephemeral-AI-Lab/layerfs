@@ -1,8 +1,9 @@
 //! The worker's answer to the caller's secret (#536 §9 `worker.hello`):
 //! `{ ready: true, protocol, bundle }`, the protocol it speaks and the hash
 //! of the sealed bundle it runs from. The caller compares both with its own
-//! before it sends anything: a worker of another build is refused, and its
-//! machine is stopped and started again to run this build's worker.
+//! before it sends anything: a worker of another build is refused, and a
+//! `machine start` replaces it with this build's, keeping the machine's
+//! Sandboxes (`lifecycle::upgrade`).
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -146,10 +147,14 @@ pub fn is_mismatch(refusal: &SdkRefusal) -> bool {
     refusal.detail.get("expected").is_some() && refusal.detail.get("worker").is_some()
 }
 
-/// The calls that replace machine `machine`'s worker with this build's:
-/// a start installs the bundle this build deploys (#535 D11: by hand).
+/// The call that replaces machine `machine`'s worker with this build's: a
+/// start installs the bundle this build deploys (#535 D11: by hand) and
+/// starts the machine's Sandboxes again on the new worker.
 pub fn replace_with(machine: &str) -> String {
-    format!("`layerfs machine stop {machine}`, then `layerfs machine start {machine}`")
+    format!(
+        "`layerfs machine start {}`, which keeps its Sandboxes",
+        layerfs_home::reply::outcome::shell_word(machine)
+    )
 }
 
 /// The hash `bundle.json` in `dir` names, if there is one.

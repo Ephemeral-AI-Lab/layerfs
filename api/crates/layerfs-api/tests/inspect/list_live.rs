@@ -312,10 +312,11 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     );
     let got = call(&home, "machine.get", &[("machine", "old")], true);
     assert_eq!(got.get_text("reason"), Some("outdated"), "{got:?}");
-    assert_eq!(
-        got.get_text("fix"),
-        Some("layerfs machine stop old && layerfs machine start old")
-    );
+    // a start replaces it, keeping its Sandboxes (2026-12-09)
+    assert_eq!(got.get_text("fix"), Some("layerfs machine start old"));
+    // kept in `outdated_by` alone: a build older than that field would
+    // read a `reason` as its own verdict
+    assert_eq!(record(&home, "old").get("reason"), None);
     let worker = got.get("live").unwrap().get("worker").unwrap();
     assert_eq!(worker.get("protocol"), Some(&SdkValue::Null), "{worker:?}");
     assert_eq!(deny.join().unwrap(), None);
@@ -344,14 +345,20 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     let old = endpoint(&home, "old", Meet::Old);
     let got = call(&home, "machine.get", &[("machine", "old")], true);
     assert_eq!(got.get_text("reason"), Some("outdated"), "{got:?}");
+    // the same worker this build expects; its sentence names the port the
+    // stand-in answered on
+    let expects = |by: Option<&SdkValue>| {
+        let by = by.cloned().unwrap_or(SdkValue::Null);
+        (by.get("protocol").cloned(), by.get("bundle").cloned())
+    };
     assert_eq!(
-        record(&home, "old").get("outdated_by"),
-        ours.map(|(_, v)| v).as_ref()
+        expects(record(&home, "old").get("outdated_by")),
+        expects(ours.map(|(_, v)| v).as_ref())
     );
     assert_eq!(old.join().unwrap(), Some(false));
     // a foreign `outdated` reads as ready, as a live read finds this
-    // build's worker: the word does not change, but the recorded reason
-    // does, so the live read rewrites the record without it
+    // build's worker: the word does not change, but the record holds a
+    // verdict it no longer should, so the live read rewrites it without
     let SdkValue::Map(mut fields) = record(&home, "old") else {
         panic!("the record is no map");
     };
