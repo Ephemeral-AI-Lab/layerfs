@@ -10,8 +10,8 @@
 //! chooses another build. One internal setting, `LAYERFS_BUILD=<folder>`,
 //! names a build folder of the same layout for a process that is no
 //! LayerFS CLI: an in-process embedder such as dsh's Node SDK, whose
-//! executable is node, sets it to the folder its config names.
-//! `LAYERFS_BUNDLE`, a test hook, names a bundle folder alone.
+//! executable is node, sets it to the folder its config names. Tests
+//! name their build folders the same way.
 #[cfg(feature = "machine")]
 use crate::platform::Bundle;
 use layerfs_home::reply::outcome::refused;
@@ -23,10 +23,6 @@ pub const IMAGE_ARCHIVE: &str = "sandbox-image.tar";
 
 /// The daemon's file name in a build's `bin/` and in a bundle.
 pub const DAEMON: &str = "layerfs-daemon";
-
-/// The internal test hook that names a bundle folder instead of the one
-/// beside the CLI.
-pub const TEST_HOOK: &str = "LAYERFS_BUNDLE";
 
 /// The internal setting that names the build folder (`bin/layerfs-daemon`,
 /// `bundle/linux-<arch>/`) of a process that is no LayerFS CLI.
@@ -42,24 +38,19 @@ pub const FROM_BUILD: &str = "env:LAYERFS_BUILD";
 /// Where [`bundle_place`] found the bundle: beside the running CLI, in the
 /// build folder it runs from.
 pub const FROM_CLI: &str = "runtime";
-/// Where [`bundle_place`] found the bundle: the test hook.
-pub const FROM_TEST_HOOK: &str = "env:LAYERFS_BUNDLE";
 
 /// The sealed Linux bundle's folder ([`bundle_place`]).
 pub fn bundle_dir() -> Result<PathBuf, SdkRefusal> {
     bundle_place().map(|(dir, _)| dir)
 }
 
-/// The sealed Linux bundle's folder and where it was found: the folder
-/// `LAYERFS_BUNDLE` names ([`FROM_TEST_HOOK`]), else `bundle/linux-<arch>/`
-/// of the build folder `LAYERFS_BUILD` names ([`FROM_BUILD`]), else the
+/// The sealed Linux bundle's folder and where it was found:
+/// `bundle/linux-<arch>/` of the build folder `LAYERFS_BUILD` names
+/// ([`FROM_BUILD`]), else the
 /// one beside this CLI ([`bundle_beside`], [`FROM_CLI`]), whether or not it
 /// is there. Refused `Unavailable` when this process's executable is not
 /// known. No home chooses it: a build's parts sit beside its CLI.
 pub fn bundle_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
-    if let Some(dir) = hook(TEST_HOOK) {
-        return Ok((dir, FROM_TEST_HOOK));
-    }
     if let Some(build) = hook(BUILD) {
         return Ok((build.join("bundle").join(folder()), FROM_BUILD));
     }
@@ -166,7 +157,6 @@ fn build_commit() -> Option<&'static str> {
 #[cfg(feature = "machine")]
 fn how_placed(source: &str) -> &'static str {
     match source {
-        FROM_TEST_HOOK => "`python3 tools/linux_bundle.py seal --dest <build folder>` seals one into its `bundle/linux-<arch>/`",
         FROM_BUILD => "the build folder `LAYERFS_BUILD` names holds it as `bundle/linux-<arch>/` (`python3 tools/linux_bundle.py seal --dest <that folder>` seals one there)",
         _ => "a build folder holds it as `bundle/linux-<arch>/` beside its `bin/` (a release does; `python3 tools/linux_bundle.py seal --dest <build folder>` seals one there)",
     }

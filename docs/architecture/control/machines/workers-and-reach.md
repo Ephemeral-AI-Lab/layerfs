@@ -67,11 +67,11 @@ from nowhere else: no cache folder, no record and no call chooses them
 | The Linux bundle (`bundle_place`, source `runtime`) | `<dir of the program, links resolved>/../bundle/linux-<arch>/`; a folder with a `bin/` and a `bundle/` anywhere is a build folder, `<home>/runtime/<id>/` included | `Unsupported`: "no sealed Linux bundle at <dir> (bundle.json with its hash)", naming how a build puts it there (`python3 tools/linux_bundle.py` seals one); detail `missing bundle:<dir>`. A bundle of another commit is `Unavailable`: put this build's bundle there, or run the `layerfs` of the build it was sealed from |
 | The host daemon (`host_daemon_place`, source `default`) | macOS: `layerfs-daemon` beside the program; Linux: the bundle's | a Sandbox call is refused `Unavailable`, naming the path and that the host daemon is the one of the build the CLI sits in; `home doctor` warns `machine.daemon` |
 
-`LAYERFS_BUNDLE` (source `env:LAYERFS_BUNDLE`) and `LAYERFS_DAEMON` (source
-`env:LAYERFS_DAEMON`) name another bundle folder or daemon. They are
-internal hooks for tests and for programs that run LayerFS in their own
-process (the Node SDK runs as `node`, which has no build beside it); they
-are never refused, and a missing one is named as the hook's. A `daemon` an
+`LAYERFS_BUILD` (source `env:LAYERFS_BUILD`) names another build folder
+of the same layout, for the bundle and the host daemon alike. It is an
+internal setting for tests and for programs that run LayerFS in their own
+process (the Node SDK runs as `node`, which has no build beside it); it is
+never refused, and a missing part is named as that folder's. A `daemon` an
 older home's machine record holds (written by the retired
 `machine update --daemon`) is ignored, and `machine update --daemon` is an
 unknown option.

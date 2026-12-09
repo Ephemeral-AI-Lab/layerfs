@@ -130,8 +130,10 @@ esac
     let docker = root.join("bin/docker");
     fs::write(&docker, script).unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         fs::write(bundle.join(name), b"").unwrap();
     }
@@ -146,13 +148,13 @@ esac
         "DOCKER_HOST",
         "DOCKER_CONTEXT",
         "DOCKER_CONFIG",
-        "LAYERFS_BUNDLE",
+        "LAYERFS_BUILD",
         "LAYERFS_TOOL_FALLBACKS",
     ]
     .into_iter()
     .map(|name| (name, std::env::var_os(name)))
     .collect();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var(
         "PATH",

@@ -255,9 +255,15 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   start command: "machine <m> is not running; start it with `layerfs
   machine start <m>`". It dials the worker `worker.json` records once, with
   no ping first (#535 R1); when that dial sent nothing (the connection, the
-  secret or its answer failed), the call is refused the same way ("machine
-  <m>'s worker did not answer (…); start it with `layerfs machine start
-  <m>`") and nothing is started or resent. A call whose answer is lost
+  secret or its answer failed), the call is refused `Unavailable` and
+  nothing is started or resent. A machine its record says is stopped keeps
+  the start command as its `fix` ("machine <m> is stopped (…); start it
+  with `layerfs machine start <m>`"); any other gets no runnable `fix`
+  (review F5), since a start replaces the worker and closes every Sandbox
+  on the machine: the message says so ("machine <m>'s worker did not answer (…);
+  if <m> is stopped, `layerfs machine start <m>` starts it; if it runs,
+  `layerfs machine start <m>` with the CLI you mean to use replaces the
+  worker and closes <m>'s Sandboxes"). A call whose answer is lost
   after it was sent is `Unknown`; it is not resent.
 - The calls that need the machine's worker: Store calls on a sqlite Store
   there, `project delete`, `sandbox create`, the Workspace calls that change

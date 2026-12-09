@@ -90,7 +90,10 @@ fn serve(
                         overlay_sqlite: Some("fixture-sqlite".into()),
                         store_sqlite: Some("fixture-sqlite".into()),
                         store_session: StoreSession::Quarantined,
-                        build: None,
+                        build: layerfs_protocol::daemon::DaemonBuild {
+                            stamp: "unknown".to_owned(),
+                            sha256: [0; 32],
+                        },
                     }),
                     Request::EndSession => Reply::SessionEnded,
                     Request::Sdk(_) => {

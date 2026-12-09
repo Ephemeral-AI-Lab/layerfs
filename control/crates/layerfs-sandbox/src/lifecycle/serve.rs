@@ -784,6 +784,9 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
     let unretired = retired(host, id);
     crate::lifecycle::create::unmounted(&directory)?;
     crate::lifecycle::registry::forget(&directory)?;
+    // a runtime gone without its Delete left its run folder and private
+    // root: they go with it, so its name can be created again
+    crate::record::sweep::close_run(&host.home, &directory, &value);
     std::fs::remove_dir_all(&directory).map_err(failed)?;
     layerfs_home::record::generation::moved_above(&directory);
     Ok(SdkValue::map([
@@ -791,6 +794,24 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
         ("id", SdkValue::text(id)),
         ("left", SdkValue::List(unretired.into_iter().collect())),
     ]))
+}
+
+/// `Busy`: Sandbox `id`'s daemon of Store `store` (its recorded pid `pid`)
+/// is to be closed, but its process could not be read (`refusal`), so it
+/// may still run: nothing is cleared, ended or deleted (review F2). No
+/// `fix`: a fix never closes Workspaces.
+fn unreadable_daemon(id: &str, store: &str, pid: Option<i64>, refusal: &SdkRefusal) -> SdkRefusal {
+    let named = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
+    let mut busy = refused(
+        "Busy",
+        format!(
+            "Sandbox {id}'s daemon of Store {store}{named} was not closed: its process could not \
+             be read ({}), so it may still run; nothing was cleared, ended or deleted",
+            refusal.message
+        ),
+    );
+    busy.detail = layerfs_home::disk::with_field(busy.detail, "daemon", SdkValue::Bool(true));
+    busy
 }
 
 /// Clears `points`, a dead daemon's Workspace mounts, inside the running
@@ -828,10 +849,35 @@ pub(crate) fn clear_inside(
 /// (`route::place`). Its Store's mount intents are not ended here: nothing
 /// proves its mounts dead to the Store. A Workspace record this build
 /// cannot read is left as it is; a daemon record this build cannot read
-/// ends no process and deletes no folder, and only it goes.
+/// ends no process and deletes no folder, and only it goes. Its process is
+/// looked at first, before anything is touched (review F2): a recorded pid
+/// that now names another process means the daemon is gone (never
+/// signalled, its folder deleted); a process that cannot be read at all
+/// may still be the daemon, so the close is refused `Busy`, naming it,
+/// and nothing is cleared, ended or deleted.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
+    // a daemon record this build cannot read (an earlier build's) names
+    // no process to end and no folder to delete: both are left as they are,
+    // and only its records go below, so a daemon of this build replaces it
+    let value = crate::record::discovery::daemon_record(&directory, store)
+        .ok()
+        .flatten();
+    let recorded = value.and_then(|value| {
+        let recorded = crate::record::reopen::recorded_daemon(host, id, &value).ok()?;
+        Some((value, recorded))
+    });
+    let found = match recorded {
+        None => None,
+        Some((value, recorded)) => {
+            let pid = value.pid();
+            match recorded.for_close() {
+                Ok(live) => Some((value, live)),
+                Err(refusal) => return Err(unreadable_daemon(id, store, pid, &refusal)),
+            }
+        }
+    };
     let (records, points): (Vec<_>, Vec<_>) = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
@@ -861,27 +907,15 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
-    // a daemon record this build cannot read (an earlier build's) names
-    // no process to end and no folder to delete: both are left as they are,
-    // and only its records go below, so a daemon of this build replaces it
-    let value = crate::record::discovery::daemon_record(&directory, store)
-        .ok()
-        .flatten();
-    let recorded = value.and_then(|value| {
-        let recorded = crate::record::reopen::recorded_daemon(host, id, &value).ok()?;
-        Some((value, recorded))
-    });
-    if let Some((value, recorded)) = recorded {
-        // its exact process, when it still runs, is ended; a pid that now
-        // names another process refuses `for_stop` and is never signalled
-        let mut owner = match recorded.for_stop() {
-            Ok(Some(mut live)) => {
+    if let Some((value, live)) = found {
+        // its exact process, when it still runs, is ended; one gone, or a
+        // pid that now names another process, is never signalled
+        let mut owner = match live {
+            Some(mut live) => {
                 live.stop(STOP_S).map_err(refusal::wire)?;
                 live
             }
-            Ok(None) | Err(_) => {
-                crate::record::reopen::recorded_daemon(host, id, &value)?.stopped()
-            }
+            None => crate::record::reopen::recorded_daemon(host, id, &value)?.stopped(),
         };
         owner.delete().map_err(refusal::wire)?;
     }

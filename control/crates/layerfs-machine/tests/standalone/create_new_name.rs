@@ -79,8 +79,10 @@ exit 0
     let limactl = root.join("bin/limactl");
     fs::write(&limactl, script).unwrap();
     fs::set_permissions(&limactl, fs::Permissions::from_mode(0o755)).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         fs::write(bundle.join(name), b"").unwrap();
     }
@@ -89,7 +91,7 @@ exit 0
         r#"{"hash":"abcd","protocol":3}"#,
     )
     .unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let path = std::env::var_os("PATH").unwrap();
     std::env::set_var(
         "PATH",
@@ -271,6 +273,6 @@ exit 0
     assert!(paths::machine_record(&h, "dev").exists());
 
     std::env::set_var("PATH", path);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     fs::remove_dir_all(root).unwrap();
 }

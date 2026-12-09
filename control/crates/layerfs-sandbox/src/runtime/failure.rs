@@ -61,6 +61,8 @@ pub struct WireFailure {
 pub const OUTCOME_UNKNOWN: &str = "the request was sent; its outcome is not known";
 /// The cause [`WireFailure::container_stopped`] reports.
 pub(crate) const STOPPED: &str = "exact stopped container observation";
+/// The cause [`WireFailure::identity_changed`] reports.
+pub(crate) const IDENTITY_CHANGED: &str = "saved local daemon identity changed; mounts retained";
 impl WireFailure {
     /// A non-HTTP cause before an attempt, with no invented transport facts.
     pub fn local(cause: RuntimeError) -> Box<Self> {
@@ -83,6 +85,12 @@ impl WireFailure {
         self.requested_container.is_some()
             && self.observed_container == self.requested_container
             && matches!(self.cause, RuntimeError::Protocol(STOPPED))
+    }
+    /// A recorded local daemon's pid now names another process (another
+    /// start time or boot): the recorded process is gone, and the one under
+    /// its id is never signalled.
+    pub fn identity_changed(&self) -> bool {
+        matches!(self.cause, RuntimeError::Protocol(IDENTITY_CHANGED))
     }
     /// The request was sent and nothing observed settles what it did: its
     /// outcome is not known. A stopped daemon observed exactly is settled.

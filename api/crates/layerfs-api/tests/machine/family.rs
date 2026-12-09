@@ -48,7 +48,7 @@ fn machines_over_records() {
     // only the stand-ins: no fallback folder after PATH
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var("HOME", &empty);
-    std::env::set_var("LAYERFS_BUNDLE", empty.join("missing"));
+    std::env::set_var("LAYERFS_BUILD", empty.join("missing"));
     let home = tempdir("home");
 
     let list = call(&home, "machine.list", &[]).unwrap();

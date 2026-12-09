@@ -256,7 +256,7 @@ The tree's shape (written from the contract, not run):
   and the host machine's daemon this build would use (`matches` is null when either
   side cannot tell); the bundle's `source` is `runtime` (the build's own,
   `bundle/linux-<arch>/` beside the `bin/` the `layerfs` sits in) or
-  `env:LAYERFS_BUNDLE` (an internal hook); there is no cache place. It reads `layerfs.json`, the
+  `env:LAYERFS_BUILD` (the build folder an internal setting names); there is no cache place. It reads `layerfs.json`, the
   folder's mode, `bundle.json`, the host machine's record and the daemon
   file, and changes nothing. The answer has no `warnings` list any more:
   what is wrong with a bundle, a daemon or the folder's mode is the home
@@ -1571,13 +1571,10 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   starts a worker refuse `Unavailable`, before anything starts, a Linux
   bundle whose `bundle.json` `source.head` is not the commit this build was
   compiled from (a build that names no commit cannot tell and uses it): a
-  worker started from it would not answer this build's calls. Its `fix`
-  reaches this build's own bundle when another place the CLI looks holds
-  one: `unset LAYERFS_BUNDLE` when `LAYERFS_BUNDLE` named the refused
-  bundle and the runtime's (else the cache's) is this build's; `export
-  LAYERFS_BUNDLE=<folder>` when only a later place holds it (the runtime's
-  bundle refused, the cache's this build's). With none there is no `fix`,
-  and the message says so: rebuild it.
+  worker started from it would not answer this build's calls. There is
+  no `fix`: the CLI looks in one place only, and the message says to put
+  this build's bundle there or use the `layerfs` of the build it was
+  sealed from.
 - **`start` replaces any worker not of this CLI's build** (one root, one
   build, 2026-12-09): a stopped machine, a worker that does not answer or
   one of another build is started from the bundle beside this CLI. The old

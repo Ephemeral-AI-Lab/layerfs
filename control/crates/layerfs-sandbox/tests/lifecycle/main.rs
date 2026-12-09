@@ -1,3 +1,4 @@
+mod daemon_build;
 mod dead_daemon;
 mod direct_stopped;
 mod failure_words;

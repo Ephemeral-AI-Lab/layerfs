@@ -18,9 +18,9 @@ mod transfer;
 pub use bind::Bind;
 pub use capabilities::{IsolationModel, MountDriver, ProviderCapabilities, SearchPathPolicy};
 pub use execution::CommandIdentity;
-#[cfg(unix)]
-pub(crate) use failure::STOPPED;
 pub use failure::{RuntimeError, WireFailure, OUTCOME_UNKNOWN};
+#[cfg(unix)]
+pub(crate) use failure::{IDENTITY_CHANGED, STOPPED};
 pub use identity::ContainerId;
 pub use image::Image;
 pub use options::{

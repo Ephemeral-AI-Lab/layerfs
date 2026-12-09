@@ -192,7 +192,10 @@ fn daemon(home: &Path, mode: Mode) -> (String, std::thread::JoinHandle<usize>) {
             overlay_sqlite: Some("fixture-sqlite".into()),
             store_sqlite: Some("fixture-sqlite".into()),
             store_session: StoreSession::Unknown,
-            build: None,
+            build: layerfs_protocol::daemon::DaemonBuild {
+                stamp: "unknown".to_owned(),
+                sha256: [0; 32],
+            },
         });
         let sent = Answer { id: call.id, reply }.encode().unwrap();
         channel.send.send(&sent).unwrap();

@@ -9,15 +9,15 @@
 //!   password, to a database with no `layerfs` schema; one is left behind),
 //!   LAYERFS_TEST_PG_PASSWORD, LAYERFS_TEST_DAEMON (a host daemon built with
 //!   `postgresql`); the docker half also LAYERFS_TEST_IMAGE (a local image
-//!   digest, the worker container's) and LAYERFS_BUNDLE (a sealed Linux
-//!   bundle whose daemon has `postgresql`). `native` and the docker machine
+//!   digest, the worker container's) and LAYERFS_BUILD (a build folder
+//!   whose sealed Linux bundle's daemon has `postgresql`). `native` and the docker machine
 //!   are each attached to the Store first, like any machine. The URL is never rewritten: on Docker Desktop a
 //!   loopback URL is refused for the docker machine, and the Store is then
 //!   connected again with a URL naming `host.docker.internal`, which its
 //!   Sandboxes resolve with the worker's resolver files; their Workspace
 //!   and Commit never show those files.
 //! - a sqlite Store pushed to the docker machine and its Sandbox, through the
-//!   docker worker: LAYERFS_TEST_IMAGE and LAYERFS_BUNDLE. The Sandbox runs
+//!   docker worker: LAYERFS_TEST_IMAGE and LAYERFS_BUILD. The Sandbox runs
 //!   in namespaces inside the privileged worker container and shows
 //!   `backend: "namespaces"` with `platform: "docker"` (D-8). The test
 //!   removes its worker container and data volume.
@@ -324,7 +324,7 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
     );
     assert_eq!(rows[0].get_text("reached"), Some("ok"), "{got:?}");
     ok(&home, "sandbox.remove", &[("sandbox", t("n"))]);
-    if let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUNDLE")) {
+    if let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUILD")) {
         ok(
             &home,
             "machine.update",
@@ -385,7 +385,7 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
             std::panic::resume_unwind(panic);
         }
     } else {
-        eprintln!("NOT_RUN (docker half): LAYERFS_TEST_IMAGE / LAYERFS_BUNDLE unset");
+        eprintln!("NOT_RUN (docker half): LAYERFS_TEST_IMAGE / LAYERFS_BUILD unset");
     }
     // the password is in the home's secret folder only
     let password = std::env::var("LAYERFS_TEST_PG_PASSWORD").unwrap();
@@ -493,8 +493,8 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn a_sqlite_store_s_sandbox_on_the_docker_machine() {
-    let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUNDLE")) else {
-        eprintln!("NOT_RUN: LAYERFS_TEST_IMAGE / LAYERFS_BUNDLE unset");
+    let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUILD")) else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_IMAGE / LAYERFS_BUILD unset");
         return;
     };
     let home = tempdir("docker");

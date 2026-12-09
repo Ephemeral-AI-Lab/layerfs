@@ -177,7 +177,7 @@ fn a_nameless_machines_holders_and_the_machine_go_by_their_records() {
     std::env::set_var("PATH", &empty);
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var("HOME", &empty);
-    std::env::set_var("LAYERFS_BUNDLE", empty.join("missing"));
+    std::env::set_var("LAYERFS_BUILD", empty.join("missing"));
     let home = tempdir("home");
     call(&home, "machine.list", &[]).unwrap();
 
@@ -353,7 +353,7 @@ fn a_store_move_off_a_nameless_machine_is_unavailable_with_its_blocked_by() {
     std::env::set_var("PATH", &empty);
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var("HOME", &empty);
-    std::env::set_var("LAYERFS_BUNDLE", empty.join("missing"));
+    std::env::set_var("LAYERFS_BUILD", empty.join("missing"));
     let home = tempdir("move-home");
     call(&home, "machine.list", &[]).unwrap();
     write_entity(
@@ -416,7 +416,7 @@ fn a_machine_whose_vm_is_gone_lets_its_holders_go_by_their_records() {
     std::env::set_var("PATH", &empty);
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var("HOME", &empty);
-    std::env::set_var("LAYERFS_BUNDLE", empty.join("missing"));
+    std::env::set_var("LAYERFS_BUILD", empty.join("missing"));
     let home = tempdir("gone");
     call(&home, "machine.list", &[]).unwrap();
     // what a live read writes when the provider holds no VM of its name

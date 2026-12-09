@@ -314,7 +314,10 @@ pub(crate) mod fake {
             overlay_sqlite: Some("fixture-sqlite".into()),
             store_sqlite: Some("fixture-sqlite".into()),
             store_session: fake.session,
-            build: None,
+            build: layerfs_protocol::daemon::DaemonBuild {
+                stamp: "unknown".to_owned(),
+                sha256: [0; 32],
+            },
         });
         let sent = Answer { id: call.id, reply }.encode().unwrap();
         if channel.send.send(&sent).is_err() {

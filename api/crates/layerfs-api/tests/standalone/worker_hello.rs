@@ -14,19 +14,22 @@ use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// The bundle this build deploys in these tests: one folder whose
-/// `bundle.json` names [`DEPLOYED`], set once for the whole binary.
+/// The bundle this build deploys in these tests: one build folder (named
+/// by `LAYERFS_BUILD`) whose `bundle/linux-<arch>/bundle.json` names
+/// [`DEPLOYED`], set once for the whole binary.
 const DEPLOYED: &str = "abcd0123";
 
 fn deployed_bundle() {
     static SET: OnceLock<PathBuf> = OnceLock::new();
     SET.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("layerfs-hello-bundle-{}", std::process::id()));
+        let build =
+            std::env::temp_dir().join(format!("layerfs-hello-bundle-{}", std::process::id()));
+        let dir = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = format!("{{\"hash\":\"{DEPLOYED}\"}}");
         std::fs::write(dir.join("bundle.json"), manifest).unwrap();
-        std::env::set_var("LAYERFS_BUNDLE", &dir);
-        dir
+        std::env::set_var("LAYERFS_BUILD", &build);
+        build
     });
 }
 

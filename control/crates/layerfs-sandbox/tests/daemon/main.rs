@@ -1,5 +1,6 @@
 mod attach_choice;
 mod capacity_read;
+mod connect_heard;
 mod exec_running;
 mod exec_start_race;
 mod host_frame;

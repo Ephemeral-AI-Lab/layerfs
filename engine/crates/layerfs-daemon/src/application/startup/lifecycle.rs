@@ -55,6 +55,8 @@ impl State {
 pub struct Application {
     pub(crate) setup: DaemonSetup,
     pub(crate) instance: [u8; 32],
+    /// The build its Hello names ([`own_build`]).
+    pub(crate) build: DaemonBuild,
     pub(crate) owner: Owner,
     /// Fixed shared kernel workers, entered before control readiness.
     pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
@@ -80,16 +82,35 @@ impl Drop for Application {
     }
 }
 /// The build this daemon runs, as its Hello names it (one-root §3.4): the
-/// identity stamped into it (`build.rs`) and its executable file as it was
-/// when the daemon started ([`Application::start`] reads it first).
-pub(crate) fn own_build() -> &'static DaemonBuild {
+/// sha256 of its own executable, its identity, and the stamp built into it
+/// (`build.rs`), which only words it. Read once per process, when the first
+/// [`Application::start`] begins, before anything could replace the file:
+/// on Linux the running image itself (`/proc/self/exe`), elsewhere the file
+/// at its path. An executable it cannot read fails that start.
+fn own_build() -> std::io::Result<DaemonBuild> {
+    use sha2::Digest;
     static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
-    BUILD.get_or_init(|| DaemonBuild {
+    if let Some(build) = BUILD.get() {
+        return Ok(build.clone());
+    }
+    #[cfg(target_os = "linux")]
+    let executable = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    let bytes = std::fs::read(&executable).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "reading its own executable {} for its build: {error}",
+                executable.display()
+            ),
+        )
+    })?;
+    let build = DaemonBuild {
         stamp: env!("LAYERFS_DAEMON_BUILD_IDENTITY").to_owned(),
-        file: std::env::current_exe()
-            .and_then(|exe| layerfs_protocol::daemon::FileIdentity::of(&exe))
-            .ok(),
-    })
+        sha256: sha2::Sha256::digest(&bytes).into(),
+    };
+    Ok(BUILD.get_or_init(|| build).clone())
 }
 /// A status with its Store session completed; called with the Application
 /// state lock released (`session.rs`).
@@ -100,7 +121,7 @@ fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
 impl Application {
     pub(super) fn start(setup: DaemonSetup) -> Result<Arc<Self>, ApplicationError> {
         // its executable as it is now, before anything could replace it
-        own_build();
+        let build = own_build().map_err(ApplicationError::Io)?;
         let l = setup.limits;
         let usize_value = |n| {
             usize::try_from(n).map_err(|_| {
@@ -245,6 +266,7 @@ impl Application {
         Ok(Arc::new(Self {
             setup,
             instance,
+            build,
             owner,
             kernel,
             export,
@@ -295,7 +317,7 @@ impl Application {
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
             store_session: StoreSession::Unknown,
-            build: Some(own_build().clone()),
+            build: self.build.clone(),
         };
         (status, self.store_session(state))
     }

@@ -3,7 +3,8 @@
 //! table, on each machine the settings name:
 //!
 //! - the docker machine: LAYERFS_TEST_IMAGE (the worker container's local
-//!   image) and LAYERFS_BUNDLE (a sealed Linux bundle of this build); the
+//!   image) and LAYERFS_BUILD (a build folder with a sealed Linux bundle of
+//!   this build); the
 //!   test starts its own home's worker and removes it;
 //! - each VM machine in LAYERFS_TEST_MACHINES (comma separated), created and
 //!   started beforehand in the home LAYERFS_TEST_MACHINE_HOME; left running.
@@ -737,8 +738,8 @@ fn source(tag: &str) -> PathBuf {
 
 #[test]
 fn sandboxes_on_the_docker_machine_have_private_networks() {
-    let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUNDLE")) else {
-        eprintln!("NOT_RUN: LAYERFS_TEST_IMAGE / LAYERFS_BUNDLE unset");
+    let (Some(image), Some(_)) = (env("LAYERFS_TEST_IMAGE"), env("LAYERFS_BUILD")) else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_IMAGE / LAYERFS_BUILD unset");
         return;
     };
     let home = tempdir("docker");

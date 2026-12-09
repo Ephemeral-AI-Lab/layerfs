@@ -126,7 +126,7 @@ step commits.
   `workspace exec-cancel` (now `workspace cancel`; on Lima also stale and unreachable forwarded
   records); PostgreSQL Sandboxes on them were not run in that pass
   ([receipt](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/project-113/receipts/fb02aa0666/machines-live/RESULTS.md)). On macOS the `docker` machine's
-  worker did run (a private test bundle, `LAYERFS_BUNDLE`): `store push` (now `store move`) to
+  worker did run (a private test bundle, named by a since-retired test hook): `store push` (now `store move`) to
   `docker`, its Sandboxes and the twelve cells passed; see the terminal pass.
   That run used the retired docker backend: the `docker` machine running
   `namespaces` Sandboxes in its worker container (D-8) has not been run

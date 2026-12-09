@@ -543,4 +543,35 @@ impl RecordedDaemon {
             Err(error) => Err(crate::route::daemon::refusal::wire(error)),
         }
     }
+    /// [`Self::for_stop`] for the close of a daemon found gone, busy or of
+    /// another build (`lifecycle::serve::reclaim_daemon`, review F2). Its
+    /// recorded process is looked at first: proven gone (its boot ended, no
+    /// process has its id, or the pid now names another process or an
+    /// ended one) is `None`, and nothing is signalled; that exact process
+    /// running is reopened for its stop. `Err` when it is neither: its
+    /// process could not be read (a permission refusal, a boot id that
+    /// cannot be read, a record with no boot), or the reopen refused, so it
+    /// may still run and nothing may be deleted under it.
+    pub fn for_close(self) -> Result<Option<crate::Daemon>> {
+        let process = LocalProcess {
+            pid: self.record.pid,
+            start: self.record.start_time,
+            boot: self.record.boot,
+        };
+        if process.boot.is_some() && process.gone() {
+            return Ok(None);
+        }
+        if process.boot.is_none() || !process.alive() {
+            return Err(refused(
+                "Unavailable",
+                "its recorded process could not be read: it is neither running nor proven gone",
+            ));
+        }
+        let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
+        match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
+            Ok(daemon) => Ok(Some(daemon)),
+            Err(error) if error.container_stopped() || error.identity_changed() => Ok(None),
+            Err(error) => Err(crate::route::daemon::refusal::wire(error)),
+        }
+    }
 }

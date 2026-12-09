@@ -28,9 +28,9 @@
 //! records of them. For each Sandbox folder of its root whose record reads,
 //! under that folder's guard: each process its records name that still
 //! runs (each Store's daemon, then the environment; each matched by its
-//! pid, start time and boot) is killed, then its run folder (the one its
-//! record names, when that folder's `owner` marker names this one) and its
-//! record folder go. What it cannot tell is a Sandbox's (a folder with no
+//! pid, start time and boot) is killed, then its run folder and its empty
+//! private root go ([`close_run`]: whole, outside the bounds below) and its
+//! record folder goes. What it cannot tell is a Sandbox's (a folder with no
 //! record, or one whose record cannot be read) it keeps, never deletes,
 //! and logs (`kept`); unknown folders in the run root are kept by the rules
 //! above.
@@ -130,6 +130,67 @@ impl Swept {
             Err(why) => self.failed.push((path, why)),
         }
     }
+
+    /// Adds what `other` removed and failed to remove (each already logged).
+    fn absorb(&mut self, other: Swept) {
+        self.removed.extend(other.removed);
+        self.failed.extend(other.failed);
+    }
+}
+
+/// Where the removal of a closed Sandbox's own run folder stops
+/// ([`close_run`]): nowhere a real folder reaches. A closed Sandbox's run
+/// folder left half removed would refuse a create of the same name
+/// ("namespaces Sandbox path exists"), and the next sweep that would go on
+/// with it is bounded again.
+const UNBOUNDED: Bounds = Bounds {
+    entries: usize::MAX,
+    within: Duration::from_secs(24 * 60 * 60),
+};
+
+/// Closes the run folder of the Sandbox whose record folder is `folder`
+/// and whose environment `daemon` records, in side root `root`'s run root:
+/// a Sandbox closed by a worker's start ([`worker_start`]), by its records
+/// on the side that ran it (`lifecycle::machine_stop`), or reclaimed once
+/// its environment was found gone (`lifecycle::serve::reclaim`). Only its
+/// own goes: the run folder of the name its record gives, in this side's
+/// run root, when that folder's `owner` marker names `folder` (call this before `folder`
+/// goes), removed whole, through no link and on its own device only
+/// ([`remove_tree`], unbounded); then, once that folder is gone, the
+/// private root beside it, `<run folder>.root`, when it is empty and not a
+/// mount point. A run folder another Sandbox owns, and anything that cannot
+/// be removed, stays; each removal and each failure is a line of
+/// `log/sweep.jsonl`.
+pub fn close_run(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecord) -> Swept {
+    let mut swept = Swept::default();
+    let run_root = paths::run_root(root);
+    let Some(run) = recorded_run(&run_root, daemon) else {
+        return swept;
+    };
+    if let Some(mine) = run_folder(root, folder, daemon) {
+        if let Ok(device) = std::fs::symlink_metadata(&mine).map(|found| found.dev()) {
+            let outcome = remove_tree(&mine, device, &mut Budget::new(UNBOUNDED));
+            swept.note(root, "run_folder", mine, outcome);
+        }
+    }
+    if std::fs::symlink_metadata(&run)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        let mut private = run.into_os_string();
+        private.push(".root");
+        let private = PathBuf::from(private);
+        if let Some(outcome) = empty_root(&run_root, &private) {
+            swept.note(root, "empty_root", private, outcome);
+        }
+    }
+    swept
+}
+
+/// The run folder of the name `daemon` records, in run root `run_root`
+/// (whether it is there or another side's is the caller's to tell: its
+/// `owner` marker, [`run_folder`]).
+fn recorded_run(run_root: &Path, daemon: &crate::record::DaemonRecord) -> Option<PathBuf> {
+    Some(run_root.join(Path::new(daemon.directory()?).file_name()?))
 }
 
 /// Sweeps the run root of side root `root` inside [`BOUNDS`].
@@ -142,7 +203,6 @@ pub fn run_root(root: &Path) -> Swept {
 /// module).
 pub fn worker_start(root: &Path) -> Swept {
     let mut swept = Swept::default();
-    let mut budget = Budget::new(BOUNDS);
     for name in paths::names(&root.join("sandbox")).unwrap_or_default() {
         let folder = paths::sandbox_dir(root, &name);
         let Ok(_guard) = layerfs_store::data::project::record::discovery::guard(&folder) else {
@@ -163,11 +223,8 @@ pub fn worker_start(root: &Path) -> Swept {
             }
         };
         end_processes(&folder, &record);
-        if let Some(run) = run_folder(root, &folder, &record) {
-            if let Ok(device) = std::fs::symlink_metadata(&run).map(|found| found.dev()) {
-                let outcome = remove_tree(&run, device, &mut budget);
-                swept.note(root, "run_folder", run, outcome);
-            }
+        if let Some(daemon) = record.daemon() {
+            swept.absorb(close_run(root, &folder, daemon));
         }
         let outcome = std::fs::remove_dir_all(&folder).map(|()| None);
         let outcome = outcome.map_err(|error| format!("{}: {error}", folder.display()));
@@ -384,12 +441,11 @@ fn end_processes(folder: &Path, record: &SandboxRecord) {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn end_processes(_folder: &Path, _record: &SandboxRecord) {}
 
-/// The run folder Sandbox `record` (its folder `folder`) names, in side
-/// root `root`'s run root, when that folder's `owner` marker names
-/// `folder`: only then is it this Sandbox's.
-fn run_folder(root: &Path, folder: &Path, record: &SandboxRecord) -> Option<PathBuf> {
-    let directory = record.daemon()?.directory()?;
-    let run = paths::run_root(root).join(Path::new(directory).file_name()?);
+/// The run folder the Sandbox whose environment `daemon` records (its
+/// folder `folder`) names, in side root `root`'s run root, when that
+/// folder's `owner` marker names `folder`: only then is it this Sandbox's.
+fn run_folder(root: &Path, folder: &Path, daemon: &crate::record::DaemonRecord) -> Option<PathBuf> {
+    let run = recorded_run(&paths::run_root(root), daemon)?;
     let found = std::fs::symlink_metadata(&run).ok()?;
     let canonical = |path: &Path| std::fs::canonicalize(path).ok();
     let mine = owner(&run).and_then(|owner| canonical(&owner)) == canonical(folder);

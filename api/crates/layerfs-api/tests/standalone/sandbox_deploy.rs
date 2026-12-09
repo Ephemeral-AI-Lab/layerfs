@@ -40,7 +40,6 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
 
 #[test]
 fn the_daemon_and_the_linux_bundle_come_from_beside_the_program() {
-    std::env::remove_var("LAYERFS_BUNDLE");
     std::env::remove_var("LAYERFS_BUILD");
     let arch = std::env::consts::ARCH;
     // this test's own folder, links resolved: what a CLI's `bin/` is

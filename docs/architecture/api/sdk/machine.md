@@ -662,7 +662,9 @@ host Sandboxes; `docker` ends its worker container only; `lima` and
 removes `worker.json`: a later call that needs the machine is `Unavailable`
 until `machine start`. It answers `closed` (the Sandboxes it closed) and
 `left` (one sentence for each it skipped or could not close, such as a
-Sandbox folder whose record cannot be read). A stopped machine with no
+Sandbox folder whose record cannot be read, named once although its
+close through the worker and its close by the records both skip it). A
+stopped machine with no
 Sandbox recorded on it answers `{"unchanged":true}`; one with Sandboxes still
 recorded closes them by their records. Progress phases: `check`, `stop`
 (`commit`, emits periodic `alive_ms` heartbeats), with cooperative stop

@@ -77,8 +77,9 @@ pub enum Heard {
 /// else is no definitive answer ([`Heard::Busy`]): a timeout, an
 /// unreachable host or network, and `AddrNotAvailable`, which is this
 /// side's own port exhaustion; a Gone answer closes the daemon's
-/// Workspaces and deletes their overlays, so it is never guessed.
-fn connect_heard(error: &std::io::Error) -> Heard {
+/// Workspaces and deletes their overlays, so it is never guessed. Public
+/// for its test (`tests/daemon/connect_heard.rs`).
+pub fn connect_heard(error: &std::io::Error) -> Heard {
     match error.kind() {
         std::io::ErrorKind::ConnectionRefused => {
             Heard::Gone(format!("nothing listens on its endpoint ({error})"))

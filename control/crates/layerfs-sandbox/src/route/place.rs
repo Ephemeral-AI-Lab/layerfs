@@ -14,7 +14,7 @@
 //!   and its Workspaces ([`no_answer`]); `force` ends it with them;
 //! - it answers: it is used, except in the host environment when it runs
 //!   another build than the daemon this call starts (one-root §3.4: the
-//!   executable `deploy.daemon` names, by [`DaemonBuild::is_of`]). Such a
+//!   sha256 of the executable `deploy.daemon` names, [`runs`]). Such a
 //!   daemon serving Workspaces refuses the mount `Busy`, naming them, and
 //!   `force` ends it with them; one serving none is ended.
 //!
@@ -90,36 +90,81 @@ pub fn place(
 }
 
 /// The build in words of the host daemon that answered `heard`, when it is
-/// not the daemon this call would start (`deploy.daemon`): one that named
-/// none (an earlier build) or answered in a form this build cannot read is
-/// another build. `None` for its own build, and for any daemon outside the
-/// host environment (a Sandbox's daemon comes from its own worker's bundle).
+/// not the daemon this call would start (`deploy.daemon`, [`runs`]): one
+/// that answered in a form this build cannot read (an earlier build's
+/// Hello) is another build. `None` for its own build, and for any daemon
+/// outside the host environment (a Sandbox's daemon comes from its own
+/// worker's bundle).
 fn another_build(host: &Host, heard: &Heard) -> Option<String> {
     if !crate::record::built_ins::is_host(host.sandbox().ok()?) {
         return None;
     }
     let ours = host.deploy().and_then(|deploy| deploy.daemon.as_deref());
     let build = match heard {
-        Heard::Answered(Some(status)) => status.build.as_ref(),
+        Heard::Answered(Some(status)) => &status.build,
         // full or still starting: its build is not known yet, and it is
         // not ended for that
         Heard::Answered(None) => return None,
-        Heard::Unreadable | Heard::Gone(_) | Heard::Busy(_) => None,
+        Heard::Unreadable | Heard::Gone(_) | Heard::Busy(_) => {
+            return Some("a build whose answer this build cannot read".to_owned())
+        }
     };
-    match (build, ours) {
-        (Some(build), Some(ours)) if build.is_of(std::path::Path::new(ours)) => None,
-        (Some(build), _) => Some(words(build)),
-        (None, _) => Some("an earlier build, which names none".to_owned()),
+    match ours {
+        Some(ours) if runs(build, std::path::Path::new(ours)) => None,
+        _ => Some(words(build)),
     }
 }
 
+/// Whether a daemon that answered as `build` runs the executable at
+/// `executable` (one-root §3.4): the same sha256 of its bytes, so a
+/// byte-identical copy of a build folder anywhere is the same build and a
+/// file with one byte changed is another. No path or file identity decides
+/// it. The executable's sha256 is read once per process for each state of
+/// the file ([`sha256_of`]).
+pub fn runs(build: &DaemonBuild, executable: &std::path::Path) -> bool {
+    sha256_of(executable).is_some_and(|ours| ours == build.sha256)
+}
+
+/// The sha256 of the file at `path`, read once per process for each state
+/// of it (path, device, inode, size, modification time: only a cache key,
+/// never an identity); `None` when it cannot be read.
+fn sha256_of(path: &std::path::Path) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    use std::os::unix::fs::MetadataExt;
+    type Key = (std::path::PathBuf, [i128; 5]);
+    static READ: std::sync::Mutex<Vec<(Key, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
+    let found = std::fs::metadata(path).ok()?;
+    let state = [found.dev(), found.ino(), found.size()].map(i128::from);
+    let key = (
+        path.to_owned(),
+        [
+            state[0],
+            state[1],
+            state[2],
+            found.mtime().into(),
+            found.mtime_nsec().into(),
+        ],
+    );
+    let mut read = READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, sha256)) = read.iter().find(|(known, _)| *known == key) {
+        return Some(*sha256);
+    }
+    let sha256: [u8; 32] = sha2::Sha256::digest(std::fs::read(path).ok()?).into();
+    read.retain(|((known, _), _)| known != path);
+    read.push((key, sha256));
+    Some(sha256)
+}
+
 /// `build` as a person reads it: its short commit (and `dirty`), or that it
-/// names none.
+/// names none, and the start of its daemon's sha256.
 fn words(build: &DaemonBuild) -> String {
+    let sha256 = &build.sha256_hex()[..12];
     match DaemonBuild::commit_of(&build.stamp) {
-        Some((commit, false)) => format!("build {}", &commit[..12]),
-        Some((commit, true)) => format!("build {} (dirty)", &commit[..12]),
-        None => "a build that names no commit".to_owned(),
+        Some((commit, false)) => format!("build {}, daemon sha256 {sha256}", &commit[..12]),
+        Some((commit, true)) => format!("build {} (dirty), daemon sha256 {sha256}", &commit[..12]),
+        None => format!("a build that names no commit, daemon sha256 {sha256}"),
     }
 }
 

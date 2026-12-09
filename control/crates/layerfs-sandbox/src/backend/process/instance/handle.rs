@@ -146,7 +146,7 @@ impl Sandbox {
         }
         if let Ok(current) = LocalProcess::observe(process.pid) {
             if current.alive() && !process.alive() {
-                return Err(owner.invalid("saved local daemon identity changed; mounts retained"));
+                return Err(owner.invalid(crate::runtime::IDENTITY_CHANGED));
             }
         }
         Ok(owner)

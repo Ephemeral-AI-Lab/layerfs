@@ -5,9 +5,11 @@ use std::fs;
 
 #[test]
 fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
-    let dir = std::env::temp_dir().join(format!("lfs-bundle-preflight-{}", std::process::id()));
+    // a build folder whose bundle is `bundle/linux-<arch>/`
+    let build = std::env::temp_dir().join(format!("lfs-bundle-preflight-{}", std::process::id()));
+    let dir = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
     fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &dir);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let write = |extra: &str| {
         fs::write(
             dir.join("bundle.json"),
@@ -54,7 +56,7 @@ fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
     }
     assert_eq!(
         layerfs_machine::bundle_place().unwrap(),
-        (dir.clone(), "env:LAYERFS_BUNDLE")
+        (dir.clone(), "env:LAYERFS_BUILD")
     );
     let cache = dir.join("cache");
     std::env::set_var("XDG_CACHE_HOME", &cache);
@@ -97,6 +99,6 @@ fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
         Some(image.to_str().unwrap().to_owned())
     );
     std::env::remove_var("XDG_CACHE_HOME");
-    std::env::remove_var("LAYERFS_BUNDLE");
-    fs::remove_dir_all(dir).unwrap();
+    std::env::remove_var("LAYERFS_BUILD");
+    fs::remove_dir_all(build).unwrap();
 }

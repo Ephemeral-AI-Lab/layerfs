@@ -219,12 +219,14 @@ Workspaces once it is
 way and starts another.
 
 **This CLI's build** (one-root §3.4). A daemon's Hello names its build:
-its commit stamp (`<40hex>:clean`, `:dirty`, or `unknown`) and the identity
-of the executable it runs (device, inode, size, mtime, read at its start).
-A host mount compares it with the daemon this call starts, the executable
-beside this CLI (`deploy.daemon`): the same file, or the same clean commit
-stamp, is this build (`DaemonBuild::is_of`); a daemon that names no build
-(an earlier one) or whose answer this build cannot read is another build.
+its commit stamp (`<40hex>:clean`, `:dirty`, or `unknown`, for words only)
+and the sha256 of the executable it runs, read once at its start. A host
+mount compares it with the sha256 of the daemon this call starts, the
+executable beside this CLI or in `LAYERFS_BUILD` (`deploy.daemon`), read
+once per process: the same bytes are this build wherever they sit (a
+byte-identical copy of a build folder is this build; one byte changed is
+another); a daemon that names no build (an earlier one) or whose answer
+this build cannot read is another build.
 
 - a daemon of this build is used;
 - one of another build that serves Workspaces refuses the mount `Busy`,

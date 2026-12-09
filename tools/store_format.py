@@ -84,13 +84,13 @@ def log(msg: str) -> None:
 class Cli:
     """One old `layerfs` command against one scratch home; one attempt per call."""
 
-    def __init__(self, path: Path, home: Path, bundle: Path | None, flags: tuple = ("--detail", "--json")) -> None:
+    def __init__(self, path: Path, home: Path, build: Path | None, flags: tuple = ("--detail", "--json")) -> None:
         self.engine = "sqlite"
         self.path = path
         self.flags = flags
         self.env = dict(os.environ, LAYERFS_ROOT=str(home))
-        if bundle is not None:
-            self.env["LAYERFS_BUNDLE"] = str(bundle)
+        if build is not None:
+            self.env["LAYERFS_BUILD"] = str(build)
 
     def __call__(self, *args: str, stdin: bytes | None = None, ok: bool = True) -> dict:
         cmd = [str(self.path), *args, *self.flags]
@@ -516,10 +516,8 @@ def capture(args: argparse.Namespace) -> None:
         raise SystemExit(f"{out} is not empty; a fixture is frozen once written")
     scratch = Path(tempfile.mkdtemp(prefix="lfs-store-format-"))
     home = scratch / "home"
-    bundle = (
-        Path(args.bundle) if args.bundle else next(iter(sorted(cli_path.parent.parent.glob("bundle/linux-*"))), None)
-    )
-    cli = Cli(cli_path, home, bundle)
+    # a build folder named, else the command finds the build beside itself
+    cli = Cli(cli_path, home, Path(args.build).resolve() if args.build else None)
     cli.engine = args.engine
     expected = args.format or (2 if args.engine == "sqlite" else 3)
     if args.upgrade and not args.create_cli:
@@ -919,7 +917,9 @@ def main() -> None:
         p.add_argument("--engine", choices=("sqlite", "postgresql"), required=True)
         p.add_argument("--cli", required=cli_required, help="the old build's layerfs command")
         p.add_argument("--create-cli", help="an older sqlite build that creates the Store and writes up to the merge")
-        p.add_argument("--bundle", help="its Linux bundle; beside the command's runtime when left out")
+        p.add_argument(
+            "--build", help="its build folder (bin/, bundle/linux-<arch>/); the one beside the command when left out"
+        )
         p.add_argument("--machine", default="docker", help="the machine that runs the Store or its Sandbox")
         p.add_argument(
             "--pg-url", help="postgresql://HOST:PORT/postgres?sslmode=disable (no user; trust auth, role postgres)"

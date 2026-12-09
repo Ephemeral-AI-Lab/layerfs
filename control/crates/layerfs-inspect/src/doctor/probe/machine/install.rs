@@ -11,9 +11,8 @@
 //!   build it cannot compare (a commit unknown) is no finding. A `daemon`
 //!   an older home's machine record still holds is not read.
 //! - `machine.bundle`, on a worker machine: the Linux bundle of this
-//!   CLI's build (beside it, in the folder `LAYERFS_BUILD` names, or the
-//!   test hook `LAYERFS_BUNDLE`) is there
-//!   and complete.
+//!   CLI's build (beside it, or in the folder `LAYERFS_BUILD` names) is
+//!   there and complete.
 //!
 //! Files are read only; nothing is placed. A build folder holds its daemon
 //! and bundle; no call puts them there, so no remedy is emitted.

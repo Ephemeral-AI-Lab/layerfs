@@ -138,14 +138,21 @@ def launch(args):
     # Docker Desktop's context endpoint is a macOS proxy socket. Containers need
     # the Linux engine socket, as the existing SDK verification helper uses.
     socket = "/var/run/docker.sock" if os.uname().sysname == "Darwin" else endpoint[len("unix://") :]
+    # A build folder naming the bundle as its `bundle/linux-<arch>/` (a link to
+    # it), for `LAYERFS_BUILD`: the same absolute path on the host and in the
+    # client, so Docker API callers resolve it too.
+    build = directory / "build"
+    (build / "bundle").mkdir(parents=True)
+    arch = {"arm64": "aarch64", "amd64": "x86_64"}.get(os.uname().machine, os.uname().machine)
+    (build / "bundle" / f"linux-{arch}").symlink_to(bundle, target_is_directory=True)
     env = {
         "LAYERFS_ROOT": "/layerfs-store/sdk-home",
         "LAYERFS_STORE_PATH": "/layerfs-store/global/store.sqlite",
         "LAYERFS_DOCKER": "/var/run/docker.sock",
         "LAYERFS_IMAGE": resources["images"]["sandbox"],
         "LAYERFS_VOLUME": state["store_volume"],
-        # the host daemon (Linux): the one in the bundle folder the test hook names
-        "LAYERFS_BUNDLE": str(bundle),
+        # the host daemon (Linux): the one in that build folder's bundle
+        "LAYERFS_BUILD": str(build),
         "LAYERFS_NATIVE": str(bundle / "layerfs.node"),
         "LAYERFS_CONTAINER_PREFIX": prefix,
         "LAYERFS_TRACE": "/receipts/trace.jsonl",
@@ -166,6 +173,8 @@ def launch(args):
         "layerfs.dev.run=" + token,
         "--mount",
         f"type=bind,src={bundle},dst={bundle},readonly",
+        "--mount",
+        f"type=bind,src={build},dst={build},readonly",
         "--mount",
         f"type=bind,src={directory},dst=/receipts",
         "--mount",

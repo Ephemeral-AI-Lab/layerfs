@@ -74,7 +74,7 @@ fn platforms_describe_the_host_without_a_home_and_create_takes_the_stock_image()
     let _env = crate::env_lock();
     let root = PathBuf::from(format!("/tmp/lfs-mps-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    for dir in ["bin", "user", "bundle", "cache"] {
+    for dir in ["bin", "user", "cache"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     std::env::set_var("PATH", root.join("bin"));
@@ -85,8 +85,11 @@ fn platforms_describe_the_host_without_a_home_and_create_takes_the_stock_image()
     std::env::remove_var("DOCKER_CONFIG");
     let engine = root.join("engine.sock");
     std::env::set_var("DOCKER_HOST", format!("unix://{}", engine.display()));
-    let bundle = root.join("bundle");
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
+    std::env::set_var("LAYERFS_BUILD", &build);
     let need = format!("bundle:{}", bundle.display());
 
     // no home: none is made, and the host is described
@@ -223,7 +226,7 @@ fn platforms_describe_the_host_without_a_home_and_create_takes_the_stock_image()
         "LAYERFS_TOOL_FALLBACKS",
         "XDG_CACHE_HOME",
         "DOCKER_HOST",
-        "LAYERFS_BUNDLE",
+        "LAYERFS_BUILD",
     ] {
         std::env::remove_var(name);
     }

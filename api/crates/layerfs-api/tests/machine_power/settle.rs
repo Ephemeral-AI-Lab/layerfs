@@ -109,6 +109,8 @@ impl Drop for EnvFixture {
         if let Some(handle) = self.engine_thread.take() {
             let _ = handle.join();
         }
+        // its build folder goes with it (the environment lock is still held)
+        std::env::remove_var("LAYERFS_BUILD");
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -158,11 +160,14 @@ fn write_machine(home: &Path, name: &str, more: &[(&str, SdkValue)]) {
     write_record(&paths::machine_record(home, name), &SdkValue::Map(fields)).unwrap();
 }
 
-/// A complete Linux bundle of this build in `dir`, all stand-ins, named by
-/// `LAYERFS_BUNDLE`: a worker machine's doctor checks `machine.bundle` before
+/// A build folder `build` (named by `LAYERFS_BUILD`) holding a complete
+/// Linux bundle of this build, `bundle/linux-<arch>/`, all stand-ins: a
+/// worker machine's doctor checks `machine.bundle` before
 /// `machine.provider`, so without one (a host or container with no bundle
 /// installed) it answers the bundle and never reaches the provider.
-fn complete_bundle(dir: &Path) {
+fn complete_bundle(build: &Path) {
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    let dir = bundle.as_path();
     std::fs::create_dir_all(dir).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         let program = dir.join(name);
@@ -177,13 +182,13 @@ fn complete_bundle(dir: &Path) {
         "0".repeat(64)
     );
     std::fs::write(dir.join("bundle.json"), manifest).unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", dir);
+    std::env::set_var("LAYERFS_BUILD", build);
 }
 
 #[test]
 fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
     let f = EnvFixture::new("reads-doctor");
-    complete_bundle(&f.root.join("bundle"));
+    complete_bundle(&f.root.join("build"));
     let vm = layerfs_machine::vm_name(&f.id, "docker");
 
     // 1. Dead uncertain `machine.create` reads as `broken` `failed`, keeps `op` untouched,
@@ -615,9 +620,11 @@ mod macos_lima_takeover {
     #[test]
     fn dead_create_dm1_and_dm2_param_convergence_with_standin_lima() {
         let f = EnvFixture::new("lima-dm");
-        let bundle = f.root.join("bundle");
+        // a build folder: its bundle is `bundle/linux-<arch>/`
+        let build = f.root.join("build");
+        let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
         sealed_fake_bundle(&bundle);
-        std::env::set_var("LAYERFS_BUNDLE", &bundle);
+        std::env::set_var("LAYERFS_BUILD", &build);
         f.write_tool(
             "limactl",
             &format!(

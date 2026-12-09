@@ -151,7 +151,10 @@ fn through_worker(home: &Path, name: &str) -> Result<Vec<String>> {
 /// Sandbox `name`, whose runtime ended with its machine's worker: its home
 /// record goes, after the home's retired tombstone (best effort, its
 /// failure a sentence) and the release of what this process holds for it.
-/// Nothing is sent; the worker's own record goes at its next start.
+/// Nothing is sent; the worker's own record and run folder go at its next
+/// start. A run folder of it in this home's run root (a Sandbox whose
+/// runtime ran in this process) goes with its private root
+/// (`sweep::close_run`), so a create of the same name finds neither.
 pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     let _home = lock::take(home)?;
     let _sandbox = crate::record::lock(home, name)?;
@@ -161,6 +164,9 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     direct::release(home, &record);
     let dir = record.dir(home);
     let left = crate::record::retire_reported(home, &record);
+    if let Some(daemon) = record.daemon() {
+        crate::record::sweep::close_run(home, &dir, daemon);
+    }
     crate::lifecycle::create::remove_folder(&dir)?;
     Ok(left.into_iter().collect())
 }

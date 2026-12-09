@@ -59,6 +59,23 @@ pub struct Closed {
     pub left: Vec<String>,
 }
 
+impl Closed {
+    /// Adds what a second close did (a `machine stop` closes through its
+    /// worker, then by the records once it stopped): its Sandboxes, in name
+    /// order, and each sentence of `left` not already said, so a leftover
+    /// both closes skip is named once.
+    pub fn absorb(&mut self, more: Closed) {
+        self.closed.extend(more.closed);
+        self.closed.sort();
+        self.closed.dedup();
+        for sentence in more.left {
+            if !self.left.contains(&sentence) {
+                self.left.push(sentence);
+            }
+        }
+    }
+}
+
 /// What a machine call reads from and does to the Stores and Sandboxes on
 /// the machine, implemented by the crate that owns them (the Sandbox
 /// crate's `users::MACHINE`).

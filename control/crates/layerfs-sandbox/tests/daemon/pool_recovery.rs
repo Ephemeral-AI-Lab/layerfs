@@ -80,7 +80,10 @@ fn serve(stream: TcpStream) {
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
-                build: None,
+                build: layerfs_protocol::daemon::DaemonBuild {
+                    stamp: "unknown".to_owned(),
+                    sha256: [0; 32],
+                },
             }),
             _ => continue,
         };

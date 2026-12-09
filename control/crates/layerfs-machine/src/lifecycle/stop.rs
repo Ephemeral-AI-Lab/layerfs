@@ -125,9 +125,7 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
             drop(lock);
             // what its worker did not close ended with it
             let ended = (related.close_on)(&home, name, Reach::Ended, phases.events())?;
-            closed.closed.extend(ended.closed);
-            closed.closed.sort();
-            closed.left.extend(ended.left);
+            closed.absorb(ended);
             phases.end();
             let done = with_closed(done(name, Some("stopped")), &closed);
             Ok(with_stopped(done, false, &[]))

@@ -136,12 +136,15 @@ fn provider_names_and_their_refusals() {
     std::env::set_var("PATH", &tools);
     // only the stand-ins: no fallback folder after PATH
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
-    let bundle = tempdir("bundle");
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = tempdir("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    std::fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         std::fs::write(bundle.join(name), b"").unwrap();
     }
     std::fs::write(bundle.join("bundle.json"), r#"{"hash":"abcd"}"#).unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     std::env::set_var("XDG_CACHE_HOME", tempdir("cache"));
     // a Lima home short enough for a 63-character VM name; no such folder
     // exists and the stand-in makes none
@@ -414,8 +417,8 @@ fn provider_names_and_their_refusals() {
     assert_eq!(effects(&tools), made, "a refused create asked the provider");
 
     std::env::remove_var("LIMA_HOME");
-    std::env::remove_var("LAYERFS_BUNDLE");
-    for dir in [home, old, tools, bundle, real_home] {
+    std::env::remove_var("LAYERFS_BUILD");
+    for dir in [home, old, tools, build, real_home] {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -8278,11 +8278,16 @@
       },
       {
        "error": "Unavailable",
-       "when": "the Store's machine is stopped, or its worker is of another build",
+       "when": "the Store's machine is stopped",
        "adds": [
         "fix"
        ],
        "fix": "layerfs machine start M"
+      },
+      {
+       "error": "Unavailable",
+       "when": "its worker is of another build or does not answer: no runnable fix (review F5); the message says that `layerfs machine start M` with the CLI you mean to use replaces the worker and closes M's Sandboxes",
+       "adds": []
       },
       {
        "error": "Unsupported",
@@ -8479,11 +8484,16 @@
       },
       {
        "error": "Unavailable",
-       "when": "the Store's machine is stopped or its worker is of another build",
+       "when": "the Store's machine is stopped",
        "adds": [
         "fix"
        ],
        "fix": "layerfs machine start M"
+      },
+      {
+       "error": "Unavailable",
+       "when": "its worker is of another build or does not answer: no runnable fix (review F5); the message says that `layerfs machine start M` with the CLI you mean to use replaces the worker and closes M's Sandboxes",
+       "adds": []
       },
       {
        "error": "Unknown",

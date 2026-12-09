@@ -36,7 +36,6 @@ fn the_host_daemon_defaults_to_the_one_beside_the_command() {
             .args(["home", "get", "--detail", "--json"])
             .env("LAYERFS_ROOT", crate::root::root_of(&home.join("h")))
             .env("XDG_CACHE_HOME", &cache)
-            .env_remove("LAYERFS_BUNDLE")
             .env_remove("LAYERFS_BUILD")
             .output()
             .unwrap();

@@ -88,7 +88,10 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
             project: "web".to_owned(),
             branch: None,
             at: None,
-            build: None,
+            build: layerfs_protocol::daemon::DaemonBuild {
+                stamp: "unknown".to_owned(),
+                sha256: [0; 32],
+            },
             store_record: Some(worker_store::store_record(&placed.home)),
         }
         .encode()

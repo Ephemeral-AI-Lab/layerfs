@@ -137,7 +137,10 @@ fn serve(stream: std::net::TcpStream, model: &SdkValue, stall: bool) {
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
-                build: None,
+                build: layerfs_protocol::daemon::DaemonBuild {
+                    stamp: "unknown".to_owned(),
+                    sha256: [0; 32],
+                },
             }),
             Request::Sdk(sdk) if sdk.method == "sandbox.list_workspaces" => {
                 Reply::Sdk(no_workspaces())

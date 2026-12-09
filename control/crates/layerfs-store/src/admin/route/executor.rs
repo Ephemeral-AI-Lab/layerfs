@@ -173,7 +173,7 @@ impl Worker {
             None => recorded(&self.home, &self.machine)?,
         };
         let outcome = route::send_within(&endpoint, op, &request, budget)
-            .map_err(|Unreached(why)| stopped(&self.machine, why))?;
+            .map_err(|Unreached(why)| stopped(&self.home, &self.machine, why))?;
         self.endpoint = Some(endpoint);
         outcome.map_err(|refusal| match refusal.code.as_str() {
             "Unknown" => refused(
@@ -202,7 +202,7 @@ impl Worker {
         let outcome =
             route::send_observed(&endpoint, op, &request, budget).map_err(|mut failure| {
                 if failure.cause != ReadCause::Refused || route::is_mismatch(&failure.refusal) {
-                    failure.refusal = stopped(&self.machine, failure.refusal);
+                    failure.refusal = stopped(&self.home, &self.machine, failure.refusal);
                 }
                 failure
             })?;
@@ -304,7 +304,7 @@ impl Worker {
     ) -> std::result::Result<Outcome, Unreached> {
         if let Some(endpoint) = &self.endpoint {
             return route::send(endpoint, op, request, events, None)
-                .map_err(|Unreached(why)| Unreached(stopped(&self.machine, why)));
+                .map_err(|Unreached(why)| Unreached(stopped(&self.home, &self.machine, why)));
         }
         let endpoint = recorded(&self.home, &self.machine).map_err(Unreached)?;
         match route::send(&endpoint, op, request, events, None) {
@@ -312,31 +312,46 @@ impl Worker {
                 self.endpoint = Some(endpoint);
                 Ok(outcome)
             }
-            Err(Unreached(why)) => Err(Unreached(stopped(&self.machine, why))),
+            Err(Unreached(why)) => Err(Unreached(stopped(&self.home, &self.machine, why))),
         }
     }
 }
 
-/// The refusal of a call whose machine's worker did not answer: the
-/// machine is stopped, or its worker ended. A worker of another build is
-/// replaced by a start of its machine, which starts its worker from the
-/// bundle and closes the Sandboxes on it. Nothing was sent.
-fn stopped(machine: &str, why: SdkRefusal) -> SdkRefusal {
+/// The refusal of a call whose machine's recorded worker did not answer,
+/// or is of another build. A machine its record says is stopped (a
+/// `worker.json` left behind) keeps the fix `layerfs machine start M`, as
+/// one with no recorded worker does ([`recorded`]). Otherwise neither
+/// carries a runnable `fix` (review F5): a start of the machine replaces
+/// its worker and closes every Sandbox on it, and a stray older CLI would
+/// put its own build back, so the message says what a start does. Nothing
+/// was sent.
+fn stopped(home: &Path, machine: &str, why: SdkRefusal) -> SdkRefusal {
     if route::is_mismatch(&why) {
         return route::other_build(machine, why);
     }
-    let refusal = refused(
+    let record = layerfs_machine::record::machine::MachineRecord::read(home, machine);
+    if let Ok(Some(record)) = record {
+        if record.recorded_state() == Some("stopped") {
+            let refusal = refused(
+                "Unavailable",
+                format!(
+                    "machine {machine} is stopped ({}); start it with `layerfs machine start {}`",
+                    why.message,
+                    shell_word(machine)
+                ),
+            );
+            let fix = format!("layerfs machine start {}", shell_word(machine));
+            return with_fix(refusal, fix);
+        }
+    }
+    refused(
         "Unavailable",
         format!(
-            "machine {machine}'s worker did not answer ({}); start it with `layerfs machine start {machine}`",
-            why.message
-        ),
-    );
-    with_fix(
-        refusal,
-        format!(
-            "layerfs machine start {machine}",
-            machine = shell_word(machine)
+            "machine {machine}'s worker did not answer ({}); if {machine} is stopped, \
+             `layerfs machine start {}` starts it; if it runs, {}",
+            why.message,
+            shell_word(machine),
+            route::replace_with(machine)
         ),
     )
 }

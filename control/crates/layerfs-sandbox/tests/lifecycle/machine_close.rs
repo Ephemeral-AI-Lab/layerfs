@@ -130,6 +130,23 @@ fn a_lost_sweep_with_no_answer_keeps_every_record_and_names_nothing() {
 /// process `process`, in a run folder (made here) whose `owner` marker
 /// names it and is older than a start's window.
 fn worker_record(root: &Path, name: &str, process: LocalProcess) -> PathBuf {
+    let (folder, daemon) = run_folder(root, name, process);
+    write_record(
+        &paths::sandbox_record(root, name),
+        &SdkValue::map([
+            ("name", t(name)),
+            ("layout", SdkValue::Int(4)),
+            ("environment", daemon.to_record()),
+        ]),
+    )
+    .unwrap();
+    folder
+}
+
+/// Sandbox `name`'s run folder under `root` (made here) and the record of
+/// its environment `process`: the folder's `owner` marker names its
+/// record folder (made here too) and is older than a start's window.
+fn run_folder(root: &Path, name: &str, process: LocalProcess) -> (PathBuf, DaemonRecord) {
     let folder = paths::run_root(root).join(format!("layerfs-0123abcd-{name}"));
     std::fs::create_dir_all(folder.join("overlay")).unwrap();
     std::fs::write(folder.join("daemon.log"), b"x").unwrap();
@@ -151,22 +168,101 @@ fn worker_record(root: &Path, name: &str, process: LocalProcess) -> PathBuf {
         labels: Vec::new(),
         network: None,
     });
-    write_record(
-        &paths::sandbox_record(root, name),
-        &SdkValue::map([
-            ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
-            ("environment", daemon.to_record()),
-        ]),
-    )
-    .unwrap();
+    std::fs::create_dir_all(paths::sandbox_dir(root, name)).unwrap();
     let records = std::fs::canonicalize(root.join("sandbox")).unwrap();
     let owner = folder.join("owner");
     std::fs::write(&owner, records.join(name).as_os_str().as_encoded_bytes()).unwrap();
     (std::fs::File::open(&owner).unwrap())
         .set_modified(SystemTime::now() - Duration::from_secs(600))
         .unwrap();
-    folder
+    (folder, daemon)
+}
+
+/// Fills `folder` with more entries than one sweep's bound removes.
+fn more_than_a_sweep(folder: &Path) {
+    let files = layerfs_sandbox::record::sweep::BOUNDS.entries + 500;
+    for d in 0..=files / 1000 {
+        let dir = folder.join("tmp").join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..1000 {
+            std::fs::write(dir.join(f.to_string()), b"").unwrap();
+        }
+    }
+}
+
+/// `<folder>.root`, a run folder's private root.
+fn private_root(folder: &Path) -> PathBuf {
+    let mut root = folder.as_os_str().to_owned();
+    root.push(".root");
+    PathBuf::from(root)
+}
+
+/// What a create of Sandbox `name` checks first (namespaces `Validate`:
+/// "namespaces Sandbox path exists"): neither its run folder nor its
+/// private root is there.
+fn free_to_create(folder: &Path) -> bool {
+    !folder.exists() && !private_root(folder).exists()
+}
+
+/// A closed Sandbox's run folder goes whole, however many entries it holds
+/// (more than one sweep's bound: a big `tmp/` left `owner` and `tmp` behind
+/// in the migration of 2026-12-09), and so does its empty private root, so
+/// a create of the same name finds neither; another Sandbox's run folder
+/// and private root stay. Both closes do it: a worker's start
+/// (`sweep::worker_start`) and a close by the records on the side whose
+/// run root holds it (`Reach::Ended`).
+#[test]
+fn a_closed_sandbox_s_run_folder_and_private_root_go_whole_so_its_name_is_free_again() {
+    let root = new_root("whole");
+    let gone = || {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let seen = LocalProcess::observe(child.id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        seen
+    };
+    let run = worker_record(&root, "work", gone());
+    more_than_a_sweep(&run);
+    std::fs::create_dir(private_root(&run)).unwrap();
+    // another Sandbox's run folder (its owner is not this side's record) and
+    // its private root
+    let other = paths::run_root(&root).join("layerfs-0123abcd-work2");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("owner"), b"/elsewhere/sandbox/work2").unwrap();
+    std::fs::write(other.join("notes"), b"x").unwrap();
+    std::fs::create_dir(private_root(&other)).unwrap();
+
+    let swept = layerfs_sandbox::record::sweep::worker_start(&root);
+    assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+    assert!(
+        free_to_create(&run),
+        "{} or its .root is left",
+        run.display()
+    );
+    assert!(!paths::sandbox_dir(&root, "work").exists());
+    assert!(other.join("notes").is_file() && private_root(&other).is_dir());
+
+    // a close by the records of a Sandbox whose run folder is in this
+    // home's run root (its runtime ran in this process)
+    let (run, daemon) = run_folder(&root, "a", gone());
+    more_than_a_sweep(&run);
+    std::fs::create_dir(private_root(&run)).unwrap();
+    started_on(&root, "dev", "a", &[("environment", daemon.to_record())]);
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(&root, "dev", Reach::Ended, &mut events).unwrap();
+    assert_eq!(closed.closed, ["a"], "{closed:?}");
+    assert!(
+        free_to_create(&run),
+        "{} or its .root is left",
+        run.display()
+    );
+    assert!(other.join("notes").is_file() && private_root(&other).is_dir());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A worker that starts serving closes every Sandbox of the previous
