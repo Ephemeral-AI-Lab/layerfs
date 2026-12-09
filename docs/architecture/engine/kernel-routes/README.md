@@ -104,16 +104,19 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     containers (`active == 0`), leaving live mounted pooled containers for
     launcher cleanup consistently with non-pooled mounts.
   - **Empty and tiny flat roots (`0..=16` root files `<= 1 MiB`, no
-    subdirectories):** Empty roots are served from a 16 KiB-block sparse-raw
-    container pool (`template-16k.raw` formatted directly with
+    subdirectories):** Empty roots (`0` entries) are served from a 16 KiB-block
+    sparse-raw container pool (`template-16k.raw` formatted directly with
     `newfs_apfs -e -b 16384`, adding fresh APFS slices via `newfs_apfs -A -e`
-    during idle teardown when `active == 0` so slice provisioning never contends
-    with active Workspace I/O, and rotating containers off-path after 12
-    retired slices or `> 64 MiB` physical usage). Tiny flat non-empty roots
+    synchronously in `acquire_empty` when no pre-created slice is ready — even if
+    another Workspace on that container is active — while `release_empty`
+    triggers background slice pre-provisioning when a container returns to
+    `active == 0`, and containers rotate off-path after 12 retired slices or
+    `> 64 MiB` physical usage). Tiny flat non-empty roots
     (`1..=16` root files `<= 1 MiB`) check the warm parked volume and
-    `apfs-cache` caches first, and on cold mount clone `template-16k.raw` so
-    both clean remounts and heavy write workloads (`seq_write_1g`, `cp_5000`)
-    combine parked warm speed with full 16 KiB sparse-raw write throughput.
+    `apfs-cache` caches first, and on cold mount clone `template-16k.raw` into
+    an independent `ws-<ns>.raw` (never pooled) so both clean remounts and
+    heavy write workloads (`seq_write_1g`, `cp_5000`) combine parked warm speed
+    with full 16 KiB sparse-raw write throughput.
   - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in
     O(1) via `clonefile(2)` (LRU 16 roots).
   - **Cold non-empty roots** load the cached sparse blocks of `template.raw`

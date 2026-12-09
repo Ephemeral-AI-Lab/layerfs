@@ -384,7 +384,11 @@ fn omap_leaf_val(paddr: u64) -> Vec<u8> {
 }
 
 fn var_toc_len(n: usize) -> usize {
-    align8(n * 8).max(64)
+    align64(n * 8).max(64)
+}
+
+const fn align64(n: usize) -> usize {
+    (n + 63) & !63
 }
 
 fn var_fits(records: &[(Vec<u8>, Vec<u8>)], end_off: usize) -> bool {

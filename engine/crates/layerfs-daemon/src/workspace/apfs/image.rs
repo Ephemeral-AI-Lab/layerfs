@@ -178,6 +178,7 @@ impl ApfsCache {
     /// daemon of this exact directory, ejecting any attached disk devices
     /// before removing backing files.
     pub(crate) fn reclaim_work(&self) -> Vec<String> {
+        let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
         if !self.work_root.exists() {
             return Vec::new();
         }
@@ -318,6 +319,7 @@ impl ApfsCache {
         self.ensure_dirs()
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
         let template = self.cache_root.join("template-16k.raw");
+        let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
         if template.is_file() {
             return Ok(template);
         }
