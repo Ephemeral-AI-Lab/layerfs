@@ -153,69 +153,30 @@ mod machines {
             State::Ready
         );
         // what a live read or a start found stays until it changes
-        // a worker of another build is replaced by a start, which keeps
-        // the Sandboxes on the machine (2026-12-09)
+        // a worker of another build is replaced by a start, which closes
+        // the Sandboxes on the machine (one root, one build, 2026-12-09)
         let outdated = dev("running").broken_as(Reason::Outdated, "worker of another build");
-        assert_eq!(
-            broken(&outdated.recorded(0)),
-            (Reason::Outdated, Some("layerfs machine start dev"))
-        );
+        assert_eq!(broken(&outdated.recorded(0)), (Reason::Outdated, None));
         let on_it = outdated.recorded(2);
-        assert_eq!(broken(&on_it).1, Some("layerfs machine start dev"));
+        assert_eq!(broken(&on_it).1, None);
         assert_eq!(
             outdated.message(&on_it, 2).as_deref(),
             Some(
                 "worker of another build; 2 Sandboxes are on it, which `layerfs machine start dev` \
-                 keeps"
+                 closes"
             )
         );
-        // the verdict is kept in `outdated_by` alone: a build older than
-        // that field reads `reason` as its own and would show the machine
-        // broken there
-        assert_eq!(outdated.reason(), None);
-        assert_eq!(outdated.field("error"), Some(&SdkValue::Null));
-        assert_eq!(outdated.current_reason(), Some(Reason::Outdated));
-        // an earlier build's verdict, `reason` beside `outdated_by`, reads as
-        // before
-        let this_build = layerfs_machine::route::Hello::this_build().to_sdk();
-        let earlier_here = machine(
-            "dev",
-            r#"{"platform":"lima","vm_name":"layerfs-0-dev","state":"running","reason":"outdated","error":"said then"}"#,
-        )
-        .with("outdated_by", this_build);
-        assert_eq!(earlier_here.current_reason(), Some(Reason::Outdated));
-        let state = earlier_here.recorded(0);
+        // the verdict is a reason like any other, kept in `reason`
+        assert_eq!(outdated.reason(), Some(Reason::Outdated));
         assert_eq!(
-            earlier_here.message(&state, 0).as_deref(),
-            Some("said then")
+            outdated.field("error"),
+            Some(&SdkValue::text("worker of another build"))
         );
-        // `outdated` holds for the build that recorded it, which the record
-        // keeps: one another build recorded (it expects another worker), or
-        // one recorded before the build was kept, is not this build's
-        // verdict, and the record reads as its recorded state
-        assert!(outdated.outdated_here());
-        let another = SdkValue::map([
-            ("protocol", SdkValue::Int(3)),
-            ("bundle", SdkValue::text("another build")),
-        ]);
-        let theirs = outdated.clone().with("outdated_by", another.clone());
-        assert!(!theirs.outdated_here());
-        assert_eq!(theirs.reason(), None);
-        assert_eq!(theirs.current_reason(), None);
-        assert_eq!(theirs.recorded(2), State::Ready);
-        assert_eq!(theirs.message(&theirs.recorded(2), 2), None);
-        let stopped = dev("stopped").broken_as(Reason::Outdated, "worker of another build");
-        let stopped = stopped.with("outdated_by", another);
-        assert_eq!(stopped.recorded(0), State::Stopped);
-        let earlier = machine(
-            "dev",
-            r#"{"platform":"lima","vm_name":"layerfs-0-dev","state":"running","reason":"outdated","error":"the worker is of another build"}"#,
-        );
-        assert_eq!(earlier.recorded(0), State::Ready);
-        // another reason, or a mended record, keeps no `outdated_by`
-        assert_eq!(outdated.clone().mended().field("outdated_by"), None);
+        // a mended record is not broken
+        assert_eq!(outdated.clone().mended().reason(), None);
+        assert_eq!(outdated.clone().mended().recorded(0), State::Ready);
         let silent = outdated.broken_as(Reason::NotAnswering, "no answer");
-        assert_eq!(silent.field("outdated_by"), None);
+        assert_eq!(broken(&silent.recorded(0)), (Reason::NotAnswering, None));
         let down = dev("stopped").broken_as(Reason::EngineDown, "Docker does not answer");
         let fix = if cfg!(target_os = "macos") {
             "open -a Docker"
@@ -269,10 +230,7 @@ mod machines {
         );
         // a gone owner (id 0): dead create reads broken failed; dead remove/start/stop are ignored on read
         let unresolved = held("machine.create", 0, true);
-        assert_eq!(
-            broken(&unresolved.recorded(0)),
-            (Reason::Failed, Some("layerfs machine start dev"))
-        );
+        assert_eq!(broken(&unresolved.recorded(0)), (Reason::Failed, None));
         let lost_start = held("machine.start", 0, true);
         assert_eq!(lost_start.recorded(0), State::Ready);
         let stale = held("machine.remove", 0, false);

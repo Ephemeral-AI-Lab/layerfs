@@ -203,21 +203,23 @@ impl Sandbox {
             labels: self.labels().to_vec(),
         })
     }
-    /// The daemon's endpoint while that exact process runs. A daemon that
-    /// exited (crash, kill) is the stopped observation
-    /// ([`WireFailure::container_stopped`]): its Workspaces went with it.
+    /// The daemon's recorded endpoint. Whether it is gone is decided by
+    /// one look at it (one-root §3.4a, `Dial::hello_once`), not from its
+    /// process here. One this process started and
+    /// has reaped exited: the stopped observation
+    /// ([`WireFailure::container_stopped`]).
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
         if self.environment {
             return Err(self.invalid("an environment has no daemon endpoint"));
         }
-        let Some(process) = self.process else {
+        if self.process.is_none() {
             return Err(self.invalid("running endpoint admission"));
-        };
+        }
         if self.port == 0 || self.stop_attempted || self.delete_attempted {
             return Err(self.invalid("running endpoint admission"));
         }
-        self.reap();
-        if !process.alive() {
+        let started = lock_child(&self.child).is_some();
+        if started && self.reap() {
             let mut failure = self.invalid(crate::runtime::STOPPED);
             failure.observed_container = Some(self.id);
             return Err(failure);
@@ -391,6 +393,12 @@ impl Sandbox {
             requested_container: Some(self.id),
         })
     }
+}
+
+/// The daemon this process started, under its lock (whole after a holder's
+/// panic).
+fn lock_child(child: &Mutex<Option<Child>>) -> std::sync::MutexGuard<'_, Option<Child>> {
+    child.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 impl Drop for Sandbox {

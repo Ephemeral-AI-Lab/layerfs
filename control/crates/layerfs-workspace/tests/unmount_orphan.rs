@@ -4,10 +4,9 @@
 //! list`), settled as an unmount settles them. A record of another Store is
 //! left alone; a command still running, or a mount point still mounted,
 //! refuses it `Busy`, and `force` cancels the commands first (and forces a
-//! mount off, on macOS here); an overlay the dead daemon left holding
-//! changes refuses it `Dirty` until `--discard`, and one that holds none
-//! (the empty template every overlay starts as) goes with the records; the
-//! unmount record and its lease go with it. A record with no name is
+//! mount off, on macOS here); the overlay the gone daemon left goes with
+//! the records whatever it holds (one-root §3.4a: no `Dirty`, no
+//! `--discard` needed); the unmount record and its lease go with it. A record with no name is
 //! unmounted by its id (`host:<id>`).
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -182,7 +181,7 @@ fn an_unmount_never_forgets_another_store_s_workspace() {
     for named in [peer.to_str().unwrap(), "peer"] {
         let refused = serve::unmount(&shop, Some(named), false, true).unwrap_err();
         assert_eq!(refused.code, "NotMounted", "{refused:?}");
-        assert!(!discovery::forget_orphan(&shop, named, true, true).unwrap());
+        assert!(!discovery::forget_orphan(&shop, named, true).unwrap());
     }
     assert_eq!(left(&home), ["agent", "peer"]);
     assert!(folder_of(&home, 2).is_dir());
@@ -258,89 +257,23 @@ fn a_mount_point_still_mounted_refuses_the_forgetting() {
     assert_eq!(left(&home), ["agent", "held", "peer"]);
 }
 
+/// The gone daemon's overlay of the Workspace goes with its records,
+/// whatever it holds (one-root §3.4a): an overlay with changes no Commit
+/// took, a torn one or an empty one, with no `Dirty` and no `--discard`.
 #[test]
-fn an_overlay_the_dead_daemon_left_needs_discard() {
-    let home = home("overlay");
-    // the dead daemon's private copy of `agent`'s changes (namespace 7)
-    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
-    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
-    std::fs::write(&overlay, b"changes").unwrap();
-    std::fs::write(overlay.with_extension("sqlite-wal"), b"wal").unwrap();
-    let refused = unmount(&home, "agent").unwrap_err();
-    assert_eq!(refused.code, "Dirty", "{refused:?}");
-    assert!(refused.message.contains("daemon is gone"), "{refused:?}");
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs workspace unmount host:agent --discard"),
-        "{refused:?}"
-    );
-    assert!(overlay.is_file(), "a refusal removes nothing");
-    assert_eq!(left(&home), ["agent", "peer"]);
-    // discarded: the overlay goes with the records
-    let answer = unmount_with(&home, "agent", true, false).unwrap();
-    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
-    assert_eq!(left(&home), ["peer"]);
-    assert!(!overlay.exists() && !overlay.with_extension("sqlite-wal").exists());
-    // an empty overlay holds nothing: no flag is needed
-    let home = self::home("empty-overlay");
-    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
-    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
-    std::fs::write(&overlay, b"").unwrap();
-    let answer = unmount(&home, "agent").unwrap();
-    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
-    assert!(!overlay.exists());
-}
-
-/// An overlay at `path` as a daemon starts one, a copy of the overlay
-/// crate's schema with no rows; `changed` adds a directory entry, a change.
-fn overlay_at(path: &Path, changed: bool) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let db = rusqlite::Connection::open(path).unwrap();
-    db.execute_batch(include_str!(
-        "../../../../engine/crates/layerfs-overlay/sql/schema.sql"
-    ))
-    .unwrap();
-    if changed {
-        db.execute("INSERT INTO fs_entry VALUES (1, x'61', 1, 2, 0)", [])
-            .unwrap();
+fn an_overlay_the_gone_daemon_left_goes_with_the_records() {
+    for (tag, bytes) in [("overlay", &b"changes"[..]), ("empty-overlay", &b""[..])] {
+        let home = home(tag);
+        // the gone daemon's private copy of `agent`'s changes (namespace 7)
+        let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
+        std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+        std::fs::write(&overlay, bytes).unwrap();
+        std::fs::write(overlay.with_extension("sqlite-wal"), b"wal").unwrap();
+        let answer = unmount(&home, "agent").unwrap();
+        assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+        assert_eq!(left(&home), ["peer"]);
+        assert!(!overlay.exists() && !overlay.with_extension("sqlite-wal").exists());
     }
-}
-
-/// Every overlay starts as a copy of the empty template: one the daemon
-/// never wrote a change to holds none, and goes with the records without
-/// `--discard`; one with a change refuses `Dirty`, survives the refusal
-/// byte for byte, and goes only with `--discard`.
-#[test]
-fn only_an_overlay_holding_changes_needs_discard() {
-    let home = home("template");
-    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
-    overlay_at(&overlay, false);
-    let answer = unmount(&home, "agent").unwrap();
-    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
-    assert_eq!(left(&home), ["peer"]);
-    assert!(!overlay.exists());
-    let home = self::home("changed");
-    let overlay = home.join("run/daemon/shop/overlay/7.sqlite");
-    overlay_at(&overlay, true);
-    let bytes = std::fs::read(&overlay).unwrap();
-    let refused = unmount(&home, "agent").unwrap_err();
-    assert_eq!(refused.code, "Dirty", "{refused:?}");
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs workspace unmount host:agent --discard"),
-        "{refused:?}"
-    );
-    // read only: the same bytes, and no journal beside it
-    assert_eq!(std::fs::read(&overlay).unwrap(), bytes);
-    let beside: Vec<_> = std::fs::read_dir(overlay.parent().unwrap())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(beside, ["7.sqlite"]);
-    assert_eq!(left(&home), ["agent", "peer"]);
-    let answer = unmount_with(&home, "agent", true, false).unwrap();
-    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
-    assert!(!overlay.exists());
 }
 
 /// A record with no name (one mounted before every mount had a name) is

@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 use layerfs_api::home::{paths, read_record};
-use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::Write;
 use std::path::Path;
@@ -498,21 +497,15 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         ));
         return;
     }
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
         not_run(&format!(
-            "workspace mount skipped for {store} (LAYERFS_DAEMON unset; it needs a daemon)"
+            "workspace mount skipped for {store} (LAYERFS_BUILD unset; it needs a daemon)"
         ));
         return;
     };
     if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {
         std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "50");
     }
-    call(
-        home,
-        "machine.update",
-        &[("machine", t(HOST_MACHINE)), ("daemon", t(&daemon))],
-    )
-    .unwrap_or_else(|e| panic!("I1 machine.update {HOST_MACHINE}: {e:?}"));
 
     let seq = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();

@@ -351,18 +351,6 @@ pub fn copy_out(spec: &Spec, source: &str, file: &Path) -> Result<(), MachineErr
     guest_of(spec)?.copy_out(&spec.tools, source, file)
 }
 
-/// One shell script (`body`, with positional arguments `args`) in a
-/// running machine's guest, as root, never through its worker: its stdout.
-pub(crate) fn guest_script(
-    spec: &Spec,
-    what: &str,
-    body: &str,
-    args: &[&str],
-) -> Result<String, MachineError> {
-    spec.validate()?;
-    guest_of(spec)?.script(&spec.tools, what, body, args)
-}
-
 /// How the host reaches a running machine's guest; an in-process machine
 /// has none (its files are the host's own).
 fn guest_of(spec: &Spec) -> Result<Guest, MachineError> {

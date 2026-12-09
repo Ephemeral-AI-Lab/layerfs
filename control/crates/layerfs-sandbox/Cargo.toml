@@ -31,8 +31,6 @@ nix = { version = "=0.31.3", features = [
     "dir",
 ] }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
-# Reads a gone daemon's overlay read-only: whether it holds changes.
-rusqlite = { version = "=0.40.2", features = ["cache"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.5", features = ["fs"] }

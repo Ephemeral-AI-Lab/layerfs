@@ -26,11 +26,11 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
     };
     let later = if seen.in_process {
         match name == layerfs_home::names::HOST_MACHINE {
-            true => install::host_daemon(probe.home, probe.options.build),
+            true => install::host_daemon(probe.options.build),
             false => None,
         }
     } else {
-        install::bundle(&seen.record).or_else(|| match seen.running {
+        install::bundle().or_else(|| match seen.running {
             true => data_disk(probe, name, seen.free_disk),
             false => None,
         })

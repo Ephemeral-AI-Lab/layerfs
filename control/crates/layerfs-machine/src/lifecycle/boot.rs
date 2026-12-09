@@ -1,12 +1,14 @@
 //! `machine.start` (#535 D11: the only call that starts a machine): it
-//! dials the worker its `worker.json` records and, when none is recorded or
-//! the provider says the machine is not running, starts the machine and its
-//! worker, waits until it is ready (a readiness wait, not a retry) and
-//! replaces `worker.json`. A recorded worker that does not answer on a
-//! machine that runs is never started over: that would end it and every
-//! Sandbox on it, so the machine is recorded `broken` `not_answering` and
-//! the start refused. Two processes starting the same machine take turns
-//! on its `start.lock`.
+//! dials the worker its `worker.json` records; when that worker answers its
+//! secret and is this build's, nothing is touched there (`start.rs` then
+//! closes only the home's records of the Sandboxes it no longer holds,
+//! `Reach::Lost`). Otherwise (none
+//! recorded, the machine stopped, its worker silent or of another build,
+//! the VM or Docker restarted) it closes every Sandbox on the machine
+//! (one root, one build, 2026-12-09: Sandboxes are ephemeral), starts the
+//! machine and its worker from the bundle, waits until it is ready (a
+//! readiness wait, not a retry) and replaces `worker.json`. Two processes
+//! starting the same machine take turns on its `start.lock`.
 //!
 //! A start that has something to do records its `op` in the machine's
 //! record before its first effect (call surface 2.0), moves its phase as
@@ -15,10 +17,12 @@
 //! `not_answering` when the worker it started is not one this build may
 //! use; broken `failed` when its provider refused. A lost reply keeps the
 //! `op`, uncertain (unowned), and the next machine write settles it into
-//! `last_op` (`machine get <m> --with live` preserves `op`). A worker of
-//! another build is replaced only by `machine.start`, which keeps the
-//! machine's Sandboxes (`upgrade.rs`); any other call that needs the worker
-//! is refused, naming that start.
+//! `last_op` (`machine get <m> --with live` preserves `op`). Only
+//! `machine.start` starts a machine or replaces its worker; any other call
+//! that needs the worker ([`running`]) is refused `Unavailable`, naming
+//! that start, when the machine is stopped, its worker is not recorded,
+//! does not answer, or is of another build (one-root §3.3; reads never
+//! start machines, #535 P4).
 use super::progress::Phases;
 use super::stop::CHECK;
 use crate::platform::{self as adapters, Code, HostOs, Platform, Route};
@@ -27,8 +31,8 @@ use crate::record::adapter_spec::{
 };
 use crate::record::machine::{MachineRecord, START};
 use crate::route::{self, Endpoint};
-use crate::status::state::{replace_worker, upgrade_worker, OUTDATED_BY};
-use crate::{MachineUsers, Related};
+use crate::status::state::start_fix;
+use crate::{Closed, Reach, Related};
 use layerfs_home::lock::home;
 use layerfs_home::record::intent::Op;
 use layerfs_home::reply::events::Events;
@@ -48,29 +52,69 @@ const START_WAIT: Duration = Duration::from_secs(600);
 const PHASES: [&str; 3] = ["bundle", "boot", "worker"];
 const DOCKER_PHASES: [&str; 4] = ["bundle", "image", "boot", "worker"];
 
-/// The worker of machine `name`, started (as `machine.start` starts it) if
-/// it does not answer its secret; `None` when the machine's calls run in
-/// this process (`native` on macOS and Linux). What a call that needs the machine's worker
-/// asks before it sends one.
+/// The worker of machine `name`, when it answers its secret and is this
+/// build's; `None` when the machine's calls run in this process (`native`
+/// on macOS and Linux). What a call that needs the machine's worker asks
+/// before it sends one. It never starts a machine (one-root §3.3): with no
+/// worker recorded, or one that does not answer on a machine its provider
+/// reports not running, the call is refused `Unavailable` with the fix
+/// `layerfs machine start M`; a worker that runs and does not answer, or
+/// answers and is of another build, is refused the same way (only
+/// `machine.start` replaces it, closing the Sandboxes on the machine).
 pub fn running(home: &Path, name: &str, related: Related) -> Result<Option<Endpoint>> {
     let mut sink = |_| {};
-    bring_up(home, name, related, None, &mut Events::new(&mut sink))?;
+    let mut events = Events::new(&mut sink);
+    super::settle::touch_with(home, name, Some((&mut events, "bundle")))?;
+    let record = machine_of(home, name)?;
+    if record.platform()?.route(HostOs::current()) == Route::InProcess {
+        return Ok(None);
+    }
+    match answers(home, name, &record)? {
+        Answer::Ready => {}
+        Answer::Outdated(mismatch, noted) => {
+            return Err(outdated(home, name, mismatch, related, noted))
+        }
+        Answer::Silent(silent) => {
+            let why = silent.message.clone();
+            not_running(home, name, &record, related, silent, &mut events)?;
+            return Err(stopped(name, Some(&why)));
+        }
+        Answer::Unrecorded => return Err(stopped(name, None)),
+    }
     Ok(record::worker(home, name)?.map(|endpoint| endpoint_of(&endpoint)))
+}
+
+/// A call that needs machine `name`'s worker while the machine is not
+/// running (no worker recorded, or one that does not answer, `silent`, on
+/// a machine its provider reports not running): `Unavailable`, the fix
+/// `layerfs machine start M` (one-root §3.3: only that call starts a
+/// machine; reads never do).
+fn stopped(name: &str, silent: Option<&str>) -> SdkRefusal {
+    let said = match silent {
+        Some(why) => format!("its worker does not answer ({why})"),
+        None => "no worker of it is recorded".to_owned(),
+    };
+    let message = format!(
+        "machine {name} is not running: {said}; `layerfs machine start {}` starts it",
+        shell_word(name)
+    );
+    with_fix(refused("Unavailable", message), start_fix(name))
 }
 
 /// Makes machine `name`'s worker answer its secret and be this build's:
 /// `None` when it already did (or the machine's calls run in this
-/// process), `Some("started")` when the machine and its worker were
-/// started, `Some("upgraded")` when a worker of another build was replaced
-/// with this build's, which only `machine.start` does (`upgrade`, its
-/// users; any other call is refused, naming that start).
+/// process), else what closing the Sandboxes on the machine did once the
+/// machine and its worker were started from the bundle. With `replace`
+/// (`machine.start`) a worker of another build, or one that runs and does
+/// not answer, is replaced too; without it that is refused, naming the
+/// start.
 pub(super) fn bring_up(
     home: &Path,
     name: &str,
     related: Related,
-    upgrade: Option<&dyn MachineUsers>,
+    replace: bool,
     events: &mut Events<'_>,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<Closed>> {
     super::settle::touch_with(home, name, Some((events, "bundle")))?;
     let record = machine_of(home, name)?;
     let kind = record.platform()?;
@@ -79,7 +123,7 @@ pub(super) fn bring_up(
     }
     match answers(home, name, &record)? {
         Answer::Ready => return Ok(None),
-        Answer::Outdated(mismatch, noted) if upgrade.is_none() => {
+        Answer::Outdated(mismatch, noted) if !replace => {
             return Err(outdated(home, name, mismatch, related, noted))
         }
         _ => {}
@@ -90,17 +134,15 @@ pub(super) fn bring_up(
     let record = machine_of(home, name)?;
     match answers(home, name, &record)? {
         Answer::Ready => return Ok(None),
-        Answer::Silent(silent) => not_running(home, name, &record, related, silent, events)?,
-        Answer::Unrecorded => {}
-        Answer::Outdated(mismatch, noted) => {
-            let Some(users) = upgrade else {
-                return Err(outdated(home, name, mismatch, related, noted));
-            };
-            let users = (related, users);
-            return super::upgrade::replace(home, name, &record, users, mismatch, events);
+        Answer::Silent(silent) if !replace => {
+            not_running(home, name, &record, related, silent, events)?
         }
+        Answer::Outdated(mismatch, noted) if !replace => {
+            return Err(outdated(home, name, mismatch, related, noted))
+        }
+        Answer::Silent(_) | Answer::Outdated(..) | Answer::Unrecorded => {}
     }
-    Ok(start(home, name, &record, related, None, events)?.then_some("started"))
+    start(home, name, &record, related, events)
 }
 
 /// What the recorded worker said to one hello.
@@ -117,10 +159,9 @@ enum Answer {
 }
 
 /// Whether the recorded worker answers its secret and is this build's; a
-/// record that says otherwise then is put right (an `outdated` another
-/// build recorded included). A worker of another build is recorded
-/// `outdated` by this build ([`MachineRecord::broken_as`]) and answered as
-/// such: only `machine.start` replaces it.
+/// record that says otherwise then is put right. A worker of another build
+/// is recorded broken `outdated` ([`MachineRecord::broken_as`]) and
+/// answered as such: only `machine.start` replaces it.
 fn answers(home: &Path, name: &str, record: &MachineRecord) -> Result<Answer> {
     let Some(recorded) = record::worker(home, name)? else {
         return Ok(Answer::Unrecorded);
@@ -133,15 +174,14 @@ fn answers(home: &Path, name: &str, record: &MachineRecord) -> Result<Answer> {
     if let Some(mismatch) = hello.mismatch(&endpoint.address.to_string()) {
         let noted = {
             let _lock = home::take(home)?;
-            record::update(home, name, |record| match record.current_reason() {
+            record::update(home, name, |record| match record.reason() {
                 Some(Reason::Outdated) => record,
                 _ => record.broken_as(Reason::Outdated, &mismatch.message),
             })
         };
         return Ok(Answer::Outdated(mismatch, noted.err()));
     }
-    let verdict = record.reason().is_some() || record.field(OUTDATED_BY).is_some();
-    if record.recorded(0) != State::Ready || verdict {
+    if record.recorded(0) != State::Ready || record.reason().is_some() {
         let _lock = home::take(home)?;
         record::update(home, name, |record| {
             record.with("state", SdkValue::text("running")).mended()
@@ -150,15 +190,16 @@ fn answers(home: &Path, name: &str, record: &MachineRecord) -> Result<Answer> {
     Ok(Answer::Ready)
 }
 
-/// A recorded worker whose hello failed (`silent`) is never replaced by a
-/// start while its machine runs: the start would end that worker and every
-/// Sandbox on it, which only `machine stop` may do (its `InUse` guard, or
-/// `--force`). The provider is asked once, of the VM alone, within
-/// [`CHECK`]: a machine it reports running is recorded `broken`
-/// `not_answering` and refused `Unavailable`, the fix a stop and a start
-/// and the message naming how many Sandboxes are on it; one it cannot say
-/// of is refused too, its doctor as the fix. A stopped, failed or missing
-/// one is started.
+/// A recorded worker whose hello failed (`silent`), for a call other than
+/// `machine.start`: replacing it while its machine runs would close every
+/// Sandbox on it, which only `machine.start` (or `machine.stop`) does. The
+/// provider is asked once, of the VM alone, within [`CHECK`]: a machine it
+/// reports running is recorded `broken` `not_answering` and refused
+/// `Unavailable`, the fix `machine start` and the message naming how many
+/// Sandboxes are on it; one it cannot say of is refused too, its doctor as
+/// the fix. For a stopped, failed or missing one it answers `Ok`, and the
+/// caller refuses the call as for a stopped machine (or, for a create's
+/// rerun, starts it).
 fn not_running(
     home: &Path,
     name: &str,
@@ -192,7 +233,9 @@ fn not_running(
     };
     let sandboxes = (related.sandboxes_on)(home, name).map_or(0, |on| on.len());
     let mut message = format!(
-        "machine {name} {said}; a start would replace that worker and end every Sandbox on it"
+        "machine {name} {said}; `layerfs machine start {}` replaces that worker and closes every \
+         Sandbox on it",
+        shell_word(name)
     );
     if sandboxes > 0 {
         message.push_str(&format!("; {}", crate::status::state::count(sandboxes)));
@@ -207,36 +250,30 @@ fn not_running(
         "; `layerfs machine doctor {}` says why",
         shell_word(name)
     ));
-    let refusal = refused("Unavailable", message);
-    Err(with_fix(refusal, replace_worker(name, sandboxes)))
+    // no runnable `fix` (review F5): the message names the start
+    Err(refused("Unavailable", message))
 }
 
 /// `mismatch` (a worker of another build) as a call that needs the worker
-/// refuses it: `machine start`, which replaces the worker and keeps the
-/// Sandboxes on the machine, as its `fix`, the message naming how many.
+/// refuses it ([`route::other_build`]): its message names `machine start`
+/// with the CLI meant, which replaces the worker and closes the Sandboxes
+/// on the machine; it carries no runnable `fix` (review F5).
 fn outdated(
-    home: &Path,
+    _home: &Path,
     name: &str,
-    mut mismatch: SdkRefusal,
-    related: Related,
+    mismatch: SdkRefusal,
+    _related: Related,
     unrecorded: Option<SdkRefusal>,
 ) -> SdkRefusal {
-    let sandboxes = (related.sandboxes_on)(home, name).map_or(0, |on| on.len());
-    if sandboxes > 0 {
-        let count = crate::status::state::count(sandboxes);
-        mismatch.message.push_str(&format!("; {count}"));
-    }
-    mismatch.message.push_str(&format!(
-        "; {} replaces it with this build's",
-        route::replace_with(name)
-    ));
+    let mut refusal = route::other_build(name, mismatch);
     if let Some(why) = unrecorded {
-        mismatch.message.push_str(&format!(
+        refusal.message.push_str(&format!(
             "; its record could not be written: {}",
             why.message
         ));
     }
-    with_fix(mismatch, upgrade_worker(name))
+    // no runnable `fix` (review F5): the message names the start
+    refusal
 }
 
 /// The record of machine `name` with `op` at `phase`, written; the phase
@@ -267,21 +304,19 @@ enum Ended {
     Unready(Box<adapters::Running>, Reason, SdkRefusal),
 }
 
-/// What a start runs just before it stops the machine's old worker, after
-/// every phase that may load or wait (`upgrade::replace`'s carry): its
-/// refusal ends the start with nothing stopped.
-pub(super) type BeforeStop<'a> = Option<&'a mut dyn FnMut() -> Result<()>>;
-
 /// Starts machine `name` (its `record`) and records its worker; under its
-/// start lock. `before_stop` runs once, just before the old worker stops.
+/// start lock. Once the old worker is confirmed stopped, and before the new
+/// one is minted, the Sandboxes on the machine are closed by their records
+/// ([`Reach::Ended`]: what ran there ended with that worker, and the new
+/// worker's start sweeps its own records of them). Answers what that close
+/// did; `None` when the start was stopped before its provider was asked.
 pub(super) fn start(
     home: &Path,
     name: &str,
     machine: &MachineRecord,
     related: Related,
-    mut before_stop: BeforeStop<'_>,
     events: &mut Events<'_>,
-) -> Result<bool> {
+) -> Result<Option<Closed>> {
     machine
         .vm_present()
         .map_err(|r| related.nameless_fix(home, name, r))?;
@@ -295,6 +330,7 @@ pub(super) fn start(
     };
     let mut op = Op::begin(START, "bundle", SdkValue::Null)?;
     op = enter(home, name, op, "bundle", &mut phases)?;
+    let mut closed = Closed::default();
     let mut run = || -> std::result::Result<Option<adapters::Running>, Ended> {
         let bundle = crate::setup::bundle::bundle().map_err(Ended::Before)?;
         // the first start pins its Engine before anything is made in it (an
@@ -318,11 +354,12 @@ pub(super) fn start(
         // A new worker must replace a stopped one: its fresh incarnation
         // would mark every intent the old worker still serves dead. Stop it
         // and confirm the provider and its endpoint are gone; a start that
-        // cannot confirm mints no token and settles nothing.
-        if let Some(before) = before_stop.as_mut() {
-            before().map_err(Ended::Before)?;
-        }
+        // cannot confirm mints no token, settles nothing and closes nothing.
         stop_old(home, name, &spec).map_err(Ended::Before)?;
+        // what ran on the old worker ended with it: the home's records of
+        // the Sandboxes on the machine go before the new worker serves
+        closed =
+            (related.close_on)(home, name, Reach::Ended, phases.events()).map_err(Ended::Before)?;
         let pre_boot = if loads { "image" } else { "bundle" };
         phases.checkpoint(pre_boot, name).map_err(Ended::Before)?;
         // Persist the ordered token before the worker exists, so the worker
@@ -362,11 +399,11 @@ pub(super) fn start(
             save_running(home, name, &running)?;
             pin(home)?;
             phases.end();
-            Ok(true)
+            Ok(Some(closed))
         }
         Ok(None) => {
             record::update(home, name, MachineRecord::without_op)?;
-            Ok(false)
+            Ok(None)
         }
         Err(Ended::Before(refusal)) => {
             record::update(home, name, |record| {
@@ -509,6 +546,17 @@ pub fn start_lock(home: &Path, name: &str) -> Result<StartLock> {
 pub(super) fn new_start_lock(home: &Path, name: &str) -> Result<StartLock> {
     let path = layerfs_home::disk::paths::machine_dir(home, name).join("start.lock");
     layerfs_home::lock::entity::take_current_making(&path, START_WAIT, &held(name))
+}
+
+/// Whether machine `name`'s recorded worker answers its secret and is this
+/// build's: what a stop asks before it closes the Sandboxes on the machine
+/// through it. One hello, never a start.
+pub(super) fn this_builds(home: &Path, name: &str) -> Result<bool> {
+    let Some(endpoint) = recorded(home, name)? else {
+        return Ok(false);
+    };
+    Ok(route::hello(&endpoint)
+        .is_ok_and(|hello| hello.mismatch(&endpoint.address.to_string()).is_none()))
 }
 
 /// The worker endpoint `machine/<name>/worker.json` records, as the client

@@ -22,7 +22,7 @@ pub use forced::{
     AbortDisposition, CommitKnowledge, DetachDisposition, ForceUnmounted, ForcedCleanup,
     ForcedFacts, ForcedOutcome,
 };
-pub use hello::{DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
+pub use hello::{DaemonBuild, DaemonPhase, DaemonStatus, FileIdentity, HelloRequest, StoreSession};
 pub use mount::{
     MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, TeardownCustody, TeardownStage,
     MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE,

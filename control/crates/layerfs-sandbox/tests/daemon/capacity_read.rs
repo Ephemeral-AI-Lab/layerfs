@@ -154,6 +154,7 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
                     overlay_sqlite: Some("3.51.0".into()),
                     store_sqlite: Some("3.51.0".into()),
                     store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                    build: None,
                 })
             }
             Request::EndSession => {

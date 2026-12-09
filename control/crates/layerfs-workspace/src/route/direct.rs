@@ -59,11 +59,12 @@ pub fn call(
             writeback,
             workspaces,
             target: at,
+            force,
         } => serve::mount(
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, workspaces, at.as_deref()),
+            (writeback, force, workspaces, at.as_deref()),
         ),
         Call::Commit {
             ref path,

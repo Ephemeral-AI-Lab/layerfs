@@ -134,8 +134,8 @@ $ layerfs workspace list
 Mount a project's Branch in a Sandbox, or on this host.
 
 ```text
-CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P]) [--name N] [--writeback]
-Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback })
+CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P]) [--name N] [--writeback] [--force]
+Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback, force })
 ```
 
 | Argument | Kind | Rule |
@@ -147,6 +147,7 @@ Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, na
 | `path` option | text | with `host` only: an existing empty directory the caller owns, where it mounts; the call log keeps only its length |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
+| `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or, with `host`, runs another build and serves Workspaces (below); default off |
 
 | Answer | Keys |
 | --- | --- |
@@ -173,10 +174,18 @@ one there first ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/s
 under the home lock it records the daemon's entry `starting` (so the Store
 is in use from then on), starts the daemon with the Sandbox's K (its
 `--workspaces`, else its machine's, else 16), and records it `started` once
-the daemon answers. A daemon a dead process left is reclaimed first: its
-Workspace records and folder go, and on macOS the mount points its
-Workspace records name are forced off and removed before the replacement
-starts (they share one mount home there). One daemon serves every project
+the daemon answers. A recorded daemon is looked at once by the rule of
+[daemon liveness](../../control/sandboxes/README.md) (one-root §3.4a). A gone one is closed first, with its Workspaces,
+whatever their overlays hold (nothing refuses because an overlay holds
+changes: Workspaces are ephemeral): its recorded process is ended if that
+exact process still runs, its Workspace records and folder go (every
+overlay in it), and on macOS the mount points its Workspace records name
+are forced off and removed before the replacement starts (they share one
+mount home there). A busy one (no answer in time, or a connection closed
+before a Hello answered) is never closed for that: the mount is refused
+`Busy`, naming the daemon and its Workspaces (`detail.next.workspaces`),
+with the same mount as its `fix` and `--force` named as what ends the
+daemon and closes them. One daemon serves every project
 of its Store mounted in the Sandbox; Workspaces of another Store start
 another daemon. The Workspace's record keeps its project and Store.
 
@@ -201,44 +210,36 @@ daemon neither makes nor removes it, and the Workspace's record keeps the
 path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
 guard `sandbox/host/serve.lock`, which placement and the mount hold): with
 no bound Workspace for that long it ends itself, writing
-`LAYERFS_DAEMON_IDLE_EXIT` to its log. Control reads such a daemon (process
-gone, marker in its log) as ended, not lost; a host daemon that died
-without the marker is lost, as in a Sandbox. A gone daemon (ended or lost)
-with no Workspace record of its Store left holds nothing: `store remove`,
-`move` and `disconnect` see its Store free and forget it
-([`record/built_ins.rs`](../../../../control/crates/layerfs-sandbox/src/record/built_ins.rs)),
-and the next host mount from its Store starts another. While Workspace
-records of its Store are left, it keeps that Store held through them:
-Store calls refuse `InUse`, naming each in the message and the next field
-`workspaces` (`host:<name>`, or `host:<id>` for a record with no name, the
-handle its unmount takes). Whether such a Workspace holds changes is read
-from the overlay its daemon left, once and read-only (SQLite
-`SQLITE_OPEN_READ_ONLY`, nothing written beside it): every overlay starts
-as a copy of the empty template and the daemon writes rows only for a
-change, so one with no row in any table but `cleanup_task` holds none; one
-with rows, or one that cannot be read (not SQLite, torn by the crash),
-holds changes, some of which may be uncommitted (rows a Commit took stay
-until the daemon retires them, so a Workspace that crashed just after a
-Commit is taken to hold changes;
-[`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
-`holds_changes`). When none holds changes, the refusal's `fix` is
-`layerfs workspace unmount host:<name>` for each, which forgets it (see
-[`workspace.unmount`](#workspaceunmount)). When some do, that unmount
-would refuse them `Dirty`, and only `--discard`, which drops the changes
-(no daemon can commit them any more), frees them: the refusal then has no
-`fix`, the next field `unsaved` names them, and the message names
-`layerfs workspace unmount <ws> --discard` for each. The next mount from
-the Store reclaims the gone daemon first: it clears the mount points its
-Workspace records name (macOS `umount -f`), removes the folders of those in
-its mount home (a `--path` folder stays), and forgets those records with
-the daemon's, without a word for a Workspace that holds no change. While
-one holds changes it refuses `InUse` before it reclaims anything, naming
-them (next field `workspaces`) and their `--discard` unmount in the
-message, with no `fix`, so no mount deletes changes no Commit took. In any
-Sandbox, a placement that cannot prove the recorded daemon's process gone
-refuses `Busy` and reclaims nothing; its message names the process id to
-look at (`ps -p <pid>`) and says to stop it if it is a LayerFS daemon,
-then mount again.
+`LAYERFS_DAEMON_IDLE_EXIT` to its log. Like any daemon, a gone host daemon
+(it ended itself idle, crashed or was killed) holds neither its Store nor its machine, whatever Workspace
+records it left, so Store calls see its Store free and close it with its
+Workspaces once it is
+([`record/built_ins.rs`](../../../../control/crates/layerfs-sandbox/src/record/built_ins.rs)
+`forget_gone`), and the next host mount from its Store closes it the same
+way and starts another.
+
+**This CLI's build** (one-root §3.4). A daemon's Hello names its build:
+its commit stamp (`<40hex>:clean`, `:dirty`, or `unknown`) and the identity
+of the executable it runs (device, inode, size, mtime, read at its start).
+A host mount compares it with the daemon this call starts, the executable
+beside this CLI (`deploy.daemon`): the same file, or the same clean commit
+stamp, is this build (`DaemonBuild::is_of`); a daemon that names no build
+(an earlier one) or whose answer this build cannot read is another build.
+
+- a daemon of this build is used;
+- one of another build that serves Workspaces refuses the mount `Busy`,
+  naming them (`host:<name>`, `host:<id>` for a record with no name) in the
+  message and the next field `workspaces`, with no `fix`: unmount them, or
+  mount with `--force`, which ends that daemon and closes them;
+- one of another build that serves none is ended, and this build's starts;
+- a gone one is closed with its Workspaces, and this build's starts; a busy
+  one refuses the mount `Busy`, as above.
+
+A Sandbox's daemons are not compared (they come from its machine's
+bundle); there `--force` ends only a busy daemon.
+Leftovers of earlier layouts (folders in the run root, Sandbox folders with
+no record, Sandbox or Workspace records this build cannot read) are
+skipped: never refused for, never deleted.
 
 The caller reads no Store: it sends the project and Branch names and the
 daemon finds the Branch as it binds. The mount binds the whole root without
@@ -281,13 +282,13 @@ Workspace.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
-| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` without `--host`, or not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
+| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
 | `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
 | `Unsupported` | `--host` on Windows or as root, and `--host --writeback` on macOS (NFS), each before any effect; `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
-| `InUse` | the Store's daemon in the Sandbox is gone, and Workspaces of it hold changes in the overlay it left; before anything is reclaimed ([`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) `reclaimable`) | next `workspaces` (`<sandbox>:<name>`, or `<sandbox>:<id>`) and `detail.related`; no `fix`: the message names `layerfs workspace unmount <ws> --discard`, which drops the changes |
-| `Busy` | the Store's daemon in the Sandbox answers no call, but its recorded process is not proven gone (it runs, or the process under its id could not be read: another user's, or a failed read); nothing reclaimed | the message names the process id to look at (`ps -p <pid>`) |
+| `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
+| `Busy` | the Store's daemon in that Sandbox is busy ([daemon liveness](../../control/sandboxes/README.md): no answer in time, or its connection closed before a Hello answered); nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `no_answer`, `detail.unanswered`) | next `workspaces` names the Workspaces it serves; `fix`: the same mount again; the message names `--force`, which ends it and closes them |
 
 Run on macOS (`macos-host`) with a debug build (before records layout 4,
 which adds the project positional and `--sandbox`):
@@ -560,28 +561,19 @@ Workspace the daemon no longer knows answers `ok`
 A Workspace whose daemon no longer runs is not unmounted by any daemon,
 but its Workspace record stays on the machine. Unmounting it by its path
 or name, or by its id (`<sandbox>:<id>`, the handle `workspace list`
-shows for a record with no name), forgets it instead, when the Sandbox's environment runs and no
+shows for a record with no name), closes it instead, when the Sandbox's environment runs and no
 daemon of that Store runs there: none is recorded (the daemon ended and
-its record went), or the recorded daemon's process is proven gone (no
-process under its pid, or another start time or boot; a process that
-cannot be looked at is taken to run). A Sandbox whose environment is gone
+its record went), or the recorded daemon is gone ([daemon
+liveness](../../control/sandboxes/README.md); a busy one runs, and the
+unmount goes to it). A Sandbox whose environment is gone
 keeps its `NoSuchSandbox` refusal (`sandbox remove` reclaims it). The
 forgetting is settled as an unmount is, under the Sandbox folder's guard:
 an unmount of it still in flight answers as its record says; its commands
 refuse it `Busy` (`running`), or with `--force` are cancelled first
-(`Unknown` when a cancel is not confirmed). While the dead daemon's run
-folder still holds the Workspace's overlay
-(`<daemon folder>/overlay/<namespace>.sqlite`) and it holds changes (read
-once, read-only, as [`workspace.mount`](#workspacemount) describes: rows,
-or a file that cannot be read), some may be changes no Commit took, which
-no call can take any more: without `--discard` (or `--force`) it refuses
-`Dirty`, saying the daemon is gone, naming the overlay (`overlay`), with
-the `fix` `layerfs workspace unmount <sandbox>:<name> --discard` (the
-refusal carries `daemonGone: true`, so the unmount keeps that fix rather
-than naming `workspace commit`); with it, the overlay and its journal
-files go with the records. An overlay that holds no change (the empty
-template it started as) needs no flag and goes with the records, as does
-an empty file; one that is gone needs none either. On a
+(`Unknown` when a cancel is not confirmed). The overlay the gone daemon
+left of it (`<daemon folder>/overlay/<namespace>.sqlite`) goes with it,
+with its journal files, whatever it holds: no daemon can commit its changes
+any more, and no `Dirty` and no `--discard` is asked for. On a
 process Sandbox (every macOS one, and the host environment on Linux, the
 rule the next placement uses) its mount point, if this kernel's mount
 table still holds it (matched by its path, or its folder's real path and
@@ -596,9 +588,8 @@ under the Sandbox lock, its commands' output files, its overlay, the unmount rec
 with any command record, and last its record go, and it answers
 `unmounted`. The mount folder itself stays (a host `--path` folder is the
 caller's), and so does the gone daemon's own record: the next placement of
-its Store reclaims it (refused `InUse` while another of its Workspaces
-holds changes in its overlay), and in the host environment a Store call does once
-no Workspace record of that Store is left ([sandboxes](../../control/sandboxes/README.md)).
+its Store closes it with its other Workspaces, and in the host environment
+a Store call that finds the Store free does ([sandboxes](../../control/sandboxes/README.md)).
 On a PostgreSQL Store the mount rows the dead daemon held stay until
 `layerfs store repair-mount-holders` clears them. It never removes a
 record of another Store, and nothing while the Store's daemon runs
@@ -611,7 +602,7 @@ either side (`store upgrade` is not needed first;
 
 | Refusal | When |
 | --- | --- |
-| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`. For a Workspace whose daemon is gone, its overlay left holding changes: `overlay`, and the `fix` `layerfs workspace unmount <sandbox>:<name> --discard` (no Commit can take its changes) |
+| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
 | `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |

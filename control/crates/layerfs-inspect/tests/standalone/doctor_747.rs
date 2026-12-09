@@ -90,6 +90,7 @@ fn serve(
                         overlay_sqlite: Some("fixture-sqlite".into()),
                         store_sqlite: Some("fixture-sqlite".into()),
                         store_session: StoreSession::Quarantined,
+                        build: None,
                     }),
                     Request::EndSession => Reply::SessionEnded,
                     Request::Sdk(_) => {

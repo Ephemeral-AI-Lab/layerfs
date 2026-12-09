@@ -45,6 +45,12 @@ required-features = ["machine"]
 name = "bundle_preflight"
 path = "tests/standalone/bundle_preflight.rs"
 
+# the bundle and the host daemon beside the CLI (one root, builds beside their CLI)
+[[test]]
+name = "bundle_beside"
+path = "tests/standalone/bundle_beside.rs"
+required-features = ["machine"]
+
 [[test]]
 name = "create_kept_vm"
 path = "tests/standalone/create_kept_vm.rs"
@@ -70,8 +76,8 @@ name = "start_compatibility"
 path = "tests/standalone/start_compatibility.rs"
 
 [[test]]
-name = "worker_upgrade"
-path = "tests/standalone/worker_upgrade.rs"
+name = "worker_replace"
+path = "tests/standalone/worker_replace.rs"
 
 [[test]]
 name = "start_ordered"

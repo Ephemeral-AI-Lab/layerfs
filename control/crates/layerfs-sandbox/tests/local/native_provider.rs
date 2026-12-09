@@ -59,10 +59,15 @@ fn runtime_preserves_partial_launch_owner_and_reopens_the_exact_process() {
     drop(reopened);
     daemon.stop(1).unwrap();
     let directory = daemon.directory().to_path_buf();
-    assert!(Daemon::reopen(directory, id, &record, true)
-        .err()
-        .unwrap()
-        .container_stopped());
+    // whether a daemon runs is its answer (one-root §3.4a), not its pid: a
+    // stopped one reopens as the stopped observation, or its endpoint
+    // answers nothing
+    match Daemon::reopen(directory, id, &record, true) {
+        Err(failure) => assert!(failure.container_stopped(), "{failure:?}"),
+        Ok(reopened) => {
+            assert!(std::net::TcpStream::connect(reopened.endpoint().unwrap()).is_err())
+        }
+    }
     daemon.delete().unwrap();
     // a daemon that does not listen keeps what it made for one stop
     fs::write(&binary, "#!/bin/sh\nexit 3\n").unwrap();

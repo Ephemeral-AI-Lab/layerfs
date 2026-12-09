@@ -46,7 +46,7 @@ By change kind:
 | Linux | `#![cfg(target_os = "linux")]` code, daemon or FUSE, the Sandbox runtime, Store locking or process paths, or the Linux bundle |
 | `--features machine` | code under `cfg(feature = "machine")`, or a target that is empty without it (`tools/ci_tests.py featured`) |
 | PostgreSQL targets | PostgreSQL Store code or the PostgreSQL calls |
-| Live tests (`LAYERFS_DAEMON`) | daemon, Sandbox, mount, remove or intent paths |
+| Live tests (`LAYERFS_BUILD`, a build folder with its daemon) | daemon, Sandbox, mount, remove or intent paths |
 | Privileged FUSE mount targets | daemon or control mount code |
 | Node and MCP suites | the bindings, `calls.json` or their generators (the `--check`s are the cheap gate) |
 | Clippy | each changed package, with the features it has |

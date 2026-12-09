@@ -233,17 +233,16 @@ test("concurrent calls across two Stores: aborting one stops only that call", { 
   }
 });
 
-// The live half needs the native daemon at LAYERFS_DAEMON; without it, it
-// is skipped (NOT_RUN).
-test("exec output: the stdout and stderr functions, and stream: true without them", { timeout: 60_000, skip: !process.env.LAYERFS_DAEMON && "NOT_RUN: LAYERFS_DAEMON unset" }, async () => {
+// The live half needs the native daemon of the build folder LAYERFS_BUILD
+// names; without it, it is skipped (NOT_RUN).
+test("exec output: the stdout and stderr functions, and stream: true without them", { timeout: 60_000, skip: !process.env.LAYERFS_BUILD && "NOT_RUN: LAYERFS_BUILD unset" }, async () => {
   const home = temp("stream");
   const folder = temp("stream-folder");
   writeFileSync(join(folder, "README.md"), "streamed\n");
   const lfs = client({ root: home });
   await lfs.store.create("shop");
-  const daemon = ["machine", "update", hostMachine, "--daemon", process.env.LAYERFS_DAEMON];
-  const updated = spawnSync(command, daemon, { env: { ...process.env, LAYERFS_ROOT: home }, timeout: 30_000 });
-  assert.equal(updated.status, 0, String(updated.stderr));
+  // the host daemon: the one of the build folder LAYERFS_BUILD names, which
+  // LayerFS reads itself (no record names one, and node has no build beside it)
   await lfs.project.init("shop/api", folder);
   await lfs.branch.fork("shop/api", "dev", "main");
   await lfs.sandbox.create("s1", { machine: hostMachine });

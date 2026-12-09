@@ -80,6 +80,7 @@ fn a_mount_frame_names_writeback_only_when_asked() {
         writeback,
         workspaces: None,
         target: None,
+        force: false,
     };
     let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
     assert!(
@@ -105,14 +106,6 @@ fn a_frame_reads_back_to_its_request() {
         Call::Create {
             platform: None,
             place: Some(("box".to_owned(), "p1:aa11.sandbox:10:aa".to_owned())),
-            revive: false,
-        },
-        // a `machine start` that replaced a worker of another build starts
-        // a carried Sandbox again on the new one
-        Call::Create {
-            platform: None,
-            place: Some(("box".to_owned(), "p1:aa11.sandbox:10:aa".to_owned())),
-            revive: true,
         },
         Call::Close {
             force: true,
@@ -126,14 +119,16 @@ fn a_frame_reads_back_to_its_request() {
             writeback: true,
             workspaces: Some(4),
             target: None,
+            force: false,
         },
-        // a host mount at its `--path`
+        // a host mount at its `--path`, forced (one-root §3.4)
         Call::Mount {
             branch: Some("dev".to_owned()),
             name: Some("w3".to_owned()),
             writeback: false,
             workspaces: Some(4),
             target: Some("/home/me/checkout".to_owned()),
+            force: true,
         },
         Call::Exec {
             path: Some("/w".to_owned()),
@@ -170,8 +165,8 @@ fn a_frame_reads_back_to_its_request() {
             limit: Some(50),
         },
     ];
-    // one of each operation, a revive and a host mount at its `--path`
-    assert_eq!(calls.len(), OPS.len() + 2);
+    // one of each operation and a host mount at its `--path`
+    assert_eq!(calls.len(), OPS.len() + 1);
     for call in calls {
         let read = decode(&encode(&sent(call.clone(), Message::Absent)).unwrap()).unwrap();
         assert_eq!(read.call, call);

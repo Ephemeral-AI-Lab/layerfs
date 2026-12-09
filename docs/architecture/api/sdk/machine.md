@@ -38,8 +38,8 @@ The `machine` calls: list and read the machines that hold sqlite Stores and run 
 | [`machine.stats`](#machinestats) | `{ cpus, memory_used_bytes, memory_total_bytes, disk_free_bytes, disk_total_bytes }` | `admin` |
 | [`machine.files`](#machinefiles) | `{ items }`, or a file window `{ text }` | `admin` |
 | [`machine.log`](#machinelog) | `{ items: [{ text }] }` | `admin` |
-| [`machine.start`](#machinestart) | `{ ok }`, or `{ unchanged }` | `admin` |
-| [`machine.stop`](#machinestop) | `{ ok }`, or `{ unchanged }` | `admin` |
+| [`machine.start`](#machinestart) | `{ ok, closed }`, or `{ unchanged }` | `admin` |
+| [`machine.stop`](#machinestop) | `{ ok, closed }`, or `{ unchanged }` | `admin` |
 | [`machine.create`](#machinecreate) | `{ ok }` | `admin` |
 | [`machine.remove`](#machineremove) | `{ ok }` | `admin` |
 | [`machine.update`](#machineupdate) | `{ ok }` | `admin` |
@@ -57,16 +57,12 @@ recorded. Reasons: `engine_down` (Docker is not running; `fix` starts it:
 `not_answering`, `outdated`, `missing`, `failed` and
 `unsupported` (dead machine `create` reads as `broken` `failed`; dead `remove`/`start`/`stop` are ignored on reads). A records-only read answers the last state word and reason a
 start or a live read recorded, and `observed_at` from the last live read.
-`outdated` holds only for the build that recorded it (its worker is not the
-one that build expects), so the record keeps that worker beside it
-(`outdated_by {protocol, bundle, error}`); a build that expects another
-worker, or a record without `outdated_by`, reads the recorded `state`
-instead, dials nothing, and records its own verdict at its next live read or
-start ([`state.rs`](../../../../control/crates/layerfs-machine/src/status/state.rs)).
-The verdict is kept in `outdated_by` alone, never in `reason`: a build older
-than that field reads a recorded `reason` as its own, and showed every
-Sandbox on the machine blocked. Its `fix` is `layerfs machine start
-<machine>`, which replaces the worker and keeps the Sandboxes
+`outdated` says the machine's worker is not of this CLI's build (one root,
+one build, 2026-12-09); it is recorded in `reason` like any other reason,
+and an `outdated_by` field an earlier build kept beside it is not read
+([`state.rs`](../../../../control/crates/layerfs-machine/src/status/state.rs)).
+Its `fix` is `layerfs machine start <machine>`, which starts a worker from
+the bundle beside this CLI and closes the Sandboxes on the machine
 ([machine.start](#machinestart)).
 
 Firecracker, Microsandbox and SSH machines were removed in 2.0: a record for
@@ -546,7 +542,8 @@ $ layerfs machine log macos-host --limit 1
 
 ### machine.start
 
-Start a stopped machine and its worker; a running one answers at once.
+Start a machine's worker from the bundle beside this CLI; a worker of this
+CLI's build answers at once.
 
 ```text
 CLI     layerfs machine start <machine> [--progress]
@@ -560,15 +557,22 @@ Node    await layerfs.machine.start(machine, { on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `ok`, `unchanged`, `sandboxes`, `left` |
-| long | `ok, unchanged, outcome, machine, sandboxes, left` |
+| short | each when set: `ok`, `unchanged`, `closed`, `left` |
+| long | `ok, unchanged, outcome, machine, closed, left` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
-Starts a stopped machine and its worker, waits until the worker answers its
-secret, and records it `ready`; a running machine answers
-`{"unchanged":true}` at once. It is the only call that starts a machine. It
-records its `op` before its first effect and runs under
-`machine/<name>/start.lock`, shared with `create`, `stop` and `remove`
+One root, one build (2026-12-09): a machine whose worker answers and runs
+this CLI's build (its hello names this CLI's protocol and bundle) answers
+`{"unchanged":true}`, and nothing at its provider or worker is touched; the
+home's records of the Sandboxes that worker no longer holds (it answers
+`NoSuchSandbox`, as after a VM or Engine restart) are closed and named in
+`closed` when there are any. Any other machine (stopped, no
+worker recorded, a worker that does not answer or is of another build, a VM
+or Engine restarted, a reboot) is started: the worker build comes from the
+bundle beside this CLI. It is the only call that starts a machine, and the
+only one that replaces a worker of another build. It records its `op`
+before its first effect and runs under `machine/<name>/start.lock`, shared
+with `create`, `stop` and `remove`
 ([`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs));
 the home lock is held only to write records, never while a VM boots.
 `docker` runs the privileged worker container from the recorded image, else
@@ -580,74 +584,42 @@ image), `boot` (`commit`, emits periodic `alive_ms` heartbeats), `worker`.
 Supports cooperative stop before entering `boot`.
 
 Before it launches a worker, a start stops the one it recorded and confirms
-both the provider state and the recorded endpoint say it is gone. Only then
-does it mint the ordered `p1:<home id>.worker:<milliseconds>:<nonce>` incarnation,
+both the provider state and the recorded endpoint say it is gone. Then it
+closes every Sandbox this home records on the machine by its records (what
+still runs ends; the home's record goes and its retired tombstone is
+written), so no `lost` or "no record" Sandbox remains. Only then does it
+mint the ordered `p1:<home id>.worker:<milliseconds>:<nonce>` incarnation,
 write it into the machine's record and pass it to the launched worker as
-`LAYERFS_WORKER_INCARNATION`; after the new worker answers, the Stores on
-that machine are reconciled with the token only when `worker.ping` reports
-the same value. A start that cannot confirm the old worker is refused
-`Failed` before any token is minted, and settles no intent.
+`LAYERFS_WORKER_INCARNATION`; the new worker's start sweep closes every
+Sandbox record of the previous incarnation on the worker's side (it ends
+their recorded processes and removes their run folders and records). After
+the new worker answers, the Stores on that machine are reconciled with the
+token only when `worker.ping` reports the same value. A start that cannot
+confirm the old worker is refused `Failed` before any token is minted, and
+settles no intent.
 
-Over a running worker of another build (a runtime upgrade), the start
-replaces it with this build's and keeps the machine's Sandboxes: their
-records, images, private roots and homes stay, and each starts again on the
-new worker, with no `sandbox remove`, `sandbox create` or forced stop
-([`upgrade.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/upgrade.rs),
-[`carry.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/carry.rs)).
-First, sending the old worker nothing, it reads the Workspaces mounted in
-those Sandboxes from the worker's own records through a shell in the guest;
-any one refuses it `Busy` and nothing is stopped, since their daemons end
-with the worker. Then it goes as any start does (bundle, image, old worker
-stopped and confirmed gone, ordered incarnation, hello). Just before the
-old worker stops, after the image phase, it reads the mounted Workspaces
-again (one mounted meanwhile is `Busy`, nothing stopped) and carries each
-Sandbox this home records running there: in the guest it moves that
-Sandbox's worker record aside (`sandbox/<name>/record.json` renamed
-`carried`), all of them or, refused `Failed`, none (every record put back,
-nothing stopped), and lists them in the machine record's `carry` list.
-From then on the old worker finds no such Sandbox, so nothing new is
-mounted there. A worker folder with no record is kept by the start sweep of
-every build, its run folder with it, so neither this build's worker nor an
-older one started meanwhile removes a carried Sandbox. Once this build's
-worker answers, each carried Sandbox starts again in its run folder
-(`sandbox.create` with `revive` on the worker, which puts its record back).
-It answers `outcome: "upgraded"`, `sandboxes` naming those started again,
-and `left` sentences: a daemon a Sandbox's start again could not reclaim
-(listed ended, reclaimed by its next mount); a Sandbox this home no longer
-records there (its worker record put back, for the worker's next start to
-sweep); a Sandbox that will not start again (`Exists`, `Unsupported`,
-`NoSuchSandbox`, `NotFound`, `InvalidInput`: dropped from `carry`, its run
-folder kept, `layerfs sandbox remove <sandbox>` removes it); and one that
-may (it stays in `carry`, and the next `machine start` tries it once more,
-`sandbox remove` once it fails the same way). A start that fails after the
-carry keeps the Sandboxes carried and says so; the next `machine start` of
-this build starts them again. Each Sandbox's daemons start again with its
-next `workspace mount`. A worker of another build is never sent a request,
-and no other call replaces it: each refuses `Unavailable` with this start
-as its fix. A new worker that is itself of another build (a stale bundle)
-is refused with no `fix`: its message names the rebuild, then this start.
+It answers `outcome: "started"` with `closed`, the Sandboxes it closed
+(always present on a start that replaced a worker, `[]` when there were
+none), and `left`, one sentence for each Sandbox it skipped or could not
+close (a Sandbox folder whose record cannot be read, one an operation in
+another process holds). It is never refused because Sandboxes exist or
+Workspaces are mounted on the machine: they are ephemeral, and an admitted
+Store write still finishes as the worker's drain lets it. Leftovers of
+earlier builds (a Sandbox folder with no record or an unreadable one, the
+worker's `sandbox-retired` folder, a run-root folder no record owns, old
+worker images) are skipped and reported (`left`, and a `kept` line in the
+worker's `log/sweep.jsonl`), never removed and never a refusal.
 
-Older builds (main 335e36b455 and earlier) read none of this: they ignore
-the machine record's `carry` list and `outdated_by.error`. While Sandboxes
-are carried, an older `layerfs machine start` starts its own worker, whose
-sweep keeps them (no record), and its `sandbox get` reports each `broken`
-`lost` with `sandbox remove` as its fix; that remove forgets the home's
-record only, and this build's next start releases the worker's folder for
-its next sweep. After an upgrade, an older `layerfs` is refused by the new
-worker as of another build, as before; its `machine stop --force && machine
-start` ends the Sandboxes and its worker's sweep removes them, as `--force`
-always did. A newer build's worker is replaced the same way (a
-downgrade): its Sandboxes are carried and started again by this build's
-worker where it reads their records; one it does not is a `left` sentence,
-its run folder kept.
+A worker of another build is never sent a request, and no other call
+replaces it: each refuses `Unavailable`, "`<machine>` runs build `<old>`;
+`layerfs machine start <machine>` with this CLI replaces it (closes its
+Sandboxes)", with this start as its fix. A new worker that is itself of
+another build (a stale bundle) is refused with no `fix`: its message names
+the rebuild, then this start.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Busy` | the worker is of another build and Workspaces are mounted in the machine's Sandboxes: each is named in the message and `detail.next.workspaces` (`<sandbox>:<workspace>`), nothing was stopped ([`upgrade.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/upgrade.rs)) | `fix:` each unmounted with the `layerfs` of the worker's build, then this start (`<runtime>/bin/layerfs workspace unmount <ws> && … && layerfs machine start <machine>`), when a runtime of that build is installed beside this one; else no fix, and the message says so |
-| `Failed` | the worker is of another build and its Workspace records could not be read in its guest: nothing was stopped | |
-| `Failed` | the worker is of another build and a Sandbox's worker record could not be moved aside, or the guest's answer did not account for each: every record was put back and nothing was stopped ([`carry.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/carry.rs)) | |
-| `Unavailable` | a worker is recorded, its hello failed and the provider reports the machine running: a start would end that worker and every Sandbox on it, so nothing is started and the machine is recorded `broken` `not_answering`; the message names how many Sandboxes are on it and `layerfs machine doctor <machine>`. A provider that cannot say whether it runs is refused too, `fix: layerfs machine doctor <machine>` ([`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs)) | `fix: layerfs machine stop <machine> && layerfs machine start <machine>`, `--force` on the stop when Sandboxes are recorded on it |
-| `Failed` | the old worker did not stop (the provider still reports it running, or broken where the provider cannot replace it, or its recorded endpoint still answers): no ordered incarnation is minted and no intent is settled | |
+| `Failed` | the old worker did not stop (the provider still reports it running, or broken where the provider cannot replace it, or its recorded endpoint still answers): no ordered incarnation is minted, no Sandbox is closed and no intent is settled | |
 | `Busy` | another operation on the machine runs; it names the `op` | |
 | `Unsupported` | no sealed Linux bundle (`detail.missing`); `docker` with no image ([`bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)) | |
 | `Unknown` | a provider command timed out or its reply was lost: `op` stays `uncertain: true` (with no owner) and settles into `last_op` on the next machine write instead of blocking `Unresolved` | `fix: layerfs machine start <machine>`, which converges on rerun |
@@ -659,7 +631,7 @@ $ layerfs machine start macos-host
 
 ### machine.stop
 
-Stop a machine's worker and VM; its disks stay.
+Close a machine's Sandboxes and stop its worker and VM; its disks stay.
 
 ```text
 CLI     layerfs machine stop <machine> [--force] [--progress]
@@ -674,39 +646,38 @@ Node    await layerfs.machine.stop(machine, { force, on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `ok`, `unchanged`, `stopped_sandboxes`, `stopped_sandboxes_count`, `unknown_workspaces`, `unknown_workspaces_count` |
-| long | `ok, unchanged, stopped_sandboxes, stopped_sandboxes_count, unknown_workspaces, unknown_workspaces_count, outcome, machine, forced` |
+| short | each when set: `ok`, `unchanged`, `closed`, `left`, `unknown_workspaces`, `unknown_workspaces_count` |
+| long | `ok, unchanged, closed, left, unknown_workspaces, unknown_workspaces_count, outcome, machine, forced` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
-Stops a machine's worker and, where it has one, its VM; disks and Stores
-stay. The host machine stops nothing; `docker` ends its worker container only;
-`lima` and `apple-container` end the worker and VM. It runs under
-`start.lock` and removes `worker.json`: a later call that needs the machine
-is `Unavailable` until `machine start`. A stopped machine answers
-`{"unchanged":true}`. Progress phases: `check`, `stop` (`commit`, emits
-periodic `alive_ms` heartbeats), with cooperative stop before entering `stop`.
+Closes every Sandbox on the machine, then stops its worker and, where it has
+one, its VM; disks and Stores stay. It is never refused because Sandboxes
+exist or Workspaces are mounted (one root, one build, 2026-12-09). When the
+worker answers and is this CLI's build, each Sandbox is closed through it
+first (as a forced `sandbox remove`); once the worker is stopped, what is
+left is closed by its records (the home's record goes and its retired
+tombstone is written). The host machine stops nothing but ends this home's
+host Sandboxes; `docker` ends its worker container only; `lima` and
+`apple-container` end the worker and VM. It runs under `start.lock` and
+removes `worker.json`: a later call that needs the machine is `Unavailable`
+until `machine start`. It answers `closed` (the Sandboxes it closed) and
+`left` (one sentence for each it skipped or could not close, such as a
+Sandbox folder whose record cannot be read). A stopped machine with no
+Sandbox recorded on it answers `{"unchanged":true}`; one with Sandboxes still
+recorded closes them by their records. Progress phases: `check`, `stop`
+(`commit`, emits periodic `alive_ms` heartbeats), with cooperative stop
+before entering `stop`.
 
-Without `--force` it is refused `InUse` while Sandboxes are recorded on the
-machine (`detail.related` lists them): the message names them and `--force`
-as the other way, the next field `sandboxes` lists them, and the `fix`
-removes each, then stops the machine
-(`layerfs sandbox remove a && layerfs sandbox remove b && layerfs machine stop <m>`;
-`sandbox remove` refuses while a Workspace is mounted or a command runs, so
-the chain loses nothing). `--force` is not offered as the fix: its
-Workspaces become `unknown_workspaces` ([`inventory.rs`](../../../../control/crates/layerfs-sandbox/src/status/inventory.rs) `can_stop_machine`). `--force` stops the machine anyway:
-it goes straight to the provider, does not call the worker, commit or
-unmount Workspaces one by one, and deletes no record; it answers
-`stopped_sandboxes` and `unknown_workspaces` (Workspaces whose state could
-not be confirmed; these are not saved Commits), each the first 20 with its
-count past those. On the host machine it ends only this home's recorded Sandbox
+`--force` is for a worker that does not answer: it goes straight to the
+provider, does not call the worker, commit or unmount Workspaces one by
+one, and closes this home's Sandboxes on the machine by their records; it
+answers `closed` and `unknown_workspaces` (Workspaces whose state could not
+be confirmed; these are not saved Commits), the first 20 with its count past
+those. On the host machine it ends only this home's recorded Sandbox
 runtimes and commands, without opening the Store or calling the daemon, and
-the machine stays `ready`. Stopped Sandboxes are recorded `broken` `missing`, or `unresolved` when the
-stop could not be confirmed (`machine_stop_unknown`, which settles to
-`machine_stopped: true` on the next machine write if the provider reports
-`Stopped`/`Missing` and the Sandbox's `runtime_id` is unchanged, else remains as
-it was while still running). A provider
-failure or uncertain outcome is reported, never replayed or turned into
-success ([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
+the machine stays `ready`. A provider failure or uncertain outcome is
+reported, never replayed or turned into success
+([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
 A lost reply keeps `op` (`uncertain: true`, unowned) without blocking reads or writes as `Unresolved`, and settles into `last_op` on the next machine write (`fix: layerfs machine stop <machine>`).
 
 ```console
@@ -814,11 +785,11 @@ with cooperative stop at `check` (writing `last_op { outcome: "stopped" }`).
 
 ### machine.update
 
-Set a machine's image, or a built-in machine's Docker socket, WSL distribution and daemon.
+Set a machine's image, or a built-in machine's Docker socket and WSL distribution.
 
 ```text
-CLI     layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P]
-Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl, daemon })
+CLI     layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D]
+Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl })
 ```
 
 | Argument | Kind | Rule |
@@ -829,12 +800,11 @@ Node    await layerfs.machine.update(machine, { cpus, memory, image, docker, wsl
 | `image` option | text | the Sandbox image its Sandboxes run |
 | `docker` option | text | the docker machine's Engine socket; "" chooses it again at the next start |
 | `wsl` option | text | a Windows host's WSL distribution |
-| `daemon` option | text | the absolute path of the daemon a built-in machine's Sandboxes run |
 
 | Answer | Keys |
 | --- | --- |
 | short | `ok` |
-| long | `ok, outcome, machine, platform, cpus, memory_bytes, disk_bytes, image, docker, wsl, daemon` |
+| long | `ok, outcome, machine, platform, cpus, memory_bytes, disk_bytes, image, docker, wsl` |
 | call | writes one call-log line; MCP `admin` |
 
 Changes a machine's recorded settings; a new setting takes effect at the
@@ -856,11 +826,15 @@ resizing is not in 2.0.
 | `image` | any machine | on `docker`, the worker container's image; an absolute path is the Sandbox image archive |
 | `docker` | built-in only | the Docker Engine socket the docker machine and every Docker read of the home use: an absolute path (`unix://` and one is taken); `""` clears it. `InUse` while the machine's worker is recorded running |
 | `wsl` | built-in only, Windows hosts | the WSL distribution |
-| `daemon` | built-in only | the absolute path of an existing file: the daemon its Sandboxes run |
 | `cpus`, `memory` | VM machines | `InvalidInput` on a built-in; on a VM `Unsupported` ("not built yet"), nothing changed |
 
+There is no `--daemon`: the host machine runs the daemon of the build the
+`layerfs` sits in, and no record chooses another
+([Workers and reach](../../control/machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)).
+It is an unknown option, refused `InvalidInput`.
+
 ```console
-$ layerfs machine update macos-host --daemon /opt/layerfs/layerfs-daemon
+$ layerfs machine update docker --image layerfs-base
 {"ok":true}
 ```
 

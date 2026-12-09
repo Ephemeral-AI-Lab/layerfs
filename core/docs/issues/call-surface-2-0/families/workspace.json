@@ -115,7 +115,7 @@
     "workspace.mount"
    ],
    "help": "mount a project's Branch in a Sandbox, or on this host",
-   "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
+   "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback] [--force]",
    "positionals": [
     {
      "name": "project",
@@ -151,6 +151,11 @@
      "name": "writeback",
      "kind": "Bool",
      "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
+    },
+    {
+     "name": "force",
+     "kind": "Bool",
+     "help": "end the project's Store's daemon in that Sandbox and close its Workspaces (records removed, overlays discarded, uncommitted changes lost), then start another, when it is busy (it gave no answer in time, or closed the connection before a Hello answered) or, with --host, runs another build and serves Workspaces. Without it such a mount is refused Busy naming them; a gone daemon, and a host daemon of another build that serves none, are replaced without it"
     }
    ],
    "stdin": null,
@@ -211,6 +216,18 @@
     {
      "error": "InvalidInput",
      "when": "the Branch is main, or the default name is empty or reserved",
+     "adds": [
+      "fix"
+     ]
+    },
+    {
+     "error": "Busy",
+     "when": "--host, and this host's daemon of the project's Store runs another build and serves Workspaces (named in the message and next.workspaces); --force closes them",
+     "adds": []
+    },
+    {
+     "error": "Busy",
+     "when": "the project's Store's daemon in that Sandbox is busy: it gave no answer in time, or closed the connection before a Hello answered (never taken as gone; it and its Workspaces are named in the message and next.workspaces); retry, or --force closes them",
      "adds": [
       "fix"
      ]

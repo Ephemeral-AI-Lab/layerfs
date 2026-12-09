@@ -126,7 +126,7 @@ findings answers the first.
 | `home.record` | home | error | a record cannot be read |
 | `home.disk` | home | warning | under 2 GiB free at the home |
 | `machine.provider` | machine | error, notice | the provider is silent, the VM missing or broken (error), or stopped (notice) |
-| `machine.daemon` | machine | error, warning | the daemon executable is missing (error) or of another build (warning) |
+| `machine.daemon` | machine | error, warning | the daemon beside this CLI cannot be located (error), is missing or cannot run, or is of another build (warning) |
 | `machine.bundle` | machine | error | the sealed bundle for this version is missing |
 | `machine.disk` | machine | warning | under 2 GiB free on the data disk |
 | `worker.answer` | worker | error | the worker does not answer an authenticated hello |
@@ -134,6 +134,7 @@ findings answers the first.
 | `worker.retained` | worker | notice | the worker retains write records |
 | `sandbox.runtime` | sandbox | error | the runtime is not the recorded one (pid, start time, boot) |
 | `sandbox.network` | sandbox | error | a namespaces Sandbox's network is not there |
+| `daemon.ended` | daemon | notice | recorded nowhere or, on the host, its endpoint says it is gone (not merely slow): ended: its Workspaces are closed and it is replaced at the next mount |
 | `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello |
 | `daemon.phase` | daemon | warning, error | installing or starting (warning), or a retained startup failure (error) |
 | `daemon.store_session` | daemon | error | the daemon's Store session is quarantined, uncertain or stale |

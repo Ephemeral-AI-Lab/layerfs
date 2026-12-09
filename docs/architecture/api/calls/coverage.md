@@ -68,7 +68,7 @@ Front-end problems: none.
 | `commit.list` | project, branch | at, limit, cursor | yes | yes | yes |
 | `commit.get` | project, commit | branch | yes | yes | admin |
 | `commit.diff` | project, ref | from, path, limit, cursor | yes | yes | yes |
-| `file.read` | project, branch, path | at, line, limit | yes | yes | yes |
+| `file.read` | project, branch, path | at, line, limit, offset, offset_proof | yes | yes | yes |
 | `file.stat` | project, branch, path | at | yes | yes | admin |
 | `file.list` | project, branch, path | at, limit, cursor | yes | yes | yes |
 | `file.glob` | project, branch, pattern, ?path | exclude, at, limit, cursor | yes | yes | yes |
@@ -91,7 +91,7 @@ Front-end problems: none.
 | `sandbox.tree` | sandbox | full | yes | yes | admin |
 | `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes |
-| `workspace.mount` | project, branch | sandbox, host, path, name, writeback | yes | yes | admin |
+| `workspace.mount` | project, branch | sandbox, host, path, name, writeback, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes |
@@ -111,7 +111,7 @@ Front-end problems: none.
 | `machine.stop` | machine | force, on_progress() | yes | yes (--progress) | admin |
 | `machine.create` | name, platform | cpus, memory, disk, image, os_image, on_progress() | yes | yes (--progress) | admin |
 | `machine.remove` | machine | on_progress() | yes | yes (--progress) | admin |
-| `machine.update` | machine | cpus, memory, image, docker, wsl, daemon, workspaces | yes | yes | admin |
+| `machine.update` | machine | cpus, memory, image, docker, wsl, workspaces | yes | yes | admin |
 | `machine.tree` | machine | full | yes | yes | admin |
 | `machine.doctor` | machine | full, on_progress() | yes | yes (--progress) | admin |
 | `store.list` | - | machine | yes | yes | admin |

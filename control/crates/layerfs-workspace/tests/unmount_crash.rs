@@ -168,6 +168,7 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
+                build: None,
             }),
             Request::Status(_) => {
                 let state = *mode.lock().unwrap();

@@ -254,10 +254,9 @@ The tree's shape (written from the contract, not run):
   (`"0700"`); `bundle` and `daemon` are
   `{ path, source, present, commit, dirty, matches }` for the Linux bundle
   and the host machine's daemon this build would use (`matches` is null when either
-  side cannot tell); the bundle's `source` is `env:LAYERFS_BUNDLE`,
-  `runtime` (an installed runtime's own, `<runtime>/bundle/linux-<arch>/`
-  beside `<runtime>/bin/layerfs`, chosen after `LAYERFS_BUNDLE` and before
-  the cache) or `cache`; `cache` is `{ path }`. It reads `layerfs.json`, the
+  side cannot tell); the bundle's `source` is `runtime` (the build's own,
+  `bundle/linux-<arch>/` beside the `bin/` the `layerfs` sits in) or
+  `env:LAYERFS_BUNDLE` (an internal hook); there is no cache place. It reads `layerfs.json`, the
   folder's mode, `bundle.json`, the host machine's record and the daemon
   file, and changes nothing. The answer has no `warnings` list any more:
   what is wrong with a bundle, a daemon or the folder's mode is the home
@@ -963,9 +962,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 - **State from records.** A Sandbox's `state` is derived from its record
   and its machine's record, with no probe, in this order: `busy` with `op
   { name, phase, started_at }` while a `create` or `remove` runs;
-  `broken` `unresolved` once one lost its answer and its process ended (or
-  a machine stop's outcome was not known); `broken` `missing` with no
-  runtime id, or a runtime a confirmed machine stop ended; `blocked` with
+  `broken` `unresolved` once one lost its answer and its process ended;
+  `broken` `missing` with no runtime id; `blocked` with
   `blocked_by { machine, reason }` while its machine is not ready;
   `broken` `unsupported` for the retired docker backend; `broken` `lost` or
   `not_answering` when a `get` recorded it; else `ready`. Every broken
@@ -976,8 +974,9 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   (or `lost`, or `not_answering`), asks each of its daemons once, on the
   route its other calls take: for its Workspaces once per project its
   Workspace records name, and a daemon with no Workspace records here for
-  its capacity model, so every daemon is asked; a host daemon that ended
-  itself idle is not. A read waits at most 2 s for a daemon to admit it,
+  its capacity model, so every daemon is asked; a host daemon that does
+  not answer on its recorded endpoint (one look) is shown `ended` and not
+  asked again. A read waits at most 2 s for a daemon to admit it,
   not the 60 s an operation waits. A list is `ready` while one daemon
   answers, the others' refusals kept in their `daemons` rows; when none
   answers, the first refusal decides: a machine that says the Sandbox does
@@ -1006,8 +1005,10 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   null for a `process` one). `daemons` is one row per daemon its record
   names: `store`, its K as recorded when it started (`workspaces`),
   `started` (false while a mount starts it), how many Workspaces it
-  `mounted` when it answered, `ended` for a host daemon that ended itself
-  idle, and the `message` of one that did not answer.
+  `mounted` when it answered, `ended` for a gone host daemon (it ended
+  itself idle, crashed or was killed; one-root §3.4a, [the
+  rule](machines-and-stores.md)), and the `message` of one that did not
+  answer.
   ```text
   $ layerfs sandbox get s1
   {"state":"ready","workspaces":[{"workspace":"s1:w","branch":"dev","running":["exec-9c0f6f0d2a1b4e77"]}]}
@@ -1214,8 +1215,9 @@ $ layerfs sandbox doctor tests
 
 (The `workspaces` list of `get --detail` is shortened to `[…]`; the
 create's answer was not printed in that run.) The host machine's daemon
-was this build's (`layerfs machine update macos-host --daemon
-target/debug/layerfs-daemon` on each scratch home).
+was this build's (`target/debug/layerfs-daemon`, recorded on each scratch
+home with `machine update --daemon`, which is gone since: the host daemon
+is now the one beside the `layerfs` run).
 
 ### `workspace` (9)
 
@@ -1227,7 +1229,7 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
 | `list` | — | `sandbox`, `limit` (100), `cursor` | every mounted Workspace, or one Sandbox's (agent profile) |
-| `mount` | `project`, `branch` | `sandbox`, `host`, `path`, `name`, `writeback` | mounts a Branch of a project in a Sandbox, or on this host |
+| `mount` | `project`, `branch` | `sandbox`, `host`, `path`, `name`, `writeback`, `force` | mounts a Branch of a project in a Sandbox, or on this host |
 | `exec` | `workspace`, `command` | `cwd`, `env` (repeat), `stdin`, `stream`, `stdout`, `stderr`, `on_progress` | runs one bash command in a Workspace |
 | `cancel` | `workspace` | `exec` | ends the commands running in a Workspace, or one of them |
 | `commit` | `workspace` | `message` (`-m`), `expected`, `force` | commits a Workspace's changes to its Branch |
@@ -1268,12 +1270,23 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   machine's `--workspaces` (`machine update <host machine> --workspaces
   K`) sets its daemons' K. **Idle grace period:** a host daemon with no
   mounted Workspace for 60 s ends itself and writes
-  `LAYERFS_DAEMON_IDLE_EXIT` to its log; `sandbox get host` then shows it
-  `ended`, it holds its Store and its machine no longer (once its Store
-  is free, `store remove` and the like, the host environment forgets it),
-  and the next host mount from its Store starts another. A host daemon that died without
-  ending itself is lost as in a Sandbox: the next start of its Store clears
-  the mount points its Workspace records name; a `--path` folder stays.
+  `LAYERFS_DAEMON_IDLE_EXIT` to its log. **Gone or busy** (one-root
+  §3.4a, [the rule](machines-and-stores.md)): a gone daemon (ended idle,
+  crashed, killed) shows `ended` in `sandbox get host`, it holds its Store
+  and its machine no longer whatever Workspace records it left, and its
+  Workspaces are closed (records removed, overlays discarded, uncommitted
+  changes lost) by the next mount from its Store, which clears the mount
+  points they name (a `--path` folder stays) and starts another, or, once
+  its Store is free, by `store remove` and the like. A busy one (no
+  answer in time) refuses the mount `Busy`, naming it and its Workspaces,
+  with the same mount as the `fix`; `--force` ends it and closes them.
+  **Build rule**
+  (one-root §3.4): a host daemon's Hello names its build; a host mount
+  uses a daemon of this CLI's build (the `layerfs-daemon` beside it: the
+  same file, or the same clean commit), ends one of another build that
+  serves no Workspace and starts this build's, and refuses `Busy` while one
+  of another build serves Workspaces, naming them (`next.workspaces`):
+  unmount them, or mount with `--force`, which ends it and closes them.
 - `mount` answers `{workspace, path}` (long: `outcome: mounted`, `branch`,
   `commit` the Commit it stands on (on a fresh fork, the Layer it was
   forked at, as `branch get` names it), `base_layer`, `root`, `id` the 64-hex
@@ -1371,9 +1384,9 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   write the Workspace refused) does not fail the status: its message is the
   long form's `drain`. A machine that is not ready refuses it `Unavailable` with
   `fix: layerfs machine start <machine>` (any call routed to a machine whose
-  worker is not running carries that fix; a worker of another build carries
-  `layerfs machine stop <m> && layerfs machine start <m>`); it starts no
-  machine.
+  worker is not running carries that fix, and so does a worker of another
+  build: "`<m>` runs build `<old>`; `layerfs machine start <m>` with this
+  CLI replaces it (closes its Sandboxes)"); it starts no machine.
 - `changes` lists what `status` would, page by page: `items` of
   `{path, change}` (and `type: "dir"`), and `next_cursor` until every
   overlay row was read. A page reads at most `limit` rows (1 to 1000,
@@ -1548,7 +1561,8 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   `image` (the docker machine loading the bundle's image), `boot`, `worker`;
   `stop` `check`, `stop`; `create` `bundle`, `boot`, `worker`; `remove`
   `check`, `delete`. Another call on the machine meanwhile is `Busy`, naming
-  the op. A `start` of a running machine or a `stop` of a stopped one
+  the op. A `start` of a machine whose worker answers and is this CLI's
+  build, or a `stop` of a stopped one with no Sandbox recorded on it,
   answers `{"unchanged":true}`. A start or stop whose provider reply was lost
   leaves the machine `broken`/`unresolved` with `fix: layerfs machine get
   <m> --with live`, which settles it by observing; an uncertain create or
@@ -1564,17 +1578,22 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   LAYERFS_BUNDLE=<folder>` when only a later place holds it (the runtime's
   bundle refused, the cache's this build's). With none there is no `fix`,
   and the message says so: rebuild it.
-- **An outdated worker.** `start` refuses a worker of another build and
-  leaves the machine `broken`/`outdated`, with `fix: layerfs machine stop
-  <m> && layerfs machine start <m>`, or `layerfs machine stop <m> --force &&
-  layerfs machine start <m>` when Sandboxes are recorded on it (`message`
-  names how many).
-- **`stop`** is refused `InUse` while Sandboxes are recorded on the machine
-  (`detail.related` lists them); `--force` stops them first and answers
-  `stopped_sandboxes`, `unknown_workspaces` and their counts. It runs under
-  the machine's `start.lock` and removes `worker.json`: a later call that
-  needs the machine is `Unavailable` until `machine start`, the only call
-  that starts one.
+- **`start` replaces any worker not of this CLI's build** (one root, one
+  build, 2026-12-09): a stopped machine, a worker that does not answer or
+  one of another build is started from the bundle beside this CLI. The old
+  worker is stopped and confirmed gone, every Sandbox on the machine is
+  closed (on the worker and in the home), and the answer is `outcome:
+  "started"` with `closed` and, for a Sandbox skipped or not closed,
+  `left`. It is never refused for Sandboxes or Workspaces; leftovers of
+  earlier builds are skipped and reported, never removed.
+- **`stop`** closes every Sandbox on the machine (through its worker when
+  that answers and is this CLI's build, then by their records), and answers
+  `closed` and `left`; it is never refused for Sandboxes. `--force`, for a
+  worker that does not answer, stops the machine without asking it and
+  answers `closed`, `unknown_workspaces` and its count. It runs under the
+  machine's `start.lock` and removes `worker.json`: a later call that needs
+  the machine is `Unavailable` until `machine start`, the only call that
+  starts one.
 - **`create`** answers `{"ok":true}`; long `ok, outcome, machine, platform,
   backend, cpus, memory_bytes, disk_bytes, image, os_image, created_at`.
   **`update`** answers `{"ok":true}`; long `ok, outcome, machine, platform,
@@ -1903,8 +1922,8 @@ attached to the Store and dial with both.
   same phases; the call starts no machine. Refusals: `Unavailable` when the
   machine is stopped, records no worker or does not answer (`fix: layerfs
   machine start <m>`), or its worker is of another build (`fix: layerfs
-  machine stop <m> && layerfs machine start <m>`, `--force` on the stop when
-  Sandboxes are on it); `Busy` with `op` while a machine operation holds
+  machine start <m>`, which replaces it and closes its Sandboxes); `Busy`
+  with `op` while a machine operation holds
   the machine or a compaction runs (here or in the worker); `Unknown` when
   the reply is lost and `Unresolved` when an earlier run left its outcome
   unknown (both `fix: layerfs store compact <store>`); `InUse` while

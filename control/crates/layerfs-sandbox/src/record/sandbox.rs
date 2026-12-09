@@ -109,8 +109,6 @@ enum Field {
     /// A namespaces Sandbox's own network: `lfs<id12> <address>/31`.
     Network(String),
     Environment(DaemonRecord),
-    MachineStopped(bool),
-    MachineStopUnknown(bool),
     Reason(String),
     Error(String),
 }
@@ -144,14 +142,6 @@ impl fields::Field for Field {
             "runtime_id" => Self::RuntimeId(text()?),
             "network" => Self::Network(text()?),
             "environment" => Self::Environment(DaemonRecord::decode(value)?),
-            "machine_stopped" => Self::MachineStopped(match value {
-                SdkValue::Bool(v) => *v,
-                _ => return None,
-            }),
-            "machine_stop_unknown" => Self::MachineStopUnknown(match value {
-                SdkValue::Bool(v) => *v,
-                _ => return None,
-            }),
             "reason" => Self::Reason(text()?),
             "error" => Self::Error(text()?),
             _ => return None,
@@ -179,8 +169,6 @@ impl fields::Field for Field {
             Self::RuntimeId(_) => "runtime_id",
             Self::Network(_) => "network",
             Self::Environment(_) => "environment",
-            Self::MachineStopped(_) => "machine_stopped",
-            Self::MachineStopUnknown(_) => "machine_stop_unknown",
             Self::Reason(_) => "reason",
             Self::Error(_) => "error",
         }
@@ -197,7 +185,6 @@ impl fields::Field for Field {
                 SdkValue::List(daemons.iter().map(DaemonEntry::to_record).collect())
             }
             Self::Environment(environment) => environment.to_record(),
-            Self::MachineStopped(v) | Self::MachineStopUnknown(v) => SdkValue::Bool(*v),
             Self::Name(text)
             | Self::Machine(text)
             | Self::Generation(text)
@@ -719,34 +706,6 @@ impl SandboxRecord {
         runtime == Some("docker")
             || self.backend() == Some("docker")
             || (runtime.is_none() && self.machine() == "docker" && self.id().is_some())
-    }
-
-    /// Whether a provider-confirmed crash stop ended this exact runtime.
-    pub fn machine_stopped(&self) -> bool {
-        self.fields
-            .get(|f| match f {
-                Field::MachineStopped(v) => Some(*v),
-                _ => None,
-            })
-            .unwrap_or(false)
-    }
-
-    /// Record a confirmed stop, or an uncertain attempted stop, symmetrically.
-    pub fn with_machine_stop(mut self, stopped: bool) -> Self {
-        self.fields.set(Field::MachineStopped(stopped));
-        self.fields.set(Field::MachineStopUnknown(!stopped));
-        self
-    }
-
-    /// Whether a stop of its machine was attempted and its outcome is not
-    /// known.
-    pub fn machine_stop_unknown(&self) -> bool {
-        self.fields
-            .get(|f| match f {
-                Field::MachineStopUnknown(v) => Some(*v),
-                _ => None,
-            })
-            .unwrap_or(false)
     }
 
     /// The record as written (the record codec's write).

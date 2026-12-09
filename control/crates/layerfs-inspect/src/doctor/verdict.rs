@@ -179,6 +179,8 @@ impl Verdict {
             (Some(super::probe::store::MOUNT_HOLDERS), _) => false,
             // An authenticated daemon still serves the in-memory Workspace registry.
             (Some(super::probe::daemon::SESSION), Workspace) => false,
+            // No daemon runs to list a Workspace of an ended one.
+            (Some(super::probe::daemon::ENDED), Workspace) => true,
             _ => self.status.blocks(),
         }
     }

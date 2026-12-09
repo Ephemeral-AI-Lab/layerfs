@@ -89,7 +89,7 @@
       },
       "examples": {
         "short": [
-          "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}]}"
+          "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}]}"
         ],
         "long": "{\"items\":[{\"machine\":\"dev\",\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"os_image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"sim-website\"],\"stores_count\":null,\"sandboxes\":[],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}]}"
       },
@@ -190,8 +190,8 @@
           "{\"platform\":\"lima\",\"state\":\"ready\"}",
           "starting: {\"platform\":\"lima\",\"state\":\"busy\",\"op\":{\"name\":\"start\",\"phase\":\"boot\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
           "stopped: {\"platform\":\"docker\",\"state\":\"stopped\"}",
-          "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}",
-          "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}",
+          "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
+          "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
           "lost reply on a create: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine remove dev\"}",
           "--with live, Docker not running: {\"platform\":\"docker\",\"state\":\"broken\",\"reason\":\"engine_down\",\"fix\":\"open -a Docker\"}",
           "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
@@ -835,7 +835,7 @@
     {
       "call": "machine.start",
       "badge": "extended",
-      "note": "It records <code>op</code> <code>{name, phase, started_at}</code> in the machine's record before its first effect and drops it with the record write that ends it, so every client's <code>machine get</code> answers <code>busy</code> with that <code>op</code> meanwhile and other calls on the machine are refused <code>Busy</code>. The call's own answer carries no <code>op</code>: it is gone when the call answers. Phases: bundle, image (docker), boot (commit), worker; emits periodic alive heartbeats while blocking in <code>boot</code> and supports cooperative stop before entering <code>boot</code>. A Linux bundle sealed from another commit than this build (<code>bundle.json</code> <code>source.head</code>) is refused <code>Unavailable</code> before anything starts. Its <code>fix</code> (UI2-9): <code>unset LAYERFS_BUNDLE</code> when <code>LAYERFS_BUNDLE</code> named the refused bundle and the place found without it holds this build's; <code>export LAYERFS_BUNDLE=&lt;folder&gt;</code> when another place the CLI looks holds this build's (the runtime's bundle refused, the cache's this build's); none when no place holds one, the message then saying so. Every call that starts a worker refuses it the same way. A running machine answers at once with <code>{\"unchanged\":true}</code> and records no <code>op</code>. A worker of another build is refused <code>Unavailable</code> and the machine is recorded <code>broken</code>, <code>outdated</code> (R2); the start never replaces it. The <code>fix</code> for <code>outdated</code> is <code>layerfs machine stop &lt;m&gt; &amp;&amp; layerfs machine start &lt;m&gt;</code> when no Sandbox is recorded on the machine, and <code>layerfs machine stop &lt;m&gt; --force &amp;&amp; layerfs machine start &lt;m&gt;</code> when some are; the <code>message</code> then names how many (they cannot be removed first: no call is sent through a mismatched worker). A dead or <code>Unknown</code> start never blocks as <code>Unresolved</code> and settles into <code>last_op</code> on the next machine write; re-running <code>machine start &lt;m&gt;</code> converges cleanly",
+      "note": "It records <code>op</code> <code>{name, phase, started_at}</code> in the machine's record before its first effect and drops it with the record write that ends it, so every client's <code>machine get</code> answers <code>busy</code> with that <code>op</code> meanwhile and other calls on the machine are refused <code>Busy</code>. The call's own answer carries no <code>op</code>: it is gone when the call answers. Phases: bundle, image (docker), boot (commit), worker; emits periodic alive heartbeats while blocking in <code>boot</code> and supports cooperative stop before entering <code>boot</code>. The worker starts from the Linux bundle of the build the CLI sits in (<code>&lt;dir of the CLI&gt;/../bundle/linux-&lt;arch&gt;/</code>; one root, one build, 2026-12-09); a bundle sealed from another commit than this build (<code>bundle.json</code> <code>source.head</code>) is refused <code>Unavailable</code> before anything starts, naming both builds; no other place is looked in, so there is no <code>fix</code>. A worker that answers its secret and is this build's is left as it is: <code>{\"unchanged\":true}</code>, no <code>op</code>; the home's records of the Sandboxes that worker no longer holds (it answers <code>NoSuchSandbox</code>, as after a VM or Engine restart) are closed and named in <code>closed</code>, when there are any. A worker of another build, or one that does not answer, is replaced: the Sandboxes on the machine are closed by their records, and the answer names them in <code>closed</code>, with <code>left</code> for each skipped or not closed; it is never refused for them. It is the only call that starts a machine: any other call that needs a stopped machine's worker is refused <code>Unavailable</code> with the <code>fix</code> <code>layerfs machine start &lt;m&gt;</code>, and one that reaches a worker of another build is refused the same way, the machine recorded <code>broken</code>, <code>outdated</code> (R2), its <code>fix</code> <code>layerfs machine start &lt;m&gt;</code>. A dead or <code>Unknown</code> start never blocks as <code>Unresolved</code> and settles into <code>last_op</code> on the next machine write; re-running <code>machine start &lt;m&gt;</code> converges cleanly",
       "today": [
         "machine.start"
       ],
@@ -858,22 +858,27 @@
         "always": [],
         "sometimes": [
           "ok",
-          "unchanged"
+          "unchanged",
+          "closed",
+          "left"
         ]
       },
       "long": [
         "ok",
         "unchanged",
         "outcome",
-        "machine"
+        "machine",
+        "closed",
+        "left"
       ],
       "item": null,
       "examples": {
         "short": [
           "{\"ok\":true}",
-          "already running: {\"unchanged\":true}"
+          "already running: {\"unchanged\":true}",
+          "its worker replaced: {\"closed\":[\"tests\"]}"
         ],
-        "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\"}"
+        "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\",\"closed\":[],\"left\":null}"
       },
       "dropped": [
         {
@@ -887,7 +892,7 @@
     {
       "call": "machine.stop",
       "badge": "extended",
-      "note": "It records <code>op</code> <code>{name, phase, started_at}</code> in the machine's record before its first effect and drops it with the record write that ends it, so every client's <code>machine get</code> answers <code>busy</code> with that <code>op</code> meanwhile and other calls on the machine are refused <code>Busy</code>. The call's own answer carries no <code>op</code>: it is gone when the call answers. Phases: check, stop (commit); emits periodic alive heartbeats while blocking in <code>stop</code> and supports cooperative stop before entering <code>stop</code>. Its disks and Stores stay. Without <code>--force</code> it is refused <code>InUse</code> while Sandboxes are on it, naming each. <code>--force</code> (C1) stops the machine and this home's Sandboxes on it without asking the worker; it answers <code>stopped_sandboxes</code> and <code>unknown_workspaces</code>, the Workspaces whose uncommitted changes are then not known (<code>&lt;sandbox&gt;:*</code> when the home has no record of them). It is the only way to stop a machine whose worker is outdated while Sandboxes are on it: they cannot be removed first, because no call is sent through a mismatched worker. A stopped machine answers <code>{\"unchanged\":true}</code>. A dead or <code>Unknown</code> stop never blocks as <code>Unresolved</code> and settles into <code>last_op</code> on the next machine write",
+      "note": "It records <code>op</code> <code>{name, phase, started_at}</code> in the machine's record before its first effect and drops it with the record write that ends it, so every client's <code>machine get</code> answers <code>busy</code> with that <code>op</code> meanwhile and other calls on the machine are refused <code>Busy</code>. The call's own answer carries no <code>op</code>: it is gone when the call answers. Phases: check, stop (commit); emits periodic alive heartbeats while blocking in <code>stop</code> and supports cooperative stop before entering <code>stop</code>. Its disks and Stores stay. It closes every Sandbox on the machine and is never refused for them (one root, one build, 2026-12-09): through its worker when that answers and is this CLI's build, then by their records once the worker is stopped; it answers <code>closed</code>, and <code>left</code> for each Sandbox skipped or not closed. <code>--force</code> (C1) is for a worker that does not answer: it stops the machine and drops this home's Sandboxes on it without asking the worker; it answers <code>closed</code> and <code>unknown_workspaces</code>, the Workspaces whose uncommitted changes are then not known (<code>&lt;sandbox&gt;:*</code> when the home has no record of them). A stopped machine answers <code>{\"unchanged\":true}</code>. A dead or <code>Unknown</code> stop never blocks as <code>Unresolved</code> and settles into <code>last_op</code> on the next machine write",
       "today": [
         "machine.stop"
       ],
@@ -917,8 +922,8 @@
         "sometimes": [
           "ok",
           "unchanged",
-          "stopped_sandboxes",
-          "stopped_sandboxes_count",
+          "closed",
+          "left",
           "unknown_workspaces",
           "unknown_workspaces_count",
           "unrecorded_writes",
@@ -930,8 +935,8 @@
       "long": [
         "ok",
         "unchanged",
-        "stopped_sandboxes",
-        "stopped_sandboxes_count",
+        "closed",
+        "left",
         "unknown_workspaces",
         "unknown_workspaces_count",
         "unrecorded_writes",
@@ -947,9 +952,9 @@
         "short": [
           "{\"ok\":true}",
           "already stopped: {\"unchanged\":true}",
-          "--force with a Sandbox on it: {\"stopped_sandboxes\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
+          "--force with a Sandbox on it: {\"closed\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
         ],
-        "long": "{\"ok\":true,\"unchanged\":false,\"stopped_sandboxes\":null,\"stopped_sandboxes_count\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
+        "long": "{\"ok\":true,\"unchanged\":false,\"closed\":[],\"left\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
       },
       "dropped": [
         {
@@ -1097,12 +1102,12 @@
     {
       "call": "machine.update",
       "badge": "reshaped",
-      "note": "today's options (C5). <code>--cpus</code> and <code>--memory</code> are refused <code>Unsupported</code> for a VM: resizing is not in 2.0, and there is no <code>--disk</code>. <code>--image</code> sets the machine's Sandbox image; <code>--docker</code> (<code>\"\"</code> clears it), <code>--wsl</code> and <code>--daemon</code> are the built-in machines' settings. Refused <code>InUse</code> while Sandboxes are on it",
+      "note": "today's options (C5). <code>--cpus</code> and <code>--memory</code> are refused <code>Unsupported</code> for a VM: resizing is not in 2.0, and there is no <code>--disk</code>. <code>--image</code> sets the machine's Sandbox image; <code>--docker</code> (<code>\"\"</code> clears it) and <code>--wsl</code> are the built-in machines' settings; there is no <code>--daemon</code>: the host machine runs the daemon of the build its CLI sits in. Refused <code>InUse</code> while Sandboxes are on it",
       "today": [
         "machine.update"
       ],
-      "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
-      "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P] [--workspaces K]",
+      "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution",
+      "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--workspaces K]",
       "positionals": [
         {
           "name": "machine",
@@ -1136,11 +1141,6 @@
           "help": "a Windows host's WSL distribution"
         },
         {
-          "name": "daemon",
-          "kind": "Text",
-          "help": "the absolute path of the daemon a built-in machine's Sandboxes run"
-        },
-        {
           "name": "workspaces",
           "kind": "Int",
           "help": "the Workspaces each daemon of a Sandbox on it holds at most, 1 to 256, for a Sandbox whose create names none"
@@ -1169,7 +1169,6 @@
         "image",
         "docker",
         "wsl",
-        "daemon",
         "workspaces"
       ],
       "item": null,
@@ -1177,13 +1176,18 @@
         "short": [
           "{\"ok\":true}"
         ],
-        "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"workspaces\":null}"
+        "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"workspaces\":null}"
       },
       "dropped": [
         {
           "today": "<name>",
           "now": "<machine>",
           "why": "an existing thing is named by its own word, never `name`"
+        },
+        {
+          "today": "--daemon",
+          "now": "(dropped)",
+          "why": "one root, one build: a machine runs the daemon of the build its CLI sits in, so no record names one"
         }
       ],
       "new_work": null
@@ -1229,10 +1233,10 @@
       "examples": {
         "short": [
           "{\"ok\":true}",
-          "an outdated worker with a Sandbox on it: {\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}},{\"sandbox\":\"build-1\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}}]}",
+          "an outdated worker with a Sandbox on it: {\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\"}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}},{\"sandbox\":\"build-1\",\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"}}]}",
           "a check ran out of time: {\"not_checked\":[{\"machine\":\"dev\",\"check\":\"machine.capacity\",\"reason\":\"timeout\"}]}"
         ],
-        "long": "{\"ok\":false,\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\",\"from\":null,\"evidence\":{\"protocol\":3}}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null},{\"sandbox\":\"build-1\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"status\":\"error\",\"counts\":{\"ok\":0,\"notice\":0,\"warning\":0,\"error\":1,\"not_checked\":2},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"machine\":\"demo-build\",\"status\":\"error\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.operation\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.provider\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.endpoint\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.compatibility\",\"outcome\":\"error\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"stores\":[{\"store\":\"demo-build-cache\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"sandboxes\":[{\"sandbox\":\"build-1\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}]}}"
+        "long": "{\"ok\":false,\"findings\":[{\"machine\":\"demo-build\",\"check\":\"machine.worker.compatibility\",\"severity\":\"error\",\"message\":\"worker is from another build; 1 Sandbox is on it\",\"from\":null,\"evidence\":{\"protocol\":3}}],\"not_checked\":[{\"store\":\"demo-build-cache\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null},{\"sandbox\":\"build-1\",\"check\":null,\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"status\":\"error\",\"counts\":{\"ok\":0,\"notice\":0,\"warning\":0,\"error\":1,\"not_checked\":2},\"observed_at\":\"2026-11-18T09:16:59Z\",\"tree\":{\"machine\":\"demo-build\",\"status\":\"error\",\"coverage\":\"shallow\",\"checks\":[{\"check\":\"machine.record\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.operation\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.configuration\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.provider\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.state\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.endpoint\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.auth\",\"outcome\":\"pass\",\"from\":null},{\"check\":\"machine.worker.compatibility\",\"outcome\":\"error\",\"from\":null}],\"blocked_by\":null,\"reason\":null,\"stores\":[{\"store\":\"demo-build-cache\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}],\"sandboxes\":[{\"sandbox\":\"build-1\",\"status\":\"not_checked\",\"coverage\":\"none\",\"checks\":[],\"blocked_by\":{\"machine\":\"demo-build\",\"reason\":\"outdated\"},\"reason\":null}]}}"
       },
       "dropped": [],
       "new_work": "The call is new on the table; its own checks exist as today's `layerfs doctor machine <machine>`. New: the shallow check of each Store and Sandbox on the machine in the same call (today one call is one target), the one answer shape (findings, not_checked, tree) in place of today's per-check report with pass, fail, unknown, skipped and blocked, a time budget per thing in place of one --timeout for the call, and one progress event per finished thing: {phase: self|stores|sandboxes, done, total, node}. The shallow Store check is new work (C14; see store.doctor). The `--force` form of the outdated fix, with the Sandbox count in the message, is new. `reclaimable_image_bytes` in `machine.capacity`'s evidence, read from the machine's image listing, is new (v19); no new check id.",

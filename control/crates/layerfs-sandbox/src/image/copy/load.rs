@@ -867,10 +867,7 @@ pub fn machine_load(
     use layerfs_store::admin::route::executor::{self, Executor};
     let machine = name.as_str();
     #[cfg(feature = "machine")]
-    {
-        crate::lifecycle::machine_stop::settle_unknown(home, machine)?;
-        layerfs_machine::settle_dead(home, machine)?;
-    }
+    layerfs_machine::settle_dead(home, machine)?;
     let choice = crate::deploy::choose(home, machine, None)?;
     let mut executor = executor::on_machine(home, machine)?;
     if crate::image::list::host_mode(&executor) {

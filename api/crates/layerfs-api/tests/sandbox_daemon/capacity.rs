@@ -137,6 +137,7 @@ fn serve(stream: std::net::TcpStream, model: &SdkValue, stall: bool) {
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                build: None,
             }),
             Request::Sdk(sdk) if sdk.method == "sandbox.list_workspaces" => {
                 Reply::Sdk(no_workspaces())
@@ -225,11 +226,43 @@ fn sandbox_record(home: &Path, endpoint: SocketAddr, id: Option<&str>) {
     sandbox_daemons(home, &[("shop", endpoint)], id, None);
 }
 
+/// The host daemon `sandbox.get` locates before it reads a native Sandbox:
+/// the one of the build this program sits in (one root, one build), which
+/// a test binary in `deps/` has none of. Unless `LAYERFS_BUILD` names a
+/// build folder or one sits beside this program, a stand-in build folder
+/// with an empty `layerfs-daemon` (never run here) is named for the whole
+/// process, once.
+fn stand_in_build() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("LAYERFS_BUILD").is_some() {
+            return;
+        }
+        let arch = format!("linux-{}", std::env::consts::ARCH);
+        let bin = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        let bin = bin.parent().unwrap();
+        let beside = match cfg!(target_os = "linux") {
+            true => bin.parent().unwrap().join("bundle").join(&arch),
+            false => bin.to_path_buf(),
+        };
+        if beside.join("layerfs-daemon").is_file() {
+            return;
+        }
+        let build = std::env::temp_dir().join(format!("lfs-capacity-build-{}", std::process::id()));
+        for folder in [build.join("bin"), build.join("bundle").join(&arch)] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("layerfs-daemon"), b"").unwrap();
+        }
+        std::env::set_var("LAYERFS_BUILD", build);
+    });
+}
+
 /// [`sandbox_record`] with a daemon of each of `daemons` (a Store and the
 /// stand-in that plays its daemon), each recorded with K `k` (none: 16) and
 /// the Sandbox's create naming `k` as its `--workspaces`.
 fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>, k: Option<u32>) {
     use layerfs_sandbox::record::{DaemonRecord, Local};
+    stand_in_build();
     let home_id = home::open(home).unwrap().id;
     let name = format!("layerfs-{}-s1", &home_id[..8]);
     let env = paths::run_root(home).join(&name);
@@ -489,9 +522,9 @@ fn a_full_daemon_pool_shows_the_partial_down_counts() {
 
 #[test]
 fn a_legacy_eof_has_no_down_counts() {
-    // a daemon that closes the connection without the capacity notice: the
-    // refusal says only what was observed, so the get is `unknown` with
-    // why, and no counts (#649), in the read's bound
+    // a daemon that closes the connection without the capacity notice gave
+    // no answer: busy, never gone (one-root §3.4a), so the get is `unknown`
+    // with why, and no counts (#649), in the read's bound
     let (got, elapsed) = refused_get("legacy-eof", None);
     assert!(
         elapsed < Duration::from_secs(8),

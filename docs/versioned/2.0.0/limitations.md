@@ -37,8 +37,9 @@ for this manual.
   [TERMINAL-PASS.md](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/TERMINAL-PASS.md).
 - The workspace's Cargo version is `2.0.0` (since `085376a7a8`), as is
   the Python wheel; the Node package is `2.0.0-rc.1` for its first npm
-  prerelease. The bundle and daemon cache paths use
-  `<cache>/layerfs/bundle/2.0.0/`.
+  prerelease. There is no bundle or daemon cache
+  place: a build holds its sealed bundle in `bundle/linux-<arch>/` beside
+  its `bin/`.
 - Every sqlite Store opens with WAL and `synchronous=NORMAL` (owner,
   2026-11-17), ahead of its safety and performance gate, which has not run:
   no power-loss guarantee is claimed. Files written outside SQLite (install,
@@ -135,7 +136,11 @@ step commits.
   (D11, R1) were tested with stand-in tools and workers, and live on the
   `lima` and `apple-container` machines above; no Docker
   worker was started or stopped by them. There is no idle
-  stop and no start on demand (D11).
+  stop and no start on demand (D11). The start that replaces a worker of
+  another build and closes the machine's Sandboxes, and the stop that
+  closes them (one root, one build, 2026-12-09), are tested with stand-in
+  workers and records only; neither has run live on a Lima, Docker or
+  Apple container machine.
 - **The docker default image** (#535 P5). Loading the bundle's
   `sandbox-image.tar` with `docker load` and running the worker container
   on the id it reports was tested with a stand-in `docker`
@@ -210,6 +215,19 @@ On macOS arm64, with the debug builds of `cs20-pkg-z` (from
 
 ## Seen in the code, not tested
 
+- Daemon liveness (one-root §3.4a, [the rule](machines-and-stores.md)):
+  a daemon is gone only on a definitive answer, and no answer in time or a
+  connection closed before a Hello is busy, refused `Busy`, so a slow or
+  saturated daemon (an earlier build's at capacity included) keeps its
+  Workspaces. A daemon that hangs for good stays busy until `workspace
+  mount --force` ends it; on the host and on macOS one whose recorded
+  process is gone is gone. Another LayerFS daemon on the recorded port
+  that closes the connection after a failed handshake reads as busy, not
+  gone (Linux namespaces Sandboxes; elsewhere its recorded process decides).
+  A daemon this process already holds is asked on an idle pooled
+  connection, else on a new one, at each call that checks it. Tested with
+  stand-in daemons (`tests/lifecycle/host_daemon.rs`), not with a real
+  daemon of an earlier build.
 - `file.apply` changes use `op`, `path`, `from`, `to`, `content`,
   `old_string`, `new_string`, `replace_all`, `mode` and `recursive`; any
   other field is refused `InvalidInput` (run: `from_path` is refused), so a

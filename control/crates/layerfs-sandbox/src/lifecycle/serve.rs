@@ -10,7 +10,7 @@
 //! layout (3), or one whose name this home does not give, is forgotten by
 //! `sandbox remove`, which removes its records alone. Nothing is retried on
 //! the caller's behalf.
-use crate::record::{DaemonRecord, SandboxRecord, WorkspaceRecord};
+use crate::record::{DaemonRecord, SandboxRecord};
 use crate::route::daemon::refusal;
 use crate::route::machine::{Deploy, Host, Started};
 use crate::Sandbox;
@@ -257,20 +257,6 @@ pub fn start(
 /// The only call that starts a Sandbox. Failures are `Failed` or `Unknown`,
 /// never retried.
 pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>) -> Outcome {
-    create_as(host, named, place, false)
-}
-
-/// [`create`], or with `revive` the start again of a Sandbox its machine's
-/// previous worker ran (`lifecycle::revive`): only one recorded started
-/// here, at the caller's `place`, which starts again in its run folder
-/// unless its environment still runs (then answered `existing`); with
-/// none recorded it is `NoSuchSandbox`, and nothing new is started.
-pub fn create_as(
-    host: &Host,
-    named: Option<&str>,
-    place: Option<&(String, String)>,
-    revive: bool,
-) -> Outcome {
     // the platform is checked against the deployment before any effect (#529)
     let deploy = host
         .deploy()
@@ -281,15 +267,11 @@ pub fn create_as(
     let id = host.sandbox()?;
     enum CreatedEnv {
         Existing(Box<Started>),
-        Fresh(Arc<Sandbox>, Vec<String>),
+        Fresh(Arc<Sandbox>),
     }
     let made = (|| -> Result<CreatedEnv, SdkRefusal> {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        // a carried Sandbox's record, moved aside so no worker start sweeps
-        // it, comes back for its start again, and goes aside again when it
-        // does not start, its run folder kept for a later one
-        let restored = revive && crate::record::sweep::put_back(&directory).map_err(failed)?;
-        let made = (|| -> Result<CreatedEnv, SdkRefusal> {
+        {
             // a record of the retired docker backend is forgotten, as `sandbox
             // remove` forgets it, so its name is free again (D-8): nothing it
             // named runs
@@ -310,14 +292,6 @@ pub fn create_as(
                             && record.generation() == Some(generation.as_str())
                     })
                 });
-                if same_place && revive {
-                    let started = (host, platform.as_str(), place);
-                    let revived =
-                        crate::lifecycle::revive::revive(started, &directory, &environment)?;
-                    if let Some((runtime, left)) = revived {
-                        return Ok(CreatedEnv::Fresh(runtime, left));
-                    }
-                }
                 if same_place {
                     let name = environment
                         .name()
@@ -347,28 +321,16 @@ pub fn create_as(
                     ),
                 ));
             }
-            if revive {
-                return Err(refused(
-                    "NoSuchSandbox",
-                    format!("no Sandbox {id} is recorded on this machine to start again"),
-                ));
-            }
-            start((host, &platform, place), &directory)
-                .map(|runtime| CreatedEnv::Fresh(runtime, Vec::new()))
-        })();
-        if restored && made.is_err() {
-            let _ = crate::record::sweep::set_aside(&directory);
+            start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
         }
-        made
     })();
-    let (runtime, left) = match made {
+    let runtime = match made {
         Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
-        Ok(CreatedEnv::Fresh(runtime, left)) => (runtime, left),
+        Ok(CreatedEnv::Fresh(runtime)) => runtime,
         Err(refusal) => {
             // a worker's folder held only this call's turn; on `native` the
             // folder keeps the caller's record, which the caller removes
-            let nothing = revive && refusal.code == "NoSuchSandbox";
-            if refusal.code == "Failed" || refusal.code == "InvalidInput" || nothing {
+            if refusal.code == "Failed" || refusal.code == "InvalidInput" {
                 let _ = std::fs::remove_file(
                     directory.join(layerfs_store::data::project::record::discovery::TURN),
                 );
@@ -389,15 +351,7 @@ pub fn create_as(
         control: None,
         existing: false,
     };
-    // what a start again left undone (`lifecycle::revive`)
-    Ok(match left.is_empty() {
-        true => started.encode(),
-        false => layerfs_home::disk::with_field(
-            started.encode(),
-            "left",
-            SdkValue::List(left.into_iter().map(SdkValue::Text).collect()),
-        ),
-    })
+    Ok(started.encode())
 }
 
 /// The forced unmount a close runs on each Workspace its Sandbox still
@@ -445,13 +399,6 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             false => forget_unread(&id, &directory, &daemon, "records layout 3"),
         };
     }
-    // a Sandbox a `machine start` carried here and the home removed before
-    // it started again: its record, moved aside, comes back, so it is
-    // reclaimed below as any ended one is
-    if directory.join(crate::record::sweep::CARRIED).exists() {
-        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        crate::record::sweep::put_back(&directory).map_err(failed)?;
-    }
     let Some(recorded) = crate::record::discovery::started(&directory)? else {
         return Err(refused(
             "NoSuchSandbox",
@@ -486,8 +433,12 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut bound = Vec::new();
     for store in &stores {
-        let Ok(state) = crate::lifecycle::registry::daemon_live(host, store) else {
-            continue;
+        let state = match crate::lifecycle::registry::daemon_live(host, store) {
+            Ok(state) => state,
+            // busy, never gone (one-root §3.4a): its Workspaces are kept, so
+            // only a forced close goes on without it
+            Err(refusal) if !force && refusal.detail.get_bool("unanswered") => return Err(refusal),
+            Err(_) => continue,
         };
         let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
         if !force {
@@ -862,90 +813,25 @@ pub(crate) fn clear_inside(
     }
 }
 
-/// What a reclaim of the daemon of Store `store` in Sandbox `sandbox`
-/// (folder `directory`) needs before any effect. Its recorded process must
-/// be proven gone (`discovery::may_run`; a reopen reads a process it cannot
-/// look at as gone): else `Busy`, nothing reclaimed, whose message says
-/// the process may run or could not be read, and how to look at it. No Workspace of that Store
-/// may still have changes in the overlay the daemon left
-/// (`discovery::kept_overlays`): some may be changes no Commit took, which
-/// the reclaim would delete with the daemon's folder. Each refuses
-/// `InUse`, named in the message, `detail.related` and the next field
-/// `workspaces` (`<sandbox>:<name>`, or `<sandbox>:<id>` for one with no
-/// name), nothing reclaimed. No call can commit those changes any more,
-/// and only `layerfs workspace unmount <ws> --discard` (which drops them)
-/// frees each, so the message names that command and there is no `fix`:
-/// a fix never drops changes. A Workspace whose overlay holds none goes
-/// with the reclaim, without a word.
-fn reclaimable((sandbox, directory): (&str, &Path), store: &str) -> Result<(), SdkRefusal> {
-    use layerfs_home::reply::outcome::{shell_word, with_next};
-    if let Some(value) = crate::record::discovery::daemon_record(directory, store)? {
-        if crate::record::discovery::may_run(&value) {
-            let pid = crate::record::reopen::recorded_process(&value)
-                .map(|process| process.pid.to_string())
-                .unwrap_or_default();
-            return Err(refused(
-                "Busy",
-                format!(
-                    "the daemon of Store {store} in Sandbox {sandbox} answers no call, but its \
-                     process {pid} is not proven gone: it runs, or the process under that id \
-                     could not be read (another user's, or a failed read); nothing was \
-                     reclaimed: look at it (`ps -p {pid}`), stop it if it is a LayerFS daemon, \
-                     then mount again"
-                ),
-            ));
-        }
-    }
-    let kept = crate::record::discovery::kept_overlays(directory, store)?;
-    if kept.is_empty() {
-        return Ok(());
-    }
-    let handle = |record: &WorkspaceRecord| {
-        format!(
-            "{sandbox}:{}",
-            record.name().or(record.id()).unwrap_or_default()
-        )
-    };
-    let shown: Vec<String> = kept.iter().map(handle).collect();
-    let discards: Vec<String> = (shown.iter())
-        .map(|name| format!("`layerfs workspace unmount {} --discard`", shell_word(name)))
-        .collect();
-    let mut refusal = refused(
-        "InUse",
-        format!(
-            "the daemon of Store {store} in Sandbox {sandbox} is gone, and Workspaces of it \
-             keep changes in its overlay ({}): some may be changes no Commit took, which no \
-             call can take any more; {} drops them and frees the Store; nothing was reclaimed",
-            shown.join(", "),
-            discards.join(", ")
-        ),
-    );
-    let related = (shown.iter())
-        .map(|name| {
-            SdkValue::map([
-                ("kind", SdkValue::text("workspace")),
-                ("name", SdkValue::text(name)),
-            ])
-        })
-        .collect();
-    refusal.detail = SdkValue::map([("related", SdkValue::List(related))]);
-    let listed = shown.iter().map(SdkValue::text).collect();
-    Err(with_next(refusal, "workspaces", SdkValue::List(listed)))
-}
-
-/// Reclaims the daemon of the call's Store in the Sandbox it names, found
-/// gone (it crashed, its Workspaces with it): the mount points its
-/// Workspace records name are cleared ([`crate::Daemon::clear_mounts`]),
-/// then one Delete of its folder, then its records and those of its
+/// Closes the daemon of the call's Store in the Sandbox it names, with
+/// its Workspaces (one-root §3.4, §3.4a: Workspaces are ephemeral, a
+/// leftover is never resumed): one found gone (one-root §3.4a: a definitive
+/// answer from its endpoint), or one a mount ends with `--force` (busy) or
+/// a host mount ends (another build). The
+/// mount points its Workspace records name are cleared
+/// ([`crate::Daemon::clear_mounts`]); its recorded process is ended when
+/// that exact process still runs (TERM, then KILL: a process now under
+/// its id that is not it is never signalled), then one Delete of its
+/// folder (every overlay in it, whatever it holds: nothing refuses
+/// because one holds changes), then its records and those of its
 /// Workspaces, under the Sandbox folder's guard, which the caller holds
 /// (`route::place`). Its Store's mount intents are not ended here: nothing
-/// proves its mounts dead to the Store. Before any effect ([`reclaimable`]):
-/// a recorded process not proven gone refuses it `Busy`, and a Workspace
-/// whose overlay the daemon left holding changes refuses it `InUse`.
+/// proves its mounts dead to the Store. A Workspace record this build
+/// cannot read is left as it is; a daemon record this build cannot read
+/// ends no process and deletes no folder, and only it goes.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    reclaimable((id, &directory), store)?;
     let (records, points): (Vec<_>, Vec<_>) = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
@@ -975,11 +861,29 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
-    if let Some(value) = crate::record::discovery::daemon_record(&directory, store)? {
-        crate::record::reopen::recorded_daemon(host, id, &value)?
-            .stopped()
-            .delete()
-            .map_err(refusal::wire)?;
+    // a daemon record this build cannot read (an earlier build's) names
+    // no process to end and no folder to delete: both are left as they are,
+    // and only its records go below, so a daemon of this build replaces it
+    let value = crate::record::discovery::daemon_record(&directory, store)
+        .ok()
+        .flatten();
+    let recorded = value.and_then(|value| {
+        let recorded = crate::record::reopen::recorded_daemon(host, id, &value).ok()?;
+        Some((value, recorded))
+    });
+    if let Some((value, recorded)) = recorded {
+        // its exact process, when it still runs, is ended; a pid that now
+        // names another process refuses `for_stop` and is never signalled
+        let mut owner = match recorded.for_stop() {
+            Ok(Some(mut live)) => {
+                live.stop(STOP_S).map_err(refusal::wire)?;
+                live
+            }
+            Ok(None) | Err(_) => {
+                crate::record::reopen::recorded_daemon(host, id, &value)?.stopped()
+            }
+        };
+        owner.delete().map_err(refusal::wire)?;
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left

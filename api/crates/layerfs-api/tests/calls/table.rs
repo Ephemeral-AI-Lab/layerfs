@@ -434,7 +434,8 @@ fn workspace_family() {
             ("host", Kind::Bool),
             ("path", Kind::Text),
             ("name", Kind::Name),
-            ("writeback", Kind::Bool)
+            ("writeback", Kind::Bool),
+            ("force", Kind::Bool)
         ]
     );
     let refused = code(

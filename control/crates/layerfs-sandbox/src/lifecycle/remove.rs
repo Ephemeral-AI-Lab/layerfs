@@ -218,13 +218,6 @@ fn removed(
     let name = request.name.as_str();
     let _ = settle_dead(&home, name)?;
     let found = named(&home, name)?;
-    #[cfg(feature = "machine")]
-    let found = if found.machine_stop_unknown() {
-        crate::lifecycle::machine_stop::settle_unknown(&home, found.machine())?;
-        named(&home, name)?
-    } else {
-        found
-    };
     // the built-in host environment is never removed; a first use that
     // never recorded its environment leaves a record `remove` may forget
     if crate::record::built_ins::is_host(name) && found.environment().is_some() {
@@ -278,13 +271,6 @@ fn removed(
             let first = crate::lifecycle::serve::unread_left(daemon, &why);
             return forget(&home, events, name, first, Worker::Ask, local);
         }
-    }
-    // a machine recorded stopped runs no daemon and its worker is not
-    // reached: a Sandbox whose runtime a forced `machine.stop` ended, or any
-    // with `force`, goes by its records alone; without either, the remove
-    // says how it can go
-    if let Some(first) = stopped_on(&home, &found, request.force)? {
-        return forget(&home, events, name, first, Worker::Gone, local);
     }
     let force = request.force;
     // the commands this home records, which a forced remove cancels first
@@ -479,7 +465,7 @@ fn removed(
                     .detail
                     .get_bool(crate::lifecycle::force_remove::RUNTIME_STOPPED);
                 match (stopped, &created) {
-                    (true, _) => now.without_op().with_machine_stop(true),
+                    (true, _) => now.without_op(),
                     (false, Some(created)) => now.with_op(created),
                     (false, None) => now.without_op(),
                 }
@@ -571,14 +557,13 @@ fn foreign(home: &Path, record: &SandboxRecord) -> Result<Option<String>> {
 /// one recorded under the retired docker backend (D-8,
 /// layerfs-project#111), one whose daemon's name this home does not give
 /// ([`foreign`]), one on a machine whose record has no 2.0 name or whose VM
-/// a live read found missing, or one on a machine recorded stopped. Its
-/// machine's worker is asked once to drop its own record of it (a worker
-/// that cannot be reached or refuses leaves that record, and `left` says
-/// so), unless `worker` skips it, then the home's record goes. Nothing it
-/// ran is touched; `first`, the first of `left`, says what was left. The
-/// home's retired tombstone is written only for [`Worker::Gone`], whose
-/// runtime is confirmed gone: a worker that keeps its record, or one that
-/// forgot it without stopping it, proves nothing.
+/// a live read found missing. Its machine's worker is asked once to drop
+/// its own record of it (a worker that cannot be reached or refuses leaves
+/// that record, and `left` says so), unless `worker` skips it, then the
+/// home's record goes. Nothing it ran is touched; `first`, the first of
+/// `left`, says what was left. No retired tombstone is written: a worker
+/// that keeps its record, or one that forgot it without stopping it,
+/// proves nothing.
 fn forget(
     home: &Path,
     events: &mut Events<'_>,
@@ -600,7 +585,7 @@ fn forget(
     let left = match (here, worker) {
         // the record of a Sandbox on a machine whose calls run in this
         // process is the folder removed below
-        (true, _) | (_, Worker::Skip | Worker::Gone) => None,
+        (true, _) | (_, Worker::Skip) => None,
         _ => on_machine(
             home,
             events,
@@ -622,10 +607,6 @@ fn forget(
         let _sandbox = record::lock(home, name)?;
         direct::release(home, &record);
     }
-    let unretired = match worker {
-        Worker::Gone => retire_home(home, &record, &dir),
-        Worker::Ask | Worker::Skip => None,
-    };
     remove_folder(&dir)?;
     done(events);
     let kept = left.map(|left| {
@@ -635,53 +616,8 @@ fn forget(
         )
     });
     Ok(Removed::AlreadyGone {
-        left: std::iter::once(first)
-            .chain(kept)
-            .chain(unretired)
-            .collect(),
+        left: std::iter::once(first).chain(kept).collect(),
     })
-}
-
-/// What a remove of Sandbox `record` leaves on its machine when that
-/// machine is recorded `stopped` (no worker runs, and no daemon with it)
-/// and the Sandbox may go by its records alone: its runtime a forced
-/// `machine.stop` ended (`machine_stopped`), or the remove is forced. The
-/// worker's own record and run folder of it stay on the machine until its
-/// worker next starts, which removes them (`crate::record::sweep::worker_start`).
-/// `None` on a machine whose calls run in this process, which this
-/// process closes itself, and on a machine not recorded stopped; refused `Unavailable` on a stopped machine
-/// without either, naming both ways on.
-fn stopped_on(home: &Path, record: &SandboxRecord, force: bool) -> Result<Option<String>> {
-    let machine = record.machine();
-    let stopped = !layerfs_machine::runs_here(home, machine).unwrap_or(false)
-        && layerfs_machine::record::machine::MachineRecord::read(home, machine)?
-            .is_some_and(|on| on.recorded_state() == Some("stopped"));
-    if !stopped {
-        return Ok(None);
-    }
-    let (name, word) = (record.name(), shell_word(machine));
-    if !force && !record.machine_stopped() {
-        let refusal = refused(
-            "Unavailable",
-            format!(
-                "machine {machine} is stopped, so Sandbox {name}'s daemon is not reached: \
-                 `layerfs machine start {word}` lets the remove stop it, or `layerfs sandbox \
-                 remove {} --force` removes its records here and leaves the rest to the \
-                 machine's worker when it next starts",
-                shell_word(name)
-            ),
-        );
-        return Err(layerfs_home::reply::outcome::with_fix(
-            refusal,
-            format!("layerfs machine start {word}"),
-        ));
-    }
-    Ok(Some(format!(
-        "machine {machine} is stopped, so only the Sandbox's records here were removed and its \
-         worker was not asked: its daemon ended with the machine, and the worker's own record \
-         and run folder of it stay on the machine until its worker next starts, which removes \
-         them"
-    )))
 }
 
 /// What a remove of a Sandbox of project `project` on machine `machine`,
@@ -703,7 +639,7 @@ fn missing_vm(machine: &str, project: Option<&str>) -> String {
 }
 
 /// Whether [`forget`] asks the Sandbox's machine's worker to drop its own
-/// record of it, and whether its runtime is confirmed gone.
+/// record of it.
 #[derive(Clone, Copy)]
 enum Worker {
     /// Asked once; a refusal is a sentence of `left`. Nothing was stopped.
@@ -712,9 +648,6 @@ enum Worker {
     /// runs on it is not known, or a live read found its VM missing, which
     /// does not prove its runtime gone (the VM may come back).
     Skip,
-    /// Not reached: its runtime ended with its machine, recorded stopped
-    /// ([`stopped_on`]), so the home's retired tombstone is written.
-    Gone,
 }
 
 fn stopped_before_stop(home: &Path, name: &str, machine: &str, op: &Op) -> Result<Removed> {

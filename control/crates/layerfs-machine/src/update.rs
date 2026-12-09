@@ -11,7 +11,7 @@ use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
 /// What an update answers beside `ok` and `outcome`.
-const ANSWER: [&str; 10] = [
+const ANSWER: [&str; 9] = [
     "machine",
     "platform",
     "cpus",
@@ -20,7 +20,6 @@ const ANSWER: [&str; 10] = [
     "image",
     "docker",
     "wsl",
-    "daemon",
     "workspaces",
 ];
 
@@ -39,20 +38,19 @@ pub struct MachineUpdate {
     pub docker: Option<String>,
     /// A built-in machine's WSL distribution.
     pub wsl: Option<String>,
-    /// A built-in machine's daemon.
-    pub daemon: Option<String>,
     /// The Workspaces each daemon of a Sandbox on it holds at most (K),
     /// for a Sandbox whose create names none; its caller checks the bound.
     pub workspaces: Option<i64>,
 }
 
-/// `machine.update(name, { cpus, memory, image, docker, wsl, daemon,
-/// workspaces })` (O11): the built-in machines' image, Docker socket (`""`
-/// clears it: the next start chooses and records one again), WSL
-/// distribution and the daemon their Sandboxes run (an absolute path to a
-/// file), and any machine's `workspaces` (K, the Workspaces a daemon a
-/// mount starts there holds at most). Resizing a VM is refused while
-/// Sandboxes run on it.
+/// `machine.update(name, { cpus, memory, image, docker, wsl, workspaces })`
+/// (O11): the built-in machines' image, Docker socket (`""` clears it: the
+/// next start chooses and records one again) and WSL distribution, and any
+/// machine's `workspaces` (K, the Workspaces a daemon a mount starts there
+/// holds at most). Resizing a VM is refused while Sandboxes run on it. No
+/// daemon is set here: the host machine runs the one of the build its CLI
+/// sits in (`setup::bundle::host_daemon`), and a `daemon` an older home's
+/// record holds is left as it is and ignored.
 pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -67,21 +65,12 @@ pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome
             format!("{name} is built in; it has no size of its own"),
         ));
     }
-    let built_in_only = [&request.docker, &request.wsl, &request.daemon];
+    let built_in_only = [&request.docker, &request.wsl];
     if !kind.built_in() && built_in_only.iter().any(|value| value.is_some()) {
         return Err(refused(
             "InvalidInput",
-            "docker, wsl and daemon are the built-in machines' settings",
+            "docker and wsl are the built-in machines' settings",
         ));
-    }
-    if let Some(daemon) = &request.daemon {
-        let path = std::path::Path::new(daemon);
-        if !path.is_absolute() || !path.is_file() {
-            return Err(refused(
-                "InvalidInput",
-                format!("daemon must be the absolute path of a file; {daemon} is not one"),
-            ));
-        }
     }
     let docker = request.docker.as_deref().map(docker_socket).transpose()?;
     // its worker container is in the Engine it records: moving the socket
@@ -115,7 +104,6 @@ pub fn update(home: &Path, request: &MachineUpdate, related: Related) -> Outcome
         ("image", request.image.as_deref()),
         ("docker", docker.flatten()),
         ("wsl", request.wsl.as_deref()),
-        ("daemon", request.daemon.as_deref()),
     ];
     for (field, value) in settings {
         if let Some(value) = value {

@@ -1,7 +1,7 @@
 """Build and place the sealed Linux bundle (#533 O16), one bounded step per command.
 
-`<cache>/layerfs/bundle/<version>/linux-<arch>/` (`<cache>` is XDG_CACHE_HOME or
-~/.cache) holds what every VM, ssh host and `docker` on macOS runs: the guest
+`<build>/bundle/linux-<arch>/` holds what every VM, ssh host and `docker` on macOS
+runs: the guest
 `layerfs` (its worker, without the host-only machine layer), `layerfs-daemon`
 (with PostgreSQL), `layerfs-sandbox-helper`, `sandbox-image.tar` (the Sandbox
 image) and `runtime/`, the Sandbox runtime layer (R5). `bundle.json` names each
@@ -32,14 +32,21 @@ most), so no build runs long:
     python3 tools/linux_bundle.py worker --resources R
     python3 tools/linux_bundle.py helper --resources R
     python3 tools/linux_bundle.py runtime --resources R
-    python3 tools/linux_bundle.py seal --resources R
-    python3 tools/linux_bundle.py sources --resources R
+    python3 tools/linux_bundle.py seal --resources R --dest <build>
+    python3 tools/linux_bundle.py sources --resources R --dest <build>
+
+`<build>` is the build folder whose CLI uses the bundle (one root, builds beside
+their CLI): a `layerfs` at `<build>/<bin>/layerfs` takes `<build>/bundle/linux-<arch>/`
+(links resolved). For a cargo build that is the target folder (`<target>/debug/layerfs`
+finds `<target>/bundle/`); for a release folder, the one holding `bin/`. `--dest` is
+required: there is no default place (no cache), and a process that is no CLI names
+the same folder with `LAYERFS_BUILD`.
 
 `runtime` is the one step with network: it downloads the two static packages with
 the build image's apt (over https, signatures checked by apt) into the
 registration's state, once; it does not depend on the source. `sources` (network
 too, after `seal`) downloads the exact Debian source packages `SOURCES` names into
-`<cache>/layerfs/bundle/<version>/sources/`, to publish beside a release; it resumes
+`<build>/bundle/sources/`, to publish beside a release; it resumes
 where a time limit ended it.
 
 Each build step records the source inputs it built. `seal` refuses unless all three
@@ -118,9 +125,9 @@ beside LayerFS releases, and Debian keeps every version at {snapshot}.
 LIMIT = 300
 
 
-def cache_root():
-    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
-    return Path(base) / "layerfs" / "bundle"
+def bundle_root(dest):
+    """`<dest>/bundle/`, where a CLI of the build folder `dest` finds its bundle."""
+    return Path(dest) / "bundle"
 
 
 def version(worktree):
@@ -458,7 +465,7 @@ def seal(record, profile, image, dest, timeout):
         raise Refused("the source changed since these steps built; build them again: " + ", ".join(stale))
     image = image or record["images"]["sandbox"]
     name = "linux-" + arch(record["images"]["build"])
-    parent = Path(dest) / version(record["worktree"])
+    parent = bundle_root(dest)
     parent.mkdir(parents=True, exist_ok=True)
     stage = parent / ("." + name + ".partial-" + uuid.uuid4().hex)
     stage.mkdir(mode=0o755)
@@ -518,10 +525,10 @@ def seal(record, profile, image, dest, timeout):
 def fetch_sources(record, dest, timeout):
     """Downloads the exact Debian source packages a sealed bundle's runtime layer
     names (`sandbox_runtime.sources`) from snapshot.debian.org into
-    `<dest>/<version>/sources/<source>_<version>/`, each file checked against the
+    `<dest>/bundle/sources/<source>_<version>/`, each file checked against the
     sha1 snapshot names it by, and lists them in `sources/sources.json`. A file
     already there and intact is kept, so a step ended by its time limit resumes."""
-    parent = Path(dest) / version(record["worktree"])
+    parent = bundle_root(dest)
     sealed = parent / ("linux-" + arch(record["images"]["build"])) / "bundle.json"
     if not sealed.is_file():
         raise Refused(f"seal the bundle first: no {sealed}")
@@ -647,19 +654,26 @@ def main(argv=None):
     cli.add_argument("--resources", required=True, help="the worktree's resources.json from tools/worktree.py")
     cli.add_argument("--profile", choices=["debug", "release"], default="debug")
     cli.add_argument("--image", help="the Sandbox image to save (default: the registration's sandbox image)")
-    cli.add_argument("--dest", default=None, help="the bundle root (default: <cache>/layerfs/bundle)")
+    cli.add_argument(
+        "--dest",
+        default=None,
+        help="the build folder (seal, sources): the bundle goes to <dest>/bundle/linux-<arch>/, beside "
+        "<dest>/<bin>/layerfs as its lookup finds it (a cargo target folder, or a release folder)",
+    )
     cli.add_argument("--timeout", type=int, default=120, help=f"this step's time limit in seconds (at most {LIMIT})")
     args = cli.parse_args(argv)
     try:
         if not 0 < args.timeout <= LIMIT:
             raise Refused(f"a step's time limit is in (0, {LIMIT}] seconds")
+        if args.step in ("seal", "sources") and not args.dest:
+            raise Refused(f"{args.step} needs --dest <build folder>: the bundle goes to <dest>/bundle/, beside the build's CLI")
         record = load(args.resources)
         if args.step == "seal":
-            seal(record, args.profile, args.image, args.dest or cache_root(), args.timeout)
+            seal(record, args.profile, args.image, args.dest, args.timeout)
         elif args.step == RUNTIME:
             fetch_runtime(record, args.timeout)
         elif args.step == "sources":
-            fetch_sources(record, args.dest or cache_root(), args.timeout)
+            fetch_sources(record, args.dest, args.timeout)
         else:
             build(record, args.step, args.profile, args.timeout)
     except Refused as error:

@@ -142,6 +142,7 @@ fn session(socket: std::net::TcpStream) {
                 overlay_sqlite: Some("fixture-sqlite".into()),
                 store_sqlite: Some("fixture-sqlite".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Open,
+                build: None,
             }),
             Request::Sdk(sdk) => {
                 assert_eq!(sdk.method, "sandbox.doctor_workspaces");

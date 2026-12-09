@@ -13,8 +13,8 @@
 //! `workspace_capacity` (layerfs-project#178); once it ended, it is listed
 //! no more. Two commands run at once in one Workspace: a third runs and
 //! ends beside them, both are listed, and cancelling one leaves the other
-//! running. The live halves need the native daemon at LAYERFS_DAEMON;
-//! without it, they say NOT_RUN.
+//! running. The live halves need the native daemon of the build folder
+//! LAYERFS_BUILD names; without it, they say NOT_RUN.
 use layerfs_api::home;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{BufRead, BufReader};
@@ -148,23 +148,12 @@ fn exec_ids_records_and_cancel_on_native() {
         ),
         "InvalidInput"
     );
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         let _ = std::fs::remove_dir_all(home);
         return;
     };
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_api::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let folder = tempdir("folder");
     std::fs::write(folder.join("README.md"), "cancel\n").unwrap();
     let folder_text = folder.display().to_string();
@@ -439,23 +428,12 @@ fn running_ids(home: &Path) -> Vec<String> {
 
 #[test]
 fn two_commands_run_at_once_in_one_workspace_on_native() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         return;
     };
     let home = tempdir("both");
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_api::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let folder = tempdir("both-folder");
     std::fs::write(folder.join("README.md"), "both\n").unwrap();
     let folder_text = folder.display().to_string();
@@ -553,23 +531,12 @@ fn two_commands_run_at_once_in_one_workspace_on_native() {
 /// answers `cancelled`, not a bare exit 137 of the runtime's kill. Live only.
 #[test]
 fn forced_native_machine_stop_cancels_running_commands() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         return;
     };
     let home = tempdir("stop-home");
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_api::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let folder = tempdir("stop-folder");
     std::fs::write(folder.join("README.md"), "stop\n").unwrap();
     ok(&home, "store.create", &[("name", t("shop"))]);
@@ -624,11 +591,13 @@ fn forced_native_machine_stop_cancels_running_commands() {
         ("force", SdkValue::Bool(true)),
     ];
     let stopped = ok(&home, "machine.stop", &force);
+    // the stop closed the Sandbox (one root, one build, 2026-12-09)
     assert_eq!(
-        stopped.get("stopped_sandboxes"),
+        stopped.get("closed"),
         Some(&SdkValue::List(vec![t("s1")])),
         "{stopped:?}"
     );
+    assert!(!home.join("sandbox/s1").exists(), "its record is closed");
     let answer = answered(child);
     assert!(answer.contains("\"cancelled\":true"), "{answer}");
     assert!(!group_runs(pgid), "the command's group still runs");

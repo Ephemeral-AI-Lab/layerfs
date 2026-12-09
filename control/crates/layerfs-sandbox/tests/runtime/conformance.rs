@@ -458,8 +458,16 @@ fn each_backend_runs_the_lifecycle_it_can_run_here() {
         assert_eq!(reopened.endpoint().unwrap(), started.endpoint().unwrap());
         drop(reopened);
         started.stop(1).unwrap();
-        let stopped = Daemon::reopen(directory.clone(), id, &record, process).unwrap_err();
-        assert!(stopped.container_stopped(), "{backend:?}: {stopped:?}");
+        // whether a daemon runs is its answer (one-root §3.4a), not its
+        // pid: a stopped one reopens as the stopped observation, or its
+        // endpoint answers nothing
+        match Daemon::reopen(directory.clone(), id, &record, process) {
+            Err(stopped) => assert!(stopped.container_stopped(), "{backend:?}: {stopped:?}"),
+            Ok(reopened) => assert!(
+                std::net::TcpStream::connect(reopened.endpoint().unwrap()).is_err(),
+                "{backend:?}: a stopped daemon's endpoint answers"
+            ),
+        }
         let mut known = Daemon::stopped(directory, id, &record, process);
         assert_eq!(known.identity(), id);
         known.delete().unwrap();

@@ -65,19 +65,11 @@ impl Drop for Cleanup {
     }
 }
 
-fn setup_project(tag: &str, daemon: &Path) -> (Cleanup, PathBuf, PathBuf) {
+fn setup_project(tag: &str) -> (Cleanup, PathBuf, PathBuf) {
     let home = tempdir(&format!("{tag}-home"));
     let source = tempdir(&format!("{tag}-src"));
     std::fs::write(source.join("README.md"), "hello\n").unwrap();
     home::open(&home).unwrap();
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon.display().to_string())),
-        ],
-    );
     ok(&home, "store.create", &[("name", t("shop"))]);
     ok(
         &home,
@@ -103,17 +95,12 @@ fn setup_project(tag: &str, daemon: &Path) -> (Cleanup, PathBuf, PathBuf) {
     (cleanup, home, source)
 }
 
+/// The host daemon these live tests run: the one of the build folder
+/// `LAYERFS_BUILD` names, which LayerFS reads itself (no record names a
+/// daemon, and a test binary has none beside it).
 fn daemon_path() -> Option<PathBuf> {
-    if let Ok(path) =
-        std::env::var("LAYERFS_DAEMON").or_else(|_| std::env::var("LAYERFS_TEST_DAEMON"))
-    {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let exe = std::env::current_exe().ok()?;
-    let target = exe.parent()?.parent()?;
-    let candidate = target.join("layerfs-daemon");
-    candidate.is_file().then_some(candidate)
+    let path = PathBuf::from(crate::live_daemon()?);
+    path.is_file().then_some(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -160,11 +147,11 @@ fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_desce
         eprintln!("NOT_RUN: this user cannot open /dev/fuse for a host FUSE mount: {why}");
         return;
     }
-    let Some(daemon) = daemon_path() else {
-        eprintln!("NOT_RUN: layerfs-daemon binary not found");
+    let Some(_daemon) = daemon_path() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD names no build folder with a layerfs-daemon");
         return;
     };
-    let (_cleanup, home, _source) = setup_project("host", &daemon);
+    let (_cleanup, home, _source) = setup_project("host");
     let mounted = ok(
         &home,
         "workspace.mount",
@@ -323,11 +310,11 @@ fn workspace_exec_answers_on_root_exit_reports_output_held_and_cancel_ends_desce
 #[cfg(target_os = "macos")]
 #[test]
 fn sandbox_remove_force_ends_lingering_descendant() {
-    let Some(daemon) = daemon_path() else {
-        eprintln!("NOT_RUN: layerfs-daemon binary not found");
+    let Some(_daemon) = daemon_path() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD names no build folder with a layerfs-daemon");
         return;
     };
-    let (_cleanup, home, _source) = setup_project("sbx", &daemon);
+    let (_cleanup, home, _source) = setup_project("sbx");
     ok(
         &home,
         "sandbox.create",

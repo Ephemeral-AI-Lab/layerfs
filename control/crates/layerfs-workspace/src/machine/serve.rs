@@ -63,7 +63,7 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
     }
 }
 
-/// `workspace.mount(project, branch, { sandbox, name, writeback })`: a new
+/// `workspace.mount(project, branch, { sandbox, name, writeback, force })`: a new
 /// Workspace of `branch` of the call's project (`host.project` in
 /// `host.store`) in Sandbox `sandbox`, which must be running; its
 /// `sandbox`, `path`, `name`, `image`, `platform` and `runtime`. The daemon
@@ -78,7 +78,10 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// reader (#64): this process reads no Store, and a missing project or
 /// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
 /// asks the daemon for the kernel's writeback cache; its `Unsupported`
-/// refusal is the call's answer. A refusal after the placement says a
+/// refusal is the call's answer. `force` lets the placement end a daemon
+/// that gave no answer in time (one-root §3.4a) or a host daemon of
+/// another build that serves Workspaces, closing them (§3.4). A refusal
+/// after the placement says a
 /// daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
 /// existing empty folder its caller checked: the daemon mounts there
 /// instead of in the environment's mount home, and the Workspace's record
@@ -87,7 +90,7 @@ pub fn mount(
     host: &Host,
     branch: Option<&str>,
     name: Option<&str>,
-    (writeback, workspaces, target): (bool, Option<u32>, Option<&str>),
+    (writeback, force, workspaces, target): (bool, bool, Option<u32>, Option<&str>),
 ) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
@@ -120,25 +123,29 @@ pub fn mount(
         Some(text) => Some(WorkspaceName::parse(text)?),
         None => None,
     };
-    // a name in use is refused before the daemon is reached
-    let recorded = layerfs_sandbox::record::discovery::workspaces(&directory)?;
-    free(sandbox, &recorded, name.as_ref())?;
     let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
     };
+    // a name held by a Workspace whose daemon is definitively gone is freed
+    // first: that daemon's Workspaces are closed as placement closes them
+    // (one-root §3.4a), so the same name mounts again
+    if let Some(name) = name.as_ref() {
+        reclaim_if_gone(host, &directory, |record| {
+            record.name() == Some(name.as_str())
+        })?;
+    }
     let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     // checked again under the guard, where it holds
     free(sandbox, &workspaces_now, name.as_ref())?;
     let k = workspaces.unwrap_or(WORKSPACES);
-    let (state, _) =
-        layerfs_sandbox::route::place::place(host, k).map_err(|refusal| {
-            match refusal.code.as_str() {
-                "NoSuchSandbox" => no_sandbox(refusal),
-                _ => refusal,
-            }
-        })?;
+    let (state, _) = layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
+        match refusal.code.as_str() {
+            "NoSuchSandbox" => no_sandbox(refusal),
+            _ => refusal,
+        }
+    })?;
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
         .count();
@@ -264,6 +271,35 @@ pub fn still_bound(
         refusal,
         format!("layerfs sandbox remove {} --force", shell_word(sandbox)),
     )
+}
+
+/// One-root §3.4a: when the recorded daemon of the Store of the Workspace
+/// record `matches` picks is definitively gone (its endpoint refuses, or
+/// another daemon answers there), its Workspaces are closed now, as
+/// placement closes them (`serve::reclaim_daemon`: their mounts detached,
+/// records removed, overlays discarded): `true` when it did. A daemon that
+/// answers, or gives no answer in time (busy), is left as it is. Under the
+/// Sandbox folder's guard, which the caller holds.
+fn reclaim_if_gone(
+    host: &Host,
+    directory: &std::path::Path,
+    matches: impl Fn(&WorkspaceRecord) -> bool,
+) -> Result<bool, SdkRefusal> {
+    use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
+    let store = (records.iter())
+        .find(|(_, record)| matches(record))
+        .and_then(|(_, record)| record.store().map(str::to_owned));
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
+        Some(Heard::Gone(_)) => {
+            layerfs_sandbox::lifecycle::serve::reclaim_daemon(host, &store)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
@@ -629,25 +665,31 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// Workspace runs; `force` cancels them first (D-10). A stale command
 /// record is removed and logged. Its folder (`workspace/<id>/`) goes with
 /// it. With no daemon of its Store running in the Sandbox (none recorded,
-/// or the recorded one's process gone while the Sandbox's environment
-/// runs), the records it left are forgotten instead, settled as this
-/// unmount settles them: `Busy` while a command runs or its mount point is
-/// still mounted, `force` cancelling and clearing first, and `Dirty` while
-/// the dead daemon's overlay of it is left, which `discard` (or `force`)
-/// removes with the records
+/// or the recorded one does not answer while the Sandbox's environment
+/// runs), the Workspace is closed instead: the records it left and the
+/// overlay the gone daemon left of it go, whatever it holds (one-root
+/// §3.4a), settled as this unmount settles them: `Busy` while a command
+/// runs or its mount point is still mounted, `force` cancelling and
+/// clearing first
 /// ([`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)).
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
+    // its daemon definitively gone: it is closed with that daemon's
+    // Workspaces, its stale mount detached first (one-root §3.4a)
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
+    if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
+        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+        if reclaim_if_gone(host, &directory, |record| record.path() == Some(path))? {
+            return values::unmounted(&Unmounted::Closed);
+        }
+    }
     let state = match sandbox(host) {
         Ok(state) => state,
         // No daemon of its Store runs here: it ended or crashed, and the
-        // Workspace with it. The records it left are forgotten (with its
-        // overlay, when `discard` lets it go), so the Workspace leaves
-        // `workspace list`.
+        // Workspace with it. The records it left are forgotten with its
+        // overlay, so the Workspace leaves `workspace list`.
         Err(refusal) if orphaned(host, &refusal) => {
-            return match layerfs_sandbox::record::discovery::forget_orphan(
-                host, path, discard, force,
-            )? {
+            return match layerfs_sandbox::record::discovery::forget_orphan(host, path, force)? {
                 true => values::unmounted(&Unmounted::Closed),
                 false => Err(refusal),
             };

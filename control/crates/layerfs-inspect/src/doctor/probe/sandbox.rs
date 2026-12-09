@@ -115,16 +115,10 @@ fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict
         State::Broken {
             reason: StateReason::Missing,
             ..
-        } => {
-            let runtime = match record.machine_stopped() {
-                true => "stopped",
-                false => "none_recorded",
-            };
-            Some(gone(
-                said(),
-                SdkValue::map([("runtime", SdkValue::text(runtime))]),
-            ))
-        }
+        } => Some(gone(
+            said(),
+            SdkValue::map([("runtime", SdkValue::text("none_recorded"))]),
+        )),
         State::Broken {
             reason: reason @ (StateReason::Unresolved | StateReason::Unsupported),
             ..

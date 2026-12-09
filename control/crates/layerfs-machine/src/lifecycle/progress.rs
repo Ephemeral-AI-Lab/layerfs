@@ -48,7 +48,7 @@ impl<'e, 'a> Phases<'e, 'a> {
     }
 
     /// Borrows the underlying event stream.
-    pub(crate) fn events(&mut self) -> &mut Events<'a> {
+    pub fn events(&mut self) -> &mut Events<'a> {
         self.events
     }
 

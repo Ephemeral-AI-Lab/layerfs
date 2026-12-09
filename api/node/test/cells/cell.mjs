@@ -9,9 +9,10 @@
 //   timed   mount, exec, Commit, unmount;
 //   verify  fresh mount, exec the identity and the verifier, unmount with discard;
 //   close   the Sandbox, and the home removed.
-// LFS533_DAEMON names the daemon for the `native` machine; it reaches the
-// home's record through `layerfs machine update native --daemon` (the
-// repository's debug `layerfs`, or LFS533_LAYERFS). On any other
+// LFS533_BUILD names the build folder whose daemon the host machine runs
+// (`bin/layerfs-daemon` on macOS, its bundle's on Linux); it reaches LayerFS
+// as LAYERFS_BUILD (no record names a daemon, and node has no build beside
+// it). On any other
 // machine the Store is moved there after Init; for `docker`, LFS533_IMAGE is
 // the Sandbox image (`machine update docker --image`), and a docker worker
 // this home started (`layerfs-<home id8>-docker`) is removed with its data
@@ -103,14 +104,7 @@ const unmount = async (label, ws, discard) => {
 const kindOf = (value) => value?.kind ?? value?.outcome ?? null;
 
 try {
-  if (process.env.LFS533_DAEMON) {
-    const binary = process.env.LFS533_LAYERFS ?? new URL("../../../../target/debug/layerfs", import.meta.url).pathname;
-    await step("machine.update", async () =>
-      execFileSync(binary, ["machine", "update", hostMachine, "--daemon", process.env.LFS533_DAEMON], {
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, LAYERFS_ROOT: home },
-        encoding: "utf8",
-      }));
-  }
+  if (process.env.LFS533_BUILD) process.env.LAYERFS_BUILD = process.env.LFS533_BUILD;
   if (pgUrl) {
     const password = process.env.LFS535_PG_PASSWORD;
     await step("store.connect", () => lfs.store.connect(storeName, pgUrl, password ? { password } : {}));

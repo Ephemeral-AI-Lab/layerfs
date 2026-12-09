@@ -53,6 +53,29 @@ mounted read-only, entry script makes the folders and the log and writes
 Desktop, never on a Linux Engine, whose namespace is the host's);
 step 4 is shared ([Platforms](platforms.md#docker-platformsdocker)).
 
+### Where the bundle and the host daemon come from
+
+A build is one folder: `bin/layerfs`, beside it on macOS `bin/layerfs-daemon`,
+and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
+`layerfs-daemon`, `layerfs-sandbox-helper`, `sandbox-image.tar`,
+`bundle.json`). LayerFS reads both from beside the program it runs as, and
+from nowhere else: no cache folder, no record and no call chooses them
+([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
+
+| What | Where | When it is not there |
+| --- | --- | --- |
+| The Linux bundle (`bundle_place`, source `runtime`) | `<dir of the program, links resolved>/../bundle/linux-<arch>/`; a folder with a `bin/` and a `bundle/` anywhere is a build folder, `<home>/runtime/<id>/` included | `Unsupported`: "no sealed Linux bundle at <dir> (bundle.json with its hash)", naming how a build puts it there (`python3 tools/linux_bundle.py` seals one); detail `missing bundle:<dir>`. A bundle of another commit is `Unavailable`: put this build's bundle there, or run the `layerfs` of the build it was sealed from |
+| The host daemon (`host_daemon_place`, source `default`) | macOS: `layerfs-daemon` beside the program; Linux: the bundle's | a Sandbox call is refused `Unavailable`, naming the path and that the host daemon is the one of the build the CLI sits in; `home doctor` warns `machine.daemon` |
+
+`LAYERFS_BUNDLE` (source `env:LAYERFS_BUNDLE`) and `LAYERFS_DAEMON` (source
+`env:LAYERFS_DAEMON`) name another bundle folder or daemon. They are
+internal hooks for tests and for programs that run LayerFS in their own
+process (the Node SDK runs as `node`, which has no build beside it); they
+are never refused, and a missing one is named as the hook's. A `daemon` an
+older home's machine record holds (written by the retired
+`machine update --daemon`) is ignored, and `machine update --daemon` is an
+unknown option.
+
 ### The start order and the ordered incarnation
 
 `machine.start` holds the machine's `start.lock` and, before launching a
@@ -130,9 +153,12 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 
 Every host-side address is loopback; the secret guards the worker on every
 bind address. `layerfs worker` reads its two settings, makes its root
-(`/layerfs/data`, or `LAYERFS_WORKER_ROOT` in tests) `0701`, sweeps its run
-root of what interrupted Sandbox starts and removals left (once, before it
-accepts; [Checks: leftovers](../doctor/checks.md#leftovers)), and once it
+(`/layerfs/data`, or `LAYERFS_WORKER_ROOT` in tests) `0701`, closes every
+Sandbox of the machine's previous worker whose record it reads (a process
+its records name that still runs is ended, then its run folder and record
+folder go; a folder it cannot tell is a Sandbox's is kept and logged) and
+sweeps its run root of what interrupted Sandbox starts and removals left
+(once, before it accepts; [Checks: leftovers](../doctor/checks.md#leftovers)), and once it
 has bound prepares its Sandboxes' networks (`prepare_network`): a listen
 address that is not loopback is closed to every Sandbox's commands at the
 machine's own addresses (its port published on the host is not: [Backends:
@@ -180,7 +206,7 @@ It serves until `machine.stop`: it never stops by itself
 | --- | --- | --- |
 | connect, secret or hello fails | `Unavailable` (`Unreached`) | no |
 | wrong secret | `Denied` (`Unreached`) | no |
-| worker of another build | `Unavailable`, `detail {worker, expected}`, `fix: layerfs machine start <m>`, which replaces it and keeps its Sandboxes | no |
+| worker of another build | `Unavailable`, "`<m>` runs build `<old>`; `layerfs machine start <m>` with this CLI replaces it (closes its Sandboxes)" (`<old>`: the first 12 characters of the bundle hash its hello names, or its protocol), `detail {worker, expected}`, `fix: layerfs machine start <m>` | no |
 | the worker closes before the hello (it had no thread for the connection) | `Unavailable` (`Unreached`) | no |
 | request write fails part way | `Unknown`, "it was not resent" | maybe |
 | answer lost (the connection closed: the operation panicked, or the caller read nothing for 30 s) | `Unknown`, "it may have run, and was not resent" | yes |
@@ -192,9 +218,24 @@ are distinct. Workspace listing reports `timeout`, `lost`, or the refusal
 (`busy` for `Busy`, otherwise `refused`) for each affected Sandbox. A
 worker-supplied message remains available verbatim.
 
-Only `Unreached` lets `machine start` (and `layerfs_machine::running`)
-start a machine, and then only when no worker is recorded or the provider
-reports the machine not running ([Lifecycle](#lifecycle)). A ping
+**A Store's daemon, beside the worker** (one-root §3.4, §3.4a). A daemon
+is reached on its own control channel (Noise handshake, then Hello), not
+through the worker protocol above. Whether it is gone or busy is one look
+at that channel, on the host or in a worker, by the rule stated once in
+[daemon liveness](../sandboxes/README.md) (gone only on a definitive answer,
+its Workspaces then closed; no answer in time is busy, refused `Busy`).
+Its Hello names its build after the Store session byte
+(`DaemonStatus.build`: the commit stamp and the identity of its executable,
+a trailing field an earlier reader refuses as trailing bytes): an earlier
+CLI refuses a newer daemon's Hello as unreadable, and a newer CLI reads an
+earlier daemon's as naming no build, another build. Only a host mount
+compares builds (with the daemon beside the CLI); a worker's Sandboxes run
+its bundle's daemon, which the worker build check above covers.
+
+Only `machine start` replaces a worker that does not answer or is of
+another build; `layerfs_machine::running` (what a call that needs the
+worker runs) starts a machine only when no worker is recorded or the
+provider reports the machine not running ([Lifecycle](#lifecycle)). A ping
 waits at most 10 s; other operations wait as long as they run
 ([`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs)).
 
@@ -306,11 +347,11 @@ it in the worker server's files alone and refuses a manifest that enables it.
 
 | Event | Effect | Source |
 | --- | --- | --- |
-| `machine.start` | a recorded worker that answers its secret and is this build's counts as running (it clears an `outdated` another build recorded); one of another build is recorded `outdated` in `outdated_by` alone (the worker this build expects, with the sentence; never `reason`, which a build older than that field reads as its own) and replaced, under `start.lock`, keeping the machine's Sandboxes ([`upgrade.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/upgrade.rs)): refused `Busy` while the worker's own records, read through a guest shell, name a mounted Workspace (read first, and again just before the old worker stops); else, just before it stops, each Sandbox this home records running there is carried (its `sandbox/<name>/record.json` in the worker's root renamed `carried`, all or none, and `carry` in the machine record: a folder with no record is kept by every build's worker start), the old worker is stopped and this build's started as below, and each carried Sandbox starts again in its run folder (`sandbox.create` with `revive`), answered `outcome: "upgraded"` with `sandboxes` and `left`. Every other call that finds a worker of another build is refused `Unavailable`, `fix: layerfs machine start <m>`. Else, under `start.lock`, a recorded worker whose hello failed makes the provider be asked of the VM alone (`provider_within`, 10 s): a machine it reports running is recorded `broken` `not_answering` and refused `Unavailable`, `fix: layerfs machine stop <m> && layerfs machine start <m>` (`--force` while Sandboxes are recorded on it, the message naming how many and `layerfs machine doctor <m>`), since a start would end that worker and every Sandbox on it; one it cannot say of is refused `Unavailable`, fix its doctor. With no worker recorded, or a machine stopped, failed or missing, the start runs and checks the new hello (a stale bundle is `Unavailable`, naming `python3 tools/linux_bundle.py` then the start, with no `fix`) | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
-| any other call | dials `worker.json` once; none recorded or no answer is `Unavailable` naming `layerfs machine start`; nothing is started; later steps of one operation reuse the endpoint | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
-| `machine.stop` | refused `InUse` while Sandboxes are recorded; stops worker and VM, removes `worker.json` | [`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs) |
+| `machine.start` | one root, one build (2026-12-09): a recorded worker that answers its secret and is this CLI's build (the bundle beside this CLI) answers `unchanged: true`: its provider and worker are not touched; only the home's records of the Sandboxes that worker no longer holds (it answers `NoSuchSandbox` to a read of one, as after a VM or Engine restart that restarted it) are closed, as by the records, and named in `closed` when there are any (`Reach::Lost`). Any other (stopped, no worker recorded, a worker that does not answer, one of another build, a VM or Engine restarted) is replaced under `start.lock`: the old worker is stopped and confirmed gone (`stop_old`), every Sandbox this home records on the machine is closed by its records (its home record removed, the home's retired tombstone written; [Sandboxes](../sandboxes/README.md)), and the worker is started from the bundle; the new worker's start closes every Sandbox record of the previous incarnation in its own root ([`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/record/sweep.rs) `worker_start`), so home and worker agree after any start. Answered `outcome: "started"` with `closed` (always) and `left` (a sentence for each Sandbox skipped or not closed). Never refused because Sandboxes or Workspaces are on the machine. What earlier builds left (a Sandbox folder with no record or an unreadable one, `sandbox-retired`, old images, a run-root folder no record owns) is skipped and reported, never removed. The new hello is checked (a stale bundle is `Unavailable`, naming `python3 tools/linux_bundle.py` then the start, with no `fix`). No other call starts a machine: one that needs a stopped machine's worker is refused `Unavailable`, the fix `layerfs machine start M` | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs), [`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs) |
+| any other call | dials `worker.json` once; none recorded or no answer is `Unavailable` naming `layerfs machine start`; a worker of another build is recorded `outdated` (a plain `reason`) and refused `Unavailable`, "`<m>` runs build `<old>`; `layerfs machine start <m>` with this CLI replaces it (closes its Sandboxes)", `fix: layerfs machine start <m>`; a recorded worker whose hello failed on a machine its provider reports running is recorded `broken` `not_answering` and refused `Unavailable`, `fix: layerfs machine start <m>`; nothing is started over a worker; later steps of one operation reuse the endpoint | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
+| `machine.stop` | closes every Sandbox on the machine (through its worker when that answers and is this CLI's build, then by their records), stops worker and VM, removes `worker.json`; disks and Stores stay; answers `closed` and `left`; never refused for Sandboxes. `--force` is for a worker that does not answer: a provider crash stop, then the Sandboxes' records dropped without asking anything | [`stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/stop.rs), [`machine_stop.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/machine_stop.rs) |
 | idle | nothing: a worker has no idle stop | [`route/mod.rs`](../../../../control/crates/layerfs-machine/src/route/mod.rs) |
-| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated`, the verdict kept in `outdated_by` alone (no `reason`, so a build older than that field does not read it as its own, and a read of another build does not answer it); a record is written again when that verdict comes or goes; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped`; a probe thread the OS refuses to start leaves that machine `unknown`, its message saying so | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
+| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated` (a plain `reason`; the legacy `outdated_by` is not read); a record is written again when that verdict comes or goes; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped`; a probe thread the OS refuses to start leaves that machine `unknown`, its message saying so | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
 
 ## Reach (`reach.rs`)
 
@@ -720,7 +761,7 @@ the call starts the worker in the background unless one is starting:
 | --- | --- | --- |
 | worker ready | the worker, as before | (none: a `worker.connection` line) |
 | host machine stopped (D7) | refused `Unavailable` (SQLite, as before); PostgreSQL calls stay direct, as before | `host machine stopped` (PostgreSQL direct) |
-| worker of another build or protocol | refused before the request, as before | (none) |
+| worker of another build or protocol | refused before the request: "`<m>` runs build `<old>`; `layerfs machine start <m>` with this CLI replaces it (closes its Sandboxes)" | (none) |
 | record has no `login_revision` | direct (PostgreSQL connected before login revisions) | `no login_revision` |
 | method or arguments outside host-worker allowlist | direct | `method not allowlisted` / `arguments not allowlisted` / `missing project` |
 | request exceeds host envelope, materialized write input, spool failure or changes over worker budget | direct | `request exceeds host envelope` / `input already materialized` / `spool failed` / `changes exceed worker budget` |

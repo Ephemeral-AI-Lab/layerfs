@@ -211,10 +211,9 @@ a refusal (`InvalidInput`), not exit 2.
 
 A Workspace needs a Sandbox, or host mode, and either needs a daemon of
 this build on the host machine. On the scratch homes it was
-`target/debug/layerfs-daemon`, set with `layerfs machine update macos-host
---daemon <path>` (Node: `machine.update("macos-host", { daemon })`); an
-installed bundle puts it where `layerfs home get --detail` shows
-`daemon.path`. These runs used the debug builds of `c0df3f4046` (rerun at `2855e15c4b`, the same answers apart from ids, ports and times) (records
+`target/debug/layerfs-daemon`, then recorded with `machine update --daemon`,
+which is gone: the host daemon is now the one beside the `layerfs` you run,
+where `layerfs home get --detail` shows `daemon.path`. These runs used the debug builds of `c0df3f4046` (rerun at `2855e15c4b`, the same answers apart from ids, ports and times) (records
 layout 4: a Sandbox is an environment bound to no project, and each mount
 starts or reuses the daemon of its project's Store in it) on 2026-11-30,
 on a fresh scratch home with project `web/site` and its Branch `agent`.

@@ -168,45 +168,26 @@ fn machines_over_records() {
         .unwrap();
     assert_eq!(docker.get_text("docker"), Some("/tmp/docker.sock"));
 
-    // a built-in machine's daemon: an absolute path to a file, shown by machine.get
-    for bad in ["layerfs-daemon", "/no/such/layerfs-daemon"] {
-        let (code, message) = call(
-            &home,
-            "machine.update",
-            &[
-                ("machine", t(layerfs_home::names::HOST_MACHINE)),
-                ("daemon", t(bad)),
-            ],
-        )
-        .unwrap_err();
-        assert_eq!(code, "InvalidInput", "{bad}: {message}");
-    }
+    // no machine takes a daemon: the host machine runs the one of the
+    // build its CLI sits in, and nothing is written
     let daemon = empty.join("layerfs-daemon");
     std::fs::write(&daemon, "").unwrap();
-    let daemon = daemon.display().to_string();
-    call(
+    let (code, message) = call(
         &home,
         "machine.update",
         &[
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
+            ("daemon", t(&daemon.display().to_string())),
         ],
     )
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(code, "InvalidInput", "{message}");
     let native = read_record(&paths::machine_record(
         &home,
         layerfs_home::names::HOST_MACHINE,
     ))
-    .unwrap()
     .unwrap();
-    assert_eq!(native.get_text("daemon"), Some(daemon.as_str()));
-    let shown = call(
-        &home,
-        "machine.get",
-        &[("machine", t(layerfs_home::names::HOST_MACHINE))],
-    )
-    .unwrap();
-    assert_eq!(shown.get_text("daemon"), Some(daemon.as_str()));
+    assert_eq!(native.and_then(|r| r.get("daemon").cloned()), None);
 
     // a machine with a Store is InUse
     write_record(

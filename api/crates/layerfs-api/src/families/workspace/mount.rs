@@ -37,6 +37,7 @@ pub(crate) const CALL: Call = call(
         opt("path", Text).redact_path(),
         opt("name", Name),
         opt("writeback", Bool),
+        opt("force", Bool),
     ],
     "mount a project's Branch in a Sandbox, or on this host",
     run,
@@ -47,7 +48,10 @@ pub(crate) const CALL: Call = call(
 
 /// Runs `workspace.mount`: the handle `<sandbox>:<name>` (`host:<name>`
 /// on this host), the name the Branch's own made valid when none is
-/// given; `writeback` mounts it with the kernel's writeback cache.
+/// given; `writeback` mounts it with the kernel's writeback cache;
+/// `force` ends the Store's daemon in that Sandbox, closing its
+/// Workspaces, when it gave no answer in time (busy, one-root §3.4a) or,
+/// with `--host`, runs another build and serves Workspaces (§3.4).
 /// Exactly one of `sandbox` and `host` names where it mounts, and `path`
 /// goes only with `host`: each refused `InvalidInput` before any effect.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
@@ -74,6 +78,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         branch: text("branch"),
         name: text("name"),
         writeback: args.get_bool("writeback"),
+        force: args.get_bool("force"),
     };
     let (home, events) = context.parts();
     Ok(mounted(&mount(home, events, &request)?))

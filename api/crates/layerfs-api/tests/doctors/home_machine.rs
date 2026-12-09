@@ -60,23 +60,19 @@ fn bundle_in(dir: &Path) -> PathBuf {
     bundle
 }
 
-/// A home with its native daemon recorded as an executable file.
+/// A home whose host daemon is an executable file, `bin/layerfs-daemon` of
+/// the build folder `LAYERFS_BUILD` names (no record names a daemon; the
+/// caller holds the environment's turn).
 fn initialized(tag: &str) -> PathBuf {
     let home = tempdir(tag);
     crate::root::made(&home);
     short(&home, "home.init", &[]);
-    let daemon = home.join("layerfs-daemon");
+    let build = tempdir(&format!("{tag}-build"));
+    let daemon = build.join("bin/layerfs-daemon");
+    std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
     std::fs::write(&daemon, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = paths::machine_record(&home, layerfs_home::names::HOST_MACHINE);
-    let native = read_record(&path).unwrap().unwrap_or_else(|| {
-        SdkValue::map([
-            ("name", t(layerfs_home::names::HOST_MACHINE)),
-            ("platform", t("host")),
-        ])
-    });
-    let native = with_field(native, "daemon", t(&daemon.display().to_string()));
-    write_entity(&path, &native).unwrap();
+    std::env::set_var("LAYERFS_BUILD", &build);
     home
 }
 

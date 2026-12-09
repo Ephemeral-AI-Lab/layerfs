@@ -70,7 +70,7 @@ fn a_store_call_to_an_old_worker_names_start_and_sends_nothing() {
     assert!(!message.contains("machine stop"), "{message}");
     assert!(message.contains("`layerfs machine start box`"), "{message}");
     let fix = refusal.detail.get_text("fix");
-    assert_eq!(fix, Some("layerfs machine start box"), "{refusal:?}");
+    assert_eq!(fix, None, "no runnable fix (review F5): {refusal:?}");
     assert!(refusal.detail.get("expected").is_some(), "{refusal:?}");
     let request = received.recv_timeout(Duration::from_secs(15)).unwrap();
     assert!(request.is_none(), "the old worker got {request:?}");

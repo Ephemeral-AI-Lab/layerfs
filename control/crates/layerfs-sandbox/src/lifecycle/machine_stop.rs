@@ -1,460 +1,302 @@
-//! The Sandbox side of `machine stop --force` (Sandbox has no stop call):
-//! the provider crash stop of a machine and this home's Sandboxes on it,
-//! each recorded, run under the machine lock through
-//! [`crate::users::MACHINE`]'s `force_stop` hook.
-use crate::record::{discovery, reopen, SandboxRecord};
+//! The Sandbox side of a machine's start and stop (one root, one build,
+//! 2026-12-09: Sandboxes are ephemeral). [`close_on`] closes every Sandbox
+//! this home records on a machine, reached as the machine call says
+//! ([`Reach`]), through [`crate::users::MACHINE`]'s `close_on`; it is never
+//! refused because Sandboxes or Workspaces are there. [`force_stop`] is
+//! `machine stop --force`: the provider crash stop of a machine whose
+//! worker does not answer, then that close by the records alone.
+//!
+//! What a close skips, it reports and never deletes: a Sandbox folder whose
+//! record cannot be read, a Sandbox a live process is creating or removing,
+//! and the built-in host environment (never removed). Only the readable
+//! records of the Sandboxes it closes go, with their run folders on the
+//! side that ran them.
+use crate::lifecycle::remove::{remove, RemoveRequest, Removed};
+use crate::record::SandboxRecord;
 use crate::route::direct;
-use crate::status::inventory;
-use crate::users::MACHINE;
-use layerfs_home::disk::{self, paths};
+use crate::route::machine::{Call, Host};
+use layerfs_home::disk::paths;
 use layerfs_home::lock::home as lock;
-use layerfs_home::record::intent::Op;
+use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
-use layerfs_machine::record::machine::MachineRecord;
-use layerfs_machine::MachineUsers;
-use layerfs_machine::{force_record, machine_refusal as refusal, machine_spec, Phases};
+use layerfs_machine::{Closed, Reach};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
+#[cfg(feature = "machine")]
+use {
+    crate::record::discovery,
+    crate::users::MACHINE,
+    layerfs_home::disk,
+    layerfs_home::record::intent::Op,
+    layerfs_machine::record::machine::MachineRecord,
+    layerfs_machine::{
+        force_record, machine_refusal as refusal, machine_spec, MachineUsers, Phases,
+    },
+};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
+/// Closes every Sandbox this home records on machine `machine`, reached as
+/// `reach` says (see [`Reach`]); `events` carries the machine call's own
+/// progress, so a close through the worker sends none of the forced
+/// remove's phases there (they are not the machine call's). Each one closed
+/// loses its home record (and, for [`Reach::Ended`], gets the home's
+/// retired tombstone: its runtime ended with its worker); one that could
+/// not be closed keeps it and is a sentence of `left`, as is each folder
+/// skipped (see the module). For [`Reach::Lost`] (an unchanged
+/// `machine.start`) only the Sandboxes the worker answers it no longer
+/// holds are closed, as for `Ended`; nothing else is named, not even what
+/// is skipped (the start that replaces the worker reports that). Fails
+/// only when a record cannot be removed.
+pub(crate) fn close_on(
+    home: &Path,
+    machine: &str,
+    reach: Reach,
+    _events: &mut Events<'_>,
+) -> Result<Closed> {
+    let mut closed = Closed::default();
+    for name in paths::names(&home.join("sandbox")).map_err(failed)? {
+        let record = match SandboxRecord::read(home, &name) {
+            Ok(Some(record)) => record,
+            Ok(None) => continue,
+            Err(why) => {
+                if reach != Reach::Lost {
+                    closed.left.push(format!(
+                        "Sandbox folder {name}: its record could not be read ({}), so it was kept",
+                        why.message
+                    ));
+                }
+                continue;
+            }
+        };
+        if record.machine() != machine || crate::record::built_ins::is_host(&name) {
+            continue;
+        }
+        if let Some(op) = record.op().filter(|op| op.owner_alive()) {
+            // a live create or remove: the worker's answer may be its own
+            if reach != Reach::Lost {
+                closed.left.push(format!(
+                    "Sandbox {name}: a live process holds it ({}), so it was not closed",
+                    op.word()
+                ));
+            }
+            continue;
+        }
+        if reach == Reach::Lost && !lost_on_worker(home, &record) {
+            continue;
+        }
+        let outcome = match reach {
+            Reach::Worker => through_worker(home, &name),
+            Reach::Ended | Reach::Lost => ended(home, &name),
+            Reach::Native => native(home, &name),
+        };
+        match outcome {
+            Ok(left) => {
+                closed.closed.push(name);
+                closed.left.extend(left);
+            }
+            Err(why) => closed.left.push(format!(
+                "Sandbox {name} was not closed ({}: {}); its record stays",
+                why.code, why.message
+            )),
+        }
+    }
+    Ok(closed)
+}
+
+/// Whether the machine's worker, which answers and is this build's, no
+/// longer holds Sandbox `record` ([`Reach::Lost`]): one read of its
+/// Workspace list, the read `sandbox.get` makes, answered `NoSuchSandbox`
+/// (the worker's start closed it, as after a VM or Engine restart). Any
+/// other answer, or none, says it may hold it still.
+fn lost_on_worker(home: &Path, record: &SandboxRecord) -> bool {
+    if direct::forwarded(record) {
+        return matches!(direct::list(home, record), Ok(Err(refusal)) if refusal.code == "NoSuchSandbox");
+    }
+    let mut quiet = |_| {};
+    let mut events = Events::new(&mut quiet);
+    let read = crate::route::machine::send::reach(
+        home,
+        &mut events,
+        record,
+        Call::ListWorkspaces { path: None },
+        crate::route::machine::dispatch::unclosing,
+    );
+    matches!(read, Ok(Err(refusal)) if refusal.code == "NoSuchSandbox")
+}
+
+/// A machine call never runs a local close on a machine with a worker.
+fn no_local(_host: Host, _call: Call) -> Outcome {
+    Err(refused(
+        "Unsupported",
+        "a machine's close of its Sandboxes runs no local call",
+    ))
+}
+
+/// Sandbox `name` closed through its machine's worker, forced, once: the
+/// forced `sandbox.remove`, which stops its runtime, ends its Workspaces'
+/// mount intents and removes its records on both sides.
+fn through_worker(home: &Path, name: &str) -> Result<Vec<String>> {
+    let request = RemoveRequest {
+        name: name.to_owned(),
+        force: true,
+    };
+    let mut quiet = |_| {};
+    let mut events = Events::new(&mut quiet);
+    Ok(match remove(home, &mut events, &request, no_local)? {
+        Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
+    })
+}
+
+/// Sandbox `name`, whose runtime ended with its machine's worker: its home
+/// record goes, after the home's retired tombstone (best effort, its
+/// failure a sentence) and the release of what this process holds for it.
+/// Nothing is sent; the worker's own record goes at its next start.
+pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
+    let _home = lock::take(home)?;
+    let _sandbox = crate::record::lock(home, name)?;
+    let Some(record) = SandboxRecord::read(home, name)? else {
+        return Ok(Vec::new());
+    };
+    direct::release(home, &record);
+    let dir = record.dir(home);
+    let left = crate::record::retire_reported(home, &record);
+    crate::lifecycle::create::remove_folder(&dir)?;
+    Ok(left.into_iter().collect())
+}
+
+/// Sandbox `name` on a machine whose calls run in this process: its
+/// runtime stopped here, forced (`force_remove::close`), which removes its
+/// record; one that never started (or whose runtime the close stopped
+/// before it failed) goes by its record ([`ended`]).
+fn native(home: &Path, name: &str) -> Result<Vec<String>> {
+    let host = crate::lifecycle::force_remove::local_host(home, name)?;
+    match crate::lifecycle::force_remove::close(&host, &[]) {
+        Ok(value) => Ok(match value.get("left") {
+            Some(SdkValue::List(items)) => (items.iter())
+                .filter_map(|item| match item {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }),
+        Err(why)
+            if why.code == "NoSuchSandbox"
+                || why
+                    .detail
+                    .get_bool(crate::lifecycle::force_remove::RUNTIME_STOPPED) =>
+        {
+            ended(home, name)
+        }
+        Err(why) => Err(why),
+    }
+}
+
+/// The Workspaces this home records in the Sandboxes on machine `name`,
+/// `<sandbox>:<workspace>`: their uncommitted changes are not known once a
+/// forced stop ended them (`<sandbox>:*` when none is recorded).
+#[cfg(feature = "machine")]
+fn unknown_workspaces(home: &Path, name: &str) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for record in crate::record::sandboxes(home).unwrap_or_default() {
+        if record.machine() != name || crate::record::built_ins::is_host(record.name()) {
+            continue;
+        }
+        let found = discovery::workspaces(&record.dir(home)).unwrap_or_default();
+        if found.is_empty() {
+            unknown.push(format!("{}:*", record.name()));
+        }
+        for (path, workspace) in found {
+            let fallback = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("unknown")
+                .to_owned();
+            let value =
+                (workspace.name().or_else(|| workspace.path())).map_or(fallback, str::to_owned);
+            unknown.push(format!("{}:{value}", record.name()));
+        }
+    }
+    unknown
+}
+
 /// `machine stop --force` of machine `name`, its machine lock held: the
-/// provider crash stop and this home's Sandboxes on it, each recorded.
+/// provider crash stop (none on a machine no provider holds), then every
+/// Sandbox on it closed without asking its worker ([`Reach::Ended`], or
+/// [`Reach::Native`] where its runtimes run in this process).
+#[cfg(feature = "machine")]
 pub(crate) fn force_stop(home: &Path, name: &str, mut phases: Phases<'_, '_>) -> Outcome {
     let intent = Op::begin(
         "machine.stop",
         "check",
         SdkValue::map([("force", SdkValue::Bool(true))]),
     )?;
-    let (spec, hosted, sandboxes) = {
+    let spec = {
         let _home = lock::take(home)?;
         let machine = force_record(home, name)?;
-        let hosted = if name == layerfs_home::names::HOST_MACHINE {
-            Vec::new()
-        } else {
-            inventory::hosted_on(home, name)?
-        };
-        let sandboxes = inventory::sandboxes(home)?
-            .into_iter()
-            .filter(|sandbox| {
-                sandbox.machine() == name || hosted.iter().any(|child| sandbox.machine() == child)
-            })
-            .collect::<Vec<_>>();
-        for sandbox in &sandboxes {
-            if sandbox
-                .op()
-                .is_some_and(|op| op.name() == "sandbox.create" && op.owner_alive())
-            {
-                return Err(refused(
-                    "Busy",
-                    format!(
-                        "Sandbox {} is still being created; no machine stop was attempted",
-                        sandbox.name()
-                    ),
-                ));
-            }
-        }
         let spec = machine_spec(home, &machine)
             .map_err(|r| MACHINE.related().nameless_fix(home, name, r))?;
-        for child in &hosted {
-            force_record(home, child)?;
-        }
-        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
-            update(home, machine, |record| record.with_op(&intent))?;
-        }
-        (spec, hosted, sandboxes)
+        update(home, name, |record| record.with_op(&intent))?;
+        spec
     };
     if let Err(stopped) = phases.checkpoint("check", name) {
         let _home = lock::take(home)?;
-        let at = disk::now_ms();
-        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
-            update(home, machine, |record| {
-                record.with_last_op(&intent, "stopped", at)
-            })?;
-        }
+        update(home, name, |record| {
+            record.with_last_op(&intent, "stopped", disk::now_ms())
+        })?;
         return Err(stopped);
     }
     let intent = intent.at("stop");
     {
         let _home = lock::take(home)?;
-        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
-            update(home, machine, |record| record.with_op(&intent))?;
-        }
+        update(home, name, |record| record.with_op(&intent))?;
     }
     phases.begin("stop");
-    let mut unknown = Vec::new();
-    let mut stopped = Vec::new();
-    let mut skipped = Vec::new();
-    let mut native_attempt = None;
-    let mut provider_attempted = false;
-    let attempted = (|| -> Result<()> {
-        // no provider holds the machine (`native`): no VM to stop, so each
-        // Sandbox's runtime on the host's own OS is stopped from here
-        if !spec.kind.provided() {
-            let mut first_refusal = None;
-            for sandbox in &sandboxes {
-                // A refusal before the signal leaves this runtime as it was,
-                // so the stop goes on to the next Sandbox: only a sent stop
-                // makes an outcome uncertain.
-                let runtime = match native_runtime(home, sandbox) {
-                    Ok(runtime) => runtime,
-                    Err(refusal) => {
-                        skipped.push(sandbox.name().to_owned());
-                        first_refusal.get_or_insert(refusal);
-                        continue;
-                    }
-                };
-                match runtime {
-                    // Nothing ever ran: nothing is stopped or recorded.
-                    Native::NeverStarted => continue,
-                    Native::Stopped => {}
-                    Native::Stop(environment, daemons) => {
-                        // its running commands are each marked and cancelled
-                        // first (D-10), as a forced close does, so they answer
-                        // `cancelled`, not the exit of the runtime's kill
-                        if let Err(refusal) = settle(home, sandbox) {
-                            skipped.push(sandbox.name().to_owned());
-                            first_refusal.get_or_insert(refusal);
-                            continue;
-                        }
-                        native_attempt = Some(sandbox);
-                        // records layout 4: each Store's daemon, then the
-                        // environment
-                        for mut daemon in daemons {
-                            daemon
-                                .stop(0)
-                                .map_err(crate::route::daemon::refusal::wire)?;
-                        }
-                        if let Some(mut environment) = environment {
-                            environment
-                                .stop(0)
-                                .map_err(crate::route::daemon::refusal::wire)?;
-                        }
-                    }
-                }
-                mark(home, sandbox, true)?;
-                native_attempt = None;
-                stopped.push(sandbox.name().to_owned());
-                unknown.extend(workspaces(home, sandbox)?);
-            }
-            if let Some(refusal) = first_refusal {
-                return Err(refusal);
-            }
-        } else {
-            let outcome =
-                phases.run_alive("stop", || layerfs_machine::platform::stop_force(&spec))?;
-            provider_attempted = true;
-            outcome.map_err(refusal)?;
-            for sandbox in &sandboxes {
-                mark(home, sandbox, true)?;
-                stopped.push(sandbox.name().to_owned());
-                let observed = workspaces(home, sandbox)?;
-                if observed.is_empty() {
-                    unknown.push(format!("{}:*", sandbox.name()));
-                } else {
-                    unknown.extend(observed);
-                }
-            }
-        }
-        Ok(())
-    })();
-    if let Err(mut error) = attempted {
-        // Native Sandboxes are recorded one by one as they stop, so only the
-        // one being signalled is uncertain; a provider stop covers them all.
-        let uncertain = match spec.kind.provided() {
-            false => native_attempt.is_some(),
-            true => (provider_attempted && error.code != "Unsupported") || !stopped.is_empty(),
-        };
-        // Recording the outcome must not replace the stop's own refusal: a
-        // failure here is reported beside it.
-        let mut custody = Vec::new();
-        let mut keep = |result: Result<()>| {
-            if let Err(failure) = result {
-                custody.push(SdkValue::text(format!(
-                    "{}: {}",
-                    failure.code, failure.message
-                )));
-            }
-        };
-        keep((|| {
+    let provided = spec.kind.provided();
+    let unknown = unknown_workspaces(home, name);
+    if provided {
+        let outcome = phases.run_alive("stop", || layerfs_machine::platform::stop_force(&spec));
+        if let Err(error) = outcome.and_then(|stopped| stopped.map_err(refusal)) {
+            // what the provider did is not known unless it refused up front
+            let uncertain = error.code != "Unsupported";
             let _home = lock::take(home)?;
-            for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
-                update(home, machine, |record| {
-                    if uncertain {
-                        record.with_op(&intent.clone().as_uncertain().unowned())
-                    } else {
-                        record.without_op()
-                    }
-                })?;
-            }
-            Ok(())
-        })());
-        // A multi-container provider stop may have completed only part of its work.
-        // Keep that uncertainty distinct from both a running or a confirmed gone runtime.
-        if spec.kind.provided() && error.code != "Unsupported" {
-            for sandbox in &sandboxes {
-                if !stopped.iter().any(|name| name == sandbox.name()) {
-                    keep(mark(home, sandbox, false));
-                }
-            }
-        } else if let Some(sandbox) = native_attempt {
-            if !stopped.iter().any(|name| name == sandbox.name()) {
-                keep(mark(home, sandbox, false));
-            }
+            update(home, name, |record| match uncertain {
+                true => record.with_op(&intent.clone().as_uncertain().unowned()),
+                false => record.without_op(),
+            })?;
+            return Err(error);
         }
-        for (key, list) in [
-            ("stopped_sandboxes", stopped),
-            ("refused_sandboxes", skipped),
-        ] {
-            error.detail = disk::with_field(
-                error.detail,
-                key,
-                SdkValue::List(list.into_iter().map(SdkValue::Text).collect()),
-            );
-        }
-        error.detail = disk::with_field(
-            error.detail,
-            "unknown",
-            SdkValue::List(unknown.into_iter().map(SdkValue::Text).collect()),
-        );
-        if !custody.is_empty() {
-            error.detail =
-                disk::with_field(error.detail, "custody_errors", SdkValue::List(custody));
-        }
-        return Err(error);
     }
+    let reach = match provided {
+        true => Reach::Ended,
+        false => Reach::Native,
+    };
+    let closed = close_on(home, name, reach, phases.events())?;
     {
         let _home = lock::take(home)?;
-        for machine in std::iter::once(name).chain(hosted.iter().map(String::as_str)) {
-            match std::fs::remove_file(paths::worker_record(home, machine)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(failed(error)),
-            }
-            update(home, machine, |record| {
-                // The recorded stop applies to local and provider machines.
-                let state = "stopped";
-                // a worker that was outdated or did not answer is gone with it
-                (record.without_op().with("state", SdkValue::text(state))).mended()
-            })?;
+        match std::fs::remove_file(paths::worker_record(home, name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error)),
         }
+        // a worker that was outdated or did not answer is gone with it
+        update(home, name, |record| {
+            (record.without_op().with("state", SdkValue::text("stopped"))).mended()
+        })?;
     }
     // no probe: it could contact the worker just stopped
     phases.end();
     let done = layerfs_machine::done(name, Some("stopped"));
-    Ok(layerfs_machine::with_stopped(
-        done, true, &stopped, &unknown,
-    ))
+    let done = layerfs_machine::with_closed(done, &closed);
+    Ok(layerfs_machine::with_stopped(done, true, &unknown))
 }
 
-/// Record an observed terminal fact, retaining runtime files and exact identity.
-fn mark(home: &Path, sandbox: &SandboxRecord, stopped: bool) -> Result<()> {
-    let _home = lock::take(home)?;
-    let _sandbox = crate::record::lock(home, sandbox.name())?;
-    if let Some(now) = inventory::sandbox(home, sandbox.name())? {
-        if now.to_record().get("runtime_id") != sandbox.to_record().get("runtime_id") {
-            return Err(refused(
-                "Unknown",
-                "the Sandbox runtime identity changed during the stop; its new record was retained",
-            ));
-        }
-        now.with_machine_stop(stopped).write(home)?;
-    }
-    if stopped {
-        direct::release(home, sandbox);
-    }
-    Ok(())
-}
-
-/// What a forced stop finds for one Sandbox on a machine no provider holds
-/// (`native`), whose Sandboxes run on the host's own OS: only this home's
-/// recorded runtime processes stop.
-enum Native {
-    /// Its recorded environment (when still running) and Store daemons
-    /// (records layout 4: those still running), each reopened by its exact
-    /// recorded identity for the stop; nothing sent yet.
-    Stop(Option<Box<crate::Sandbox>>, Vec<crate::Daemon>),
-    /// Its runtime is already stopped.
-    Stopped,
-    /// It never started (no id and no runtime record).
-    NeverStarted,
-}
-
-/// The Sandbox's recorded native runtime, reopened for a stop without sending
-/// anything, or why there is nothing to stop.
-fn native_runtime(home: &Path, sandbox: &SandboxRecord) -> Result<Native> {
-    if sandbox.machine_stopped() {
-        return Ok(Native::Stopped);
-    }
-    let host = crate::lifecycle::force_remove::local_host(home, sandbox.name())?;
-    let Some(daemon) = discovery::started(&sandbox.dir(home))? else {
-        if sandbox.id().is_some() {
-            return Err(refused(
-                "Unavailable",
-                format!(
-                    "Sandbox {} has no recorded native runtime; its stop cannot be confirmed",
-                    sandbox.name()
-                ),
-            ));
-        }
-        if sandbox.op().is_some_and(|op| op.owner_alive()) {
-            sandbox.free()?;
-        }
-        return Ok(Native::NeverStarted);
-    };
-    let environment = reopen::recorded(&host, sandbox.name(), &daemon)?.for_stop()?;
-    // each daemon's identity is checked before anything is signalled: one
-    // whose recorded process is another refuses this Sandbox's stop
-    let directory = sandbox.dir(home);
-    let mut daemons = Vec::new();
-    for store in discovery::daemon_stores(&directory)? {
-        let Some(recorded) = discovery::daemon_record(&directory, &store)? else {
-            continue;
-        };
-        if let Some(live) = reopen::recorded_daemon(&host, sandbox.name(), &recorded)?.for_stop()? {
-            daemons.push(live);
-        }
-    }
-    Ok(match (environment, daemons.is_empty()) {
-        (None, true) => Native::Stopped,
-        (environment, _) => Native::Stop(environment, daemons),
-    })
-}
-
-/// Cancels each running command of native Sandbox `sandbox` before its
-/// runtime stops (`exec::cancel::settle` with `force`); stale records are
-/// ended and logged. A refusal still precedes the stop's signal.
-fn settle(home: &Path, sandbox: &SandboxRecord) -> Result<()> {
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(&sandbox.dir(home), sandbox.name(), None, true, unreached)
-}
-
-/// These are lost/unknown uncommitted frontiers, never manufactured commits.
-fn workspaces(home: &Path, sandbox: &SandboxRecord) -> Result<Vec<String>> {
-    let mut workspaces = Vec::new();
-    for (path, record) in discovery::workspaces(&sandbox.dir(home))? {
-        let fallback = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unknown");
-        let value = record.name().or_else(|| record.path()).unwrap_or(fallback);
-        workspaces.push(format!("{}:{value}", sandbox.name()));
-    }
-    Ok(workspaces)
-}
-
+#[cfg(feature = "machine")]
 fn update(
     home: &Path,
     name: &str,
     change: impl FnOnce(MachineRecord) -> MachineRecord,
 ) -> Result<()> {
     change(MachineRecord::of(home, name)?).write(home)
-}
-
-/// Settles `machine_stop_unknown` Sandboxes on machine `name` (and any hosted
-/// child machines) on the next write call that reaches `name`, aligned with
-/// `force_stop` settlement: provider `Stopped`/`Missing` (or ended native
-/// processes) marks each unchanged-runtime Sandbox `machine_stopped: true`,
-/// while a still-running machine leaves them as they are. The provider is
-/// asked with no lock held, so the machine records are written only if
-/// they did not change since they were read (else `Conflict`, nothing
-/// written: a `machine start` that finished meanwhile stays `running`),
-/// and the Sandboxes are marked only then (B2). A Sandbox whose `runtime_id`
-/// changed since it was read (it was started again) is left as it is; a mark
-/// that fails is the call's (S4).
-pub(crate) fn settle_unknown(home: &Path, name: &str) -> Result<()> {
-    use std::time::{Duration, Instant};
-    const CHECK: Duration = Duration::from_secs(10);
-
-    let hosted = if name == layerfs_home::names::HOST_MACHINE {
-        Vec::new()
-    } else {
-        inventory::hosted_on(home, name)?
-    };
-    let matches = |machine: &str| machine == name || hosted.iter().any(|child| child == machine);
-    let unknown: Vec<SandboxRecord> = inventory::sandboxes(home)?
-        .into_iter()
-        .filter(|sandbox| sandbox.machine_stop_unknown() && matches(sandbox.machine()))
-        .collect();
-    if unknown.is_empty() {
-        return Ok(());
-    }
-    let Some(machine) = MachineRecord::read(home, name)? else {
-        return Ok(());
-    };
-    if machine.op().is_some_and(|op| op.owner_alive()) {
-        return Ok(());
-    }
-    let targets: Vec<&str> = std::iter::once(name)
-        .chain(hosted.iter().map(String::as_str))
-        .collect();
-    let mut probed = Vec::with_capacity(targets.len());
-    for target in &targets {
-        probed.push(MachineRecord::read(home, target)?.map(|record| record.to_record().clone()));
-    }
-    let Ok(spec) = machine_spec(home, &machine) else {
-        return Ok(());
-    };
-    if !spec.kind.provided() {
-        for sandbox in &unknown {
-            if matches!(
-                native_runtime(home, sandbox),
-                Ok(Native::Stopped | Native::NeverStarted)
-            ) && runtime_unchanged(home, sandbox)?
-            {
-                mark(home, sandbox, true)?;
-            }
-        }
-        return Ok(());
-    }
-    let Ok(status) = layerfs_machine::platform::provider_within(&spec, Instant::now() + CHECK)
-    else {
-        return Ok(());
-    };
-    if !matches!(
-        status.state,
-        layerfs_machine::platform::State::Stopped | layerfs_machine::platform::State::Missing
-    ) {
-        return Ok(());
-    }
-    let _home = lock::take(home)?;
-    for (target, probed) in targets.iter().zip(&probed) {
-        let current = MachineRecord::read(home, target)?;
-        if current.as_ref().map(|record| record.to_record()) != probed.as_ref() {
-            return Err(refused(
-                "Conflict",
-                format!(
-                    "machine {target} changed while its provider was asked; \
-                     its Sandboxes keep their unknown machine stop"
-                ),
-            ));
-        }
-    }
-    for target in &targets {
-        if let Some(current) = MachineRecord::read(home, target)? {
-            if current.op().is_some_and(|op| op.owner_alive()) {
-                continue;
-            }
-            if current.recorded_state() == Some("running") {
-                current
-                    .with("state", SdkValue::text("stopped"))
-                    .mended()
-                    .write(home)?;
-            }
-        }
-    }
-    for sandbox in &unknown {
-        if runtime_unchanged(home, sandbox)? {
-            mark(home, sandbox, true)?;
-        }
-    }
-    Ok(())
-}
-
-/// Whether `sandbox`'s record still names the runtime it was read with (a
-/// gone record counts as unchanged: [`mark`] writes nothing for it).
-fn runtime_unchanged(home: &Path, sandbox: &SandboxRecord) -> Result<bool> {
-    Ok(inventory::sandbox(home, sandbox.name())?.is_none_or(|now| {
-        now.to_record().get("runtime_id") == sandbox.to_record().get("runtime_id")
-    }))
 }
