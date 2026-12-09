@@ -136,6 +136,12 @@ fn attached_image_name(apfs_work: &Path) -> Option<String> {
     found
 }
 
+fn mounted_apfs_block_size(path: &Path) -> u64 {
+    nix::sys::statvfs::statvfs(path)
+        .unwrap_or_else(|e| panic!("statvfs {} failed: {e}", path.display()))
+        .fragment_size()
+}
+
 fn list_names(dir: &Path) -> BTreeSet<String> {
     fs::read_dir(dir)
         .unwrap()
@@ -270,12 +276,14 @@ fn r7fix_e1_synth_multilevel_directory_create_and_commit_preserve_all_entries() 
     f.cleanup();
 }
 
-/// R7FIX N2: Verify Empty (`0` files -> 16 KiB pool `pool-*.raw`), Tiny16k (`16`
-/// files or `1 MiB` -> independent `ws-*.raw`, not pooled), and General (`17`
-/// files or `1 MiB + 1` -> general synth `ws-*.raw`) boundaries, plus commit &
-/// cold remount parity.
+/// R7FIX N2: Verify Empty (`0` files -> 16 KiB pool `pool-*.raw`, `16384` B block
+/// size), Tiny16k (`16` files or sum `<= 1 MiB` -> independent `ws-*.raw` cloned
+/// from `template-16k.raw`, `16384` B block size), and General (`17` files or
+/// regular-file byte sum `1 MiB + 1` -> synthetic `ws-*.raw` on `template.raw`,
+/// `4096` B block size) boundaries.
 #[test]
 fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
+    const HALF_MIB: usize = 512 * 1024;
     let f = crate::fixture::Fixture::new("apfs-r7fix-classify");
     let apfs_cache = f.host.directory.join("apfs-cache");
     let apfs_work = f.host.directory.join("apfs");
@@ -302,14 +310,19 @@ fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
     commit_ws(&svc, g0.token.unwrap(), "empty0");
     unmount_ws(g0, true);
 
-    // 1. Empty (0 entries) must come from `pool-*.raw`.
+    // 1. Empty (0 entries) must come from `pool-*.raw` with 16 KiB APFS blocks.
     let (ge, pe) = mount_ws(&svc, branch, 111);
     let img_empty = attached_image_name(&apfs_work).unwrap_or_default();
     assert!(
         img_empty.starts_with("pool-") && img_empty.ends_with(".raw"),
         "expected empty root to use pool-*.raw, got {img_empty}"
     );
-    // Grow to 16 files (Tiny16k upper bound) and commit.
+    assert_eq!(
+        mounted_apfs_block_size(&pe),
+        16_384,
+        "expected Empty pooled mount to use 16 KiB APFS blocks"
+    );
+    // Grow to 16 files (`Tiny16k` count upper bound) and commit.
     for i in 1..=16 {
         fs::write(pe.join(format!("f{i:02}")), format!("v{i}\n")).unwrap();
     }
@@ -317,47 +330,81 @@ fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
     unmount_ws(ge, true);
     let _ = fs::remove_dir_all(apfs_cache.join("roots"));
 
-    // 2. Cold 16-file flat root (`Tiny16k`) must use `ws-*.raw` (not pool).
+    // 2. Cold 16-file flat root (`Tiny16k`) must clone `template-16k.raw` into
+    //    `ws-*.raw` (not pool) with 16 KiB APFS blocks.
     let (g16, p16) = mount_ws(&svc, branch, 112);
     let img_16 = attached_image_name(&apfs_work).unwrap_or_default();
     assert!(
         img_16.starts_with("ws-") && img_16.ends_with(".raw"),
         "expected 16-file Tiny16k root to use ws-*.raw, got {img_16}"
     );
+    assert_eq!(
+        mounted_apfs_block_size(&p16),
+        16_384,
+        "expected 16-file Tiny16k mount to use 16 KiB APFS blocks"
+    );
     assert_eq!(list_names(&p16).len(), 16);
     fs::write(p16.join("f17"), b"v17\n").unwrap();
     commit_ws(&svc, g16.token.unwrap(), "general17");
-    unmount_ws(g16, false);
-
-    // 3. 17-file root (`General`) promotes to `apfs-cache/roots` when mounted cleanly.
+    unmount_ws(g16, true);
     let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+
+    // 3. Cold 17-file root (`General`) must synthesize on `template.raw` (`ws-*.raw`
+    //    with 4 KiB APFS blocks, NOT 16 KiB `Tiny16k`).
     let (g17, p17) = mount_ws(&svc, branch, 113);
     assert_eq!(list_names(&p17).len(), 17);
-    // Clean up into a single 1 MiB file (`Tiny16k` exact byte bound).
+    assert_eq!(
+        mounted_apfs_block_size(&p17),
+        4_096,
+        "expected 17-file General mount to use 4 KiB APFS blocks"
+    );
+    // Replace with two 512 KiB files whose total sum is exactly `1 MiB` (`Tiny16k` bound).
     for i in 1..=17 {
-        fs::remove_file(p17.join(format!("f{i:02}")).with_file_name(if i == 17 {
+        let name = if i == 17 {
             "f17".to_owned()
         } else {
             format!("f{i:02}")
-        }))
-        .unwrap();
+        };
+        fs::remove_file(p17.join(name)).unwrap();
     }
-    fs::write(p17.join("a.bin"), vec![0x5Au8; 1024 * 1024]).unwrap();
+    fs::write(p17.join("a.bin"), vec![0x5Au8; HALF_MIB]).unwrap();
+    fs::write(p17.join("b.bin"), vec![0x6Bu8; HALF_MIB]).unwrap();
     commit_ws(&svc, g17.token.unwrap(), "tiny1m");
     unmount_ws(g17, true);
     let _ = fs::remove_dir_all(apfs_cache.join("roots"));
 
-    // Exact 1 MiB file hits `Tiny16k`; appending 1 byte (`1 MiB + 1`) crosses to `General`.
+    // 4. Cold root with two files summing to exact `1 MiB` hits `Tiny16k` (`16384` B blocks).
     let (g1m, p1m) = mount_ws(&svc, branch, 114);
-    assert_eq!(fs::metadata(p1m.join("a.bin")).unwrap().len(), 1024 * 1024);
-    fs::write(p1m.join("a.bin"), vec![0xA5u8; 1024 * 1024 + 1]).unwrap();
+    assert_eq!(
+        fs::metadata(p1m.join("a.bin")).unwrap().len(),
+        HALF_MIB as u64
+    );
+    assert_eq!(
+        fs::metadata(p1m.join("b.bin")).unwrap().len(),
+        HALF_MIB as u64
+    );
+    assert_eq!(
+        mounted_apfs_block_size(&p1m),
+        16_384,
+        "expected exact 1 MiB byte-sum Tiny16k mount to use 16 KiB APFS blocks"
+    );
+    // Grow `b.bin` by 1 byte (`512 KiB + (512 KiB + 1)` = `1 MiB + 1` total sum, while
+    // neither file exceeds 1 MiB individually) to cross into `General`.
+    fs::write(p1m.join("b.bin"), vec![0xA5u8; HALF_MIB + 1]).unwrap();
     commit_ws(&svc, g1m.token.unwrap(), "general1m1");
     unmount_ws(g1m, true);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
 
+    // 5. Cold root summing to `1 MiB + 1` must route to `General` (`4096` B blocks).
     let (g1m1, p1m1) = mount_ws(&svc, branch, 115);
     assert_eq!(
-        fs::metadata(p1m1.join("a.bin")).unwrap().len(),
-        1024 * 1024 + 1
+        fs::metadata(p1m1.join("b.bin")).unwrap().len(),
+        (HALF_MIB + 1) as u64
+    );
+    assert_eq!(
+        mounted_apfs_block_size(&p1m1),
+        4_096,
+        "expected 1 MiB + 1 byte-sum General mount to use 4 KiB APFS blocks"
     );
     unmount_ws(g1m1, true);
 

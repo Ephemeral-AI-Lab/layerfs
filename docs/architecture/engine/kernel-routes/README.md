@@ -103,18 +103,20 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     (`register_term_cleanup`) ejects only idle unmounted parked volumes and
     containers (`active == 0`), leaving live mounted pooled containers for
     launcher cleanup consistently with non-pooled mounts.
-  - **Empty and tiny flat roots (`0..=16` root files `<= 1 MiB`, no
-    subdirectories):** Empty roots (`0` entries) are served from a 16 KiB-block
-    sparse-raw container pool (`template-16k.raw` formatted directly with
-    `newfs_apfs -e -b 16384`, adding fresh APFS slices via `newfs_apfs -A -e`
-    synchronously in `acquire_empty` when no pre-created slice is ready — even if
-    another Workspace on that container is active — while `release_empty`
-    triggers background slice pre-provisioning when a container returns to
-    `active == 0`, and containers rotate off-path after 12 retired slices or
-    `> 64 MiB` physical usage). Tiny flat non-empty roots
-    (`1..=16` root files `<= 1 MiB`) check the warm parked volume and
-    `apfs-cache` caches first, and on cold mount clone `template-16k.raw` into
-    an independent `ws-<ns>.raw` (never pooled) so both clean remounts and
+  - **Empty and tiny flat roots (`0..=16` root entries, total regular-file
+    size `<= 1 MiB`, no subdirectories):** Empty roots (`0` entries) are served
+    from a 16 KiB-block sparse-raw container pool (`template-16k.raw` formatted
+    directly with `newfs_apfs -e -b 16384`, adding fresh APFS slices via
+    `newfs_apfs -A -e` synchronously in `acquire_empty` when no pre-created
+    slice is ready — even if another Workspace on that container is active —
+    while `release_empty` triggers background slice pre-provisioning only after
+    a non-clean retired slice when the container returns to `active == 0` with
+    no ready slices remaining and has not retired or reached the slice cap, and
+    containers rotate off-path after 12 retired slices or `> 64 MiB` physical
+    usage). Tiny flat non-empty roots (`1..=16` entries whose regular-file
+    lengths sum to `<= 1 MiB`, no subdirectories) check the warm parked volume
+    and `apfs-cache` caches first, and on cold mount clone `template-16k.raw`
+    into an independent `ws-<ns>.raw` (never pooled) so both clean remounts and
     heavy write workloads (`seq_write_1g`, `cp_5000`) combine parked warm speed
     with full 16 KiB sparse-raw write throughput.
   - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in

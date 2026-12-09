@@ -312,9 +312,10 @@ impl ApfsPool {
             Action::NewContainer => {}
         }
 
-        // 2. Attach a new 16 KiB sparse raw container cloned from template-16k.raw.
-        //    Do not pre-create slice 2 while slice 1 is actively mounted so
-        //    `newfs_apfs -A` never contends with active Workspace I/O.
+        // 2. Attach a new 16 KiB sparse raw container cloned from template-16k.raw
+        //    (slice 1 only). Later mounts use `Action::CreateSlice` synchronously on
+        //    the mount path when no pre-provisioned slice is ready, while `release_empty`
+        //    triggers background slice pre-provisioning after retired slices once idle.
         let tpl_img = cache.ensure_16k_raw_template()?;
         let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
         let pool_img = cache.pool_image_path(id, "raw");
