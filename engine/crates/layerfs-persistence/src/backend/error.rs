@@ -118,7 +118,7 @@ pub fn outdated_store(text: &str) -> Option<&'static str> {
     OUTDATED.into_iter().find(|status| text.contains(status))
 }
 /// Whether older-format refusal `text` names a Store `store upgrade` brings
-/// to the latest format (SQLite 2 and 3, PostgreSQL 3 and 4), as against
+/// to the latest format (SQLite 2 to 4, PostgreSQL 3 to 5), as against
 /// one whose remedy is `store remove` / `store disconnect` (#804).
 pub fn upgradable_store(text: &str) -> bool {
     [

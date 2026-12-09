@@ -665,11 +665,15 @@ from one thread.
 
 ## Format upgrade
 
-`upgrade_sqlite` (#804 §5.1) brings a schema-2 or schema-3 Store to schema 4
-(#1104: step 3 → 4 runs `ADD COLUMN author` with its 1 to 255 byte CHECK
-and moves the versions and the recorded source on by 20, as step 2 → 3
-does; it recognizes a fresh schema-3 Store, variant `3`, and one step
-2 → 3 left, variant `3-upgraded`) in place
+`upgrade_sqlite` (#804 §5.1) brings a schema-2, schema-3 or schema-4 Store
+to schema 5 (#1104: step 3 → 4 runs `ADD COLUMN author` with its 1 to 255
+byte CHECK and moves the versions and the recorded source on by 20, as
+step 2 → 3 does; it recognizes a fresh schema-3 Store, variant `3`, and one
+step 2 → 3 left, variant `3-upgraded`. Step 4 → 5 runs `RENAME COLUMN author
+TO caller`, which keeps the column's place and rewrites its CHECK with the
+new name, then the same version record, on by 20 to `user_version` 96–98 or
+102–104; it recognizes a fresh schema-4 Store, variant `4`, and one step
+3 → 4 left, variant `4-upgraded`) in place
 ([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
 It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's
@@ -678,7 +682,7 @@ It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 | Phase | What runs | Refusal |
 | --- | --- | --- |
 | (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
-| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 upgrades, 3 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished or reused pid in this namespace; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
+| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 to 4 upgrade, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished or reused pid in this namespace; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
 | `convert` | the chain: step 2 → 3 recognizes source (d) exactly (the recorded source equals the frozen one for its `user_version`, the recorded definition equals the live one, each live row is the frozen (d) row, variant `d`, or its position-migrated form, variant `d-appended`) and runs `ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, `ignore_check_constraints=ON`, the two `writable_schema` CHECK rewrites, `writable_schema=RESET`, `user_version`, `store_policy`, `history_meta` (version, frozen schema-3 source, live definition), `ignore_check_constraints=OFF` | `Unsupported`, `Failed` |
 | `verify` | §7 on the same transaction: before values unchanged; the live rows equal the frozen target (the exact rows before with the attempt text after `history_serial`, the new CHECK versions and the index); the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
 | `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |

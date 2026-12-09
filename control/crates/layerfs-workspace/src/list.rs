@@ -182,14 +182,15 @@ impl Page {
             self.limit - self.rows.len() + 1
         };
         // the Sandbox's running commands, read once: each Workspace row
-        // names its own; filtered rows cost no page budget
-        let live = layerfs_sandbox::record::exec::running(dir).unwrap_or_default();
+        // names its own (`None` when unreadable: unknown); filtered rows
+        // cost no page budget
+        let live = layerfs_sandbox::record::exec::running(dir);
         let filtered = |record: &WorkspaceRecord| select.record(record);
         index::visit(dir, key, remaining, &filtered, |record| {
             if !select.record(&record) {
                 return true;
             }
-            self.push(row(name, &shown(&record, &live)))
+            self.push(row(name, &shown(&record, live.as_deref())))
         })
     }
 
@@ -210,13 +211,21 @@ impl Page {
 /// branch, path, created, caller, running, commands }`.
 fn records_in(dir: &Path) -> Result<Vec<SdkValue>> {
     let found = discovery::workspaces(dir)?;
-    let live = layerfs_sandbox::record::exec::running(dir).unwrap_or_default();
+    let live = layerfs_sandbox::record::exec::running(dir);
     Ok((found.iter())
-        .map(|(_, record)| shown(record, &live))
+        .map(|(_, record)| shown(record, live.as_deref()))
         .collect())
 }
 
-fn shown(record: &WorkspaceRecord, live: &[layerfs_sandbox::record::exec::ExecRecord]) -> SdkValue {
+/// `running` and `commands` are null (unknown) when the Sandbox's exec
+/// records could not be read (`live` is `None`), as in `sandbox.get`.
+fn shown(
+    record: &WorkspaceRecord,
+    live: Option<&[layerfs_sandbox::record::exec::ExecRecord]>,
+) -> SdkValue {
+    let Some(live) = live else {
+        return fields(record, SdkValue::Null, SdkValue::Null);
+    };
     let mine: Vec<&layerfs_sandbox::record::exec::ExecRecord> = (live.iter())
         .filter(|command| Some(command.workspace.as_str()) == record.id())
         .collect();
@@ -241,6 +250,10 @@ fn shown(record: &WorkspaceRecord, live: &[layerfs_sandbox::record::exec::ExecRe
             })
             .collect(),
     );
+    fields(record, running, commands)
+}
+
+fn fields(record: &WorkspaceRecord, running: SdkValue, commands: SdkValue) -> SdkValue {
     SdkValue::map([
         ("name", SdkValue::opt_text(record.name())),
         ("id", SdkValue::opt_text(record.id())),

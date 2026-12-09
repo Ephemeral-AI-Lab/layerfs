@@ -94,7 +94,7 @@ pub(crate) fn format(header: Header) -> Format {
 }
 
 /// Why a Store of `header` is not upgraded, by name; `None` for a Store
-/// the chain takes (schema 2 or 3) or that is current.
+/// the chain takes (schema 2 to 4) or that is current.
 pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError> {
     let text = match header {
         Header::Schema(2..=4) | Header::Schema(SQLITE_LATEST) => return None,

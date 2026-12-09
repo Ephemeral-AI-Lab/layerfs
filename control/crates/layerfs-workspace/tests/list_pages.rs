@@ -499,3 +499,39 @@ fn project_and_by_filter_before_the_budget_and_ride_the_cursor() {
     .unwrap_err();
     assert_eq!(refusal.code, "InvalidInput");
 }
+
+#[test]
+fn unreadable_exec_records_answer_running_and_commands_null() {
+    let fx = Fixture::new("unknown-running");
+    fx.record("s", 1, Some("one"), "/1");
+    let exec = paths::sandbox_dir(&fx.0, "s")
+        .join("workspace")
+        .join(format!("{:064x}", 1))
+        .join("exec");
+    std::fs::create_dir_all(&exec).unwrap();
+    std::fs::write(exec.join("exec-damaged.json"), b"bad").unwrap();
+    let unknown = |item: &SdkValue| {
+        assert_eq!(item.get("running"), Some(&SdkValue::Null), "{item:?}");
+        assert_eq!(item.get("commands"), Some(&SdkValue::Null), "{item:?}");
+    };
+    // the paged worker window
+    let paged = worker(&fx.0, &["s"], None, 10);
+    let Some(SdkValue::List(items)) = paged.get("items") else {
+        panic!("{paged:?}");
+    };
+    assert_eq!(items.len(), 1);
+    unknown(&items[0]);
+    // the grouped worker reply
+    let grouped = in_worker(
+        &fx.0,
+        &SdkValue::map([("sandboxes", SdkValue::List(vec![SdkValue::text("s")]))]),
+    )
+    .unwrap();
+    let Some(SdkValue::List(groups)) = grouped.get("sandboxes") else {
+        panic!("{grouped:?}");
+    };
+    let Some(SdkValue::List(records)) = groups[0].get("workspaces") else {
+        panic!("{grouped:?}");
+    };
+    unknown(&records[0]);
+}

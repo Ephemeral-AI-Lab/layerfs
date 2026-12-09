@@ -460,15 +460,16 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
     drop(db);
 
     // Set in `convert` while message 2 waits on a lock (an ACCESS EXCLUSIVE
-    // holder of `"commit"`, which the rename needs): the cancel request stops
-    // it, 57014, and the server rolled back.
+    // holder of `branch`, which the assert reads after message 2's `NOWAIT`
+    // locks succeeded): the cancel request stops it, 57014, and the server
+    // rolled back.
     let db = FixtureDb::restore_from(&admin, "cancel_wait", "postgresql/v5");
     let mut holder = db.client();
     holder
-        .batch_execute("BEGIN; LOCK TABLE \"commit\" IN ACCESS EXCLUSIVE MODE")
+        .batch_execute("BEGIN; LOCK TABLE branch IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     let digest = {
-        // Read the digest without `"commit"` (locked); compare the version after.
+        // Read the digest without `branch` (locked); compare the version after.
         db.client()
             .query_one("SELECT schema_version FROM history_meta", &[])
             .unwrap()
@@ -486,17 +487,20 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
         }
     });
     // The cancel request normally lands within milliseconds; on a slow host
-    // the 2 s lock timeout may fire first. Either way nothing changed.
+    // the 2 s lock timeout may fire first. A `Busy` sooner than that would be
+    // a `NOWAIT` refusal, which never reached the wait. Either way nothing
+    // changed.
     let error = answer.unwrap_err();
+    let elapsed = started.elapsed();
     assert!(
-        matches!(error, UpgradeError::Stopped | UpgradeError::Busy(_)),
-        "{error:?}"
+        match &error {
+            UpgradeError::Stopped => true,
+            UpgradeError::Busy(_) => elapsed >= Duration::from_millis(2000),
+            _ => false,
+        },
+        "{error:?} after {elapsed:?}"
     );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     holder.batch_execute("ROLLBACK").unwrap();
     let after: i64 = db
         .client()

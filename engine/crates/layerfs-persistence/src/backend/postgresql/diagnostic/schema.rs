@@ -226,7 +226,7 @@ fn projection() -> String {
     }
     // A Store `store upgrade` brought from schema 3 (#804) has `attempt`
     // after `history_serial`, where `ADD COLUMN` appended it (and `caller`
-    // after both, as every schema-5 Store has it); its recorded definition
+    // after both, as every schema-6 Store has it); its recorded definition
     // follows that real order, and both orders are admitted.
     let upgraded = |text: &str| {
         text.replace("commit attempt bytea YES\n", "").replace(

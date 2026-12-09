@@ -326,7 +326,7 @@ authority_identity!(LayerStackId, LAYER_STACK_BYTES, LAYER_STACK_TAG);
 impl CommitId {
     /// Derives the Commit identity of one `(root, parent, base Layer)` triple,
     /// extended by a merge's second parent, by the publisher's attempt and by
-    /// the caller (#1104). A Commit without a second parent, an attempt or an
+    /// the caller (#1104). A Commit without a second parent, an attempt or a
     /// caller keeps the identity it had before each existed.
     ///
     /// The metadata's Branch, kind, attribution, merge origin, displaced head,

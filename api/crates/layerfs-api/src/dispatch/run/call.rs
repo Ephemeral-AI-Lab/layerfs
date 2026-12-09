@@ -424,6 +424,8 @@ impl<'n> Log<'n> {
         client: Client,
         tag: Option<Option<String>>,
     ) -> Self {
+        // facts a route noted outside a logged call must not ride into this one
+        let _ = layerfs_home::log::calls::take_call_facts();
         let quiet = table::find(families, name).is_some_and(|call| call.quiet);
         let on = layerfs_home::log::calls::enabled() && !quiet;
         let tag = tag.unwrap_or_else(|| {

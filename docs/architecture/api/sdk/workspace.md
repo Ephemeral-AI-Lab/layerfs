@@ -101,7 +101,7 @@ the daemon. A record with no name (mounted before every Workspace had one)
 is listed as `<sandbox>:<id>`, its record's id, the handle `workspace
 unmount` takes for it (by its path when a worker of an earlier build sends
 no id), and ordered by its path. Rows are ordered by Sandbox, then name;
-the cursor carries `--sandbox`, `--project` and `--by`. `caller` is the mount record's caller; `running` is the running commands' exec ids, and `commands` uses the `sandbox get` command row form.
+the cursor carries `--sandbox`, `--project` and `--by`. `caller` is the mount record's caller; `running` is the running commands' exec ids, and `commands` uses the `sandbox get` command row form. When the Sandbox's exec records cannot be read, `running` and `commands` are null (unknown), as in `sandbox get`, never an empty list.
 
 The caller passes the cursor and page budget to each record owner. Each
 returns its ordered prefix and whether it found another row. The caller

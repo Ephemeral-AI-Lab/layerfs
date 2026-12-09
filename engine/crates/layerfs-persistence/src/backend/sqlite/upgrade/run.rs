@@ -33,8 +33,9 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     })
 }
 
-/// The recorded-source variant of a schema-2 or 3 Store, as its step would
-/// recognize it (`"d"` or `"d-appended"`; `"3"` or `"3-upgraded"`). When
+/// The recorded-source variant of a schema-2, 3 or 4 Store, as its step would
+/// recognize it (`"d"` or `"d-appended"`; `"3"` or `"3-upgraded"`; `"4"` or
+/// `"4-upgraded"`). When
 /// the WAL holds no committed
 /// frame the main file is the whole state and is read on an immutable
 /// connection (no lock, no sidecar); otherwise on a plain read-only

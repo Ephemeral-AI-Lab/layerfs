@@ -10,9 +10,9 @@
 //! schema made by [`create`] also has Init's acquisition tables (#533 step
 //! 10b, `acquisition.sql`), recorded in its schema source; one an earlier
 //! release imported from SQLite has none and refuses acquisition. An open
-//! migrates nothing: a schema version 2, 3 or 4 Store is refused by name and
-//! any other schema mismatch is `Integrity` (2.0 has no backward
-//! compatibility; `store upgrade` converts versions 3 and 4).
+//! migrates nothing: a schema version 2, 3, 4 or 5 Store is refused by name
+//! and any other schema mismatch is `Integrity` (2.0 has no backward
+//! compatibility; `store upgrade` converts versions 3, 4 and 5).
 //! A merge's records live in the writer connection's temporary tables
 //! (`merge_records.rs`), not here.
 use super::session::{connection::Session, transaction::Transaction};
@@ -371,7 +371,8 @@ fn checked(
     })
 }
 
-/// Refuses a schema version 2 (D5), 3 (#776 R1) or 4 (#1104) Store by name before any
+/// Refuses a schema version 2 (D5), 3 (#776 R1), 4 (#1104) or 5 (the caller
+/// rename) Store by name before any
 /// source or table comparison, which would otherwise call it malformed:
 /// `row` holds the [`meta_columns`] from column `at`.
 fn refuse_pre_2_0(row: &SimpleQueryRow, at: usize) -> Result<(), BackendError> {

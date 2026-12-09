@@ -177,7 +177,7 @@ fn golden(variant: &str, folder: &str, from: i64) {
 }
 
 #[test]
-fn upgraded_store_takes_commits_with_an_attempt_and_an_author_and_passes_the_doctor() {
+fn upgraded_store_takes_commits_with_an_attempt_and_a_caller_and_passes_the_doctor() {
     for (_, folder, _) in SQLITE_FIXTURES {
         works(folder);
     }
