@@ -70,3 +70,18 @@ pub fn log_swept(root: &Path, kind: &str, path: &Path, outcome: &Result<Option<u
     let line = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
     let _ = log_line(root, SWEPT, &SdkValue::Map(line));
 }
+
+/// One line of `log/sweep.jsonl` under side root `root`: the entry of
+/// `kind` at `path` that a sweep kept, and why (it cannot tell whose it
+/// is, so it never removes it).
+pub fn log_kept(root: &Path, kind: &str, path: &Path, why: &str) {
+    let line = [
+        ("at", SdkValue::Int(now_ms())),
+        ("kind", SdkValue::text(kind)),
+        ("path", SdkValue::text(path.display().to_string())),
+        ("outcome", SdkValue::text("kept")),
+        ("message", SdkValue::text(why)),
+    ];
+    let line = line.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+    let _ = log_line(root, SWEPT, &SdkValue::Map(line));
+}

@@ -8,10 +8,7 @@
 //!   refuses `Exists` with `layerfs sandbox remove <name>` when args differ or
 //!   an older worker rejects it;
 //! - cooperative `Stop` hits `sandbox.create` (`start`) and `sandbox.remove`
-//!   (`stop`), preserving `last_op` and allowing clean retry;
-//! - `machine_stop_unknown` settles on the next machine write (`Stopped`/
-//!   `Missing`) when `runtime_id` is unchanged, stays when `Running`, and does
-//!   not block when the provider is unreachable.
+//!   (`stop`), preserving `last_op` and allowing clean retry.
 use layerfs_api::home::{self, paths, write_entity};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::os::unix::fs::PermissionsExt;
@@ -113,6 +110,10 @@ fn init_shop_api(home: &Path, folder: &Path) {
 #[test]
 #[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
+    // the environment's turn: case 2's remove is refused because no host
+    // daemon is found, which a test holding a stand-in build folder
+    // (`stand_in_daemon`) would change meanwhile
+    let _env = crate::env_lock();
     let home = tempdir("dead-ops");
     let folder = tempdir("folder");
     init_shop_api(&home, &folder);
@@ -195,7 +196,6 @@ fn dead_ops_do_not_block_reads_and_settle_into_last_op_on_write() {
             &[
                 ("id", t("sb-keep-sr2")),
                 ("started", SdkValue::Int(10)),
-                ("machine_stop_unknown", SdkValue::Bool(true)),
                 (
                     "op",
                     dead_op(
@@ -826,173 +826,5 @@ mod with_machine {
         assert_eq!(removed.get_text("outcome"), Some("removed"), "{removed:?}");
         assert_eq!(state.lock().unwrap().closes, 1);
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn machine_stop_unknown_settles_on_write_with_provider_status_and_runtime_guard() {
-        let _env = crate::env_lock();
-        let tools = tempdir("tools");
-        let home = tempdir("msu");
-        let state_file = tools.join("docker_state");
-        let docker_sock = tools.join("docker.sock");
-        let sock_listener = std::os::unix::net::UnixListener::bind(&docker_sock).unwrap();
-        let state_for_sock = state_file.clone();
-        std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for stream in sock_listener.incoming() {
-                let Ok(mut stream) = stream else { break };
-                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
-                let mut buf = [0u8; 256];
-                let _ = stream.read(&mut buf);
-                let state = std::fs::read_to_string(&state_for_sock).unwrap_or_default();
-                let reply = if state.trim() == "fail" {
-                    b"HTTP/1.1 500 Internal\r\nContent-Length: 0\r\n\r\n".as_slice()
-                } else {
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".as_slice()
-                };
-                let _ = stream.write_all(reply);
-            }
-        });
-        let changed_sb = paths::sandbox_record(&home, "s_changed");
-
-        let docker = tools.join("docker");
-        let script = format!(
-            r#"#!/bin/sh
-if [ "$1" = "-H" ]; then shift 2; fi
-state="$(cat "{state}" 2>/dev/null || echo missing)"
-case "$1" in
-  version) echo "27.0.0"; exit 0 ;;
-  inspect)
-    case "$state" in
-      running) echo "running	machine-worker"; exit 0 ;;
-      exited) echo "exited	machine-worker"; exit 0 ;;
-      exited_and_mutate)
-        sed -i.bak 's/"rt-before"/"rt-after"/g' "{changed}" && rm -f "{changed}.bak"
-        echo "exited	machine-worker"; exit 0 ;;
-      fail) echo "daemon unreachable" >&2; exit 9 ;;
-      *) echo "Error: No such object: $4" >&2; exit 1 ;;
-    esac ;;
-  *) echo "Error: No such object: $*" >&2; exit 1 ;;
-esac
-"#,
-            state = state_file.display(),
-            changed = changed_sb.display()
-        );
-        std::fs::write(&docker, script).unwrap();
-        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let prior_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs = vec![tools.clone()];
-        dirs.extend(std::env::split_paths(&prior_path));
-        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-        std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
-        std::env::set_var("DOCKER_HOST", format!("unix://{}", docker_sock.display()));
-
-        home::open(&home).unwrap();
-        let home_id = home::opened(&home).unwrap().id;
-        let vm_name = format!("layerfs-{}-docker", &home_id[..16]);
-        ok(&home, "machine.list", &[]);
-        let docker_rec = read(&paths::machine_record(&home, "docker"));
-        let docker_rec = home::with_field(docker_rec, "vm_name", t(&vm_name));
-        let docker_stopped = home::with_field(docker_rec.clone(), "state", t("stopped"));
-        write_record(&paths::machine_record(&home, "docker"), &docker_stopped).unwrap();
-
-        let mk_unknown = |name: &str, rt: &str| {
-            write_entity(
-                &paths::sandbox_record(&home, name),
-                &SdkValue::map([
-                    ("layout", SdkValue::Int(4)),
-                    ("name", t(name)),
-                    ("machine", t("docker")),
-                    ("runtime", t("namespaces")),
-                    ("id", t(&format!("id-{name}"))),
-                    ("started", SdkValue::Int(10)),
-                    ("runtime_id", t(rt)),
-                    ("machine_stop_unknown", SdkValue::Bool(true)),
-                ]),
-            )
-            .unwrap();
-        };
-        mk_unknown("s_same", "rt-same");
-        mk_unknown("s_unreach", "rt-unreach");
-        mk_unknown("s_changed", "rt-before");
-
-        // Reads still see `broken` / `unresolved` while unknown.
-        let got = ok(
-            &home,
-            "sandbox.get",
-            &[("sandbox", t("s_same")), ("detail", SdkValue::Bool(true))],
-        );
-        assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-        assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
-
-        // While provider reports Running, writes do not settle `machine_stop_unknown`,
-        // so `sandbox.remove` without `--force` refuses.
-        std::fs::write(&state_file, "running").unwrap();
-        let running_err = call(&home, "sandbox.remove", &[("sandbox", t("s_same"))]).unwrap_err();
-        assert_eq!(running_err.code, "Unavailable", "{running_err:?}");
-        assert_eq!(
-            read(&paths::sandbox_record(&home, "s_same")).get("machine_stop_unknown"),
-            Some(&SdkValue::Bool(true))
-        );
-
-        // When provider is unreachable, writes (like `sandbox.remove --force`)
-        // are not blocked by `settle_unknown`.
-        std::fs::write(&state_file, "fail").unwrap();
-        let forced = ok(
-            &home,
-            "sandbox.remove",
-            &[
-                ("sandbox", t("s_unreach")),
-                ("force", SdkValue::Bool(true)),
-                ("detail", SdkValue::Bool(true)),
-            ],
-        );
-        assert_eq!(
-            forced.get_text("outcome"),
-            Some("already_gone"),
-            "{forced:?}"
-        );
-
-        // With `machine.json` still recording `running` while provider reports
-        // Exited: `settle_unknown` updates `docker` state to `stopped`, settles
-        // `s_same` to `machine_stopped` so `sandbox.remove` succeeds WITHOUT
-        // `--force` (and writes tombstone), while leaving `s_changed` (whose
-        // `runtime_id` changed concurrently) untouched.
-        let docker_running = home::with_field(docker_rec, "state", t("running"));
-        write_record(&paths::machine_record(&home, "docker"), &docker_running).unwrap();
-        std::fs::write(&state_file, "exited_and_mutate").unwrap();
-        let removed = ok(
-            &home,
-            "sandbox.remove",
-            &[("sandbox", t("s_same")), ("detail", SdkValue::Bool(true))],
-        );
-        assert_eq!(
-            removed.get_text("outcome"),
-            Some("already_gone"),
-            "{removed:?}"
-        );
-
-        let now_docker = read(&paths::machine_record(&home, "docker"));
-        assert_eq!(
-            now_docker.get_text("state"),
-            Some("stopped"),
-            "{now_docker:?}"
-        );
-
-        let kept_changed = read(&paths::sandbox_record(&home, "s_changed"));
-        assert_eq!(kept_changed.get_text("runtime_id"), Some("rt-after"));
-        assert_eq!(
-            kept_changed.get("machine_stop_unknown"),
-            Some(&SdkValue::Bool(true)),
-            "changed runtime_id must not be marked stopped: {kept_changed:?}"
-        );
-        assert_ne!(
-            kept_changed.get("machine_stopped"),
-            Some(&SdkValue::Bool(true)),
-            "{kept_changed:?}"
-        );
-
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&tools);
     }
 }

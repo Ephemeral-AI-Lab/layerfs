@@ -132,8 +132,8 @@ from the start:
    `calls.json` and their architecture pages.
 3. **LayerFS side** as in [rust.md](rust.md). It hands the Node side three
    artifacts: the macOS `layerfs` and `layerfs-daemon`, and the Linux bundle
-   (`tools/linux_bundle.py`, which needs Docker and a git checkout root, so
-   run it on the host mount).
+   (`tools/linux_bundle.py seal --dest <build folder>`, which needs Docker
+   and a git checkout root, so run it on the host mount).
 4. **dsh-layerfs side on the host mount.** Its live tests need the CLI and a
    LayerFS home, and its end-to-end tests need its dev server, Playwright and
    a browser:

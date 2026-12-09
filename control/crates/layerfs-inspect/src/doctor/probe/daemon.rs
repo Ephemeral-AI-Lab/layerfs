@@ -5,6 +5,17 @@
 //! pool, lease or reconnect, and nothing is sent again. The Hello answers
 //! its phase and its Store session (D11).
 //!
+//! - `daemon.ended` (notice): no daemon of its Store is recorded in its
+//!   Sandbox's folder (its home records one, its Sandbox's side none: it
+//!   ended and was forgotten), or, in the host environment, its recorded
+//!   daemon does not answer: its keys are gone or unreadable, nothing
+//!   listens on its endpoint, it refuses the saved identities or another
+//!   daemon answers (one-root §3.4a: a daemon is alive only while it
+//!   answers on its recorded endpoint; it ended itself idle, crashed or
+//!   was killed). Neither is a fault: its Workspaces are closed (records
+//!   removed, overlays discarded) and a daemon of this build replaces it at
+//!   its Store's next mount. A host daemon whose session does not complete
+//!   in the doctor's time stays `not_checked`.
 //! - `daemon.answer` (error): its keys are missing or malformed, nothing
 //!   listens on its endpoint, it refuses the saved identities, or another
 //!   daemon answers than the one its Sandbox started. A connect, handshake
@@ -16,7 +27,9 @@
 //!   `Uncertain` or `Stale`. `Unknown` (an older daemon), `NotOpen` and
 //!   `Open` are not findings by themselves.
 //!
-//! No remedy is proven for any of them (§2.4): removing the Sandbox is not
+//! `daemon.ended` needs no remedy (the doctor neither starts a daemon nor
+//! closes a Workspace). No remedy is proven for any of the others (§2.4):
+//! removing the Sandbox is not
 //! proven to clear one, and for a failed Store session it leaves a mount
 //! holder (Ephemeral-AI-Lab/layerfs#748).
 //!
@@ -37,6 +50,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
+/// `daemon.ended`.
+pub const ENDED: &str = "daemon.ended";
 /// `daemon.answer`.
 pub const ANSWER: &str = "daemon.answer";
 /// `daemon.phase`.
@@ -77,10 +92,58 @@ pub(crate) fn check(probe: &Probe<'_>) -> (Verdict, Option<Session>) {
     let Some((sandbox, store)) = probe.node.id.parts() else {
         return (lost("its name is not <sandbox>/<store>"), None);
     };
+    if let Some(verdict) = none_recorded(probe.home, sandbox, store) {
+        return (verdict, None);
+    }
     match open(probe.home, sandbox, store, probe.deadline) {
         Ok(session) => (judge(store, &session.status), Some(session)),
+        // a host daemon that does not answer has ended (one-root §3.4a)
+        Err(verdict) if is_host(sandbox) && verdict.check == Some(ANSWER) => {
+            let said = verdict
+                .message
+                .as_deref()
+                .unwrap_or("its daemon does not answer");
+            let cause = (verdict.evidence.get_text("cause"))
+                .unwrap_or("does_not_answer")
+                .to_owned();
+            (ended(store, said, &cause), None)
+        }
         Err(verdict) => (*verdict, None),
     }
+}
+
+/// Whether `sandbox` is the built-in host environment's.
+fn is_host(sandbox: &str) -> bool {
+    layerfs_sandbox::record::built_ins::is_host(sandbox)
+}
+
+/// The words of `daemon.ended`'s consequence (one-root §3.4a).
+pub const ENDED_WORDS: &str =
+    "ended: its Workspaces are closed and it is replaced at the next mount";
+
+/// `daemon.ended` for Store `store`'s daemon, `said` why, its evidence
+/// `cause`.
+fn ended(store: &str, said: &str, cause: &str) -> Verdict {
+    let evidence = SdkValue::map([
+        ("store", SdkValue::text(store)),
+        ("cause", SdkValue::text(cause)),
+    ]);
+    Verdict::found(Status::Notice, ENDED, format!("{said}; {ENDED_WORDS}"))
+        .evidence(evidence)
+        .no_fix("nothing needs fixing: the doctor neither starts a daemon nor closes a Workspace")
+}
+
+/// `daemon.ended` when Sandbox `sandbox` (under `home`) records no daemon
+/// of Store `store` in its folder, before anything is dialled; `None` when
+/// it does, or its record cannot be read (its probe dials it).
+fn none_recorded(home: &Path, sandbox: &str, store: &str) -> Option<Verdict> {
+    let record = SandboxRecord::read(home, sandbox).ok()??;
+    let folder = layerfs_sandbox::record::discovery::daemon_dir(&record.dir(home), store);
+    if folder.exists() {
+        return None;
+    }
+    let said = format!("no daemon of Store {store} is recorded in its Sandbox, so none runs there");
+    Some(ended(store, &said, "none_recorded"))
 }
 
 /// The verdict on a daemon that answered Hello with `status`.

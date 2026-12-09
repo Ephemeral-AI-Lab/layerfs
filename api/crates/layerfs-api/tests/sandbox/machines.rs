@@ -259,17 +259,14 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
     let home = tempdir("pg");
     let folder = source("pg-src");
     let id = home::open(&home).unwrap().id;
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
+    // the host daemon: no record names one, LayerFS takes the one of the
+    // build folder LAYERFS_BUILD names
+    let build = std::env::temp_dir().join(format!("lfs-pg-build-{}", std::process::id()));
+    let at = crate::daemon_in(&build);
+    let _ = std::fs::remove_dir_all(&build);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&daemon, &at).unwrap();
+    std::env::set_var("LAYERFS_BUILD", &build);
     let (scheme, rest) = url.split_once("://").unwrap();
     let (user, address) = rest.split_once('@').unwrap();
     let password = std::env::var("LAYERFS_TEST_PG_PASSWORD").unwrap();

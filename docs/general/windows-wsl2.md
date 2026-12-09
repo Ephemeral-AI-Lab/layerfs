@@ -120,13 +120,14 @@ export PATH="$HOME/layerfs/target/debug:$PATH"
 export LAYERFS_ROOT=/tmp/demo
 
 layerfs home init
-layerfs machine update linux-host --daemon "$HOME/layerfs/target/debug/layerfs-daemon"
 ```
 
-On Linux (including WSL2), `linux-host` defaults to the daemon in
-`~/.cache/layerfs/bundle/2.0.0/linux-x86_64/layerfs-daemon`. When building
-from source without a sealed bundle, record the built daemon once per home
-with `machine update linux-host --daemon <absolute-path>`.
+On Linux (including WSL2), `linux-host` runs the daemon of the sealed Linux
+bundle beside the `layerfs` you run: `bundle/linux-x86_64/layerfs-daemon`
+next to its `bin/` (for `target/debug/layerfs`, `target/bundle/linux-x86_64/`).
+There is no cache place and no record chooses another daemon; when building
+from source, seal one there with `python3 tools/linux_bundle.py seal --dest
+target` ([Workers and reach](../architecture/control/machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)).
 
 Then run the standard workflow:
 
@@ -211,8 +212,8 @@ WSL2-specific prerequisites:
    ```
 
 4. **A Sandbox rootfs image** — `sandbox create` on `linux-host` needs either
-   the sealed bundle's `sandbox-image.tar` under
-   `/root/.cache/layerfs/bundle/2.0.0/linux-x86_64/` or a local Docker image
+   the sealed bundle's `sandbox-image.tar` in `bundle/linux-x86_64/` beside
+   the `bin/` of the `layerfs` you run, or a local Docker image
    passed with `--image`
    ([Machines, Stores and backups](../versioned/2.0.0/machines-and-stores.md#creating-a-vm-machine)).
 
@@ -235,7 +236,7 @@ sudo unshare --net bash -euo pipefail -c '
 | --- | --- | --- |
 | `store create` refuses with `has mode 0777 ... requires a private directory (mode 0700)` | `LAYERFS_ROOT` is on `/mnt/c/...` (9p DrvFs), which exposes `0777` and is also rejected by the SQLite Store filesystem guard (`ext4`, `xfs` or `btrfs` only) | Set `LAYERFS_ROOT` to a path on WSL2's Linux ext4 filesystem (e.g. `~/.layerfs` or `/tmp/demo`) |
 | `PermissionDenied` (`Access is denied`) when opening a mounted `--host` Workspace from Windows Explorer or PowerShell via `\\wsl.localhost\<distro>\...` | Host mode mounts FUSE as your Linux user without `allow_other` ([`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)), while WSL2's `plan9` server accesses paths as `root` (uid `0`), which the kernel FUSE driver refuses | Access the Workspace from inside WSL2 (WSL terminal, `layerfs workspace exec`, or VS Code / editor **Remote - WSL**, which runs as your Linux user) |
-| `no LayerFS daemon at ~/.cache/layerfs/bundle/2.0.0/linux-x86_64/layerfs-daemon` | Building from source puts `layerfs-daemon` in `target/debug/` or `target/release/`, not in the bundle cache | Run `layerfs machine update linux-host --daemon /abs/path/to/layerfs-daemon` |
+| `no sealed Linux bundle at <dir>` or `no LayerFS daemon at <dir>/layerfs-daemon` | Building from source puts `layerfs-daemon` in `target/debug/` or `target/release/`, with no sealed bundle beside it | Seal one into the build folder with `python3 tools/linux_bundle.py seal --dest <build folder>` (`target` for a cargo build), which puts it at `bundle/linux-x86_64/` beside the build's `bin/`, the `<dir>` the message names |
 | `home doctor` reports `machine:docker error ... /var/run/docker.sock does not answer` | Docker Desktop is stopped or its WSL2 integration is disabled for this distro | Expected when using only `linux-host` / `--host`. To use the `docker` machine, enable Docker Desktop's WSL2 integration for your distro and provide a sealed Linux bundle |
 | `sandbox create` refuses with `net.ipv4.ip_forward=0` | WSL2 starts with IPv4 forwarding disabled | Run `sudo sysctl -w net.ipv4.ip_forward=1` |
 | `sandbox create` refuses with `<dir> is not traversable by others (o+x)` | `/root` or a `LAYERFS_ROOT` created by `home init` has mode `0700` | Use a `LAYERFS_ROOT` outside `/root` and pre-create it with `mkdir -p -m 755 "$LAYERFS_ROOT"` (or `chmod o+x "$LAYERFS_ROOT"`) |

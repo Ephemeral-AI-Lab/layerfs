@@ -82,14 +82,6 @@ fn cli_call(
             arg_text(args, "branch").into(),
             "--json".into(),
         ],
-        "machine.update" => vec![
-            "machine".into(),
-            "update".into(),
-            arg_text(args, "machine").into(),
-            "--daemon".into(),
-            arg_text(args, "daemon").into(),
-            "--json".into(),
-        ],
         "workspace.mount" => vec![
             "workspace".into(),
             "mount".into(),

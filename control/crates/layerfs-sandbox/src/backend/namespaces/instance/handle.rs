@@ -318,9 +318,7 @@ impl Sandbox {
     }
 
     /// Removes its cgroup once, after a known stop, keeping its directory
-    /// and private root: a start again that failed (`lifecycle::revive`)
-    /// keeps its run folder for a later one. A group that still holds a
-    /// process is refused.
+    /// and private root. A group that still holds a process is refused.
     pub fn release(&mut self) -> Result<(), Box<WireFailure>> {
         if self.delete_attempted || (self.init.is_some() && !self.stopped) {
             return Err(self.invalid("namespaces cgroup release admission; known stop required"));

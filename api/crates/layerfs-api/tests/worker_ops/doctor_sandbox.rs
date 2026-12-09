@@ -192,6 +192,7 @@ fn daemon(home: &Path, mode: Mode) -> (String, std::thread::JoinHandle<usize>) {
             overlay_sqlite: Some("fixture-sqlite".into()),
             store_sqlite: Some("fixture-sqlite".into()),
             store_session: StoreSession::Unknown,
+            build: None,
         });
         let sent = Answer { id: call.id, reply }.encode().unwrap();
         channel.send.send(&sent).unwrap();
@@ -337,11 +338,13 @@ fn the_worker_answers_node_verdicts_from_its_fixed_root_without_lease_or_record_
     let home = home();
     let guest = home.join("guest-data");
     private_dir(&guest).unwrap();
+    // the worker first: its start closes every Sandbox record already in
+    // its root (a previous incarnation's, one root, one build, 2026-12-09)
+    let child = worker(&home, &guest);
     sandbox(&guest, layerfs_home::names::HOST_MACHINE, local_record());
     recorded(&guest, &id(1), "agent");
     let (_, daemon) = daemon(&guest, Mode::Pages);
     on_vm1(&home);
-    let child = worker(&home, &guest);
     let before = (tree(&home), tree(&guest));
     let nodes = ask(&home);
     assert_eq!(before, (tree(&home), tree(&guest)));
@@ -373,11 +376,13 @@ fn a_busy_list_in_the_worker_leaves_its_workspaces_not_checked_never_ok() {
     let home = home();
     let guest = home.join("guest-data");
     private_dir(&guest).unwrap();
+    // the worker first: its start closes every Sandbox record already in
+    // its root (a previous incarnation's, one root, one build, 2026-12-09)
+    let child = worker(&home, &guest);
     sandbox(&guest, layerfs_home::names::HOST_MACHINE, local_record());
     recorded(&guest, &id(1), "agent");
     let (_, daemon) = daemon(&guest, Mode::Busy);
     on_vm1(&home);
-    let child = worker(&home, &guest);
     let nodes = ask(&home);
     assert_eq!(daemon.join().unwrap(), 1);
     assert_eq!(nodes.len(), 3, "{nodes:?}");
@@ -393,6 +398,9 @@ fn a_daemon_that_does_not_answer_in_the_worker_blocks_its_workspaces() {
     let home = home();
     let guest = home.join("guest-data");
     private_dir(&guest).unwrap();
+    // the worker first: its start closes every Sandbox record already in
+    // its root (a previous incarnation's, one root, one build, 2026-12-09)
+    let child = worker(&home, &guest);
     sandbox(&guest, layerfs_home::names::HOST_MACHINE, local_record());
     recorded(&guest, &id(1), "agent");
     // a saved endpoint nothing listens on any more
@@ -400,7 +408,6 @@ fn a_daemon_that_does_not_answer_in_the_worker_blocks_its_workspaces() {
     let _ = std::net::TcpStream::connect(&address);
     server.join().unwrap();
     on_vm1(&home);
-    let child = worker(&home, &guest);
     let nodes = ask(&home);
     assert_eq!(nodes.len(), 3, "{nodes:?}");
     assert_eq!(nodes[1].1.check, Some("daemon.answer"));
@@ -416,11 +423,13 @@ fn a_workspace_doctor_on_a_worker_machine_asks_the_worker_for_that_workspace_alo
     let home = home();
     let guest = home.join("guest-data");
     private_dir(&guest).unwrap();
+    // the worker first: its start closes every Sandbox record already in
+    // its root (a previous incarnation's, one root, one build, 2026-12-09)
+    let child = worker(&home, &guest);
     sandbox(&guest, layerfs_home::names::HOST_MACHINE, local_record());
     recorded(&guest, &id(33), "last");
     let (_, daemon) = daemon(&guest, Mode::Pages);
     on_vm1(&home);
-    let child = worker(&home, &guest);
     let node = Node::new(Id::new(Kind::Workspace, "sb:last"));
     let options = Options::default();
     let verdict = workspace::probe(&Probe {

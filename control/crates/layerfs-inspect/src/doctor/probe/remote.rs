@@ -2,10 +2,14 @@
 //! `sandbox/remote.rs` and `worker_diagnose` in `sandbox/doctor.rs`). A
 //! Sandbox whose calls run in a worker (docker, Lima, Apple Container) is
 //! probed inside that worker by one request with a deadline: the Sandbox,
-//! its daemons (from its record's Stores) and their Workspaces (from the
+//! its daemons and their Workspaces (from the
 //! worker root's records, and those a daemon lists that no record names),
 //! with the Sandbox, daemon and Workspace probes run there from the
-//! worker's own root. Its answer is their node verdicts.
+//! worker's own root. Its answer is their node verdicts. Its daemons are
+//! the Stores the caller's home records for it (`stores`: the worker's
+//! record names none, the home alone writing `daemons`) with those whose
+//! folder the worker's Sandbox folder holds (`daemon/<store>/`); one the
+//! worker has no folder of is `daemon.ended` (`daemon.rs`), never lost.
 //!
 //! - A Sandbox whose calls run here (`host`/`native`, or behind its saved
 //!   forward) is not asked of a worker: [`remote`] is None.
@@ -186,6 +190,14 @@ fn request(
     if let Some(id) = scope {
         args.push(("node", SdkValue::text(id.to_string())));
     }
+    // the Stores this home records daemons of: the worker's record names
+    // none
+    let stores = SandboxRecord::read(home, sandbox).ok().flatten();
+    let stores = stores.as_ref().map_or_else(Vec::new, SandboxRecord::stores);
+    args.push((
+        "stores",
+        SdkValue::List(stores.iter().map(SdkValue::text).collect()),
+    ));
     let args = SdkValue::Map((args.into_iter()).map(|(k, v)| (k.to_owned(), v)).collect());
     let answer = worker
         .diagnose(DiagnosticOperation::Sandbox, args, &mut |_| Ok(()))
@@ -193,10 +205,11 @@ fn request(
     Ok(Asked::Answer(answer))
 }
 
-/// The worker's side of `doctor.sandbox` `{ name, timeout_ms, node? }`,
-/// from its fixed root `root`: the node verdicts of Sandbox `name`'s
-/// subtree, or of its one daemon or Workspace `node`, [`encode`]d. No Store
-/// route, lease or caller-controlled path.
+/// The worker's side of `doctor.sandbox` `{ name, timeout_ms, node?,
+/// stores? }`, from its fixed root `root`: the node verdicts of Sandbox
+/// `name`'s subtree (its daemons those of `stores`, each a Store name, and
+/// those its folder records), or of its one daemon or Workspace `node`,
+/// [`encode`]d. No Store route, lease or caller-controlled path.
 pub fn in_worker(root: &Path, args: SdkValue) -> Outcome {
     let name = (args.get_text("name"))
         .ok_or_else(|| refused("InvalidInput", "sandbox diagnostic name"))?;
@@ -205,8 +218,22 @@ pub fn in_worker(root: &Path, args: SdkValue) -> Outcome {
         .filter(|n| *n > 0)
         .ok_or_else(|| refused("InvalidInput", "sandbox diagnostic timeout"))?;
     let deadline = Instant::now() + Duration::from_millis(millis.unsigned_abs());
+    let mut stores = Vec::new();
+    match args.get("stores") {
+        None | Some(SdkValue::Null) => {}
+        Some(SdkValue::List(items)) => {
+            for item in items {
+                let SdkValue::Text(store) = item else {
+                    return Err(refused("InvalidInput", "sandbox diagnostic stores"));
+                };
+                layerfs_home::names::StoreName::parse(store)?;
+                stores.push(store.to_owned());
+            }
+        }
+        Some(_) => return Err(refused("InvalidInput", "sandbox diagnostic stores")),
+    }
     let Some(scope) = args.get_text("node") else {
-        return Ok(encode(&subtree(root, name, deadline)));
+        return Ok(encode(&subtree_of(root, name, &stores, deadline)));
     };
     let id = (Id::parse(scope))
         .filter(|id| id.parts().is_some_and(|(on, _)| on == name))
@@ -256,6 +283,17 @@ pub(crate) fn local_daemon(probe: &Probe<'_>) -> Option<Vec<(Node, Verdict)>> {
 /// Sandbox `name`'s subtree under its worker's root `home`, probed by
 /// `deadline`, in tree order.
 pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict)> {
+    subtree_of(home, name, &[], deadline)
+}
+
+/// [`subtree`], its daemons those of `stores` (the caller's home records
+/// them), of its record and of its folder's `daemon/<store>/` folders.
+pub fn subtree_of(
+    home: &Path,
+    name: &str,
+    stores: &[String],
+    deadline: Instant,
+) -> Vec<(Node, Verdict)> {
     let record = SandboxRecord::read(home, name).ok().flatten();
     let mut top = Node::new(Id::new(Kind::Sandbox, name));
     if let Some(record) = &record {
@@ -264,7 +302,15 @@ pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict
         top.depends.push(Id::new(Kind::Machine, record.machine()));
     }
     let verdict = probed(home, &top, deadline, sandbox::in_worker);
-    let stores = record.as_ref().map_or_else(Vec::new, SandboxRecord::stores);
+    let mut stores = stores.to_vec();
+    if let Some(record) = &record {
+        stores.extend(record.stores());
+        let folder = record.dir(home);
+        stores
+            .extend(layerfs_sandbox::record::discovery::daemon_stores(&folder).unwrap_or_default());
+    }
+    stores.sort();
+    stores.dedup();
     let gate = (verdict.status.blocks()).then(|| Blocked {
         by: top.id.clone(),
         status: verdict.status,

@@ -143,11 +143,12 @@ pub fn sandbox_live(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
 }
 
 /// The daemon of Store `store` in the Sandbox `host` names when it still
-/// runs: this process's state, checked with one inspection, or reopened
-/// from its records (which inspects too). A daemon found gone (it crashed:
-/// a Sandbox's daemons do not end themselves) is the refusal of
-/// `reopen::gone`, and this process forgets the state; the next placement
-/// of its Store reclaims its records.
+/// runs: this process's state, checked by one answer on its endpoint
+/// (`Controls::answers`, one-root §3.4a), or reopened from its records
+/// (which asks it too). A definitive answer that it is not there is gone:
+/// the refusal of `reopen::gone`, and this process forgets the state; the
+/// next placement of its Store closes its Workspaces and starts another.
+/// No answer in time is `Busy` (`place::no_answer`), never gone.
 pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_live_within(
         host,
@@ -188,7 +189,35 @@ pub fn daemon_live_within(
             crate::route::daemon::refusal::wire(failure)
         });
     }
-    Ok(state)
+    // one look at its endpoint (one-root §3.4a), on an idle pooled
+    // connection when there is one: gone only on a definitive answer, busy
+    // (refused, kept in the table) when none came in time
+    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    let heard = state.controls.answers(ANSWER_WAIT.min(wait));
+    let heard = match crate::record::discovery::daemon_record(&state.directory, &state.store) {
+        Ok(Some(value)) => crate::record::discovery::busy_or_gone(&value, heard),
+        _ => heard,
+    };
+    match heard {
+        Heard::Answered(_) => Ok(state),
+        Heard::Busy(why) => Err(crate::route::place::no_answer(
+            &state.directory,
+            &state.store,
+            &why,
+        )),
+        Heard::Unreadable => {
+            lock(&SANDBOXES)?.remove(&key);
+            Err(crate::route::daemon::refusal::unreadable_hello())
+        }
+        Heard::Gone(_) => {
+            lock(&SANDBOXES)?.remove(&key);
+            Err(crate::record::reopen::gone(
+                &state.id,
+                &daemon.identity().to_string(),
+                true,
+            ))
+        }
+    }
 }
 
 /// How long ending a process's idle daemon sessions may take in all when it

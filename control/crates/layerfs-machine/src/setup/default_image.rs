@@ -27,7 +27,7 @@ pub fn docker_default(home: &Path) -> Result<String, SdkRefusal> {
             "Unsupported",
             format!(
                 "the docker machine names no Sandbox image and the sealed bundle at {} has no \
-                 {IMAGE_ARCHIVE} to load; `python3 tools/linux_bundle.py seal` places it, or \
+                 {IMAGE_ARCHIVE} to load; `python3 tools/linux_bundle.py seal --dest <build folder>` places it, or \
                  `layerfs machine update docker --image sha256:<digest>` names one",
                 bundle.dir.display()
             ),

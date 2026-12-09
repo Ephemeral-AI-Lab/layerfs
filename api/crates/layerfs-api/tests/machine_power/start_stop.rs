@@ -4,9 +4,9 @@
 //! matching `layerfs` CLI on PATH (#819 D7; the start with that CLI is
 //! `layerfs-cli`'s `host_machine_stop`); a running machine's `start` answers at
 //! once, starting nothing; a stopped one's runs a start (refused here at
-//! the missing Linux bundle, after its `start.lock`); `stop` is `InUse`
-//! with `detail.related` while Sandboxes run on the machine, and otherwise
-//! stops the VM and removes `worker.json`. A call with nothing to do
+//! the missing Linux bundle, after its `start.lock`); `stop` closes every
+//! Sandbox on the machine (never refused for them), stops the VM and
+//! removes `worker.json`. A call with nothing to do
 //! answers `{"unchanged":true}`; one that works reports `{ phase, done,
 //! total }` events and leaves no `op` (call surface 2.0). The lima part runs
 //! on macOS only (lima needs macOS). One test, because it sets the
@@ -165,7 +165,7 @@ fn start_and_stop_a_machine() {
     };
     assert_eq!(refusal.message, expected);
 
-    // The lima machine `dev` (start, InUse, stop, a second stop, the start
+    // The lima machine `dev` (start, a stop closing a Sandbox, a second stop, the start
     // of a stopped one) runs on macOS only: lima needs macOS, and on Linux
     // its second stop answers `{"ok":true}`, not `unchanged`. The host
     // machine's assertions above run on both.
@@ -193,32 +193,17 @@ fn lima_power(home: &Path, tools: &Path) {
     assert!(!paths::machine_dir(home, "dev").join("start.lock").exists());
     assert!(!log(tools).contains("start"), "{}", log(tools));
 
-    // stop is InUse while a Sandbox runs on it
+    // stop closes every Sandbox on it and is never refused for them (one
+    // root, one build, 2026-12-09); it stops the VM and forgets its worker;
+    // disks and records stay
     sandbox(home, "dev", "s1");
-    let refusal = call(home, "machine.stop", "dev").unwrap_err();
-    assert_eq!(refusal.code, "InUse", "{}", refusal.message);
-    let related = refusal.detail.get("related").cloned().unwrap_or_default();
-    let named = |name: &str| SdkValue::map([("kind", t("sandbox")), ("name", t(name))]);
-    assert_eq!(related, SdkValue::List(vec![named("s1")]));
-    // the next call's fields: the Sandboxes, and a fix that removes them
-    // and stops the machine (UI pass 1 FAIL 5)
-    let next = refusal.detail.get("next").cloned().unwrap_or_default();
-    assert_eq!(next.get("sandboxes"), Some(&SdkValue::List(vec![t("s1")])));
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs sandbox remove s1 && layerfs machine stop dev")
-    );
-    assert!(!refusal.message.contains('['), "{}", refusal.message);
-    assert!(!log(tools).contains("stop"), "{}", log(tools));
-    std::fs::remove_dir_all(paths::sandbox_dir(home, "s1")).unwrap();
-
-    // stop stops the VM and forgets its worker; disks and records stay
     let (stopped, phases) = called(home, "machine.stop", "dev").unwrap();
-    assert_eq!(json(&stopped), r#"{"ok":true}"#);
+    assert_eq!(json(&stopped), r#"{"closed":["s1"]}"#);
+    assert!(!paths::sandbox_dir(home, "s1").exists());
     assert_eq!(phases, ["check", "stop", "stop"]);
     assert!(log(tools)
         .lines()
-        .any(|l| l.starts_with("stop layerfs-test-dev")));
+        .any(|l| l.starts_with("stop layerfs-00000000-dev")));
     assert!(!paths::worker_record(home, "dev").exists());
     let record = read_record(&paths::machine_record(home, "dev"))
         .unwrap()

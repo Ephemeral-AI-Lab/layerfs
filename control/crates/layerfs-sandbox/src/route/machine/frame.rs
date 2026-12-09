@@ -75,18 +75,11 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
     let mut fields = Vec::new();
     let mut said = false;
     match call {
-        Call::Create {
-            platform,
-            place,
-            revive,
-        } => {
+        Call::Create { platform, place } => {
             fields.extend(platform.as_deref().map(|p| ("platform", text(p))));
             if let Some((machine, generation)) = place {
                 fields.push(("place_machine", text(machine)));
                 fields.push(("generation", text(generation)));
-            }
-            if *revive {
-                fields.push(("revive", SdkValue::Bool(true)));
             }
         }
         Call::Close { force, held } => {
@@ -116,6 +109,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             writeback,
             workspaces,
             target,
+            force,
         } => {
             fields.push(("branch", opt(branch)));
             fields.extend(target.as_deref().map(|t| ("target", text(t))));
@@ -123,6 +117,9 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             // only when asked: a default mount's frame is as before
             if *writeback {
                 fields.push(("writeback", SdkValue::Bool(true)));
+            }
+            if *force {
+                fields.push(("force", SdkValue::Bool(true)));
             }
             fields.extend(workspaces.map(|k| ("workspaces", SdkValue::Int(i64::from(k)))));
         }
@@ -314,7 +311,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
         Op::SandboxCreate => Call::Create {
             platform: text("platform"),
             place: text("place_machine").zip(text("generation")),
-            revive: more.get_bool("revive"),
         },
         Op::SandboxClose => Call::Close {
             force: more.get_bool("force"),
@@ -340,6 +336,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
                 .get_int("workspaces")
                 .and_then(|k| u32::try_from(k).ok()),
             target: text("target"),
+            force: more.get_bool("force"),
         },
         Op::Exec => Call::Exec {
             path: text("path"),

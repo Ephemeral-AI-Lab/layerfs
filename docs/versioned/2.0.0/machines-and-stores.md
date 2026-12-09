@@ -133,11 +133,12 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   with `detail.missing`.
 - A create needs the sealed Linux bundle (O16): the guest worker, the
   daemon, the Sandbox helper and the Sandbox image, with `bundle.json`
-  holding its hash. An installed runtime carries its own in
-  `bundle/linux-<arch>/` beside its `bin/layerfs`; otherwise it is in
-  `<cache>/layerfs/bundle/<version>/`, which every build of the version
-  shares. `<cache>` is `XDG_CACHE_HOME`, else `~/.cache`. Without it the
-  create is `Unsupported` with `detail.missing` = `bundle:<folder>`. A
+  holding its hash. A build carries its own in `bundle/linux-<arch>/`
+  beside the `bin/` its `layerfs` sits in; there is no cache place.
+  Without it the create is `Unsupported` with `detail.missing` =
+  `bundle:<folder>`, naming the folder and that
+  `python3 tools/linux_bundle.py seal --dest <build folder>` seals one
+  there. A
   bundle sealed from another commit than the calling build is
   `Unavailable`: a worker started from it would not answer this build's
   calls. Fetching the
@@ -176,23 +177,19 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   that is gone after a known outcome holds nothing.
 - A remove is refused only while another process's `op`
   lives: it is the call that clears an `unresolved` machine.
-- `machine update macos-host` and `machine update docker` set `image`,
-  `docker` (the Docker socket) and `daemon` (the daemon their Sandboxes
-  run: an absolute path to a file, replacing what was recorded;
-  `machine get` shows it); `wsl` is a Windows host's setting. Any
+- `machine update macos-host` and `machine update docker` set `image`
+  and `docker` (the Docker socket); `wsl` is a Windows host's setting.
+  There is no `--daemon`. Any
   update is `InUse` while Sandboxes run on the machine, naming them.
-- With no daemon recorded, the host machine runs on macOS the
-  `layerfs-daemon` beside the `layerfs` you run (an installed runtime's
-  `bin/`), else the one in this host's bundle folder under the cache (on
-  Linux always that one). Nothing writes this default into the record, so
-  a daemon you recorded stays until you record another.
-- A recorded daemon that is not there (its build moved or was removed), or
-  no default daemon, refuses a Sandbox on that machine `Unavailable` before
-  any launch, naming `machine update <name> --daemon <path>`; its `fix` is
-  that line with the daemon beside the `layerfs` you run, else the bundle
-  folder's, when one is there. `layerfs machine doctor <name>` (check
-  `machine.daemon`) reports a missing daemon as an error and one of another
-  build as a warning.
+- The host machine runs the daemon of the build the `layerfs` you run
+  sits in: on macOS the `layerfs-daemon` beside it, on Linux its bundle's.
+  No record chooses another (a `daemon` an older home's record holds is
+  ignored).
+- A daemon that is not there refuses a Sandbox on that machine
+  `Unavailable` before any launch, naming the path and that the build
+  folder has to hold this build's `layerfs-daemon`; it has no `fix`.
+  `layerfs machine doctor <name>` (check `machine.daemon`) reports a
+  missing daemon and one of another build as a warning.
 - Resizing a VM with `machine update` is `Unsupported` ("not built yet");
   nothing is changed.
 
@@ -215,6 +212,40 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   daemon never ends by itself. Machines, workers and Sandbox daemons stay
   manual; `tools/check_product_boundary.py` admits only the daemon's own
   idle exit.
+- **Daemon liveness** (one-root §3.4a; the one statement of the rule, which
+  the other pages refer to). A daemon, host or Sandbox, is looked at once
+  on its recorded endpoint: connect, Noise handshake and Hello naming its
+  recorded incarnation, within 5 s, not retried. It is **gone** only on a
+  definitive answer: nothing listens there (the connection is refused);
+  its record names nothing to dial; another daemon or process answers
+  there (it fails the handshake with the recorded keys, or refuses or
+  answers Hello as another incarnation); or no answer came and its
+  recorded process (the host's and every macOS daemon's own) is proven
+  gone. A gone daemon's Workspaces are closed (records removed, overlays
+  discarded) silently, at its Store's next mount or, on the host, by a
+  Store call that finds the Store free, and it is replaced; nothing
+  refuses because an overlay holds changes. It is **busy**, never gone,
+  when no definitive answer came: the connect, handshake or Hello did not
+  complete in time, or the connection closed before a Hello answered (a
+  slow or saturated daemon). A busy daemon and its Workspaces are kept:
+  a mount, or another call that needs it, is refused `Busy` naming the
+  daemon and its Workspaces (`next.workspaces`): retry, or mount with
+  `--force`, which ends it and closes them. A live daemon's mounted
+  Workspace goes only by its explicit unmount or that `--force`, and Store
+  calls still refuse `InUse` while one is mounted.
+- Each CLI runs the daemon beside itself (one-root §3.4). A daemon's Hello
+  names its build (its commit stamp and the identity of its executable). A
+  host mount uses the host daemon of its Store when it is this CLI's build
+  (the same file as the `layerfs-daemon` beside it, or the same clean
+  commit); ends one of another build that serves no Workspace and starts
+  its own; refuses `Busy` while one of another build serves Workspaces,
+  naming them, unless `workspace mount --force`, which ends it and closes
+  them; a gone one is replaced and a busy one refuses `Busy`, as above. A
+  daemon of an earlier build names no build and is another build;
+  an earlier CLI cannot read a newer daemon's Hello (it refuses the answer
+  as unreadable, and the newer CLI reads it the same way), so old and new
+  peers refuse each other cleanly. Leftovers of earlier layouts are
+  skipped, never refused for and never deleted.
 - A call that needs the worker of a machine whose record has no `vm_name`
   is refused before anything is dialled, with the chain of removes of what
   is on it (the machine's own last) as its fix: a machine call `Failed`, a
@@ -233,12 +264,28 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
   something, `store move`, `store remove`, `store compact` and `backup
   create`. `store move` and `store remove` check their machines before they
   mark the Store.
-- `machine start <name>` starts a stopped machine and its worker, waits
-  until it is ready and records `worker.json`; a running machine answers at
-  once. `machine stop <name>` stops the worker and, where there is one, the
-  VM (`docker`: its worker container);
-  disks and Stores stay. It is `InUse` while Sandboxes run on the machine
-  (`detail.related` names them).
+- `machine start <name>` (one root, one build, 2026-12-09): a machine whose
+  worker answers and is this CLI's build (the bundle beside this CLI)
+  answers `unchanged: true` and nothing is touched. Any other (stopped, no
+  worker recorded, a worker that does not answer or is of another build, a
+  VM or Engine restarted, a reboot) is started from the bundle: the old
+  worker is stopped and confirmed gone, every Sandbox on the machine is
+  closed (what still runs ends; its records go on the worker and in the
+  home, so no `lost` or "no record" Sandbox remains), and the new worker is
+  started, waited for and recorded in `worker.json`. It answers `outcome:
+  "started"` with `closed` (the Sandboxes it closed) and, when it skipped or
+  could not close one, `left`. It is never refused because Sandboxes or
+  Workspaces are on the machine. Leftovers of earlier builds (a Sandbox
+  folder with no record or an unreadable one, `sandbox-retired`, old worker
+  images, a run-root folder no record owns) are skipped and reported, never
+  removed.
+- `machine stop <name>` closes every Sandbox on the machine (through its
+  worker when that answers and is this CLI's build, then by their records),
+  stops the worker and, where there is one, the VM (`docker`: its worker
+  container); disks and Stores stay. It answers `closed` (and `left`) and is
+  never refused for Sandboxes. `--force` is for a worker that does not
+  answer: a provider crash stop, then this home's Sandboxes on it are closed
+  by their records without asking anything.
 - No list, get, status or doctor call starts a machine (#535 P4): they
   answer from records and live probes. A stopped machine reads `stopped`,
   and what is on it `blocked` with `blocked_by {machine, reason: stopped}`
@@ -291,15 +338,16 @@ its owner exits. Direct PostgreSQL calls continue while the host is stopped.
   `layerfs`). The caller compares both with its own protocol and the bundle
   it deploys before it sends anything. A worker of another protocol or
   bundle, or an older worker whose hello names no protocol, is refused
-  `Unavailable` (`detail.worker` and `detail.expected` give both sides),
-  naming the fix: "replace its worker with this build's: `layerfs machine
-  stop <m>`, then `layerfs machine start <m>`" (a start copies this build's
-  bundle in). `machine start` alone does not replace a running worker,
-  whatever its build. A worker run from no sealed bundle (a development
-  build) is checked by protocol alone. [`layerfs machine doctor`](calls.md#the-doctors)
-  reports a running worker of another build as `worker.build`, an error on
-  the machine's worker that leaves its Sandboxes `not_checked`; the stop
-  and start is its `fix` once a test proves it.
+  `Unavailable` (`detail.worker` and `detail.expected` give both sides):
+  "`<m>` runs build `<old>`; `layerfs machine start <m>` with this CLI
+  replaces it (closes its Sandboxes)", `<old>` being the first 12
+  characters of the bundle hash its hello names (or its protocol), with
+  `fix: layerfs machine start <m>`. That start is the only call that
+  replaces it; the worker build comes from the bundle beside this CLI. A
+  worker run from no sealed bundle (a development build) is checked by
+  protocol alone. [`layerfs machine doctor`](calls.md#the-doctors) reports a
+  running worker of another build as `worker.build`, an error on the
+  machine's worker that leaves its Sandboxes `not_checked`.
 - A worker holds a Store's lease for as long as it keeps the Store open,
   and closes its own open copy before a move, retire or remove reads or
   deletes the file.

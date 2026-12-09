@@ -374,7 +374,7 @@ doctor point at).
 | Refusal | When | Source |
 | --- | --- | --- |
 | `NotFound` | the Store or project is missing (or already retired) | [`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs) |
-| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project. The host environment holds it through a gone daemon's Workspace records of this project too (never another project's): the message and the next field `workspaces` name them (`host:<name>`, or `host:<id>` for one with no name), and when it alone holds the `fix` unmounts each (`layerfs workspace unmount host:<name>`, which forgets it), unless one holds changes in the overlay its daemon left: then there is no `fix`, the next field `unsaved` names those, and the message names their `--discard` unmount, which drops the changes ([sandboxes](../../control/sandboxes/README.md)) | same |
+| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project. The host environment holds it only through a daemon of the project's Store that is not gone (a busy one holds): a gone one holds nothing, its Workspaces closed (one-root §3.4a, [sandboxes](../../control/sandboxes/README.md)) | same |
 | `InUse` | a Workspace of the project is mounted (raised `MountsActive`) | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Unknown` | worker route: the answer was lost; the intent stays | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 

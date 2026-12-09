@@ -1,6 +1,6 @@
-//! The daemon probe: every check code (`daemon.answer`, `daemon.phase`,
-//! `daemon.store_session` for each `StoreSession` value), and a session
-//! that does not complete is `not_checked`, never `ok`. A fake daemon
+//! The daemon probe: every check code (`daemon.ended`, `daemon.answer`,
+//! `daemon.phase`, `daemon.store_session` for each `StoreSession` value),
+//! and a session that does not complete is `not_checked`, never `ok`. A fake daemon
 //! answers Hello and `sandbox.doctor_workspaces` on a loopback port; the
 //! Workspace and Sandbox probe tests share it ([`fake`]).
 use fake::{home, probe_of, serve, Fake};
@@ -314,6 +314,7 @@ pub(crate) mod fake {
             overlay_sqlite: Some("fixture-sqlite".into()),
             store_sqlite: Some("fixture-sqlite".into()),
             store_session: fake.session,
+            build: None,
         });
         let sent = Answer { id: call.id, reply }.encode().unwrap();
         if channel.send.send(&sent).is_err() {
@@ -485,6 +486,14 @@ fn another_instance_is_daemon_answer() {
 #[test]
 fn missing_or_malformed_keys_are_daemon_answer() {
     let home = home();
+    // its home records it, its Sandbox's folder none: nothing to dial
+    let verdict = daemon_probe(&home);
+    assert_eq!(verdict.status, Status::Notice, "{verdict:?}");
+    assert_eq!(verdict.check, Some("daemon.ended"), "{verdict:?}");
+    assert_eq!(evidence(&verdict, "cause"), SdkValue::text("none_recorded"));
+    // its folder there, its keys not
+    let keys = fake::keys_file(&home);
+    assert!(!keys.exists());
     let verdict = daemon_probe(&home);
     finding(&verdict, Status::Error, "daemon.answer");
     assert_eq!(
@@ -501,6 +510,82 @@ fn missing_or_malformed_keys_are_daemon_answer() {
     // nothing of a key is in the evidence
     let printed = layerfs_home::json::print(&verdict.evidence);
     assert!(!printed.contains("[1,1"), "{printed}");
+}
+
+/// The host environment's daemon is alive only while it answers on its
+/// recorded endpoint (one-root §3.4a): one whose keys are gone, or that
+/// nothing answers for, has ended, a notice (its Workspaces are closed and
+/// it is replaced at the next mount), never `daemon.answer`.
+#[test]
+fn a_host_daemon_that_does_not_answer_is_daemon_ended() {
+    use layerfs_home::disk::{paths, private_dir, write_entity, write_record};
+    let host = layerfs_home::names::HOST_ENVIRONMENT;
+    let home = home();
+    write_entity(
+        &paths::sandbox_record(&home, host),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("machine", fake::t(layerfs_home::names::HOST_MACHINE)),
+            ("environment", fake::local_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", fake::t("s")),
+                    ("state", fake::t("started")),
+                ])]),
+            ),
+            ("id", fake::t(host)),
+        ]),
+    )
+    .unwrap();
+    let probe = |home: &std::path::Path| {
+        probe_of(
+            home,
+            Kind::Daemon,
+            &format!("{host}/s"),
+            None,
+            daemon::probe,
+        )
+    };
+    let folder = paths::sandbox_dir(&home, host).join("daemon").join("s");
+    private_dir(folder.parent().unwrap()).unwrap();
+    private_dir(&folder).unwrap();
+    // no keys
+    let verdict = probe(&home);
+    assert_eq!(verdict.status, Status::Notice, "{verdict:?}");
+    assert_eq!(verdict.check, Some("daemon.ended"), "{verdict:?}");
+    assert!(
+        (verdict.message.as_deref().unwrap())
+            .contains("ended: its Workspaces are closed and it is replaced at the next mount"),
+        "{verdict:?}"
+    );
+    assert!(verdict.no_fix_reason.is_some(), "{verdict:?}");
+    // nothing listens on its endpoint
+    let address = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    let keys = SdkValue::map([
+        ("endpoint", fake::t(&address)),
+        ("secret", SdkValue::Bytes(vec![51; 32])),
+        (
+            "peer",
+            SdkValue::Bytes(
+                layerfs_protocol::duplex::public_key(&[52; 32])
+                    .unwrap()
+                    .to_vec(),
+            ),
+        ),
+        ("instance", SdkValue::Bytes(vec![9; 32])),
+    ]);
+    write_record(&folder.join("control.json"), &keys).unwrap();
+    let verdict = probe(&home);
+    assert_eq!(verdict.check, Some("daemon.ended"), "{verdict:?}");
+    assert_eq!(
+        evidence(&verdict, "cause"),
+        SdkValue::text("connection_refused")
+    );
+    assert_eq!(verdict.status, Status::Notice, "{verdict:?}");
 }
 
 #[test]

@@ -137,8 +137,7 @@ pub fn start(
 /// What starts the environment of the Sandbox the call names, in its
 /// folder `directory`, under runtime name `name`: the runtime, its
 /// commands' identity, the launch request and the binds (the side root's
-/// `store/` folder for namespaces, D1). The same for its first start and
-/// for a revive ([`restart`]).
+/// `store/` folder for namespaces, D1).
 fn launch_of(
     host: &Host,
     directory: &Path,
@@ -169,41 +168,6 @@ fn launch_of(
         options: commands_environment(host, launch_options(backend, identity, host, mount_home)?)?,
     };
     Ok((runtime, identity, request, binds))
-}
-
-/// Starts again, once, the ended environment of the Sandbox the call
-/// names, in its run folder `name` (`lifecycle::revive`): its root's
-/// writable layer, home and daemons' folders kept. A start that fails is
-/// stopped and its cgroup removed, never deleted, and refused `Failed`;
-/// nothing is retried.
-#[cfg(target_os = "linux")]
-pub(crate) fn restart(
-    host: &Host,
-    directory: &Path,
-    name: &str,
-) -> Result<(Sandbox, CommandIdentity), SdkRefusal> {
-    let id = host.sandbox()?;
-    let (runtime, identity, request, binds) = launch_of(host, directory, name)?;
-    let started = runtime
-        .relaunch_with_binds(request, binds)
-        .map_err(|failure| {
-            let crate::LaunchFailure {
-                phase,
-                instance,
-                cause,
-            } = *failure;
-            let mut message = format!(
-            "Sandbox {id} did not start again: it stopped at {phase:?}: {cause}; its run folder, \
-             root and home are kept"
-        );
-            let ended =
-                instance.map(|mut sandbox| sandbox.stop(1).and_then(|()| sandbox.release()));
-            if let Some(Err(error)) = ended {
-                message.push_str(&format!("; what it started could not be stopped: {error}"));
-            }
-            refused("Failed", message)
-        })?;
-    Ok((started, identity))
 }
 
 /// How long a host daemon stays with no bound Workspace before it ends

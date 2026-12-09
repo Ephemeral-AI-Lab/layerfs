@@ -1,6 +1,7 @@
 //! The host machine's own start and stop: its recorded state, its worker's
-//! start and drain, and the holders a stop reports, which the Sandbox crate
-//! reads ([`crate::MachineUsers::host_holders`]).
+//! start and drain, the close of the Sandboxes on it a stop runs
+//! ([`crate::Reach::Native`]), and the holders a stop reports, which the
+//! Sandbox crate reads ([`crate::MachineUsers::host_holders`]).
 use crate::{record::machine::MachineRecord, route::HostPaths};
 use layerfs_home::disk::with_field;
 use layerfs_home::lock::home;
@@ -64,6 +65,7 @@ pub(crate) fn stop(
     let _operation = crate::force_stop_lock(home, name.as_str())?;
     super::settle::touch(home, name.as_str())?;
     let mut stop_phases = None;
+    let mut closed = crate::Closed::default();
     let forced = if force {
         crate::lifecycle::force_stop::force_record(home, name.as_str())?;
         Some(crate::lifecycle::force_stop::host_locked(
@@ -86,6 +88,10 @@ pub(crate) fn stop(
             return Err(stopped);
         }
         phases.begin("stop");
+        // every Sandbox on it is closed here, its runtime stopped: a stop is
+        // never refused for Sandboxes (one root, one build, 2026-12-09)
+        closed =
+            (users.related().close_on)(home, name.as_str(), crate::Reach::Native, phases.events())?;
         stop_phases = Some(phases);
         None
     };
@@ -161,12 +167,10 @@ pub(crate) fn stop(
     if let Some(mut phases) = stop_phases {
         phases.end();
     }
-    Ok(drain.add(crate::with_stopped(
-        crate::done(name, (changed || drained).then_some("stopped")),
-        false,
-        &[],
-        &[],
-    )))
+    let stopped = changed || drained || !closed.closed.is_empty();
+    let done = crate::done(name, stopped.then_some("stopped"));
+    let done = super::start::with_closed(done, &closed);
+    Ok(drain.add(crate::with_stopped(done, false, &[])))
 }
 /// What the host worker's drain answered.
 #[derive(Default)]

@@ -939,7 +939,6 @@ dependencies = [
  "layerfs-vfs",
  "libc",
  "nix",
- "rusqlite",
  "rustix",
  "sha2 0.11.0",
 ]

@@ -377,7 +377,9 @@ the lines are written under the lock the request already holds.
 On the `macos-host` route the daemon is started with `env_clear` and an empty
 environment (`control/crates/layerfs-sandbox/src/spawn/daemon.rs`), so
 it does not inherit `LAYERFS_NFS_TRACE=1` from the shell that created the
-Sandbox: a trace run there needs `machine update macos-host --daemon` pointed at a
+Sandbox: a trace run there needs the host daemon (`layerfs-daemon` beside the
+`layerfs` run, or `bin/layerfs-daemon` of the build folder the internal
+`LAYERFS_BUILD` names) to be a
 wrapper that exports the variable and `exec`s the real daemon (measured on
 macOS 27.2 for #636, where the plain variable gave 0 trace lines and the wrapper
 55 and 77 on the two matrices). Other routes start the daemon through a worker

@@ -422,6 +422,7 @@ export interface WorkspaceMountOptions extends CallOptions {
   path?: string;
   name?: string;
   writeback?: boolean;
+  force?: boolean;
 }
 
 /** Options of `workspace.exec`; an unknown option is refused. */
@@ -548,7 +549,6 @@ export interface MachineUpdateOptions extends CallOptions {
   image?: string;
   docker?: string;
   wsl?: string;
-  daemon?: string;
   workspaces?: WholeNumber;
 }
 
@@ -825,7 +825,7 @@ export interface MachineFamily {
   create(name: string, platform: string, options?: MachineCreateOptions): Promise<Result>;
   /** delete a VM machine and its disk */
   remove(machine: string, options?: MachineRemoveOptions): Promise<Result>;
-  /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon */
+  /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution */
   update(machine: string, options?: MachineUpdateOptions): Promise<Result>;
   /** a machine and what is on it, from the records; with --full, every level below */
   tree(machine: string, options?: MachineTreeOptions): Promise<Result>;

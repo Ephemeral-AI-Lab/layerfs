@@ -19,7 +19,7 @@ use store_holders::{
 };
 
 /// `store.mount_holders.settle_release` (Ephemeral-AI-Lab/layerfs#748): a
-/// Sandbox removed after a forced `machine stop` left its mount admission;
+/// Sandbox a `machine stop` closed by its records left its mount admission;
 /// `store repair-mount-holders <store>/<project> <branch> settle --op <op>`
 /// then `release` end it, and the Store's holders are `ok`.
 #[test]

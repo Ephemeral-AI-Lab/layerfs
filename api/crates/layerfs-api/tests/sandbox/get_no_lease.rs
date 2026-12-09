@@ -281,6 +281,7 @@ fn serve(stream: std::net::TcpStream, items: &[SdkValue], old: bool, seen: &Seen
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                build: None,
             }),
             Request::EndSession => Reply::SessionEnded,
             Request::Status(_) => Reply::Refused(ControlRefusal {
@@ -340,12 +341,8 @@ fn serve(stream: std::net::TcpStream, items: &[SdkValue], old: bool, seen: &Seen
 /// its `worker` record when it runs, sqlite Store `shop` on it and project
 /// `api`.
 fn home_records(home: &Path, machine: &str, platform: &str, worker: Option<(SocketAddr, &str)>) {
-    let daemon = std::env::current_exe().unwrap().display().to_string();
-    let mut fields = vec![
-        ("name", t(machine)),
-        ("platform", t(platform)),
-        ("daemon", t(&daemon)),
-    ];
+    // the host daemon is the test's stand-in (`crate::stand_in_daemon`)
+    let mut fields = vec![("name", t(machine)), ("platform", t(platform))];
     // every 2.0 create records its provider name; `native` has none
     let vm_name = format!("layerfs-test-{machine}");
     if platform != "host" {
@@ -629,6 +626,7 @@ fn asked_workspaces_only(seen: &Seen, items: &[SdkValue]) {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_native_sandbox_s_get_takes_no_lease_and_writes_nothing() {
+    let _daemon = crate::stand_in_daemon();
     for count in [0, 1, 4] {
         let items: Vec<SdkValue> = (1..=count).map(item).collect();
         let (endpoint, seen) = daemon(items.clone(), false);
@@ -661,6 +659,7 @@ fn a_native_sandbox_s_get_takes_no_lease_and_writes_nothing() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_holder_of_the_store_finds_no_lease_after_a_get() {
+    let _daemon = crate::stand_in_daemon();
     let items = vec![item(1)];
     let (endpoint, _seen) = daemon(items.clone(), false);
     let home = tempdir("holder");
@@ -694,6 +693,7 @@ fn the_holder_of_the_store_finds_no_lease_after_a_get() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_daemon_from_before_the_option_gives_the_same_answer() {
+    let _daemon = crate::stand_in_daemon();
     let items: Vec<SdkValue> = (1..=4).map(item).collect();
     let mut answers = Vec::new();
     for old in [false, true] {
@@ -730,6 +730,7 @@ fn a_daemon_from_before_the_option_gives_the_same_answer() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_get_reopens_a_sandbox_under_the_name_its_record_holds() {
+    let _daemon = crate::stand_in_daemon();
     let items = vec![item(1)];
     // native: this process reopens it
     let (endpoint, seen) = daemon(items.clone(), false);
@@ -809,6 +810,7 @@ fn worker_sandbox(home: &Path) {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_worker_runs_a_get_s_reads_without_a_record_or_a_store() {
+    let _daemon = crate::stand_in_daemon();
     for count in [0, 1, 4] {
         let items: Vec<SdkValue> = (1..=count).map(item).collect();
         let (endpoint, seen) = daemon(items.clone(), false);
@@ -842,6 +844,7 @@ fn a_worker_runs_a_get_s_reads_without_a_record_or_a_store() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_worker_leaves_the_records_it_holds_as_they_are() {
+    let _daemon = crate::stand_in_daemon();
     let items = vec![item(1), item(2)];
     let (endpoint, _seen) = daemon(items.clone(), false);
     let scratch = tempdir("worker-kept");
@@ -875,6 +878,7 @@ fn a_worker_leaves_the_records_it_holds_as_they_are() {
 
 #[test]
 fn a_stopped_machine_s_get_is_its_record_and_touches_nothing() {
+    let _daemon = crate::stand_in_daemon();
     // a machine that records no worker: nothing starts it (#535 D11)
     let home = tempdir("stopped");
     home::open(&home).unwrap();
@@ -895,30 +899,6 @@ fn a_stopped_machine_s_get_is_its_record_and_touches_nothing() {
     let why = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
     assert!(why.contains("machine box is stopped"), "{why}");
     unasked(&got);
-    assert_eq!(files(&home), before, "a get changed a file in the home");
-    untouched(&home);
-    std::fs::remove_dir_all(home).unwrap();
-
-    // a Sandbox a confirmed machine stop ended: answered from its record
-    let (endpoint, seen) = daemon(vec![item(1)], false);
-    let home = tempdir("stop-recorded");
-    let id = home::open(&home).unwrap().id;
-    home_records(&home, layerfs_home::names::HOST_MACHINE, "host", None);
-    local_sandbox(&home, &id, endpoint, &[]);
-    let path = paths::sandbox_record(&home, "s1");
-    let record = read_record(&path).unwrap().unwrap();
-    let record = home::with_field(record, "machine_stopped", SdkValue::Bool(true));
-    write_record(&path, &record).unwrap();
-    settle(&home);
-    let _push = pushing(&home);
-    let before = files(&home);
-    let got = get(&home).unwrap();
-    // broken, its runtime missing: the fix is to remove it
-    assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-    assert_eq!(got.get_text("reason"), Some("missing"), "{got:?}");
-    assert_eq!(got.get_text("fix"), Some("layerfs sandbox remove s1"));
-    unasked(&got);
-    assert_eq!(seen.connections.load(Ordering::SeqCst), 0, "{got:?}");
     assert_eq!(files(&home), before, "a get changed a file in the home");
     untouched(&home);
     std::fs::remove_dir_all(home).unwrap();
@@ -1027,6 +1007,7 @@ fn execs(ids: &[&str]) -> SdkValue {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
+    let _daemon = crate::stand_in_daemon();
     let _turn = inspect_turn();
     use layerfs_sandbox::exec::id::ExecId;
     use layerfs_sandbox::record::exec::{file, ExecRecord};

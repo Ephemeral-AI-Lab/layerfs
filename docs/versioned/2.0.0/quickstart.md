@@ -159,12 +159,10 @@ $ layerfs sandbox remove tests --progress
   daemon's log.
 - On macOS, `macos-host` runs each daemon as a host process with a loopback
   NFS mount. On Linux, `linux-host` uses namespaces and needs root.
-- The host machine's daemon is its record's `daemon` (set by
-  `layerfs machine update macos-host --daemon <path>`, as on the scratch home
-  here), else on macOS the `layerfs-daemon` beside the `layerfs` you run
-  (an installed runtime's `bin/`), else
-  `~/.cache/layerfs/bundle/<version>/<os>-<arch>/layerfs-daemon` (always
-  that one on Linux). `layerfs home get --detail` shows which one this
+- The host machine's daemon is the one of the build the `layerfs` you run
+  sits in: on macOS the `layerfs-daemon` beside it, on Linux the one in its
+  sealed bundle (`bundle/<os>-<arch>/` beside its `bin/`). No record
+  chooses another. `layerfs home get --detail` shows which one this
   build would use.
 - `workspace mount` answers the Workspace's handle, `<sandbox>:<name>`; its
   name is the Branch's unless `--name` gives one. Pass the handle to the

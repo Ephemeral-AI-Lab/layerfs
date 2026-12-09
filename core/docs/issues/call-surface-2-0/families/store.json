@@ -785,11 +785,8 @@
         },
         {
           "error": "Unavailable",
-          "when": "the machine's worker is of another build",
-          "adds": [
-            "fix"
-          ],
-          "fix": "layerfs machine stop M && layerfs machine start M (--force on the stop when Sandboxes are on it)",
+          "when": "the machine's worker is of another build: the message names `layerfs machine start M` with the CLI meant (it closes the Sandboxes on M); no runnable fix (review F5)",
+          "adds": [],
           "state": "blocked, reason outdated"
         },
         {
@@ -899,7 +896,7 @@
           "adds": [
             "fix"
           ],
-          "fix": "layerfs machine start M / layerfs machine stop M && layerfs machine start M"
+          "fix": "layerfs machine start M"
         },
         {
           "error": "Unsupported",

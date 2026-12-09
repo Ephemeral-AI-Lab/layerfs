@@ -25,7 +25,7 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
 
@@ -77,6 +77,18 @@ esac
     script
 }
 
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
+
 #[test]
 fn a_start_that_cannot_stop_the_old_worker_mints_no_incarnation() {
     let root = scratch("unconfirmed-stop");
@@ -100,7 +112,7 @@ fn a_start_that_cannot_stop_the_old_worker_mints_no_incarnation() {
         .write(&home_dir)
         .unwrap();
 
-    let refusal = layerfs_machine::running(&home_dir, "docker", RELATED).unwrap_err();
+    let refusal = start(&home_dir, "docker").unwrap_err();
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
     assert!(
         refusal.message.contains("did not stop"),

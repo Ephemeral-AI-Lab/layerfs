@@ -27,7 +27,7 @@ const MACHINE_RELATED: Related = Related {
     sandboxes_on: inventory::sandboxes_on,
     hosted_on: inventory::hosted_on,
     can_remove: inventory::can_remove_machine,
-    can_stop: inventory::can_stop_machine,
+    close_on: crate::lifecycle::machine_stop::close_on,
     can_change: inventory::can_change_machine,
 };
 
@@ -56,54 +56,6 @@ impl MachineUsers for Machine {
         phases: layerfs_machine::Phases<'_, '_>,
     ) -> layerfs_home::reply::outcome::Outcome {
         crate::lifecycle::machine_stop::force_stop(home, name, phases)
-    }
-
-    #[cfg(feature = "machine")]
-    fn settle_stop_unknown(&self, home: &Path, machine: &str) -> Result<()> {
-        crate::lifecycle::machine_stop::settle_unknown(home, machine)
-    }
-
-    #[cfg(feature = "machine")]
-    fn mounted(
-        &self,
-        home: &Path,
-        machine: &str,
-        guest: layerfs_machine::GuestScript<'_>,
-    ) -> Result<Vec<String>> {
-        crate::lifecycle::carry::mounted(home, machine, guest)
-    }
-
-    #[cfg(feature = "machine")]
-    fn carry(
-        &self,
-        home: &Path,
-        machine: &str,
-        guest: layerfs_machine::GuestScript<'_>,
-    ) -> Result<Vec<String>> {
-        crate::lifecycle::carry::carry(home, machine, guest)
-    }
-
-    #[cfg(feature = "machine")]
-    fn release(
-        &self,
-        home: &Path,
-        machine: &str,
-        names: &[String],
-        guest: layerfs_machine::GuestScript<'_>,
-    ) -> Result<()> {
-        crate::lifecycle::carry::release(home, machine, names, guest)
-    }
-
-    #[cfg(feature = "machine")]
-    fn revive(
-        &self,
-        home: &Path,
-        machine: &str,
-        carried: &[String],
-        guest: layerfs_machine::GuestScript<'_>,
-        events: &mut layerfs_home::reply::events::Events<'_>,
-    ) -> Vec<(String, layerfs_machine::Revived)> {
-        crate::lifecycle::carry::revive(home, machine, carried, guest, events)
     }
 }
 
@@ -219,15 +171,16 @@ fn forget(home: &Path, name: &str) -> Result<()> {
     }
 }
 
-/// What holds host machine `name` once it is stopped: its Sandboxes not
-/// stopped, and each Store on it that a process holds. This process's own
+/// What holds host machine `name` once it is stopped: the Sandboxes still
+/// on it (the stop closed the others first), and each Store on it that a
+/// process holds. This process's own
 /// idle copies close first, as a move's settle does (Store I/O, so before
 /// any record lock); a Store that cannot be closed or read is a holder
 /// naming why.
 fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
     let mut blocking = Vec::new();
     for sandbox in inventory::sandboxes(home)? {
-        if sandbox.machine() == name && !sandbox.machine_stopped() {
+        if sandbox.machine() == name {
             blocking.push(format!("Sandbox {}", sandbox.name()));
         }
     }

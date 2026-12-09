@@ -142,13 +142,9 @@ pub enum Call {
     /// `place` is the machine name and Sandbox generation the caller's home
     /// record minted: a worker writes them into its own record, so the
     /// mounts it places carry them (a mount there reads no home record).
-    /// `revive` starts again, in its run folder, a Sandbox the machine's
-    /// previous worker ran (`machine start` over a worker of another build,
-    /// `lifecycle::revive`); a frame carries it only when true.
     Create {
         platform: Option<String>,
         place: Option<(String, String)>,
-        revive: bool,
     },
     /// `sandbox.close(force)`; `held` names Workspaces the caller records
     /// (a Sandbox it reaches directly, #535 G4).
@@ -167,13 +163,16 @@ pub enum Call {
     /// only when true); `workspaces` is the K a daemon this mount starts
     /// holds at most (its Sandbox's or its machine's, D9); `target` is a
     /// host mount's `--path`, an existing empty folder the daemon mounts
-    /// at (host mode).
+    /// at (host mode); `force` ends a daemon that gave no answer in time
+    /// (one-root §3.4a) or a host daemon of another build that serves
+    /// Workspaces, closing them (§3.4; a frame carries it only when true).
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
         workspaces: Option<u32>,
         target: Option<String>,
+        force: bool,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller

@@ -12,7 +12,8 @@
 //! test binary run again), so this process opens it only through its
 //! forwarded record. It does not prove an `ssh -L` carries the port, nor
 //! a guest runtime (exec stays on the worker; `standalone/sandbox_direct.rs`).
-//! Needs the macOS daemon at LAYERFS_DAEMON; without it, NOT_RUN.
+//! Needs the macOS daemon of the build folder LAYERFS_BUILD names; without
+//! it, NOT_RUN.
 #![cfg(all(target_os = "macos", feature = "machine"))]
 use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_api::worker::{read_frame, write_frame};
@@ -133,8 +134,8 @@ fn tempdir(tag: &str) -> PathBuf {
 
 #[test]
 fn a_forwarded_sandbox_s_workspace_calls_dial_its_daemon_from_here() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         return;
     };
     let home = tempdir("home");
@@ -159,17 +160,6 @@ fn a_forwarded_sandbox_s_workspace_calls_dial_its_daemon_from_here() {
             ("from", t("main")),
         ],
     );
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     in_helper(&home, "create");
     // mounted on this host: the Store's daemon starts
     let mounted = ok(

@@ -1,14 +1,16 @@
-//! `machine.stop` (#535 P1): stops the worker and, where there is one,
-//! the VM; its disks stay. Built-in `native` answers at once. A call that
+//! `machine.stop` (#535 P1): closes every Sandbox on the machine, then
+//! stops the worker and, where there is one, the VM; its disks and Stores
+//! stay (one root, one build, 2026-12-09: never refused because Sandboxes
+//! or Workspaces are there). Built-in `native` answers at once. A call that
 //! had nothing to do answers `unchanged: true` and records nothing (call
 //! surface 2.0); one that works records its `op` and reports its phases.
 use super::boot::start_lock;
 use super::progress::Phases;
-use super::start::done;
+use super::start::{done, with_closed};
 use crate::platform::{self as adapters, Code, Platform};
 use crate::record::adapter_spec::{self as record, machine_of, refusal};
 use crate::record::machine::{MachineRecord, STOP};
-use crate::Related;
+use crate::{Closed, Reach, Related};
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home;
 use layerfs_home::names::MachineName;
@@ -52,28 +54,47 @@ fn stopped(home: &Path, machine: &MachineRecord, events: &mut Events<'_>) -> Res
     ))
 }
 
-/// `machine.stop(machine)`: refused `InUse` while Sandboxes are on it,
-/// naming each; else its worker and VM stop under its `start.lock`, so no
-/// `machine.start` runs meanwhile, and `worker.json` goes. Its disks and
-/// Stores stay. A machine that is stopped already answers `unchanged:
-/// true`. A lost reply keeps the `op`, uncertain (unowned), and the next
-/// machine write settles it into `last_op` (`machine get <m> --with live`
-/// preserves `op`).
+/// `machine.stop(machine)`: under its `start.lock`, so no `machine.start`
+/// runs meanwhile, every Sandbox on it is closed (through its worker when
+/// that answers and is this build's, [`Reach::Worker`]), then its worker
+/// and VM stop and `worker.json` goes; the Sandboxes its worker did not
+/// close then go by their records ([`Reach::Ended`]). Answers `closed`.
+/// Its disks and Stores stay. A machine that is stopped already answers
+/// `unchanged: true`, or, when Sandboxes are still recorded on it, closes
+/// them by their records. A lost reply keeps the `op`, uncertain
+/// (unowned), and the next machine write settles it into `last_op`
+/// (`machine get <m> --with live` preserves `op`).
 pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Events<'_>) -> Outcome {
     let home = home.to_path_buf();
     super::settle::touch_with(&home, name.as_str(), Some((events, "check")))?;
     let machine = machine_of(&home, name)?;
-    if machine.platform()? == Platform::Host || stopped(&home, &machine, events)? {
+    if machine.platform()? == Platform::Host {
         return Ok(done(name, None));
+    }
+    if stopped(&home, &machine, events)? {
+        if (related.sandboxes_on)(&home, name)?.is_empty() {
+            return Ok(done(name, None));
+        }
+        // its provider says it is stopped: what is recorded on it ended
+        let _start = start_lock(&home, name)?;
+        let closed = (related.close_on)(&home, name, Reach::Ended, events)?;
+        let done = with_closed(done(name, Some("stopped")), &closed);
+        return Ok(with_stopped(done, false, &[]));
     }
     let mut phases = Phases::new(events, &STOP_PHASES);
     let _start = start_lock(&home, name)?;
     super::settle::touch_with(&home, name.as_str(), Some((phases.events(), "check")))?;
     phases.begin("check");
+    // a worker that answers and is this build's closes each Sandbox
+    // itself, before the stop records its `op` (a Sandbox call is refused
+    // while a machine call holds the machine)
+    let mut closed = match super::boot::this_builds(&home, name)? {
+        true => (related.close_on)(&home, name, Reach::Worker, phases.events())?,
+        false => Closed::default(),
+    };
     let (spec, mut op) = {
         let _lock = home::take(&home)?;
         let machine = machine_of(&home, name)?;
-        (related.can_stop)(&home, name)?;
         let spec = record::spec(&home, &machine)
             .map_err(|r| related.nameless_fix(&home, name.as_str(), r))?;
         let op = Op::begin(STOP, "check", SdkValue::Null)?;
@@ -89,7 +110,7 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
     }
     op = super::boot::enter(&home, name.as_str(), op, "stop", &mut phases)?;
     let stopped = phases.run_alive("stop", || adapters::stop(&spec));
-    let _lock = home::take(&home)?;
+    let lock = home::take(&home)?;
     match stopped {
         Ok(Ok(())) => {
             match std::fs::remove_file(paths::worker_record(&home, name)) {
@@ -101,13 +122,15 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
                 let record = record.with("state", SdkValue::text("stopped"));
                 record.mended().without_op()
             })?;
+            drop(lock);
+            // what its worker did not close ended with it
+            let ended = (related.close_on)(&home, name, Reach::Ended, phases.events())?;
+            closed.closed.extend(ended.closed);
+            closed.closed.sort();
+            closed.left.extend(ended.left);
             phases.end();
-            let done = done(name, Some("stopped"));
-            Ok(layerfs_home::disk::with_field(
-                done,
-                "forced",
-                SdkValue::Bool(false),
-            ))
+            let done = with_closed(done(name, Some("stopped")), &closed);
+            Ok(with_stopped(done, false, &[]))
         }
         // a lost reply: whether it stopped is not known
         Ok(Err(error)) if error.code == Code::Unknown => {
@@ -133,30 +156,24 @@ pub fn stop(home: &Path, name: &MachineName, related: Related, events: &mut Even
     }
 }
 
-/// A forced stop's answer, with what it stopped beside the machine:
-/// `forced`, `stopped_sandboxes` and `unknown_workspaces` (the Workspaces
-/// whose uncommitted changes are then not known), each with its count. A
-/// plain stop stops nothing beside the machine and answers none of them.
-pub fn with_stopped(
-    answer: SdkValue,
-    forced: bool,
-    sandboxes: &[String],
-    workspaces: &[String],
-) -> SdkValue {
-    // each list keeps its first 20, its count only when it was cut
-    let list = |items: &[String]| {
-        layerfs_home::reply::values::shown(items.iter().map(SdkValue::text).collect(), 0, false)
-    };
-    let (sandboxes, workspaces) = (list(sandboxes), list(workspaces));
+/// A stop's answer with `forced`, and for a forced stop `unknown_workspaces`
+/// (the Workspaces whose uncommitted changes are then not known) with its
+/// count when it was cut. What it closed is [`with_closed`]'s.
+pub fn with_stopped(answer: SdkValue, forced: bool, workspaces: &[String]) -> SdkValue {
+    // the list keeps its first 20, its count only when it was cut
+    let shown = layerfs_home::reply::values::shown(
+        workspaces.iter().map(SdkValue::text).collect(),
+        0,
+        false,
+    );
     let mut answer = answer;
-    for (key, value) in [
-        ("stopped_sandboxes", sandboxes.0),
-        ("stopped_sandboxes_count", sandboxes.1),
-        ("unknown_workspaces", workspaces.0),
-        ("unknown_workspaces_count", workspaces.1),
-        ("forced", SdkValue::Bool(forced)),
-    ] {
-        answer = layerfs_home::disk::with_field(answer, key, value);
+    if forced {
+        for (key, value) in [
+            ("unknown_workspaces", shown.0),
+            ("unknown_workspaces_count", shown.1),
+        ] {
+            answer = layerfs_home::disk::with_field(answer, key, value);
+        }
     }
-    answer
+    layerfs_home::disk::with_field(answer, "forced", SdkValue::Bool(forced))
 }

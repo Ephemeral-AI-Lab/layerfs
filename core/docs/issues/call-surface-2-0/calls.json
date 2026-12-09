@@ -203,6 +203,7 @@
    "worker.retained",
    "sandbox.runtime",
    "sandbox.network",
+   "daemon.ended",
    "daemon.answer",
    "daemon.phase",
    "daemon.store_session",
@@ -3600,7 +3601,7 @@
       "workspace.mount"
      ],
      "help": "mount a project's Branch in a Sandbox, or on this host",
-     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
+     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback] [--force]",
      "positionals": [
       {
        "name": "project",
@@ -3636,6 +3637,11 @@
        "name": "writeback",
        "kind": "Bool",
        "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
+      },
+      {
+       "name": "force",
+       "kind": "Bool",
+       "help": "end the project's Store's daemon in that Sandbox and close its Workspaces (records removed, overlays discarded, uncommitted changes lost), then start another, when it is busy (it gave no answer in time, or closed the connection before a Hello answered) or, with --host, runs another build and serves Workspaces. Without it such a mount is refused Busy naming them; a gone daemon, and a host daemon of another build that serves none, are replaced without it"
       }
      ],
      "stdin": null,
@@ -3695,7 +3701,19 @@
       },
       {
        "error": "InvalidInput",
-       "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or not an empty directory the caller owns",
+       "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or a --path that is not an empty directory the caller owns",
+       "adds": [
+        "fix"
+       ]
+      },
+      {
+       "error": "Busy",
+       "when": "--host, and this host's daemon of the project's Store runs another build and serves Workspaces (named in the message and next.workspaces); --force closes them",
+       "adds": []
+      },
+      {
+       "error": "Busy",
+       "when": "the project's Store's daemon in that Sandbox is busy: it gave no answer in time, or closed the connection before a Hello answered (never taken as gone; it and its Workspaces are named in the message and next.workspaces); retry, or --force closes them",
        "adds": [
         "fix"
        ]
@@ -6127,7 +6145,7 @@
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}]}"
+       "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}]}"
       ],
       "long": "{\"items\":[{\"machine\":\"dev\",\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"os_image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"sim-website\"],\"stores_count\":null,\"sandboxes\":[],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}]}"
      },
@@ -6229,8 +6247,8 @@
        "{\"platform\":\"lima\",\"state\":\"ready\"}",
        "starting: {\"platform\":\"lima\",\"state\":\"busy\",\"op\":{\"name\":\"start\",\"phase\":\"boot\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
        "stopped: {\"platform\":\"docker\",\"state\":\"stopped\"}",
-       "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}",
-       "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}",
+       "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
+       "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
        "lost reply on a create: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine remove dev\"}",
        "--with live, Docker not running: {\"platform\":\"docker\",\"state\":\"broken\",\"reason\":\"engine_down\",\"fix\":\"open -a Docker\"}",
        "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
@@ -6892,22 +6910,27 @@
       "always": [],
       "sometimes": [
        "ok",
-       "unchanged"
+       "unchanged",
+       "closed",
+       "left"
       ]
      },
      "long": [
       "ok",
       "unchanged",
       "outcome",
-      "machine"
+      "machine",
+      "closed",
+      "left"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "already running: {\"unchanged\":true}"
+       "already running: {\"unchanged\":true}",
+       "its worker replaced: {\"closed\":[\"tests\"]}"
       ],
-      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\"}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\",\"closed\":[],\"left\":null}"
      },
      "dropped": [
       {
@@ -6950,8 +6973,8 @@
       "sometimes": [
        "ok",
        "unchanged",
-       "stopped_sandboxes",
-       "stopped_sandboxes_count",
+       "closed",
+       "left",
        "unknown_workspaces",
        "unknown_workspaces_count",
        "unrecorded_writes",
@@ -6963,8 +6986,8 @@
      "long": [
       "ok",
       "unchanged",
-      "stopped_sandboxes",
-      "stopped_sandboxes_count",
+      "closed",
+      "left",
       "unknown_workspaces",
       "unknown_workspaces_count",
       "unrecorded_writes",
@@ -6980,9 +7003,9 @@
       "short": [
        "{\"ok\":true}",
        "already stopped: {\"unchanged\":true}",
-       "--force with a Sandbox on it: {\"stopped_sandboxes\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
+       "--force with a Sandbox on it: {\"closed\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
       ],
-      "long": "{\"ok\":true,\"unchanged\":false,\"stopped_sandboxes\":null,\"stopped_sandboxes_count\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"closed\":[],\"left\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
      },
      "dropped": [
       {
@@ -7131,8 +7154,8 @@
      "today": [
       "machine.update"
      ],
-     "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
-     "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P] [--workspaces K]",
+     "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution",
+     "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--workspaces K]",
      "positionals": [
       {
        "name": "machine",
@@ -7166,11 +7189,6 @@
        "help": "a Windows host's WSL distribution"
       },
       {
-       "name": "daemon",
-       "kind": "Text",
-       "help": "the absolute path of the daemon a built-in machine's Sandboxes run"
-      },
-      {
        "name": "workspaces",
        "kind": "Int",
        "help": "the Workspaces each daemon of a Sandbox on it holds at most, 1 to 256, for a Sandbox whose create names none"
@@ -7199,7 +7217,6 @@
       "image",
       "docker",
       "wsl",
-      "daemon",
       "workspaces"
      ],
      "item": null,
@@ -7207,13 +7224,18 @@
       "short": [
        "{\"ok\":true}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"workspaces\":null}"
+      "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"workspaces\":null}"
      },
      "dropped": [
       {
        "today": "<name>",
        "now": "<machine>",
        "why": "an existing thing is named by its own word, never `name`"
+      },
+      {
+       "today": "--daemon",
+       "now": "(dropped)",
+       "why": "one root, one build: a machine runs the daemon of the build its CLI sits in, so no record names one"
       }
      ],
      "new_work": null
@@ -8150,11 +8172,8 @@
       },
       {
        "error": "Unavailable",
-       "when": "the machine's worker is of another build",
-       "adds": [
-        "fix"
-       ],
-       "fix": "layerfs machine stop M && layerfs machine start M (--force on the stop when Sandboxes are on it)",
+       "when": "the machine's worker is of another build: the message names `layerfs machine start M` with the CLI meant (it closes the Sandboxes on M); no runnable fix (review F5)",
+       "adds": [],
        "state": "blocked, reason outdated"
       },
       {
@@ -8263,7 +8282,7 @@
        "adds": [
         "fix"
        ],
-       "fix": "layerfs machine start M / layerfs machine stop M && layerfs machine start M"
+       "fix": "layerfs machine start M"
       },
       {
        "error": "Unsupported",

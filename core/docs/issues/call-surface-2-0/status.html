@@ -12,8 +12,7 @@ $ layerfs machine get dev            # while starting
 $ layerfs machine get docker         # stopped on purpose
 {…,"state":"stopped"}
 $ layerfs machine get demo-build     # worker from another build
-{…,"state":"broken","reason":"outdated",
- "fix":"<!--OUTDATED_FIX-->"}
+{…,"state":"broken","reason":"outdated"}
 $ layerfs machine get lab --with live   # the probe got no answer
 {…,"state":"unknown","observed_at":"2026-11-18T09:02:11Z"}</pre></div>
         <div><span class="mock-cap">What lives on a stopped machine</span>

@@ -1,22 +1,40 @@
-//! A recorded worker that does not answer is never started over while its
-//! machine runs: a start would end that worker and every Sandbox on it.
-//! The machine is recorded `broken` `not_answering` and the start refused
-//! `Unavailable`, naming a stop and a start and how many Sandboxes are on
-//! it; the provider is asked of the VM alone and no `limactl start` runs.
-//! A machine its provider reports stopped is still started. A stand-in
-//! `limactl` logs every command; no VM is used. One test, because it sets
-//! the process's environment.
+//! A recorded worker that does not answer is never started over by a call
+//! that only needs it while its machine runs: the machine is recorded
+//! `broken` `not_answering` and the call refused `Unavailable`, naming
+//! `machine start` and how many Sandboxes are on it; the provider is asked
+//! of the VM alone and no `limactl start` runs. A machine its provider
+//! reports stopped is refused the same way, the fix `machine start`
+//! (one-root §3.3: no call but that one starts a machine). `machine
+//! start` itself replaces the
+//! silent worker like any other (one root, one build, 2026-12-09): it stops
+//! it, closes the Sandboxes on the machine by their records, and starts the
+//! machine. A stand-in `limactl` logs every command; no VM is used. One
+//! test, because it sets the process's environment.
 #![cfg(all(feature = "machine", target_os = "macos"))]
 use layerfs_home::disk::{self, paths, write_record};
+use layerfs_home::names::MachineName;
+use layerfs_home::reply::events::Events;
 use layerfs_home::reply::state::Reason;
 use layerfs_machine::{
-    ensure_built_ins, record::machine::MachineRecord, running, vm_name, Related,
+    ensure_built_ins, record::machine::MachineRecord, running, vm_name, Closed, Reach, Related,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Mutex;
+
+/// Each close the start asked for.
+static CLOSES: Mutex<Vec<Reach>> = Mutex::new(Vec::new());
+
+fn close(_: &Path, _: &str, reach: Reach, _: &mut Events<'_>) -> Result<Closed, SdkRefusal> {
+    CLOSES.lock().unwrap().push(reach);
+    Ok(Closed {
+        closed: vec!["sb".to_owned()],
+        left: Vec::new(),
+    })
+}
 
 fn none(_: &Path, _: &str) -> Result<Vec<String>, SdkRefusal> {
     Ok(Vec::new())
@@ -35,12 +53,12 @@ const RELATED: Related = Related {
     sandboxes_on: one_sandbox,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: close,
     can_change: free,
 };
 
 #[test]
-fn a_silent_worker_on_a_running_machine_is_refused_not_replaced() {
+fn a_silent_worker_is_refused_to_a_call_and_replaced_by_a_start() {
     let root = std::env::temp_dir().join(format!("lfs-silent-start-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("bin")).unwrap();
@@ -52,6 +70,7 @@ echo "$*" >> '{root}/calls'
 case "$1" in
   --version) echo 'limactl version 0.0-stand-in' ;;
   list) printf '%s\t{root}/vm\n' "$(cat '{root}/state')" ;;
+  stop) echo Stopped > '{root}/state' ;;
   start) echo 'stand-in start' >&2; exit 1 ;;
 esac
 "#,
@@ -111,13 +130,11 @@ esac
     fs::write(root.join("state"), "Running").unwrap();
     let refused = running(&h, "dev", RELATED).unwrap_err();
     assert_eq!(refused.code, "Unavailable", "{refused:?}");
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs machine stop dev --force && layerfs machine start dev"),
-        "{refused:?}"
-    );
+    // no runnable fix (review F5): the message names the start
+    assert_eq!(refused.detail.get_text("fix"), None, "{refused:?}");
     assert!(
         refused.message.contains("1 Sandbox is on it")
+            && refused.message.contains("closes every Sandbox on it")
             && refused.message.contains("layerfs machine doctor dev"),
         "{}",
         refused.message
@@ -133,17 +150,46 @@ esac
     );
     assert!(
         paths::worker_record(&h, "dev").is_file(),
-        "the worker's endpoint stays for an explicit stop"
+        "the worker's endpoint stays for an explicit start"
     );
+    assert!(CLOSES.lock().unwrap().is_empty(), "a call closed nothing");
 
-    // stopped: started as before (the stand-in start then fails)
-    fs::write(root.join("state"), "Stopped").unwrap();
-    let failed = running(&h, "dev", RELATED).unwrap_err();
+    // `machine start` replaces it: the old worker stopped, the Sandboxes
+    // closed by their records, then the machine started (the stand-in
+    // start then fails)
+    let mut sink = |_| {};
+    let dev = MachineName::parse("dev").unwrap();
+    let failed = layerfs_machine::start(&h, &dev, RELATED, &mut Events::new(&mut sink));
+    let failed = failed.unwrap_err();
     assert_eq!(failed.code, "Failed", "{failed:?}");
+    assert_eq!(*CLOSES.lock().unwrap(), [Reach::Ended]);
     let seen = calls();
     assert!(
+        seen.lines().any(|line| line.starts_with("stop")),
+        "the silent worker was not stopped: {seen}"
+    );
+    assert!(
         seen.lines().any(|line| line.starts_with("start")),
-        "a stopped machine was not started: {seen}"
+        "the machine was not started: {seen}"
+    );
+
+    // stopped: a call is refused, the fix `machine start`; nothing starts
+    fs::write(root.join("state"), "Stopped").unwrap();
+    let before = calls();
+    let stopped = running(&h, "dev", RELATED).unwrap_err();
+    assert_eq!(stopped.code, "Unavailable", "{stopped:?}");
+    assert_eq!(
+        stopped.detail.get_text("fix"),
+        Some("layerfs machine start dev"),
+        "{stopped:?}"
+    );
+    assert!(stopped.message.contains("is not running"), "{stopped:?}");
+    let after = calls();
+    assert!(
+        !after[before.len()..]
+            .lines()
+            .any(|line| line.starts_with("start")),
+        "a call started the machine: {after}"
     );
 
     std::env::set_var("PATH", path);

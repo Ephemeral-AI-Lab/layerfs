@@ -41,11 +41,9 @@ pub use lifecycle::remove::remove;
 #[cfg(feature = "machine")]
 pub use lifecycle::settle::touch as settle_dead;
 #[cfg(feature = "machine")]
-pub use lifecycle::start::{done, start, start_with};
+pub use lifecycle::start::{done, start, with_closed};
 #[cfg(feature = "machine")]
 pub use lifecycle::stop::{stop, with_stopped, STOP_PHASES};
-#[cfg(feature = "machine")]
-pub use lifecycle::upgrade::{carried, CARRY};
 #[cfg(feature = "machine")]
 pub use platform::available::platforms;
 #[cfg(feature = "machine")]
@@ -58,7 +56,10 @@ pub use record::built_ins::ensure_built_ins;
 pub use route::runs_here::{in_process, none_in_process, provided, runs_here};
 #[cfg(feature = "machine")]
 pub use setup::bundle::bundle;
-pub use setup::bundle::{bundle_dir, bundle_place, host_daemon, own_daemons, IMAGE_ARCHIVE};
+pub use setup::bundle::{
+    bundle_beside, bundle_dir, bundle_place, daemon_beside, host_daemon, host_daemon_place,
+    IMAGE_ARCHIVE,
+};
 
 #[cfg(feature = "machine")]
 pub use setup::default_image::docker_default;
@@ -68,9 +69,7 @@ pub use status::get::get;
 pub use status::list::list;
 #[cfg(feature = "machine")]
 pub use update::{update, MachineUpdate};
-#[cfg(feature = "machine")]
-pub use users::{GuestScript, Revived};
-pub use users::{MachineUsers, Related};
+pub use users::{Closed, MachineUsers, Reach, Related};
 
 /// The machine lifecycle lock, shared by the spanning forced-stop call.
 #[cfg(feature = "machine")]

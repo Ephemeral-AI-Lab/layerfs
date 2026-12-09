@@ -144,7 +144,8 @@ def launch(args):
         "LAYERFS_DOCKER": "/var/run/docker.sock",
         "LAYERFS_IMAGE": resources["images"]["sandbox"],
         "LAYERFS_VOLUME": state["store_volume"],
-        "LAYERFS_DAEMON": str(bundle / "layerfs-daemon"),
+        # the host daemon (Linux): the one in the bundle folder the test hook names
+        "LAYERFS_BUNDLE": str(bundle),
         "LAYERFS_NATIVE": str(bundle / "layerfs.node"),
         "LAYERFS_CONTAINER_PREFIX": prefix,
         "LAYERFS_TRACE": "/receipts/trace.jsonl",

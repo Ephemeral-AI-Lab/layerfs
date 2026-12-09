@@ -198,7 +198,7 @@ fn a_gone_owner_s_unknown_outcome_reads_broken_until_settled_or_removed() {
     let got = call(&home, "machine.get", &[("machine", t("dev"))]).unwrap();
     assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
     assert_eq!(got.get_text("reason"), Some("failed"), "{got:?}");
-    assert_eq!(got.get_text("fix"), Some("layerfs machine start dev"));
+    assert_eq!(got.get_text("fix"), None, "no runnable fix (review F5)");
     assert_eq!(
         got.get_text("message"),
         Some("its create stopped before finishing; layerfs machine start dev settles it"),

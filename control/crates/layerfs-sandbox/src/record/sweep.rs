@@ -21,20 +21,19 @@
 //! empty private root: its run folder is gone and it is not a mount point;
 //! `rmdir` only. Anything that cannot be proven free is kept.
 //!
-//! A worker starting to serve ([`worker_start`]) first removes each Sandbox
-//! record folder of its root whose recorded daemon is known gone (its pid,
-//! start time and boot name no live process: the machine stopped since, or
-//! the daemon ended), under that folder's guard: the home may have removed
-//! its own record while the machine was stopped (`sandbox remove --force`),
-//! and nothing else would reach this one. Its run folder is then no
-//! record's, and goes by the rules above. A record with no daemon, or one
-//! whose daemon may live or cannot be told, is kept, and so is a folder
-//! with no record: a `machine start` that replaces a worker of another
-//! build moves the record of each Sandbox it carries aside ([`CARRIED`]),
-//! so every build's start keeps that folder, and its run folder with it (its
-//! `owner` marker names a Sandbox folder with no record, as a create's
-//! does). Builds before that `machine start` (main 335e36b455 and earlier)
-//! read it the same way: this sweep is theirs, unchanged.
+//! A worker starting to serve ([`worker_start`]) first closes every
+//! Sandbox of its machine's previous worker (one root, one build,
+//! 2026-12-09): a new worker process means the old one's runtimes are gone
+//! or orphaned, and the `machine start` that started it removed the home's
+//! records of them. For each Sandbox folder of its root whose record reads,
+//! under that folder's guard: each process its records name that still
+//! runs (each Store's daemon, then the environment; each matched by its
+//! pid, start time and boot) is killed, then its run folder (the one its
+//! record names, when that folder's `owner` marker names this one) and its
+//! record folder go. What it cannot tell is a Sandbox's (a folder with no
+//! record, or one whose record cannot be read) it keeps, never deletes,
+//! and logs (`kept`); unknown folders in the run root are kept by the rules
+//! above.
 //!
 //! A sweep is one attempt inside [`BOUNDS`] (20,000 directory entries or
 //! 2 s, the bounded walk the leftover listing used), and it never fails the
@@ -71,38 +70,6 @@ pub const OWNER_QUIET: Duration = Duration::from_secs(60);
 
 /// A run folder's marker naming the record folder that owns it.
 const OWNER: &str = "owner";
-
-/// Where a worker's Sandbox folder keeps its record while a `machine
-/// start` carries the Sandbox to the machine's next worker
-/// (`sandbox/<name>/carried`, the `record.json` it was, renamed): with no
-/// record the folder and its run folder are kept by every build's worker
-/// start ([`worker_start`], [`run_root`]), and the Sandbox's start again
-/// there (`lifecycle::revive`), or its remove, renames it back first.
-pub const CARRIED: &str = "carried";
-
-/// Puts back the record a `machine start` moved aside ([`CARRIED`]) in
-/// worker Sandbox folder `directory`, when the folder has none: `true`
-/// when it did. Under the folder's guard, which the caller holds.
-pub fn put_back(directory: &Path) -> std::io::Result<bool> {
-    let record = directory.join("record.json");
-    let carried = directory.join(CARRIED);
-    let file = |path: &Path| match std::fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta.file_type().is_file())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    };
-    if file(&record)?.is_some() || file(&carried)? != Some(true) {
-        return Ok(false);
-    }
-    std::fs::rename(carried, record)?;
-    Ok(true)
-}
-
-/// Moves the record of worker Sandbox folder `directory` aside again
-/// ([`CARRIED`]), as [`put_back`] found it.
-pub fn set_aside(directory: &Path) -> std::io::Result<()> {
-    std::fs::rename(directory.join("record.json"), directory.join(CARRIED))
-}
 
 /// What one sweep is still allowed to do.
 pub struct Budget {
@@ -170,25 +137,37 @@ pub fn run_root(root: &Path) -> Swept {
     run_root_within(root, BOUNDS)
 }
 
-/// A worker's sweep of its root `root` when it starts serving: the Sandbox
-/// records whose daemon is gone, then [`run_root`] (see the module).
+/// A worker's sweep of its root `root` when it starts serving: every
+/// Sandbox of the previous worker closed, then [`run_root`] (see the
+/// module).
 pub fn worker_start(root: &Path) -> Swept {
     let mut swept = Swept::default();
+    let mut budget = Budget::new(BOUNDS);
     for name in paths::names(&root.join("sandbox")).unwrap_or_default() {
         let folder = paths::sandbox_dir(root, &name);
-        let ended = || match SandboxRecord::read(root, &name) {
-            Ok(Some(record)) => record.daemon().and_then(alive) == Some(false),
-            _ => false,
-        };
-        if !ended() {
-            continue;
-        }
-        // read again under its guard: a call that holds it may change it
         let Ok(_guard) = layerfs_store::data::project::record::discovery::guard(&folder) else {
+            layerfs_home::disk::log_kept(root, "record", &folder, "its guard was not taken");
             continue;
         };
-        if !ended() {
-            continue;
+        let record = match SandboxRecord::read(root, &name) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                let why = "it holds no Sandbox record";
+                layerfs_home::disk::log_kept(root, "record", &folder, why);
+                continue;
+            }
+            Err(error) => {
+                let why = format!("its record could not be read: {}", error.message);
+                layerfs_home::disk::log_kept(root, "record", &folder, &why);
+                continue;
+            }
+        };
+        end_processes(&folder, &record);
+        if let Some(run) = run_folder(root, &folder, &record) {
+            if let Ok(device) = std::fs::symlink_metadata(&run).map(|found| found.dev()) {
+                let outcome = remove_tree(&run, device, &mut budget);
+                swept.note(root, "run_folder", run, outcome);
+            }
         }
         let outcome = std::fs::remove_dir_all(&folder).map(|()| None);
         let outcome = outcome.map_err(|error| format!("{}: {error}", folder.display()));
@@ -383,6 +362,38 @@ fn daemonless(root: &Path, folder: &Path) -> bool {
         Ok(None) => true,
         Err(_) => false,
     }
+}
+
+/// Kills each process the records of Sandbox folder `folder` name that
+/// still runs: each Store's daemon, then the environment (`record`'s), each
+/// matched by its recorded pid, start time and boot, so a reused pid is
+/// never signalled. Best effort: what cannot be told is left alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn end_processes(folder: &Path, record: &SandboxRecord) {
+    let stores = crate::record::discovery::daemon_stores(folder).unwrap_or_default();
+    let daemons = (stores.iter())
+        .filter_map(|store| crate::record::discovery::daemon_record(folder, store).ok()?);
+    for daemon in daemons.chain(record.daemon().cloned()) {
+        if let Ok(process) = crate::record::reopen::recorded_process(&daemon) {
+            let _ = process.signal(nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+/// Elsewhere nothing can be told.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn end_processes(_folder: &Path, _record: &SandboxRecord) {}
+
+/// The run folder Sandbox `record` (its folder `folder`) names, in side
+/// root `root`'s run root, when that folder's `owner` marker names
+/// `folder`: only then is it this Sandbox's.
+fn run_folder(root: &Path, folder: &Path, record: &SandboxRecord) -> Option<PathBuf> {
+    let directory = record.daemon()?.directory()?;
+    let run = paths::run_root(root).join(Path::new(directory).file_name()?);
+    let found = std::fs::symlink_metadata(&run).ok()?;
+    let canonical = |path: &Path| std::fs::canonicalize(path).ok();
+    let mine = owner(&run).and_then(|owner| canonical(&owner)) == canonical(folder);
+    (found.is_dir() && mine && canonical(folder).is_some()).then_some(run)
 }
 
 /// Whether the daemon a record names lives; `None` when it cannot be told.

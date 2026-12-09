@@ -137,7 +137,7 @@ fn a_worker_just_started_of_another_build_names_its_stale_bundle() {
         "protocol none",
         "/cache/layerfs/bundle/2.0.0/linux-aarch64 was sealed before this build",
         "tools/linux_bundle.py",
-        "then `layerfs machine start lima1`, which keeps its Sandboxes",
+        "then `layerfs machine start lima1` with the CLI you mean to use replaces the worker and closes lima1's Sandboxes",
     ] {
         assert!(
             refusal.message.contains(said),
@@ -154,6 +154,48 @@ fn a_worker_just_started_of_another_build_names_its_stale_bundle() {
         bundle: Some(DEPLOYED.to_owned()),
     };
     assert!(current.stale_bundle("lima1", &dir, "127.0.0.1:7").is_none());
+}
+
+/// A call other than `machine start` that reaches a worker of another
+/// build (one root, one build, 2026-12-09) is refused `Unavailable`
+/// naming the build it runs (its bundle hash's first 12 characters, or its
+/// protocol) and the start that replaces it, with no runnable fix (review F5).
+#[test]
+fn a_call_to_a_worker_of_another_build_names_its_build_and_the_start() {
+    deployed_bundle();
+    let old = Hello {
+        protocol: Some(PROTOCOL),
+        bundle: Some("0123456789abcdef0123".to_owned()),
+    };
+    let mismatch = old.mismatch("127.0.0.1:7").unwrap();
+    let refusal = route::other_build("lima1", mismatch);
+    assert_eq!(refusal.code, "Unavailable");
+    assert_eq!(
+        refusal.message,
+        "lima1 runs build 0123456789ab; `layerfs machine start lima1` with the CLI you mean \
+         to use replaces the worker and closes lima1's Sandboxes"
+    );
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        None,
+        "no runnable fix (review F5)"
+    );
+    assert!(route::is_mismatch(&refusal), "{refusal:?}");
+    let first = Hello {
+        protocol: None,
+        bundle: None,
+    };
+    let refusal = route::other_build("lima1", first.mismatch("127.0.0.1:7").unwrap());
+    assert!(
+        refusal
+            .message
+            .starts_with("lima1 runs build protocol none; "),
+        "{}",
+        refusal.message
+    );
+    // any other refusal is left as it is
+    let other = layerfs_home::reply::outcome::refused("Unavailable", "down");
+    assert_eq!(route::other_build("lima1", other).message, "down");
 }
 
 #[test]

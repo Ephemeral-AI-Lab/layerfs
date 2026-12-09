@@ -28,9 +28,21 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
+
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
 
 #[test]
 fn incompatible_start_retains_custody_and_second_start_never_replays_provider_work() {
@@ -123,7 +135,7 @@ esac
         .with("image", SdkValue::text("test-base"))
         .write(&h)
         .unwrap();
-    let first = running(&h, "docker", RELATED).unwrap_err();
+    let first = start(&h, "docker").unwrap_err();
     assert_eq!(first.code, "Unavailable");
     // the worker it started is of another build: its bundle is stale, and
     // no command alone fixes that, so the message names the rebuild first
@@ -134,12 +146,7 @@ esac
         first.message
     );
     let record = MachineRecord::of(&h, "docker").unwrap();
-    assert_eq!(
-        record.reason(),
-        None,
-        "a build older than outdated_by reads no verdict"
-    );
-    assert_eq!(record.current_reason(), Some(Reason::Outdated));
+    assert_eq!(record.reason(), Some(Reason::Outdated));
     assert!(record.op().is_none(), "the start's op is dropped");
     assert!(
         matches!(
@@ -158,9 +165,17 @@ esac
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     let second = running(&h, "docker", RELATED).unwrap_err();
     assert_eq!(second.code, "Unavailable");
-    assert_eq!(
-        second.detail.get_text("fix"),
-        Some("layerfs machine start docker")
+    // no runnable fix (review F5): the message names the start
+    assert_eq!(second.detail.get_text("fix"), None);
+    // a call other than `machine start` that reaches a worker of another
+    // build names the build it runs and the start that replaces it
+    assert!(
+        second.message.starts_with("docker runs build ")
+            && second.message.ends_with(
+                "; `layerfs machine start docker` with the CLI you mean to use replaces the worker and closes docker's Sandboxes"
+            ),
+        "{}",
+        second.message
     );
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),

@@ -5,11 +5,12 @@
 //! machine implies) and sends that to the side that runs the call, which
 //! resolves everything that depends on where it runs, once ([`resolve`]):
 //! its daemon and where its image archive is.
-//! This process resolves from the home's records and the sealed bundle in
-//! the user cache (O16); a machine's worker from its own bundle folder (a
-//! guest never reads the home, H §7.7).
+//! This process resolves from the home's records and the build its CLI
+//! sits in (the host daemon and the sealed bundle beside it, O16); a
+//! machine's worker from its own bundle folder (a guest never reads the
+//! home, H §7.7).
 use crate::route::machine::Deploy;
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
+use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_machine::{bundle_dir, IMAGE_ARCHIVE};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -98,70 +99,47 @@ pub fn resolve(side: &Side<'_>, choice: &Choice) -> Result<Deploy> {
     Ok(settings)
 }
 
-/// Why built-in machine `machine`'s recorded daemon `path` cannot run (it
-/// is not a file), and the call that records another: the Sandbox refusal
-/// and `layerfs doctor` say the same.
-pub fn missing_daemon(machine: &str, path: &str) -> String {
+/// Why machine `machine`'s daemon `path`, found as `source` says
+/// ([`layerfs_machine::host_daemon_place`]), cannot run (it is not a file):
+/// the host machine runs the daemon of the build this CLI sits in, and no
+/// record chooses another, so that build has to hold one there.
+pub fn missing_daemon(machine: &str, path: &Path, source: &str) -> String {
+    if source == layerfs_machine::setup::bundle::FROM_BUILD {
+        return format!(
+            "no LayerFS daemon at {}, in the build folder LAYERFS_BUILD names, which machine \
+             {machine} runs: put that build's `layerfs-daemon` there",
+            path.display()
+        );
+    }
     format!(
-        "machine {machine}'s recorded daemon {path} is not there; record another with \
-         `layerfs machine update {machine} --daemon <path>`"
+        "no LayerFS daemon at {}, which machine {machine} runs: the host daemon is the one of \
+         the build this `layerfs` sits in; put that build's `layerfs-daemon` there (a release \
+         folder holds it beside `bin/layerfs`)",
+        path.display()
     )
 }
 
 /// The daemon a Sandbox runs, on `side`: in a worker, the one beside its
-/// own executable (the bundle's); here, the record of the machine whose
-/// calls run in this process (`native`) names it (`daemon`, which
-/// `machine update --daemon` writes), else the host's default
-/// ([`layerfs_machine::host_daemon`]: on macOS the one beside this
-/// command). A daemon that is not there is refused `Unavailable` before
-/// any launch, naming the call that records another, with that call as
-/// its `fix` when a daemon to record is found ([`with_daemon_fix`]).
+/// own executable (the bundle's); here, the one of the build this CLI sits
+/// in ([`layerfs_machine::host_daemon_place`]: on macOS `layerfs-daemon`
+/// beside the CLI, on Linux its bundle's). A `daemon` an older home's machine
+/// record still holds is ignored. A daemon that is not there is refused
+/// `Unavailable` before any launch, naming where it was looked for
+/// ([`missing_daemon`]).
 fn daemon(side: &Side<'_>) -> Result<String> {
-    let home = match side {
-        Side::Worker(_) => return Ok(beside_self("layerfs-daemon")?.display().to_string()),
-        Side::Home(home) => home,
-    };
+    if let Side::Worker(_) = side {
+        return Ok(beside_self("layerfs-daemon")?.display().to_string());
+    }
     let machine = layerfs_machine::in_process()
         .ok_or_else(|| layerfs_machine::none_in_process("a Sandbox in this process"))?;
-    let record = MachineRecord::read(home, machine)?;
-    let recorded = record.as_ref().and_then(MachineRecord::daemon);
-    let path = match recorded {
-        Some(path) => PathBuf::from(path),
-        None => layerfs_machine::host_daemon()?,
-    };
+    let (path, source) = layerfs_machine::host_daemon_place()?;
     if path.is_file() {
         return Ok(path.display().to_string());
     }
-    let message = match recorded {
-        Some(path) => missing_daemon(machine, path),
-        None => format!(
-            "no LayerFS daemon at {}, machine {machine}'s default; record one with \
-             `layerfs machine update {machine} --daemon <path>`",
-            path.display()
-        ),
-    };
-    Err(with_daemon_fix(refused("Unavailable", message), machine))
-}
-
-/// `refusal` of machine `machine`'s missing daemon, with the `fix` that
-/// records the first of [`layerfs_machine::own_daemons`] that is there
-/// (`layerfs machine update <machine> --daemon <path>`, the line
-/// `layerfs home doctor` gives); as it is when none is.
-fn with_daemon_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
-    let found = layerfs_machine::own_daemons()
-        .into_iter()
-        .find(|path| path.is_file());
-    match found {
-        Some(own) => with_fix(
-            refusal,
-            format!(
-                "layerfs machine update {} --daemon {}",
-                shell_word(machine),
-                shell_word(&own.to_string_lossy())
-            ),
-        ),
-        None => refusal,
-    }
+    Err(refused(
+        "Unavailable",
+        missing_daemon(machine, &path, source),
+    ))
 }
 
 /// The namespaces image archive on `side`: the machine's own archive
@@ -170,7 +148,7 @@ fn with_daemon_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
 pub fn archive(side: &Side<'_>, chosen: Option<&str>) -> Result<PathBuf> {
     Ok(match (side, chosen) {
         (Side::Home(_), Some(path)) => PathBuf::from(path),
-        (Side::Home(_), None) => bundle_dir("linux")?.join(IMAGE_ARCHIVE),
+        (Side::Home(_), None) => bundle_dir()?.join(IMAGE_ARCHIVE),
         (Side::Worker(_), Some(path)) => match Path::new(path).file_name() {
             Some(file) => Path::new(GUEST_IMAGES).join(file),
             None => beside_self(IMAGE_ARCHIVE)?,

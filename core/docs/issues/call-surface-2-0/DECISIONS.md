@@ -272,7 +272,8 @@ Coordinator rulings on the R3 conformance review, applied to the rows by package
   null: `backup disconnect`, `backup restore`, `branch merge`, `commit get`, the seven `file` writes,
   `machine list`/`get`/`images`/`prune`/`stop`, `store list`/`get`/`connect`/`save-auth`/`auths`,
   `store compact`, `workspace commit` and `workspace status`. A plain `machine stop` answers
-  `stopped_sandboxes` and `unknown_workspaces` null in its long form, as the shaper does.
+  `closed` (the Sandboxes it closed, one root, one build, 2026-12-09) and `left` and
+  `unknown_workspaces` null in its long form, as the shaper does.
 - **CF-2 Store reason `unsupported`** `store list` and `store get` add the reason `unsupported`: a Store
   record of a kind this build cannot read is `broken` with that reason (a real state, as on a machine
   and a Sandbox).

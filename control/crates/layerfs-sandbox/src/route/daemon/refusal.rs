@@ -177,6 +177,17 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
     layerfs_home::reply::outcome::with_fix(refusal, "layerfs home doctor")
 }
 
+/// The refusal of a daemon whose Hello this build could not read (a daemon
+/// of another LayerFS build, one-root §3.4): [`unreadable`]'s for a read.
+pub(crate) fn unreadable_hello() -> SdkRefusal {
+    unreadable(&layerfs_protocol::daemon::Request::Hello(
+        layerfs_protocol::daemon::HelloRequest {
+            expected_instance: None,
+            wait_for_store: false,
+        },
+    ))
+}
+
 /// A retained teardown stage as the machine's unmount record writes it.
 pub(crate) fn stage_text(stage: TeardownStage) -> &'static str {
     match stage {

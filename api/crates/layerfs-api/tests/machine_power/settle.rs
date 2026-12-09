@@ -203,7 +203,7 @@ fn dead_create_and_remove_reads_doctor_and_provider_unavailable() {
         let got = call(&f.home, "machine.get", &args, &mut |_| {}).unwrap();
         assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
         assert_eq!(got.get_text("reason"), Some("failed"), "{got:?}");
-        assert_eq!(got.get_text("fix"), Some("layerfs machine start docker"));
+        assert_eq!(got.get_text("fix"), None, "no runnable fix (review F5)");
         assert!(
             got.get_text("message")
                 .is_some_and(|m| m.contains("stopped in boot") && m.contains("settles it")),

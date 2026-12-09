@@ -108,9 +108,9 @@ pub fn machine(home: &Path, name: &str, state: &str) {
     .unwrap();
 }
 
-/// Sandbox `name`'s record on `machine` with `generation`; `stopped` when
-/// a forced `machine stop` ended its runtime with its VM.
-pub fn sandbox(home: &Path, name: &str, machine: &str, generation: &str, stopped: bool) {
+/// Sandbox `name`'s record on `machine` with `generation` (`_stopped` is
+/// no longer recorded: one root, one build keeps no stopped Sandbox).
+pub fn sandbox(home: &Path, name: &str, machine: &str, generation: &str, _stopped: bool) {
     write_record(
         &paths::sandbox_record(home, name),
         &SdkValue::map([
@@ -122,8 +122,6 @@ pub fn sandbox(home: &Path, name: &str, machine: &str, generation: &str, stopped
             ("platform", t("lima")),
             ("runtime", t("namespaces")),
             ("backend", t("namespaces")),
-            ("machine_stopped", SdkValue::Bool(stopped)),
-            ("machine_stop_unknown", SdkValue::Bool(false)),
         ]),
     )
     .unwrap();
@@ -194,21 +192,24 @@ pub fn op_hex(op: u8) -> String {
     format!("{op:02x}").repeat(16)
 }
 
-/// `sandbox remove <name>` as the product runs it, the Sandbox's own
-/// dispatch in this process; its `left`.
+/// Sandbox `name` closed as a `machine start` or `machine stop` closes the
+/// Sandboxes on its stopped machine (one root, one build, 2026-12-09): by
+/// its records, the home's retired tombstone written; its `left`.
 pub fn remove_sandbox(home: &Path, name: &str) -> Vec<String> {
-    use layerfs_sandbox::family::{remove, RemoveRequest, Removed};
+    use layerfs_machine::{MachineUsers, Reach};
+    let record = layerfs_sandbox::record::SandboxRecord::read(home, name)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no Sandbox {name}"));
     let mut sink = |_| {};
     let mut events = layerfs_home::reply::events::Events::new(&mut sink);
-    let request = RemoveRequest {
-        name: name.to_owned(),
-        force: false,
-    };
-    match remove(home, &mut events, &request, local) {
-        Ok(Removed::AlreadyGone { left }) => left,
-        Ok(Removed::Stopped { left, .. }) => left,
-        Err(refusal) => panic!("sandbox remove: {refusal:?}"),
-    }
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(home, record.machine(), Reach::Ended, &mut events)
+        .unwrap_or_else(|refusal| panic!("machine close: {refusal:?}"));
+    assert!(
+        closed.closed.iter().any(|closed| closed == name),
+        "{closed:?}"
+    );
+    closed.left
 }
 
 /// A close here has no mounted Workspace to drain.

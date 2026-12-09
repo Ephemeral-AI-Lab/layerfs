@@ -26,9 +26,9 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     .unwrap_or_else(|error| panic!("{name}: {error:?}"))
 }
 
-/// A home with Store `shop`, project `shop/app` and Branch `work`, whose
-/// host machine runs `daemon`.
-fn home_with_project(tag: &str, daemon: &str) -> PathBuf {
+/// A home with Store `shop`, project `shop/app` and Branch `work`; its
+/// host machine runs the daemon of the build folder `LAYERFS_BUILD` names.
+fn home_with_project(tag: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("lfs-runroot-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     home::open(&home).unwrap();
@@ -51,14 +51,6 @@ fn home_with_project(tag: &str, daemon: &str) -> PathBuf {
             ("project", t("shop/app")),
             ("name", t("work")),
             ("from", t("main")),
-        ],
-    );
-    call(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(daemon)),
         ],
     );
     home
@@ -117,13 +109,13 @@ fn used(home: &Path, name: &str, run: &Path) {
 
 #[test]
 fn a_host_sandbox_runs_in_the_host_machine_s_run_root() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: explicit LAYERFS_DAEMON required for live host Sandboxes");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: explicit LAYERFS_BUILD required for live host Sandboxes");
         return;
     };
     // the host machine's run root; what an earlier build left in
     // `machine/native/run` is neither used nor touched
-    let fresh = home_with_project("fresh", &daemon);
+    let fresh = home_with_project("fresh");
     let stale = fresh.join("machine/native/run/layerfs-0123abcd-old");
     std::fs::create_dir_all(&stale).unwrap();
     let run = create(&fresh, "first");

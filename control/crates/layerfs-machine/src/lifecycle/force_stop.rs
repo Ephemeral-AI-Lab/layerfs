@@ -1,10 +1,11 @@
-//! `machine stop --force`: an explicit provider crash stop without a
-//! worker request, VM start or data deletion. Its phases are `check` and
-//! `stop`, as a plain stop's; it answers what a stop does, with `forced`,
-//! `stopped_sandboxes` and `unknown_workspaces` (call surface 2.0). The
-//! stop of the Sandboxes on the machine is the Sandbox crate's
-//! ([`MachineUsers::force_stop`]); this file takes the machine's lock and
-//! checks its record.
+//! `machine stop --force`: for a worker that does not answer, an explicit
+//! provider crash stop without a worker request, VM start or data
+//! deletion; the Sandboxes on the machine are then closed by their records
+//! without asking anything. Its phases are `check` and `stop`, as a plain
+//! stop's; it answers what a stop does, with `forced`, `closed` and
+//! `unknown_workspaces` (call surface 2.0). The stop and the close are the
+//! Sandbox crate's ([`MachineUsers::force_stop`]); this file takes the
+//! machine's lock and checks its record.
 use crate::record::machine::MachineRecord;
 use crate::{MachineUsers, Phases, STOP_PHASES};
 use layerfs_home::names::MachineName;

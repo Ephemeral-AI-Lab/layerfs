@@ -1,7 +1,6 @@
 //! Machine lifecycle (owner 2026-11-27): the calls that change whether a
 //! machine exists or runs, one file per call, and what they share (`boot`,
-//! `progress`); `upgrade` is a start's replacement of a worker of another
-//! build.
+//! `progress`).
 #[cfg(feature = "machine")]
 pub(crate) mod boot;
 #[cfg(feature = "machine")]
@@ -20,5 +19,3 @@ pub(crate) mod settle;
 pub(crate) mod start;
 #[cfg(feature = "machine")]
 pub(crate) mod stop;
-#[cfg(feature = "machine")]
-pub(crate) mod upgrade;

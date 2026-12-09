@@ -65,12 +65,9 @@ layerfs machine list                   # the lab had `macos-host` (platform host
 layerfs machine start docker           # start any machine that is not running
 ```
 
-Runtimes built before #891 also need the host machine pointed at the daemon
-that ships beside the command, or host mounts are refused:
-
-```sh
-layerfs machine update <host machine> --daemon <runtime>/bin/layerfs-daemon
-```
+The host machine runs the daemon that ships beside the command
+(`<runtime>/bin/layerfs-daemon`); no record chooses another, and
+`machine update --daemon` is gone.
 
 ## 4. The Store
 

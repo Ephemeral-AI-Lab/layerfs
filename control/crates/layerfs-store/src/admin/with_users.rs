@@ -96,17 +96,13 @@ fn with_store_fix(home: &Path, store: &str, refusal: SdkRefusal, call: &str) -> 
         (record.kind().ok()? == StoreKind::Sqlite && worker).then_some(machine)
     };
     let fix = match refusal.code.as_str() {
-        "Unavailable" => match machine() {
-            // a start replaces a worker of another build, keeping its Sandboxes
-            Some(machine) if layerfs_machine::route::is_mismatch(&refusal) => {
-                Some(layerfs_machine::status::state::upgrade_worker(&machine))
-            }
-            Some(machine) => Some(format!(
+        // a start replaces a worker of another build from the bundle
+        "Unavailable" => machine().map(|machine| {
+            format!(
                 "layerfs machine start {machine}",
                 machine = shell_word(&machine)
-            )),
-            None => None,
-        },
+            )
+        }),
         "Unknown" | "Unresolved" => Some(format!(
             "layerfs store {call} {store}",
             store = shell_word(store)

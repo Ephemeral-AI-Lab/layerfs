@@ -14,7 +14,9 @@ use layerfs_overlay::ProfileConfig;
 use layerfs_persistence::{
     PersistenceConfig, PostgresSelection, SqlitePersistenceProfile, SynchronousCommit,
 };
-use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
+use layerfs_protocol::daemon::{
+    DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession,
+};
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
 use std::{
@@ -77,6 +79,18 @@ impl Drop for Application {
         }
     }
 }
+/// The build this daemon runs, as its Hello names it (one-root §3.4): the
+/// identity stamped into it (`build.rs`) and its executable file as it was
+/// when the daemon started ([`Application::start`] reads it first).
+pub(crate) fn own_build() -> &'static DaemonBuild {
+    static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| DaemonBuild {
+        stamp: env!("LAYERFS_DAEMON_BUILD_IDENTITY").to_owned(),
+        file: std::env::current_exe()
+            .and_then(|exe| layerfs_protocol::daemon::FileIdentity::of(&exe))
+            .ok(),
+    })
+}
 /// A status with its Store session completed; called with the Application
 /// state lock released (`session.rs`).
 fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
@@ -85,6 +99,8 @@ fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
 }
 impl Application {
     pub(super) fn start(setup: DaemonSetup) -> Result<Arc<Self>, ApplicationError> {
+        // its executable as it is now, before anything could replace it
+        own_build();
         let l = setup.limits;
         let usize_value = |n| {
             usize::try_from(n).map_err(|_| {
@@ -279,6 +295,7 @@ impl Application {
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
             store_session: StoreSession::Unknown,
+            build: Some(own_build().clone()),
         };
         (status, self.store_session(state))
     }

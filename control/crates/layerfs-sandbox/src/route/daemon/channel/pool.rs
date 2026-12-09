@@ -18,7 +18,7 @@
 use crate::internal::Control;
 use crate::route::daemon::channel::fence::Fence;
 use layerfs_home::reply::outcome::{failed, refused};
-use layerfs_protocol::daemon::{DaemonPhase, HelloRequest, Reply, Request};
+use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, Reply, Request};
 use layerfs_protocol::duplex::{
     admission::{AdmissionNotice, AdmissionReason},
     initiate_observed, ChannelError,
@@ -41,6 +41,67 @@ pub struct Dial {
     pub secret: [u8; 32],
     pub peer: [u8; 32],
     pub instance: [u8; 32],
+}
+
+/// How long a look at whether a recorded daemon answers waits, in all:
+/// connecting, the handshake and its Hello, once (one-root §3.4a).
+pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// What a daemon's recorded endpoint answered one Hello (one-root §3.4a):
+/// a daemon is gone only on a definitive answer, never for want of one.
+#[derive(Debug)]
+pub enum Heard {
+    /// It answered as the recorded daemon: its Hello (any phase), an
+    /// admission notice before the handshake, or a refusal of Hello other
+    /// than for its incarnation (`None`: it is full, still starting or
+    /// refusing for now, and alive).
+    Answered(Option<Box<DaemonStatus>>),
+    /// It completed the handshake with the recorded keys and answered in a
+    /// form this build cannot read: alive, a daemon of another build.
+    Unreadable,
+    /// A definitive answer that the recorded daemon is not there: nothing
+    /// listens on its endpoint (the connection was refused, or its address
+    /// is gone), or another daemon answers there: it fails the handshake
+    /// with the recorded keys, or refuses or answers Hello as another
+    /// incarnation than recorded. Gone, with what was observed.
+    Gone(String),
+    /// No definitive answer: connecting, the handshake or the Hello did not
+    /// complete inside the wait, or the connection closed before a Hello
+    /// answered. A slow or saturated daemon looks like this, so it is busy,
+    /// never gone; with what was observed.
+    Busy(String),
+}
+
+/// What a failed connect to a recorded endpoint (a TCP address) says: a
+/// refused connection is nothing listening ([`Heard::Gone`]). Anything
+/// else is no definitive answer ([`Heard::Busy`]): a timeout, an
+/// unreachable host or network, and `AddrNotAvailable`, which is this
+/// side's own port exhaustion; a Gone answer closes the daemon's
+/// Workspaces and deletes their overlays, so it is never guessed.
+fn connect_heard(error: &std::io::Error) -> Heard {
+    match error.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            Heard::Gone(format!("nothing listens on its endpoint ({error})"))
+        }
+        _ => Heard::Busy(format!("connecting did not complete ({error})")),
+    }
+}
+
+/// What a failed handshake with the recorded keys says: one the peer
+/// answered with bytes that do not authenticate as the recorded daemon is
+/// another daemon or process there ([`Heard::Gone`]), and so is a refused
+/// connection; a timeout or a connection closed before it completed is no
+/// answer ([`Heard::Busy`]).
+fn handshake_heard(error: &ChannelError) -> Heard {
+    match error {
+        ChannelError::Noise(_) | ChannelError::Invalid(_) => Heard::Gone(format!(
+            "what answers on its endpoint is not the recorded daemon: the handshake with its recorded keys failed ({error})"
+        )),
+        ChannelError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Heard::Gone(format!("nothing listens on its endpoint ({io})"))
+        }
+        _ => Heard::Busy(format!("the handshake did not complete ({error})")),
+    }
 }
 
 /// How long a process waits for the daemon to admit its first connection
@@ -236,6 +297,108 @@ impl Dial {
         }
     }
 
+    /// One look at whether the daemon answers on its endpoint (one-root
+    /// §3.4a): connecting, the handshake and one Hello naming its recorded
+    /// incarnation, all inside `within`, nothing retried and no process
+    /// looked at. The connection's session is ended after it (a dropped
+    /// one is retained by the daemon as a connection failure,
+    /// layerfs-project#181).
+    pub fn hello_once(&self, within: Duration) -> Heard {
+        let (heard, kept) = self.hello_kept(within);
+        if let Some(control) = kept {
+            end_session(control);
+        }
+        heard
+    }
+
+    /// [`Dial::hello_once`], with the connection kept when the daemon
+    /// answered Hello ready (`ControlReady`): its I/O waits cleared, it is a
+    /// pool's first connection, so a reopen takes no second control slot.
+    pub fn hello_kept(&self, within: Duration) -> (Heard, Option<Control>) {
+        let deadline = Instant::now() + within;
+        let remaining = || {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        };
+        let stream = match std::net::TcpStream::connect_timeout(&self.endpoint, remaining()) {
+            Ok(stream) => stream,
+            Err(error) => return (connect_heard(&error), None),
+        };
+        let timed = stream.set_read_timeout(Some(remaining()));
+        let timed = timed.and_then(|()| stream.set_write_timeout(Some(remaining())));
+        if let Err(error) = timed {
+            return (Heard::Busy(format!("connecting: {error}")), None);
+        }
+        let fence = stream
+            .try_clone()
+            .ok()
+            .and_then(|clone| Fence::on(clone, deadline).ok());
+        let connection = match initiate_observed(stream, &self.secret, self.peer).result {
+            Ok(connection) => connection,
+            Err(ChannelError::Admission(_)) => return (Heard::Answered(None), None),
+            Err(error) => return (handshake_heard(&error), None),
+        };
+        let mut control = Control::new(connection);
+        let hello = control.call(Request::Hello(HelloRequest {
+            expected_instance: Some(self.instance),
+            wait_for_store: false,
+        }));
+        let heard = match hello {
+            Ok(Reply::Hello(status)) if status.instance != self.instance => {
+                Heard::Gone("another incarnation than the recorded one answers Hello".to_owned())
+            }
+            Ok(Reply::Hello(status)) => {
+                let ready = status.phase == DaemonPhase::ControlReady;
+                let heard = Heard::Answered(Some(Box::new(status)));
+                drop(fence);
+                if ready && control.clear_io_waits().is_ok() {
+                    return (heard, Some(control));
+                }
+                // its session ended inside the same waits
+                end_session(control);
+                return (heard, None);
+            }
+            // the daemon refuses a Hello naming another incarnation than
+            // its own `Invalid`: another daemon took the recorded keys' place
+            Ok(Reply::Refused(refusal))
+                if refusal.code == layerfs_protocol::daemon::ControlCode::Invalid =>
+            {
+                Heard::Gone(format!(
+                    "it refused the recorded incarnation ({})",
+                    refusal.detail
+                ))
+            }
+            // full, still installing, or refusing for now: alive
+            Ok(Reply::Refused(_)) => Heard::Answered(None),
+            // a reply this build reads, but not to Hello
+            Ok(_) => Heard::Unreadable,
+            // a Hello answered for another incarnation fails correlation
+            Err(failure)
+                if matches!(
+                    &failure.received,
+                    Some(answer) if matches!(&answer.reply,
+                        Reply::Hello(status) if status.instance != self.instance)
+                ) =>
+            {
+                Heard::Gone("another incarnation than the recorded one answers Hello".to_owned())
+            }
+            Err(failure)
+                if matches!(
+                    failure.cause,
+                    crate::route::daemon::channel::internal::ControlCause::Protocol(_)
+                ) =>
+            {
+                Heard::Unreadable
+            }
+            // its time ran out, or the connection closed before an answer
+            Err(failure) => Heard::Busy(format!("no answer to Hello ({:?})", failure.cause)),
+        };
+        end_session(control);
+        drop(fence);
+        (heard, None)
+    }
+
     /// [`Dial::open_waiting`], waiting at most `wait`.
     fn open_admitted(&self, wait: Duration) -> Result<Control, SdkRefusal> {
         let started = Instant::now();
@@ -323,7 +486,80 @@ pub struct Lease<'a> {
     control: Option<Control>,
 }
 
+/// Ends `control`'s session when it is whole, sent once and not waited
+/// for again; its I/O waits (or a caller's fence) bound it.
+fn end_session(mut control: Control) {
+    if !control.is_failed() {
+        let _ = control.call(Request::EndSession);
+    }
+}
+
 impl Controls {
+    /// Whether this Sandbox's daemon answers on its recorded endpoint (one
+    /// look, one-root §3.4a), taking no new control slot when it can: an
+    /// idle connection of the pool is asked Hello naming the recorded
+    /// incarnation first (fenced at `within`) and goes back to the pool
+    /// when it answers. One that does not (the daemon may have closed it)
+    /// leaves the pool, and only a new connection's answer
+    /// ([`Dial::hello_kept`]) decides; that connection, kept, joins the pool
+    /// while it has room.
+    pub fn answers(&self, within: Duration) -> Heard {
+        let deadline = Instant::now() + within;
+        let idle = self.held().idle.pop();
+        if let Some(mut control) = idle {
+            let fence = (control.close_handle().ok())
+                .and_then(|handle| Fence::channel(handle, deadline).ok());
+            // a fence the OS refused sends nothing on it
+            let answered = fence.and_then(|fence| {
+                let hello = control.call(Request::Hello(HelloRequest {
+                    expected_instance: Some(self.dial.instance),
+                    wait_for_store: false,
+                }));
+                drop(fence);
+                match hello {
+                    Ok(Reply::Hello(status)) if status.instance == self.dial.instance => {
+                        Some(status)
+                    }
+                    _ => None,
+                }
+            });
+            match answered {
+                Some(status) if !control.is_failed() => {
+                    self.held().idle.push(control);
+                    self.freed.notify_one();
+                    return Heard::Answered(Some(Box::new(status)));
+                }
+                _ => {
+                    self.held().open -= 1;
+                    self.freed.notify_all();
+                    end_session(control);
+                }
+            }
+        }
+        let within = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let (heard, kept) = self.dial.hello_kept(within);
+        if let Some(control) = kept {
+            let mut pool = self.held();
+            if pool.open < pool.limit {
+                pool.open += 1;
+                pool.idle.push(control);
+                drop(pool);
+                self.freed.notify_one();
+            } else {
+                drop(pool);
+                end_session(control);
+            }
+        }
+        heard
+    }
+
+    /// How this Sandbox's connections are opened.
+    pub fn dial(&self) -> &Dial {
+        &self.dial
+    }
+
     /// The connections of a Sandbox whose first connection is `first`.
     pub fn new(first: Control, dial: Dial) -> Self {
         Self {

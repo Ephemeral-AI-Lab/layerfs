@@ -41,10 +41,9 @@ folder scope refuses every `sandbox` call (`out of scope: sandbox.<call>`).
 **A Sandbox's state** ([`state.rs`](../../../../control/crates/layerfs-sandbox/src/status/state.rs))
 is derived from its record and its machine's record, with no probe, in this
 order: `busy` with `op { name, phase, started_at }` while a `create` or
-`remove` runs; `broken` `unresolved` only when `machine_stop_unknown` holds
-(a dead `create` or `remove` `op`, even `uncertain: true`, is ignored on reads
-and settles into `last_op` on the next write); `broken` `missing` with no
-runtime id, or a runtime a confirmed machine stop ended; `blocked` with
+`remove` runs (a dead `create` or `remove` `op`, even `uncertain: true`, is
+ignored on reads and settles into `last_op` on the next write); `broken`
+`missing` with no runtime id; `blocked` with
 `blocked_by { machine, reason }` while its machine is not ready; `broken`
 `unsupported` for the retired docker backend; `broken` `lost` or
 `not_answering` when a `get` recorded it; else `ready`. Every broken

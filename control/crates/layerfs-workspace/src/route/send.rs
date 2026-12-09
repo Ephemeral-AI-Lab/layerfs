@@ -39,6 +39,10 @@ pub struct MountRequest {
     /// Mount it with the kernel's writeback cache; the daemon refuses it
     /// `Unsupported` where it cannot serve it.
     pub writeback: bool,
+    /// End the Store's daemon in that Sandbox, closing its Workspaces, when
+    /// it gave no answer in time (busy, one-root §3.4a) or, in a host mount,
+    /// runs another build and serves Workspaces (§3.4).
+    pub force: bool,
 }
 
 /// A Workspace just mounted.
@@ -292,8 +296,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         writeback: request.writeback,
         workspaces: Some(k),
         target,
+        force: request.force,
     };
+    // a daemon that gave no answer in time (one-root §3.4a): the same
+    // mount again is the fix; its message says `--force` closes them
+    let retry = format!(
+        "layerfs workspace mount {project} {branch} {place} --name {named}{flag}",
+        project = shell_word(project),
+        branch = shell_word(branch),
+        named = shell_word(&named)
+    );
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
+        "Busy" if refusal.detail.get_bool("unanswered") => with_fix(refusal, retry),
         "Exists" => with_fix(
             refusal,
             format!(
@@ -505,8 +519,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 
 /// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
 /// (`Dirty`): committing them is the fix that keeps them, replacing any fix
-/// the refusal brought, except one marked `daemonGone` (an orphan's overlay,
-/// which no Commit can take: its own `--discard` fix stays). A write refused at
+/// the refusal brought. A write refused at
 /// write-out that no Commit has reported (phase `unmount:writeback`): the
 /// Commit reports it, and the unmount can follow; discard drops it. A
 /// process that holds the mount (`Busy` at phase `unmount:kernel`): see
@@ -515,12 +528,6 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
-    // an orphan's `Dirty` (its daemon is gone, marked so) keeps its own
-    // fix: no Commit can take its changes any more
-    let gone = (refusal.detail).get_bool(layerfs_sandbox::record::discovery::DAEMON_GONE);
-    if refusal.code == "Dirty" && gone {
-        return refusal;
-    }
     if refusal.code == "Dirty" {
         return with_fix(refusal, commit);
     }

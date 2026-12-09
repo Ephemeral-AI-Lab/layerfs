@@ -398,6 +398,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "cache writes in the kernel: a write returns before it reaches the Workspace; close, fsync, Commit, status and a normal unmount write it out first",
     ),
     (
+        "workspace.mount",
+        "force",
+        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy naming them",
+    ),
+    (
         "workspace.exec",
         "cwd",
         "the folder it starts in, from the Workspace's root",

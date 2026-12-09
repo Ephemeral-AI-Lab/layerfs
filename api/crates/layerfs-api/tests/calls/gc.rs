@@ -752,17 +752,7 @@ fn a_close_without_a_store_url_has_its_caller_end_the_mount_intents() {
     }
     let (code, message) = refused(&home, "branch.remove", &[pg.clone(), ("branch", t("sb1"))]);
     assert_eq!(code, "InUse", "{message}");
-    // Sandbox sb1 on native, its daemon recorded where the close runs
-    let daemon = folder.join("layerfs-daemon");
-    std::fs::write(&daemon, "").unwrap();
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon.display().to_string())),
-        ],
-    );
+    // Sandbox sb1 on native
     layerfs_home::disk::write_record(
         &layerfs_home::disk::paths::sandbox_record(&home, "sb1"),
         &map(&[
