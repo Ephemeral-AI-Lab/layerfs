@@ -6,7 +6,9 @@
 //! its Workspaces with it) is reclaimed first, unless its process is not
 //! proven gone (`Busy`) or a Workspace of it keeps the overlay it left
 //! (`InUse`, naming it: a mount never deletes changes no Commit took);
-//! then that Store's daemon is
+//! with no daemon of it recorded, the start removes the folder an
+//! unrecorded one left, so a Workspace record of that Store keeping
+//! changes there refuses it the same way; then that Store's daemon is
 //! started once in the Sandbox's environment, holding at most K
 //! Workspaces. Run under the Sandbox folder's guard, which the mount holds.
 use crate::lifecycle::registry::{self, SandboxState};
@@ -22,8 +24,11 @@ pub fn place(host: &Host, workspaces: u32) -> Result<(Arc<SandboxState>, bool), 
     let env = registry::environment(host)?;
     match registry::daemon_live(host, &host.store) {
         Ok(state) => return Ok((state, false)),
-        // no daemon of that Store recorded
-        Err(refusal) if refusal.code == "NotMounted" => {}
+        // no daemon of that Store recorded: the start removes the folder
+        // of one whose record was never saved, overlays and all
+        Err(refusal) if refusal.code == "NotMounted" => {
+            crate::lifecycle::serve::unrecorded_daemon(host, &host.store)?;
+        }
         // a daemon that crashed: its records go before another starts
         Err(gone) if gone.detail.get_bool("containerGone") => {
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;

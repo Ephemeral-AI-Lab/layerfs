@@ -335,6 +335,8 @@ fn a_worker_s_node_verdicts_are_the_sandbox_s_subtree() {
         None,
         "a Sandbox's request is its whole subtree"
     );
+    // with the Stores this home records daemons of
+    assert_eq!(args.get("stores"), Some(&SdkValue::List(vec![t("s")])));
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[1].0, daemon);
     assert_eq!(nodes[1].1.check, Some("daemon.store_session"));
@@ -465,6 +467,52 @@ fn the_worker_side_probes_the_sandbox_its_daemons_and_workspaces_from_its_root()
     assert_eq!(of(4).check, Some("workspace.listed"), "{:?}", of(4));
     assert_eq!(nodes[3].0.depends, [Id::new(Kind::Daemon, "sb/s")]);
     assert_eq!(nodes[3].0.text("branch"), Some("main"));
+}
+
+/// A worker's own record of a Sandbox names no daemon (the home alone
+/// writes `daemons`): its daemons are those its folder records and those
+/// the caller's home records (`stores`). One it has no folder of is
+/// `daemon.ended`, never missing from the answer (which the caller reads
+/// as lost).
+#[test]
+fn a_worker_probes_the_daemons_its_folders_and_the_caller_record() {
+    let root = home();
+    // the worker's record, as a worker writes it: no `daemons`
+    write_entity(
+        &paths::sandbox_record(&root, "sb"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("environment", local_record()),
+            ("id", t("sb")),
+        ]),
+    )
+    .unwrap();
+    let (_, server) = serve(&root, fake::Fake::default());
+    write_record(
+        &fake::keys_file(&root).with_file_name("record.json"),
+        &SdkValue::map([("store", t("s"))]),
+    )
+    .unwrap();
+    let args = SdkValue::map([
+        ("name", t("sb")),
+        ("timeout_ms", SdkValue::Int(5000)),
+        ("stores", SdkValue::List(vec![t("gone")])),
+    ]);
+    let nodes = remote::decode("sb", &remote::in_worker(&root, args).unwrap()).unwrap();
+    server.join().unwrap();
+    let ids: Vec<String> = nodes.iter().map(|(node, _)| node.id.to_string()).collect();
+    assert_eq!(ids, ["sandbox:sb", "daemon:sb/gone", "daemon:sb/s"]);
+    assert_eq!(nodes[1].1.check, Some("daemon.ended"), "{:?}", nodes[1].1);
+    assert_eq!(nodes[1].1.status, Status::Notice);
+    assert_eq!(nodes[2].1, Verdict::ok());
+    // a Store name that is no name is refused
+    let args = SdkValue::map([
+        ("name", t("sb")),
+        ("timeout_ms", SdkValue::Int(5000)),
+        ("stores", SdkValue::List(vec![t("../x")])),
+    ]);
+    assert!(remote::in_worker(&root, args).is_err());
 }
 
 #[test]

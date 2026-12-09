@@ -46,6 +46,7 @@ pub const CHECKS: &[Check] = &[
     check("worker.retained", Kind::Worker, &[N], "the worker retains write records"),
     check("sandbox.runtime", Kind::Sandbox, &[E], "the runtime is not the recorded one (pid, start time, boot)"),
     check("sandbox.network", Kind::Sandbox, &[E], "a namespaces Sandbox's network is not there"),
+    check("daemon.ended", Kind::Daemon, &[N, W], "the daemon ended itself idle, was lost or is recorded nowhere: the next mount starts one (warning while Workspace records of its Store are left)"),
     check("daemon.answer", Kind::Daemon, &[E], "the daemon does not connect, authenticate or answer Hello"),
     check("daemon.phase", Kind::Daemon, &[W, E], "the daemon is installing or starting (warning) or retains a startup failure (error)"),
     check("daemon.store_session", Kind::Daemon, &[E], "the daemon's Store session is quarantined, uncertain or stale"),

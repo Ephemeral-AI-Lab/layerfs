@@ -5,6 +5,17 @@
 //! pool, lease or reconnect, and nothing is sent again. The Hello answers
 //! its phase and its Store session (D11).
 //!
+//! - `daemon.ended` (notice, warning), before anything is dialled: no
+//!   daemon of its Store is recorded in its Sandbox's folder (its home
+//!   records one, its Sandbox's side none: it ended and was forgotten),
+//!   it ended itself after idling (its recorded process is gone and its
+//!   log holds the idle marker, `built_ins::ended`), or, in the host
+//!   environment, it was lost (`built_ins::lost`: its process is proven
+//!   gone without that marker). None of these is a fault: the next mount
+//!   of its Store starts a daemon (reclaiming a lost one first). A notice
+//!   while no Workspace record of its Store is left, a warning naming
+//!   them while some are: each holds the Store until its `workspace
+//!   unmount` forgets it.
 //! - `daemon.answer` (error): its keys are missing or malformed, nothing
 //!   listens on its endpoint, it refuses the saved identities, or another
 //!   daemon answers than the one its Sandbox started. A connect, handshake
@@ -16,7 +27,9 @@
 //!   `Uncertain` or `Stale`. `Unknown` (an older daemon), `NotOpen` and
 //!   `Open` are not findings by themselves.
 //!
-//! No remedy is proven for any of them (§2.4): removing the Sandbox is not
+//! `daemon.ended` needs no remedy (the doctor neither starts a daemon nor
+//! forgets a Workspace). No remedy is proven for any of the others (§2.4):
+//! removing the Sandbox is not
 //! proven to clear one, and for a failed Store session it leaves a mount
 //! holder (Ephemeral-AI-Lab/layerfs#748).
 //!
@@ -37,6 +50,8 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Instant;
 
+/// `daemon.ended`.
+pub const ENDED: &str = "daemon.ended";
 /// `daemon.answer`.
 pub const ANSWER: &str = "daemon.answer";
 /// `daemon.phase`.
@@ -77,10 +92,74 @@ pub(crate) fn check(probe: &Probe<'_>) -> (Verdict, Option<Session>) {
     let Some((sandbox, store)) = probe.node.id.parts() else {
         return (lost("its name is not <sandbox>/<store>"), None);
     };
+    if let Some(verdict) = ended(probe.home, sandbox, store) {
+        return (verdict, None);
+    }
     match open(probe.home, sandbox, store, probe.deadline) {
         Ok(session) => (judge(store, &session.status), Some(session)),
         Err(verdict) => (*verdict, None),
     }
+}
+
+/// `daemon.ended` for Sandbox `sandbox`'s daemon of Store `store` under
+/// `home` (the module's doc), or `None` when nothing proves it gone (its
+/// probe dials it).
+fn ended(home: &Path, sandbox: &str, store: &str) -> Option<Verdict> {
+    use layerfs_sandbox::record::{built_ins, discovery};
+    let record = SandboxRecord::read(home, sandbox).ok()??;
+    let folder = record.dir(home);
+    let (cause, said) = if !discovery::daemon_dir(&folder, store).exists() {
+        (
+            "none_recorded",
+            format!("no daemon of Store {store} is recorded in its Sandbox, so none runs there"),
+        )
+    } else if built_ins::ended(&folder, store) {
+        (
+            "ended_idle",
+            "its daemon ended itself after idling".to_owned(),
+        )
+    } else if built_ins::is_host(sandbox) && built_ins::lost(&folder, store) {
+        (
+            "lost",
+            "its daemon's process is gone and it did not end itself (it was lost)".to_owned(),
+        )
+    } else {
+        return None;
+    };
+    let names: Vec<String> = (discovery::workspaces(&folder).ok()?.into_iter())
+        .filter(|(_, workspace)| workspace.store() == Some(store))
+        .map(|(_, workspace)| {
+            let handle = workspace.name().or(workspace.id()).unwrap_or_default();
+            format!("{sandbox}:{handle}")
+        })
+        .collect();
+    let next = match cause {
+        "lost" => format!("the next mount of Store {store} reclaims it and starts one"),
+        _ => format!("the next mount of Store {store} starts one"),
+    };
+    let evidence = SdkValue::map([
+        ("store", SdkValue::text(store)),
+        ("cause", SdkValue::text(cause)),
+        ("workspaces_recorded", SdkValue::Int(names.len() as i64)),
+    ]);
+    let no_fix = "nothing needs fixing: the doctor neither starts a daemon nor forgets a Workspace";
+    if names.is_empty() {
+        return Some(
+            Verdict::found(Status::Notice, ENDED, format!("{said}; {next}"))
+                .evidence(evidence)
+                .no_fix(no_fix),
+        );
+    }
+    let message = format!(
+        "{said}; the record(s) of {} still hold Store {store} until `layerfs workspace unmount` \
+         forgets them (`--discard` when their overlays keep changes), and {next}",
+        names.join(", ")
+    );
+    Some(
+        Verdict::found(Status::Warning, ENDED, message)
+            .evidence(evidence)
+            .no_fix(no_fix),
+    )
 }
 
 /// The verdict on a daemon that answered Hello with `status`.

@@ -319,8 +319,9 @@ fn listed(names: &[String]) -> SdkValue {
 /// when `None`) that is gone holds only through the Workspace records it
 /// left ([`left_behind`]): the message names them (next field
 /// `workspaces`) and the fix unmounts each, `layerfs workspace unmount
-/// host:<name>`, which forgets it (no fix when one has no name to unmount
-/// it by). A host daemon that runs, or is not proven gone, adds
+/// host:<name>` (`host:<id>` for one with no name), which forgets it; no
+/// fix when one holds changes ([`kept_by_gone`]: only `--discard`, which
+/// drops them, frees it). A host daemon that runs, or is not proven gone, adds
 /// [`HOST_NOTE`] and no `last` step (it would be refused too); a fix that
 /// would only have `last` then is none.
 ///
@@ -446,8 +447,7 @@ fn host_holders(home: &Path, store: Option<&str>) -> (Vec<Left>, bool) {
         match built_ins::left_behind(&directory, held) {
             Some(workspaces) => {
                 let changes = |w: &WorkspaceRecord| {
-                    crate::record::discovery::overlay_left(&directory, held, w)
-                        .map_or(true, |overlay| overlay.is_some())
+                    crate::record::discovery::overlay_left(&directory, held, w).unwrap_or(true)
                 };
                 let workspaces = (workspaces.into_iter())
                     .map(|w| (changes(&w), w))

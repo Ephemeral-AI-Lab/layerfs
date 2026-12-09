@@ -53,9 +53,12 @@ impl LocalProcess {
     /// has its id, or one under its id was read and is another (its start
     /// time differs) or has ended (a zombie or a dead entry). The boot is
     /// asked first: after a reboot the id may belong to another user's
-    /// process, which cannot be read. A read that fails for any other
-    /// reason (a permission refusal, a boot id that cannot be read) proves
-    /// nothing, so it is false, where [`Self::alive`] would also be false:
+    /// process, which `/proc` may hide (Linux `hidepid`). On macOS another
+    /// user's process is read through `sysctl`, which needs no permission,
+    /// so an id reused by one in the same boot is proven another by its
+    /// start time. A read that fails for any other reason (a permission
+    /// refusal, a boot id that cannot be read) proves nothing, so it is
+    /// false, where [`Self::alive`] would also be false:
     /// what deletes a process's state on its absence asks this, never
     /// `!alive()`. A read that answers no such process is checked once
     /// more by signal 0 ([`absent`]): macOS's read also answers it when the

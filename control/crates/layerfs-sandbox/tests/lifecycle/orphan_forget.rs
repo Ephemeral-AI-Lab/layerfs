@@ -253,6 +253,109 @@ fn an_unchanged_workspace_of_a_lost_daemon_goes_without_discard() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// Rows of the overlay's orphan domain (generation -1: files unlinked
+/// while open, which no name reaches) are no change: a Workspace whose
+/// overlay holds only those goes without `--discard`. Any row of another
+/// generation is one.
+#[test]
+fn orphan_domain_rows_are_no_change() {
+    let (home, host, folder, run) = lost_home("orphans", ended());
+    let overlay = run.join("overlay").join("1.sqlite");
+    overlay_at(&overlay, false);
+    let db = rusqlite::Connection::open(&overlay).unwrap();
+    db.execute_batch(
+        "INSERT INTO fs_inode (inode, generation, kind, mode, mtime_seconds, \
+           mtime_nanoseconds, nlink, size, inherited_cutoff, born, entries, subdirs, epoch, \
+           height) VALUES (5, -1, 1, 420, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0);
+         INSERT INTO fs_data (inode, generation, cell_offset, epoch, data)
+           VALUES (5, -1, 0, 0, x'616263');
+         INSERT INTO fs_digest VALUES (5, 1, 3, zeroblob(32));
+         INSERT INTO fs_predecessor VALUES (5, 4);",
+    )
+    .unwrap();
+    drop(db);
+    let refusal = inventory::store_idle(&home, "docs").unwrap_err();
+    assert_eq!(
+        refusal.detail.get_text("fix"),
+        Some("layerfs workspace unmount host:w"),
+        "{refusal:?}"
+    );
+    // a row of a live generation is a change
+    let db = rusqlite::Connection::open(&overlay).unwrap();
+    db.execute(
+        "INSERT INTO fs_inode (inode, generation, kind, mode, mtime_seconds, \
+           mtime_nanoseconds, nlink, size, inherited_cutoff, born, entries, subdirs, epoch, \
+           height) VALUES (6, 1, 1, 420, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)",
+        [],
+    )
+    .unwrap();
+    let dirty = discovery::forget_orphan(&host, "w", false, false).unwrap_err();
+    assert_eq!(dirty.code, "Dirty", "{dirty:?}");
+    db.execute("DELETE FROM fs_inode WHERE generation = 1", [])
+        .unwrap();
+    drop(db);
+    assert!(discovery::forget_orphan(&host, "w", false, false).unwrap());
+    assert!(left(&folder).is_empty() && !overlay.exists());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A Workspace record whose overlay cannot be placed (it names no
+/// namespace) is taken to hold changes: the placement refuses `InUse`,
+/// the unmount `Dirty` until `--discard`; nothing is deleted.
+#[test]
+fn an_overlay_the_records_cannot_place_holds_changes() {
+    let (home, host, folder, run) = lost_home("unplaced", ended());
+    let overlay = run.join("overlay").join("1.sqlite");
+    overlay_at(&overlay, false);
+    let json = (std::fs::read_dir(folder.join("workspace")).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let SdkValue::Map(fields) = disk::read_record(&json).unwrap().unwrap() else {
+        panic!("a record is a map")
+    };
+    let fields = fields
+        .into_iter()
+        .filter(|(n, _)| n != "namespace")
+        .collect();
+    write_record(&json, &SdkValue::Map(fields)).unwrap();
+    let placed = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "docs").unwrap_err();
+    assert_eq!(placed.code, "InUse", "{placed:?}");
+    assert!(placed.message.contains("host:w"), "{placed:?}");
+    let dirty = discovery::forget_orphan(&host, "w", false, false).unwrap_err();
+    assert_eq!(dirty.code, "Dirty", "{dirty:?}");
+    assert!(dirty.message.contains("cannot be told"), "{dirty:?}");
+    assert!(dirty.detail.get("next").is_none(), "{dirty:?}");
+    assert!(overlay.is_file() && left(&folder) == ["w"]);
+    assert!(discovery::forget_orphan(&host, "w", true, false).unwrap());
+    assert!(left(&folder).is_empty());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// With no daemon of the Store recorded, a placement's start removes the
+/// folder an unrecorded daemon left, overlays and all: a Workspace record
+/// of that Store keeping changes there refuses it `InUse` first; one with
+/// none does not.
+#[test]
+fn a_placement_with_no_daemon_recorded_keeps_changed_overlays() {
+    let (home, host, folder, run) = lost_home("unrecorded", ended());
+    std::fs::remove_dir_all(discovery::daemon_dir(&folder, "docs")).unwrap();
+    let overlay = run.join("overlay").join("1.sqlite");
+    overlay_at(&overlay, true);
+    let refused = layerfs_sandbox::lifecycle::serve::unrecorded_daemon(&host, "docs").unwrap_err();
+    assert_eq!(refused.code, "InUse", "{refused:?}");
+    assert!(
+        refused
+            .message
+            .contains("`layerfs workspace unmount host:w --discard`"),
+        "{refused:?}"
+    );
+    std::fs::remove_file(&overlay).unwrap();
+    overlay_at(&overlay, false);
+    layerfs_sandbox::lifecycle::serve::unrecorded_daemon(&host, "docs").unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn a_live_recorded_daemon_is_neither_lost_nor_forgotten() {
     let me = LocalProcess::observe(std::process::id()).unwrap();

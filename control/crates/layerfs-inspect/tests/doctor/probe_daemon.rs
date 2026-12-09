@@ -1,6 +1,6 @@
-//! The daemon probe: every check code (`daemon.answer`, `daemon.phase`,
-//! `daemon.store_session` for each `StoreSession` value), and a session
-//! that does not complete is `not_checked`, never `ok`. A fake daemon
+//! The daemon probe: every check code (`daemon.ended`, `daemon.answer`,
+//! `daemon.phase`, `daemon.store_session` for each `StoreSession` value),
+//! and a session that does not complete is `not_checked`, never `ok`. A fake daemon
 //! answers Hello and `sandbox.doctor_workspaces` on a loopback port; the
 //! Workspace and Sandbox probe tests share it ([`fake`]).
 use fake::{home, probe_of, serve, Fake};
@@ -485,6 +485,14 @@ fn another_instance_is_daemon_answer() {
 #[test]
 fn missing_or_malformed_keys_are_daemon_answer() {
     let home = home();
+    // its home records it, its Sandbox's folder none: nothing to dial
+    let verdict = daemon_probe(&home);
+    assert_eq!(verdict.status, Status::Notice, "{verdict:?}");
+    assert_eq!(verdict.check, Some("daemon.ended"), "{verdict:?}");
+    assert_eq!(evidence(&verdict, "cause"), SdkValue::text("none_recorded"));
+    // its folder there, its keys not
+    let folder = fake::keys_file(&home);
+    assert!(!folder.exists());
     let verdict = daemon_probe(&home);
     finding(&verdict, Status::Error, "daemon.answer");
     assert_eq!(
@@ -501,6 +509,78 @@ fn missing_or_malformed_keys_are_daemon_answer() {
     // nothing of a key is in the evidence
     let printed = layerfs_home::json::print(&verdict.evidence);
     assert!(!printed.contains("[1,1"), "{printed}");
+}
+
+/// A daemon that ended itself after idling (its recorded process gone,
+/// the idle marker the last line of its log) is `daemon.ended` before
+/// anything is dialled: a notice, or a warning naming the Workspace records
+/// of its Store left. Its log without the marker is a crash, which only
+/// the host environment's probe proves lost: here its daemon is dialled.
+#[test]
+fn a_daemon_that_ended_idle_is_daemon_ended() {
+    let home = home();
+    let address = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    };
+    fake::keys(&home, &address, vec![51; 32]);
+    let folder = fake::keys_file(&home).parent().unwrap().to_path_buf();
+    let run = home.join("run-s");
+    std::fs::create_dir_all(&run).unwrap();
+    // a process that has ended, as its record names it
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let seen = layerfs_os::process::LocalProcess::observe(child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let record = layerfs_sandbox::record::DaemonRecord::local(layerfs_sandbox::record::Local {
+        platform: "mac".to_owned(),
+        name: "layerfs-sb".to_owned(),
+        container: "ab".repeat(32),
+        runtime: "process",
+        uid: layerfs_home::lock::flock::euid(),
+        gid: layerfs_home::lock::flock::egid(),
+        directory: run.display().to_string(),
+        port: Some(9),
+        process: Some((seen.pid, seen.start, format!("{:032x}", seen.boot.unwrap()))),
+        image: "local".to_owned(),
+        labels: Vec::new(),
+        network: None,
+    });
+    layerfs_home::disk::write_record(
+        &folder.join("record.json"),
+        &record.of_store("s", 4).to_record(),
+    )
+    .unwrap();
+    std::fs::write(
+        run.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\nLAYERFS_DAEMON_IDLE_EXIT\n",
+    )
+    .unwrap();
+    let verdict = daemon_probe(&home);
+    assert_eq!(verdict.status, Status::Notice, "{verdict:?}");
+    assert_eq!(verdict.check, Some("daemon.ended"), "{verdict:?}");
+    assert_eq!(evidence(&verdict, "cause"), SdkValue::text("ended_idle"));
+    assert!(verdict.no_fix_reason.is_some(), "{verdict:?}");
+    // a Workspace record of its Store left: a warning naming it
+    fake::recorded(&home, &fake::id(1), "agent");
+    let verdict = daemon_probe(&home);
+    finding(&verdict, Status::Warning, "daemon.ended");
+    assert!(
+        verdict.message.as_deref().unwrap().contains("sb:agent"),
+        "{verdict:?}"
+    );
+    assert_eq!(evidence(&verdict, "workspaces_recorded"), SdkValue::Int(1));
+    // no idle marker: not proven ended here, and its daemon is dialled
+    std::fs::write(
+        run.join("daemon.log"),
+        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\n",
+    )
+    .unwrap();
+    let verdict = daemon_probe(&home);
+    finding(&verdict, Status::Error, "daemon.answer");
 }
 
 #[test]

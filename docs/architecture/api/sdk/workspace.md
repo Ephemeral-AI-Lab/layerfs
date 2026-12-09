@@ -215,9 +215,12 @@ handle its unmount takes). Whether such a Workspace holds changes is read
 from the overlay its daemon left, once and read-only (SQLite
 `SQLITE_OPEN_READ_ONLY`, nothing written beside it): every overlay starts
 as a copy of the empty template and the daemon writes rows only for a
-change, so one with no row in any table but `cleanup_task` holds none; one
-with rows, or one that cannot be read (not SQLite, torn by the crash),
-holds changes, some of which may be uncommitted (rows a Commit took stay
+change, so one with no row in any table but `cleanup_task` holds none
+(rows of the orphan domain, generation -1, which only files unlinked while
+open reach, are no change either); one
+with rows, or one that cannot be read (not SQLite, torn by the crash), or
+one the records cannot place (the Workspace record names no namespace, or
+no record names the daemon's run folder), holds changes, some of which may be uncommitted (rows a Commit took stay
 until the daemon retires them, so a Workspace that crashed just after a
 Commit is taken to hold changes;
 [`discovery.rs`](../../../../control/crates/layerfs-sandbox/src/record/discovery.rs)
@@ -234,7 +237,11 @@ its mount home (a `--path` folder stays), and forgets those records with
 the daemon's, without a word for a Workspace that holds no change. While
 one holds changes it refuses `InUse` before it reclaims anything, naming
 them (next field `workspaces`) and their `--discard` unmount in the
-message, with no `fix`, so no mount deletes changes no Commit took. In any
+message, with no `fix`, so no mount deletes changes no Commit took. The
+same holds when no daemon of the Store is recorded at all: the start of a
+new one removes the folder an unrecorded daemon left, overlays and all, so
+a Workspace record of that Store whose overlay there holds changes refuses
+it `InUse` first. In any
 Sandbox, a placement that cannot prove the recorded daemon's process gone
 refuses `Busy` and reclaims nothing; its message names the process id to
 look at (`ps -p <pid>`) and says to stop it if it is a LayerFS daemon,

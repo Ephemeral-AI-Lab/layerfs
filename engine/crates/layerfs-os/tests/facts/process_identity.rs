@@ -61,10 +61,9 @@ fn a_process_is_gone_only_on_proof() {
 }
 
 /// After a reboot the recorded id may belong to another user's process,
-/// which this user cannot read (macOS refuses `proc_pidinfo` on pid 1 to
-/// anyone but root): another boot read without error is proof whatever the
-/// process read answers, while the same boot and an unreadable process
-/// prove nothing.
+/// which this user may not be able to read: another boot read without
+/// error is proof whatever the process read answers, while the same boot
+/// and an unreadable process prove nothing.
 #[test]
 fn another_boot_is_gone_even_when_the_id_cannot_be_read() {
     let me = LocalProcess::observe(std::process::id()).unwrap();
@@ -83,6 +82,36 @@ fn another_boot_is_gone_even_when_the_id_cannot_be_read() {
         }
         .gone());
     }
+}
+
+/// In the same boot, an id reused by another user's process (pid 1 is
+/// root's; macOS refuses `proc_pidinfo` on it to anyone but root) is read
+/// all the same (macOS through `sysctl`): a recorded process of another
+/// start time under it is proven gone, and the one that runs there is
+/// alive and not gone.
+#[test]
+fn another_users_process_under_the_id_is_read() {
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    let init = process::stat(1).unwrap();
+    assert!(!init.ended());
+    let running = LocalProcess {
+        pid: 1,
+        start: init.start,
+        boot: me.boot,
+    };
+    assert_eq!(LocalProcess::observe(1).unwrap(), running);
+    assert!(running.alive());
+    assert!(!running.gone());
+    let reused = LocalProcess {
+        start: init.start + 1,
+        ..running
+    };
+    assert!(!reused.alive());
+    assert!(reused.gone());
+    let (_, listed) = (process::processes().unwrap().into_iter())
+        .find(|(pid, _)| *pid == 1)
+        .unwrap();
+    assert_eq!(listed.start, init.start);
 }
 
 #[test]

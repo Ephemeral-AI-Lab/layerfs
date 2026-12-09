@@ -1,6 +1,8 @@
 //! macOS process facts, which Linux reads from `/proc`: a process's state, group
 //! and start time (`proc_pidinfo`, a system call: `ps` is setuid root, which a
-//! Seatbelt-sandboxed caller may not execute) and this boot's identity
+//! Seatbelt-sandboxed caller may not execute; for another user's process,
+//! which `proc_pidinfo` refuses `EPERM`, the `kinfo_proc` `sysctl` lists,
+//! which needs no permission) and this boot's identity
 //! (`sysctlbyname`, the system call behind the `sysctl` tool, so reading it
 //! starts no process). Each fact is read once; nothing is retried. The mount table and a forced unmount stay with
 //! the Sandbox driver (layerfs-project#112 split them from this file).
@@ -45,7 +47,12 @@ fn invalid(what: &'static str) -> io::Error {
 /// State, process group and start time of `pid` from the kernel
 /// (`proc_pidinfo`, `PROC_PIDTBSDINFO`); `NotFound` when no such process
 /// exists. Not `ps`: it is setuid root, and a sandboxed caller (dsh's
-/// Seatbelt profile for agents' bash) may not execute it.
+/// Seatbelt profile for agents' bash) may not execute it. A read
+/// `proc_pidinfo` refuses for any reason but `ESRCH` (another user's
+/// process is `EPERM`; a failure may also carry no error number) is made
+/// again through `sysctl` ([`listed`]), which needs no permission: a pid
+/// reused by another user's process is then read, and its other start
+/// time proves the recorded process gone.
 #[allow(unsafe_code)]
 pub fn stat(pid: u32) -> io::Result<Stat> {
     let id = i32::try_from(pid).map_err(|_| invalid("process id width"))?;
@@ -63,10 +70,10 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
     };
     if got <= 0 {
         let error = io::Error::last_os_error();
-        return Err(match error.raw_os_error() {
-            Some(libc::ESRCH) | Some(0) | None => io::Error::from(io::ErrorKind::NotFound),
-            _ => error,
-        });
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Err(io::Error::from(io::ErrorKind::NotFound)),
+            _ => listed(pid),
+        };
     }
     if got != size {
         return Err(invalid("proc_bsdinfo size"));
@@ -82,19 +89,91 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
 /// `ps`'s state letters for `p_stat`, and the start time in microseconds:
 /// equal for the same process, different for another under the same id.
 fn from_info(info: &libc::proc_bsdinfo) -> Stat {
-    let state = match info.pbi_status {
-        1 => b'I',
-        2 => b'R',
+    Stat {
+        state: letter(info.pbi_status),
+        group: info.pbi_pgid,
+        start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+    }
+}
+
+/// `ps`'s state letter for `p_stat` value `status`.
+fn letter(status: u32) -> u8 {
+    match status {
+        libc::SIDL => b'I',
+        libc::SRUN => b'R',
         3 => b'S',
         4 => b'T',
         libc::SZOMB => b'Z',
         _ => b'?',
-    };
-    Stat {
-        state,
-        group: info.pbi_pgid,
-        start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
     }
+}
+
+/// The size of `struct kinfo_proc` (`<sys/sysctl.h>`) on 64-bit macOS
+/// (arm64 and x86_64), which the libc crate does not define, and the
+/// offsets [`listed`] reads in it: `kp_proc.p_starttime` (a `timeval`:
+/// `tv_sec` then `tv_usec`), `kp_proc.p_stat`, `kp_proc.p_pid` and
+/// `kp_eproc.e_pgid` (checked against the SDK's `offsetof`).
+const KINFO_SIZE: usize = 648;
+const KINFO_START_SEC: usize = 0;
+const KINFO_START_USEC: usize = 8;
+const KINFO_STAT: usize = 36;
+const KINFO_PID: usize = 40;
+const KINFO_PGID: usize = 564;
+
+/// [`stat`] read through `sysctl` (`CTL_KERN`, `KERN_PROC`,
+/// `KERN_PROC_PID`): the `kinfo_proc` the kernel lists for `pid`, which it
+/// gives any caller. Its start time is the one `proc_pidinfo` reads (the
+/// process's `p_start`); `NotFound` when the kernel lists no process of
+/// that id; a listing of another size or another pid is `InvalidData`.
+#[allow(unsafe_code)]
+fn listed(pid: u32) -> io::Result<Stat> {
+    let id = i32::try_from(pid).map_err(|_| invalid("process id width"))?;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, id];
+    let mut words = [0u64; KINFO_SIZE / 8];
+    let mut size: libc::size_t = KINFO_SIZE;
+    // SAFETY: `name` holds the 4 integers named; the kernel writes at most
+    // `size` bytes into `words`, which holds `KINFO_SIZE`, and stores the
+    // count in `size`; no new value is set (null pointer, length 0).
+    let rc = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            4,
+            words.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if size == 0 {
+        return Err(io::Error::from(io::ErrorKind::NotFound));
+    }
+    if size != KINFO_SIZE {
+        return Err(invalid("kinfo_proc size"));
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let four = |at: usize| -> io::Result<[u8; 4]> {
+        (bytes.get(at..at + 4).and_then(|b| b.try_into().ok())).ok_or_else(|| invalid("kinfo_proc"))
+    };
+    let eight = (bytes.get(KINFO_START_SEC..KINFO_START_SEC + 8))
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .ok_or_else(|| invalid("kinfo_proc"))?;
+    if i32::from_ne_bytes(four(KINFO_PID)?) != id {
+        return Err(invalid("kinfo_proc pid"));
+    }
+    let seconds = u64::try_from(i64::from_ne_bytes(eight)).map_err(|_| invalid("p_starttime"))?;
+    let micros = u64::try_from(i32::from_ne_bytes(four(KINFO_START_USEC)?))
+        .map_err(|_| invalid("p_starttime"))?;
+    let status = *bytes.get(KINFO_STAT).ok_or_else(|| invalid("kinfo_proc"))?;
+    let group =
+        u32::try_from(i32::from_ne_bytes(four(KINFO_PGID)?)).map_err(|_| invalid("e_pgid"))?;
+    Ok(Stat {
+        state: letter(u32::from(status)),
+        group,
+        start: seconds * 1_000_000 + micros,
+    })
 }
 
 /// Every process now, with its stat (`proc_listallpids`); a process that

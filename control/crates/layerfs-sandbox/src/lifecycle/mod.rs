@@ -22,6 +22,8 @@ pub(crate) mod machine_stop;
 #[doc(hidden)]
 pub mod mount_intents;
 pub mod network;
+/// What a placement checks before it reclaims or starts a daemon.
+pub(crate) mod reclaim_checks;
 #[doc(hidden)]
 pub mod registry;
 pub(crate) mod remove;

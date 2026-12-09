@@ -134,6 +134,7 @@ findings answers the first.
 | `worker.retained` | worker | notice | the worker retains write records |
 | `sandbox.runtime` | sandbox | error | the runtime is not the recorded one (pid, start time, boot) |
 | `sandbox.network` | sandbox | error | a namespaces Sandbox's network is not there |
+| `daemon.ended` | daemon | notice, warning | ended itself idle, lost, or recorded nowhere: the next mount starts one (warning while Workspace records of its Store are left) |
 | `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello |
 | `daemon.phase` | daemon | warning, error | installing or starting (warning), or a retained startup failure (error) |
 | `daemon.store_session` | daemon | error | the daemon's Store session is quarantined, uncertain or stale |
