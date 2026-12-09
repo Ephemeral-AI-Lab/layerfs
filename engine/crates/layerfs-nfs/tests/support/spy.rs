@@ -50,6 +50,8 @@ pub struct Watch {
     pub pause_getattr: Mutex<Option<PauseGetattr>>,
     pub pause_read: Mutex<Option<PauseRead>>,
     pub pause_mutation: Mutex<Option<PauseMutation>>,
+    /// One directory window that, once read, waits before the export sees it.
+    pub pause_directory: Mutex<Option<PauseMutation>>,
     pub obscure_file_close: AtomicBool,
     pub file_closes: Mutex<Vec<u64>>,
     /// Store readers a request took for a base demand: at most one per reply,
@@ -102,8 +104,18 @@ impl RequestServices for Request {
         attributes: bool,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
         self.watch.directory_visits.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+        let pause = self.watch.pause_directory.lock().unwrap().take();
+        let future = self
+            .inner
+            .directory_visit(mount, serial, handle, offset, after, attributes);
+        Box::pin(async move {
+            let window = future.await?;
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(window)
+        })
     }
     fn directory_attributes(
         &self,

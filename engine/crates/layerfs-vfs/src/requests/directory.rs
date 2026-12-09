@@ -188,9 +188,18 @@ impl DirectoryStream {
     /// opened, starting after `name` among the directory's names, whether or
     /// not `name` is still one of them: the NFS export resumes a client's
     /// listing at the name its cookie stands for when the descriptor that
-    /// published that name was closed. No dot follows. A later request at
-    /// the descriptor's start reuses this reply only if its names are that
-    /// window's first names, as for any published reply.
+    /// published that name was closed. No dot follows.
+    ///
+    /// The visit reads offset 2, so the reply it publishes is labelled as
+    /// listed from the directory's first name, not after `name`: an offer
+    /// takes its label from the offset's cursor (`offer_kernel_cookies`).
+    /// Two things keep that label harmless, and a caller must keep both.
+    /// No request reads offset 0 of such a descriptor, so the label never
+    /// turns into a rewind (the NFS export opens a fresh descriptor for
+    /// cookie 0; FUSE never calls this). A later request at offset 1 or 2
+    /// of it reuses this reply only if its window begins with exactly this
+    /// reply's names, which happens only when no current name sorts before
+    /// them, where listing from the start and after `name` agree.
     pub async fn prepare_after(
         services: Arc<dyn RequestServices>,
         mount: KernelMount,

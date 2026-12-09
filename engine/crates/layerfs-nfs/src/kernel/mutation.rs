@@ -343,6 +343,7 @@ impl Kernel {
             (Err(status), _) => return Err(status),
         };
         self.entry_taken(&stat, parent, name);
+        self.name_added(parent, name);
         if let Some(file) = file {
             self.file_taken(stat.serial, file.owner_id(), &stat, true);
         }
@@ -396,6 +397,7 @@ impl Kernel {
         })?;
         let stat = published.stat.ok_or(Status::ServerFault)?;
         self.entry_taken(&stat, parent, name);
+        self.name_added(parent, name);
         let rest = Sattr {
             mode: None,
             size: None,
@@ -418,6 +420,7 @@ impl Kernel {
         })?;
         let stat = published.stat.ok_or(Status::ServerFault)?;
         self.entry_taken(&stat, parent, name);
+        self.name_added(parent, name);
         Ok((stat, published.wcc[0].clone()))
     }
     /// The silly-named serial `name` denotes in `parent`, if any.
@@ -539,6 +542,7 @@ impl Kernel {
             self.trace_main_file("REMOVE", parent, name, detached.serial, "Ok");
         }
         self.finish_unlink(parent, name, retire, published.detached);
+        self.name_removed(parent, name);
         Ok(published.wcc[0].clone())
     }
     /// RMDIR.
@@ -554,6 +558,7 @@ impl Kernel {
             |_| Ok(MutationInput::Named(remove::rmdir(parent, checked))),
         )?;
         self.finish_unlink(parent, name, retire, published.detached);
+        self.name_removed(parent, name);
         Ok(published.wcc[0].clone())
     }
     /// RENAME, replacing the destination. A rename onto a client silly name
@@ -623,6 +628,7 @@ impl Kernel {
                         Ok(MutationInput::Named(remove::unlink(from, source_name)))
                     })?;
                 self.companion_drop_for(from, name);
+                self.name_removed(from, name);
                 if source.namespace_refs <= 1 {
                     // The last name of the inode went with the silly rename.
                     self.companion_drop_inode(source.serial);
@@ -655,6 +661,10 @@ impl Kernel {
         )?;
         self.finish_unlink(to, new_name, retire, published.detached.clone());
         self.renamed_taken(from, name, to, new_name, published.moved.as_ref());
+        if (from, name) != (to, new_name) {
+            self.name_removed(from, name);
+            self.name_added(to, new_name);
+        }
         Ok(published.wcc.clone())
     }
     /// Records where a completed RENAME left the moved inode: the facts the
@@ -709,6 +719,7 @@ impl Kernel {
         let stat = published.stat.ok_or(Status::ServerFault)?;
         // The engine took one more lookup reference; the export holds one.
         self.entry_taken(&stat, parent, name);
+        self.name_added(parent, name);
         self.trace_main_file("LINK", parent, name, stat.serial, "Ok");
         Ok((stat, published.wcc[0].clone()))
     }

@@ -7,10 +7,20 @@
 //! cookie for that (directory, name), the same in every enumeration, reply
 //! and install. A continuation reads on after that name whatever verifier
 //! the client sends: on the latest open descriptor that published it, on a
-//! fresh descriptor started after the name, or after the name a fresh
-//! listing finds with a forgotten cookie (see [`Kernel::continuing`] for the
-//! macOS client this serves). A cookie no name has, or an engine offset a
-//! rewind retired, is `NFS3ERR_BAD_COOKIE`; the client then lists again from 0.
+//! fresh descriptor started after the name (also a name since removed), or
+//! after the name a fresh listing finds with a forgotten cookie (see
+//! [`Kernel::continuing`] for the macOS client this serves). The descriptor
+//! stays claimed until the reply's cookies are recorded.
+//!
+//! A cookie no name has is `NFS3ERR_BAD_COOKIE`, as an engine offset a
+//! rewind retired would be (this export never reads one: cookie 0 always
+//! opens a fresh descriptor). The macOS client ends the reader's listing
+//! there without an error; a Linux client (as read from `fs/nfs/dir.c`,
+//! v6.12, not tested here) drops its cached listing and searches it again,
+//! and ends the listing silently when an uncached retry at the same cookie
+//! is refused too. So a cookie this export issued comes to it only for a
+//! name whose entry it no longer keeps: one removed by another route or
+//! two prunings ago (see [`Kernel::name_removed`]).
 //!
 //! One reply carries at most one engine window: exactly the names that fit
 //! the client's byte budget are published. A window that listed the
@@ -25,7 +35,7 @@
 //! Each handle sent takes one kernel lookup reference when its offset is
 //! first published in that same job.
 use crate::{
-    kernel::{read::failure, wait::wait, Kernel, Resume},
+    kernel::{read::failure, wait::wait, DirectoryClaim, Kernel, Resume},
     protocol::{
         attributes::{post_op_maybe, Identity, Status},
         handle::HANDLE_BYTES,
@@ -141,29 +151,36 @@ impl Entries {
 /// The encoded `READDIR3resok`/`READDIRPLUS3resok` body after the status,
 /// or the failure status.
 pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
-    let (handle, stream) =
+    // The claim keeps another enumeration's open from evicting the
+    // descriptor before this reply's cookies are recorded.
+    let (claim, stream) =
         match kernel.continuing(request.serial, request.cookie, request.verifier)? {
-            Resume::At(handle, offset) => (handle, prepare(kernel, &request, handle, offset)?),
+            Resume::At(claim, offset) => {
+                let stream = prepare(kernel, &request, claim.handle(), offset)?;
+                (claim, stream)
+            }
             Resume::After(name) => {
-                let handle = kernel.open_directory(request.serial)?;
+                let claim = kernel.open_directory(request.serial)?;
                 let (services, id) = kernel.request()?;
                 let stream = wait(DirectoryStream::prepare_after(
                     services,
                     kernel.mount(),
                     id,
                     request.serial,
-                    handle,
+                    claim.handle(),
                     name,
                     request.plus,
                 ))
                 .map_err(directory_failure)?;
-                (handle, stream)
+                (claim, stream)
             }
             Resume::Search => {
-                let (handle, offset) = search(kernel, request.serial, request.cookie)?;
-                (handle, prepare(kernel, &request, handle, offset)?)
+                let (claim, offset) = search(kernel, request.serial, request.cookie)?;
+                let stream = prepare(kernel, &request, claim.handle(), offset)?;
+                (claim, stream)
             }
         };
+    let handle = claim.handle();
     let mut entries = Entries {
         out: Writer::with_capacity(request.budget.min(64 * 1024)),
         used: FIXED,
@@ -296,13 +313,15 @@ fn prepare(
     ))
     .map_err(directory_failure)
 }
-/// The descriptor and engine offset after the listed name of `serial` whose
-/// client cookie is `cookie`, for a cookie this export no longer remembers:
-/// a fresh descriptor lists the directory from its first name, one engine
-/// window per visit, each published and its names given their cookies,
-/// until one has `cookie`. No name having it is `NFS3ERR_BAD_COOKIE`.
-fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(u64, u64), Status> {
-    let handle = kernel.open_directory(serial)?;
+/// The claimed descriptor and the engine offset after the listed name of
+/// `serial` whose client cookie is `cookie`, for a cookie this export no
+/// longer remembers: a fresh descriptor lists the directory from its first
+/// name, one engine window per visit, each published and its names given
+/// their cookies, until one has `cookie` or the directory ends. No name
+/// having it is `NFS3ERR_BAD_COOKIE`, and the export remembers that, so the
+/// same cookie is refused again without a listing.
+fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(DirectoryClaim<'_>, u64), Status> {
+    let claim = kernel.open_directory(serial)?;
     let mut offset = 2;
     loop {
         let (services, id) = kernel.request()?;
@@ -311,30 +330,33 @@ fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(u64, u64), Statu
             kernel.mount(),
             id,
             serial,
-            handle,
+            claim.handle(),
             offset,
             false,
         ))
         .map_err(directory_failure)?;
         let batch = match wait(stream.next()).map_err(directory_failure)? {
-            DirectoryStep::End(_) => return Err(Status::BadCookie),
+            DirectoryStep::End(_) => break,
             DirectoryStep::Batch(batch) => batch,
         };
         let listed: Vec<(Vec<u8>, u64)> = batch
             .entries()
             .map(|(entry, offset)| (entry.name.clone(), offset))
             .collect();
+        let at_end = batch.at_end(listed.len());
         drop(wait(batch.accept(listed.len())).map_err(directory_failure)?);
         let offsets: Vec<u64> = listed.iter().map(|(_, offset)| *offset).collect();
-        let cookies = kernel.published_cookies(serial, handle, listed);
+        let cookies = kernel.published_cookies(serial, claim.handle(), listed);
         if let Some(index) = cookies.iter().position(|listed| *listed == cookie) {
-            return Ok((handle, offsets[index]));
+            return Ok((claim, offsets[index]));
         }
         match offsets.last() {
-            Some(last) => offset = *last,
-            None => return Err(Status::BadCookie),
+            Some(last) if !at_end => offset = *last,
+            _ => break,
         }
     }
+    kernel.cookie_refused(serial, cookie);
+    Err(Status::BadCookie)
 }
 fn directory_failure(failure: DirectoryFailure) -> Status {
     if failure.rewound() {

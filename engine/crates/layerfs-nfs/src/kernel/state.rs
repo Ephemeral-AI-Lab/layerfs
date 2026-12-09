@@ -29,6 +29,9 @@ pub const LOOKUPS_HELD: usize = 65_536;
 /// Listed names an export keeps by default; the first pruning of names no
 /// open descriptor published comes at twice this many.
 pub const COOKIES_HELD: usize = 65_536;
+/// Cookies remembered as refused after a listing of their whole directory
+/// found no name for them; the set is cleared when it reaches this many.
+pub(super) const REFUSED_HELD: usize = 1024;
 /// Remembered names beyond which a handle of a forgotten serial is stale.
 pub(super) const NAMES_HELD: usize = 4 * 1024 * 1024;
 /// Parents resolved again for one handle at most (directory depth).
@@ -44,11 +47,17 @@ pub(crate) struct Cookie {
     /// The name the cookie follows in its directory.
     pub name: Box<[u8]>,
     /// The latest descriptor that published the name and the engine offset
-    /// it published it at; `None` once forgotten by an install.
+    /// it published it at. `None` only for a name this export removed after
+    /// its entry was pruned: the removal records the name again, with no
+    /// publisher, so its cookie still resumes after it (see
+    /// [`Kernel::name_removed`]).
     pub publisher: Option<(u64, u64)>,
     /// The cookie is not its name's hash, or another name probed past it:
     /// never pruned, so both names keep their cookies.
     pub pinned: bool,
+    /// [`Table::cookie_prunings`] when this export last removed the name:
+    /// the next pruning keeps it.
+    pub removed: Option<u64>,
 }
 /// An EXCLUSIVE CREATE's verifier, the serial it created and its last use.
 pub(crate) type Verified = ([u8; 8], u64, u64);
@@ -79,6 +88,9 @@ pub(crate) struct Table {
     pub retiring_files: HashMap<u64, u64>,
     /// Directory descriptor -> (directory serial, last use).
     pub directories: HashMap<u64, (u64, u64)>,
+    /// Directory descriptor -> the requests that claim it. Eviction passes
+    /// over a claimed descriptor (see [`super::DirectoryClaim`]).
+    pub directory_claims: HashMap<u64, usize>,
     /// The listed names: (directory serial, client cookie) -> the name the
     /// cookie stands for and the latest open descriptor that published it.
     /// A name's cookie is a keyed hash of (directory serial, name), so
@@ -89,6 +101,16 @@ pub(crate) struct Table {
     pub cookie_key: std::hash::RandomState,
     /// Entries [`Table::cookies`] kept after its last pruning.
     pub cookies_pruned: usize,
+    /// Prunings of [`Table::cookies`] so far.
+    pub cookie_prunings: u64,
+    /// Names marked removed since the last pruning. At most the export's
+    /// `cookies_held` are, so what one pruning keeps for them is bounded.
+    pub cookies_removed: usize,
+    /// (directory serial, cookie) pairs that a listing of the whole
+    /// directory found no name for: refused again without a listing, until
+    /// a reply gives a name that cookie, a name is made in the directory or
+    /// an install clears it. At most [`REFUSED_HELD`].
+    pub cookies_refused: HashSet<(u64, u64)>,
     /// Silly-renamed inodes: (directory, client name) -> serial. Their
     /// descriptors are never evicted; their source name is gone.
     pub silly: HashMap<Named, u64>,
