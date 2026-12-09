@@ -42,6 +42,9 @@ pub struct Rig {
     pub lookups_held: usize,
     /// The listed-name bound exports of this rig are configured with.
     pub cookies_held: usize,
+    /// A fixed cookie hash for the exports this rig serves; `None` keeps
+    /// the keyed one.
+    pub cookie_hash: Option<layerfs_nfs::kernel::CookieHash>,
     /// Resident memory budget for AppleDouble companion bodies.
     pub companion_resident_bytes: usize,
     /// Maximum AppleDouble companion index entries held at once.
@@ -151,6 +154,7 @@ impl Rig {
             entries: initialized.entries,
             lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
             cookies_held: layerfs_nfs::kernel::COOKIES_HELD,
+            cookie_hash: None,
             companion_resident_bytes: layerfs_nfs::apple_double::companions::RESIDENT_BYTES,
             companions_held: layerfs_nfs::apple_double::companions::HELD,
             companion_spill_dir: None,
@@ -197,6 +201,7 @@ impl Rig {
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,
+                cookie_hash: self.cookie_hash,
                 companion_spill_dir: Some(self.spill_dir("export")),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
@@ -269,6 +274,7 @@ impl Rig {
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,
+                cookie_hash: self.cookie_hash,
                 companion_spill_dir: Some(self.spill_dir(&format!("view-{}", view.1.owner_id()))),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,

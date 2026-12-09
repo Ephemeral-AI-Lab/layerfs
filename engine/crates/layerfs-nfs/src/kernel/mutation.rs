@@ -539,6 +539,7 @@ impl Kernel {
             self.trace_main_file("REMOVE", parent, name, detached.serial, "Ok");
         }
         self.finish_unlink(parent, name, retire, published.detached);
+        self.name_removed(parent, name);
         Ok(published.wcc[0].clone())
     }
     /// RMDIR.
@@ -554,6 +555,7 @@ impl Kernel {
             |_| Ok(MutationInput::Named(remove::rmdir(parent, checked))),
         )?;
         self.finish_unlink(parent, name, retire, published.detached);
+        self.name_removed(parent, name);
         Ok(published.wcc[0].clone())
     }
     /// RENAME, replacing the destination. A rename onto a client silly name
@@ -623,6 +625,7 @@ impl Kernel {
                         Ok(MutationInput::Named(remove::unlink(from, source_name)))
                     })?;
                 self.companion_drop_for(from, name);
+                self.name_removed(from, name);
                 if source.namespace_refs <= 1 {
                     // The last name of the inode went with the silly rename.
                     self.companion_drop_inode(source.serial);
@@ -655,6 +658,9 @@ impl Kernel {
         )?;
         self.finish_unlink(to, new_name, retire, published.detached.clone());
         self.renamed_taken(from, name, to, new_name, published.moved.as_ref());
+        if (from, name) != (to, new_name) {
+            self.name_removed(from, name);
+        }
         Ok(published.wcc.clone())
     }
     /// Records where a completed RENAME left the moved inode: the facts the

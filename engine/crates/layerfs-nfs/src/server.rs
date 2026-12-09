@@ -48,6 +48,10 @@ pub struct ExportConfig {
     /// descriptor published (see [`crate::kernel::Kernel::continuing`]);
     /// [`crate::kernel::COOKIES_HELD`] by default.
     pub cookies_held: usize,
+    /// A fixed hash that numbers listed names in place of the export's
+    /// keyed one (see [`crate::kernel::Kernel::hashing_cookies`]): for tests
+    /// that make names collide. `None`, the default, keeps the keyed hash.
+    pub cookie_hash: Option<crate::kernel::CookieHash>,
     /// Scratch directory where AppleDouble companion bodies spill when resident
     /// bytes exceed [`Self::companion_resident_bytes`]. Removed when set and
     /// when the export releases.
@@ -72,6 +76,7 @@ impl ExportConfig {
             refuse_apple_double: true,
             lookups_held: crate::kernel::LOOKUPS_HELD,
             cookies_held: crate::kernel::COOKIES_HELD,
+            cookie_hash: None,
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
@@ -181,7 +186,8 @@ impl Server {
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
             .holding(config.lookups_held)
-            .holding_cookies(config.cookies_held);
+            .holding_cookies(config.cookies_held)
+            .hashing_cookies(config.cookie_hash);
         kernel.configure_companions(
             config.companion_spill_dir.clone(),
             config.companion_resident_bytes,

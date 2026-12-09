@@ -39,7 +39,7 @@
 //! Everything still held is given back by [`Kernel::release`], which runs
 //! before the engine mount is revoked.
 mod descriptors;
-pub use descriptors::Resume;
+pub use descriptors::{DirectoryClaim, Resume};
 mod file_claim;
 pub use file_claim::FileCloseFailure;
 pub mod mutation;
@@ -54,5 +54,6 @@ pub(crate) mod wait;
 pub use released::Released;
 pub(crate) use state::Table;
 pub use state::{
-    Kernel, COOKIES_HELD, DIRECTORIES_HELD, FILES_HELD, LOOKUPS_HELD, RECENT_KEPT, VERIFIERS_HELD,
+    CookieHash, Kernel, COOKIES_HELD, DIRECTORIES_HELD, FILES_HELD, LOOKUPS_HELD, RECENT_KEPT,
+    VERIFIERS_HELD,
 };
