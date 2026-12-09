@@ -103,6 +103,7 @@ drawn once per export; it makes guessing costly and does not authenticate.
 | `LOOKUPS_HELD` (default `lookups_held`) | 65,536 | Least recently used references forgotten down to three quarters; a serial with a descriptor, silly name or held child is skipped; names kept | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | `RECENT_KEPT` | 64 most recent uses | Never collected | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | `FILES_HELD`, `DIRECTORIES_HELD` | 1,024 files, 256 directories | Least recently used descriptor retired. A file descriptor in use closes after the final claim | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs) |
+| `COOKIES_HELD` (`cookies_held`) | 65,536 listed names | When the table exceeds twice its size after the last pruning (first at 131,072), names that no open descriptor published, and that are not pinned by a hash collision, are forgotten. A cookie is its name's hash, so forgetting renumbers nothing, and a forgotten cookie is found again by listing the directory. Each name is stored once, about 100 B plus the name (about 160 B for a 60-byte name), so about 21 MB at the first pruning; afterwards the table stays at most twice the names the open descriptors published | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs) |
 | `VERIFIERS_HELD` | 1,024 | EXCLUSIVE CREATE verifiers kept for retransmission | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | `NAMES_HELD` | 4 Mi names | No new name remembered. A collected directory with no name is stale | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 
@@ -110,16 +111,26 @@ drawn once per export; it makes guessing costly and does not authenticate.
 
 ```text
  READDIR / READDIRPLUS (handle, cookie, cookieverf, maxcount)
-   cookie 0  -> open_directory: fresh descriptor; verifier = its id
-   cookie >0 -> descriptor (serial, verifier) still open? no: BAD_COOKIE
-   cookies: 1 = ".", 2 = "..", then engine-published offsets
+   cookie 0    -> open_directory: fresh descriptor; verifier = its id
+   cookie 1, 2 -> the verifier's descriptor if open for serial, else fresh
+   cookie >2   -> the name it stands for, whatever the verifier:
+                    its latest publisher open   -> that descriptor, its offset
+                    publisher closed            -> fresh descriptor after the name
+                    name forgotten (pruned)     -> fresh descriptor lists from
+                                                   the start until a name has it
+                    no listed name has it       -> BAD_COOKIE
+   entry cookie: keyed hash of (directory serial, name), 3 <= c < 2^62,
+                 the same in every enumeration, reply and install
    one reply = at most one engine window; entries that fit maxcount
-   -> publish_cookies(those names); eof only when the window ended and fit
+   -> publish those names; one table lock: cookies + latest publisher,
+      written into the reply before it is sent
 ```
 
 | Rule | Source |
 | --- | --- |
-| The cookie is the engine's kernel offset on one implicit directory descriptor named by `cookieverf`; a retired offset or a listing continued after an install is `NFS3ERR_BAD_COOKIE`, and the client lists again | [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
+| A listing reads the engine's kernel offsets on one implicit directory descriptor; a cookie that no name of the directory has, a retired offset, or a forgotten cookie whose name is gone is `NFS3ERR_BAD_COOKIE`, and the client lists again | [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
+| A listed name's client cookie is a keyed hash of (directory serial, name), drawn once per export, between 3 and 2^62. If another name of the directory already holds that hash, the name takes the next free value, and both names are pinned. A cookie resumes after its name whatever `cookieverf` says: on the latest open descriptor that published it; when that descriptor was closed (LRU, an unlink, an install), on a fresh descriptor whose first visit starts after the name (`DirectoryStream::prepare_after`); and when the name was forgotten, after the name a fresh listing finds with that cookie. The macOS client needs this. It keeps one verifier per directory node, the last any reply carried, zeroed when it drops its listing cache, so a process resumes its listing with another enumeration's verifier or with 0. It caches listing blocks by their first cookie and finds a reader's position by searching them for its cookie, so a block read again must carry the same cookies. Otherwise it skips the rest of the block, and on `NFS3ERR_BAD_COOKIE` it ends the listing, both without an error. Answering by verifier, or numbering names per enumeration, let rustc reading a large `deps` folder under parallel cargo miss crates (E0463) | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs), [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/requests/directory.rs) |
+| A reply takes the kernel table lock once for its names' cookies: hashing, collision probing and recording the publisher (O(names), at most one engine window), after the publishing visit and before the reply is sent; no engine call runs under it. A continuation takes it once to read its cookie's name and publisher | [`descriptors.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/descriptors.rs) |
 | READDIRPLUS reports the effective inode attributes, including overlay edits to names inherited from the base. A resident page reads missing overrides by serial in the listing visit. A cold page with possible overrides checks its reply prefix in a bounded local visit after returning the Store reader, and checks those bindings if publication intervened. An unverified entry can carry its name and cookie with both optional fields absent | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`directory_attrs.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory_attrs.rs) |
 | Each handle sent in READDIRPLUS takes its lookup reference when its cookie is published. Reused offsets take no new references | [`directory.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/directory.rs), [`cookie.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/cookie.rs) |
 | A window's inherited inode values cost one batch inode demand for each level of the inode tree the cache does not already answer (`lookup_many` reads a level's pages in one `read_canonical_batch`, resident levels cost none) and its ordinary file lengths one batch length demand (`provide_lengths`) while the cache can remember them (too small for one entry remembers nothing, so each file asks for its own length); entries memory already answers cost no Store reader. Names and kinds come first, the offer then truncates the window to the names the reply publishes, and only those names' facts are read, so a re-sent reply reads nothing for a name it does not send. Test counts where earlier visits warmed upper levels are not a fresh mount's first window | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`fetch.rs`](../../../../engine/crates/layerfs-vfs/src/base/fetch.rs) |

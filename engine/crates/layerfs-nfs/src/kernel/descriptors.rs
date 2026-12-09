@@ -2,11 +2,27 @@
 //! file descriptor per file and one directory descriptor per enumeration,
 //! both bounded, the least recently used closed first.
 use super::file_claim::FileClaim;
-use super::state::{Held, Kernel, DIRECTORIES_HELD, FILES_HELD};
+use super::state::{Cookie, Held, Kernel, Table, DIRECTORIES_HELD, FILES_HELD};
 use crate::kernel::wait::wait;
 use crate::protocol::attributes::Status;
 use layerfs_vfs::{ports::mount::ServiceError, KernelReadOperation, ViewStat};
 use std::collections::HashSet;
+use std::hash::BuildHasher;
+
+/// The largest client cookie: below 2^62, so no client's signed or 63-bit
+/// handling of a cookie ever changes it.
+const COOKIE_MAX: u64 = (1 << 62) - 1;
+
+/// Where a READDIR continues (see [`Kernel::continuing`]).
+pub enum Resume {
+    /// On this open descriptor, at this engine offset.
+    At(u64, u64),
+    /// After this name, on a descriptor this request opens.
+    After(Vec<u8>),
+    /// After the name whose cookie this is, which this export no longer
+    /// remembers: found by listing the directory from its start.
+    Search,
+}
 
 impl Kernel {
     /// The facts this export last published or observed for `serial` through
@@ -155,6 +171,118 @@ impl Kernel {
         }
         Ok(handle)
     }
+    /// Where a READDIR of `serial` at client `cookie` continues, the
+    /// `cookieverf` the client sent being `verifier`.
+    ///
+    /// Cookie 0 opens a fresh descriptor. Cookies 1 (after `.`) and 2 (after
+    /// `..`) continue the verifier's descriptor while it is open for
+    /// `serial`, else a fresh one: the same position in every enumeration,
+    /// so either is correct. Every later cookie stands for one listed name
+    /// (see [`Kernel::published_cookies`]) and continues after that name,
+    /// whatever the verifier: on the latest open descriptor that published
+    /// it; after the name on a fresh descriptor when that one was closed;
+    /// and, for a cookie whose name this export forgot, after the listed
+    /// name whose cookie it is. A cookie no listed name has is
+    /// `NFS3ERR_BAD_COOKIE`.
+    ///
+    /// The macOS client needs this. It keeps one verifier per directory, the
+    /// last any reply carried, and zeroes it when it drops its listing cache,
+    /// so a process resumes at its own cookie with another enumeration's
+    /// verifier, or with 0. It caches listing blocks by their first cookie
+    /// and finds a reader's position by searching those blocks for its
+    /// cookie, so a block read again must carry the same cookies; a cookie it
+    /// cannot find skips the rest of that block, and `NFS3ERR_BAD_COOKIE`
+    /// ends the listing, both without an error to the reader.
+    pub fn continuing(&self, serial: u64, cookie: u64, verifier: u64) -> Result<Resume, Status> {
+        if cookie == 0 {
+            return Ok(Resume::At(self.open_directory(serial)?, 0));
+        }
+        if cookie <= 2 {
+            let handle = match self.directory(serial, verifier) {
+                Some(handle) => handle,
+                None => self.open_directory(serial)?,
+            };
+            return Ok(Resume::At(handle, cookie));
+        }
+        let publisher = match self.table().cookies.get(&(serial, cookie)) {
+            Some(named) => named.publisher,
+            None => return Ok(Resume::Search),
+        };
+        if let Some((handle, offset)) = publisher {
+            if self.directory(serial, handle).is_some() {
+                return Ok(Resume::At(handle, offset));
+            }
+        }
+        // Copied only for a fresh descriptor; a pruning in between makes it
+        // a search.
+        Ok(match self.table().cookies.get(&(serial, cookie)) {
+            Some(named) => Resume::After(named.name.to_vec()),
+            None => Resume::Search,
+        })
+    }
+    /// Gives each `(name, engine offset)` descriptor `handle` of directory
+    /// `serial` published its client cookie, recording the descriptor as the
+    /// name's latest publisher: in one acquisition of the table, before the
+    /// reply is sent. A name's cookie is a keyed hash of (directory, name),
+    /// below 2^62 and at least 3; a name whose hash another name of the
+    /// directory holds takes the next free value, and both are then pinned.
+    /// Names no open descriptor published are pruned once the table doubled
+    /// since its last pruning; a pruned name keeps its cookie, since it is
+    /// its hash.
+    pub(crate) fn published_cookies(
+        &self,
+        serial: u64,
+        handle: u64,
+        published: Vec<(Vec<u8>, u64)>,
+    ) -> Vec<u64> {
+        let mut table = self.table();
+        let mut cookies = Vec::with_capacity(published.len());
+        for (name, offset) in published {
+            let mut cookie = hashed(&table, serial, &name);
+            let mut probed = false;
+            loop {
+                match table.cookies.get_mut(&(serial, cookie)) {
+                    Some(named) if *named.name == *name => {
+                        named.publisher = Some((handle, offset));
+                        named.pinned |= probed;
+                        break;
+                    }
+                    Some(other) => {
+                        other.pinned = true;
+                        probed = true;
+                        cookie = if cookie >= COOKIE_MAX { 3 } else { cookie + 1 };
+                    }
+                    None => {
+                        table.cookies.insert(
+                            (serial, cookie),
+                            Cookie {
+                                name: name.into_boxed_slice(),
+                                publisher: Some((handle, offset)),
+                                pinned: probed,
+                            },
+                        );
+                        break;
+                    }
+                }
+            }
+            cookies.push(cookie);
+        }
+        if table.cookies.len() > 2 * table.cookies_pruned.max(self.cookies_held) {
+            let Table {
+                cookies,
+                directories,
+                ..
+            } = &mut *table;
+            cookies.retain(|_, named| {
+                named.pinned
+                    || named
+                        .publisher
+                        .is_some_and(|(handle, _)| directories.contains_key(&handle))
+            });
+            table.cookies_pruned = table.cookies.len();
+        }
+        cookies
+    }
     /// The descriptor of a continuing enumeration, if it is still open.
     pub fn directory(&self, serial: u64, handle: u64) -> Option<u64> {
         let mut table = self.table();
@@ -218,14 +346,20 @@ impl Kernel {
             None => Ok(selected),
         }
     }
-    /// Closes every enumeration descriptor; a continuing READDIR then
-    /// answers `NFS3ERR_BAD_COOKIE` and the client lists again from the
-    /// start. Used after a Commit installed another root. Returns how many.
+    /// Closes every enumeration descriptor; a continuing READDIR then resumes
+    /// after its cookie's name on a fresh descriptor, over the installed
+    /// root. Used after a Commit installed another root. Returns how many.
     pub fn close_directories(&self) -> usize {
-        let closing: Vec<(u64, u64)> = std::mem::take(&mut self.table().directories)
-            .into_iter()
-            .map(|(handle, (serial, _))| (serial, handle))
-            .collect();
+        let closing: Vec<(u64, u64)> = {
+            let mut table = self.table();
+            // Names keep their cookies: the client's cached blocks of
+            // unchanged directories still carry them, and each resumes after
+            // its name on a fresh descriptor.
+            std::mem::take(&mut table.directories)
+                .into_iter()
+                .map(|(handle, (serial, _))| (serial, handle))
+                .collect()
+        };
         for (serial, handle) in &closing {
             self.close_directory(*serial, *handle);
         }
@@ -234,4 +368,8 @@ impl Kernel {
 }
 fn oldest(entries: impl Iterator<Item = (u64, u64)>) -> Option<u64> {
     entries.min_by_key(|(_, tick)| *tick).map(|(key, _)| key)
+}
+/// The client cookie a name's hash gives it in directory `serial`.
+fn hashed(table: &Table, serial: u64, name: &[u8]) -> u64 {
+    (table.cookie_key.hash_one((serial, name)) >> 2).max(3)
 }

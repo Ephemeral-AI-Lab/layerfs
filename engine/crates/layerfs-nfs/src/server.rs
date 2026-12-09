@@ -44,6 +44,10 @@ pub struct ExportConfig {
     /// Lookup references kept before the least recently used are collected
     /// (see [`crate::kernel`]); [`crate::kernel::LOOKUPS_HELD`] by default.
     pub lookups_held: usize,
+    /// Listed names kept before the first pruning of those no open
+    /// descriptor published (see [`crate::kernel::Kernel::continuing`]);
+    /// [`crate::kernel::COOKIES_HELD`] by default.
+    pub cookies_held: usize,
     /// Scratch directory where AppleDouble companion bodies spill when resident
     /// bytes exceed [`Self::companion_resident_bytes`]. Removed when set and
     /// when the export releases.
@@ -67,6 +71,7 @@ impl ExportConfig {
             read_only: false,
             refuse_apple_double: true,
             lookups_held: crate::kernel::LOOKUPS_HELD,
+            cookies_held: crate::kernel::COOKIES_HELD,
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
@@ -175,7 +180,8 @@ impl Server {
         let address = listener.local_addr()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
-            .holding(config.lookups_held);
+            .holding(config.lookups_held)
+            .holding_cookies(config.cookies_held);
         kernel.configure_companions(
             config.companion_spill_dir.clone(),
             config.companion_resident_bytes,

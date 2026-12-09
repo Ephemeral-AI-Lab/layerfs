@@ -11,8 +11,11 @@
 //!   answered by forgetting the extra one at once;
 //! - READ and WRITE use one implicit descriptor per file (read-only until the
 //!   first WRITE, which reopens it writable), and READDIR one implicit
-//!   directory descriptor per enumeration (`cookieverf`); both are bounded
-//!   and the least recently used is closed when the bound is reached;
+//!   directory descriptor per enumeration; both are bounded and the least
+//!   recently used is closed when the bound is reached. A READDIR cookie
+//!   stands for a listed name, the same in every enumeration, and resumes
+//!   after it on whichever descriptor can (see
+//!   [`crate::kernel::Kernel::continuing`]);
 //! - `..` is answered from the parent recorded when a directory was looked
 //!   up, created, moved or listed, since the engine resolves names only
 //!   downward;
@@ -36,6 +39,7 @@
 //! Everything still held is given back by [`Kernel::release`], which runs
 //! before the engine mount is revoked.
 mod descriptors;
+pub use descriptors::Resume;
 mod file_claim;
 pub use file_claim::FileCloseFailure;
 pub mod mutation;
@@ -49,4 +53,6 @@ pub(crate) mod wait;
 
 pub use released::Released;
 pub(crate) use state::Table;
-pub use state::{Kernel, DIRECTORIES_HELD, FILES_HELD, LOOKUPS_HELD, RECENT_KEPT, VERIFIERS_HELD};
+pub use state::{
+    Kernel, COOKIES_HELD, DIRECTORIES_HELD, FILES_HELD, LOOKUPS_HELD, RECENT_KEPT, VERIFIERS_HELD,
+};

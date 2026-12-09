@@ -40,6 +40,8 @@ pub struct Rig {
     pub entries: u64,
     /// The reference bound exports of this rig are configured with.
     pub lookups_held: usize,
+    /// The listed-name bound exports of this rig are configured with.
+    pub cookies_held: usize,
     /// Resident memory budget for AppleDouble companion bodies.
     pub companion_resident_bytes: usize,
     /// Maximum AppleDouble companion index entries held at once.
@@ -148,6 +150,7 @@ impl Rig {
             branch,
             entries: initialized.entries,
             lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
+            cookies_held: layerfs_nfs::kernel::COOKIES_HELD,
             companion_resident_bytes: layerfs_nfs::apple_double::companions::RESIDENT_BYTES,
             companions_held: layerfs_nfs::apple_double::companions::HELD,
             companion_spill_dir: None,
@@ -193,6 +196,7 @@ impl Rig {
                 read_only,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
+                cookies_held: self.cookies_held,
                 companion_spill_dir: Some(self.spill_dir("export")),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
@@ -264,6 +268,7 @@ impl Rig {
                 read_only: true,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
+                cookies_held: self.cookies_held,
                 companion_spill_dir: Some(self.spill_dir(&format!("view-{}", view.1.owner_id()))),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,

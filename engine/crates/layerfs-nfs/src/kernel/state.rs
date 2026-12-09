@@ -26,6 +26,9 @@ pub const DIRECTORIES_HELD: usize = 256;
 pub const VERIFIERS_HELD: usize = 1024;
 /// Lookup references an export keeps by default before collecting.
 pub const LOOKUPS_HELD: usize = 65_536;
+/// Listed names an export keeps by default; the first pruning of names no
+/// open descriptor published comes at twice this many.
+pub const COOKIES_HELD: usize = 65_536;
 /// Remembered names beyond which a handle of a forgotten serial is stale.
 pub(super) const NAMES_HELD: usize = 4 * 1024 * 1024;
 /// Parents resolved again for one handle at most (directory depth).
@@ -36,6 +39,17 @@ pub const RECENT_KEPT: u64 = 64;
 
 /// A name in one directory: (directory serial, name bytes).
 pub(crate) type Named = (u64, Vec<u8>);
+/// What one client directory cookie stands for.
+pub(crate) struct Cookie {
+    /// The name the cookie follows in its directory.
+    pub name: Box<[u8]>,
+    /// The latest descriptor that published the name and the engine offset
+    /// it published it at; `None` once forgotten by an install.
+    pub publisher: Option<(u64, u64)>,
+    /// The cookie is not its name's hash, or another name probed past it:
+    /// never pruned, so both names keep their cookies.
+    pub pinned: bool,
+}
 /// An EXCLUSIVE CREATE's verifier, the serial it created and its last use.
 pub(crate) type Verified = ([u8; 8], u64, u64);
 
@@ -65,6 +79,16 @@ pub(crate) struct Table {
     pub retiring_files: HashMap<u64, u64>,
     /// Directory descriptor -> (directory serial, last use).
     pub directories: HashMap<u64, (u64, u64)>,
+    /// The listed names: (directory serial, client cookie) -> the name the
+    /// cookie stands for and the latest open descriptor that published it.
+    /// A name's cookie is a keyed hash of (directory serial, name), so
+    /// forgetting an entry never renumbers a name (see
+    /// [`Kernel::continuing`]).
+    pub cookies: HashMap<(u64, u64), Cookie>,
+    /// The key of [`Table::cookies`]' hash, drawn once per export.
+    pub cookie_key: std::hash::RandomState,
+    /// Entries [`Table::cookies`] kept after its last pruning.
+    pub cookies_pruned: usize,
     /// Silly-renamed inodes: (directory, client name) -> serial. Their
     /// descriptors are never evicted; their source name is gone.
     pub silly: HashMap<Named, u64>,
@@ -185,6 +209,9 @@ pub struct Kernel {
     pub(crate) companions: Mutex<crate::apple_double::companions::Companions>,
     /// Lookup references kept before the least recently used are collected.
     pub(super) lookups_held: usize,
+    /// Listed names kept before the first pruning of those no open
+    /// descriptor published.
+    pub(super) cookies_held: usize,
     /// References collected, handles resolved again, and resolutions that
     /// found another serial or none (stale), over the export's life.
     pub(super) collected: AtomicU64,
@@ -217,6 +244,7 @@ impl Kernel {
             refuse_apple_double: false,
             companions: Mutex::default(),
             lookups_held: LOOKUPS_HELD,
+            cookies_held: COOKIES_HELD,
             collected: AtomicU64::new(0),
             resolved: AtomicU64::new(0),
             unresolved: AtomicU64::new(0),
@@ -232,6 +260,11 @@ impl Kernel {
     }
     pub fn refuses_apple_double(&self) -> bool {
         self.refuse_apple_double
+    }
+    /// How many listed names are kept before the first pruning (at least 4).
+    pub fn holding_cookies(mut self, cookies: usize) -> Self {
+        self.cookies_held = cookies.max(4);
+        self
     }
     /// How many lookup references are kept before collection (at least 4).
     pub fn holding(mut self, lookups: usize) -> Self {

@@ -184,6 +184,39 @@ impl DirectoryStream {
             Err(reason) => Err(DirectoryFailure::new(reason, stream, None)),
         }
     }
+    /// The request's first reading visit on a descriptor this request
+    /// opened, starting after `name` among the directory's names, whether or
+    /// not `name` is still one of them: the NFS export resumes a client's
+    /// listing at the name its cookie stands for when the descriptor that
+    /// published that name was closed. No dot follows. A later request at
+    /// the descriptor's start reuses this reply only if its names are that
+    /// window's first names, as for any published reply.
+    pub async fn prepare_after(
+        services: Arc<dyn RequestServices>,
+        mount: KernelMount,
+        request: u64,
+        serial: u64,
+        handle: u64,
+        name: Vec<u8>,
+        attributes: bool,
+    ) -> Result<Self, DirectoryFailure> {
+        let mut stream = Self {
+            services,
+            mount,
+            request,
+            serial,
+            handle,
+            offset: 2,
+            parent: None,
+            window: None,
+            attributes,
+            ended: false,
+        };
+        match stream.visit(Some(name)).await {
+            Ok(()) => Ok(stream),
+            Err(reason) => Err(DirectoryFailure::new(reason, stream, None)),
+        }
+    }
     async fn visit(&mut self, after: Option<Vec<u8>>) -> Result<(), ServiceError> {
         let started = std::time::Instant::now();
         let reply = self

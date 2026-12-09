@@ -105,6 +105,11 @@ impl Writer {
         self.u32(value.len() as u32);
         self.fixed(value)
     }
+    /// Overwrites the eight bytes at `at`, written earlier by [`Self::u64`],
+    /// with `value`.
+    pub fn patch_u64(&mut self, at: usize, value: u64) {
+        self.data[at..at + 8].copy_from_slice(&value.to_be_bytes());
+    }
     pub fn len(&self) -> usize {
         self.data.len()
     }
