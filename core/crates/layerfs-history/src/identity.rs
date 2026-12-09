@@ -326,11 +326,11 @@ authority_identity!(LayerStackId, LAYER_STACK_BYTES, LAYER_STACK_TAG);
 impl CommitId {
     /// Derives the Commit identity of one `(root, parent, base Layer)` triple,
     /// extended by a merge's second parent, by the publisher's attempt and by
-    /// the author (#1104). A Commit without a second parent, an attempt or an
-    /// author keeps the identity it had before each existed.
+    /// the caller (#1104). A Commit without a second parent, an attempt or an
+    /// caller keeps the identity it had before each existed.
     ///
     /// The metadata's Branch, kind, attribution, merge origin, displaced head,
-    /// attempt and author are part of the identity; its time is not.
+    /// attempt and caller are part of the identity; its time is not.
     pub fn derive(
         root: ObjectId,
         parent: Option<Self>,
@@ -359,10 +359,12 @@ impl CommitId {
             hasher.update(b"\0attempt\0");
             hasher.update(attempt.as_slice());
         }
-        if let Some(author) = meta.author.as_deref() {
+        if let Some(caller) = meta.caller.as_deref() {
+            // The tag stays `author` byte for byte: it is hashed into every
+            // Commit id that has one, and a rename would change those ids.
             hasher.update(b"\0author\0");
-            hasher.update(&(author.len() as u64).to_be_bytes());
-            hasher.update(author.as_bytes());
+            hasher.update(&(caller.len() as u64).to_be_bytes());
+            hasher.update(caller.as_bytes());
         }
         Self(tagged_hash(COMMIT_TAG, hasher.finalize()))
     }

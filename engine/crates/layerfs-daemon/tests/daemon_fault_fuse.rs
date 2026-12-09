@@ -57,7 +57,7 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
             harness
                 .service
                 .execute_control(&Request::Commit(CommitControl {
-                    author: None,
+                    caller: None,
                     token,
                     force: false,
                     message: None,
@@ -147,7 +147,7 @@ fn mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount(
             harness
                 .service
                 .execute_control(&Request::Commit(CommitControl {
-                    author: None,
+                    caller: None,
                     token,
                     force: false,
                     message: None,

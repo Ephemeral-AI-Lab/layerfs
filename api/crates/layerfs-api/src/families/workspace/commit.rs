@@ -57,7 +57,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         },
         force: args.get("force").map(|_| args.get_bool("force")),
         expected: args.get_text("expected").map(str::to_owned),
-        author: args.get_text(crate::dispatch::AUTHOR).map(str::to_owned),
+        caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         scope: args.get_text(IN_PROJECT).map(str::to_owned),
     };
     let (home, events) = context.parts();

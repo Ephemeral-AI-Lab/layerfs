@@ -87,7 +87,7 @@ pub fn bounded_commit(
     std::thread::spawn(move || {
         let done = service.execute_control(&layerfs_protocol::daemon::Request::Commit(
             layerfs_protocol::daemon::CommitControl {
-                author: None,
+                caller: None,
                 token,
                 force: false,
                 message: None,

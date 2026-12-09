@@ -23,7 +23,7 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     let (application_id, user_version) = read_header(path)?;
     let header = classify(application_id, user_version);
     let variant = match header {
-        Header::Schema(2 | 3) => recorded_variant(path, user_version),
+        Header::Schema(2..=4) => recorded_variant(path, user_version),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -60,11 +60,17 @@ fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
         .ok()?;
     let live = frozen::rows(&connection).ok()?;
     let expected = match user_version {
+        76..=78 | 82..=84 => frozen::source_v4(user_version),
         56..=58 | 62..=64 => frozen::source_v3(user_version),
         _ => frozen::source_v2(user_version),
     };
     if source != expected || definition != frozen::definition(&live) {
         return None;
+    }
+    if expected == frozen::source_v4(user_version) {
+        return frozen::recognize_v4(&live, user_version)
+            .ok()?
+            .map(str::to_owned);
     }
     if expected == frozen::source_v3(user_version) {
         return frozen::recognize_v3(&live, user_version)

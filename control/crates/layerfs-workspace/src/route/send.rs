@@ -43,6 +43,8 @@ pub struct MountRequest {
     /// it gave no answer in time (busy, one-root §3.4a) or, in a host mount,
     /// runs another build and serves Workspaces (§3.4).
     pub force: bool,
+    /// The call's caller, kept in the Workspace's record.
+    pub caller: Option<String>,
 }
 
 /// A Workspace just mounted.
@@ -113,7 +115,7 @@ pub struct CommitRequest {
     /// more of its characters, resolved in the Store (F-hist's resolver).
     pub expected: Option<String>,
     /// Who makes the Commit (#1104).
-    pub author: Option<String>,
+    pub caller: Option<String>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -297,6 +299,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         workspaces: Some(k),
         target,
         force: request.force,
+        caller: request.caller.clone(),
     };
     // a daemon that gave no answer in time (one-root §3.4a): the same
     // mount again is the fix; its message says `--force` closes them
@@ -349,6 +352,10 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         sandbox: name.to_owned(),
         at: WorkspaceAt::Name(named),
     };
+    layerfs_home::log::calls::note_workspace(&ws.to_string());
+    if let Some(id) = mounted.get_text("id") {
+        layerfs_home::log::calls::note_workspace_id(id);
+    }
     Ok(Mounted {
         ws: ws.to_string(),
         answer: mounted,
@@ -468,10 +475,15 @@ pub(crate) fn at(
     // its Workspace records are (#535 G4)
     if forwarded && exec {
         let (found, kept) = crate::route::direct::exec_directory(&home, &record, ws.at.as_str())?;
+        if let Some(id) = kept.id() {
+            layerfs_home::log::calls::note_workspace_id(id);
+        }
         path = found;
         directory = Some(path.clone());
         workspace = Some(kept);
     }
+    layerfs_home::log::calls::note_workspace(&ws.to_string());
+    layerfs_home::log::calls::note_sandbox(record.name());
     Ok(At {
         home,
         record,
@@ -512,7 +524,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         path: Some(at.path.clone()),
         force: request.force,
         expected: request.expected.clone(),
-        author: request.author.clone(),
+        caller: request.caller.clone(),
     };
     changing(events, at, call, request.message.clone())
 }

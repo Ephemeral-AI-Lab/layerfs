@@ -98,7 +98,7 @@ pub enum Change<'a> {
 
 pub struct WriteOptions<'a> {
     pub message: Option<&'a str>,
-    pub author: Option<&'a str>,
+    pub caller: Option<&'a str>,
     pub expected: Option<&'a str>,
     pub show_changes: bool,
     pub parent_floor: Option<&'a str>,
@@ -170,7 +170,7 @@ pub fn commit(
                     .unwrap_or("Apply filesystem changes")
                     .to_owned(),
             ),
-            author: options.author.map(str::to_owned),
+            caller: options.caller.map(str::to_owned),
             expected: None,
             writeback: false,
         },

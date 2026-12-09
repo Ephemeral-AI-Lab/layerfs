@@ -9,7 +9,7 @@
 //!
 //! The tests marked INTEGRATION need the store upgrade engine and control
 //! halves (#804 W1, W2) and the frozen fixture
-//! `fixtures/store-formats/sqlite/v2`; on a build without them they say
+//! `fixtures/store-formats/sqlite/v4`; on a build without them they say
 //! NOT_RUN and pass.
 use crate::common;
 use crate::invariants::{
@@ -296,13 +296,13 @@ fn while_its_answer_is_blocked_a_second_signal_ends_it_unknown() {
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../fixtures/store-formats/sqlite/v2/store.sqlite"
+    "/../../../fixtures/store-formats/sqlite/v4/store.sqlite"
 );
 
 /// The fixture's `history_meta.binding_key`: the record must name it, or the
 /// Store's open refuses (read once with `sqlite3`; the fixture is frozen, and
 /// `stage_stop`'s upgrade cases name the same value).
-const BINDING: &str = "659e7a3f5fb25dc1ab26467abfd7af2ef85bd40db8e42a88cd80e5cd60361453";
+const BINDING: &str = "5783dd07143509d9d2abeb956d528d528b66fceb4cfc6f54af390e4a3dd38c66";
 
 /// A home with the frozen schema-2 fixture installed as Store `fx` on
 /// `native` (the record takes the fixture's binding; each project gets the
@@ -490,9 +490,9 @@ fn one_signal_at_check_stops_and_exits_130() {
                 format_status: Some("outdated"),
                 branch_heads: None,
                 file: Some(FileCheck::NotApplicable(
-                    "outdated schema v2 Store before upgrade",
+                    "outdated schema v4 Store before upgrade",
                 )),
-                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                mount: MountCheck::NotApplicable("outdated schema v4 Store before upgrade"),
                 leftovers: None,
             },
         );
@@ -592,9 +592,9 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
                 format_status: Some("outdated"),
                 branch_heads: None,
                 file: Some(FileCheck::NotApplicable(
-                    "outdated schema v2 Store before upgrade",
+                    "outdated schema v4 Store before upgrade",
                 )),
-                mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+                mount: MountCheck::NotApplicable("outdated schema v4 Store before upgrade"),
                 leftovers: None,
             },
         );
@@ -664,9 +664,9 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
             format_status: Some("outdated"),
             branch_heads: None,
             file: Some(FileCheck::NotApplicable(
-                "outdated schema v2 Store before upgrade",
+                "outdated schema v4 Store before upgrade",
             )),
-            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            mount: MountCheck::NotApplicable("outdated schema v4 Store before upgrade"),
             leftovers: None,
         },
     );
@@ -734,9 +734,9 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
             format_status: Some("outdated"),
             branch_heads: None,
             file: Some(FileCheck::NotApplicable(
-                "outdated schema v2 Store before upgrade",
+                "outdated schema v4 Store before upgrade",
             )),
-            mount: MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            mount: MountCheck::NotApplicable("outdated schema v4 Store before upgrade"),
             leftovers: None,
         },
     );

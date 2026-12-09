@@ -899,15 +899,17 @@ pub fn save_workspace(
     mount: &MountedWorkspace,
     (project, branch): (&str, &str),
     name: Option<&str>,
+    caller: Option<&str>,
 ) -> Result<()> {
     let token = mount.bound.token;
     let id = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let record = WorkspaceRecord::mounted(
+    let record = WorkspaceRecord::mounted_by(
         id,
         name,
         (project, &state.store),
         (branch, &mount.ready.directory),
         token.namespace,
+        caller,
     );
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
     record.write(&workspace_file(state, token))

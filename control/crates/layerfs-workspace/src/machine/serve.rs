@@ -91,6 +91,7 @@ pub fn mount(
     branch: Option<&str>,
     name: Option<&str>,
     (writeback, force, workspaces, target): (bool, bool, Option<u32>, Option<&str>),
+    caller: Option<&str>,
 ) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
@@ -236,8 +237,14 @@ pub fn mount(
         fields.push(("name".to_owned(), SdkValue::opt_text(shown)));
     }
     let name = name.as_ref().map(WorkspaceName::as_str);
-    layerfs_sandbox::record::discovery::save_workspace(&state, &mounted, (project, branch), name)
-        .map_err(placed)?;
+    layerfs_sandbox::record::discovery::save_workspace(
+        &state,
+        &mounted,
+        (project, branch),
+        name,
+        caller,
+    )
+    .map_err(placed)?;
     lock(&state.mounts)?.insert(
         mounted.ready.directory.clone(),
         Mount {
@@ -349,6 +356,9 @@ pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRef
         ));
     };
     let path = required(record.path(), "path")?.to_owned();
+    if let Some(id) = record.id() {
+        layerfs_home::log::calls::note_workspace_id(id);
+    }
     Ok(Some(path))
 }
 
@@ -459,7 +469,7 @@ fn changes_of(
     fields
 }
 
-/// `workspace.commit(ws, { message?, force?, expected?, author? })` of the
+/// `workspace.commit(ws, { message?, force?, expected?, caller? })` of the
 /// Workspace at `path`, the Branch's head read in this process for
 /// `expected`.
 pub fn commit(
@@ -576,7 +586,7 @@ fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefus
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
-    (force, expected, author): (bool, Option<&str>, Option<&str>),
+    (force, expected, caller): (bool, Option<&str>, Option<&str>),
     (head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
 ) -> Outcome {
     let state = sandbox(host)?;
@@ -633,7 +643,7 @@ pub fn commit_with(
             token,
             force,
             message: host.message.text().map(str::to_owned),
-            author: author.map(str::to_owned),
+            caller: caller.map(str::to_owned),
             expected,
         })
         .map_err(|failure| match moved_from_expected(expected, &failure) {

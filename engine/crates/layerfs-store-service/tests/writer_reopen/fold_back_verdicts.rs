@@ -65,7 +65,7 @@ fn commit_armed(
         })));
     }
     let result = workspace.commit_captured(&CommitOptions {
-        author: None,
+        caller: None,
         force: false,
         message: Some("fold-back verdicts".into()),
         expected: None,

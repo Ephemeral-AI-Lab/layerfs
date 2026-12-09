@@ -1,6 +1,6 @@
 //! A real host worker and CLI callers sharing one SQLite Store.
 #![allow(dead_code)]
-use super::fixture::{Fixture, AUTHOR};
+use super::fixture::{Fixture, CALLER};
 use layerfs_api::home::{entity_lock, paths};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ impl Cli {
                 .args(words)
                 .arg("--json")
                 .env("LAYERFS_ROOT", crate::root::root_of(home))
-                .env("LAYERFS_AUTHOR", AUTHOR)
+                .env("LAYERFS_CALLER", CALLER)
                 .env_remove("LAYERFS_TRACE")
                 .env_remove("LAYERFS_TRACE_STEP")
                 .stdin(Stdio::null())
@@ -124,7 +124,7 @@ pub fn commit_list(home: &Path, project: &str, branch: &str, detail: bool) -> Sd
             ("project", SdkValue::text(project)),
             ("branch", SdkValue::text(branch)),
             ("detail", SdkValue::Bool(detail)),
-            ("author", SdkValue::text(AUTHOR)),
+            ("caller", SdkValue::text(CALLER)),
         ]),
         &mut |_| {},
     )

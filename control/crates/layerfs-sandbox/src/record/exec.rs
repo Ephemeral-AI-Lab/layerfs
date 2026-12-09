@@ -5,7 +5,7 @@
 //! directly, a worker's root on every other machine).
 //!
 //! `{ v, id, workspace, path, name, owner, route, stop, started, tag?,
-//! program?, cancel?, detached? }`: its owner process (pid, kernel start time,
+//! program?, caller?, cancel?, detached? }`: its owner process (pid, kernel start time,
 //! boot, as an `op` names its owner), its route (`local`, or `machine:<name>`
 //! when the command runs in that machine's worker), its stop handle
 //! (`{ cgroup: { path } }` or `{ group: { pgid, leader } }`, null until
@@ -65,6 +65,9 @@ pub struct ExecRecord {
     pub tag: Option<String>,
     /// The program its command starts with ([`program`]).
     pub program: Option<String>,
+    /// The caller of the `workspace.exec` call that started it, if it had
+    /// one, stored whole.
+    pub caller: Option<String>,
     /// True once the root process exited and `workspace.exec` answered while
     /// background descendants still ran in its stop handle.
     pub detached: bool,
@@ -135,27 +138,32 @@ impl ExecRecord {
             cancel: None,
             tag: None,
             program: None,
+            caller: None,
             detached: false,
         }
     }
 
     /// The record of a command `command` that the call tagged `tag`
     /// started: its tag when a log line may carry it
-    /// (`layerfs_home::log::calls::tag`) and its [`program`].
-    pub fn started_by(mut self, tag: Option<&str>, command: &str) -> Self {
+    /// (`layerfs_home::log::calls::tag`), its [`program`] and the call's
+    /// caller, stored whole when there is one.
+    pub fn started_by(mut self, tag: Option<&str>, caller: Option<&str>, command: &str) -> Self {
         self.tag = tag.and_then(layerfs_home::log::calls::tag);
         self.program = program(command);
+        self.caller = caller.map(str::to_owned);
         self
     }
 
     /// The command as `sandbox.get` lists it under its Workspace's
-    /// `running`: `{ exec_id, started, tag, program }`, nothing more.
+    /// `running`: `{ exec_id, started, tag, program, caller }`, nothing
+    /// more.
     pub fn shown(&self) -> SdkValue {
         SdkValue::map([
             ("exec_id", SdkValue::text(&self.id)),
             ("started", SdkValue::Int(self.started)),
             ("tag", SdkValue::opt_text(self.tag.clone())),
             ("program", SdkValue::opt_text(self.program.clone())),
+            ("caller", SdkValue::opt_text(self.caller.clone())),
         ])
     }
 
@@ -213,6 +221,11 @@ impl ExecRecord {
         // fields is put back byte for byte by a cancel that rewrites it
         fields.extend(self.tag.as_deref().map(|tag| ("tag", text(tag))));
         fields.extend(self.program.as_deref().map(|p| ("program", text(p))));
+        fields.extend(
+            self.caller
+                .as_deref()
+                .map(|caller| ("caller", text(caller))),
+        );
         fields.extend(self.cancel.map(|at| ("cancel", SdkValue::Int(at))));
         if self.detached {
             fields.push(("detached", SdkValue::Bool(true)));
@@ -239,6 +252,7 @@ impl ExecRecord {
             cancel: value.get_int("cancel"),
             tag: text("tag"),
             program: text("program"),
+            caller: text("caller"),
             detached: value.get_bool("detached"),
         })
     }

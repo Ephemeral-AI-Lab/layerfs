@@ -565,7 +565,7 @@ fn a_migrated_entry_declares_what_its_row_says() {
     }
     // the global options are the specification's
     let globals = list(at(&spec, "global_options"));
-    for name in [layerfs_api::DETAIL, layerfs_api::WITH] {
+    for name in [layerfs_api::DETAIL, layerfs_api::WITH, layerfs_api::CALLER] {
         assert!(globals
             .iter()
             .any(|option| option.get_text("name") == Some(name)));
@@ -1164,7 +1164,7 @@ fn home_log_and_clear_log_answer_in_their_rows_shapes() {
     let newest = &list(at(&short, "items"))[0];
     assert_eq!(
         keys(newest),
-        ["call", "outcome", "logged_at", "error"],
+        ["call", "outcome", "logged_at", "caller", "error"],
         "{newest:?}"
     );
     assert_eq!(newest.get_text("call"), Some("store.get"));
@@ -1344,8 +1344,8 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
 #[test]
 fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     let spec = read(SPEC);
-    // 26: the global option `author` and the Commit's author (#1104)
-    assert_eq!(spec.get_int("version"), Some(26));
+    // 27: the global option `caller` and the Commit's caller (#1104)
+    assert_eq!(spec.get_int("version"), Some(27));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

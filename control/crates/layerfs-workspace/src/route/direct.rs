@@ -60,24 +60,26 @@ pub fn call(
             workspaces,
             target: at,
             force,
+            caller,
         } => serve::mount(
             &host,
             branch.as_deref(),
             name.as_deref(),
             (writeback, force, workspaces, at.as_deref()),
+            caller.as_deref(),
         ),
         Call::Commit {
             ref path,
             force,
             ref expected,
-            ref author,
+            ref caller,
         } => {
             let path = serve::by_name(&host, path.as_deref())?;
             let force = force.unwrap_or(false);
             serve::commit_with(
                 &host,
                 path.as_deref(),
-                (force, expected.as_deref(), author.as_deref()),
+                (force, expected.as_deref(), caller.as_deref()),
                 (
                     &mut |id, name| {
                         let op = StoreOp::ListBranches {

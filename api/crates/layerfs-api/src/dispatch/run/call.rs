@@ -15,11 +15,11 @@
 //!
 //! Four arguments belong to no table entry and are taken out before the
 //! check: `log_tag`, and the global options of the call surface (2.0),
-//! `detail` (the long form), `with` (the sections to add) and `author`
-//! (who makes the call, #1104). Every call needs an author: the `author`
-//! argument, else `LAYERFS_AUTHOR`; a call without one is refused
+//! `detail` (the long form), `with` (the sections to add) and `caller`
+//! (who makes the call, #1104). Every call needs a caller: the `caller`
+//! argument, else `LAYERFS_CALLER`; a call without one is refused
 //! `InvalidInput` before any effect. Once the arguments are checked it goes
-//! back into them as `author`, so every Commit the call makes records it. A migrated
+//! back into them as `caller`, so every Commit the call makes records it. A migrated
 //! call's result is shaped by [`shape`](crate::dispatch::answer::shape) into the form asked;
 //! a refusal leaves with one of the fourteen public codes
 //! ([`refusal`](crate::dispatch::answer::refusal)). A panic in a call ends
@@ -68,9 +68,9 @@ pub const DETAIL: &str = "detail";
 /// declares it. The shell takes `--with a,b`, Node `with: ["a", "b"]`.
 pub const WITH: &str = "with";
 /// The global option that names who makes the call (#1104); no table entry
-/// declares it. The shell takes `--author <name>`, Node `author: "<name>"`;
-/// `LAYERFS_AUTHOR` gives it when the call does not.
-pub const AUTHOR: &str = "author";
+/// declares it. The shell takes `--caller <name>`, Node `caller: "<name>"`;
+/// `LAYERFS_CALLER` gives it when the call does not.
+pub const CALLER: &str = "caller";
 
 /// The home a call uses, found in its LayerFS root: `root` when given,
 /// else `LAYERFS_ROOT`, else `~/.layerfs` (O28); the root itself while it
@@ -327,28 +327,28 @@ fn take_tag(args: &mut SdkValue) -> Option<Option<String>> {
     })
 }
 
-/// The global option `author` (#1104), taken out of `args`, else
-/// `LAYERFS_AUTHOR`: 1 to [`layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES`] bytes
+/// The global option `caller` (#1104), taken out of `args`, else
+/// `LAYERFS_CALLER`: 1 to [`layerfs_protocol::daemon::MAXIMUM_CALLER_BYTES`] bytes
 /// with no control character. A call without one is refused.
-fn take_author(spec: &Call, args: &mut SdkValue) -> Result<String, SdkRefusal> {
+fn take_caller(spec: &Call, args: &mut SdkValue) -> Result<String, SdkRefusal> {
     let invalid = |why: String| refused("InvalidInput", format!("{}: {why}", spec.name()));
-    let author = match take(args, AUTHOR) {
-        None | Some(SdkValue::Null) => std::env::var("LAYERFS_AUTHOR").ok(),
-        Some(SdkValue::Text(author)) => Some(author),
-        Some(_) => return Err(invalid("`author` must be text".to_owned())),
+    let caller = match take(args, CALLER) {
+        None | Some(SdkValue::Null) => std::env::var("LAYERFS_CALLER").ok(),
+        Some(SdkValue::Text(caller)) => Some(caller),
+        Some(_) => return Err(invalid("`caller` must be text".to_owned())),
     };
-    let Some(author) = author.filter(|author| !author.is_empty()) else {
+    let Some(caller) = caller else {
         return Err(invalid(
-            "every call needs an author: pass --author <name> or set LAYERFS_AUTHOR".to_owned(),
+            "every call needs a caller: pass --caller <name> or set LAYERFS_CALLER".to_owned(),
         ));
     };
-    if !layerfs_protocol::daemon::author_is_valid(&author) {
+    if !layerfs_protocol::daemon::caller_is_valid(&caller) {
         return Err(invalid(format!(
-            "`author` must be 1 to {} bytes with no control character",
-            layerfs_protocol::daemon::MAXIMUM_AUTHOR_BYTES
+            "`caller` must be 1 to {} bytes with no control character",
+            layerfs_protocol::daemon::MAXIMUM_CALLER_BYTES
         )));
     }
-    Ok(author)
+    Ok(caller)
 }
 
 /// Whether `args` asks for the long form (`detail: true`), without taking
@@ -445,8 +445,11 @@ impl<'n> Log<'n> {
     }
 
     /// Appends the line once the call has its outcome; its `argv` is none
-    /// for a call refused before its arguments were checked.
+    /// for a call refused before its arguments were checked. The facts the
+    /// call's route noted are taken either way, so nothing of one call
+    /// leaks into the next on this thread.
     fn finish(self, home_path: Option<&Path>, outcome: &Outcome) {
+        let facts = layerfs_home::log::calls::take_call_facts();
         if !self.on {
             return;
         }
@@ -461,8 +464,11 @@ impl<'n> Log<'n> {
             self.client.name(),
             argv,
             outcome,
-            self.saved,
-            self.tag.as_deref(),
+            call_log::Extras {
+                saved: self.saved,
+                facts: &facts,
+                tag: self.tag.as_deref(),
+            },
         );
         layerfs_home::log::calls::append(&home, &line);
     }
@@ -516,15 +522,38 @@ fn scoped(
         .ok_or_else(|| refused("InvalidInput", format!("no call named `{name}`")))?;
     let mut args = args;
     let asked = take_asked(spec, &mut args)?;
-    let author = take_author(spec, &mut args)?;
+    let caller = take_caller(spec, &mut args)?;
+    layerfs_home::log::calls::note_caller(&caller);
     let mut args = SdkValue::Map(arguments::check(spec, args)?);
+    // the Workspace and Sandbox the call names, for its log line; the
+    // Workspace's id is noted by the route that resolves the handle
+    if let Some(workspace) = args.get_text("workspace") {
+        layerfs_home::log::calls::note_workspace(workspace);
+        if let Some((sandbox, _)) = workspace.split_once(':') {
+            layerfs_home::log::calls::note_sandbox(sandbox);
+        }
+    }
+    if spec.name() == "workspace.mount" {
+        let sandbox = match args.get_bool("host") {
+            true => Some("host"),
+            false => args.get_text("sandbox"),
+        };
+        if let Some(sandbox) = sandbox {
+            layerfs_home::log::calls::note_sandbox(sandbox);
+        }
+    }
+    if spec.name().starts_with("sandbox.") {
+        if let Some(sandbox) = args.get_text("sandbox") {
+            layerfs_home::log::calls::note_sandbox(sandbox);
+        }
+    }
     // logged as the caller asked, before the scope rewrites the arguments
     log.argv = Some(call_log::argv(spec, &args, &asked, scope));
     if let Some(scope) = scope {
         args = scope.apply(spec, args)?;
     }
     if let SdkValue::Map(fields) = &mut args {
-        fields.push((AUTHOR.to_owned(), SdkValue::Text(author)));
+        fields.push((CALLER.to_owned(), SdkValue::Text(caller)));
     }
     let home = home(home_path)?;
     crate::dispatch::guard::platform_policy::check(&home, spec.policy, &args)?;

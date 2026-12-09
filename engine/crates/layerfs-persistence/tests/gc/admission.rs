@@ -1339,6 +1339,7 @@ fn bounded_scan_sqlite() {
         .all(|batch| !batch.statement.contains("FOR UPDATE")));
 }
 
+#[cfg(target_os = "linux")]
 fn debt_samples(metrics: &layerfs_persistence::gc::metrics::CompactMetrics) -> Vec<(String, u64)> {
     metrics
         .samples()

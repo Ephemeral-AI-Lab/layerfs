@@ -10,12 +10,12 @@ use layerfs_store::data::commit::{list, CommitList};
 /// One Commit; on main, one publication with the Branch it came from.
 const ROW: Form = Form::of(
     &["commit"],
-    &["message", "message_truncated", "author", "source_branch"],
+    &["message", "message_truncated", "caller", "source_branch"],
     &[
         "commit",
         "message",
         "message_truncated",
-        "author",
+        "caller",
         "source_branch",
         "branch",
         "parent",

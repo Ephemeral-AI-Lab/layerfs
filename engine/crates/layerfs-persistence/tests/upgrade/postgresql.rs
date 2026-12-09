@@ -73,6 +73,8 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
         ("golden", "postgresql/v3", 3, "25c261b205"),
         ("golden4", "postgresql/v4", 4, "4"),
         ("golden4u", "postgresql/v4/4-upgraded", 4, "4-upgraded"),
+        ("golden5", "postgresql/v5", 5, "5"),
+        ("golden5u", "postgresql/v5/5-upgraded", 5, "5-upgraded"),
     ] {
         golden(&admin, tag, folder, from, variant);
     }
@@ -99,8 +101,8 @@ fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
     eprintln!("upgrade took {:?}", started.elapsed());
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(report.engine, "postgresql");
-    assert_eq!((report.format_before, report.format_after), (from, 5));
-    assert_eq!(report.steps, steps(from, 5));
+    assert_eq!((report.format_before, report.format_after), (from, 6));
+    assert_eq!(report.steps, steps(from, 6));
     assert!(report.warnings.is_empty());
     assert_eq!(
         report.work,
@@ -117,7 +119,7 @@ fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
     let format = postgresql_format(&db.url, SCHEMA).unwrap();
     assert_eq!(
         (format.version, format.status),
-        (Some(5), FormatStatus::Current)
+        (Some(6), FormatStatus::Current)
     );
 
     let handles = PostgresHandles::open_read_only(&selection(&db), &binding(&db), [1; 32]).unwrap();
@@ -205,7 +207,7 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
         layerfs_persistence::internals::postgresql_step_columns(true).1
     );
     assert!(definition.contains(
-        "commit history_serial bigint NO\ncommit attempt bytea YES\ncommit author text YES\n"
+        "commit history_serial bigint NO\ncommit attempt bytea YES\ncommit caller text YES\n"
     ));
 
     let binding = binding(&db);
@@ -267,7 +269,7 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
             second_parent: None,
             meta: CommitMeta {
                 attempt: Some(attempt),
-                author: Some("agent-a".to_owned()),
+                caller: Some("agent-a".to_owned()),
                 ..CommitMeta::new(CommitVia::Files)
             },
             force: false,
@@ -279,7 +281,7 @@ fn upgraded_store_has_the_frozen_schema_takes_commits_and_passes_the_doctor() {
     };
     let found = history.commit_by_attempt(attempt).unwrap().unwrap();
     assert_eq!(found.id, record.id);
-    assert_eq!(found.meta.author.as_deref(), Some("agent-a"));
+    assert_eq!(found.meta.caller.as_deref(), Some("agent-a"));
 }
 
 /// Applies `edit` (SQL on the Store schema) to a fresh restore and expects
@@ -329,7 +331,7 @@ fn refusals_change_nothing() {
     for (tag, version, word) in [
         ("v2", 2, "schema version 2"),
         ("v1", 1, "schema version 1"),
-        ("newer", 6, "newer than this build"),
+        ("newer", 7, "newer than this build"),
     ] {
         let UpgradeError::Unsupported(text) =
             refused(&admin, tag, &set_version(version), unsupported)
@@ -441,7 +443,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
         return;
     };
     // Set in `check`: message 2 is never sent.
-    let db = FixtureDb::restore(&admin, "cancel_check");
+    let db = FixtureDb::restore_from(&admin, "cancel_check", "postgresql/v5");
     let digest = db.digest();
     let cancel = AtomicBool::new(false);
     let request = UpgradeRequest {
@@ -458,15 +460,15 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
     drop(db);
 
     // Set in `convert` while message 2 waits on a lock (an ACCESS EXCLUSIVE
-    // holder of `branch`, which the assert reads): the cancel request stops
+    // holder of `"commit"`, which the rename needs): the cancel request stops
     // it, 57014, and the server rolled back.
-    let db = FixtureDb::restore(&admin, "cancel_wait");
+    let db = FixtureDb::restore_from(&admin, "cancel_wait", "postgresql/v5");
     let mut holder = db.client();
     holder
-        .batch_execute("BEGIN; LOCK TABLE branch IN ACCESS EXCLUSIVE MODE")
+        .batch_execute("BEGIN; LOCK TABLE \"commit\" IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     let digest = {
-        // Read the digest without `branch` (locked); compare the version after.
+        // Read the digest without `"commit"` (locked); compare the version after.
         db.client()
             .query_one("SELECT schema_version FROM history_meta", &[])
             .unwrap()
@@ -501,7 +503,7 @@ fn a_cancel_before_message_two_or_while_it_waits_changes_nothing() {
         .query_one("SELECT schema_version FROM history_meta", &[])
         .unwrap()
         .get(0);
-    assert_eq!((digest, after), (3, 3));
+    assert_eq!((digest, after), (5, 5));
 }
 
 /// A cancel racing COMMIT: whatever the server answered is the answer, and
@@ -513,7 +515,7 @@ fn a_cancel_racing_commit_follows_the_server() {
     };
     let mut seen = (0, 0);
     for round in 0..4 {
-        let db = FixtureDb::restore(&admin, &format!("race{round}"));
+        let db = FixtureDb::restore_from(&admin, &format!("race{round}"), "postgresql/v5");
         let digest = db.digest();
         let cancel = AtomicBool::new(false);
         let request = UpgradeRequest {
@@ -532,7 +534,7 @@ fn a_cancel_racing_commit_follows_the_server() {
             .get(0);
         match answer {
             Ok(report) => {
-                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 5));
+                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 6));
                 seen.0 += 1;
             }
             Err(UpgradeError::Stopped) => {

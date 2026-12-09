@@ -27,6 +27,7 @@ pub(super) fn visit(
     dir: &Path,
     after: Option<&str>,
     remaining: usize,
+    matches: &dyn Fn(&WorkspaceRecord) -> bool,
     mut visit: impl FnMut(WorkspaceRecord) -> bool,
 ) -> Result<()> {
     let records = dir.join("workspace");
@@ -71,6 +72,11 @@ pub(super) fn visit(
             builder = None;
         }
         if after.is_some_and(|a| name <= a) {
+            continue;
+        }
+        // a filtered-out record is not one of the page's keys either: the
+        // scan has read it already, so the test costs nothing here
+        if !matches(&record) {
             continue;
         }
         if remaining == 1 {

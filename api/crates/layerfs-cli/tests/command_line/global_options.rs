@@ -70,9 +70,10 @@ fn a_secret_is_read_from_stdin_through_its_flag_and_no_other_way() {
         "{refused}"
     );
     assert!(
-        refused.contains("--detail") && refused.contains("--with"),
+        refused.contains("--detail") && refused.contains("--with") && refused.contains("--caller"),
         "{refused}"
     );
+    assert!(!refused.contains("--author"), "{refused}");
 }
 
 #[test]

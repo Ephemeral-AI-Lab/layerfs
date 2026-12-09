@@ -116,12 +116,17 @@ export interface Scope {
 /** What every call's options may carry: \`detail\` for the long form of its
  * answer (every key, nulls included), \`with\` for the sections its table
  * entry lists, \`log_tag\`, an opaque tag (at most 128 bytes) for the
- * call's line in the home's call log, and \`signal\`, a standard \`AbortSignal\`
- * to stop this call. */
+ * call's line in the home's call log, \`caller\`, who makes the call (#1104),
+ * and \`signal\`, a standard \`AbortSignal\` to stop this call. */
 export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
+  /** Who makes the call, 1 to 255 bytes with no control character; every
+   * Commit the call makes records it. Required: when left out, the
+   * process's \`LAYERFS_CALLER\` is used, and a call with neither is refused
+   * \`InvalidInput\`. */
+  caller?: string;
   /** Requests cancellation or cooperative stop for the call. */
   signal?: AbortSignal;
 }

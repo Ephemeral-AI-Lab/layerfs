@@ -993,12 +993,19 @@ impl Drop for Client {
 }
 
 /// One command `sandbox.get` lists under `commands`.
-fn command(exec_id: &str, started: i64, tag: Option<&str>, program: Option<&str>) -> SdkValue {
+fn command(
+    exec_id: &str,
+    started: i64,
+    tag: Option<&str>,
+    program: Option<&str>,
+    caller: Option<&str>,
+) -> SdkValue {
     map(&[
         ("exec", t(exec_id)),
         ("started_at", t(&layerfs_home::reply::time::iso(started))),
         ("program", SdkValue::opt_text(program.map(str::to_owned))),
         ("tag", SdkValue::opt_text(tag.map(str::to_owned))),
+        ("caller", SdkValue::opt_text(caller.map(str::to_owned))),
     ])
 }
 
@@ -1029,15 +1036,20 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
                 "e-tagged" => (Some("dsh:s9:t1"), "CI=1 npm test -- --token=zq9"),
                 _ => (None, "sleep 60"),
             };
-            let mut made =
-                ExecRecord::new(&exec, &workspace, ("/workspaces", None)).started_by(tag, line);
+            let caller = match id {
+                "e-tagged" => Some("dsh_0123456789abcdef0123456789abcdef"),
+                _ => None,
+            };
+            let mut made = ExecRecord::new(&exec, &workspace, ("/workspaces", None))
+                .started_by(tag, caller, line);
             made.started = started;
             made.owner = owner;
             let SdkValue::Map(fields) = made.encode() else {
                 panic!()
             };
-            let fields = (fields.into_iter())
-                .filter(|(name, _)| !(old && matches!(name.as_str(), "tag" | "program")));
+            let fields = (fields.into_iter()).filter(|(name, _)| {
+                !(old && matches!(name.as_str(), "tag" | "program" | "caller"))
+            });
             let path = file(&folder, &workspace, id);
             layerfs_home::disk::write_entity(&path, &SdkValue::Map(fields.collect())).unwrap();
             path
@@ -1060,10 +1072,16 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
             [
                 none.clone(),
                 SdkValue::List(vec![
-                    command("e-plain", 1_000, None, Some("sleep")),
-                    command("e-tagged", 2_000, Some("dsh:s9:t1"), Some("npm")),
+                    command("e-plain", 1_000, None, Some("sleep"), None),
+                    command(
+                        "e-tagged",
+                        2_000,
+                        Some("dsh:s9:t1"),
+                        Some("npm"),
+                        Some("dsh_0123456789abcdef0123456789abcdef"),
+                    ),
                 ]),
-                SdkValue::List(vec![command("e-before", 3_000, None, None)]),
+                SdkValue::List(vec![command("e-before", 3_000, None, None, None)]),
                 none.clone(),
             ],
             "{side}: {got:?}"
@@ -1092,7 +1110,7 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
         let got = get(&home).unwrap();
         assert_eq!(
             each(&got, "commands")[1],
-            SdkValue::List(vec![command("e-plain", 1_000, None, Some("sleep"))]),
+            SdkValue::List(vec![command("e-plain", 1_000, None, Some("sleep"), None)]),
             "{side}: {got:?}"
         );
         assert_eq!(each(&got, "running")[1], execs(&["e-plain"]), "{side}");

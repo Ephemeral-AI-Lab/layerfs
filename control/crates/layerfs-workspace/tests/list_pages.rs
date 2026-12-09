@@ -161,6 +161,7 @@ fn public_pages_report_only_reached_sandboxes_including_a_newly_blocked_cursor_o
             limit: Some(1),
             cursor: Some(first.get_text("next_cursor").unwrap().to_owned()),
             sandbox: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -309,6 +310,7 @@ fn a_worker_prefix_merges_with_interleaved_local_sandboxes_at_the_byte_boundary(
             limit: Some(3),
             cursor: Some(first.get_text("next_cursor").unwrap().to_owned()),
             sandbox: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -360,4 +362,140 @@ fn either_nonregular_cache_sidecar_is_replaced_from_records() {
         assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
         assert!(copy.is_file());
     }
+}
+
+/// `--project` and `--by` select rows before the page budget, in the record
+/// owner, and the cursor carries them: a filter left off continues, one
+/// given again must be the same, another is refused.
+#[test]
+fn project_and_by_filter_before_the_budget_and_ride_the_cursor() {
+    let fx = Fixture::new("filters");
+    let host = layerfs_home::names::HOST_MACHINE;
+    fx.sandbox("s", host);
+    // record() keeps project `store/project`; a second project's rows are
+    // written with mounted_by for their caller
+    let make = |id: usize, name: &str, project: (&str, &str), caller: Option<&str>| {
+        let file = paths::workspace_dir(&fx.0, "s").join(format!("{id:064x}.json"));
+        layerfs_sandbox::record::WorkspaceRecord::mounted_by(
+            format!("{id:064x}"),
+            Some(name),
+            project,
+            ("dev", "/w"),
+            id as i64,
+            caller,
+        )
+        .write(&file)
+        .unwrap();
+    };
+    // ordered rows: w1..w4 — only w2 (project) and w3 (caller) match
+    make(1, "w1", ("project", "store"), None);
+    make(2, "w2", ("other", "store"), None);
+    make(3, "w3", ("project", "store"), Some("dsh_root"));
+    make(4, "w4", ("project", "store"), Some("somebody"));
+    let by_project = |cursor: Option<String>, limit: i64| {
+        list(
+            &fx.0,
+            &ListRequest {
+                project: Some("store/other".to_owned()),
+                limit: Some(limit),
+                cursor,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    // --project: filtered rows cost no budget, so a page of one finds w2
+    let first = by_project(None, 1);
+    assert_eq!(rows(&first, "items", "workspace"), ["s:w2"]);
+    assert_eq!(first.get("next_cursor"), Some(&SdkValue::Null));
+
+    // --by: `dsh_root_` matches the root and its subagents, before budget
+    let by = list(
+        &fx.0,
+        &ListRequest {
+            by: Some("dsh_root_".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&by, "items", "workspace"), ["s:w3"]);
+    // rows carry the caller, running and commands (empty here)
+    let first_item = match by.get("items") {
+        Some(SdkValue::List(items)) => items[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first_item.get_text("caller"), Some("dsh_root"));
+    assert_eq!(first_item.get("running"), Some(&SdkValue::List(Vec::new())));
+    assert_eq!(
+        first_item.get("commands"),
+        Some(&SdkValue::List(Vec::new()))
+    );
+    // a record an earlier build wrote has no caller and matches no --by
+    let nobody = list(
+        &fx.0,
+        &ListRequest {
+            by: Some("somebody".to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&nobody, "items", "workspace"), ["s:w4"]);
+    assert!(list(
+        &fx.0,
+        &ListRequest {
+            by: Some("nobody".to_owned()),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .get_text("next_cursor")
+    .is_none());
+
+    // the cursor carries the filter: paged at one row per project-matched page
+    let paged = list(
+        &fx.0,
+        &ListRequest {
+            project: Some("store/project".to_owned()),
+            limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&paged, "items", "workspace"), ["s:w1"]);
+    let cursor = paged.get_text("next_cursor").unwrap().to_owned();
+    // filter left off: continues with the cursor's project
+    let next = list(
+        &fx.0,
+        &ListRequest {
+            limit: Some(1),
+            cursor: Some(cursor.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&next, "items", "workspace"), ["s:w3"]);
+    // the same filter again is admitted
+    let same = list(
+        &fx.0,
+        &ListRequest {
+            project: Some("store/project".to_owned()),
+            limit: Some(1),
+            cursor: Some(cursor.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rows(&same, "items", "workspace"), ["s:w3"]);
+    // a changed filter is refused
+    let refusal = list(
+        &fx.0,
+        &ListRequest {
+            project: Some("store/other".to_owned()),
+            cursor: Some(cursor),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "InvalidInput");
 }

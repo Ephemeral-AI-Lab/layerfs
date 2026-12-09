@@ -316,7 +316,7 @@ impl Fixture {
         before();
         let committed = workspace
             .commit_captured(&CommitOptions {
-                author: None,
+                caller: None,
                 force: false,
                 message: Some("Workspace changes".into()),
                 expected: None,

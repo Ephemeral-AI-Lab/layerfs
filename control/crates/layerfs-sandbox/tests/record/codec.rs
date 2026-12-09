@@ -292,3 +292,70 @@ fn a_generation_is_minted_past_the_retired_one_after_a_backwards_clock() {
     );
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A mount record round-trips the caller it was written with; one from
+/// before the field reads `caller: None`.
+#[test]
+fn a_workspace_record_round_trips_its_caller() {
+    let dir = std::env::temp_dir().join(format!("lfs-record-caller-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ab.json");
+    let made = WorkspaceRecord::mounted_by(
+        "ab".to_owned(),
+        Some("w2"),
+        ("api", "shop"),
+        ("dev", "/w/2"),
+        2,
+        Some("dsh_0123456789abcdef0123456789abcdef"),
+    );
+    made.write(&file).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains(r#""caller":"dsh_0123456789abcdef0123456789abcdef""#),
+        "{text}"
+    );
+    let read = WorkspaceRecord::read(&file).unwrap().unwrap();
+    assert_eq!(read.caller(), Some("dsh_0123456789abcdef0123456789abcdef"));
+    // a write of the record as read keeps the field in place
+    let again = dir.join("again.json");
+    read.write(&again).unwrap();
+    assert_eq!(std::fs::read_to_string(&again).unwrap(), text);
+
+    // a record of an earlier build, written without the field
+    let plain =
+        WorkspaceRecord::mounted("cd".to_owned(), None, ("api", "shop"), ("dev", "/w/1"), 1);
+    plain.write(&file).unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("caller"));
+    let read = WorkspaceRecord::read(&file).unwrap().unwrap();
+    assert_eq!(read.caller(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An exec record round-trips its caller; one from before the field (or
+/// with none) reads `caller: None`, and a cancel rewrite keeps it.
+#[test]
+fn an_exec_record_round_trips_its_caller() {
+    use layerfs_sandbox::exec::id::ExecId;
+    use layerfs_sandbox::record::exec::ExecRecord;
+    let id = ExecId::parse("e-caller").unwrap();
+    let made = ExecRecord::new(&id, "ab12", ("/w/1", Some("w1"))).started_by(
+        Some("dsh:s1:t1"),
+        Some("dsh_root_task"),
+        "CI=1 npm test",
+    );
+    assert_eq!(made.caller.as_deref(), Some("dsh_root_task"));
+    let encoded = made.encode();
+    assert_eq!(encoded.get_text("caller"), Some("dsh_root_task"));
+    let read = ExecRecord::decode(&encoded).unwrap();
+    assert_eq!(read.caller.as_deref(), Some("dsh_root_task"));
+    // shown for `sandbox.get` and `workspace list` carries it too
+    assert_eq!(read.shown().get_text("caller"), Some("dsh_root_task"));
+
+    // a record an earlier build wrote, without the field
+    let old = r#"{"v":1,"id":"e1","workspace":"ab12","path":"/w/1","name":null,"owner":{"pid":3},"route":"local","stop":null,"started":5}"#;
+    let read = ExecRecord::decode(&value(old)).unwrap();
+    assert_eq!(read.caller, None);
+    assert_eq!(read.encode().get("caller"), None);
+    assert_eq!(read.shown().get("caller"), Some(&SdkValue::Null));
+}

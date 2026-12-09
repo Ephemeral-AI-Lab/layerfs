@@ -30,6 +30,10 @@ pub enum BackendError {
     /// A SQLite Store of schema version 3 (before #1104's Commit author):
     /// refused at open by name; only `store upgrade` converts it (#804).
     SchemaVersion3,
+    /// A SQLite Store of schema version 4 (before each Commit's author was
+    /// named its caller): refused at open by name; only `store upgrade`
+    /// converts it (#804).
+    SchemaVersion4,
     /// A PostgreSQL Store of schema version 2, written before 2.0's ancestor
     /// lists and pack directories (#758): refused at open, never converted.
     PostgresSchema2,
@@ -41,6 +45,10 @@ pub enum BackendError {
     /// could record its author (#1104): refused at open; only `store
     /// upgrade` converts it (#804).
     PostgresSchema4,
+    /// A PostgreSQL Store of schema version 5, written before each Commit's
+    /// author was named its caller: refused at open; only `store upgrade`
+    /// converts it (#804).
+    PostgresSchema5,
     /// Stored SQLite layout is not implemented; this is not a corruption verdict.
     UnsupportedSchemaVersion(i64),
     /// A transaction- or statement-pooling PostgreSQL proxy cannot hold
@@ -84,14 +92,24 @@ not opened by this release; upgrade it in place with `layerfs store upgrade <sto
 pub(crate) const POSTGRES_SCHEMA_4: &str =
     "PostgreSQL Store schema version 4 (before each Commit could record its author, #1104): \
 not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+/// The refusal a schema version 4 SQLite Store gets at open.
+pub(crate) const SCHEMA_VERSION_4: &str =
+    "SQLite Store schema version 4 (before each Commit's author was named its caller): \
+not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+/// The refusal a schema version 5 PostgreSQL Store gets at open.
+pub(crate) const POSTGRES_SCHEMA_5: &str =
+    "PostgreSQL Store schema version 5 (before each Commit's author was named its caller): \
+not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
 /// The refusals of a Store of an older schema version that this release
 /// does not open: [`upgradable_store`] tells which `store upgrade` converts.
-const OUTDATED: [&str; 5] = [
+const OUTDATED: [&str; 7] = [
     SCHEMA_VERSION_2,
     SCHEMA_VERSION_3,
+    SCHEMA_VERSION_4,
     POSTGRES_SCHEMA_2,
     POSTGRES_SCHEMA_3,
     POSTGRES_SCHEMA_4,
+    POSTGRES_SCHEMA_5,
 ];
 /// The open refusal of an older-format Store that `text` carries, if any:
 /// one of the exact statuses such a Store is refused with at open
@@ -106,8 +124,10 @@ pub fn upgradable_store(text: &str) -> bool {
     [
         SCHEMA_VERSION_2,
         SCHEMA_VERSION_3,
+        SCHEMA_VERSION_4,
         POSTGRES_SCHEMA_3,
         POSTGRES_SCHEMA_4,
+        POSTGRES_SCHEMA_5,
     ]
     .into_iter()
     .any(|status| text.contains(status))
@@ -127,6 +147,9 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::SchemaVersion3 => Self::Refused {
                 status: SCHEMA_VERSION_3.to_owned(),
             },
+            BackendError::SchemaVersion4 => Self::Refused {
+                status: SCHEMA_VERSION_4.to_owned(),
+            },
             BackendError::PostgresSchema2 => Self::Refused {
                 status: POSTGRES_SCHEMA_2.to_owned(),
             },
@@ -136,8 +159,11 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::PostgresSchema4 => Self::Refused {
                 status: POSTGRES_SCHEMA_4.to_owned(),
             },
+            BackendError::PostgresSchema5 => Self::Refused {
+                status: POSTGRES_SCHEMA_5.to_owned(),
+            },
             BackendError::UnsupportedSchemaVersion(version) => Self::Refused {
-                status: format!("unsupported SQLite Store schema version {version}; supported versions are 76/77/78 and 82/83/84; no migration performed"),
+                status: format!("unsupported SQLite Store schema version {version}; supported versions are 96/97/98 and 102/103/104; no migration performed"),
             },
             BackendError::TransactionPooled => Self::Refused {
                 status: format!("unsupported: {TRANSACTION_POOLED}"),
@@ -172,9 +198,11 @@ impl From<BackendError> for layerfs_history::HistoryError {
             BackendError::SchemaVersion1 => Self::Integrity(SCHEMA_VERSION_1),
             BackendError::SchemaVersion2 => Self::Integrity(SCHEMA_VERSION_2),
             BackendError::SchemaVersion3 => Self::Integrity(SCHEMA_VERSION_3),
+            BackendError::SchemaVersion4 => Self::Integrity(SCHEMA_VERSION_4),
             BackendError::PostgresSchema2 => Self::Integrity(POSTGRES_SCHEMA_2),
             BackendError::PostgresSchema3 => Self::Integrity(POSTGRES_SCHEMA_3),
             BackendError::PostgresSchema4 => Self::Integrity(POSTGRES_SCHEMA_4),
+            BackendError::PostgresSchema5 => Self::Integrity(POSTGRES_SCHEMA_5),
             BackendError::UnsupportedSchemaVersion(_) => {
                 Self::Unsupported("SQLite Store schema version")
             }

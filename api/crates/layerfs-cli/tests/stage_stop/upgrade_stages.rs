@@ -4,7 +4,7 @@
 //! (the commit point). The stages run inside `layerfs-persistence`'s
 //! `upgrade_sqlite` on the call's phase thread, so these boundaries are that
 //! crate's (`backend/fault.rs` `stage`), behind the same gate. The Store's
-//! format is the truth: schema 2 (`outdated`) before the commit point,
+//! format is the truth: schema 4 (`outdated`) before the commit point,
 //! current after it, and the answer's `committed` must say which. A kill
 //! past the commit point leaves a dead `op` at `commit` that settles by
 //! that format (layerfs-project#373 B4): the upgraded Store ends it as the
@@ -23,11 +23,11 @@ use std::path::{Path, PathBuf};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../fixtures/store-formats/sqlite/v2/store.sqlite"
+    "/../../../fixtures/store-formats/sqlite/v4/store.sqlite"
 );
 /// The fixture's `history_meta.binding_key`: the record must name it, or
 /// the Store's open refuses (read once with `sqlite3`; the fixture is frozen).
-const BINDING: &str = "659e7a3f5fb25dc1ab26467abfd7af2ef85bd40db8e42a88cd80e5cd60361453";
+const BINDING: &str = "5783dd07143509d9d2abeb956d528d528b66fceb4cfc6f54af390e4a3dd38c66";
 /// The fixture's projects.
 const PROJECTS: [&str; 2] = ["lib", "web"];
 
@@ -73,7 +73,7 @@ fn home(tag: &str) -> Home {
     Home(home)
 }
 
-/// Store `fx` settled: before the commit point schema 2 (`outdated`, its
+/// Store `fx` settled: before the commit point schema 4 (`outdated`, its
 /// files not read by this build), after it current with `fx/lib` readable
 /// and mountable; `last_op` names `phase`, or is clear.
 fn settled<'a>(
@@ -100,8 +100,8 @@ fn settled<'a>(
     } else {
         (
             "outdated",
-            FileCheck::NotApplicable("outdated schema v2 Store before upgrade"),
-            MountCheck::NotApplicable("outdated schema v2 Store before upgrade"),
+            FileCheck::NotApplicable("outdated schema v4 Store before upgrade"),
+            MountCheck::NotApplicable("outdated schema v4 Store before upgrade"),
         )
     };
     SettledExpect {

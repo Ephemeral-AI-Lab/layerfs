@@ -345,7 +345,7 @@ fn a_stopped_machine_is_unavailable_and_its_format_unknown() {
     let format = get_format(&fixture.home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
     assert_eq!(format.get("version"), Some(&SdkValue::Null));
-    assert_eq!(format.get_int("latest"), Some(4));
+    assert_eq!(format.get_int("latest"), Some(5));
     assert_eq!(format.get("fix"), Some(&SdkValue::Null));
     let items = list_formats(&fixture.home);
     assert_eq!(items.len(), 1);
@@ -366,7 +366,7 @@ fn the_worker_answers_a_format_section() {
     let args = SdkValue::map([("store", t("shop"))]);
     let section = route::call(&fixture.endpoint, FORMAT_OP, args, &mut |_| {}).unwrap();
     assert!(section.get_text("status").is_some(), "{section:?}");
-    assert_eq!(section.get_int("latest"), Some(4));
+    assert_eq!(section.get_int("latest"), Some(5));
     let args = SdkValue::map([("store", t("other"))]);
     let section = route::call(&fixture.endpoint, FORMAT_OP, args, &mut |_| {}).unwrap();
     assert_eq!(section.get_text("status"), Some("unknown"));
@@ -551,7 +551,7 @@ fn a_postgresql_store_s_upgrade_is_refused_before_anything_is_dialled() {
     // the format of a server that does not answer is not known
     let format = get_format(&home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
-    assert_eq!(format.get_int("latest"), Some(5));
+    assert_eq!(format.get_int("latest"), Some(6));
 }
 
 /// A compaction record beside the Store's path under the home does not

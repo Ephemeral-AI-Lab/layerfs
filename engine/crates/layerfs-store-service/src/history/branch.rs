@@ -240,7 +240,7 @@ pub struct Merge<'a> {
     /// The merge Commit's message.
     pub message: Option<&'a str>,
     /// Who makes the merge Commit (#1104).
-    pub author: Option<&'a str>,
+    pub caller: Option<&'a str>,
     /// The merge units (#352 F-057).
     pub units: &'a [MergeUnit],
 }
@@ -592,7 +592,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             message: Some(
                 message.map_or_else(|| format!("Merge {left} and {right}"), str::to_owned),
             ),
-            author: merge.author.map(str::to_owned),
+            caller: merge.caller.map(str::to_owned),
             lww: decisions,
             units: units.to_vec(),
             statistics: layerfs_history::CommitStatistics {

@@ -55,7 +55,7 @@ const FIELDS: [&str; 13] = [
     "to",
     "mode",
     "message",
-    "author",
+    "caller",
     "expected",
     "oldText",
     "newText",
@@ -528,7 +528,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         }
         "branch.remove" => name == "branch" && matches!(value, SdkValue::Text(_)),
         "branch.merge" => match name.as_str() {
-            "branch" | "with" | "name" | "expected" | "message" | "author" => {
+            "branch" | "with" | "name" | "expected" | "message" | "caller" => {
                 matches!(value, SdkValue::Text(_))
             }
             "units" => matches!(

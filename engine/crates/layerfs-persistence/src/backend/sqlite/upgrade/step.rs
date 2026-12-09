@@ -1,7 +1,8 @@
 //! The SQLite chain (#804 §4, §5.1 step 4): step 2 -> 3 adds
 //! `commit.attempt` and its partial unique index `commit_attempt`, step
-//! 3 -> 4 adds `commit.author` (#1104); both purely additive, keeping
-//! acquisition and layout.
+//! 3 -> 4 adds `commit.author` (#1104), both purely additive, and step
+//! 4 -> 5 renames it to `caller` in place; every step keeps acquisition
+//! and layout.
 use super::frozen::{self, Row};
 use crate::upgrade::{Step, UpgradeError};
 use rusqlite::Connection;
@@ -103,7 +104,7 @@ pub(crate) fn stop(statement: u32) -> UpgradeError {
 
 /// The SQLite chain, oldest first (rule 2). Schema 1 has no step (owner,
 /// 2026-11-25), so the floor is 2.
-pub(crate) fn steps<'c>() -> [Step<Context<'c>>; 2] {
+pub(crate) fn steps<'c>() -> [Step<Context<'c>>; 3] {
     [
         Step {
             from: 2,
@@ -120,6 +121,21 @@ pub(crate) fn steps<'c>() -> [Step<Context<'c>>; 2] {
             variants: &["3", "3-upgraded"],
             recognize: recognize_3,
             apply: apply_3,
+        },
+        Step {
+            from: 4,
+            to: 5,
+            raw: &[
+                (76, 96),
+                (77, 97),
+                (78, 98),
+                (82, 102),
+                (83, 103),
+                (84, 104),
+            ],
+            variants: &["4", "4-upgraded"],
+            recognize: recognize_4,
+            apply: apply_4,
         },
     ]
 }
@@ -166,6 +182,25 @@ fn recognize_3(context: &mut Context<'_>) -> Result<Option<&'static str>, Upgrad
     Ok(context.form)
 }
 
+/// Step 4 -> 5 accepts the Store exactly when it records the schema-4
+/// source for its `user_version`, its recorded definition is its live one,
+/// and every live row is a fresh schema-4 Store's (variant `4`) or the rows
+/// step 3 -> 4 left from either schema-3 form (variant `4-upgraded`). In one
+/// chain from schema 2 or 3 this step sees what the step before it just
+/// wrote, because `record` writes the live definition.
+fn recognize_4(context: &mut Context<'_>) -> Result<Option<&'static str>, UpgradeError> {
+    let user_version = context.user_version;
+    if !matches!(user_version, 76..=78 | 82..=84) {
+        return Ok(None);
+    }
+    let Some(live) = recorded_live(context, &frozen::source_v4(user_version))? else {
+        return Ok(None);
+    };
+    context.form = frozen::recognize_v4(&live, user_version)
+        .map_err(|e| error(e, "building the frozen schema"))?;
+    Ok(context.form)
+}
+
 /// The live rows when the Store records `source` and its recorded
 /// definition is its live one; `None` otherwise or with no `history_meta`
 /// row.
@@ -206,6 +241,15 @@ fn apply_3(context: &mut Context<'_>) -> Result<(), UpgradeError> {
     let new = context.user_version + 20;
     context.exec(frozen::ADD_AUTHOR)?;
     record(context, &frozen::source_v4(new))
+}
+
+/// Step 4 -> 5's statements, in order: the rename (which rewrites every
+/// `author` reference in the schema text, keeping its place and spacing),
+/// then the same version record as the steps before it.
+fn apply_4(context: &mut Context<'_>) -> Result<(), UpgradeError> {
+    let new = context.user_version + 20;
+    context.exec(frozen::RENAME_CALLER)?;
+    record(context, &frozen::source_v5(new))
 }
 
 /// Brings the version CHECKs, `user_version`, `store_policy` and

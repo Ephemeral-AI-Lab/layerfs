@@ -93,7 +93,7 @@ fn worker_reads_share_a_store_with_direct_grep_and_a_streamed_large_write() {
                     ("project", SdkValue::text("shop/api")),
                     ("branch", SdkValue::text("scan")),
                     ("pattern", SdkValue::text(NEEDLE)),
-                    ("author", SdkValue::text(crate::fixture::AUTHOR)),
+                    ("caller", SdkValue::text(crate::fixture::CALLER)),
                 ]),
                 &mut |_| {},
             )

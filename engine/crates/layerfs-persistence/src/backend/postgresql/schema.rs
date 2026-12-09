@@ -42,14 +42,17 @@ const ACQUISITION_TABLES: [&str; 3] = ["init_entry", "init_host_file", "init_ope
 /// (`pack.directory`) and the early-freeze reloptions. Version 4 (#776 R1)
 /// adds each Commit's attempt (`commit.attempt`, unique when present).
 /// Version 5 (#1104) adds each Commit's optional author (`commit.author`,
-/// the table's last column). A version 4 schema is refused at open with
+/// the table's last column). Version 6 renames it `commit.caller`. A
+/// version 5 schema is refused at open with
+/// [`POSTGRES_SCHEMA_5`](crate::backend::records::POSTGRES_SCHEMA_5), a
+/// version 4 schema with
 /// [`POSTGRES_SCHEMA_4`](crate::backend::records::POSTGRES_SCHEMA_4), a
 /// version 3 schema with
 /// [`POSTGRES_SCHEMA_3`](crate::backend::records::POSTGRES_SCHEMA_3), a
 /// version 2 schema with
 /// [`POSTGRES_SCHEMA_2`](crate::backend::records::POSTGRES_SCHEMA_2) and a
 /// version 1 schema as malformed; an open converts none.
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 /// The schema version 2.0 refuses by name (D5): the Store layout before
 /// 2.0's version 3.
 const PRE_2_0_VERSION: i64 = 2;
@@ -59,6 +62,9 @@ const PRE_ATTEMPT_VERSION: i64 = 3;
 /// The schema version refused by name since #1104: 2.0's layout before
 /// [`SCHEMA_VERSION`] 5 recorded each Commit's author.
 const PRE_AUTHOR_VERSION: i64 = 4;
+/// The schema version refused by name since the author-to-caller rename:
+/// 2.0's layout before [`SCHEMA_VERSION`] 6 named each Commit's caller.
+const PRE_CALLER_VERSION: i64 = 5;
 /// Every table of one Store schema, in name order.
 pub(crate) const TABLES: [&str; 27] = [
     "absorbed",
@@ -376,6 +382,9 @@ fn refuse_pre_2_0(row: &SimpleQueryRow, at: usize) -> Result<(), BackendError> {
         }
         (Ok(PRE_AUTHOR_VERSION), _) | (_, Ok(PRE_AUTHOR_VERSION)) => {
             Err(BackendError::PostgresSchema4)
+        }
+        (Ok(PRE_CALLER_VERSION), _) | (_, Ok(PRE_CALLER_VERSION)) => {
+            Err(BackendError::PostgresSchema5)
         }
         _ => Ok(()),
     }

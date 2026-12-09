@@ -171,7 +171,14 @@ pub fn fields(value: &SdkValue) -> Vec<(String, SdkValue)> {
 /// the fixture copied over the file (closed), and each project's minimal
 /// record. `None` (NOT_RUN) when the fixture is missing.
 pub fn sqlite_fixture_home(tag: &str) -> Option<PathBuf> {
-    let fixture = sqlite_v2();
+    sqlite_fixture_home_from(tag, "sqlite/v2")
+}
+
+/// [`sqlite_fixture_home`] of the fixture in `folder` (for example
+/// `sqlite/v4`: the worker-driven upgrade tests start from it, so the
+/// rename step is covered through the worker route too).
+pub fn sqlite_fixture_home_from(tag: &str, folder: &str) -> Option<PathBuf> {
+    let fixture = Path::new(FIXTURES).join(folder).join("store.sqlite");
     if !fixture.exists() {
         eprintln!("NOT_RUN: {fixture:?} is missing");
         return None;
@@ -185,7 +192,7 @@ pub fn sqlite_fixture_home(tag: &str) -> Option<PathBuf> {
     let file = home.join("store/fx/store.sqlite");
     std::fs::copy(&fixture, &file).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    project_records(&home, "fx", &manifest("sqlite/v2"));
+    project_records(&home, "fx", &manifest(folder));
     Some(home)
 }
 

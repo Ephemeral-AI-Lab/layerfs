@@ -128,7 +128,7 @@ export function readArguments(spec, given) {
       options[option.name] = convert(spec, option, `${where}: option "${option.name}"`, value);
     }
   }
-  // the global options; the library checks the sections
+  // the global options; the library checks the server process caller and the sections
   if (given.detail !== undefined && given.detail !== null) {
     if (typeof given.detail !== "boolean") refuse(`${where}: option "detail"`, "must be true or false");
     options.detail = given.detail;

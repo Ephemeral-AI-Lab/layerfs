@@ -310,7 +310,7 @@ fn commit(home: &Path) -> Result<SdkValue, SdkRefusal> {
             path: Some(MOUNT.to_owned()),
             force: None,
             expected: None,
-            author: None,
+            caller: None,
         },
     )
 }

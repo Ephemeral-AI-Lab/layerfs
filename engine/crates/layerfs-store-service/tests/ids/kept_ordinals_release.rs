@@ -174,7 +174,7 @@ fn a_definite_commit_failure_returns_the_kept_ordinals() {
         assert!(matches!(verdict(&commit(&first)), Verdict::Committed(_)));
         write(&second, "/b", b"b\n");
         let failed = second.commit_captured(&CommitOptions {
-            author: None,
+            caller: None,
             force: false,
             message: Some("only over the bound head".to_owned()),
             expected: Some(bound),

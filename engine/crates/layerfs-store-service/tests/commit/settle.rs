@@ -28,7 +28,7 @@ fn base(source: &std::path::Path) -> usize {
 
 fn options() -> CommitOptions {
     CommitOptions {
-        author: None,
+        caller: None,
         force: false,
         message: Some("settle".into()),
         expected: None,

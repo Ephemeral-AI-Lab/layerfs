@@ -103,7 +103,7 @@ fn conflicted_commit(label: &str, id: u8, count: usize) -> (Vec<String>, bool) {
     sdk.apply(LANE, changes);
     let reply = service
         .execute_control(&Request::Commit(CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,

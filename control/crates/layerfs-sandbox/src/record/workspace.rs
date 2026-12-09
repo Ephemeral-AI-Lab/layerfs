@@ -1,6 +1,6 @@
 //! A Workspace's record in its Sandbox's folder, `workspace/<id>.json`
 //! (#536 C3; typed by layerfs-project#108): `{ v, id, name?, project,
-//! store, branch, path, namespace, created }`, written once after its mount
+//! store, branch, path, namespace, created, caller? }`, written once after its mount
 //! succeeded and removed by its unmount. A Sandbox binds no project (records
 //! layout 4): the Workspace names its project and the Store whose daemon
 //! serves it, so every later call on it finds that daemon. As the Sandbox record does, it keeps unknown,
@@ -24,6 +24,7 @@ enum Field {
     Path(String),
     Namespace(i64),
     Created(i64),
+    Caller(String),
 }
 
 impl fields::Field for Field {
@@ -40,6 +41,7 @@ impl fields::Field for Field {
             "path" => Self::Path(text()?),
             "namespace" => Self::Namespace(int()?),
             "created" => Self::Created(int()?),
+            "caller" => Self::Caller(text()?),
             _ => return None,
         })
     }
@@ -55,6 +57,7 @@ impl fields::Field for Field {
             Self::Path(_) => "path",
             Self::Namespace(_) => "namespace",
             Self::Created(_) => "created",
+            Self::Caller(_) => "caller",
         }
     }
 
@@ -66,7 +69,8 @@ impl fields::Field for Field {
             | Self::Project(text)
             | Self::Store(text)
             | Self::Branch(text)
-            | Self::Path(text) => SdkValue::text(text),
+            | Self::Path(text)
+            | Self::Caller(text) => SdkValue::text(text),
         }
     }
 }
@@ -96,6 +100,19 @@ impl WorkspaceRecord {
         (branch, path): (&str, &str),
         namespace: i64,
     ) -> Self {
+        Self::mounted_by(id, name, (project, store), (branch, path), namespace, None)
+    }
+
+    /// [`mounted`] with the caller of the `workspace.mount` call, when it
+    /// had one.
+    pub fn mounted_by(
+        id: String,
+        name: Option<&str>,
+        (project, store): (&str, &str),
+        (branch, path): (&str, &str),
+        namespace: i64,
+        caller: Option<&str>,
+    ) -> Self {
         let mut known = vec![Field::Id(id)];
         known.extend(name.map(|name| Field::Name(name.to_owned())));
         known.extend([
@@ -106,6 +123,7 @@ impl WorkspaceRecord {
             Field::Namespace(namespace),
             Field::Created(layerfs_home::disk::now_ms()),
         ]);
+        known.extend(caller.map(|caller| Field::Caller(caller.to_owned())));
         Self {
             fields: Fields::of(known),
         }
@@ -177,6 +195,15 @@ impl WorkspaceRecord {
     pub fn created(&self) -> Option<i64> {
         self.fields.get(|f| match f {
             Field::Created(ms) => Some(*ms),
+            _ => None,
+        })
+    }
+
+    /// The caller of the mount that made it, if it had one. A record an
+    /// earlier build wrote has none.
+    pub fn caller(&self) -> Option<&str> {
+        self.text(|f| match f {
+            Field::Caller(text) => Some(text),
             _ => None,
         })
     }

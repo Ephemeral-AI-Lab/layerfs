@@ -42,7 +42,7 @@ fn an_unreadable_status_is_failed_with_the_doctor_as_fix() {
 #[test]
 fn an_unreadable_commit_answer_leaves_its_outcome_unknown() {
     let commit = Request::Commit(CommitControl {
-        author: None,
+        caller: None,
         token: token(),
         force: false,
         message: None,

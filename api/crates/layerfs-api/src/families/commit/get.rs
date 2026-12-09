@@ -11,12 +11,12 @@ use layerfs_store::data::commit::{get, CommitGet};
 /// answers its `source_branch` and `source_commit`.
 const FORM: Form = Form::of(
     &[],
-    &["branch", "parent", "message", "author"],
+    &["branch", "parent", "message", "caller"],
     &[
         "branch",
         "parent",
         "message",
-        "author",
+        "caller",
         "commit",
         "second_parent",
         "base",

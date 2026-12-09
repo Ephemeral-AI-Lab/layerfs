@@ -59,12 +59,12 @@ pub fn sqlite_decode_user_version(user_version: i64) -> Option<(i64, i64)> {
     crate::backend::sqlite::upgrade::format::decode(user_version)
 }
 
-/// For a schema-4 `user_version`: the last step's frozen target source and
+/// For a schema-5 `user_version`: the last step's frozen target source and
 /// the source this build's schema constants write.
 pub fn sqlite_target_and_current_source(user_version: i64) -> (String, String) {
     let selection = crate::backend::sqlite::upgrade::verify::selection(user_version);
     (
-        crate::backend::sqlite::upgrade::frozen::source_v4(user_version),
+        crate::backend::sqlite::upgrade::frozen::source_v5(user_version),
         crate::backend::sqlite::schema::source(selection),
     )
 }
@@ -81,6 +81,16 @@ pub fn sqlite_v3_source_and_rows(user_version: i64) -> (String, Vec<(String, Str
     (
         frozen::source_v3(user_version),
         frozen::rows_v3(user_version).expect("the frozen schema-3 scripts build"),
+    )
+}
+
+/// The frozen schema-4 source of a schema-4 `user_version` and the
+/// `(type, name, sql)` rows a fresh schema-4 Store of it has.
+pub fn sqlite_v4_source_and_rows(user_version: i64) -> (String, Vec<(String, String, String)>) {
+    use crate::backend::sqlite::upgrade::frozen;
+    (
+        frozen::source_v4(user_version),
+        frozen::rows_v4(user_version).expect("the frozen schema-4 scripts build"),
     )
 }
 
@@ -273,18 +283,18 @@ pub fn postgresql_upgrade_steps() -> (Vec<StepData>, i64) {
 /// frozen target source and the source this build's schema constants write.
 pub fn postgresql_target_and_current_source(acquisition: bool) -> (String, String) {
     (
-        crate::backend::postgresql::upgrade::frozen::source_v5(acquisition),
+        crate::backend::postgresql::upgrade::frozen::source_v6(acquisition),
         crate::backend::postgresql::schema::recorded_source(acquisition),
     )
 }
 
 /// The frozen PostgreSQL column definitions of a schema-3 Store and of one
-/// the chain 3 -> 4 -> 5 brought to the latest schema.
+/// the chain 3 -> 4 -> 5 -> 6 brought to the latest schema.
 pub fn postgresql_step_columns(acquisition: bool) -> (String, String) {
     use crate::backend::postgresql::upgrade::frozen;
     (
         frozen::columns_v3(acquisition),
-        frozen::columns_v5(acquisition, true),
+        frozen::columns_v6(acquisition, true),
     )
 }
 
@@ -295,6 +305,16 @@ pub fn postgresql_v4_source_and_columns(acquisition: bool) -> (String, String) {
     (
         frozen::source_v4(acquisition),
         frozen::columns_v4_of(acquisition, false),
+    )
+}
+
+/// The frozen schema-5 PostgreSQL source and the column definitions of a
+/// fresh schema-5 Store (the shape step 5 -> 6 recognizes as `"5"`).
+pub fn postgresql_v5_source_and_columns(acquisition: bool) -> (String, String) {
+    use crate::backend::postgresql::upgrade::frozen;
+    (
+        frozen::source_v5(acquisition),
+        frozen::columns_v5(acquisition, false),
     )
 }
 

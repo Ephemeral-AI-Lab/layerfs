@@ -315,7 +315,7 @@ fn write_outs_held_while_the_drain_s_fsync_fails() {
     let token = ready.token;
     std::thread::spawn(move || {
         let _ = send.send(service.execute_control(&Request::Commit(CommitControl {
-            author: None,
+            caller: None,
             token,
             force: false,
             message: None,

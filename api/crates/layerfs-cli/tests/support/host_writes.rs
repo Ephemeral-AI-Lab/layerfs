@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 pub const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
 pub const WAIT: Duration = Duration::from_secs(60);
-/// The author every call names (#1104).
-pub const AUTHOR: &str = "host-worker-proof";
+/// The caller every call names (#1104).
+pub const CALLER: &str = "host-worker-proof";
 
 pub fn cli(home: &Path, words: &[&str]) -> Command {
     let mut command = Command::new(CLI);
@@ -21,7 +21,7 @@ pub fn cli(home: &Path, words: &[&str]) -> Command {
         .args(words)
         .args(["--json", "--detail"])
         .env("LAYERFS_ROOT", crate::root::root_of(home))
-        .env("LAYERFS_AUTHOR", AUTHOR)
+        .env("LAYERFS_CALLER", CALLER)
         .env("LAYERFS_TRACE", home.join("trace.jsonl"))
         .env_remove("LAYERFS_TRACE_STEP")
         .stdout(Stdio::piped())

@@ -6,8 +6,10 @@
 //! puts it). Step 4 -> 5 (#1104): the live column definition of a schema-4
 //! Store a schema-4 build created (`attempt` before `history_serial`), and
 //! the schema-5 source and the two column definitions the step produces
-//! from either schema-4 order (`author` appended last). Shipped texts copied
-//! once and never edited (rule 9).
+//! from either schema-4 order (`author` appended last). Step 5 -> 6 renames
+//! `author` to `caller` in place, so the schema-6 column definitions are the
+//! schema-5 ones with that one line renamed in the same place. Shipped texts
+//! copied once and never edited (rule 9).
 use sha2::Digest;
 
 const V3_SCHEMA: &str = include_str!("../../../../sql/upgrade/postgresql/v3/schema.sql");
@@ -29,6 +31,16 @@ const V5_COLUMNS: &str = include_str!("../../../../sql/upgrade/postgresql/v5/col
 /// The live columns step 4 -> 5 leaves on a Store step 3 -> 4 converted.
 const V5_UPGRADED_COLUMNS: &str =
     include_str!("../../../../sql/upgrade/postgresql/v5/columns_upgraded.txt");
+/// Schema 6's Store tables (the author-to-caller rename); its GC and
+/// acquisition scripts are schema 3's.
+const V6_SCHEMA: &str = include_str!("../../../../sql/upgrade/postgresql/v6/schema.sql");
+/// The live columns step 5 -> 6 leaves on a Store a schema-5 build created:
+/// exactly a fresh schema-6 Store's.
+const V6_COLUMNS: &str = include_str!("../../../../sql/upgrade/postgresql/v6/columns.txt");
+/// The live columns step 5 -> 6 leaves on a Store the chain brought to
+/// schema 5 through step 3 -> 4.
+const V6_UPGRADED_COLUMNS: &str =
+    include_str!("../../../../sql/upgrade/postgresql/v6/columns_upgraded.txt");
 
 /// The recorded-source variant step 3 -> 4 accepts.
 pub(crate) const VARIANT: &str = "25c261b205";
@@ -36,6 +48,9 @@ pub(crate) const VARIANT: &str = "25c261b205";
 /// created, and one step 3 -> 4 converted (its `attempt` after
 /// `history_serial`). Both record the one schema-4 source.
 pub(crate) const VARIANTS_4: [&str; 2] = ["4", "4-upgraded"];
+/// The variants step 5 -> 6 accepts: a schema-5 Store a schema-5 build
+/// created, and one the chain brought to schema 5 through step 3 -> 4.
+pub(crate) const VARIANTS_5: [&str; 2] = ["5", "5-upgraded"];
 
 /// The version CHECKs the step drops and re-adds, by their generated names.
 pub(crate) const VERSION_CHECKS: [(&str, &str); 2] = [
@@ -78,6 +93,15 @@ pub(crate) fn source_v5(acquisition: bool) -> String {
     }
 }
 
+/// The schema-6 source step 5 -> 6 records: what a fresh schema-6 Store
+/// records.
+pub(crate) fn source_v6(acquisition: bool) -> String {
+    match acquisition {
+        true => format!("{V6_SCHEMA}{V3_GC}{V3_ACQUISITION}"),
+        false => format!("{V6_SCHEMA}{V3_GC}"),
+    }
+}
+
 /// The live column definition of a schema-3 Store (`schema.rs` `definition`).
 pub(crate) fn columns_v3(acquisition: bool) -> String {
     columns(V3_COLUMNS, acquisition)
@@ -103,6 +127,15 @@ pub(crate) fn columns_v5(acquisition: bool, upgraded: bool) -> String {
     match upgraded {
         true => columns(V5_UPGRADED_COLUMNS, acquisition),
         false => columns(V5_COLUMNS, acquisition),
+    }
+}
+
+/// The exact column definition step 5 -> 6 leaves: the schema-5 definition
+/// of either order with the `author` line renamed in the same place.
+pub(crate) fn columns_v6(acquisition: bool, upgraded: bool) -> String {
+    match upgraded {
+        true => columns(V6_UPGRADED_COLUMNS, acquisition),
+        false => columns(V6_COLUMNS, acquisition),
     }
 }
 

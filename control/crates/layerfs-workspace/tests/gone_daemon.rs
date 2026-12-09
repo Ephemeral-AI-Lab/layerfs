@@ -172,6 +172,7 @@ fn a_killed_daemon_s_workspace_name_mounts_again() {
             workspaces: None,
             target: None,
             force: false,
+            caller: None,
         },
     )
     .unwrap_err();

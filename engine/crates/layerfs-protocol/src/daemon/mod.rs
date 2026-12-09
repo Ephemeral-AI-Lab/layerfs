@@ -15,7 +15,7 @@ pub use capacity::{
     AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
 };
 pub use commit::{
-    author_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_AUTHOR_BYTES,
+    caller_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_CALLER_BYTES,
     TEXT_FIELD_LIMIT,
 };
 pub use forced::{

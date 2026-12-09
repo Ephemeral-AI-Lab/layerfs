@@ -45,6 +45,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         exec_id: None,
         workspace: None,
         tag: None,
+        caller: None,
     };
     assert_eq!(
         print(&encode(&sent(exec, Message::Null)).unwrap()),
@@ -63,7 +64,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         path: Some("w".to_owned()),
         force: Some(true),
         expected: None,
-        author: None,
+        caller: None,
     };
     let frame = print(&encode(&sent(commit, Message::Text("m".to_owned()))).unwrap());
     assert!(
@@ -81,6 +82,7 @@ fn a_mount_frame_names_writeback_only_when_asked() {
         workspaces: None,
         target: None,
         force: false,
+        caller: None,
     };
     let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
     assert!(
@@ -120,6 +122,7 @@ fn a_frame_reads_back_to_its_request() {
             workspaces: Some(4),
             target: None,
             force: false,
+            caller: None,
         },
         // a host mount at its `--path`, forced (one-root §3.4)
         Call::Mount {
@@ -129,6 +132,7 @@ fn a_frame_reads_back_to_its_request() {
             workspaces: Some(4),
             target: Some("/home/me/checkout".to_owned()),
             force: true,
+            caller: Some("dsh_root".to_owned()),
         },
         Call::Exec {
             path: Some("/w".to_owned()),
@@ -140,6 +144,7 @@ fn a_frame_reads_back_to_its_request() {
             exec_id: Some("e1".to_owned()),
             workspace: Some("ab".repeat(32)),
             tag: Some("dsh:s1".to_owned()),
+            caller: Some("dsh_root_task".to_owned()),
         },
         Call::ExecCancel {
             path: Some("w2".to_owned()),
@@ -151,7 +156,7 @@ fn a_frame_reads_back_to_its_request() {
             path: Some("/w".to_owned()),
             force: None,
             expected: Some("ab".repeat(33)),
-            author: Some("agent-a".to_owned()),
+            caller: Some("agent-a".to_owned()),
         },
         Call::Unmount {
             path: Some("/w".to_owned()),
@@ -207,7 +212,7 @@ fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
         path: Some("w".to_owned()),
         force: None,
         expected: None,
-        author: None,
+        caller: None,
     };
     let refusal = encode(&sent(commit, Message::NotText)).err().unwrap();
     assert_eq!(

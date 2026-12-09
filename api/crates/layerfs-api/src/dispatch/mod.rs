@@ -26,7 +26,7 @@ pub use layerfs_home::json;
 pub use layerfs_home::reply::events::Stop;
 pub use run::call::{
     asks_detail, call, call_scoped, call_scoped_with_stop, call_with_stop, close, home, Client,
-    AUTHOR, DETAIL, WITH,
+    CALLER, DETAIL, WITH,
 };
 pub(crate) use run::call::{
     call_cli, call_cli_with_stop, cli_defers, is_cancellable, is_stoppable,

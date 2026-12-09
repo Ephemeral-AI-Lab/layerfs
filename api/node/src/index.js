@@ -3,8 +3,9 @@
 // Each function takes its positionals in the table's order, then an options
 // object; every call is one call into the library, made once. Any call's
 // options may also carry `log_tag`, the tag of its call log line (#659),
-// `detail: true` for the long form of its answer, and `with: ["section"]`
-// for the sections its table entry lists (call surface 2.0).
+// `caller`, who makes the call (#1104), `detail: true` for the long form of
+// its answer, and `with: ["section"]` for the sections its table entry lists
+// (call surface 2.0).
 //
 //   import layerfs from "@layerfs/node";
 //   await layerfs.store.create("shop");
@@ -21,8 +22,9 @@ export const families = [...new Set(table.map((c) => c.family))];
 
 const FUNCTION = "function";
 // passed with any call's arguments; the library takes them out before
-// checking: the log tag, the global options `detail` and `with`, and `signal`
-const GLOBAL = new Set(["log_tag", "detail", "with", "signal"]);
+// checking: the log tag, the global options `detail`, `with` and `caller`,
+// and `signal`
+const GLOBAL = new Set(["log_tag", "detail", "with", "caller", "signal"]);
 
 function invalid(message) {
   return new LayerFSError("InvalidInput", message, null);
