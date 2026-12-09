@@ -28,7 +28,7 @@ When replacing a simple algorithm (one-pass matcher, merged walk, streaming read
 Whenever a change splits an exchange, pipelines messages, defers writes, or adds mid-flight failure points:
 - Inject dropped connections and killed servers at **every server message** of every new flight, one position per run.
 - Assert exact custody at each position: nothing published (or published state named), original error preserved, zero retries/resends/replays.
-- Verify the swept position count equals the clean-run message count (fewer positions = a test gap). LayerFS swept 202 Commit positions (`commit_fault`). Never add retries to make a sweep pass.
+- Verify the swept position count equals the clean-run message count (fewer positions = a test gap). LayerFS swept 202 Commit positions ([`commit_fault`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/03bf420c395a68d52d17d14d13ba7a3a001c8365/engine/crates/layerfs-store-service/tests/commit_fault/main.rs)). Never add retries to make a sweep pass.
 
 ## 5. Verify derived data on use; make stale an error in tests
 
@@ -46,15 +46,15 @@ Fast-path bugs live at hand-over seams and in state surviving failed transaction
 ## 7. Treat protocol, metadata, and settings changes as behaviour changes
 
 - Negotiated protocol flags, kernel caches, durability settings, and semantic metadata (like `mtime`, which drives bytecode validation and incremental builds — see [experiences.md](experiences.md)) affect external readers, kernels, and libraries.
-- Split setting changes out of perf commits, keep guard tests intact, test external readers, make narrow wins opt-in, and document uncovered cases.
+- Split setting and protocol changes out of perf commits — each needs its own standalone ablation and owner approval; keep guard tests intact, test external readers, make narrow wins opt-in, and document uncovered cases.
 - *Examples:* Bundled FUSE `READDIRPLUS` loosened flag tests and emitted inode 0, causing older Go/glibc readers to drop files (`PR #1014`). Opt-in kernel writeback caching stays off by default because open created/truncated files during Commit remain uncovered (`PR #852`).
 
 ## 8. Refusals, uncertain outcomes, and test integrity
 
-- **Refusals leave nothing changed:** check limits before taking resources (`PR #821`); never cache a refused operation as a permanent answer (`PR #852`). Report uncertain outcomes plainly and resolve by reading state, never by resending.
+- **Refusals and outcomes mean exactly what they say:** check limits before taking resources (`PR #821`) so refusals leave nothing changed, and never cache a refused operation as a permanent answer (`PR #852`). When partial work did happen, report exactly what is left (e.g., packs/locations registered, old head intact). When the outcome is unknown, report it and resolve by reading state — never resend and never add a speculative "just in case" fallback. Test refusal, known partial effect, and unknown outcome separately.
 - **Pin shape and answer in the same test:** at ≥ 2 sizes, assert both bounded count growth (e.g., 16→32 adds ≤ 2× what 8→16 added) and reference-matching answers (`PR #1018`).
-- **Never loosen a test to admit a speedup:** never widen assertions, edit goldens, ignore tests, or move pinned counts without a measured cause in the commit that moves them. Run the full covering suite once at the final commit (scoped runs miss stale pins elsewhere, `PR #822`). Confirm every regression test fails before its fix and passes after.
-- **Isolate test resources before judging failures:** give each test binary private DBs/ports/dirs (note: PostgreSQL advisory locks are database-wide, not schema-scoped). Rerun any parallel-suite failure alone before calling it a regression or a flake (5 of 6 failures in a 354-binary parallel run were shared-DB collisions; the 6th was a real stale pin).
+- **Never loosen a test to admit a speedup:** never widen assertions, edit goldens, ignore tests, or move pinned counts without a measured cause in the commit that moves them. In a refactor, delete a test that cannot be adapted cheaply, list it, and cover the contract it guarded on the replacement code. Run the full covering suite once at the final commit (scoped runs miss stale pins elsewhere, `PR #822`). Confirm every regression test fails before its fix and passes after.
+- **Isolate test resources before judging failures:** give each test binary private DBs/ports/dirs (note: PostgreSQL advisory locks are database-wide, not schema-scoped). Rerun any parallel-suite failure alone before calling it a regression or a flake (of 6 failures in a 354-binary parallel run, 5 passed alone: 4 were shared-DB advisory-lock/fixed-id collisions and 1 stayed unclassified under heavy host load; the 6th was a real stale pin that also failed at the base commit).
 - **Keep validation in measured runs:** run cheap validation right after each timed op to invalidate bad samples; keep extra verification (oracles, digests, fault injection) outside the timer and verify its count inside the timer is zero. Never disable product hashing for speed.
 
 ## Review red flags

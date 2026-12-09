@@ -69,7 +69,7 @@ When you report a performance change:
 1. **Rebase on today's `main` first.** Measuring against an old baseline credits others' merged speedups to your diff.
 2. **One mechanism per commit, measured cumulatively (`base`, `+c1`, `+c1+c2`, …).** Land instrumentation first as a zero-behaviour commit (the baseline arm). State each commit's target counter before measuring; report commit order (order matters: in `PR #1043`, commit 1 cut batches 99,973 → 1,000 but over-fetched 39× until commit 2's ramped sibling grouping brought it to 1.1×).
 3. **Drop commits that show no gain** (and record the dropped measurement). Never keep dead perf code "because it is cleaner" (`PR #1043` dropped listing-order length prefetch; `PR #1045` dropped a planned SQL rewrite after `EXPLAIN ANALYZE` proved plans were already clean).
-4. **Nothing rides along.** File moves/renames go in their own prior commit. Protocol flags, cache-size changes, settings, and doc updates never ride silently inside a perf commit; tests are never loosened.
+4. **Nothing rides along.** File moves/renames go in their own prior commit. Every setting or protocol change needs its own standalone ablation and owner approval (never riding inside a perf commit); cache-size changes never ride along; tests are never loosened.
 5. **Credit only code that runs.** Prove execution with a counter (an existing LayerFS prefetch never ran because an early return fired first; moving one call before fetch was the real fix, `layerfs-project#288`).
 6. **Budget every resident structure** in a memory budget table before coding (bound/instance, total × max instances, charged allowance, past-bound behaviour).
 7. **Update architecture/API docs in the same commit.**

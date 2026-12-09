@@ -19,10 +19,10 @@ At +10 ms, LayerFS file/history calls ran 57–419× slower on PostgreSQL than S
 
 ## 2. Cut sequential waits, not statements
 
-- **Round trips follow depth, in bounded windows:** collect IDs the operation already knows and fetch one tree level per statement (`= ANY($1)`) or pipelined message, sliced by row/byte bounds (e.g., 128 dirs, 256 pages, 1,024 rows, ≤ 2–4 MiB — never sized to the whole job). Depth is the floor; moves cost from `items × reads × phases` to `levels × windows` (10k-file Commit: 26,740 → 203 trips; `npm install`: 5,309 → 270, `#810`/`#816`).
+- **Round trips follow depth, in bounded windows:** collect IDs the operation already knows and fetch one tree level per statement (`= ANY($1)`) or pipelined message, sliced by row/byte bounds (e.g., 128 dirs, 256 pages, 1,024 rows, ≤ 2–4 MiB — never sized to the whole job). Depth is the floor; moves cost from `items × reads × phases` to `levels × windows` (10k-file Commit: 26,740 → 203 trips; `npm install`: 5,309 → 270, `#810`/`#816`; caveat: those "before" counts came from an older harness with statement logging on and hold to order of magnitude only).
 - **Read each page once and pass facts forward:** walk once, pass computed facts to later phases, and bound any cache to one window. Never refetch what the call already computed (e.g., 512 KiB cache overflowed at ~1k files and forced 4 phases to reread: 4,848 → 950 → 91 trips).
 - **Send dependent writes as one fenced flight:** replace per-batch `BEGIN`/lock/write/`COMMIT` with one pipelined message preserving lock, ack order, and one-attempt failure handling (54 publications: 216 trips → one flight/batch cut `npm install` 713 → 453; Workspace Commit 54 → 3 trips, `#803`, `#816`).
-- **Join or pipeline only when a wait disappears:** count sequential waits first. Joining already-batched locates + reads moved 568 → 569 trips (`#815`, dropped). Pipelining independent reads did cut `branch.list` 13 → 6 calls (`#1045`).
+- **Join or pipeline only when a wait disappears:** count sequential waits first. Joining already-batched locates + reads moved 568 → 569 trips with 472 statements in both arms (`#815`, dropped). Pipelining independent reads did cut `branch.list` 13 → 6 calls (`#1045`).
 
 ## 3. Catalog of 15 costly access patterns (review & diagnosis)
 

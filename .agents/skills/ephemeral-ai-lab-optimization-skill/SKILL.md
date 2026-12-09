@@ -50,7 +50,7 @@ Done when only a floor remains (depth, required bytes) or every remaining idea w
 
 Spend the cheapest resource on the counted bottleneck where it pays ([trade-offs.md](references/trade-offs.md)):
 - **Ratio rule (both directions):** refuse `~50%` more RAM/disk for `~5%` speed and `~50%` speed loss for `~5%` less RAM/disk; `~5%` for `~5%` (measured comparably) is the owner's call. Lopsided trade-offs made to hit a target are reward hacking.
-- **Zones (`gain : cost`, % of user-facing totals with raw numbers):** **Favourable** `≥ ~2:1` (candidate if all 8 conditions hold) · **Close** `~1:2–2:1` (owner's call, default no) · **Unfavourable** `≤ ~1:2` / `~1:10` never (refuse).
+- **Zones (`gain : cost`, % of user-facing totals with raw numbers):** **Favourable** `≥ ~2:1` (candidate if all 8 conditions hold) · **Close** `~1:2–2:1` (owner's call; default no unless the saved axis is the binding limit) · **Unfavourable** `≤ ~1:2` / `~1:10` never (refuse).
 - **Required before asking the owner:** verify all 8 conditions in [trade-offs.md](references/trade-offs.md) (gain felt cold > 5 ms, cost bounded — never sized by input, multiplied × instances/lifetime, right party pays, frequency weighed, reversible enough, concurrent-safe, guarantees intact); price per deployment; gate to where it pays (pin other paths unchanged); write a **memory budget table** (bound/instance, total, past-bound behaviour); count hidden costs (write upkeep, single hook, format upgrade, verification, retained buffers, contention).
 
 ## Cross-cutting rules
@@ -77,11 +77,11 @@ Spend the cheapest resource on the counted bottleneck where it pays ([trade-offs
 | Walk one real Commit round-trip fix end-to-end | [end-to-end-example.md](references/end-to-end-example.md) |
 | Check 13 real LayerFS traps (overturned claims, rejected fixes, subtle bugs) | [experiences.md](references/experiences.md) |
 
-*Conventions:* Examples cite `Ephemeral-AI-Lab/layerfs` (`layerfs-project#N` = internal tracker). Terms: **Workspace** (per-call mounted writable view), **overlay** (Workspace-private SQLite changes), **Store** (committed-history DB: SQLite/PostgreSQL), **Commit** (publishes Workspace to Store), **publication lane** (short serial publish section).
+*Conventions:* Examples cite `Ephemeral-AI-Lab/layerfs` (repository links pinned to commit `03bf420c39`; `layerfs-project#N` = internal tracker). Terms: **Workspace** (per-call mounted writable view), **overlay** (Workspace-private SQLite changes), **Store** (committed-history DB: SQLite/PostgreSQL), **Commit** (publishes Workspace to Store), **publication lane** (short serial publish section).
 
 ## Pre-report gate
 
 - [ ] Question frozen; baseline current; same work & verified cache state; all 6 axes (raw + relative)
-- [ ] Every assumption/limit + past-limit behaviour listed; 2 sizes ≥ 10× above thresholds, ≤ linear, untouched data free
+- [ ] Every assumption and limit listed; nothing refused, dropped, or truncated past a limit; 2 sizes ≥ 10× above thresholds, ≤ linear, untouched data free
 - [ ] Outputs byte-identical & proven (control match, diff test, fault sweep, strict mode); no guarantee/test weakened
 - [ ] Scale & phase named; 1 mechanism/commit; swapped components re-priced; trade-offs gated, budgeted & owner-approved

@@ -2,13 +2,13 @@
 
 Real optimization traps distilled from LayerFS history — overturned measurements, rejected speedups, hidden costs, and subtle correctness failures. Read beside the stage references to avoid repeating them.
 
-## Quick index by failure mode
+## Quick index by failure mode, stage, and scale
 
-| Failure mode | Lessons |
+| Failure mode | Lessons (`stage / scale`) |
 | --- | --- |
-| **Measurement & diagnosis traps** | [#1 Shared counters](#1-shared-counters-can-invent-scaling) · [#2 Harness memory](#2-subtract-the-harness-before-the-product) · [#3 Negative-control constants](#3-test-the-constant-before-blaming-it) · [#4 Coldness cache domain](#4-coldness-has-a-cache-domain) · [#5 Idle-time sync cost](#5-cost-can-depend-on-idle-time) |
-| **Hidden trade-offs** | [#6 Wrong cache layer](#6-a-cache-can-hit-the-wrong-layer) · [#7 Fewer transactions](#7-fewer-transactions-can-cost-more) · [#8 Logical vs physical layout](#8-logical-layouts-fail-under-write-concurrency) · [#9 Logical vs allocated bytes](#9-logical-bytes-are-not-allocated-bytes) · [#10 Format vs speedup](#10-a-real-speedup-can-still-be-the-wrong-trade-off) · [#11 Peer kernel memory](#11-a-bigger-window-spends-the-peers-memory) |
-| **Correctness quietly dropped** | [#12 Mtimes are cache semantics](#12-mtimes-are-cache-semantics) · [#13 Authoritative data ≠ cache](#13-authoritative-data-is-not-a-cache) |
+| **Measurement & diagnosis traps** | [#1 Shared counters](#1-shared-counters-can-invent-scaling) *(diagnose/micro)* · [#2 Harness memory](#2-subtract-the-harness-before-the-product) *(prove/both)* · [#3 Negative-control constants](#3-test-the-constant-before-blaming-it) *(diagnose/micro)* · [#4 Coldness cache domain](#4-coldness-has-a-cache-domain) *(prove/both)* · [#5 Idle-time sync cost](#5-cost-can-depend-on-idle-time) *(diagnose/micro)* |
+| **Hidden trade-offs** | [#6 Wrong cache layer](#6-a-cache-can-hit-the-wrong-layer) *(improve/micro)* · [#7 Fewer transactions](#7-fewer-transactions-can-cost-more) *(trade-off/micro)* · [#8 Logical vs physical layout](#8-logical-layouts-fail-under-write-concurrency) *(improve/macro)* · [#9 Logical vs allocated bytes](#9-logical-bytes-are-not-allocated-bytes) *(prove/macro)* · [#10 Format vs speedup](#10-a-real-speedup-can-still-be-the-wrong-trade-off) *(trade-off/macro)* · [#11 Peer kernel memory](#11-a-bigger-window-spends-the-peers-memory) *(trade-off/macro)* |
+| **Correctness quietly dropped** | [#12 Mtimes are cache semantics](#12-mtimes-are-cache-semantics) *(improve/micro)* · [#13 Authoritative data ≠ cache](#13-authoritative-data-is-not-a-cache) *(prove/macro)* |
 
 ---
 
