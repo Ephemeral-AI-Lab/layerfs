@@ -64,31 +64,33 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 `/usr/bin/hdiutil` are present and neither `LAYERFS_MACOS_ROUTE=nfs` nor any
 `LAYERFS_NFS_*` helper override is configured:
 
-- **In-process DiskImages2 attach & `union -> update` mount (`image.rs`,
-  `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images attach
-  in-process via `DiskImages2.framework` (`DIAttachParams`, `autoMount = NO`,
-  `setOnDiskCache:NO` and `setBlockSize:4096` for loopback HTTP targets, zero
-  `hdiutil` subprocess) and resolve their synthesized `AppleAPFSVolume` BSD
-  node through IOKit (`200 µs` initial polling, `~1–3 ms`), backed by macOS
-  `diskimagesiod` shared-memory direct I/O instead of legacy `CRawDiskImage`
-  (`diskimages-helper`). Each Workspace mounts at the selected mount point
-  (default or explicit `--path`) with
-  `mount_apfs -o nobrowse,noatime,noowners,union` (when the directory is
-  verified empty, causing `fseventsd` to skip the volume with zero
-  `.fseventsd` pollution), immediately followed by
-  `mount_apfs -o update,nobrowse,noatime,noowners` on freshly attached volumes
-  to clear `MNT_UNION` and restore full non-union APFS metadata speed (reused
-  pooled/parked volumes keep `union` so fast remounts never race `fseventsd`).
-- **16 KiB ASIF multi-volume pool, warm parked clean volumes & synthetic APFSX
-  (`pool.rs`, `synth.rs`, `synth_btree.rs`, `synth_template.rs`,
+- **In-process DiskImages2 attach & in-process `mount(2)`/`MNT_UPDATE`
+  (`image.rs`, `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images
+  attach in-process via `DiskImages2.framework` (`DIAttachParams`,
+  `autoMount = NO`, `setOnDiskCache:NO` and `setBlockSize:4096` for loopback
+  HTTP targets, zero `hdiutil` subprocess)
+  and resolve their synthesized `AppleAPFSVolume` BSD node through IOKit
+  (`200 µs` initial polling, `~1–3 ms`), backed by macOS `diskimagesiod`
+  shared-memory direct I/O instead of legacy `CRawDiskImage`
+  (`diskimages-helper`). Each Workspace mounts in-process via
+  `libc::mount("apfs", ...)` (`mount_apfs_volume`, zero `/sbin/mount_apfs`
+  subprocess) at the selected mount point (default or explicit `--path`) with
+  `MNT_DONTBROWSE | MNT_NOATIME | MNT_IGNORE_OWNERSHIP | MNT_UNION` (when the
+  directory is verified empty, causing `fseventsd` to skip the volume with zero
+  `.fseventsd` pollution), immediately followed by an in-process `MNT_UPDATE`
+  call on freshly attached volumes to clear `MNT_UNION` and restore full
+  non-union APFS metadata speed (reused pooled/parked volumes keep `union` so
+  fast remounts never race `fseventsd`).
+- **16 KiB sparse-raw multi-volume pool, warm parked clean volumes & synthetic
+  APFSX (`pool.rs`, `synth.rs`, `synth_btree.rs`, `synth_template.rs`,
   `lazy_http.rs`, `service.rs`):**
   - **Warm parked clean volume cache (`pool.rs`):** When a local non-lazy
     Workspace is cleanly unmounted (already verified live via `dirty()` inside
     `Service::unmount`), the daemon may unmount the APFS volume
     (`unmount(2)`) while keeping the block device attached in a bounded LRU
-    cache (up to 2 clean volumes, also promoting into `apfs-cache` via
+    cache (up to 4 clean volumes, also promoting into `apfs-cache` via
     `clonefile(2)` when needed) so the next mount of the same committed root
-    skips `DIAttachParams` and mounts in `~30–42 ms`. All three volume reuse
+    skips `DIAttachParams` and mounts in `~28–42 ms`. All three volume reuse
     and caching channels (parked clean volumes, pooled empty-slice reuse, and
     `<machine>/apfs-cache` promotion) require one O(1) volume-pristine gate:
     `ATTR_VOL_INFO | ATTR_CMN_MODTIME` (~15 µs) must still equal the stamp
@@ -102,32 +104,41 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     containers (`active == 0`), leaving live mounted pooled containers for
     launcher cleanup consistently with non-pooled mounts.
   - **Empty and tiny flat roots (`0..=16` root files `<= 1 MiB`, no
-    subdirectories):** Served from a 16 KiB-block ASIF container pool
-    (`template-16k.asif` formatted with `newfs_apfs -e -b 16384`, adding fresh
-    APFS slices via `newfs_apfs -A -e` with background pre-provisioning and
-    off-path container rotation after 12 retired slices or `> 64 MiB` physical
-    usage), giving instant mount and full 16 KiB APFSX write throughput
-    (`seq_write_1g` and `cp_5000`).
+    subdirectories):** Empty roots are served from a 16 KiB-block sparse-raw
+    container pool (`template-16k.raw` formatted directly with
+    `newfs_apfs -e -b 16384`, adding fresh APFS slices via `newfs_apfs -A -e`
+    during idle teardown when `active == 0` so slice provisioning never contends
+    with active Workspace I/O, and rotating containers off-path after 12
+    retired slices or `> 64 MiB` physical usage). Tiny flat non-empty roots
+    (`1..=16` root files `<= 1 MiB`) check the warm parked volume and
+    `apfs-cache` caches first, and on cold mount clone `template-16k.raw` so
+    both clean remounts and heavy write workloads (`seq_write_1g`, `cp_5000`)
+    combine parked warm speed with full 16 KiB sparse-raw write throughput.
   - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in
     O(1) via `clonefile(2)` (LRU 16 roots).
   - **Cold non-empty roots** load the cached sparse blocks of `template.raw`
     (`SEEK_DATA`/`SEEK_HOLE`) and synthesize valid Fletcher-64-sealed
     multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees directly from
-    `BaseView`, resolving regular-file sizes via batched `file_lengths()`
-    without reading file payloads during synthesis (handling NFD-invariant
-    UTF-8 filenames, hardlinks via `SIBLING_LINK`/`SIBLING_MAP`, symlinks,
-    `chmod 000`, and deterministic `st_ino` / `change_time = min(mtime, now - 2s)`
-    so `.git/index` stays warm across remounts). Trees `<= 160 MiB`
+    `BaseView`, walking directory and inode waves in level-batched (and
+    multi-reader `AuxStoreReader` parallel) BFS order while mapping each
+    non-root inode deterministically to `st_ino = 16 + serial` and
+    `change_time = min(mtime, now - 2s)`, and
+    resolving regular-file sizes via batched `file_lengths()` without reading
+    file payloads during synthesis (handling NFD-invariant UTF-8 filenames,
+    hardlinks via `SIBLING_LINK`/`SIBLING_MAP`, symlinks, `chmod 000`, and warm
+    `.git/index` stat caches across remounts). Trees `<= 160 MiB`
     (`LOCAL_SYNTH_MAX_BYTES`) materialize payloads into a local `ws-<ns>.raw`
     image across 2–6 parallel independent SQLite `AuxStoreReader` workers
-    (`write_all_at` + batched `read_canonical_batch` + `RangeCursor`), then
-    promote into `<machine>/apfs-cache/roots/` on clean unmount. Trees
-    `> 160 MiB` (e.g. 1 GiB+ files/repos) attach with **zero eager file
-    materialization** via a multithreaded loopback HTTP/1.1 Keep-Alive Range
-    server (`lazy_http.rs`, bounded 48 MiB 12×4 MiB single-flight window cache
-    with 6-window parallel lookahead across up to 4 independent `AuxStoreReader`
-    prefetch workers and zero-copy `write_vectored` responses) paired with a local
-    DiskImages2 CoW `.shadow` file (never promoted as a standalone base image).
+    (`write_all_at` + batched `read_canonical_batch` + `RangeCursor`, with
+    SQLite pack reads using `length(body)` header metadata to avoid double
+    overflow reads), then promote into `<machine>/apfs-cache/roots/` on clean
+    unmount. Trees `> 160 MiB` (e.g. 1 GiB+ files/repos) attach with **zero
+    eager file materialization** via a multithreaded loopback HTTP/1.1
+    Keep-Alive Range server (`lazy_http.rs`, bounded 64 MiB 16×4 MiB
+    single-flight window cache with 6-window parallel lookahead across up to 6
+    independent `AuxStoreReader` prefetch workers and zero-copy one/two-window
+    vectored responses) paired with a local DiskImages2 CoW `.shadow` file
+    (never promoted as a standalone base image).
   - Names outside the NFD-invariant UTF-8 / 62 GiB synthetic subset (such as
     NFD-decomposing precomposed Unicode or negative mtimes) fall back cleanly
     to pipelined batched POSIX extraction (`materialize.rs`).

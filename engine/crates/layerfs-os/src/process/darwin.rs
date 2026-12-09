@@ -3,13 +3,14 @@
 //! unmount stay with the Sandbox driver (layerfs-project#112 split them from
 //! this file).
 pub use super::darwin_parse::{
-    set_mtime_fd, set_mtime_nofollow, BulkEntry, BulkEntryKind, BulkEntryRef, SearchHit,
+    boot, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into, register_term_cleanup, set_mtime_fd,
+    set_mtime_nofollow, unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef, SearchHit,
     SearchOutcome, VolModStamp,
 };
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, pack_search_ts, parse_boottime,
-        parse_search_records, parse_vol_stamp, uuid, visit_bulk_records, AttrList,
+        c_char_lossy, cpath, from_info, invalid, pack_search_ts, parse_search_records,
+        parse_vol_stamp, run_term_hooks, visit_bulk_records, ApfsMountArgs, AttrList,
         ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME,
         ATTR_CMN_OBJTYPE, ATTR_CMN_PARENTID, ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH,
         ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT, ATTR_VOL_INFO,
@@ -23,8 +24,8 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     path::Path,
     sync::{
-        atomic::{AtomicI32, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        atomic::{AtomicI32, Ordering},
+        OnceLock,
     },
 };
 
@@ -36,7 +37,7 @@ const FSOPT_NOFOLLOW: u64 = 0x1;
 /// The value of kernel variable `name` into `buffer` (`sysctlbyname`), or
 /// its failure; answers how many bytes the kernel wrote.
 #[allow(unsafe_code)]
-fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
+pub(super) fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
     let name = CString::new(name).map_err(|_| invalid("sysctl name"))?;
     let mut size: libc::size_t = buffer.len();
     // SAFETY: `name` is NUL-terminated and alive for the call; the kernel
@@ -120,30 +121,6 @@ pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
         .collect())
 }
 
-/// This boot's identity as a number, read once per process:
-/// `kern.bootsessionuuid`, else `kern.boottime` (seconds and microseconds).
-pub fn boot() -> io::Result<u128> {
-    static BOOT: OnceLock<u128> = OnceLock::new();
-    if let Some(boot) = BOOT.get() {
-        return Ok(*boot);
-    }
-    let mut text = [0u8; 64];
-    let uuid = sysctl("kern.bootsessionuuid", &mut text)
-        .ok()
-        .and_then(|len| std::str::from_utf8(&text[..len]).ok().and_then(uuid));
-    let boot = match uuid {
-        Some(boot) => boot,
-        None => boottime()?,
-    };
-    Ok(*BOOT.get_or_init(|| boot))
-}
-
-fn boottime() -> io::Result<u128> {
-    let mut raw = [0u8; std::mem::size_of::<libc::timeval>()];
-    let n = sysctl("kern.boottime", &mut raw)?;
-    parse_boottime(&raw[..n])
-}
-
 /// Flush buffered writes on the volume containing `path` and wait for
 /// completion (`sync_volume_np(path, SYNC_VOLUME_WAIT)`).
 #[allow(unsafe_code)]
@@ -178,6 +155,79 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Mounts `vol_dev` (`/dev/diskNsM`) at `mount_point` directly via `mount(2)`
+/// (`nobrowse,noatime,noowners[,union]`), optionally clearing `MNT_UNION` via
+/// an immediate `MNT_UPDATE` `mount(2)` without spawning `/sbin/mount_apfs`.
+#[allow(unsafe_code)]
+pub fn mount_apfs_volume(
+    vol_dev: &str,
+    mount_point: &Path,
+    union_first: bool,
+    clear_union: bool,
+) -> io::Result<()> {
+    let real_mnt = std::fs::canonicalize(mount_point)?;
+    let c_mnt = cpath(&real_mnt)?;
+    let c_vol = CString::new(vol_dev)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains NUL"))?;
+    let base_flags = libc::MNT_DONTBROWSE | libc::MNT_NOATIME | libc::MNT_IGNORE_OWNERSHIP;
+    let init_flags = if union_first {
+        base_flags | libc::MNT_UNION
+    } else {
+        base_flags
+    };
+    let mut args = ApfsMountArgs {
+        fspec: c_vol.as_ptr(),
+        apfs_flags: u64::from(init_flags as u32),
+        mount_mode: 1,
+        pad1: 0,
+        unk_flags: 0,
+        middle: [0; 0x12c],
+        uid: 99,
+        gid: 99,
+        tail_pad: [0; 4],
+    };
+    // SAFETY: `"apfs\0"`, `c_mnt`, `c_vol`, and `args` are valid and alive for `mount(2)`.
+    let rc = unsafe {
+        libc::mount(
+            c"apfs".as_ptr(),
+            c_mnt.as_ptr(),
+            init_flags,
+            (&mut args as *mut ApfsMountArgs).cast(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if union_first && clear_union {
+        // Give macOS `fseventsd` the same ~12 ms window as two subprocess
+        // `mount_apfs` calls to observe `MNT_UNION` on `VFSEVENT_MOUNT` and
+        // permanently skip the volume before clearing `MNT_UNION`.
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let upd_flags = libc::MNT_UPDATE | base_flags;
+        let mut upd = ApfsMountArgs {
+            fspec: std::ptr::null(),
+            apfs_flags: u64::from(upd_flags as u32),
+            mount_mode: 0,
+            pad1: 0,
+            unk_flags: 0,
+            middle: [0; 0x12c],
+            uid: 99,
+            gid: 99,
+            tail_pad: [0; 4],
+        };
+        // SAFETY: `c_mnt` and `upd` are valid for the in-place `MNT_UPDATE` `mount(2)`.
+        unsafe {
+            let _ = libc::mount(
+                c"apfs".as_ptr(),
+                c_mnt.as_ptr(),
+                upd_flags,
+                (&mut upd as *mut ApfsMountArgs).cast(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Unmounts `path` directly via `unmount(2)` (`MNT_FORCE` when `force` is true).
@@ -258,15 +308,6 @@ pub fn mount_table_fast() -> io::Result<String> {
         out.push_str(")\n");
     }
     Ok(out)
-}
-
-/// Reads every entry of `dir` along with its `stat` attributes in batched
-/// `getattrlistbulk(2)` calls, avoiding per-entry `lstat(2)` syscalls.
-pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut entries = Vec::new();
-    read_dir_bulk_into(dir, &mut buf, &mut entries)?;
-    Ok(entries)
 }
 
 /// Opens `dir` as a non-followed directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
@@ -396,41 +437,6 @@ pub fn visit_dir_bulk_fd<E>(
         }
     }
     Ok(Ok(()))
-}
-
-/// Reads every entry of an already-open directory descriptor via `getattrlistbulk(2)`.
-pub fn read_dir_bulk_fd(
-    fd: RawFd,
-    buf: &mut Vec<u8>,
-    entries: &mut Vec<BulkEntry>,
-) -> io::Result<()> {
-    entries.clear();
-    let _ = visit_dir_bulk_fd::<std::convert::Infallible>(fd, buf, |e| {
-        entries.push(BulkEntry {
-            name: e.name.to_vec(),
-            kind: e.kind,
-            mode: e.mode,
-            size: e.size,
-            mtime_sec: e.mtime_sec,
-            mtime_nsec: e.mtime_nsec,
-            ctime_sec: e.ctime_sec,
-            ctime_nsec: e.ctime_nsec,
-            ino: e.ino,
-        });
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
-/// output vector `entries` across directories.
-pub fn read_dir_bulk_into(
-    dir: &Path,
-    buf: &mut Vec<u8>,
-    entries: &mut Vec<BulkEntry>,
-) -> io::Result<()> {
-    let fd = open_dir_fd(dir)?;
-    read_dir_bulk_fd(fd.as_raw_fd(), buf, entries)
 }
 
 /// Reads the volume modification timestamp and object counts for `path` in ~15 µs.
@@ -886,10 +892,7 @@ unsafe fn io_bsd_name(s: &Di2Symbols, entry: u32, key: CPtr) -> Option<String> {
     std::str::from_utf8(&buf[..end]).ok().map(str::to_owned)
 }
 
-type TermHook = (u64, Box<dyn FnOnce() + Send + 'static>);
 static TERM_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
-static TERM_NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static TERM_HOOKS: OnceLock<Mutex<Vec<TermHook>>> = OnceLock::new();
 static TERM_INSTALLED: OnceLock<()> = OnceLock::new();
 
 #[allow(unsafe_code)]
@@ -905,7 +908,7 @@ extern "C" fn term_signal_handler(_sig: libc::c_int) {
 }
 
 #[allow(unsafe_code)]
-fn ensure_term_handler() {
+pub(super) fn ensure_term_handler() {
     TERM_INSTALLED.get_or_init(|| {
         let mut fds = [-1 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for `pipe(2)`.
@@ -938,13 +941,7 @@ fn ensure_term_handler() {
                     }
                     return;
                 }
-                if let Some(hooks) = TERM_HOOKS.get() {
-                    let list: Vec<TermHook> =
-                        std::mem::take(&mut *hooks.lock().unwrap_or_else(|e| e.into_inner()));
-                    for (_, cb) in list {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
-                    }
-                }
+                run_term_hooks();
                 // SAFETY: restore default SIGTERM disposition and re-raise SIGTERM.
                 unsafe {
                     libc::signal(libc::SIGTERM, libc::SIG_DFL);
@@ -965,27 +962,4 @@ fn ensure_term_handler() {
             }
         }
     });
-}
-
-/// Registers a process-termination cleanup hook (run on `SIGTERM` before
-/// re-raising `SIGTERM` with `SIG_DFL`) and returns its handle id.
-pub fn register_term_cleanup(cb: Box<dyn FnOnce() + Send + 'static>) -> u64 {
-    let id = TERM_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let hooks = TERM_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
-    hooks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((id, cb));
-    ensure_term_handler();
-    id
-}
-
-/// Removes a previously registered `SIGTERM` cleanup hook on normal drop.
-pub fn unregister_term_cleanup(id: u64) {
-    if let Some(hooks) = TERM_HOOKS.get() {
-        hooks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(k, _)| *k != id);
-    }
 }

@@ -124,8 +124,6 @@ impl Service {
                 ws_img: parked.image_path,
                 manifest: parked.manifest,
             }
-        } else if is_tiny_flat_root(&base, root_serial, operation.ports()) {
-            AttachSource::PooledEmpty
         } else if let Some((base_img, man_path)) = cache.cached_base_paths(root_id) {
             let ext = if base_img.extension().and_then(|e| e.to_str()) == Some("asif") {
                 "asif"
@@ -140,57 +138,90 @@ impl Service {
                 is_warm: true,
             }
         } else {
-            // Cold cache miss: synthetic local `.raw` (<= cutoff), synthetic lazy
-            // HTTP+Shadow (> cutoff, zero eager file materialization), or fallback.
-            let synth_try = cache.load_template().and_then(|(tpl_path, tpl)| {
-                synthesize_root(&tpl, &base, operation.ports(), LOCAL_SYNTH_MAX_BYTES)
-                    .map(|out| (tpl_path, out))
-            });
-            match synth_try {
-                Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
-                    if img.prefers_local_raw() {
-                        let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                        img.write_local_raw(&tpl_path, &ws_img, workspace, operation.ports())
-                            .map_err(|detail| {
-                                let _ = fs::remove_file(&ws_img);
-                                Stop::Unattached(kernel_failure(
-                                    ControlCode::Failed,
-                                    "attach:apfs",
-                                    detail,
-                                ))
-                            })?;
-                        AttachSource::ExistingLocal {
-                            ws_img,
-                            manifest: img.manifest,
-                        }
-                    } else {
-                        let ws_shadow = cache.workspace_image_path(token.namespace, "shadow");
-                        let server =
-                            LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
+            match classify_flat_root(&base, root_serial, operation.ports()) {
+                FlatRootKind::Empty => AttachSource::PooledEmpty,
+                FlatRootKind::Tiny16k => {
+                    let tpl_16k = cache.ensure_16k_raw_template().map_err(|detail| {
+                        Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
+                    })?;
+                    let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                    AttachSource::CloneLocal {
+                        ws_img,
+                        src_img: tpl_16k,
+                        man_path: None,
+                        is_warm: false,
+                    }
+                }
+                FlatRootKind::General => {
+                    // Cold cache miss: synthetic local `.raw` (<= cutoff), synthetic lazy
+                    // HTTP+Shadow (> cutoff, zero eager file materialization), or fallback.
+                    let synth_try = cache.load_template().and_then(|(tpl_path, tpl)| {
+                        synthesize_root(
+                            &tpl,
+                            &base,
+                            workspace,
+                            operation.ports(),
+                            LOCAL_SYNTH_MAX_BYTES,
+                        )
+                        .map(|out| (tpl_path, out))
+                    });
+                    match synth_try {
+                        Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
+                            if img.prefers_local_raw() {
+                                let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                                img.write_local_raw(
+                                    &tpl_path,
+                                    &ws_img,
+                                    workspace,
+                                    operation.ports(),
+                                )
                                 .map_err(|detail| {
+                                    let _ = fs::remove_file(&ws_img);
                                     Stop::Unattached(kernel_failure(
                                         ControlCode::Failed,
                                         "attach:apfs",
                                         detail,
                                     ))
                                 })?;
-                        AttachSource::LazyHttp {
-                            ws_shadow,
-                            server,
-                            manifest: img.manifest,
+                                AttachSource::ExistingLocal {
+                                    ws_img,
+                                    manifest: img.manifest,
+                                }
+                            } else {
+                                let ws_shadow =
+                                    cache.workspace_image_path(token.namespace, "shadow");
+                                let server =
+                                    LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
+                                        .map_err(|detail| {
+                                            Stop::Unattached(kernel_failure(
+                                                ControlCode::Failed,
+                                                "attach:apfs",
+                                                detail,
+                                            ))
+                                        })?;
+                                AttachSource::LazyHttp {
+                                    ws_shadow,
+                                    server,
+                                    manifest: img.manifest,
+                                }
+                            }
                         }
-                    }
-                }
-                Ok((_, SynthOutcome::Fallback)) | Err(_) => {
-                    let tpl_raw = cache.ensure_template().map_err(|detail| {
-                        Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
-                    })?;
-                    let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                    AttachSource::CloneLocal {
-                        ws_img,
-                        src_img: tpl_raw,
-                        man_path: None,
-                        is_warm: false,
+                        Ok((_, SynthOutcome::Fallback)) | Err(_) => {
+                            let tpl_raw = cache.ensure_template().map_err(|detail| {
+                                Stop::Unattached(kernel_failure(
+                                    ControlCode::Failed,
+                                    "attach:apfs",
+                                    detail,
+                                ))
+                            })?;
+                            let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                            AttachSource::CloneLocal {
+                                ws_img,
+                                src_img: tpl_raw,
+                                man_path: None,
+                                is_warm: false,
+                            }
+                        }
                     }
                 }
             }
@@ -471,7 +502,8 @@ impl Service {
             backend: ExportBackend::Apfs(apfs),
             mount,
             ready: receipt(token, text.clone(), mount, 0),
-            tracked: serving.is_mounted(&text).unwrap_or(false),
+            tracked: serving.config().mount_table.is_none()
+                || serving.is_mounted(&text).unwrap_or(false),
             adopted,
         })
     }
@@ -761,34 +793,40 @@ enum EitherAttach<'scope> {
     Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
 }
 
-/// True when `base` has 0..=16 flat root entries (no subdirectories) and total
-/// regular-file bytes <= 1 MiB, making the 16 KiB ASIF multi-volume pool both
-/// instant to materialize (~0.3 ms) and 2.3x faster than native APFS for writes.
-fn is_tiny_flat_root(
+enum FlatRootKind {
+    Empty,
+    Tiny16k,
+    General,
+}
+
+/// Classifies `base` into 0-entry empty roots (served from the 16 KiB multi-volume
+/// pool), tiny flat roots (`1..=16` root files `<= 1 MiB`, no subdirectories;
+/// served on 16 KiB sparse `.raw` and promoted/parked when clean), or general trees.
+fn classify_flat_root(
     base: &layerfs_vfs::BaseView,
     root_serial: u64,
     ports: &crate::store::StorePorts,
-) -> bool {
+) -> FlatRootKind {
     let Ok(page) = base.list_after_bytes(root_serial, None, 17, 4096) else {
-        return false;
+        return FlatRootKind::General;
     };
     if page.entries.is_empty() {
-        return true;
+        return FlatRootKind::Empty;
     }
     if page.entries.len() > 16 || page.continuation.is_some() {
-        return false;
+        return FlatRootKind::General;
     }
     let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
     let Ok(inodes) = base.values(&serials) else {
-        return false;
+        return FlatRootKind::General;
     };
     let mut file_roots = Vec::new();
     for entry in inodes {
         let Some(inode) = entry else {
-            return false;
+            return FlatRootKind::General;
         };
         match inode.kind {
-            layerfs_content::inode_leaf::InodeKind::Directory => return false,
+            layerfs_content::inode_leaf::InodeKind::Directory => return FlatRootKind::General,
             layerfs_content::inode_leaf::InodeKind::RegularFile => {
                 file_roots.push(inode.content_root);
             }
@@ -796,15 +834,19 @@ fn is_tiny_flat_root(
         }
     }
     if file_roots.is_empty() {
-        return true;
+        return FlatRootKind::Tiny16k;
     }
     let Ok(lengths) = ports.file_lengths(&file_roots) else {
-        return false;
+        return FlatRootKind::General;
     };
     let total: u64 = lengths
         .into_iter()
         .fold(0u64, |acc, n| acc.saturating_add(n));
-    total <= 1024 * 1024
+    if total <= 1024 * 1024 {
+        FlatRootKind::Tiny16k
+    } else {
+        FlatRootKind::General
+    }
 }
 
 fn join_rel_path(root: &Path, rel: &[u8]) -> PathBuf {

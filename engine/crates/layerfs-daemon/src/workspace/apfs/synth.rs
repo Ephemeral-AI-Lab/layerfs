@@ -18,11 +18,18 @@ use super::{
         r_u32, r_u64, w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK,
     },
 };
-use crate::store::StorePorts;
+use crate::store::{BoundWorkspace, StorePorts};
 use layerfs_content::{
     filesystem::{
-        tree::attribute::{read_portable, AttributeReadWork, PortableMetadata},
-        SymlinkTarget,
+        objects::MAXIMUM_READ_DEMANDS,
+        tree::{
+            attribute::{read_portable, AttributeReadWork, PortableMetadata},
+            directory::read::{
+                list_after_bytes as list_dir_after_bytes, root_shapes, DirectoryReadWork,
+            },
+            inode::{lookup_many, InodeReadWork, InodeTable},
+        },
+        DirectoryRoot, SymlinkTarget,
     },
     object::inode_leaf::{InodeKind, InodeMetadata, InodeValue},
     AuthenticatedObjects, ObjectId,
@@ -35,7 +42,10 @@ use std::{
 
 const LIST_ENTRIES: usize = 1024;
 const LIST_BYTES: usize = 1024 * 1024;
-const ROOT_BATCH: usize = 256;
+const ROOT_BATCH: usize = 1024;
+const INODE_WAVE: usize = 4096;
+const DIR_FRONTIER_WAVE: usize = 512;
+const PARALLEL_DIR_MIN: usize = 8;
 const MAX_SYMLINK_BYTES: usize = 2048;
 const MAX_META_BLOCKS: u64 = 32_000;
 
@@ -84,17 +94,29 @@ struct SymNode {
     mtime_nsec: u32,
 }
 
+struct DiscoveredEntry {
+    name: Vec<u8>,
+    serial: u64,
+    value: InodeValue,
+    meta: PortableMetadata,
+}
+
 /// Synthesizes a complete Case-Sensitive APFS (`APFSX`) image directly from
 /// `base` + `template`. Returns `SynthOutcome::Fallback` cleanly when any entry
 /// uses features outside the ASCII/62 GiB synthetic subset.
 pub(crate) fn synthesize_root(
     template: &ApfsTemplate,
     base: &BaseView,
+    workspace: &BoundWorkspace,
     ports: &StorePorts,
     _inline_budget_bytes: u64,
 ) -> Result<SynthOutcome, String> {
     let objects: &dyn AuthenticatedObjects = ports;
     let root_serial = base.root().root_inode().serial();
+    let table = InodeTable {
+        root: base.root().inode_table(),
+        root_serial,
+    };
     let root_val = base
         .inode(root_serial)
         .map_err(|e| format!("synth root inode: {e}"))?
@@ -136,106 +158,89 @@ pub(crate) fn synthesize_root(
         children: 0,
     });
 
-    // 1. Walk BaseView metadata in batched directory & inode waves.
-    let mut stack: Vec<(usize, u64, Vec<u8>)> = vec![(0, root_serial, Vec::new())];
-    while let Some((dir_idx, dir_serial, dir_rel)) = stack.pop() {
-        let parent_ino = dirs[dir_idx].apfs_ino;
-        let mut after: Option<Vec<u8>> = None;
-        let mut child_count = 0u32;
-        loop {
-            let page = base
-                .list_after_bytes(dir_serial, after.as_deref(), LIST_ENTRIES, LIST_BYTES)
-                .map_err(|e| format!("synth list dir {dir_serial}: {e}"))?;
-            if page.entries.is_empty() {
-                break;
-            }
-            let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
-            let values = base
-                .values(&serials)
-                .map_err(|e| format!("synth values: {e}"))?;
-            for ((name, serial), value) in page.entries.into_iter().zip(values) {
-                let value = value.ok_or_else(|| format!("missing inode {serial}"))?;
-                let nb = name.as_str().as_bytes();
-                if is_nfd_invariant_utf8(nb).is_none() {
-                    return Ok(SynthOutcome::Fallback);
-                }
-                let meta = portable_of(objects, value, &mut attr_work)?;
-                if meta.mtime_seconds < 0 {
-                    return Ok(SynthOutcome::Fallback);
-                }
-                let child_rel = join_rel(&dir_rel, nb);
-                child_count = child_count.saturating_add(1);
-                match value.kind {
-                    InodeKind::Directory => {
-                        let ino = next_ino;
-                        next_ino += 1;
-                        let idx = dirs.len();
-                        dirs.push(DirNode {
-                            serial,
-                            apfs_ino: ino,
-                            parent_ino,
-                            name: nb.to_vec(),
-                            rel: child_rel.clone(),
-                            mode: meta.mode & 0o1777,
-                            mtime_sec: meta.mtime_seconds,
-                            mtime_nsec: meta.mtime_nanoseconds,
-                            children: 0,
-                        });
-                        stack.push((idx, serial, child_rel));
+    // 1. Walk BaseView metadata in BFS level-batched (and parallel AuxStoreReader)
+    //    waves; map each non-root serial to `16 + serial` so `st_ino` stays fixed.
+    let can_aux = matches!(workspace.open_aux_reader(), Ok(Some(_)));
+    let mut frontier: Vec<(usize, ObjectId, Vec<u8>)> =
+        vec![(0, root_val.content_root, Vec::new())];
+    while !frontier.is_empty() {
+        let mut next_frontier: Vec<(usize, ObjectId, Vec<u8>)> = Vec::new();
+        for wave in frontier.chunks(DIR_FRONTIER_WAVE) {
+            let Some(expanded) = expand_frontier_wave(wave, table, workspace, objects, can_aux)?
+            else {
+                return Ok(SynthOutcome::Fallback);
+            };
+            for (&(dir_idx, _, ref dir_rel), entries) in wave.iter().zip(expanded) {
+                let parent_ino = dirs[dir_idx].apfs_ino;
+                dirs[dir_idx].children = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                for entry in entries {
+                    if entry.serial >= (1u64 << 58) {
+                        return Ok(SynthOutcome::Fallback);
                     }
-                    InodeKind::RegularFile => {
-                        if let Some(&fidx) = file_idx_by_serial.get(&serial) {
-                            files[fidx].links.push(FileLink {
-                                parent_ino,
-                                name: nb.to_vec(),
-                                rel: child_rel,
-                            });
-                        } else {
-                            let ino = next_ino;
-                            next_ino += 1;
-                            let fidx = files.len();
-                            file_idx_by_serial.insert(serial, fidx);
-                            files.push(FileNode {
-                                serial,
+                    let ino = 16 + entry.serial;
+                    next_ino = next_ino.max(ino + 1);
+                    let child_rel = join_rel(dir_rel, &entry.name);
+                    match entry.value.kind {
+                        InodeKind::Directory => {
+                            let idx = dirs.len();
+                            dirs.push(DirNode {
+                                serial: entry.serial,
                                 apfs_ino: ino,
-                                content_root: value.content_root,
-                                mode: meta.mode & 0o777,
-                                mtime_sec: meta.mtime_seconds,
-                                mtime_nsec: meta.mtime_nanoseconds,
-                                links: vec![FileLink {
+                                parent_ino,
+                                name: entry.name,
+                                rel: child_rel.clone(),
+                                mode: entry.meta.mode & 0o1777,
+                                mtime_sec: entry.meta.mtime_seconds,
+                                mtime_nsec: entry.meta.mtime_nanoseconds,
+                                children: 0,
+                            });
+                            next_frontier.push((idx, entry.value.content_root, child_rel));
+                        }
+                        InodeKind::RegularFile => {
+                            if let Some(&fidx) = file_idx_by_serial.get(&entry.serial) {
+                                files[fidx].links.push(FileLink {
                                     parent_ino,
-                                    name: nb.to_vec(),
+                                    name: entry.name,
                                     rel: child_rel,
-                                }],
+                                });
+                            } else {
+                                let fidx = files.len();
+                                file_idx_by_serial.insert(entry.serial, fidx);
+                                files.push(FileNode {
+                                    serial: entry.serial,
+                                    apfs_ino: ino,
+                                    content_root: entry.value.content_root,
+                                    mode: entry.meta.mode & 0o777,
+                                    mtime_sec: entry.meta.mtime_seconds,
+                                    mtime_nsec: entry.meta.mtime_nanoseconds,
+                                    links: vec![FileLink {
+                                        parent_ino,
+                                        name: entry.name,
+                                        rel: child_rel,
+                                    }],
+                                });
+                            }
+                        }
+                        InodeKind::Symlink => {
+                            if seen_sym_serials.insert(entry.serial, ino).is_some() {
+                                return Ok(SynthOutcome::Fallback);
+                            }
+                            symlinks.push(SymNode {
+                                serial: entry.serial,
+                                apfs_ino: ino,
+                                parent_ino,
+                                name: entry.name,
+                                rel: child_rel,
+                                content_root: entry.value.content_root,
+                                mtime_sec: entry.meta.mtime_seconds,
+                                mtime_nsec: entry.meta.mtime_nanoseconds,
                             });
                         }
                     }
-                    InodeKind::Symlink => {
-                        if seen_sym_serials.contains_key(&serial) {
-                            return Ok(SynthOutcome::Fallback);
-                        }
-                        let ino = next_ino;
-                        next_ino += 1;
-                        seen_sym_serials.insert(serial, ino);
-                        symlinks.push(SymNode {
-                            serial,
-                            apfs_ino: ino,
-                            parent_ino,
-                            name: nb.to_vec(),
-                            rel: child_rel,
-                            content_root: value.content_root,
-                            mtime_sec: meta.mtime_seconds,
-                            mtime_nsec: meta.mtime_nanoseconds,
-                        });
-                    }
                 }
-            }
-            match page.continuation {
-                Some(next) => after = Some(next.as_str().as_bytes().to_vec()),
-                None => break,
             }
         }
-        dirs[dir_idx].children = child_count;
+        frontier = next_frontier;
     }
 
     // 2. Read all symlink targets in batched waves.
@@ -729,6 +734,140 @@ pub(crate) fn synthesize_root(
             extents: lazy_extents,
         },
     })))
+}
+
+fn expand_frontier_wave(
+    wave: &[(usize, ObjectId, Vec<u8>)],
+    table: InodeTable,
+    workspace: &BoundWorkspace,
+    objects: &dyn AuthenticatedObjects,
+    can_aux: bool,
+) -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+    if !can_aux || wave.len() < PARALLEL_DIR_MIN {
+        return expand_dir_slice(wave, table, objects);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6)
+        .min(wave.len() / 2)
+        .max(2);
+    let chunk_sz = wave.len().div_ceil(workers);
+    std::thread::scope(
+        |scope| -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+            let mut handles = Vec::with_capacity(workers);
+            for (idx, slice) in wave.chunks(chunk_sz).enumerate() {
+                let h = std::thread::Builder::new()
+                    .name(format!("layerfs-synth-dir-{idx}"))
+                    .spawn_scoped(
+                        scope,
+                        move || -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+                            match workspace
+                                .open_aux_reader()
+                                .map_err(|e| format!("open aux dir reader: {e}"))?
+                            {
+                                Some(reader) => expand_dir_slice(slice, table, &reader),
+                                None => {
+                                    let op = workspace
+                                        .operation()
+                                        .map_err(|e| format!("open dir operation: {e}"))?;
+                                    expand_dir_slice(slice, table, op.ports())
+                                }
+                            }
+                        },
+                    )
+                    .map_err(|e| format!("spawn synth dir reader: {e}"))?;
+                handles.push(h);
+            }
+            let mut merged = Vec::with_capacity(wave.len());
+            let mut fallback = false;
+            let mut first_err: Option<String> = None;
+            for h in handles {
+                match h.join() {
+                    Ok(Ok(Some(part))) => merged.extend(part),
+                    Ok(Ok(None)) => fallback = true,
+                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                    Ok(Err(_)) => {}
+                    Err(_) if first_err.is_none() => {
+                        first_err = Some("synth dir thread panicked".to_owned())
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            if fallback {
+                return Ok(None);
+            }
+            Ok(Some(merged))
+        },
+    )
+}
+
+fn expand_dir_slice(
+    slice: &[(usize, ObjectId, Vec<u8>)],
+    table: InodeTable,
+    reader: &dyn AuthenticatedObjects,
+) -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+    let roots: Vec<DirectoryRoot> = slice.iter().map(|&(_, r, _)| DirectoryRoot(r)).collect();
+    for chunk in roots.chunks(MAXIMUM_READ_DEMANDS) {
+        let _ = root_shapes(reader, chunk).map_err(|e| format!("synth dir roots: {e}"))?;
+    }
+    let mut dir_work = DirectoryReadWork::default();
+    let mut raw: Vec<(usize, Vec<u8>, u64)> = Vec::new();
+    let mut counts = vec![0usize; slice.len()];
+    for (local_i, &(_, dir_root, _)) in slice.iter().enumerate() {
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = list_dir_after_bytes(
+                reader,
+                DirectoryRoot(dir_root),
+                after.as_deref(),
+                LIST_ENTRIES,
+                LIST_BYTES,
+                &mut dir_work,
+            )
+            .map_err(|e| format!("synth list dir: {e}"))?;
+            if page.entries.is_empty() {
+                break;
+            }
+            for (name, serial) in page.entries {
+                let nb = name.as_str().as_bytes();
+                if is_nfd_invariant_utf8(nb).is_none() {
+                    return Ok(None);
+                }
+                raw.push((local_i, nb.to_vec(), serial));
+                counts[local_i] += 1;
+            }
+            match page.continuation {
+                Some(next) => after = Some(next.as_str().as_bytes().to_vec()),
+                None => break,
+            }
+        }
+    }
+    let mut out: Vec<Vec<DiscoveredEntry>> = counts.into_iter().map(Vec::with_capacity).collect();
+    let mut inode_work = InodeReadWork::default();
+    let mut attr_work = AttributeReadWork::default();
+    for chunk in raw.chunks(INODE_WAVE) {
+        let serials: Vec<u64> = chunk.iter().map(|&(_, _, s)| s).collect();
+        let values = lookup_many(reader, table, &serials, &mut inode_work)
+            .map_err(|e| format!("synth values: {e}"))?;
+        for ((local_i, name, serial), value) in chunk.iter().zip(values) {
+            let value = value.ok_or_else(|| format!("missing inode {serial}"))?;
+            let meta = portable_of(reader, value, &mut attr_work)?;
+            if meta.mtime_seconds < 0 {
+                return Ok(None);
+            }
+            out[*local_i].push(DiscoveredEntry {
+                name: name.clone(),
+                serial: *serial,
+                value,
+                meta,
+            });
+        }
+    }
+    Ok(Some(out))
 }
 
 fn portable_of(

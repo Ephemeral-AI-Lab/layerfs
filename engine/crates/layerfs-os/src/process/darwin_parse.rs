@@ -32,6 +32,19 @@ pub(super) struct AttrList {
     pub forkattr: u32,
 }
 
+#[repr(C)]
+pub(super) struct ApfsMountArgs {
+    pub fspec: *const libc::c_char,
+    pub apfs_flags: u64,
+    pub mount_mode: u16,
+    pub pad1: u16,
+    pub unk_flags: u32,
+    pub middle: [u8; 0x12c],
+    pub uid: u32,
+    pub gid: u32,
+    pub tail_pad: [u32; 4],
+}
+
 impl AttrList {
     pub(super) const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
         Self {
@@ -393,4 +406,110 @@ pub(super) fn parse_search_records(
         }
     }
     Ok(false)
+}
+
+/// Reads every entry of `dir` along with its `stat` attributes in batched
+/// `getattrlistbulk(2)` calls, avoiding per-entry `lstat(2)` syscalls.
+pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut entries = Vec::new();
+    read_dir_bulk_into(dir, &mut buf, &mut entries)?;
+    Ok(entries)
+}
+
+/// Reads every entry of an already-open directory descriptor via `getattrlistbulk(2)`.
+pub fn read_dir_bulk_fd(
+    fd: std::os::fd::RawFd,
+    buf: &mut Vec<u8>,
+    entries: &mut Vec<BulkEntry>,
+) -> io::Result<()> {
+    entries.clear();
+    let _ = super::darwin::visit_dir_bulk_fd::<std::convert::Infallible>(fd, buf, |e| {
+        entries.push(BulkEntry {
+            name: e.name.to_vec(),
+            kind: e.kind,
+            mode: e.mode,
+            size: e.size,
+            mtime_sec: e.mtime_sec,
+            mtime_nsec: e.mtime_nsec,
+            ctime_sec: e.ctime_sec,
+            ctime_nsec: e.ctime_nsec,
+            ino: e.ino,
+        });
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Like [`read_dir_bulk`], reusing caller-owned scratch buffer `buf` and
+/// output vector `entries` across directories.
+pub fn read_dir_bulk_into(
+    dir: &Path,
+    buf: &mut Vec<u8>,
+    entries: &mut Vec<BulkEntry>,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = super::darwin::open_dir_fd(dir)?;
+    read_dir_bulk_fd(fd.as_raw_fd(), buf, entries)
+}
+
+/// This boot's identity as a number, read once per process:
+/// `kern.bootsessionuuid`, else `kern.boottime` (seconds and microseconds).
+pub fn boot() -> io::Result<u128> {
+    static BOOT: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Ok(*boot);
+    }
+    let mut text = [0u8; 64];
+    let parsed = super::darwin::sysctl("kern.bootsessionuuid", &mut text)
+        .ok()
+        .and_then(|len| std::str::from_utf8(&text[..len]).ok().and_then(uuid));
+    let boot = match parsed {
+        Some(boot) => boot,
+        None => {
+            let mut raw = [0u8; std::mem::size_of::<libc::timeval>()];
+            let n = super::darwin::sysctl("kern.boottime", &mut raw)?;
+            parse_boottime(&raw[..n])?
+        }
+    };
+    Ok(*BOOT.get_or_init(|| boot))
+}
+
+type TermHook = (u64, Box<dyn FnOnce() + Send + 'static>);
+static TERM_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TERM_HOOKS: std::sync::OnceLock<std::sync::Mutex<Vec<TermHook>>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn run_term_hooks() {
+    if let Some(hooks) = TERM_HOOKS.get() {
+        let list: Vec<TermHook> =
+            std::mem::take(&mut *hooks.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, cb) in list {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
+        }
+    }
+}
+
+/// Registers a process-termination cleanup hook (run on `SIGTERM` before
+/// re-raising `SIGTERM` with `SIG_DFL`) and returns its handle id.
+pub fn register_term_cleanup(cb: Box<dyn FnOnce() + Send + 'static>) -> u64 {
+    use std::sync::{atomic::Ordering, Mutex};
+    let id = TERM_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let hooks = TERM_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
+    hooks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, cb));
+    super::darwin::ensure_term_handler();
+    id
+}
+
+/// Removes a previously registered `SIGTERM` cleanup hook on normal drop.
+pub fn unregister_term_cleanup(id: u64) {
+    if let Some(hooks) = TERM_HOOKS.get() {
+        hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(k, _)| *k != id);
+    }
 }

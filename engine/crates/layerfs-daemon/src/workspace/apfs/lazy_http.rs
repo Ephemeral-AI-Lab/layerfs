@@ -2,7 +2,7 @@
 //! zero-materialization `DiskImages2` APFSX mounts.
 //!
 //! Serves synthesized APFSX metadata blocks directly from RAM and file data
-//! extents lazily from the LayerFS Store through a bounded 48 MiB (12 × 4 MiB)
+//! extents lazily from the LayerFS Store through a bounded 64 MiB (16 × 4 MiB)
 //! single-flight window cache with parallel multi-reader lookahead prefetch.
 use super::{
     synth::{LazyExtent, LazyFileSource, LazyImageBacking},
@@ -29,10 +29,10 @@ use std::{
 };
 
 const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_WINDOWS: usize = 12;
+const MAX_WINDOWS: usize = 16;
 const PREFETCH_AHEAD: u64 = 6;
 const MAX_VIEWS: usize = 16;
-const STREAM_CHUNK: usize = 1024 * 1024;
+const STREAM_CHUNK: usize = 2 * 1024 * 1024;
 
 struct WorkerIo {
     aux: Option<AuxStoreReader>,
@@ -334,12 +334,14 @@ struct SharedState {
 }
 
 enum DirectSlice {
-    Window(Arc<Vec<u8>>, usize, usize),
+    One(Arc<Vec<u8>>, usize, usize),
+    Two(Arc<Vec<u8>>, usize, Arc<Vec<u8>>, usize),
 }
 
 impl SharedState {
     /// Zero-copy fast path when `[start..start+len]` lies entirely inside one
-    /// file extent (not overlapping any metadata block) and one cache window.
+    /// file extent (not overlapping any metadata block) and spans one or two
+    /// adjacent 4 MiB cache windows.
     fn try_direct_slice(
         &self,
         start: u64,
@@ -376,18 +378,36 @@ impl SharedState {
         let LazyFileSource::StoreRoot(root) = &ext.source;
         let w0 = file_off / WINDOW_BYTES;
         let w1 = (file_off + len - 1) / WINDOW_BYTES;
-        if w0 != w1 {
-            return None;
-        }
         let win_off = (file_off % WINDOW_BYTES) as usize;
-        match self.reader.read_window(*root, ext.file_size, w0, worker) {
-            Ok(win) if win_off + len as usize <= win.len() => Some(Ok(DirectSlice::Window(
-                win,
-                win_off,
-                win_off + len as usize,
-            ))),
-            Ok(_) => None,
-            Err(e) => Some(Err(e)),
+        if w0 == w1 {
+            match self.reader.read_window(*root, ext.file_size, w0, worker) {
+                Ok(win) if win_off + len as usize <= win.len() => {
+                    Some(Ok(DirectSlice::One(win, win_off, win_off + len as usize)))
+                }
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }
+        } else if w0 + 1 == w1 {
+            let win0 = match self.reader.read_window(*root, ext.file_size, w0, worker) {
+                Ok(w) => w,
+                Err(e) => return Some(Err(e)),
+            };
+            if win_off >= win0.len() {
+                return None;
+            }
+            let first_take = win0.len() - win_off;
+            let second_take = (len as usize).checked_sub(first_take)?;
+            let win1 = match self.reader.read_window(*root, ext.file_size, w1, worker) {
+                Ok(w) => w,
+                Err(e) => return Some(Err(e)),
+            };
+            if second_take <= win1.len() {
+                Some(Ok(DirectSlice::Two(win0, win_off, win1, second_take)))
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 
@@ -483,7 +503,7 @@ impl LazyHttpServer {
         let pf_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 4);
+            .clamp(2, 6);
         let mut pf_handles = Vec::with_capacity(pf_count);
         for idx in 0..pf_count {
             let st_pf = state.clone();
@@ -614,52 +634,48 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
             }
         };
 
-        let header = String::from_utf8_lossy(&req_buf[..header_end]).into_owned();
+        let raw_hdr = &req_buf[..header_end];
+        let (method_code, range_res, close_conn) = parse_request_headers(raw_hdr, total);
         req_buf.drain(..header_end + 4);
 
-        let mut lines = header.split("\r\n");
-        let Some(req_line) = lines.next() else {
-            return;
-        };
-        let method = req_line.split_whitespace().next().unwrap_or("");
-        let mut range_hdr: Option<String> = None;
-        let mut close_conn = false;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("range") {
-                    range_hdr = Some(v.trim().to_owned());
-                } else if k.eq_ignore_ascii_case("connection")
-                    && v.trim().eq_ignore_ascii_case("close")
-                {
-                    close_conn = true;
-                }
-            }
-        }
-
         let conn_hdr = if close_conn { "close" } else { "keep-alive" };
-        let res = match method {
-            "HEAD" => write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
-            ),
-            "GET" => match range_hdr.as_deref().and_then(|r| parse_range(r, total)) {
+        let res = match method_code {
+            1 => {
+                let mut hdr = [0u8; 192];
+                let mut cur = &mut hdr[..];
+                let _ = write!(
+                    cur,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
+                );
+                let hlen = 192 - cur.len();
+                stream.write_all(&hdr[..hlen])
+            }
+            2 => match range_res {
                 Some(Ok((start, end_incl))) => {
                     let len = end_incl - start + 1;
-                    let hdr = format!(
+                    let mut hdr = [0u8; 256];
+                    let mut cur = &mut hdr[..];
+                    let _ = write!(
+                        cur,
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
                     );
+                    let hlen = 256 - cur.len();
+                    let hdr_bytes = &hdr[..hlen];
                     if let Some(direct) = state.try_direct_slice(start, len, &mut worker) {
                         match direct {
-                            Ok(DirectSlice::Window(win, s, e)) => {
-                                write_all_pair(&mut stream, hdr.as_bytes(), &win[s..e])
+                            Ok(DirectSlice::One(win, s, e)) => {
+                                write_all_triple(&mut stream, hdr_bytes, &win[s..e], &[])
+                            }
+                            Ok(DirectSlice::Two(w0, s0, w1, e1)) => {
+                                write_all_triple(&mut stream, hdr_bytes, &w0[s0..], &w1[..e1])
                             }
                             Err(e) => Err(e),
                         }
                     } else if len <= STREAM_CHUNK as u64 {
-                        let hdr_len = hdr.len();
+                        let hdr_len = hdr_bytes.len();
                         let total_len = hdr_len + len as usize;
                         out_buf.resize(total_len, 0);
-                        out_buf[..hdr_len].copy_from_slice(hdr.as_bytes());
+                        out_buf[..hdr_len].copy_from_slice(hdr_bytes);
                         match state.fill_range(
                             start,
                             &mut out_buf[hdr_len..total_len],
@@ -669,7 +685,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                             Err(e) => Err(e),
                         }
                     } else {
-                        if stream.write_all(hdr.as_bytes()).is_err() {
+                        if stream.write_all(hdr_bytes).is_err() {
                             return;
                         }
                         stream_range(&mut stream, &state, start, len, &mut out_buf, &mut worker)
@@ -701,14 +717,56 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     }
 }
 
-fn write_all_pair(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Result<()> {
-    while !a.is_empty() || !b.is_empty() {
-        let n = if !a.is_empty() && !b.is_empty() {
-            stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?
-        } else if !a.is_empty() {
-            stream.write(a)?
-        } else {
-            stream.write(b)?
+type ParsedHeaders = (u8, Option<Result<(u64, u64), ()>>, bool);
+
+fn parse_request_headers(raw: &[u8], total: u64) -> ParsedHeaders {
+    let Ok(header) = std::str::from_utf8(raw) else {
+        return (0, None, true);
+    };
+    let mut lines = header.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return (0, None, true);
+    };
+    let method_code = if req_line.starts_with("GET ") {
+        2
+    } else if req_line.starts_with("HEAD ") {
+        1
+    } else {
+        0
+    };
+    let mut range_res = None;
+    let mut close_conn = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("range") {
+                range_res = parse_range(v.trim(), total);
+            } else if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close")
+            {
+                close_conn = true;
+            }
+        }
+    }
+    (method_code, range_res, close_conn)
+}
+
+fn write_all_triple(
+    stream: &mut TcpStream,
+    mut a: &[u8],
+    mut b: &[u8],
+    mut c: &[u8],
+) -> io::Result<()> {
+    while !a.is_empty() || !b.is_empty() || !c.is_empty() {
+        let n = match (!a.is_empty(), !b.is_empty(), !c.is_empty()) {
+            (true, true, true) => {
+                stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b), IoSlice::new(c)])?
+            }
+            (true, true, false) => stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?,
+            (true, false, true) => stream.write_vectored(&[IoSlice::new(a), IoSlice::new(c)])?,
+            (false, true, true) => stream.write_vectored(&[IoSlice::new(b), IoSlice::new(c)])?,
+            (true, false, false) => stream.write(a)?,
+            (false, true, false) => stream.write(b)?,
+            (false, false, true) => stream.write(c)?,
+            (false, false, false) => break,
         };
         if n == 0 {
             return Err(io::Error::new(
@@ -716,13 +774,15 @@ fn write_all_pair(stream: &mut TcpStream, mut a: &[u8], mut b: &[u8]) -> io::Res
                 "short vectored write",
             ));
         }
-        if n >= a.len() {
-            let rem = n - a.len();
-            a = &[];
-            b = &b[rem..];
-        } else {
-            a = &a[n..];
-        }
+        let mut rem = n;
+        let take_a = rem.min(a.len());
+        a = &a[take_a..];
+        rem -= take_a;
+        let take_b = rem.min(b.len());
+        b = &b[take_b..];
+        rem -= take_b;
+        let take_c = rem.min(c.len());
+        c = &c[take_c..];
     }
     Ok(())
 }

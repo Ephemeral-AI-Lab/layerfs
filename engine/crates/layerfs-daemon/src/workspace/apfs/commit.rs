@@ -34,8 +34,8 @@ use std::{
     },
 };
 
-const SMALL_BATCH: usize = 256;
-const MEDIUM_BATCH: usize = 64;
+const SMALL_BATCH: usize = 512;
+const MEDIUM_BATCH: usize = 128;
 const WAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HASH_BUF_BYTES: usize = 1024 * 1024;
 const LARGE_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -834,7 +834,7 @@ fn read_wave_parallel(
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(2, 6)
+        .clamp(2, 8)
         .min(specs.len());
     let chunk_size = specs.len().div_ceil(threads);
     let mut slots: Vec<Option<io::Result<(Vec<u8>, Option<[u8; 32]>)>>> =
@@ -952,7 +952,7 @@ fn read_file_bytes(path: &Path, mode: u32, size_hint: u64) -> io::Result<Vec<u8>
     let cap = usize::try_from(size_hint)
         .unwrap_or(0)
         .min(SMALL_FILE_MAX as usize);
-    let mut buf = Vec::with_capacity(cap);
+    let mut buf = Vec::with_capacity(cap.saturating_add(32));
     let res = file.read_to_end(&mut buf);
     drop(file);
     if let Some((orig_mode, m_s, m_ns)) = restore {

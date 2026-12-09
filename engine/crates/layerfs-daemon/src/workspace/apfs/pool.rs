@@ -23,7 +23,7 @@ use std::{
 };
 
 const NEWFS_APFS: &str = "/sbin/newfs_apfs";
-const MAX_PARKED_VOLUMES: usize = 2;
+const MAX_PARKED_VOLUMES: usize = 4;
 const MAX_RETIRED_SLICES: usize = 12;
 const MAX_CONTAINER_SLICES: u32 = 16;
 const MAX_CONTAINER_PHYSICAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -229,7 +229,7 @@ impl ApfsPool {
         // 1. Fast path: pop an already-formatted ready slice or allocate a new
         //    slice on an existing non-retiring container.
         enum Action {
-            Ready(PooledLease, bool),
+            Ready(PooledLease),
             CreateSlice {
                 id: u64,
                 whole_dev: String,
@@ -253,22 +253,13 @@ impl ApfsPool {
                 }
                 if let Some((vol_dev, reused)) = c.ready_vols.pop() {
                     c.active += 1;
-                    let want_precreate = c.ready_vols.is_empty()
-                        && !c.precreating
-                        && c.next_slice <= MAX_CONTAINER_SLICES;
-                    if want_precreate {
-                        c.precreating = true;
-                    }
-                    chosen = Action::Ready(
-                        PooledLease {
-                            container_id: c.id,
-                            dev_node: c.whole_dev.clone(),
-                            vol_dev,
-                            image_path: c.image_path.clone(),
-                            reused,
-                        },
-                        want_precreate,
-                    );
+                    chosen = Action::Ready(PooledLease {
+                        container_id: c.id,
+                        dev_node: c.whole_dev.clone(),
+                        vol_dev,
+                        image_path: c.image_path.clone(),
+                        reused,
+                    });
                     break;
                 }
                 if c.next_slice <= MAX_CONTAINER_SLICES {
@@ -289,12 +280,7 @@ impl ApfsPool {
         };
 
         match action {
-            Action::Ready(lease, want_precreate) => {
-                if want_precreate {
-                    self.spawn_precreate(lease.container_id);
-                }
-                return Ok(lease);
-            }
+            Action::Ready(lease) => return Ok(lease),
             Action::CreateSlice {
                 id,
                 whole_dev,
@@ -326,10 +312,12 @@ impl ApfsPool {
             Action::NewContainer => {}
         }
 
-        // 2. Attach a new 16 KiB ASIF container cloned from template-16k.asif.
-        let (tpl_img, ext) = cache.ensure_asif_template()?;
+        // 2. Attach a new 16 KiB sparse raw container cloned from template-16k.raw.
+        //    Do not pre-create slice 2 while slice 1 is actively mounted so
+        //    `newfs_apfs -A` never contends with active Workspace I/O.
+        let tpl_img = cache.ensure_16k_raw_template()?;
         let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
-        let pool_img = cache.pool_image_path(id, ext);
+        let pool_img = cache.pool_image_path(id, "raw");
         let (whole_dev, vol_dev) = cache.attach_local(&tpl_img, &pool_img)?;
         let Some(container_dev) = container_dev_from_vol(&vol_dev) else {
             let _ = cache.eject_device(&whole_dev, true);
@@ -343,7 +331,7 @@ impl ApfsPool {
             image_path: pool_img.clone(),
             reused: false,
         };
-        let should_precreate = {
+        {
             let mut containers = self
                 .inner
                 .containers
@@ -365,12 +353,8 @@ impl ApfsPool {
                 active: 1,
                 retired_slices: 0,
                 retiring: false,
-                precreating: true,
+                precreating: false,
             });
-            true
-        };
-        if should_precreate {
-            self.spawn_precreate(id);
         }
         Ok(lease)
     }
@@ -380,11 +364,13 @@ impl ApfsPool {
     /// otherwise retires the slice and rotates the container once idle & heavy.
     pub(crate) fn release_empty(&self, lease: PooledLease, clean_empty: bool, cache: &ApfsCache) {
         let mut to_eject: Option<(String, PathBuf)> = None;
+        let mut want_precreate = false;
         if let Ok(mut containers) = self.inner.containers.lock() {
             if let Some(pos) = containers.iter().position(|c| c.id == lease.container_id) {
                 let c = &mut containers[pos];
                 c.active = c.active.saturating_sub(1);
-                if clean_empty && !c.retiring && !self.inner.closed.load(Ordering::Acquire) {
+                let closed = self.inner.closed.load(Ordering::Acquire);
+                if clean_empty && !c.retiring && !closed {
                     c.ready_vols.push((lease.vol_dev, true));
                 } else {
                     c.retired_slices += 1;
@@ -397,12 +383,25 @@ impl ApfsPool {
                     {
                         c.retiring = true;
                     }
+                    if !c.retiring
+                        && !closed
+                        && c.active == 0
+                        && c.ready_vols.is_empty()
+                        && !c.precreating
+                        && c.next_slice <= MAX_CONTAINER_SLICES
+                    {
+                        c.precreating = true;
+                        want_precreate = true;
+                    }
                 }
                 if c.retiring && c.active == 0 && !c.precreating {
                     let removed = containers.remove(pos);
                     to_eject = Some((removed.whole_dev, removed.image_path));
                 }
             }
+        }
+        if want_precreate {
+            self.spawn_precreate(lease.container_id);
         }
         if let Some((whole, img)) = to_eject {
             let cache_bg = cache.clone();

@@ -418,9 +418,9 @@ fn write_extent_slice(
     extents: &[LazyExtent],
     objects: &dyn AuthenticatedObjects,
 ) -> Result<(), String> {
-    const ROOT_WAVE_MAX: usize = 128;
-    const ROOT_WAVE_BYTES: u64 = 2 * 1024 * 1024;
-    const WRITE_BUF_MAX: usize = 2 * 1024 * 1024;
+    const ROOT_WAVE_MAX: usize = 512;
+    const ROOT_WAVE_BYTES: u64 = 8 * 1024 * 1024;
+    const WRITE_BUF_MAX: usize = 4 * 1024 * 1024;
 
     let mut data_start: Option<u64> = None;
     let mut data_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);

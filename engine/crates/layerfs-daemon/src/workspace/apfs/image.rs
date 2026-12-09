@@ -20,7 +20,6 @@ use std::{
 
 const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 const MOUNT_APFS: &str = "/sbin/mount_apfs";
-const DISKUTIL: &str = "/usr/sbin/diskutil";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const ROUTE_ENV: &str = "LAYERFS_MACOS_ROUTE";
 /// Sparse virtual capacity of each APFSX image (~4 MiB physical when empty).
@@ -312,49 +311,39 @@ impl ApfsCache {
     }
 
     /// Ensures the blank formatted Case-Sensitive 16 KiB Apple-Silicon-aligned
-    /// APFS ASIF template exists once per machine cache (gives ~2.3x faster
-    /// sequential writes than native APFS on empty/tiny roots).
-    /// Falls back cleanly to `template.raw` when `diskutil image create` is
-    /// unavailable on the host macOS version.
-    pub(crate) fn ensure_asif_template(&self) -> Result<(PathBuf, &'static str), String> {
+    /// APFS sparse raw template (`template-16k.raw`) exists once per machine
+    /// cache, combining 16 KiB sequential write speed (~2x native APFS) with
+    /// fast sparse-raw `cp -R` metadata speed and ~130 ms `DiskImages2` attach.
+    pub(crate) fn ensure_16k_raw_template(&self) -> Result<PathBuf, String> {
         self.ensure_dirs()
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join("template-16k.asif");
+        let template = self.cache_root.join("template-16k.raw");
         if template.is_file() {
-            return Ok((template, "asif"));
+            return Ok(template);
         }
-        if !Path::new(DISKUTIL).is_file() {
-            return Ok((self.ensure_template()?, "raw"));
-        }
-        let _lock = lock_file(&self.locks_dir().join("template-16k-asif.lock"))
-            .map_err(|e| format!("lock asif template: {e}"))?;
+        let _lock = lock_file(&self.locks_dir().join("template-16k-raw.lock"))
+            .map_err(|e| format!("lock 16k raw template: {e}"))?;
         if template.is_file() {
-            return Ok((template, "asif"));
+            return Ok(template);
         }
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_img = self
             .cache_root
-            .join(format!("template-16k-{pid}-{seq}.asif"));
+            .join(format!("template-16k-{pid}-{seq}.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
-            run_checked(
-                DISKUTIL,
-                &[
-                    "image",
-                    "create",
-                    "blank",
-                    "--format",
-                    "ASIF",
-                    "-s",
-                    "64g",
-                    path_str(&tmp_img)?,
-                ],
-                self.helper_wait,
-            )?;
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_img)
+                .map_err(|e| format!("create 16k template raw: {e}"))?;
+            file.set_len(VIRTUAL_BYTES)
+                .map_err(|e| format!("size 16k template raw: {e}"))?;
+            drop(file);
             let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
-                .map_err(|e| format!("di2 attach template asif: {e}"))?;
+                .map_err(|e| format!("di2 attach 16k template raw: {e}"))?;
             let fmt_res = run_checked(
                 NEWFS_APFS,
                 &["-e", "-b", "16384", "-v", "LayerFS", &dev],
@@ -363,15 +352,15 @@ impl ApfsCache {
             let ej_res = self.eject_device(&dev, false);
             fmt_res?;
             ej_res?;
-            fs::rename(&tmp_img, &template).map_err(|e| format!("rename asif template: {e}"))?;
+            fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
             Ok(())
         })();
 
         if build.is_err() {
             let _ = fs::remove_file(&tmp_img);
-            return Ok((self.ensure_template()?, "raw"));
+            return self.ensure_template();
         }
-        Ok((template, "asif"))
+        Ok(template)
     }
 
     /// CoW-clones `src_img` to `ws_img` via `clonefile(2)` and attaches it
@@ -432,42 +421,23 @@ impl ApfsCache {
         }
     }
 
-    /// Mounts an already-attached APFS volume device at `mount_point`.
-    /// When `mount_point` is empty, mounts with `union` so macOS `fseventsd`
+    /// Mounts an already-attached APFS volume device at `mount_point` directly
+    /// in-process via `mount(2)` (`~3.5–7 ms`, zero `/sbin/mount_apfs` subprocess).
+    /// When `mount_point` is empty, mounts with `MNT_UNION` so macOS `fseventsd`
     /// skips the volume (zero `.fseventsd` pollution). When `clear_union` is
-    /// true (freshly attached volumes with a new UUID), immediately calls
-    /// `mount_apfs -o update,...` to clear `MNT_UNION` and restore 1.00x
-    /// non-union APFS metadata speed; reused/parked volumes keep `union` so
-    /// fast remounts never race `fseventsd` into writing `/.fseventsd`.
+    /// true (freshly attached volumes), immediately issues an in-process
+    /// `MNT_UPDATE` `mount(2)` to clear `MNT_UNION` and restore 1.00x non-union
+    /// APFS metadata speed; reused/parked volumes keep `MNT_UNION` so fast
+    /// remounts never race `fseventsd`.
     pub(crate) fn mount_volume(
         &self,
         vol_dev: &str,
         mount_point: &Path,
         clear_union: bool,
     ) -> Result<(), String> {
-        let mnt_str = path_str(mount_point)?;
         let empty_dir = fs::read_dir(mount_point).is_ok_and(|mut rd| rd.next().is_none());
-        if empty_dir {
-            run_checked(
-                MOUNT_APFS,
-                &["-o", "nobrowse,noatime,noowners,union", vol_dev, mnt_str],
-                self.helper_wait,
-            )?;
-            if clear_union {
-                let _ = run_bounded(
-                    MOUNT_APFS,
-                    &["-o", "update,nobrowse,noatime,noowners", vol_dev, mnt_str],
-                    self.helper_wait,
-                );
-            }
-        } else {
-            run_checked(
-                MOUNT_APFS,
-                &["-o", "nobrowse,noatime,noowners", vol_dev, mnt_str],
-                self.helper_wait,
-            )?;
-        }
-        Ok(())
+        layerfs_os::process::mount_apfs_volume(vol_dev, mount_point, empty_dir, clear_union)
+            .map_err(|e| format!("mount_apfs {vol_dev} -> {}: {e}", mount_point.display()))
     }
 
     /// Unmounts `mount_point` via `unmount(2)` without ejecting the backing

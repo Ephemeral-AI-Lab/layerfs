@@ -18,17 +18,42 @@ const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
 const ROOT_END_OFF: usize = BLK_SIZE - 40;
 const NODE_HDR_LEN: usize = 56;
 
+const CRC32C_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if c & 1 != 0 {
+                c = (c >> 1) ^ 0x82F6_3B78;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
 /// Computes APFS Fletcher-64 checksum over bytes `8..4096` and stores it at `0..8`.
 pub(super) fn seal_block(blk: &mut [u8; BLK_SIZE]) {
+    const MOD: u64 = 0xFFFF_FFFF;
     let mut sum1: u64 = 0;
     let mut sum2: u64 = 0;
-    for chunk in blk[8..].chunks_exact(4) {
-        let word = u32::from_le_bytes(chunk.try_into().unwrap()) as u64;
-        sum1 = (sum1 + word) % 0xFFFF_FFFF;
-        sum2 = (sum2 + sum1) % 0xFFFF_FFFF;
+    for batch in blk[8..].chunks(256 * 4) {
+        for chunk in batch.chunks_exact(4) {
+            let word = u64::from(u32::from_le_bytes(chunk.try_into().unwrap()));
+            sum1 += word;
+            sum2 += sum1;
+        }
+        sum1 %= MOD;
+        sum2 %= MOD;
     }
-    let check1 = 0xFFFF_FFFF - ((sum1 + sum2) % 0xFFFF_FFFF);
-    let check2 = 0xFFFF_FFFF - ((sum1 + check1) % 0xFFFF_FFFF);
+    let check1 = MOD - ((sum1 + sum2) % MOD);
+    let check2 = MOD - ((sum1 + check1) % MOD);
     let cksum = (check2 << 32) | check1;
     blk[0..8].copy_from_slice(&cksum.to_le_bytes());
 }
@@ -63,14 +88,8 @@ pub(super) fn apfs_utf8_name_hash(name: &str) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for ch in name.chars() {
         for byte in (ch as u32).to_le_bytes() {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                if crc & 1 != 0 {
-                    crc = (crc >> 1) ^ 0x82F6_3B78;
-                } else {
-                    crc >>= 1;
-                }
-            }
+            let idx = ((crc as u8) ^ byte) as usize;
+            crc = (crc >> 8) ^ CRC32C_TABLE[idx];
         }
     }
     crc & 0x003F_FFFF
