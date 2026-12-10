@@ -175,8 +175,10 @@ fn a_call_to_a_worker_of_another_build_names_its_build_and_the_start() {
     assert_eq!(refusal.code, "Unavailable");
     assert_eq!(
         refusal.message,
-        "lima1 runs build 0123456789ab; `layerfs machine start lima1` with the CLI you mean \
-         to use replaces the worker and closes lima1's Sandboxes"
+        format!(
+            "lima1 runs build 0123456789ab, this CLI build {DEPLOYED}; `layerfs machine start \
+             lima1` with the CLI you mean to use replaces the worker and closes lima1's Sandboxes"
+        )
     );
     assert_eq!(
         refusal.detail.get_text("fix"),
@@ -190,9 +192,9 @@ fn a_call_to_a_worker_of_another_build_names_its_build_and_the_start() {
     };
     let refusal = route::other_build("lima1", first.mismatch("127.0.0.1:7").unwrap());
     assert!(
-        refusal
-            .message
-            .starts_with("lima1 runs build protocol none; "),
+        refusal.message.starts_with(&format!(
+            "lima1 runs build protocol none, this CLI build {DEPLOYED}; "
+        )),
         "{}",
         refusal.message
     );

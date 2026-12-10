@@ -169,17 +169,38 @@ fn build_word(worker: &SdkValue) -> String {
     }
 }
 
+/// What this CLI would start, as a refusal shows it beside the worker's
+/// build: "this CLI build NEW" (the hash of the bundle it deploys, its
+/// first 12 characters, read from beside it: [`Hello::expected`] leaves
+/// the bundle out for a worker that names none), or that it has no sealed
+/// bundle to start one from.
+fn this_cli_word() -> String {
+    match deployed() {
+        Some(bundle) => format!(
+            "this CLI build {}",
+            bundle.chars().take(12).collect::<String>()
+        ),
+        None => "this CLI has no sealed Linux bundle".to_owned(),
+    }
+}
+
 /// A call other than `machine start` that reached machine `machine`'s
 /// worker of another build (a [`Hello::mismatch`]): `Unavailable`, "M runs
-/// build OLD; `layerfs machine start M` with this CLI replaces it (closes
-/// its Sandboxes)", that start its `fix`, the mismatch's `detail` kept.
-/// Any other refusal is returned as it is.
+/// build OLD, this CLI build NEW; `layerfs machine start M` with the CLI
+/// you mean to use replaces the worker and closes M's Sandboxes", both
+/// builds named so a reader can tell which CLI that is (dsh-layerfs#92);
+/// no `fix`, the mismatch's `detail` kept. Any other refusal is returned
+/// as it is.
 pub fn other_build(machine: &str, refusal: SdkRefusal) -> SdkRefusal {
     if !is_mismatch(&refusal) {
         return refusal;
     }
     let old = build_word(refusal.detail.get("worker").unwrap_or(&SdkValue::Null));
-    let message = format!("{machine} runs build {old}; {}", replace_with(machine));
+    let new = this_cli_word();
+    let message = format!(
+        "{machine} runs build {old}, {new}; {}",
+        replace_with(machine)
+    );
     // no runnable `fix` (review F5): a stray older CLI would otherwise be
     // handed a line that puts its build back and closes every Sandbox there
     SdkRefusal {

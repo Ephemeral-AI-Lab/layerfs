@@ -2,8 +2,9 @@
 //! sealed Linux bundle is `<dir of the CLI, links resolved>/../bundle/linux-<arch>/`
 //! and the host daemon (macOS) `<dir of the CLI>/layerfs-daemon`; no home,
 //! record or cache chooses another. `LAYERFS_BUILD` (a build folder of the
-//! same layout, for a process that is no CLI) is honoured, and nothing
-//! else. One test for them, since they set the process's environment.
+//! same layout, for a program that sits in none) is honoured, and nothing
+//! else; a program in a build folder ignores it. One test for the
+//! environment, since it sets the process's environment.
 #![cfg(unix)]
 use layerfs_machine::setup::bundle::{self, FROM_BUILD, FROM_CLI};
 use std::fs;
@@ -146,7 +147,27 @@ fn the_hooks_are_honoured_and_a_missing_bundle_names_where_and_how() {
     );
     let refusal = bundle::bundle().unwrap_err();
     assert!(refusal.message.contains("LAYERFS_BUILD"), "{refusal:?}");
+    // a CLI that sits in a build folder (a sealed bundle beside it) runs
+    // that build: a LAYERFS_BUILD left from an older build is ignored
+    // (dsh-layerfs#92); one whose folder holds no sealed bundle (node, a
+    // test binary, an unsealed cargo build) still reads it
+    let release = folder("release-cli");
+    let cli = build_folder(&release);
+    assert!(bundle::in_build_folder(&cli));
+    assert_eq!(bundle::build_named_for(&cli), None);
+    let link = release.join("layerfs-link");
+    std::os::unix::fs::symlink(&cli, &link).unwrap();
+    assert_eq!(bundle::build_named_for(&link), None);
+    let unsealed = folder("unsealed-cli");
+    fs::create_dir_all(unsealed.join("bin")).unwrap();
+    fs::write(unsealed.join("bin").join("layerfs"), "cli").unwrap();
+    let plain = unsealed.join("bin").join("layerfs");
+    assert!(!bundle::in_build_folder(&plain));
+    assert_eq!(bundle::build_named_for(&plain), Some(build.clone()));
     std::env::remove_var("LAYERFS_BUILD");
+    assert_eq!(bundle::build_named_for(&plain), None);
+    fs::remove_dir_all(release).unwrap();
+    fs::remove_dir_all(unsealed).unwrap();
     fs::remove_dir_all(build).unwrap();
     fs::remove_dir_all(home).unwrap();
 }

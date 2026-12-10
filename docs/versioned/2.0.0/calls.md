@@ -256,7 +256,7 @@ The tree's shape (written from the contract, not run):
   and the host machine's daemon this build would use (`matches` is null when either
   side cannot tell); the bundle's `source` is `runtime` (the build's own,
   `bundle/linux-<arch>/` beside the `bin/` the `layerfs` sits in) or
-  `env:LAYERFS_BUILD` (the build folder an internal setting names); there is no cache place. It reads `layerfs.json`, the
+  `env:LAYERFS_BUILD` (the build folder an internal setting names, read only by a program that sits in no build folder); there is no cache place. It reads `layerfs.json`, the
   folder's mode, `bundle.json`, the host machine's record and the daemon
   file, and changes nothing. The answer has no `warnings` list any more:
   what is wrong with a bundle, a daemon or the folder's mode is the home
@@ -1384,9 +1384,10 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   write the Workspace refused) does not fail the status: its message is the
   long form's `drain`. A machine that is not ready refuses it `Unavailable` with
   `fix: layerfs machine start <machine>` (any call routed to a machine whose
-  worker is not running carries that fix, and so does a worker of another
-  build: "`<m>` runs build `<old>`; `layerfs machine start <m>` with this
-  CLI replaces it (closes its Sandboxes)"); it starts no machine.
+  worker is not running carries that fix; a worker of another build is
+  refused with no fix: "`<m>` runs build `<old>`, this CLI build `<new>`;
+  `layerfs machine start <m>` with the CLI you mean to use replaces the
+  worker and closes `<m>`'s Sandboxes"); it starts no machine.
 - `changes` lists what `status` would, page by page: `items` of
   `{path, change}` (and `type: "dir"`), and `next_cursor` until every
   overlay row was read. A page reads at most `limit` rows (1 to 1000,

@@ -8,10 +8,13 @@
 //! ([`bundle_beside`]). A release puts it there; `tools/linux_bundle.py
 //! seal --dest <build folder>` seals one there. No home, record or cache
 //! chooses another build. One internal setting, `LAYERFS_BUILD=<folder>`,
-//! names a build folder of the same layout for a process that is no
-//! LayerFS CLI: an in-process embedder such as dsh's Node SDK, whose
-//! executable is node, sets it to the folder its config names. Tests
-//! name their build folders the same way.
+//! names a build folder of the same layout for a program that sits in
+//! none: an in-process embedder such as dsh's Node SDK, whose executable
+//! is node, sets it to the folder its config names, and tests name their
+//! build folders the same way. A program that sits in a build folder (a
+//! sealed bundle beside it, [`in_build_folder`]) runs that build and
+//! ignores the setting, so one left in a shell from an older build never
+//! makes a CLI start that build's workers or daemon (dsh-layerfs#92).
 #[cfg(feature = "machine")]
 use crate::platform::Bundle;
 use layerfs_home::reply::outcome::refused;
@@ -44,19 +47,48 @@ pub fn bundle_dir() -> Result<PathBuf, SdkRefusal> {
     bundle_place().map(|(dir, _)| dir)
 }
 
-/// The sealed Linux bundle's folder and where it was found:
-/// `bundle/linux-<arch>/` of the build folder `LAYERFS_BUILD` names
-/// ([`FROM_BUILD`]), else the
-/// one beside this CLI ([`bundle_beside`], [`FROM_CLI`]), whether or not it
-/// is there. Refused `Unavailable` when this process's executable is not
-/// known. No home chooses it: a build's parts sit beside its CLI.
+/// The sealed Linux bundle's folder and where it was found: the one
+/// beside this program when it sits in a build folder ([`in_build_folder`],
+/// [`FROM_CLI`]), else `bundle/linux-<arch>/` of the build folder
+/// `LAYERFS_BUILD` names ([`FROM_BUILD`]), else the one beside this
+/// program ([`bundle_beside`], [`FROM_CLI`]), whether or not it is there.
+/// Refused `Unavailable` when this process's executable is not known. No
+/// home chooses it: a build's parts sit beside its CLI.
 pub fn bundle_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
-    if let Some(build) = hook(BUILD) {
+    if let Some(build) = build_named() {
         return Ok((build.join("bundle").join(folder()), FROM_BUILD));
     }
     let cli = this_cli()?;
     let dir = bundle_beside(&cli).ok_or_else(|| unknown_cli(&cli))?;
     Ok((dir, FROM_CLI))
+}
+
+/// The build folder `LAYERFS_BUILD` names, for this process
+/// ([`build_named_for`] of its executable).
+fn build_named() -> Option<PathBuf> {
+    match std::env::current_exe() {
+        Ok(program) => build_named_for(&program),
+        Err(_) => hook(BUILD),
+    }
+}
+
+/// The build folder `LAYERFS_BUILD` names, for the program at `program`:
+/// `None` when it is unset or empty, or when the program sits in a build
+/// folder of its own ([`in_build_folder`]), which it runs whatever the
+/// setting says.
+pub fn build_named_for(program: &Path) -> Option<PathBuf> {
+    if in_build_folder(program) {
+        return None;
+    }
+    hook(BUILD)
+}
+
+/// Whether the program at `program` sits in a build folder: a sealed
+/// bundle (`bundle.json`) at [`bundle_beside`] it. A release's or a
+/// sealed build's `bin/layerfs` does; node, a test binary or a CLI whose
+/// build has no bundle does not.
+pub fn in_build_folder(program: &Path) -> bool {
+    bundle_beside(program).is_some_and(|dir| dir.join("bundle.json").is_file())
 }
 
 /// The path environment variable `name` names, when it is set and not empty.
@@ -124,9 +156,10 @@ pub fn host_daemon() -> Result<PathBuf, SdkRefusal> {
 /// The daemon the host machine runs and where it was found: on Linux the
 /// one in the bundle ([`bundle_place`]), as a namespaces Sandbox takes its
 /// helper from beside its daemon and its image from that bundle; on macOS
-/// `bin/layerfs-daemon` of the build folder `LAYERFS_BUILD` names
-/// ([`FROM_BUILD`]), else the `layerfs-daemon` beside this CLI
-/// ([`daemon_beside`], [`DAEMON_FROM_CLI`]). No record chooses another.
+/// `bin/layerfs-daemon` of the build folder `LAYERFS_BUILD` names for
+/// this program ([`build_named_for`], [`FROM_BUILD`]), else the
+/// `layerfs-daemon` beside this CLI ([`daemon_beside`],
+/// [`DAEMON_FROM_CLI`]). No record chooses another.
 /// Whether it is there is the caller's to read.
 pub fn host_daemon_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
     if cfg!(target_os = "linux") {
@@ -137,7 +170,7 @@ pub fn host_daemon_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
         };
         return Ok((dir.join(DAEMON), source));
     }
-    if let Some(build) = hook(BUILD) {
+    if let Some(build) = build_named() {
         return Ok((build.join("bin").join(DAEMON), FROM_BUILD));
     }
     let cli = this_cli()?;
