@@ -725,3 +725,14 @@ admission, a separate bounded sweep re-reads the conflicts and can commit
 proven-dead intent deletions. This applies to a refused compaction mark, too.
 A successful `none` compaction still rolls back its mark without running the
 sweep. See [sweep.rs](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs).
+
+### Experimental pair rewrite
+
+An internal, default-off SQLite rebuild request may test one constrained
+whole-file pair: a dependency-only FULL base alone in one pack and exactly two
+terminal PREFIX records alone in another pack. The experiment is restricted to
+small Monolithic Stores without a partly dead pack. It checks the complete
+retained dependency set, authenticates all three canonical identities, and
+requires a strict reduction in the combined staged pack width. It updates only
+the fresh file and its verification record, then uses the normal atomic
+install. The CLI does not enable this experiment.

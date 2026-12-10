@@ -482,6 +482,11 @@ impl SqliteHandles {
                 .delta_bases_bytes
                 .saturating_sub(built.repacked.bases_before)
                 .saturating_add(built.repacked.bases_after);
+            if let Some(removed) = built.repacked.pair_removed {
+                kept_waste
+                    .delta_base_references
+                    .retain(|id| id != removed.id.as_bytes());
+            }
             // The rebuilt Store holds only the blocks a kept leaf reads.
             kept_waste.inode_blocks_bytes = built.inode_blocks_bytes;
             // §11 `peakTempBytes`: the most the run's files hold at one

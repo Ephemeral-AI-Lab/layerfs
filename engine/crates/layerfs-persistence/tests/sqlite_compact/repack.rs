@@ -1441,3 +1441,213 @@ WHERE pack_id={damaged};{trigger};"
         assert!(new.1 < old.1, "pack {pack} is still written again");
     }
 }
+
+fn pair_fixture(
+    input: Option<&Path>,
+    name: &str,
+    direct: bool,
+) -> (Temp, SqliteHandles, PathBuf, Vec<FinalizedObject>) {
+    use std::fs;
+    let bytes: Vec<Vec<u8>> = if let Some(input) = input {
+        (0..3)
+            .map(|i| fs::read(input.join(name).join(format!("{i}.bin"))).unwrap())
+            .collect()
+    } else if name == "split_11" {
+        let base = noise(317, 60_000);
+        let targets: Vec<_> = (0..2)
+            .map(|i| {
+                let mut t = base[i * 15_000..(i + 1) * 15_000].to_vec();
+                t.extend(noise(611 + i as u64, 350));
+                t
+            })
+            .collect();
+        std::iter::once(base).chain(targets).collect()
+    } else {
+        let base = noise(323, 20_000);
+        let targets: Vec<_> = (0..2)
+            .map(|i| {
+                let mut t = base.clone();
+                t.extend(noise(519 + i, 320));
+                t
+            })
+            .collect();
+        std::iter::once(base).chain(targets).collect()
+    };
+    let data = bytes.iter().map(|b| whole(b)).collect::<Vec<_>>();
+    let (_temp, h, path) = create(SqlitePackLayout::Monolithic);
+    let dead = whole(&noise(891, 48_000));
+    let mut e = Encoder::new();
+    publish_pack(&h, PackLane::WholeFile, &[vec![e.full(&dead)]]);
+    let s = Storage::new(h.storage.clone()).unwrap();
+    let save = s.begin_save().unwrap();
+    save.accept(data[0].clone()).unwrap();
+    save.finish().unwrap();
+    let save = s.begin_save().unwrap();
+    for t in &data[1..] {
+        let t = if input.is_some() {
+            t.clone()
+        } else {
+            t.clone().with_predecessors(
+                layerfs_content::AdvisoryPredecessors::explicit(data[0].id()).unwrap(),
+            )
+        };
+        save.accept(t).unwrap();
+    }
+    assert_eq!(save.finish().unwrap().delta.prefix_selected, 2);
+    drop(s);
+    let mut ids = data[1..].iter().map(|x| x.id()).collect::<Vec<_>>();
+    if direct {
+        ids.push(data[0].id());
+    }
+    initialize(&h, tree(&h, &ids));
+    (_temp, h, path, data)
+}
+
+fn assert_pair(h: &SqliteHandles, data: &[FinalizedObject], base_kept: bool) {
+    assert_eq!(located(h, data[0].id()), base_kept);
+    for t in &data[1..] {
+        assert_eq!(object_bytes(h, t.id()), t.canonical());
+    }
+    if base_kept {
+        assert_eq!(object_bytes(h, data[0].id()), data[0].canonical());
+    }
+    clean(h);
+}
+
+/// Real split_11 and unprofitable split_04. Reads exact Git blobs when provided and also runs
+/// without a Git checkout using a deterministic pair fixture.
+#[test]
+fn yuan_pair_rewrite_install_and_recovery() {
+    use std::fs;
+    let input = std::env::var_os("YUAN_SPLITS_DIR").map(PathBuf::from);
+    let mut baseline_packs = None;
+    for (case, direct, enable, expect_base) in [
+        ("split_11", false, false, true),
+        ("split_11", false, true, false),
+        ("split_11", true, true, true),
+        ("split_04", false, true, true),
+    ] {
+        let (_temp, h, path, data) = pair_fixture(input.as_deref().map(Path::new), case, direct);
+        let done = h
+            .compact(&CompactRequest {
+                experimental_pair_rewrite: enable,
+                ..request(1)
+            })
+            .unwrap();
+        assert_eq!(done.path, CompactPath::Rebuild);
+        let opened = reopen(&path, SqlitePackLayout::Monolithic);
+        assert_pair(&opened, &data, expect_base);
+        assert_kept_waste_is_the_rebuilt_stores(&done, &opened);
+        let total: i64 = pack_rows(&path).iter().map(|x| x.1).sum();
+        println!("PAIR {case} direct={direct} enabled={enable} base_kept={expect_base} packs={total} db={}",fs::metadata(&path).unwrap().len());
+        if case == "split_11" && !direct {
+            if enable {
+                assert!(total < baseline_packs.unwrap());
+            } else {
+                baseline_packs = Some(total);
+            }
+            if input.is_some() {
+                assert_eq!(total, if enable { 8757 } else { 10930 });
+            }
+        }
+    }
+    for point in [
+        CompactFailpoint::BeforeInstall,
+        CompactFailpoint::DuringRename,
+    ] {
+        let (_temp, h, path, data) =
+            pair_fixture(input.as_deref().map(Path::new), "split_11", false);
+        let before = h.history.incarnation();
+        let got = h.compact(&CompactRequest {
+            experimental_pair_rewrite: true,
+            failpoint: Some(point),
+            ..request(1)
+        });
+        assert!(got.is_err(), "{point:?}");
+        let opened = reopen(&path, SqlitePackLayout::Monolithic);
+        let installed = point == CompactFailpoint::DuringRename;
+        assert_eq!(opened.history.incarnation(), before + u64::from(installed));
+        assert_pair(&opened, &data, !installed);
+        let resumed = opened
+            .compact(&CompactRequest {
+                experimental_pair_rewrite: true,
+                ..request(2)
+            })
+            .unwrap();
+        assert_eq!(resumed.path, CompactPath::Rebuild);
+        let reopened = reopen(&path, SqlitePackLayout::Monolithic);
+        assert_pair(&reopened, &data, false);
+        assert_kept_waste_is_the_rebuilt_stores(&resumed, &reopened);
+        println!("PAIR_RECOVERY {point:?} installed_first={installed}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pair_sigkill_child() {
+    use crate::crash::real_process::{parse_failpoint, FAILPOINT_ENV, STORE_ENV};
+    let Some(store) = std::env::var_os(STORE_ENV) else {
+        return;
+    };
+    let h = reopen(Path::new(&store), SqlitePackLayout::Monolithic);
+    let outcome = h.compact(&CompactRequest {
+        experimental_pair_rewrite: true,
+        failpoint: Some(parse_failpoint(&std::env::var(FAILPOINT_ENV).unwrap())),
+        ..request(1)
+    });
+    panic!("parent did not SIGKILL the experimental run: {outcome:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pair_sigkill_at_install_boundaries() {
+    use crate::crash::real_process::kill_at_gate;
+    let input = std::env::var_os("YUAN_SPLITS_DIR");
+    for (point, installed) in [
+        (CompactFailpoint::BeforeInstall, false),
+        (CompactFailpoint::DuringRename, true),
+    ] {
+        let (_temp, h, path, data) =
+            pair_fixture(input.as_deref().map(Path::new), "split_11", false);
+        let before = h.history.incarnation();
+        let old_packs = pack_rows(&path);
+        let mut base_location = Vec::new();
+        h.storage
+            .locate(&[data[0].id()], &mut base_location)
+            .unwrap();
+        assert_eq!(base_location.len(), 1);
+        drop(h);
+
+        kill_at_gate("repack::pair_sigkill_child", &path, point);
+        if !installed {
+            // Quantify the completed optimization in the staged file before
+            // automatic reopen/recovery can clean it up.
+            assert_eq!(pack_rows(&path), old_packs);
+            let staged = pack_rows(&path.with_file_name("store.sqlite.compact"));
+            assert!(staged.len() + 1 < old_packs.len());
+            if input.is_some() {
+                assert_eq!(staged.iter().map(|x| x.1).sum::<i64>(), 8757);
+            }
+        }
+
+        let opened = reopen(&path, SqlitePackLayout::Monolithic);
+        assert_eq!(opened.history.incarnation(), before + u64::from(installed));
+        assert_pair(&opened, &data, !installed);
+        let resumed = opened
+            .compact(&CompactRequest {
+                experimental_pair_rewrite: true,
+                ..request(2)
+            })
+            .unwrap();
+        assert_eq!(resumed.path, CompactPath::Rebuild);
+        let reopened = reopen(&path, SqlitePackLayout::Monolithic);
+        assert_eq!(reopened.history.incarnation(), before + 1);
+        assert_pair(&reopened, &data, false);
+        assert_kept_waste_is_the_rebuilt_stores(&resumed, &reopened);
+        let total = pack_rows(&path).iter().map(|x| x.1).sum::<i64>();
+        if input.is_some() {
+            assert_eq!(total, 8757);
+        }
+        println!("PAIR_SIGKILL {point:?} installed_first={installed} final_packs={total}");
+    }
+}

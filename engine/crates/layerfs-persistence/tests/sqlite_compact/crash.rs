@@ -695,7 +695,7 @@ crash_at!(
 ///
 /// The child re-executes this test binary by name and reopens the fixture
 /// Store the parent built. The parent learns the child reached the point from
-/// a Unix-socket gate (no sleeps), then kills it, then makes the same
+/// a pipe gate (no sleeps), then kills it, then makes the same
 /// assertions as `assert_crash_state` / `assert_recovery`.
 ///
 /// Nine points are covered: the mark phase (`BeforeSeal`, `AfterSeal`); the
@@ -707,32 +707,20 @@ crash_at!(
 /// through the Unix process API. On other Unix targets the test below prints
 /// a skip line instead of claiming coverage.
 #[cfg(target_os = "linux")]
-mod real_process {
+pub(super) mod real_process {
     use super::*;
-    use std::io::Read;
+    use std::io::{BufRead, BufReader};
     use std::os::unix::process::ExitStatusExt;
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// The operation identity the child records and the parent asserts.
     const OP: [u8; 16] = [43u8; 16];
-    const STORE_ENV: &str = "LAYERFS_COMPACT_CRASH_STORE";
-    const FAILPOINT_ENV: &str = "LAYERFS_COMPACT_CRASH_FAILPOINT";
+    pub(crate) const STORE_ENV: &str = "LAYERFS_COMPACT_CRASH_STORE";
+    pub(crate) const FAILPOINT_ENV: &str = "LAYERFS_COMPACT_CRASH_FAILPOINT";
     const GATE_ENV: &str = "LAYERFS_COMPACT_CRASH_GATE";
 
-    /// A short socket path: `Temp` lives under the (ext4) sandbox run
-    /// directory, whose absolute path exceeds `SUN_LEN`.
-    fn gate_socket() -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        PathBuf::from(format!(
-            "/tmp/layerfs-compact-gate-{}-{}.sock",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
-
-    fn parse_failpoint(text: &str) -> CompactFailpoint {
+    pub(crate) fn parse_failpoint(text: &str) -> CompactFailpoint {
         match text {
             "BeforeSeal" => CompactFailpoint::BeforeSeal,
             "AfterSeal" => CompactFailpoint::AfterSeal,
@@ -790,29 +778,42 @@ mod real_process {
         }
     }
 
-    /// Waits for the child's gate connection. `yield_now` keeps the bounded
-    /// wait from sleeping and still notices a child that ended early.
-    fn wait_for_gate(
-        listener: &std::os::unix::net::UnixListener,
-        child: &mut Child,
-    ) -> std::os::unix::net::UnixStream {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => return stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Some(status) = child.try_wait().expect("the crash child's status") {
-                        panic!("the crash child ended before the gate: {status}");
+    /// Execute one test child and kill it only after its failpoint signals.
+    pub(crate) fn kill_at_gate(test_name: &str, path: &Path, point: CompactFailpoint) {
+        let child = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", test_name, "--nocapture"])
+            .env(STORE_ENV, path)
+            .env(FAILPOINT_ENV, format!("{point:?}"))
+            .env(GATE_ENV, "stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("a separate crash process");
+        let mut child = KillOnDrop::new(child);
+        let output = child.child_mut().stdout.take().expect("child stdout");
+        let (send, recv) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                match line {
+                    Ok(line) if line == "LAYERFS_COMPACT_READY" => {
+                        let _ = send.send(true);
+                        return;
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "the crash child never reached the gate"
-                    );
-                    std::thread::yield_now();
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
-                Err(error) => panic!("crash gate accept: {error}"),
             }
-        }
+            let _ = send.send(false);
+        });
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(60)),
+            Ok(true),
+            "the crash child must signal at the requested point"
+        );
+        let status = child.kill();
+        reader.join().expect("gate reader");
+        assert_eq!(status.signal(), Some(9), "expected SIGKILL: {status:?}");
     }
 
     fn exercise_sigkill(case: Case) {
@@ -827,47 +828,11 @@ mod real_process {
         // fixture paths and the expected bytes.
         drop(handles);
 
-        let gate = gate_socket();
-        let listener =
-            std::os::unix::net::UnixListener::bind(&gate).expect("the crash gate socket");
-        listener
-            .set_nonblocking(true)
-            .expect("a nonblocking crash gate");
-        let child = Command::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                "crash::real_process::sigkill_at_failpoint",
-                "--nocapture",
-            ])
-            .env(STORE_ENV, &path)
-            .env(FAILPOINT_ENV, format!("{:?}", case.failpoint))
-            .env(GATE_ENV, &gate)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("a separate crash process");
-        let mut child = KillOnDrop::new(child);
-
-        let mut gate_stream = wait_for_gate(&listener, child.child_mut());
-        gate_stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .expect("a bounded gate read");
-        let mut ready = [0u8; 1];
-        gate_stream
-            .read_exact(&mut ready)
-            .expect("the child reached the crash gate");
-        assert_eq!(ready[0], b'R', "the child stopped at the crash gate");
-
-        // The real crash: SIGKILL while the child is still inside the run.
-        let status = child.kill();
-        assert_eq!(
-            status.signal(),
-            Some(9),
-            "the crash child was SIGKILLed: {status:?}"
+        kill_at_gate(
+            "crash::real_process::sigkill_at_failpoint",
+            &path,
+            case.failpoint,
         );
-        drop(gate_stream);
-        let _ = std::fs::remove_file(&gate);
 
         assert_crash_state(case, &path, before, OP);
         assert_recovery(Recovery {
