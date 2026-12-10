@@ -611,9 +611,10 @@ worker images) are skipped and reported (`left`, and a `kept` line in the
 worker's `log/sweep.jsonl`), never removed and never a refusal.
 
 A worker of another build is never sent a request, and no other call
-replaces it: each refuses `Unavailable`, "`<machine>` runs build `<old>`;
-`layerfs machine start <machine>` with this CLI replaces it (closes its
-Sandboxes)", with this start as its fix. A new worker that is itself of
+replaces it: each refuses `Unavailable`, "`<machine>` runs build `<old>`,
+this CLI build `<new>`; `layerfs machine start <machine>` with the CLI you
+mean to use replaces the worker and closes `<machine>`'s Sandboxes", naming
+both bundle hashes (first 12 characters) and no `fix` (review F5). A new worker that is itself of
 another build (a stale bundle) is refused with no `fix`: its message names
 the rebuild, then this start.
 
