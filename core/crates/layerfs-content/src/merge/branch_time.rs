@@ -1,5 +1,7 @@
 //! Destination-relative file times for Branch merges and publications.
 
+use std::collections::{HashMap, HashSet};
+
 use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::plan::{
@@ -7,8 +9,10 @@ use super::plan::{
     codec::{put_entry, Cursor},
     spill::{Spill, SpillStack},
 };
+use super::rule::lww::Rules;
 use crate::compare::{
     bytes::same_content,
+    changes::{ChangeWalk, Pair},
     tree::{binding_changes, inode_differences, EntryFacts, TreeTable},
     DifferenceWork,
 };
@@ -25,17 +29,36 @@ pub struct BranchMergeTime {
     pub root: FilesystemRootId,
     /// True when the destination gained file contents, even if their time already matched.
     pub content_changed: bool,
+    /// Effective merge timestamp `(seconds, nanoseconds)` applied to changed source files.
+    /// Monotonic: at least the caller's wall clock, and strictly greater than any changed
+    /// file's existing mtime when cross-host clock skew produced future timestamps.
+    pub stamped_time: (i64, u32),
+}
+
+/// Optional three-way merge context for symmetric warm-build stamping.
+pub struct MergeTimeContext<'a> {
+    /// Common ancestor of a divergent three-way merge.
+    pub base: FilesystemRootId,
+    /// Incoming branch root (`theirs`), used to avoid restamping files where both sides
+    /// converged to identical bytes.
+    pub theirs: FilesystemRootId,
+    /// Derived-artifact rules from `/.lww`. Changed files matching these rules are not
+    /// stamped forward to the merge clock (and are clamped strictly below it when needed).
+    pub derived: Option<&'a Rules>,
 }
 
 /// Stamps additions and content changes against the destination's visible root.
-/// The operation changes only inode metadata, keeping live inode identities and
-/// their shared timestamps. The reader also serves the current Save's objects.
+/// For a divergent three-way merge (`context: Some(...)`), also stamps source files
+/// changed on `ours` relative to `base` when `theirs` brought content changes, keeps
+/// derived (`/.lww` / unit) artifacts strictly older than changed sources, and advances
+/// the merge clock past any future-skewed mtime among changed files.
 pub fn stamp_branch_merge(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
     before: FilesystemRootId,
     after: FilesystemRootId,
     time: (i64, u32),
+    context: Option<MergeTimeContext<'_>>,
     records: &mut dyn IndexedConstructionBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
@@ -45,6 +68,7 @@ pub fn stamp_branch_merge(
         before,
         after,
         Clock::Merge(time),
+        context,
         records,
         timing,
     )
@@ -67,6 +91,7 @@ pub fn stamp_publication(
         before,
         after,
         Clock::Publication(time),
+        None,
         records,
         timing,
     )?
@@ -78,12 +103,50 @@ enum Clock {
     Publication((i64, u32)),
 }
 
+fn collect_derived_serials(
+    reader: &dyn AuthenticatedObjects,
+    base: &TreeTable,
+    result: &TreeTable,
+    derived: Option<&Rules>,
+) -> ContentResult<HashSet<u64>> {
+    let has_rules = derived.is_some_and(|r| !r.is_empty());
+    let mut matched = HashSet::new();
+    let mut non_derived = HashSet::new();
+    if !has_rules {
+        return Ok(matched);
+    }
+    let mut walk = ChangeWalk::full(reader, base, result, None)?;
+    while let Some(pair) = walk.next_pair()? {
+        let (path, b, s) = &pair;
+        if let Some(entry) = s {
+            if entry.value.kind != InodeKind::Directory {
+                let is_derived = derived.is_some_and(|r| r.matching(path).is_some());
+                if is_derived {
+                    matched.insert(entry.serial);
+                } else {
+                    non_derived.insert(entry.serial);
+                }
+            }
+        }
+        let b_dir = b.is_some_and(|e| e.value.kind == InodeKind::Directory);
+        let s_dir = s.is_some_and(|e| e.value.kind == InodeKind::Directory);
+        if b_dir || s_dir {
+            walk.enter(&pair as &Pair)?;
+        }
+    }
+    for serial in non_derived {
+        matched.remove(&serial);
+    }
+    Ok(matched)
+}
+
 fn stamp(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
     before: FilesystemRootId,
     after: FilesystemRootId,
     clock: Clock,
+    context: Option<MergeTimeContext<'_>>,
     records: &mut dyn IndexedConstructionBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
@@ -95,13 +158,14 @@ fn stamp(
         return Ok(BranchMergeTime {
             root: after,
             content_changed: false,
+            stamped_time: time,
         });
     }
-    let (before, result) = (
+    let (before_tree, result) = (
         TreeTable::open(reader, before)?,
         TreeTable::open(reader, after)?,
     );
-    if before.root.scope() != result.root.scope() {
+    if before_tree.root.scope() != result.root.scope() {
         return Err(ContentError::InvalidRecord("merge time scope"));
     }
     let spill = Spill::new(records);
@@ -113,26 +177,24 @@ fn stamp(
         plan: build::Plan::new(&spill),
         spill: &spill,
         directories: SpillStack::new(&spill),
-        time,
         keep_replacement_time,
         content_changed: false,
+        changed_inodes: HashMap::new(),
     };
     inode_differences(
         reader,
-        Some(&before),
+        Some(&before_tree),
         &result,
         &mut DifferenceWork::default(),
         |serial, old, new| {
-            let Some(new) = new else { return Ok(()) };
+            let Some(new) = new else {
+                return Ok(());
+            };
             match new.kind {
                 InodeKind::Directory => {
-                    if let Some(old) = old.filter(|old| {
-                        old.kind == InodeKind::Directory && old.content_root != new.content_root
-                    }) {
-                        if keep_replacement_time {
+                    if let Some(old) = old.filter(|old| old.kind == InodeKind::Directory) {
+                        if old.content_root != new.content_root {
                             edit.defer_names(serial, *old, serial, *new)?;
-                        } else {
-                            edit.replaced_names(&before, &result, *old, *new)?;
                         }
                     }
                 }
@@ -141,6 +203,7 @@ fn stamp(
                         if edit.same_bytes(old, new)? {
                             // A changed name can have already made this serial newer.
                             if old.metadata_root != new.metadata_root
+                                && !edit.changed_inodes.contains_key(&serial)
                                 && !edit.plan.valued(serial)?
                             {
                                 let prior = edit.metadata(old)?;
@@ -153,7 +216,7 @@ fn stamp(
                             return Ok(());
                         }
                     }
-                    edit.mark_changed(serial, *new)?;
+                    edit.record_changed(serial, *new);
                 }
             }
             Ok(())
@@ -164,8 +227,87 @@ fn stamp(
         let old = row.entry()?.value;
         let new = row.entry()?.value;
         row.end()?;
-        edit.replaced_names(&before, &result, old, new)?;
+        edit.replaced_names(&before_tree, &result, old, new)?;
     }
+
+    let mut derived_serials = HashSet::new();
+    if let Some(ctx) = context {
+        let base_tree = TreeTable::open(reader, ctx.base)?;
+        if edit.content_changed && ctx.derived.is_some_and(|r| !r.is_empty()) {
+            derived_serials = collect_derived_serials(reader, &base_tree, &result, ctx.derived)?;
+        }
+        if edit.content_changed && !derived_serials.is_empty() && ctx.base != before {
+            let theirs_tree = TreeTable::open(reader, ctx.theirs)?;
+            inode_differences(
+                reader,
+                Some(&base_tree),
+                &before_tree,
+                &mut DifferenceWork::default(),
+                |serial, base_val, ours_val| {
+                    let Some(ours_val) = ours_val else {
+                        return Ok(());
+                    };
+                    if ours_val.kind == InodeKind::Directory
+                        || edit.changed_inodes.contains_key(&serial)
+                    {
+                        return Ok(());
+                    }
+                    let changed_from_base = match base_val.filter(|b| b.kind == ours_val.kind) {
+                        Some(b) => !edit.same_bytes(b, ours_val)?,
+                        None => true,
+                    };
+                    if !changed_from_base {
+                        return Ok(());
+                    }
+                    let Some(res_val) = result.value(reader, serial)? else {
+                        return Ok(());
+                    };
+                    if res_val != *ours_val {
+                        return Ok(());
+                    }
+                    // Preserve destination time when both sides converged to identical bytes.
+                    if let Some(t_val) = theirs_tree.value(reader, serial)? {
+                        if t_val.kind == ours_val.kind && edit.same_bytes(ours_val, &t_val)? {
+                            return Ok(());
+                        }
+                    }
+                    edit.changed_inodes.insert(serial, res_val);
+                    Ok(())
+                },
+            )?;
+        }
+    }
+
+    // Advance effective merge time past any future-skewed mtime among changed files so
+    // changed sources are strictly newer than skewed artifacts from other hosts.
+    let mut effective_time = time;
+    if !edit.changed_inodes.is_empty() && !keep_replacement_time {
+        let mut max_mtime: Option<(i64, u32)> = None;
+        for value in edit.changed_inodes.values() {
+            let meta = edit.metadata(value)?;
+            let mt = (meta.mtime_seconds, meta.mtime_nanoseconds);
+            max_mtime = Some(max_mtime.map_or(mt, |cur| cur.max(mt)));
+        }
+        if let Some(mt) = max_mtime {
+            if mt >= effective_time {
+                effective_time = (mt.0.saturating_add(1), 0);
+            }
+        }
+    }
+
+    let changed = std::mem::take(&mut edit.changed_inodes);
+    for (serial, value) in changed {
+        if derived_serials.contains(&serial) {
+            let meta = edit.metadata(&value)?;
+            let mt = (meta.mtime_seconds, meta.mtime_nanoseconds);
+            if mt >= effective_time {
+                edit.set_time(serial, value, (effective_time.0.saturating_sub(1), 0))?;
+            }
+        } else {
+            edit.set_time(serial, value, effective_time)?;
+        }
+    }
+
     let Edit {
         plan,
         content_changed,
@@ -175,6 +317,7 @@ fn stamp(
     Ok(BranchMergeTime {
         root,
         content_changed,
+        stamped_time: effective_time,
     })
 }
 
@@ -266,9 +409,9 @@ struct Edit<'a, 'objects, 'records, 'spill> {
     plan: build::Plan<'spill, 'records>,
     spill: &'spill Spill<'records>,
     directories: SpillStack,
-    time: (i64, u32),
     keep_replacement_time: bool,
     content_changed: bool,
+    changed_inodes: HashMap<u64, InodeValue>,
 }
 
 impl Edit<'_, '_, '_, '_> {
@@ -288,9 +431,9 @@ impl Edit<'_, '_, '_, '_> {
         )
     }
 
-    fn mark_changed(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
+    fn record_changed(&mut self, serial: u64, value: InodeValue) {
         self.content_changed = true;
-        self.set_time(serial, value, self.time)
+        self.changed_inodes.insert(serial, value);
     }
 
     fn set_time(&mut self, serial: u64, value: InodeValue, time: (i64, u32)) -> ContentResult<()> {
@@ -379,10 +522,11 @@ impl Edit<'_, '_, '_, '_> {
                     self.defer_names(old_serial, old, serial, new)?;
                 }
             } else if !self.same_bytes(&old, &new)? {
-                self.mark_changed(serial, new)?;
+                self.record_changed(serial, new);
             } else if self.keep_replacement_time && new.namespace_ref_count == 1 {
                 // This is the inode's only path. Override its provisional
                 // stamp with the time seen at the same path on main.
+                self.changed_inodes.remove(&serial);
                 let prior = self.metadata(&old)?;
                 let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
                 let kept = with_time(self.reader, self.objects, new, time)?;

@@ -93,6 +93,13 @@ pub struct LoadedRules {
     pub(crate) files: Vec<RuleFile>,
 }
 
+impl LoadedRules {
+    /// The parsed /.lww rules loaded from the merge side.
+    pub fn rules(&self) -> &Rules {
+        &self.rules
+    }
+}
+
 /// Which side's `/.lww` decides.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RulesFrom {
