@@ -15,7 +15,8 @@ use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeUnit, RulesFrom, Units,
+        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeTimeContext,
+        MergeUnit, RulesFrom, Units,
     },
 };
 use layerfs_history::{
@@ -400,8 +401,8 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let ours = derive(ln, left_root)?;
     let theirs = derive(rn, FilesystemRootId(root(store, rn)?))?;
     let mut decided = Vec::new();
-    let (candidate, decisions) = if newer.is_some() {
-        (theirs, Vec::new())
+    let (candidate, decisions, merge_base_root, merge_rules) = if newer.is_some() {
+        (theirs, Vec::new(), None, None)
     } else {
         let base_root = derive(base_node, FilesystemRootId(root(store, base_node)?))?;
         let labels = [
@@ -503,13 +504,20 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                 ]),
             ));
         }
-        (merged.root, merged.lww)
+        (merged.root, merged.lww, Some(base_root), merged.rules)
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(args::failed)?;
     let time_ms = i64::try_from(now.as_millis()).map_err(args::failed)?;
     let time = (time_ms / 1000, now.subsec_nanos());
+    let merge_ctx = merge_base_root.map(|base| MergeTimeContext {
+        base,
+        theirs,
+        derived: merge_rules
+            .as_ref()
+            .map(layerfs_content::merge::LoadedRules::rules),
+    });
     let (stamped, scratch) = crate::telemetry::timed("branch.merge.time", |timing| {
         store.merge_records(|records| {
             stamp_branch_merge(
@@ -518,6 +526,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                 ours,
                 candidate,
                 time,
+                merge_ctx,
                 records,
                 timing,
             )
@@ -532,6 +541,11 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         drop(save);
         return reuse(rn, ln, false);
     }
+    let time_ms = stamped
+        .stamped_time
+        .0
+        .saturating_mul(1000)
+        .saturating_add(i64::from(stamped.stamped_time.1 / 1_000_000));
     let merged_root = stamped.root;
     let lww = layerfs_protocol::sdk::lww(&decisions);
     let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
