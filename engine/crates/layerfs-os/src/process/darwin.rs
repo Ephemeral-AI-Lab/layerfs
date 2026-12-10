@@ -4,16 +4,16 @@
 //! this file).
 pub use super::darwin_parse::{
     boot, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into, register_term_cleanup, set_mtime_fd,
-    set_mtime_nofollow, unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef, SearchHit,
-    SearchOutcome, VolModStamp,
+    set_mtime_nofollow, unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef,
+    VolModStamp,
 };
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, pack_search_ts, parse_search_records,
-        parse_vol_stamp, run_term_hooks, visit_bulk_records, ApfsMountArgs, AttrList,
-        ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME,
-        ATTR_CMN_OBJTYPE, ATTR_CMN_PARENTID, ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH,
-        ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT, ATTR_VOL_INFO,
+        c_char_lossy, cpath, from_info, invalid, parse_vol_stamp, raw_disk_path, run_term_hooks,
+        visit_bulk_records, ApfsMountArgs, AttrList, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME,
+        ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
+        ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
+        ATTR_VOL_INFO,
     },
     Stat,
 };
@@ -158,8 +158,10 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Mounts `vol_dev` (`/dev/diskNsM`) at `mount_point` directly via `mount(2)`
-/// (`nobrowse,noatime,noowners[,union]`), optionally clearing `MNT_UNION` via
-/// an immediate `MNT_UPDATE` `mount(2)` without spawning `/sbin/mount_apfs`.
+/// (`nobrowse,automounted,noatime,noowners,async[,union]`). When
+/// `union_first && clear_union`, holds the `MNT_UNION` window for 12 ms so
+/// `fseventsd` permanently skips the volume before clearing `MNT_UNION` via
+/// in-process `MNT_UPDATE`.
 #[allow(unsafe_code)]
 pub fn mount_apfs_volume(
     vol_dev: &str,
@@ -171,23 +173,17 @@ pub fn mount_apfs_volume(
     let c_mnt = cpath(&real_mnt)?;
     let c_vol = CString::new(vol_dev)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains NUL"))?;
-    let base_flags = libc::MNT_DONTBROWSE | libc::MNT_NOATIME | libc::MNT_IGNORE_OWNERSHIP;
+    let base_flags = libc::MNT_DONTBROWSE
+        | libc::MNT_AUTOMOUNTED
+        | libc::MNT_NOATIME
+        | libc::MNT_IGNORE_OWNERSHIP
+        | libc::MNT_ASYNC;
     let init_flags = if union_first {
         base_flags | libc::MNT_UNION
     } else {
         base_flags
     };
-    let mut args = ApfsMountArgs {
-        fspec: c_vol.as_ptr(),
-        apfs_flags: u64::from(init_flags as u32),
-        mount_mode: 1,
-        pad1: 0,
-        unk_flags: 0,
-        middle: [0; 0x12c],
-        uid: 99,
-        gid: 99,
-        tail_pad: [0; 4],
-    };
+    let mut args = ApfsMountArgs::new(c_vol.as_ptr(), init_flags, 1);
     // SAFETY: `"apfs\0"`, `c_mnt`, `c_vol`, and `args` are valid and alive for `mount(2)`.
     let rc = unsafe {
         libc::mount(
@@ -201,33 +197,25 @@ pub fn mount_apfs_volume(
         return Err(io::Error::last_os_error());
     }
     if union_first && clear_union {
-        // Give macOS `fseventsd` the same ~12 ms window as two subprocess
-        // `mount_apfs` calls to observe `MNT_UNION` on `VFSEVENT_MOUNT` and
-        // permanently skip the volume before clearing `MNT_UNION`.
         std::thread::sleep(std::time::Duration::from_millis(12));
-        let upd_flags = libc::MNT_UPDATE | base_flags;
-        let mut upd = ApfsMountArgs {
-            fspec: std::ptr::null(),
-            apfs_flags: u64::from(upd_flags as u32),
-            mount_mode: 0,
-            pad1: 0,
-            unk_flags: 0,
-            middle: [0; 0x12c],
-            uid: 99,
-            gid: 99,
-            tail_pad: [0; 4],
-        };
-        // SAFETY: `c_mnt` and `upd` are valid for the in-place `MNT_UPDATE` `mount(2)`.
-        unsafe {
-            let _ = libc::mount(
-                c"apfs".as_ptr(),
-                c_mnt.as_ptr(),
-                upd_flags,
-                (&mut upd as *mut ApfsMountArgs).cast(),
-            );
-        }
+        clear_apfs_union(&c_mnt, base_flags);
     }
     Ok(())
+}
+
+#[allow(unsafe_code)]
+fn clear_apfs_union(c_mnt: &CString, base_flags: libc::c_int) {
+    let upd_flags = libc::MNT_UPDATE | base_flags;
+    let mut upd = ApfsMountArgs::new(std::ptr::null(), upd_flags, 0);
+    // SAFETY: `c_mnt` and `upd` are valid for the in-place `MNT_UPDATE` `mount(2)`.
+    unsafe {
+        let _ = libc::mount(
+            c"apfs".as_ptr(),
+            c_mnt.as_ptr(),
+            upd_flags,
+            (&mut upd as *mut ApfsMountArgs).cast(),
+        );
+    }
 }
 
 /// Unmounts `path` directly via `unmount(2)` (`MNT_FORCE` when `force` is true).
@@ -249,16 +237,7 @@ pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {
 #[allow(unsafe_code)]
 pub fn eject_disk(dev_node: &str) -> io::Result<()> {
     const DKIOCEJECT: libc::c_ulong = 0x2000_6415;
-    let raw = if let Some(rest) = dev_node.strip_prefix("/dev/disk") {
-        format!("/dev/rdisk{rest}")
-    } else if dev_node.starts_with("/dev/rdisk") {
-        dev_node.to_owned()
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unexpected disk device path: {dev_node}"),
-        ));
-    };
+    let raw = raw_disk_path(dev_node)?;
     let c_raw = CString::new(raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains interior NUL"))?;
     // SAFETY: `c_raw` is a valid NUL-terminated C string; `open` returns an fd
@@ -474,98 +453,6 @@ pub fn volume_mod_stamp(path: &Path) -> io::Result<VolModStamp> {
     parse_vol_stamp(&buf)
 }
 
-/// Searches the APFS catalog of `mount_point` via `searchfs(2)` for every file
-/// or directory whose `st_ctime >= (since_sec, since_nsec)`.
-#[allow(unsafe_code)]
-pub fn search_changed_since(
-    mount_point: &Path,
-    since_sec: i64,
-    since_nsec: u32,
-    max_matches: usize,
-) -> io::Result<SearchOutcome> {
-    const SRCHFS_START: libc::c_ulong = 0x1;
-    const SRCHFS_MATCHDIRS: libc::c_ulong = 0x4;
-    const SRCHFS_MATCHFILES: libc::c_ulong = 0x8;
-    #[repr(C)]
-    struct FsSearchBlock {
-        returnattrs: *mut AttrList,
-        returnbuffer: *mut libc::c_void,
-        returnbuffersize: libc::size_t,
-        maxmatches: libc::c_ulong,
-        timelimit: libc::timeval,
-        searchparams1: *mut libc::c_void,
-        sizeofsearchparams1: libc::size_t,
-        searchparams2: *mut libc::c_void,
-        sizeofsearchparams2: libc::size_t,
-        searchattrs: AttrList,
-    }
-    #[repr(C)]
-    struct SearchState {
-        reserved: [u8; 556],
-    }
-    extern "C" {
-        fn searchfs(
-            path: *const libc::c_char,
-            searchblock: *mut FsSearchBlock,
-            nummatches: *mut libc::c_ulong,
-            scriptcode: u32,
-            options: libc::c_ulong,
-            state: *mut SearchState,
-        ) -> libc::c_int;
-    }
-
-    let c_path = cpath(mount_point)?;
-    let mut ret_attrs = AttrList::new(
-        ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID | ATTR_CMN_PARENTID,
-        0,
-        0,
-    );
-    let mut p1 = pack_search_ts(since_sec, since_nsec as i64);
-    let mut p2 = pack_search_ts(since_sec.saturating_add(86_400 * 365 * 50), 999_999_999);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut sb = FsSearchBlock {
-        returnattrs: &mut ret_attrs,
-        returnbuffer: buf.as_mut_ptr().cast(),
-        returnbuffersize: buf.len(),
-        maxmatches: (max_matches.min(2048) + 1) as libc::c_ulong,
-        timelimit: libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        },
-        searchparams1: p1.as_mut_ptr().cast(),
-        sizeofsearchparams1: p1.len(),
-        searchparams2: p2.as_mut_ptr().cast(),
-        sizeofsearchparams2: p2.len(),
-        searchattrs: AttrList::new(ATTR_CMN_CHGTIME, 0, 0),
-    };
-    let mut state = SearchState {
-        reserved: [0u8; 556],
-    };
-    let mut opts = SRCHFS_START | SRCHFS_MATCHFILES | SRCHFS_MATCHDIRS;
-    let mut hits = Vec::new();
-    loop {
-        let mut matches: libc::c_ulong = 0;
-        // SAFETY: all pointers in `sb`, `c_path`, `matches`, and `state` are valid
-        // for the duration of `searchfs(2)`.
-        let rc = unsafe { searchfs(c_path.as_ptr(), &mut sb, &mut matches, 0, opts, &mut state) };
-        let err = if rc == 0 {
-            0
-        } else {
-            io::Error::last_os_error().raw_os_error().unwrap_or(0)
-        };
-        opts &= !SRCHFS_START;
-        if rc != 0 && err != libc::EAGAIN {
-            return Err(io::Error::from_raw_os_error(err));
-        }
-        if parse_search_records(&buf, matches as usize, max_matches, &mut hits)? {
-            return Ok(SearchOutcome::Overflow);
-        }
-        if rc == 0 {
-            return Ok(SearchOutcome::Hits(hits));
-        }
-    }
-}
-
 /// Returns `(offset, len)` non-hole data extents of a sparse file via
 /// `lseek(SEEK_DATA / SEEK_HOLE)`.
 #[allow(unsafe_code)]
@@ -743,9 +630,10 @@ pub fn di2_attach(
                 return Err(io::Error::other(ns_err_text(err, m0, mutf, sel)));
             }
             mb(params, sel(b"setAutoMount:\0"), 0);
+            mb(params, sel(b"setOnDiskCache:\0"), 0);
             if target.starts_with("http://") || target.starts_with("https://") {
-                mb(params, sel(b"setOnDiskCache:\0"), 0);
                 mu64(params, sel(b"setBlockSize:\0"), 4096);
+                mu64(params, sel(b"setCommandSize:\0"), 4 * 1024 * 1024);
             }
             let ok = matt(
                 di2_cls,

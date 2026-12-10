@@ -28,11 +28,11 @@ use std::{
     thread::JoinHandle,
 };
 
-const WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WINDOWS: usize = 16;
-const PREFETCH_AHEAD: u64 = 6;
+const PREFETCH_AHEAD: u64 = 8;
 const MAX_VIEWS: usize = 16;
-const STREAM_CHUNK: usize = 2 * 1024 * 1024;
+const STREAM_CHUNK: usize = 4 * 1024 * 1024;
 
 struct WorkerIo {
     aux: Option<AuxStoreReader>,
@@ -338,7 +338,45 @@ enum DirectSlice {
     Two(Arc<Vec<u8>>, usize, Arc<Vec<u8>>, usize),
 }
 
+const INITIAL_PREFETCH_WINDOWS: usize = 4;
+
 impl SharedState {
+    fn seed_initial_prefetch(&self) {
+        let mut jobs: Vec<(ObjectId, u64, u64)> = Vec::with_capacity(INITIAL_PREFETCH_WINDOWS);
+        for ext in &self.backing.extents {
+            if jobs.len() >= INITIAL_PREFETCH_WINDOWS {
+                break;
+            }
+            let LazyFileSource::StoreRoot(root) = ext.source;
+            let start_win = ext.file_offset / WINDOW_BYTES;
+            let end_byte = ext
+                .file_offset
+                .saturating_add(ext.num_blocks * (BLK_SIZE as u64))
+                .min(ext.file_size);
+            let end_win = end_byte.div_ceil(WINDOW_BYTES);
+            for w in start_win..end_win {
+                let job = (root, ext.file_size, w);
+                if !jobs.contains(&job) {
+                    jobs.push(job);
+                    if jobs.len() >= INITIAL_PREFETCH_WINDOWS {
+                        break;
+                    }
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        if let Ok(mut pg) = self.reader.prefetch.0.lock() {
+            if !pg.stop {
+                for job in jobs {
+                    pg.queue.push_back(job);
+                }
+                self.reader.prefetch.1.notify_all();
+            }
+        }
+    }
+
     /// Zero-copy fast path when `[start..start+len]` lies entirely inside one
     /// file extent (not overlapping any metadata block) and spans one or two
     /// adjacent 4 MiB cache windows.
@@ -503,7 +541,7 @@ impl LazyHttpServer {
         let pf_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 6);
+            .clamp(2, 4);
         let mut pf_handles = Vec::with_capacity(pf_count);
         for idx in 0..pf_count {
             let st_pf = state.clone();
@@ -521,6 +559,7 @@ impl LazyHttpServer {
                 }
             }
         }
+        state.seed_initial_prefetch();
         let st = state.clone();
         let handle = match std::thread::Builder::new()
             .name("layerfs-apfs-http-acc".into())
@@ -567,14 +606,47 @@ impl LazyHttpServer {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
+        let mut pending: Vec<JoinHandle<()>> = Vec::new();
         if let Ok(mut workers) = self.state.workers.lock() {
             for h in workers.drain(..) {
-                let _ = h.join();
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    pending.push(h);
+                }
             }
         }
         if let Ok(mut guard) = self.prefetch_threads.lock() {
             for h in guard.drain(..) {
-                let _ = h.join();
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    pending.push(h);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let cell = Arc::new(Mutex::new(Some(pending)));
+            let cell_bg = Arc::clone(&cell);
+            let spawned = std::thread::Builder::new()
+                .name("layerfs-apfs-http-reap".into())
+                .spawn(move || {
+                    if let Ok(mut g) = cell_bg.lock() {
+                        if let Some(handles) = g.take() {
+                            for h in handles {
+                                let _ = h.join();
+                            }
+                        }
+                    }
+                });
+            if spawned.is_err() {
+                if let Ok(mut g) = cell.lock() {
+                    if let Some(handles) = g.take() {
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    }
+                }
             }
         }
     }

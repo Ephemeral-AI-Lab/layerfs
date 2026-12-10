@@ -411,3 +411,145 @@ fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
     drop(svc);
     f.cleanup();
 }
+
+/// R8 guard: On a `>= 256`-entry synthesized `MNT_ASYNC` mount (`volume_mod_stamp`
+/// pristine gate + deferred `ManifestDelta` patching active), verify:
+/// 1) An open-fd same-size `pwrite` *before* `close()` is detected by `Unmount`
+///    (`Dirty`) and accurately captured by `Commit` (never masked by cached
+///    volume timestamps).
+/// 2) A subsequent in-place edit AND a root-level file deletion on the same
+///    mount are both accurately committed across deferred `ManifestDelta` state.
+/// 3) A `> 64 MiB` (`65 MiB`) brand-new file commits via pipelined 4 MiB
+///    readahead + BLAKE3 streaming and reads back byte-for-byte identically on
+///    a fresh cold mount.
+#[test]
+fn r8_open_fd_pwrite_root_unlink_and_pipelined_large_commit() {
+    use std::os::unix::fs::FileExt;
+    let f = crate::fixture::Fixture::new("apfs-r8-guards");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc1 = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+    );
+    let (g_seed, p_seed) = mount_ws(&svc1, branch, 120);
+    fs::write(p_seed.join("root_keep.txt"), b"ORIG1234").unwrap();
+    fs::write(p_seed.join("root_del.txt"), b"delete-me\n").unwrap();
+    fs::create_dir_all(p_seed.join("src")).unwrap();
+    for i in 0..300 {
+        fs::write(
+            p_seed.join(format!("src/f{i:03}.txt")),
+            format!("payload-{i:03}-aaaa\n"),
+        )
+        .unwrap();
+    }
+    commit_ws(&svc1, g_seed.token.unwrap(), "seed-300");
+    unmount_ws(g_seed, true);
+    drop(svc1);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+
+    // Fresh cold synthesized mount (>= 256 entries, pristine stamp active).
+    let owner2 = Owner::start(
+        &f.host.directory.join("overlay2.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc2 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner2,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+    );
+    let (g2, p2) = mount_ws(&svc2, branch, 121);
+    let tok2 = g2.token.unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    // Open-fd same-size overwrite WITHOUT closing `open_fd` before dirty/commit!
+    let open_fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(p2.join("src/f042.txt"))
+        .unwrap();
+    open_fd
+        .write_all_at(b"payload-042-ZZZZ\n", 0)
+        .expect("same-size open-fd pwrite");
+
+    // Non-discard Unmount MUST refuse with `Reply::Dirty` (proving `volume_mod_stamp`
+    // observes open-fd writes on `MNT_ASYNC` volumes without missing mutations).
+    let dirty_try = svc2
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok2,
+            discard: false,
+        }))
+        .unwrap()
+        .reply;
+    assert!(
+        matches!(dirty_try, Reply::Dirty(_)),
+        "open-fd same-size pwrite must report Dirty, got {dirty_try:?}"
+    );
+
+    // Commit while `open_fd` is still open (records deferred `ManifestDelta`).
+    commit_ws(&svc2, tok2, "open-fd-pwrite");
+    drop(open_fd);
+
+    // Root-level unlink + second subdir edit + >64 MiB non-power-of-2 pipelined file.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    fs::remove_file(p2.join("root_del.txt")).unwrap();
+    fs::write(p2.join("src/f199.txt"), b"updated-199\n").unwrap();
+    let big_len = 65 * 1024 * 1024 + 37;
+    let mut big_data = vec![0u8; big_len];
+    for (idx, chunk) in big_data.chunks_mut(8).enumerate() {
+        let v = (idx as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+    let expected_hash = *blake3::hash(&big_data).as_bytes();
+    fs::write(p2.join("big65m.bin"), &big_data).unwrap();
+    commit_ws(&svc2, tok2, "unlink-and-65m");
+    // Exercise parallel Pass-1 `blake3::hazmat` `file_roots` deduplication hit.
+    fs::write(p2.join("big65m_dup.bin"), &big_data).unwrap();
+    commit_ws(&svc2, tok2, "dedup-65m-copy");
+    unmount_ws(g2, false);
+    drop(svc2);
+    owner2.stop().unwrap();
+
+    // Verify all committed mutations on a fresh cold mount.
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let owner3 = Owner::start(
+        &f.host.directory.join("overlay3.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc3 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner3,
+        f.host.directory.join("mounts3"),
+        apfs_cache,
+        apfs_work,
+    );
+    let (g3, p3) = mount_ws(&svc3, branch, 122);
+    assert!(!p3.join("root_del.txt").exists());
+    assert_eq!(
+        fs::read(p3.join("src/f042.txt")).unwrap(),
+        b"payload-042-ZZZZ\n"
+    );
+    assert_eq!(fs::read(p3.join("src/f199.txt")).unwrap(), b"updated-199\n");
+    for name in ["big65m.bin", "big65m_dup.bin"] {
+        let got_big = fs::read(p3.join(name)).unwrap();
+        assert_eq!(got_big.len(), big_len);
+        assert_eq!(*blake3::hash(&got_big).as_bytes(), expected_hash);
+    }
+    unmount_ws(g3, true);
+    drop(svc3);
+    owner3.stop().unwrap();
+    f.cleanup();
+}

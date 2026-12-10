@@ -64,133 +64,132 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 `/usr/bin/hdiutil` are present and neither `LAYERFS_MACOS_ROUTE=nfs` nor any
 `LAYERFS_NFS_*` helper override is configured:
 
-- **In-process DiskImages2 attach & in-process `mount(2)`/`MNT_UPDATE`
-  (`image.rs`, `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images
-  attach in-process via `DiskImages2.framework` (`DIAttachParams`,
-  `autoMount = NO`, `setOnDiskCache:NO` and `setBlockSize:4096` for loopback
-  HTTP targets, zero `hdiutil` subprocess)
+- **In-process DiskImages2 attach & `mount(2)`/`MNT_UPDATE` (`image.rs`,
+  `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images attach
+  in-process via `DiskImages2.framework` (`DIAttachParams`, `autoMount = NO`,
+  `setOnDiskCache:NO` on all targets, plus `setBlockSize:4096` and
+  `setCommandSize:4194304` for loopback HTTP targets; zero `hdiutil` subprocess)
   and resolve their synthesized `AppleAPFSVolume` BSD node through IOKit
   (`200 µs` initial polling, `~1–3 ms`), backed by macOS `diskimagesiod`
-  shared-memory direct I/O instead of legacy `CRawDiskImage`
-  (`diskimages-helper`). Each Workspace mounts in-process via
-  `libc::mount("apfs", ...)` (`mount_apfs_volume`, zero `/sbin/mount_apfs`
-  subprocess) at the selected mount point (default or explicit `--path`) with
-  `MNT_DONTBROWSE | MNT_NOATIME | MNT_IGNORE_OWNERSHIP | MNT_UNION` (when the
-  directory is verified empty, causing `fseventsd` to skip the volume with zero
-  `.fseventsd` pollution), immediately followed by an in-process `MNT_UPDATE`
-  call on freshly attached volumes to clear `MNT_UNION` and restore full
-  non-union APFS metadata speed (reused pooled/parked volumes keep `union` so
-  fast remounts never race `fseventsd`).
-- **16 KiB sparse-raw multi-volume pool, warm parked clean volumes & synthetic
-  APFSX (`pool.rs`, `synth.rs`, `synth_btree.rs`, `synth_template.rs`,
-  `lazy_http.rs`, `service.rs`):**
-  - **Warm parked clean volume cache (`pool.rs`):** When a local non-lazy
-    Workspace is cleanly unmounted (already verified live via `dirty()` inside
-    `Service::unmount`), the daemon may unmount the APFS volume
-    (`unmount(2)`) while keeping the block device attached in a bounded LRU
-    cache (up to 4 clean volumes, also promoting into `apfs-cache` via
-    `clonefile(2)` when needed) so the next mount of the same committed root
-    skips `DIAttachParams` and mounts in `~28–42 ms`. All three volume reuse
-    and caching channels (parked clean volumes, pooled empty-slice reuse, and
-    `<machine>/apfs-cache` promotion) require one O(1) volume-pristine gate:
-    `ATTR_VOL_INFO | ATTR_CMN_MODTIME` (~15 µs) must still equal the stamp
-    captured immediately after pristine mount setup, and no committed or
-    installed live mutation may have occurred on the volume. Any host-only
-    metadata write (xattrs, ACLs, BSD flags, root/dir metadata) advances the
-    APFS volume clock and disqualifies the volume from parking, pooling, or
-    cache promotion. `Service::close_bound()` and `ApfsPool::drop` eject every
-    pooled and parked disk; the `SIGTERM` self-pipe handler
-    (`register_term_cleanup`) ejects only idle unmounted parked volumes and
-    containers (`active == 0`), leaving live mounted pooled containers for
-    launcher cleanup consistently with non-pooled mounts.
+  shared-memory direct I/O instead of `CRawDiskImage` (`diskimages-helper`).
+  Each Workspace mounts in-process via `libc::mount("apfs", ...)`
+  (`mount_apfs_volume`, zero `/sbin/mount_apfs` subprocess) at the selected mount
+  point (default or explicit `--path`) with `MNT_DONTBROWSE | MNT_AUTOMOUNTED |
+  MNT_NOATIME | MNT_IGNORE_OWNERSHIP | MNT_ASYNC | MNT_UNION` (when the directory
+  is verified empty, causing `fseventsd` and Spotlight to skip the volume with
+  zero `.fseventsd` pollution) and — on freshly attached `General` volumes
+  (`!is_parked && pooled_lease.is_none() && !is_tiny16k`) — holds a 12 ms
+  `MNT_UNION` observation window before clearing `MNT_UNION` via in-process
+  `MNT_UPDATE` so cold directory tree lookups immediately run at full non-union
+  APFS speed; pooled empty slices, `Tiny16k` volumes, and warm parked volumes
+  keep `MNT_UNION` for zero-sleep readiness and fast `unmount(2)` teardown.
+- **16 KiB / 16 GiB sparse-raw templates, pre-staged Sandbox devices, warm
+  parked clean volumes & synthetic APFSX (`pool.rs`, `synth.rs`, `synth_btree.rs`,
+  `synth_template.rs`, `lazy_http.rs`, `service.rs`):**
+  - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
+    `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
+    already exists and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment`
+    pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
+    pool container) and `<sandbox>/apfs-pre/ws-0.raw` (`pre-tiny16k.meta`,
+    attached 16 KiB standalone workspace container) in parallel via
+    `di2_attach(..., true)` so `DiskImages2` claims `DiskArbitration` ownership up
+    front. Initial Workspace mounts atomically claim the matching slot
+    (`take_prestaged_16k` for `Empty`, `take_prestaged_tiny16k` for `Tiny16k`);
+    any unclaimed slots are ejected on `ApfsPool::drop`, `SIGTERM`
+    (`shutdown_idle`), and `layerfs-sandbox` `macos/mounts.rs::detach`.
+  - **Warm parked clean volume cache & `Arc<Manifest>` LRU (`pool.rs`,
+    `image.rs`):** `ApfsCache` caches up to 16 parsed `Arc<Manifest>` entries in
+    memory keyed by `(root_id, mtime)` so warm remounts and clean detach plans
+    clone `Arc<Manifest>` in O(1). When a local non-lazy Workspace is cleanly
+    unmounted, the daemon unmounts the APFS volume (`unmount(2)`) while keeping
+    the block device attached in a bounded 4-volume LRU (`ParkedVolume`, also
+    promoting into `apfs-cache/roots/` via `clonefile(2)` when needed) so
+    same-daemon remounts skip `DIAttachParams`. All reuse, parking, pooling,
+    promotion, and untouched `dirty_report` / `diff_summary` / `prepare_commit`
+    fast paths share one O(1) volume-pristine gate (`is_pristine_clean`):
+    `volume_mod_stamp` (`ATTR_VOL_INFO | ATTR_CMN_MODTIME`, `~15 µs`, coherent
+    in-kernel on `MNT_ASYNC` volumes) must equal the mount-time stamp with zero
+    prior committed or installed live mutations. `Service::close_bound()` and
+    `ApfsPool::drop` eject every pooled, parked, and unclaimed pre-staged disk;
+    the `SIGTERM` self-pipe handler (`register_term_cleanup`) ejects only idle
+    unmounted parked/pre-staged volumes and containers (`active == 0`), leaving
+    live mounted pooled containers for launcher cleanup consistently with
+    non-pooled mounts.
   - **Empty and tiny flat roots (`0..=16` root entries, total regular-file
     size `<= 1 MiB`, no subdirectories):** Empty roots (`0` entries) are served
-    from a 16 KiB-block sparse-raw container pool (`template-16k.raw` formatted
-    directly with `newfs_apfs -e -b 16384`, adding fresh APFS slices via
-    `newfs_apfs -A -e` synchronously in `acquire_empty` when no pre-created
-    slice is ready — even if another Workspace on that container is active —
-    while `release_empty` triggers background slice pre-provisioning only after
-    a non-clean retired slice when the container returns to `active == 0` with
-    no ready slices remaining and has not retired or reached the slice cap, and
-    containers rotate off-path after 12 retired slices or `> 64 MiB` physical
-    usage). Tiny flat non-empty roots (`1..=16` entries whose regular-file
-    lengths sum to `<= 1 MiB`, no subdirectories) check the warm parked volume
-    and `apfs-cache` caches first, and on cold mount clone `template-16k.raw`
-    into an independent `ws-<ns>.raw` (never pooled) so both clean remounts and
-    heavy write workloads (`seq_write_1g`, `cp_5000`) combine parked warm speed
-    with full 16 KiB sparse-raw write throughput.
+    from a 16 GiB / 16 KiB-block sparse-raw container pool (`template-16k.raw`
+    formatted with `newfs_apfs -e -b 16384`, adopting `pre-16k.meta` when
+    available, adding fresh APFS slices via `newfs_apfs -A -e` synchronously in
+    `acquire_empty` when no pre-created slice is ready, pre-provisioning after
+    retired slices once idle, and rotating off-path after 12 retired slices or
+    `> 64 MiB` physical usage). Tiny flat non-empty roots (`1..=16` entries whose
+    regular-file lengths sum to `<= 1 MiB`, no subdirectories) check the warm
+    parked volume and `apfs-cache` caches first, and on cold mount adopt
+    `pre-tiny16k.meta` (`ws-0.raw`) or clone `template-16k.raw` into an
+    independent `ws-<ns>.raw` (never pooled).
   - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in
     O(1) via `clonefile(2)` (LRU 16 roots).
-  - **Cold non-empty roots** load the cached sparse blocks of `template.raw`
-    (`SEEK_DATA`/`SEEK_HOLE`) and synthesize valid Fletcher-64-sealed
-    multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees directly from
-    `BaseView`, walking directory and inode waves in level-batched (and
-    multi-reader `AuxStoreReader` parallel) BFS order while mapping each
-    non-root inode deterministically to `st_ino = 16 + serial` and
-    `change_time = min(mtime, now - 2s)`, and
-    resolving regular-file sizes via batched `file_lengths()` without reading
-    file payloads during synthesis (handling NFD-invariant UTF-8 filenames,
-    hardlinks via `SIBLING_LINK`/`SIBLING_MAP`, symlinks, `chmod 000`, and warm
-    `.git/index` stat caches across remounts). Trees `<= 160 MiB`
-    (`LOCAL_SYNTH_MAX_BYTES`) materialize payloads into a local `ws-<ns>.raw`
-    image across 2–6 parallel independent SQLite `AuxStoreReader` workers
-    (`write_all_at` + batched `read_canonical_batch` + `RangeCursor`, with
-    SQLite pack reads using `length(body)` header metadata to avoid double
-    overflow reads), then promote into `<machine>/apfs-cache/roots/` on clean
-    unmount. Trees `> 160 MiB` (e.g. 1 GiB+ files/repos) attach with **zero
-    eager file materialization** via a multithreaded loopback HTTP/1.1
-    Keep-Alive Range server (`lazy_http.rs`, bounded 64 MiB 16×4 MiB
-    single-flight window cache with 6-window parallel lookahead across up to 6
-    independent `AuxStoreReader` prefetch workers and zero-copy one/two-window
-    vectored responses) paired with a local DiskImages2 CoW `.shadow` file
-    (never promoted as a standalone base image).
+  - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
+    `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
+    requires it) via `SEEK_DATA`/`SEEK_HOLE`, open a reusable pool of up to 4
+    read-only SQLite `AuxStoreReader` connections once (`open_aux_pool`), and
+    synthesize valid Fletcher-64-sealed multi-level `FSROOT`, `Volume OMAP`, and
+    `EXTENTREF` B-trees directly from `BaseView` (`st_ino = 16 + serial`,
+    `change_time = min(mtime, now - 2s)`, batched `file_lengths()` without
+    reading payloads during B-tree construction). Trees `<= 160 MiB`
+    (`LOCAL_SYNTH_MAX_BYTES`) clone `template-16g.raw` into `ws-<ns>.raw`, write
+    metadata blocks and multi-reader data extents (direct `whole_file_bytes` slice
+    copy or `RangeCursor`), and overlap in-process `di2_attach` with
+    `prepare_serials` + `kernel_mount`, promoting into
+    `<machine>/apfs-cache/roots/` on clean unmount. Trees `> 160 MiB` (e.g.
+    1 GiB+ files/repos) attach with **zero eager file materialization** via a
+    multithreaded loopback HTTP/1.1 Keep-Alive Range server (`lazy_http.rs`,
+    bounded 128 MiB `16 × 8 MiB` single-flight window cache with proactive
+    4-window `32 MiB` startup prefetch across up to 4 `AuxStoreReader` workers
+    and zero-copy one/two-window vectored responses) paired with a local
+    DiskImages2 CoW `.shadow` file (never promoted as a standalone base image).
   - Names outside the NFD-invariant UTF-8 / 62 GiB synthetic subset (such as
     NFD-decomposing precomposed Unicode or negative mtimes) fall back cleanly
     to pipelined batched POSIX extraction (`materialize.rs`).
-- **Parallel `openat(2)` + `getattrlistbulk(2)` streaming diff & direct Commit
-  (`scan.rs`, `plan.rs`, `commit.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**
-  Every `status`, `dirty`, clean-promotion, and `commit` inspection walks live
-  kernel vnodes via work-stealing `openat(2)` + `getattrlistbulk(2)`
+- **Parallel `openat(2)` / `getattrlistbulk(2)` diff & direct Commit
+  (`scan.rs`, `plan.rs`, `commit.rs`, `commit_large.rs`, `inspect.rs`,
+  `serving.rs`, `service.rs`):**
+  Untouched volumes short-circuit `status`, `dirty`, and `commit` in `~15 µs`
+  via `is_pristine_clean` (`volume_mod_stamp`). Modified volumes walk
+  directories via parallel work-stealing `openat(2)` + `getattrlistbulk(2)`
   (`scan_diff` / `scan_live`, up to 8 threads keeping open FDs bounded to tree
-  depth and reusing 64 KiB scratch buffers) rather than `volstat` or
-  `searchfs(2)`, ensuring same-size in-place writes on open file descriptors
-  and edits under restricted ancestor directories (`chmod 000` / `chmod 644`)
-  are always captured, and temporarily elevating restricted directories
-  (`orig | 0o500`) until all descendants finish (or abort on a worker or
-  top-level `readlink` error) before restoring original modes and `mtime`s
-  deepest-first. When zero manifest entries were removed (exact pigeonhole
-  proof), `scan_diff` allocates nothing for unchanged entries, `diff_live` and
-  `plan_direct_commit_fast` operate in `O(|changed|)`, and `ManifestDelta`
-  patches the live `Manifest` in place on commit without cloning unchanged
-  entries. User-created `/.fseventsd` trees are left intact and tracked as
-  normal entries.
-  Large-file `file_digest` recording (`construct_large_file`) enables kernel
-  read-ahead (`F_RDAHEAD`), overlaps Pass-1 reads with BLAKE3 hashing, and
-  feeds Pass-2 into `construct_stream` through an overlapped
-  `AsyncHashingReader` so concurrent modifications never pair a stale Pass-1
-  digest with new chunks while hiding F1 hashing latency; small/medium file
-  waves read in bounded parallel batches before feeding the single construction
-  producer thread in deterministic task order. `refresh_toggled_entries`
-  refreshes `ctime` only on entries toggled by that commit whose live
-  `(ino, mode, size, mtime)` still match the plan.
-  Commit runs directly through `BoundWorkspace::commit_direct` (single
-  construction producer thread, bounded `pipeline` queue, `Staging` cache,
-  `FileBacking` ordering spill, BLAKE3 whole-file reuse, fused publication,
-  3-way merge, validation, and install) without staging payloads through
+  depth and temporarily elevating restricted directories `orig | 0o500` before
+  restoring modes and `mtime`s deepest-first). When zero manifest entries were
+  removed, `scan_diff` allocates nothing for unchanged entries and
+  `ManifestDelta` records deferred delta updates on `ApfsState` (`pending_deltas`,
+  flushed into `Arc<Manifest>` on the next dirty/commit scan so single commits
+  avoid cloning cached manifests). User-created `/.fseventsd` trees are left
+  intact and tracked as normal entries. `commit_large.rs` enables `F_RDAHEAD`
+  and runs parallel multi-core Pass-1 BLAKE3 Merkle-subtree hashing (up to 8
+  `pread` workers over aligned 4 MiB subtrees via `blake3::hazmat`) for Guard-F1
+  `file_roots` deduplication followed on miss by pipelined Pass-2 streaming
+  construction (`construct_stream_pipelined`, `4 × 4 MiB` readahead ring) so
+  concurrent overwrites never pair a stale Pass-1 digest with new chunks. Small
+  updates (`<= 256`
+  items) run `update_filesystem` with in-memory ordering (`None`), while larger
+  updates spill to `FileBacking`. Commit runs directly through
+  `BoundWorkspace::commit_direct` without staging payloads through
   `overlay.sqlite`.
 - **Teardown & crash cleanup:** Normal unmount calls `unmount(2)` directly
   (reversibly returning `Busy` on `EBUSY` while keeping any `LazyHttpServer`
-  alive) followed either by returning a pooled slice / parking a verified-clean
-  volume or by `DKIOCEJECT` on `/dev/rdiskN` (falling back to `hdiutil detach`
-  only on transient raw-device errors) and clean shutdown/join of any
-  `LazyHttpServer` after disk ejection; forced unmount uses `MNT_FORCE` and
-  `DKIOCEJECT` / `hdiutil detach -force` (never parking or promoting).
-  Non-promoted detached workspace images (`.raw`, `.asif`, `.shadow`) are
-  queued to an RAII `FileReaper` joined on `ApfsCache::drop` after
-  `rmdir(mount_point)` completes synchronously. Mount-table checks use
-  non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim (`reclaim_work`) and
-  `layerfs-sandbox` crash cleanup match both `image-path` and `shadow-path` to
-  eject attached images before removing workspace folders.
+  alive), and either returns a pooled slice / parks a verified-clean volume or
+  ejects `/dev/rdiskN` via `DKIOCEJECT`
+  (falling back to `hdiutil detach` only on transient raw-device errors) before
+  stopping `LazyHttpServer` (handing any in-flight worker joins to a background
+  reaper after socket shutdown so `Unmount` replies without waiting on pack
+  reads); forced unmount uses `MNT_FORCE` and `DKIOCEJECT` / `hdiutil detach
+  -force` (never parking or promoting). Non-promoted detached workspace images
+  (`.raw`, `.asif`, `.shadow`) are queued to an RAII `FileReaper` joined on
+  `ApfsCache::drop` after `rmdir(mount_point)` completes synchronously.
+  Mount-table checks use non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim
+  (`reclaim_work`) and `layerfs-sandbox` crash cleanup eject any leftover
+  `apfs-pre/` and `apfs/` (`image-path` and `shadow-path`) devices before
+  removing folders.
 
 ## What it does
 

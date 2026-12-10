@@ -8,7 +8,7 @@ use super::{
     lazy_http::LazyHttpServer,
     manifest::{EntryKind, Manifest},
     materialize::reset_to_installed,
-    plan::{join_os_path, plan_direct_commit_fast, DirectPlan},
+    plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
     pool::{ParkedVolume, PooledLease},
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
@@ -27,14 +27,27 @@ use std::{
 };
 
 struct ApfsState {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
+    pending_deltas: Vec<ManifestDelta>,
     base_root: ObjectId,
     clean_commit_root: Option<ObjectId>,
     pristine_vol_stamp: Option<VolModStamp>,
 }
 
+impl ApfsState {
+    fn ensure_manifest(&mut self) -> &Manifest {
+        if !self.pending_deltas.is_empty() {
+            let man = Arc::make_mut(&mut self.manifest);
+            for delta in self.pending_deltas.drain(..) {
+                delta.apply_to(man);
+            }
+        }
+        &self.manifest
+    }
+}
+
 pub(crate) struct DetachPlan {
-    pub(crate) manifest: Option<Manifest>,
+    pub(crate) manifest: Option<Arc<Manifest>>,
     pub(crate) promote_root: Option<ObjectId>,
     pub(crate) park_root: Option<ObjectId>,
     pub(crate) clean_empty_pool: bool,
@@ -69,7 +82,7 @@ impl ApfsExport {
         pristine_empty_pool: bool,
         pristine_vol_stamp: Option<VolModStamp>,
         base_root: ObjectId,
-        manifest: Manifest,
+        manifest: Arc<Manifest>,
         promote_on_clean: Option<ObjectId>,
     ) -> Self {
         Self {
@@ -84,12 +97,20 @@ impl ApfsExport {
             pristine_empty_pool,
             state: Mutex::new(ApfsState {
                 manifest,
+                pending_deltas: Vec::new(),
                 base_root,
                 clean_commit_root: promote_on_clean,
                 pristine_vol_stamp,
             }),
             syncs: AtomicU64::new(0),
         }
+    }
+
+    fn is_pristine_clean(&self, state: &ApfsState) -> bool {
+        let Some(initial_stamp) = state.pristine_vol_stamp else {
+            return false;
+        };
+        volume_mod_stamp(&self.mount_point).ok() == Some(initial_stamp)
     }
 
     pub(crate) fn work(&self) -> MountWork {
@@ -113,13 +134,16 @@ impl ApfsExport {
     /// Scans `mount_point` against `Manifest` and prepares a direct-commit
     /// plan while holding no overlay write locks.
     pub(crate) fn prepare_commit(&self, workspace: &BoundWorkspace) -> Result<DirectPlan, String> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let plan = plan_direct_commit_fast(&self.mount_point, &state.manifest, workspace)?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        Ok(plan)
+        if self.is_pristine_clean(&state) {
+            return Ok(DirectPlan::Unchanged);
+        }
+        let man = state.ensure_manifest();
+        plan_direct_commit_fast(&self.mount_point, man, workspace)
     }
 
     /// Runs a prepared direct-from-APFSX Commit without staging payloads into
@@ -173,17 +197,26 @@ impl ApfsExport {
                         res.history
                     {
                         if let Ok(mut state) = self.state.lock() {
-                            if let Some(delta) = manifest_delta {
-                                delta.apply_to(&mut state.manifest);
+                            if !temp_dirs.is_empty() || !toggled_files.is_empty() {
+                                if let Some(delta) = manifest_delta {
+                                    state.pending_deltas.push(delta);
+                                } else if let Some(full) = next_full {
+                                    state.pending_deltas.clear();
+                                    state.manifest = Arc::new(full);
+                                }
+                                let _ = state.ensure_manifest();
+                                refresh_toggled_entries(
+                                    &self.mount_point,
+                                    &temp_dirs,
+                                    &toggled_files,
+                                    Arc::make_mut(&mut state.manifest),
+                                );
+                            } else if let Some(delta) = manifest_delta {
+                                state.pending_deltas.push(delta);
                             } else if let Some(full) = next_full {
-                                state.manifest = full;
+                                state.pending_deltas.clear();
+                                state.manifest = Arc::new(full);
                             }
-                            refresh_toggled_entries(
-                                &self.mount_point,
-                                &temp_dirs,
-                                &toggled_files,
-                                &mut state.manifest,
-                            );
                             state.base_root = record.root;
                             // Any committed live mutation may leave host-only APFS
                             // state (xattrs, ACLs, BSD flags) on root/dirs/files;
@@ -200,12 +233,16 @@ impl ApfsExport {
 
     /// Computes live APFSX uncommitted diffs without touching `overlay.sqlite`.
     pub(crate) fn diff_summary(&self) -> Result<ApfsDiffSummary, String> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        diff_live(&self.mount_point, &state.manifest)
+        if self.is_pristine_clean(&state) {
+            return Ok(ApfsDiffSummary::empty());
+        }
+        let man = state.ensure_manifest();
+        diff_live(&self.mount_point, man)
     }
 
     /// Builds a `DirtyReport` directly from APFSX state without overlay staging.
@@ -214,12 +251,22 @@ impl ApfsExport {
         token: WorkspaceToken,
         overlay: OverlayDirtyContext<'_>,
     ) -> Result<Option<DirtyReport>, String> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
-        build_dirty_report(token, &self.mount_point, &state.manifest, overlay)
+        if !overlay.has_capture_or_consolidating
+            && !overlay.moved
+            && overlay.pending.is_none()
+            && overlay.dirty_inodes == 0
+            && overlay.dirty_entries == 0
+            && self.is_pristine_clean(&state)
+        {
+            return Ok(None);
+        }
+        let man = state.ensure_manifest();
+        build_dirty_report(token, &self.mount_point, man, overlay)
     }
 
     pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
@@ -244,7 +291,8 @@ impl ApfsExport {
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
+        let manifest = Arc::new(reset_to_installed(&base, op.ports(), &self.mount_point)?);
+        state.pending_deltas.clear();
         state.manifest = manifest;
         state.base_root = installed;
         state.clean_commit_root = None;
@@ -272,13 +320,7 @@ impl ApfsExport {
         let Ok(state) = self.state.lock() else {
             return empty();
         };
-        if self.lazy_server.is_some() {
-            return empty();
-        }
-        let Some(initial_stamp) = state.pristine_vol_stamp else {
-            return empty();
-        };
-        if volume_mod_stamp(&self.mount_point).ok() != Some(initial_stamp) {
+        if self.lazy_server.is_some() || !self.is_pristine_clean(&state) {
             return empty();
         }
         if self.pooled.is_some() {

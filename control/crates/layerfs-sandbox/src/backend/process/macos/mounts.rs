@@ -44,6 +44,7 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
     if !under(directory)?.is_empty() {
         return Err(io::Error::other("a mount under the local Sandbox remains"));
     }
+    eject_prestaged_meta(directory);
     super::mount_table::eject_images_under(directory);
     if let Some(home) = linked_home(directory) {
         if let Ok(entries) = std::fs::read_dir(&home) {
@@ -105,4 +106,22 @@ fn linked_home(directory: &Path) -> Option<PathBuf> {
     std::fs::read_link(directory.join("workspaces"))
         .ok()
         .filter(|home| home.is_absolute())
+}
+
+fn eject_prestaged_meta(directory: &Path) {
+    let pre_dir = directory.join("apfs-pre");
+    let Ok(entries) = std::fs::read_dir(&pre_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("meta") {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Some(whole) = text.split_whitespace().next() {
+                    let _ = layerfs_os::process::eject_disk(whole);
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

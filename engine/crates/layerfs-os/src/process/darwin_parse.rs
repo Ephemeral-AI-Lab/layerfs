@@ -9,7 +9,6 @@ pub(super) const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
 pub(super) const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
 pub(super) const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
 pub(super) const ATTR_CMN_FILEID: u32 = 0x0200_0000;
-pub(super) const ATTR_CMN_PARENTID: u32 = 0x0400_0000;
 pub(super) const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 pub(super) const ATTR_VOL_INFO: u32 = 0x8000_0000;
 pub(super) const ATTR_VOL_FILECOUNT: u32 = 0x0000_0400;
@@ -45,6 +44,22 @@ pub(super) struct ApfsMountArgs {
     pub tail_pad: [u32; 4],
 }
 
+impl ApfsMountArgs {
+    pub(super) fn new(fspec: *const libc::c_char, flags: libc::c_int, mount_mode: u16) -> Self {
+        Self {
+            fspec,
+            apfs_flags: u64::from(flags as u32),
+            mount_mode,
+            pad1: 0,
+            unk_flags: 0,
+            middle: [0; 0x12c],
+            uid: 99,
+            gid: 99,
+            tail_pad: [0; 4],
+        }
+    }
+}
+
 impl AttrList {
     pub(super) const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
         Self {
@@ -72,15 +87,7 @@ pub(super) fn parse_boottime(raw: &[u8]) -> io::Result<u128> {
     Ok(sec * 1_000_000 + u128::try_from(usec).map_err(|_| bad())?)
 }
 
-pub(super) fn pack_search_ts(sec: i64, nsec: i64) -> [u8; 20] {
-    let mut p = [0u8; 20];
-    p[0..4].copy_from_slice(&20u32.to_ne_bytes());
-    p[4..12].copy_from_slice(&sec.to_ne_bytes());
-    p[12..20].copy_from_slice(&nsec.to_ne_bytes());
-    p
-}
-
-/// Entry kind reported by `getattrlistbulk(2)` and `searchfs(2)`.
+/// Entry kind reported by `getattrlistbulk(2)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BulkEntryKind {
     /// Regular file (`VREG`).
@@ -150,28 +157,6 @@ pub struct VolModStamp {
     pub file_count: u32,
     /// Total directory count on the volume.
     pub dir_count: u32,
-}
-
-/// One catalog hit returned by [`super::search_changed_since`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SearchHit {
-    /// Entry filename bytes.
-    pub name: Vec<u8>,
-    /// Entry kind (`VREG`, `VDIR`, `VLNK`, or `Other`).
-    pub kind: BulkEntryKind,
-    /// Volume-local inode number.
-    pub ino: u64,
-    /// Parent directory inode number.
-    pub parent_ino: u64,
-}
-
-/// Result of [`super::search_changed_since`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SearchOutcome {
-    /// Complete set of catalog hits within the requested limit.
-    Hits(Vec<SearchHit>),
-    /// More than `max_matches` entries matched; fall back to full scan.
-    Overflow,
 }
 
 pub(super) fn invalid(what: &'static str) -> io::Error {
@@ -381,33 +366,6 @@ pub(super) fn parse_vol_stamp(buf: &[u8]) -> io::Result<VolModStamp> {
     })
 }
 
-pub(super) fn parse_search_records(
-    buf: &[u8],
-    count: usize,
-    max_matches: usize,
-    hits: &mut Vec<SearchHit>,
-) -> io::Result<bool> {
-    let mut pos = 0usize;
-    for _ in 0..count {
-        let rec_len = read_u32_ne(buf, pos)? as usize;
-        if rec_len < 32 || pos + rec_len > buf.len() {
-            return Err(invalid("searchfs record length"));
-        }
-        let rec = &buf[pos..pos + rec_len];
-        pos += rec_len;
-        hits.push(SearchHit {
-            name: read_attr_name_ref(rec, 4)?.to_vec(),
-            kind: obj_kind(read_u32_ne(rec, 12)?),
-            ino: read_u64_ne(rec, 16)?,
-            parent_ino: read_u64_ne(rec, 24)?,
-        });
-        if hits.len() > max_matches {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Reads every entry of `dir` along with its `stat` attributes in batched
 /// `getattrlistbulk(2)` calls, avoiding per-entry `lstat(2)` syscalls.
 pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
@@ -511,5 +469,18 @@ pub fn unregister_term_cleanup(id: u64) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(k, _)| *k != id);
+    }
+}
+
+pub(super) fn raw_disk_path(dev_node: &str) -> io::Result<String> {
+    if let Some(rest) = dev_node.strip_prefix("/dev/disk") {
+        Ok(format!("/dev/rdisk{rest}"))
+    } else if dev_node.starts_with("/dev/rdisk") {
+        Ok(dev_node.to_owned())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unexpected disk device path: {dev_node}"),
+        ))
     }
 }

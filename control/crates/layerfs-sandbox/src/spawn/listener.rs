@@ -13,8 +13,8 @@ use std::{
 
 /// The daemon's startup line; the address follows it.
 pub(crate) const MARKER: &[u8] = b"LAYERFS_DAEMON_LISTEN ";
-/// Pause between two reads of a starting daemon's output.
-const PAUSE: Duration = Duration::from_millis(10);
+/// Maximum pause between two reads of a starting daemon's output.
+const MAX_PAUSE: Duration = Duration::from_millis(10);
 
 /// Waits until `log` names the daemon's loopback address, the daemon is no
 /// longer alive (as `alive` reports), or `wait` ends.
@@ -28,6 +28,7 @@ pub(crate) fn await_listener(
     let mut offset = 0u64;
     let mut line = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut pause = Duration::from_micros(250);
     loop {
         file.seek(SeekFrom::Start(offset))?;
         loop {
@@ -63,6 +64,7 @@ pub(crate) fn await_listener(
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
-        std::thread::sleep(PAUSE);
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(MAX_PAUSE);
     }
 }

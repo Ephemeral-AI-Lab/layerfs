@@ -1,7 +1,7 @@
 //! Parsed blank APFSX template (`template.raw`) and synthesized virtual/local
 //! image backing types shared by `synth.rs` and `lazy_http.rs`.
 use super::{manifest::Manifest, synth_btree::BLK_SIZE};
-use crate::store::BoundWorkspace;
+use crate::store::{AuxStoreReader, BoundWorkspace};
 use layerfs_content::{
     file::{
         mapping::{PageCache, RangeCursor},
@@ -22,6 +22,20 @@ pub(super) const DATA_START_CHUNK: u64 = 16;
 /// Maximum total payload bytes written into a local `synth.raw` during cold mount;
 /// larger trees use zero-materialization lazy HTTP + `.shadow`.
 pub(crate) const LOCAL_SYNTH_MAX_BYTES: u64 = 160 * 1024 * 1024;
+
+/// Opens a reusable slice of independent read-only Store connections once per
+/// cold synthesis so BFS directory waves and parallel extent writes share
+/// warm SQLite connections, memory mappings, and pack caches.
+pub(crate) fn open_aux_pool(workspace: &BoundWorkspace, max_readers: usize) -> Vec<AuxStoreReader> {
+    let mut pool = Vec::with_capacity(max_readers);
+    for _ in 0..max_readers {
+        match workspace.open_aux_reader() {
+            Ok(Some(r)) => pool.push(r),
+            _ => break,
+        }
+    }
+    pool
+}
 
 /// Parsed non-zero blocks and layout parameters of Apple's blank 64 GiB `template.raw`.
 #[derive(Clone)]
@@ -279,23 +293,12 @@ impl SynthesizedImage {
         self.total_data_bytes <= LOCAL_SYNTH_MAX_BYTES
     }
 
-    /// Clones `template_path` to `dst_raw` and writes every synthesized metadata
-    /// block plus all file data extents into `dst_raw` (parallelizing payload
-    /// reads and `pwrite`s across independent read-only Store connections when
-    /// available on local SQLite Stores).
-    pub(crate) fn write_local_raw(
-        &self,
-        template_path: &Path,
-        dst_raw: &Path,
-        workspace: &BoundWorkspace,
-        objects: &dyn AuthenticatedObjects,
-    ) -> Result<(), String> {
-        if let Some(parent) = dst_raw.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir apfs work: {e}"))?;
-        }
-        let _ = fs::remove_file(dst_raw);
-        layerfs_os::process::clonefile(template_path, dst_raw)
-            .map_err(|e| format!("clonefile template for synth: {e}"))?;
+    fn write_meta_except_block0(&self, dst_raw: &Path) -> Result<(File, [u8; BLK_SIZE]), String> {
+        let blk0 = *self
+            .backing
+            .meta_blocks
+            .get(&0)
+            .ok_or_else(|| "synthesized image missing NXSB block 0".to_owned())?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -316,6 +319,9 @@ impl SynthesizedImage {
         };
         let mut prev_blk = 0u64;
         for (&blk, data) in &self.backing.meta_blocks {
+            if blk == 0 {
+                continue;
+            }
             if run_start.is_some() && blk == prev_blk + 1 && run_buf.len() < 1024 * 1024 {
                 run_buf.extend_from_slice(data);
             } else {
@@ -326,27 +332,34 @@ impl SynthesizedImage {
             prev_blk = blk;
         }
         flush_run(run_start, &mut run_buf)?;
+        Ok((file, blk0))
+    }
 
+    /// Writes all file data extents (`>= DATA_START_CHUNK`, disjoint from metadata)
+    /// into `file`, parallelizing across pre-opened `aux_pool` Store readers.
+    fn write_data_extents(
+        &self,
+        file: &File,
+        aux_pool: &[AuxStoreReader],
+        objects: &dyn AuthenticatedObjects,
+    ) -> Result<(), String> {
         let extents = &self.backing.extents;
         if extents.is_empty() {
             return Ok(());
         }
         let want_workers = if extents.len() >= 16 || self.total_data_bytes >= 512 * 1024 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .clamp(2, 6)
-                .min(extents.len())
+            aux_pool.len().min(extents.len())
         } else {
             1
         };
-        let supports_aux = want_workers > 1 && matches!(workspace.open_aux_reader(), Ok(Some(_)));
-        if !supports_aux {
-            return write_extent_slice(&file, extents, objects);
+        if want_workers <= 1 {
+            let reader: &dyn AuthenticatedObjects = match aux_pool.first() {
+                Some(aux) => aux,
+                None => objects,
+            };
+            return write_extent_slice(file, extents, reader);
         }
 
-        // Partition extents evenly by total byte volume so large files don't
-        // bunch onto one worker; each worker opens its own local SQLite reader.
         let total_blocks: u64 = extents.iter().map(|e| e.num_blocks).sum();
         let target_per_worker = total_blocks.div_ceil(want_workers as u64).max(1);
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(want_workers);
@@ -369,27 +382,14 @@ impl SynthesizedImage {
             start_idx = end_idx;
         }
 
-        let file_ref = &file;
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(ranges.len());
             for (idx, (s, e)) in ranges.into_iter().enumerate() {
                 let slice = &extents[s..e];
+                let reader = &aux_pool[idx];
                 let h = std::thread::Builder::new()
                     .name(format!("layerfs-synth-write-{idx}"))
-                    .spawn_scoped(scope, move || -> Result<(), String> {
-                        let aux = workspace
-                            .open_aux_reader()
-                            .map_err(|err| format!("open aux synth reader: {err}"))?;
-                        match aux {
-                            Some(reader) => write_extent_slice(file_ref, slice, &reader),
-                            None => {
-                                let op = workspace
-                                    .operation()
-                                    .map_err(|err| format!("open synth operation: {err}"))?;
-                                write_extent_slice(file_ref, slice, op.ports())
-                            }
-                        }
-                    })
+                    .spawn_scoped(scope, move || write_extent_slice(file, slice, reader))
                     .map_err(|err| format!("spawn synth writer: {err}"))?;
                 handles.push(h);
             }
@@ -410,6 +410,27 @@ impl SynthesizedImage {
                 None => Ok(()),
             }
         })
+    }
+
+    /// Clones `template_path` to `dst_raw` and writes every synthesized metadata
+    /// block plus all file data extents into `dst_raw` across `aux_pool`.
+    pub(crate) fn write_local_raw(
+        &self,
+        template_path: &Path,
+        dst_raw: &Path,
+        aux_pool: &[AuxStoreReader],
+        objects: &dyn AuthenticatedObjects,
+    ) -> Result<(), String> {
+        if let Some(parent) = dst_raw.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir apfs work: {e}"))?;
+        }
+        let _ = fs::remove_file(dst_raw);
+        layerfs_os::process::clonefile(template_path, dst_raw)
+            .map_err(|e| format!("clonefile template for synth: {e}"))?;
+        let (file, blk0) = self.write_meta_except_block0(dst_raw)?;
+        file.write_all_at(&blk0, 0)
+            .map_err(|e| format!("write synth blk0: {e}"))?;
+        self.write_data_extents(&file, aux_pool, objects)
     }
 }
 
@@ -489,8 +510,14 @@ fn write_extent_slice(
             let LazyFileSource::StoreRoot(root) = &ext.source;
             let idx = wave_seen[root];
             let view = views[idx].as_ref().expect("prefetched view");
-            let range = ext.file_offset..ext.file_offset + valid_len as u64;
-            if let Ok(Some(state)) = view.file_state() {
+            if let Ok(Some(whole)) = view.whole_file_bytes() {
+                let s = usize::try_from(ext.file_offset)
+                    .unwrap_or(whole.len())
+                    .min(whole.len());
+                let e = s.saturating_add(valid_len).min(whole.len());
+                data_buf.extend_from_slice(&whole[s..e]);
+            } else if let Ok(Some(state)) = view.file_state() {
+                let range = ext.file_offset..ext.file_offset + valid_len as u64;
                 Timing::disabled("apfs.synth.read", |scope| {
                     let mut cursor = RangeCursor::new(objects, state, &mut pages, scope)?;
                     cursor.read_ahead_to(ext.file_size);
@@ -500,6 +527,7 @@ fn write_extent_slice(
                 .0
                 .map_err(|err| format!("read synth chunked range: {err}"))?;
             } else {
+                let range = ext.file_offset..ext.file_offset + valid_len as u64;
                 Timing::disabled("apfs.synth.read", |scope| {
                     view.read_range(objects, range, &mut data_buf, scope)
                 })

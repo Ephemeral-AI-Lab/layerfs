@@ -4,43 +4,48 @@
 //! eliminating contention on a Workspace's single `ReadSession` mutex during
 //! parallel read-only work (such as APFSX root synthesis and lazy HTTP backing).
 
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
 use crate::store::PortError;
 use crate::workspace::bind::reader::StoreReader;
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use layerfs_storage::{ReadCache, StorageResult};
 
-struct Inner {
-    reader: StoreReader,
-    cache: ReadCache,
+thread_local! {
+    static AUX_READ_CACHE: RefCell<Option<ReadCache>> = const { RefCell::new(None) };
 }
 
-/// Independent read-only Store reader with its own storage caches.
+/// Independent read-only Store reader (`Send + Sync`) backed by thread-local
+/// `ReadCache` decompression workspaces.
 pub struct AuxStoreReader {
-    inner: Mutex<Inner>,
+    reader: Mutex<StoreReader>,
 }
 
 impl AuxStoreReader {
     pub(crate) fn new(reader: StoreReader) -> StorageResult<Self> {
         Ok(Self {
-            inner: Mutex::new(Inner {
-                reader,
-                cache: ReadCache::new()?,
-            }),
+            reader: Mutex::new(reader),
         })
     }
 
     fn read_objects(&self, ids: &[ObjectId], budget: usize) -> ContentResult<Vec<Vec<u8>>> {
-        let mut inner = self
-            .inner
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| PortError::Poisoned.object_demand())?;
-        let Inner { reader, cache } = &mut *inner;
-        reader
-            .storage
-            .read_with(cache, ids, budget)
-            .map_err(|err| PortError::Storage(err).object_demand())
+        AUX_READ_CACHE.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let cache = match borrow.as_mut() {
+                Some(c) => c,
+                None => borrow.insert(
+                    ReadCache::new().map_err(|err| PortError::Storage(err).object_demand())?,
+                ),
+            };
+            reader
+                .storage
+                .read_with(cache, ids, budget)
+                .map_err(|err| PortError::Storage(err).object_demand())
+        })
     }
 }
 
@@ -54,12 +59,11 @@ impl AuthenticatedObjects for AuxStoreReader {
     }
 
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
-        let inner = self
-            .inner
+        let reader = self
+            .reader
             .lock()
             .map_err(|_| PortError::Poisoned.object_demand())?;
-        inner
-            .reader
+        reader
             .storage
             .canonical_lengths(ids)
             .map_err(|err| PortError::Storage(err).object_demand())

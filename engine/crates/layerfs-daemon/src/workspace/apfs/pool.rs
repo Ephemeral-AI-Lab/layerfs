@@ -12,13 +12,14 @@ use super::{
 use layerfs_content::ObjectId;
 use std::{
     collections::VecDeque,
-    fs,
+    fmt, fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, Weak,
+        mpsc, Arc, Mutex, Weak,
     },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -37,7 +38,6 @@ pub(crate) struct PooledLease {
     pub(crate) dev_node: String,
     pub(crate) vol_dev: String,
     pub(crate) image_path: PathBuf,
-    pub(crate) reused: bool,
 }
 
 /// One cleanly unmounted local APFSX volume kept attached in the daemon for
@@ -47,7 +47,7 @@ pub(crate) struct ParkedVolume {
     pub(crate) dev_node: String,
     pub(crate) vol_dev: String,
     pub(crate) image_path: PathBuf,
-    pub(crate) manifest: Manifest,
+    pub(crate) manifest: Arc<Manifest>,
 }
 
 struct EmptyContainer {
@@ -55,7 +55,7 @@ struct EmptyContainer {
     whole_dev: String,
     container_dev: String,
     image_path: PathBuf,
-    ready_vols: Vec<(String, bool)>,
+    ready_vols: Vec<String>,
     next_slice: u32,
     active: usize,
     retired_slices: usize,
@@ -68,6 +68,7 @@ struct PoolInner {
     parked: Mutex<VecDeque<ParkedVolume>>,
     closed: AtomicBool,
     helper_wait: Duration,
+    pre_dir: Option<PathBuf>,
 }
 
 impl PoolInner {
@@ -88,6 +89,9 @@ impl PoolInner {
         for p in parked {
             eject_best_effort(&p.dev_node);
             let _ = fs::remove_file(&p.image_path);
+        }
+        if let Some(ref pre_dir) = self.pre_dir {
+            reclaim_unclaimed_prestaged(pre_dir, false);
         }
     }
 
@@ -125,6 +129,9 @@ impl PoolInner {
                 let _ = fs::remove_file(&p.image_path);
             }
         }
+        if let Some(ref pre_dir) = self.pre_dir {
+            reclaim_unclaimed_prestaged(pre_dir, true);
+        }
     }
 }
 
@@ -140,16 +147,25 @@ impl std::fmt::Debug for ApfsPool {
 }
 
 impl ApfsPool {
-    pub(crate) fn new(helper_wait: Duration) -> Self {
-        Self {
+    pub(crate) fn new(helper_wait: Duration, pre_dir: Option<PathBuf>) -> Self {
+        let pool = Self {
             inner: Arc::new(PoolInner {
                 containers: Mutex::new(Vec::new()),
                 parked: Mutex::new(VecDeque::new()),
                 closed: AtomicBool::new(false),
                 helper_wait,
+                pre_dir,
             }),
             term_hook: Mutex::new(None),
+        };
+        if pool.inner.pre_dir.as_ref().is_some_and(|d| d.is_dir()) {
+            pool.ensure_term_hook();
         }
+        pool
+    }
+
+    pub(crate) fn pre_dir(&self) -> Option<&Path> {
+        self.inner.pre_dir.as_deref()
     }
 
     fn ensure_term_hook(&self) {
@@ -251,14 +267,13 @@ impl ApfsPool {
                 if c.retiring {
                     continue;
                 }
-                if let Some((vol_dev, reused)) = c.ready_vols.pop() {
+                if let Some(vol_dev) = c.ready_vols.pop() {
                     c.active += 1;
                     chosen = Action::Ready(PooledLease {
                         container_id: c.id,
                         dev_node: c.whole_dev.clone(),
                         vol_dev,
                         image_path: c.image_path.clone(),
-                        reused,
                     });
                     break;
                 }
@@ -295,7 +310,6 @@ impl ApfsPool {
                             dev_node: whole_dev,
                             vol_dev,
                             image_path,
-                            reused: false,
                         });
                     }
                     Err(_) => {
@@ -316,10 +330,15 @@ impl ApfsPool {
         //    (slice 1 only). Later mounts use `Action::CreateSlice` synchronously on
         //    the mount path when no pre-provisioned slice is ready, while `release_empty`
         //    triggers background slice pre-provisioning after retired slices once idle.
-        let tpl_img = cache.ensure_16k_raw_template()?;
         let id = NEXT_CONTAINER_ID.fetch_add(1, Ordering::Relaxed);
         let pool_img = cache.pool_image_path(id, "raw");
-        let (whole_dev, vol_dev) = cache.attach_local(&tpl_img, &pool_img)?;
+        let (whole_dev, vol_dev) = match cache.take_prestaged_16k(&pool_img) {
+            Some(pair) => pair,
+            None => {
+                let tpl_img = cache.ensure_16k_raw_template()?;
+                cache.attach_local(&tpl_img, &pool_img)?
+            }
+        };
         let Some(container_dev) = container_dev_from_vol(&vol_dev) else {
             let _ = cache.eject_device(&whole_dev, true);
             let _ = fs::remove_file(&pool_img);
@@ -330,7 +349,6 @@ impl ApfsPool {
             dev_node: whole_dev.clone(),
             vol_dev,
             image_path: pool_img.clone(),
-            reused: false,
         };
         {
             let mut containers = self
@@ -372,7 +390,7 @@ impl ApfsPool {
                 c.active = c.active.saturating_sub(1);
                 let closed = self.inner.closed.load(Ordering::Acquire);
                 if clean_empty && !c.retiring && !closed {
-                    c.ready_vols.push((lease.vol_dev, true));
+                    c.ready_vols.push(lease.vol_dev);
                 } else {
                     c.retired_slices += 1;
                     let phys_bytes = fs::metadata(&c.image_path)
@@ -452,7 +470,7 @@ impl ApfsPool {
                             to_eject = Some((removed.whole_dev, removed.image_path));
                         } else {
                             match created {
-                                Ok(vol) if !c.retiring => c.ready_vols.push((vol, false)),
+                                Ok(vol) if !c.retiring => c.ready_vols.push(vol),
                                 _ => {
                                     if c.retiring && c.active == 0 {
                                         let removed = containers.remove(pos);
@@ -535,5 +553,104 @@ fn eject_idle_only(dev_node: &str) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+
+fn reclaim_unclaimed_prestaged(pre_dir: &Path, idle_only: bool) {
+    let pid = std::process::id();
+    for (meta_name, raw_name) in [
+        ("pre-16k.meta", "pool-1.raw"),
+        ("pre-tiny16k.meta", "ws-0.raw"),
+    ] {
+        let src_meta = pre_dir.join(meta_name);
+        let claimed = pre_dir.join(format!("reclaim-{pid}-{meta_name}"));
+        if fs::rename(&src_meta, &claimed).is_err() {
+            continue;
+        }
+        let whole = fs::read_to_string(&claimed)
+            .ok()
+            .and_then(|s| s.split_whitespace().next().map(str::to_owned));
+        let _ = fs::remove_file(&claimed);
+        if let Some(dev) = whole {
+            let ejected = if idle_only {
+                eject_idle_only(&dev)
+            } else {
+                eject_best_effort(&dev);
+                true
+            };
+            if ejected {
+                let _ = fs::remove_file(pre_dir.join(raw_name));
+            }
+        }
+    }
+}
+
+struct ReaperInner {
+    tx: Option<mpsc::Sender<PathBuf>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct FileReaper {
+    inner: Mutex<ReaperInner>,
+}
+
+impl FileReaper {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(ReaperInner {
+                tx: None,
+                handle: None,
+            }),
+        }
+    }
+
+    pub(crate) fn unlink(&self, path: PathBuf) {
+        let Ok(mut guard) = self.inner.lock() else {
+            let _ = fs::remove_file(&path);
+            return;
+        };
+        if guard.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            match std::thread::Builder::new()
+                .name("layerfs-apfs-reaper".into())
+                .spawn(move || {
+                    while let Ok(p) = rx.recv() {
+                        let _ = fs::remove_file(&p);
+                    }
+                }) {
+                Ok(handle) => {
+                    guard.tx = Some(tx);
+                    guard.handle = Some(handle);
+                }
+                Err(_) => {
+                    drop(guard);
+                    let _ = fs::remove_file(&path);
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &guard.tx {
+            if tx.send(path.clone()).is_err() {
+                drop(guard);
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+impl Drop for FileReaper {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.tx.take();
+            if let Some(handle) = guard.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl fmt::Debug for FileReaper {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileReaper")
     }
 }

@@ -1,10 +1,15 @@
 //! Case-Sensitive APFS (`APFSX`, DiskImages2) base image cache and in-process
 //! attach / `union -> update` mount / unmount / eject lifecycle for macOS.
-use super::{manifest::Manifest, pool::ApfsPool, synth_template::ApfsTemplate};
+use super::{
+    manifest::Manifest,
+    pool::{ApfsPool, FileReaper},
+    synth_template::ApfsTemplate,
+};
 use layerfs_content::ObjectId;
 use nix::fcntl::{Flock, FlockArg};
 use nix::libc;
 use std::{
+    collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -12,9 +17,8 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        Arc, Mutex,
     },
-    thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -22,8 +26,10 @@ const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 const MOUNT_APFS: &str = "/sbin/mount_apfs";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const ROUTE_ENV: &str = "LAYERFS_MACOS_ROUTE";
-/// Sparse virtual capacity of each APFSX image (~4 MiB physical when empty).
+/// Sparse virtual capacity of 64 GiB lazy APFSX images (~4 MiB physical when empty).
 const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
+const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
 const EBUSY_EXIT: i32 = 16;
 
@@ -42,77 +48,8 @@ struct CmdOut {
     text: String,
 }
 
-struct ReaperInner {
-    tx: Option<mpsc::Sender<PathBuf>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-struct FileReaper {
-    inner: Mutex<ReaperInner>,
-}
-
-impl FileReaper {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(ReaperInner {
-                tx: None,
-                handle: None,
-            }),
-        }
-    }
-
-    fn unlink(&self, path: PathBuf) {
-        let Ok(mut guard) = self.inner.lock() else {
-            let _ = fs::remove_file(&path);
-            return;
-        };
-        if guard.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<PathBuf>();
-            match std::thread::Builder::new()
-                .name("layerfs-apfs-reaper".into())
-                .spawn(move || {
-                    while let Ok(p) = rx.recv() {
-                        let _ = fs::remove_file(&p);
-                    }
-                }) {
-                Ok(handle) => {
-                    guard.tx = Some(tx);
-                    guard.handle = Some(handle);
-                }
-                Err(_) => {
-                    drop(guard);
-                    let _ = fs::remove_file(&path);
-                    return;
-                }
-            }
-        }
-        if let Some(tx) = &guard.tx {
-            if tx.send(path.clone()).is_err() {
-                drop(guard);
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
-}
-
-impl Drop for FileReaper {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.tx.take();
-            if let Some(handle) = guard.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
-impl fmt::Debug for FileReaper {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("FileReaper")
-    }
-}
-
 type CachedTemplate = Arc<Mutex<Option<(PathBuf, Arc<ApfsTemplate>)>>>;
+type MemManifestEntry = (ObjectId, SystemTime, Arc<Manifest>);
 
 #[derive(Clone)]
 pub(crate) struct ApfsCache {
@@ -120,7 +57,9 @@ pub(crate) struct ApfsCache {
     work_root: PathBuf,
     helper_wait: Duration,
     reaper: Arc<FileReaper>,
-    template_parsed: CachedTemplate,
+    template_16g_parsed: CachedTemplate,
+    template_64g_parsed: CachedTemplate,
+    manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     pool: Arc<ApfsPool>,
 }
 
@@ -135,13 +74,21 @@ impl fmt::Debug for ApfsCache {
 
 impl ApfsCache {
     pub(crate) fn new(cache_root: PathBuf, work_root: PathBuf, helper_wait: Duration) -> Self {
+        let pre_dir = work_root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().is_some_and(|n| n == "daemon"))
+            .and_then(Path::parent)
+            .map(|sb| sb.join("apfs-pre"));
         Self {
             cache_root,
             work_root,
             helper_wait,
             reaper: Arc::new(FileReaper::new()),
-            template_parsed: Arc::new(Mutex::new(None)),
-            pool: Arc::new(ApfsPool::new(helper_wait)),
+            template_16g_parsed: Arc::new(Mutex::new(None)),
+            template_64g_parsed: Arc::new(Mutex::new(None)),
+            manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
+            pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
         }
     }
 
@@ -238,6 +185,81 @@ impl ApfsCache {
         }
     }
 
+    /// Loads `man_path` from the in-memory `Arc<Manifest>` cache when `mtime`
+    /// matches, else parses it from disk once and caches it.
+    pub(crate) fn load_cached_manifest(
+        &self,
+        root_id: ObjectId,
+        man_path: &Path,
+    ) -> io::Result<Arc<Manifest>> {
+        let mtime = fs::metadata(man_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Ok(mut guard) = self.manifests_mem.lock() {
+            if let Some(pos) = guard
+                .iter()
+                .position(|(id, ts, _)| *id == root_id && *ts == mtime)
+            {
+                let item = guard.remove(pos).unwrap();
+                let out = item.2.clone();
+                guard.push_back(item);
+                return Ok(out);
+            }
+        }
+        let arc_man = Arc::new(Manifest::read_file(man_path)?);
+        self.remember_manifest(root_id, man_path, arc_man.clone());
+        Ok(arc_man)
+    }
+
+    fn remember_manifest(&self, root_id: ObjectId, man_path: &Path, manifest: Arc<Manifest>) {
+        let mtime = fs::metadata(man_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Ok(mut guard) = self.manifests_mem.lock() {
+            guard.retain(|(id, _, _)| *id != root_id);
+            if guard.len() >= MAX_CACHED_ROOTS {
+                guard.pop_front();
+            }
+            guard.push_back((root_id, mtime, manifest));
+        }
+    }
+
+    /// Claims the pre-staged 16 KiB pool image from `<sandbox>/apfs-pre/` if present.
+    pub(crate) fn take_prestaged_16k(&self, dst_pool_img: &Path) -> Option<(String, String)> {
+        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_pool_img)
+    }
+
+    /// Claims the pre-staged 16 KiB `ws-*` image for `Tiny16k` mounts if present.
+    pub(crate) fn take_prestaged_tiny16k(&self, dst_ws_img: &Path) -> Option<(String, String)> {
+        self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img)
+    }
+
+    fn take_prestaged_ready(
+        &self,
+        meta_name: &str,
+        raw_name: &str,
+        dst_img: &Path,
+    ) -> Option<(String, String)> {
+        let pre_dir = self.pool.pre_dir()?;
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let claimed = pre_dir.join(format!("claim-{}-{seq}.meta", std::process::id()));
+        fs::rename(pre_dir.join(meta_name), &claimed).ok()?;
+        let text = fs::read_to_string(&claimed).ok();
+        let _ = fs::remove_file(&claimed);
+        let text = text?;
+        let mut parts = text.split_whitespace();
+        let whole = parts.next()?.to_owned();
+        let vol = parts.next()?.to_owned();
+        if let Some(parent) = dst_img.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::rename(pre_dir.join(raw_name), dst_img).is_err() {
+            let _ = self.eject_device(&whole, true);
+            return None;
+        }
+        Some((whole, vol))
+    }
+
     fn ensure_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.cache_root)?;
         fs::create_dir_all(self.roots_dir())?;
@@ -249,23 +271,38 @@ impl ApfsCache {
         Ok(())
     }
 
-    /// Ensures the blank formatted Case-Sensitive APFS sparse raw template
-    /// exists once per machine cache (~4 MiB on disk).
+    /// Ensures a formatted 4 KiB Case-Sensitive APFS sparse raw template of
+    /// `virtual_bytes` capacity (`template-16g.raw` or `template.raw`) exists.
     pub(crate) fn ensure_template(&self) -> Result<PathBuf, String> {
+        self.ensure_4k_template("template-16g.raw", "template-16g.lock", LOCAL_VIRTUAL_BYTES)
+    }
+
+    pub(crate) fn ensure_64g_template(&self) -> Result<PathBuf, String> {
+        self.ensure_4k_template("template.raw", "template.lock", VIRTUAL_BYTES)
+    }
+
+    fn ensure_4k_template(
+        &self,
+        file_name: &str,
+        lock_name: &str,
+        virtual_bytes: u64,
+    ) -> Result<PathBuf, String> {
         self.ensure_dirs()
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join("template.raw");
+        let template = self.cache_root.join(file_name);
         if template.is_file() {
             return Ok(template);
         }
-        let _lock = lock_file(&self.locks_dir().join("template.lock"))
+        let _lock = lock_file(&self.locks_dir().join(lock_name))
             .map_err(|e| format!("lock template: {e}"))?;
         if template.is_file() {
             return Ok(template);
         }
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_img = self.cache_root.join(format!("template-{pid}-{seq}.raw"));
+        let tmp_img = self
+            .cache_root
+            .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
@@ -274,7 +311,7 @@ impl ApfsCache {
                 .write(true)
                 .open(&tmp_img)
                 .map_err(|e| format!("create template raw: {e}"))?;
-            file.set_len(VIRTUAL_BYTES)
+            file.set_len(virtual_bytes)
                 .map_err(|e| format!("size template raw: {e}"))?;
             drop(file);
             let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
@@ -294,18 +331,30 @@ impl ApfsCache {
         Ok(template)
     }
 
-    /// Loads and caches the parsed sparse blocks of `template.raw` in memory.
+    /// Loads and caches the parsed sparse blocks of 16 GiB `template-16g.raw`.
     pub(crate) fn load_template(&self) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
-        if let Ok(guard) = self.template_parsed.lock() {
+        Self::load_cached_tpl(&self.template_16g_parsed, || self.ensure_template())
+    }
+
+    /// Loads and caches the parsed sparse blocks of 64 GiB `template.raw` (large lazy fallback).
+    pub(crate) fn load_64g_template(&self) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
+        Self::load_cached_tpl(&self.template_64g_parsed, || self.ensure_64g_template())
+    }
+
+    fn load_cached_tpl(
+        slot: &CachedTemplate,
+        ensure: impl FnOnce() -> Result<PathBuf, String>,
+    ) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
+        if let Ok(guard) = slot.lock() {
             if let Some((path, tpl)) = guard.as_ref() {
                 if path.is_file() {
                     return Ok((path.clone(), tpl.clone()));
                 }
             }
         }
-        let path = self.ensure_template()?;
+        let path = ensure()?;
         let tpl = Arc::new(ApfsTemplate::load(&path)?);
-        if let Ok(mut guard) = self.template_parsed.lock() {
+        if let Ok(mut guard) = slot.lock() {
             *guard = Some((path.clone(), tpl.clone()));
         }
         Ok((path, tpl))
@@ -341,7 +390,7 @@ impl ApfsCache {
                 .write(true)
                 .open(&tmp_img)
                 .map_err(|e| format!("create 16k template raw: {e}"))?;
-            file.set_len(VIRTUAL_BYTES)
+            file.set_len(LOCAL_VIRTUAL_BYTES)
                 .map_err(|e| format!("size 16k template raw: {e}"))?;
             drop(file);
             let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
@@ -534,93 +583,75 @@ impl ApfsCache {
     pub(crate) fn promote_clean_image_cloned(
         &self,
         ws_img: &Path,
-        manifest: &Manifest,
+        manifest: &Arc<Manifest>,
         root_id: ObjectId,
     ) {
+        self.promote_inner(ws_img, manifest, root_id, true);
+    }
+
+    pub(crate) fn promote_clean_image(
+        &self,
+        ws_img: &Path,
+        manifest: &Arc<Manifest>,
+        root_id: ObjectId,
+    ) {
+        self.promote_inner(ws_img, manifest, root_id, false);
+    }
+
+    fn promote_inner(
+        &self,
+        ws_img: &Path,
+        manifest: &Arc<Manifest>,
+        root_id: ObjectId,
+        keep_source: bool,
+    ) {
+        let cleanup_src = || {
+            if !keep_source {
+                let _ = fs::remove_file(ws_img);
+            }
+        };
         let ext = match ws_img.extension().and_then(|e| e.to_str()) {
             Some("asif") => "asif",
             Some("raw") => "raw",
-            _ => return,
+            _ => return cleanup_src(),
         };
         if self.ensure_dirs().is_err() || self.has_cached_root(root_id) {
-            return;
+            return cleanup_src();
         }
         let hex = hex_id(root_id);
         let Ok(_lock) = lock_file(&self.locks_dir().join(format!("{hex}.lock"))) else {
-            return;
+            return cleanup_src();
         };
         if self.has_cached_root(root_id) {
-            return;
+            return cleanup_src();
         }
         let (img_path, man_path) = self.root_paths_with_ext(root_id, ext);
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_img = self
-            .roots_dir()
-            .join(format!("{hex}-{pid}-{seq}.tmp.{ext}"));
         let tmp_man = self
             .roots_dir()
             .join(format!("{hex}-{pid}-{seq}.promote.manifest"));
-        let _ = fs::remove_file(&tmp_img);
-        if layerfs_os::process::clonefile(ws_img, &tmp_img).is_ok()
-            && manifest.write_file(&tmp_man).is_ok()
-            && fs::rename(&tmp_img, &img_path).is_ok()
-            && fs::rename(&tmp_man, &man_path).is_ok()
-        {
-            self.evict_lru();
-        } else {
+        let placed_img = if keep_source {
+            let tmp_img = self
+                .roots_dir()
+                .join(format!("{hex}-{pid}-{seq}.tmp.{ext}"));
             let _ = fs::remove_file(&tmp_img);
-            let _ = fs::remove_file(&tmp_man);
-        }
-    }
-
-    /// Promotes a cleanly detached, unmodified Workspace image into the base
-    /// cache under `root_id`, preserving its exact APFSX inodes.
-    pub(crate) fn promote_clean_image(
-        &self,
-        ws_img: &Path,
-        manifest: &Manifest,
-        root_id: ObjectId,
-    ) {
-        let ext = match ws_img.extension().and_then(|e| e.to_str()) {
-            Some("asif") => "asif",
-            Some("raw") => "raw",
-            _ => {
-                let _ = fs::remove_file(ws_img);
-                return;
+            let ok = layerfs_os::process::clonefile(ws_img, &tmp_img).is_ok()
+                && manifest.write_file(&tmp_man).is_ok()
+                && fs::rename(&tmp_img, &img_path).is_ok();
+            if !ok {
+                let _ = fs::remove_file(&tmp_img);
             }
+            ok
+        } else {
+            manifest.write_file(&tmp_man).is_ok() && fs::rename(ws_img, &img_path).is_ok()
         };
-        if self.ensure_dirs().is_err() {
-            let _ = fs::remove_file(ws_img);
-            return;
-        }
-        if self.has_cached_root(root_id) {
-            let _ = fs::remove_file(ws_img);
-            return;
-        }
-        let hex = hex_id(root_id);
-        let Ok(_lock) = lock_file(&self.locks_dir().join(format!("{hex}.lock"))) else {
-            let _ = fs::remove_file(ws_img);
-            return;
-        };
-        if self.has_cached_root(root_id) {
-            let _ = fs::remove_file(ws_img);
-            return;
-        }
-        let (img_path, man_path) = self.root_paths_with_ext(root_id, ext);
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let tmp_man = self.roots_dir().join(format!(
-            "{hex}-{}-{seq}.promote.manifest",
-            std::process::id()
-        ));
-        if manifest.write_file(&tmp_man).is_ok()
-            && fs::rename(ws_img, &img_path).is_ok()
-            && fs::rename(&tmp_man, &man_path).is_ok()
-        {
+        if placed_img && fs::rename(&tmp_man, &man_path).is_ok() {
+            self.remember_manifest(root_id, &man_path, manifest.clone());
             self.evict_lru();
         } else {
             let _ = fs::remove_file(&tmp_man);
-            let _ = fs::remove_file(ws_img);
+            cleanup_src();
         }
     }
 

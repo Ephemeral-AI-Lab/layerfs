@@ -7,7 +7,7 @@ use super::{
     materialize::{join_rel, materialize_root},
     pool::PooledLease,
     serving::ApfsExport,
-    synth::{synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
+    synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::{
@@ -92,87 +92,94 @@ impl Service {
         let root_serial = base.root().root_inode().serial();
         let root_id = base.identity().0;
 
-        enum AttachSource {
-            Parked {
-                dev_node: String,
-                vol_dev: String,
-                ws_img: PathBuf,
-                manifest: Manifest,
-            },
-            PooledEmpty,
-            CloneLocal {
-                ws_img: PathBuf,
-                src_img: PathBuf,
-                man_path: Option<PathBuf>,
-                is_warm: bool,
-            },
-            ExistingLocal {
-                ws_img: PathBuf,
-                manifest: Manifest,
-            },
-            LazyHttp {
-                ws_shadow: PathBuf,
-                server: LazyHttpServer,
-                manifest: Manifest,
-            },
+        enum AttachJob {
+            Immediate(AttachedTarget),
+            PoolEmpty,
+            CloneLocal(PathBuf),
+            ExistingLocal,
+            LazyUrl(String),
         }
 
-        let source = if let Some(parked) = cache.pool().take_parked(root_id) {
-            AttachSource::Parked {
-                dev_node: parked.dev_node,
-                vol_dev: parked.vol_dev,
-                ws_img: parked.image_path,
-                manifest: parked.manifest,
-            }
+        let mut ws_img = PathBuf::new();
+        let mut warm_man_path: Option<PathBuf> = None;
+        let mut prebuilt_manifest: Option<Arc<Manifest>> = None;
+        let mut lazy_server: Option<LazyHttpServer> = None;
+        let mut is_warm = false;
+        let mut is_parked = false;
+        let mut is_tiny16k = false;
+
+        let attach_job = if let Some(parked) = cache.pool().take_parked(root_id) {
+            ws_img = parked.image_path;
+            prebuilt_manifest = Some(parked.manifest);
+            is_warm = true;
+            is_parked = true;
+            AttachJob::Immediate((parked.dev_node, parked.vol_dev, None))
         } else if let Some((base_img, man_path)) = cache.cached_base_paths(root_id) {
             let ext = if base_img.extension().and_then(|e| e.to_str()) == Some("asif") {
                 "asif"
             } else {
                 "raw"
             };
-            let ws_img = cache.workspace_image_path(token.namespace, ext);
-            AttachSource::CloneLocal {
-                ws_img,
-                src_img: base_img,
-                man_path: Some(man_path),
-                is_warm: true,
-            }
+            ws_img = cache.workspace_image_path(token.namespace, ext);
+            warm_man_path = Some(man_path);
+            is_warm = true;
+            AttachJob::CloneLocal(base_img)
         } else {
             match classify_flat_root(&base, root_serial, operation.ports()) {
-                FlatRootKind::Empty => AttachSource::PooledEmpty,
+                FlatRootKind::Empty => AttachJob::PoolEmpty,
                 FlatRootKind::Tiny16k => {
-                    let tpl_16k = cache.ensure_16k_raw_template().map_err(|detail| {
-                        Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
-                    })?;
-                    let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                    AttachSource::CloneLocal {
-                        ws_img,
-                        src_img: tpl_16k,
-                        man_path: None,
-                        is_warm: false,
+                    is_tiny16k = true;
+                    ws_img = cache.workspace_image_path(token.namespace, "raw");
+                    if let Some((whole, vol)) = cache.take_prestaged_tiny16k(&ws_img) {
+                        AttachJob::Immediate((whole, vol, None))
+                    } else {
+                        let tpl_16k = cache.ensure_16k_raw_template().map_err(|detail| {
+                            Stop::Unattached(kernel_failure(
+                                ControlCode::Failed,
+                                "attach:apfs",
+                                detail,
+                            ))
+                        })?;
+                        AttachJob::CloneLocal(tpl_16k)
                     }
                 }
                 FlatRootKind::General => {
-                    // Cold cache miss: synthetic local `.raw` (<= cutoff), synthetic lazy
-                    // HTTP+Shadow (> cutoff, zero eager file materialization), or fallback.
-                    let synth_try = cache.load_template().and_then(|(tpl_path, tpl)| {
-                        synthesize_root(
-                            &tpl,
-                            &base,
-                            workspace,
-                            operation.ports(),
-                            LOCAL_SYNTH_MAX_BYTES,
-                        )
-                        .map(|out| (tpl_path, out))
-                    });
+                    let aux_pool = open_aux_pool(workspace, 4);
+                    let synth_try = cache
+                        .load_template()
+                        .and_then(|(tpl_path, tpl)| {
+                            synthesize_root(
+                                &tpl,
+                                &base,
+                                &aux_pool,
+                                operation.ports(),
+                                LOCAL_SYNTH_MAX_BYTES,
+                            )
+                            .map(|out| (tpl_path, out))
+                        })
+                        .and_then(|pair| match pair {
+                            (_, SynthOutcome::Fallback) => {
+                                cache.load_64g_template().and_then(|(p64, t64)| {
+                                    synthesize_root(
+                                        &t64,
+                                        &base,
+                                        &aux_pool,
+                                        operation.ports(),
+                                        LOCAL_SYNTH_MAX_BYTES,
+                                    )
+                                    .map(|out| (p64, out))
+                                })
+                            }
+                            ok => Ok(ok),
+                        });
                     match synth_try {
                         Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
                             if img.prefers_local_raw() {
-                                let ws_img = cache.workspace_image_path(token.namespace, "raw");
+                                ws_img = cache.workspace_image_path(token.namespace, "raw");
                                 img.write_local_raw(
                                     &tpl_path,
                                     &ws_img,
-                                    workspace,
+                                    &aux_pool,
                                     operation.ports(),
                                 )
                                 .map_err(|detail| {
@@ -183,13 +190,10 @@ impl Service {
                                         detail,
                                     ))
                                 })?;
-                                AttachSource::ExistingLocal {
-                                    ws_img,
-                                    manifest: img.manifest,
-                                }
+                                prebuilt_manifest = Some(Arc::new(img.manifest));
+                                AttachJob::ExistingLocal
                             } else {
-                                let ws_shadow =
-                                    cache.workspace_image_path(token.namespace, "shadow");
+                                ws_img = cache.workspace_image_path(token.namespace, "shadow");
                                 let server =
                                     LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
                                         .map_err(|detail| {
@@ -199,11 +203,10 @@ impl Service {
                                                 detail,
                                             ))
                                         })?;
-                                AttachSource::LazyHttp {
-                                    ws_shadow,
-                                    server,
-                                    manifest: img.manifest,
-                                }
+                                let url = server.url();
+                                lazy_server = Some(server);
+                                prebuilt_manifest = Some(Arc::new(img.manifest));
+                                AttachJob::LazyUrl(url)
                             }
                         }
                         Ok((_, SynthOutcome::Fallback)) | Err(_) => {
@@ -214,137 +217,97 @@ impl Service {
                                     detail,
                                 ))
                             })?;
-                            let ws_img = cache.workspace_image_path(token.namespace, "raw");
-                            AttachSource::CloneLocal {
-                                ws_img,
-                                src_img: tpl_raw,
-                                man_path: None,
-                                is_warm: false,
-                            }
+                            ws_img = cache.workspace_image_path(token.namespace, "raw");
+                            AttachJob::CloneLocal(tpl_raw)
                         }
                     }
                 }
             }
         };
 
-        let is_parked = matches!(source, AttachSource::Parked { .. });
-        let (mut ws_img, warm_man_path, mut prebuilt_manifest, mut lazy_server, is_warm) =
-            match &source {
-                AttachSource::Parked { ws_img, .. } => (ws_img.clone(), None, None, None, true),
-                AttachSource::PooledEmpty => (PathBuf::new(), None, None, None, false),
-                AttachSource::CloneLocal {
-                    ws_img,
-                    man_path,
-                    is_warm,
-                    ..
-                } => (ws_img.clone(), man_path.clone(), None, None, *is_warm),
-                AttachSource::ExistingLocal { ws_img, .. } => {
-                    (ws_img.clone(), None, None, None, false)
-                }
-                AttachSource::LazyHttp { ws_shadow, .. } => {
-                    (ws_shadow.clone(), None, None, None, false)
-                }
-            };
-        let mut source_opt = Some(source);
-        let attach_plan = match source_opt.take().expect("source") {
-            AttachSource::Parked {
-                dev_node,
-                vol_dev,
-                ws_img: p_img,
-                manifest,
-            } => {
-                ws_img = p_img;
-                prebuilt_manifest = Some(manifest);
-                Err((dev_node, vol_dev, None::<PooledLease>))
-            }
-            AttachSource::PooledEmpty => Ok((None, None, true)),
-            AttachSource::CloneLocal { src_img, .. } => Ok((Some(src_img), None, false)),
-            AttachSource::ExistingLocal { manifest, .. } => {
-                prebuilt_manifest = Some(manifest);
-                Ok((None, None, false))
-            }
-            AttachSource::LazyHttp {
-                server, manifest, ..
-            } => {
-                let url = server.url();
-                lazy_server = Some(server);
-                prebuilt_manifest = Some(manifest);
-                Ok((None, Some(url), false))
-            }
-        };
-
-        // Overlap in-process `DiskImages2` attach (or pool lease) with Manifest
-        // load, serial preparation, mount dir creation, and overlay `kernel_mount`.
+        // Overlap in-process `DiskImages2` attach with Manifest load, serial
+        // preparation, and overlay `kernel_mount`.
         let (attach_res, prep_res) = std::thread::scope(|scope| {
             let cache_ref = cache.as_ref();
             let ws_ref = &ws_img;
-            let attach_handle = match attach_plan {
-                Err(ready) => Ok(EitherAttach::Immediate(ready)),
-                Ok((clone_src, lazy_url, use_pool)) => std::thread::Builder::new()
+            let attach_handle = match attach_job {
+                AttachJob::Immediate(ready) => Ok(EitherAttach::Immediate(ready)),
+                job => std::thread::Builder::new()
                     .name("layerfs-apfs-attach".into())
                     .spawn_scoped(
                         scope,
                         move || -> Result<(String, String, Option<PooledLease>), String> {
-                            if use_pool {
-                                let lease = cache_ref.pool().acquire_empty(cache_ref)?;
-                                Ok((lease.dev_node.clone(), lease.vol_dev.clone(), Some(lease)))
-                            } else if let Some(url) = lazy_url.as_deref() {
-                                let (d, v) = cache_ref.attach_lazy_http(url, ws_ref)?;
-                                Ok((d, v, None))
-                            } else if let Some(src) = clone_src.as_deref() {
-                                let (d, v) = cache_ref.attach_local(src, ws_ref)?;
-                                Ok((d, v, None))
-                            } else {
-                                let (d, v) = cache_ref.attach_existing(ws_ref)?;
-                                Ok((d, v, None))
+                            match job {
+                                AttachJob::PoolEmpty => {
+                                    let lease = cache_ref.pool().acquire_empty(cache_ref)?;
+                                    Ok((lease.dev_node.clone(), lease.vol_dev.clone(), Some(lease)))
+                                }
+                                AttachJob::CloneLocal(src) => {
+                                    let (d, v) = cache_ref.attach_local(&src, ws_ref)?;
+                                    Ok((d, v, None))
+                                }
+                                AttachJob::ExistingLocal => {
+                                    let (d, v) = cache_ref.attach_existing(ws_ref)?;
+                                    Ok((d, v, None))
+                                }
+                                AttachJob::LazyUrl(url) => {
+                                    let (d, v) = cache_ref.attach_lazy_http(&url, ws_ref)?;
+                                    Ok((d, v, None))
+                                }
+                                AttachJob::Immediate(_) => unreachable!(),
                             }
                         },
                     )
                     .map(EitherAttach::Spawned),
             };
 
-            let prep = (|| -> Result<(Option<Manifest>, layerfs_overlay::KernelMount), Stop> {
-                let cached_manifest = match warm_man_path.as_deref() {
-                    Some(man_path) => Some(Manifest::read_file(man_path).map_err(|e| {
-                        Stop::Unattached(kernel_failure(
-                            ControlCode::Failed,
-                            "attach:apfs",
-                            format!("read apfs manifest: {e}"),
-                        ))
-                    })?),
-                    None => None,
-                };
-                if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
-                    let failure = match operation.ports().failure() {
-                        Ok(Some(cause)) => match cause.as_ref() {
-                            crate::store::PortError::History(error) => {
-                                Failure::History(error.clone())
-                            }
-                            _ => Failure::Workspace(error),
-                        },
-                        Ok(None) | Err(_) => Failure::Workspace(error),
+            let prep =
+                (|| -> Result<(Option<Arc<Manifest>>, layerfs_overlay::KernelMount), Stop> {
+                    let cached_manifest = match warm_man_path.as_deref() {
+                        Some(man_path) => {
+                            Some(cache_ref.load_cached_manifest(root_id, man_path).map_err(
+                                |e| {
+                                    Stop::Unattached(kernel_failure(
+                                        ControlCode::Failed,
+                                        "attach:apfs",
+                                        format!("read apfs manifest: {e}"),
+                                    ))
+                                },
+                            )?)
+                        }
+                        None => None,
                     };
-                    return Err(unknown(failure));
-                }
-                if let Err(error) = (!adopted).then(|| fs::create_dir(&directory)).transpose() {
-                    return Err(Stop::Unattached(kernel_failure(
-                        ControlCode::Failed,
-                        "attach:directory",
-                        format!("mount directory {text}: {error}"),
-                    )));
-                }
-                let mount = match self
-                    .job(workspace.route(), |client: &crate::OwnerClient, route| {
-                        client.kernel_mount(route, root_serial)
-                    }) {
-                    Ok(mount) => mount,
-                    Err(failure) => {
-                        remove(&directory);
+                    if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
+                        let failure = match operation.ports().failure() {
+                            Ok(Some(cause)) => match cause.as_ref() {
+                                crate::store::PortError::History(error) => {
+                                    Failure::History(error.clone())
+                                }
+                                _ => Failure::Workspace(error),
+                            },
+                            Ok(None) | Err(_) => Failure::Workspace(error),
+                        };
                         return Err(unknown(failure));
                     }
-                };
-                Ok((cached_manifest, mount))
-            })();
+                    if let Err(error) = (!adopted).then(|| fs::create_dir(&directory)).transpose() {
+                        return Err(Stop::Unattached(kernel_failure(
+                            ControlCode::Failed,
+                            "attach:directory",
+                            format!("mount directory {text}: {error}"),
+                        )));
+                    }
+                    let mount =
+                        match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+                            client.kernel_mount(route, root_serial)
+                        }) {
+                            Ok(mount) => mount,
+                            Err(failure) => {
+                                remove(&directory);
+                                return Err(unknown(failure));
+                            }
+                        };
+                    Ok((cached_manifest, mount))
+                })();
 
             let attach_out = match attach_handle {
                 Ok(EitherAttach::Immediate(ready)) => Ok(ready),
@@ -399,7 +362,7 @@ impl Service {
         }
 
         let known_manifest = prebuilt_manifest.or(cached_manifest);
-        let clear_union = !is_parked && !pooled_lease.as_ref().is_some_and(|l| l.reused);
+        let clear_union = !is_parked && pooled_lease.is_none() && !is_tiny16k;
         if let Err(detail) = cache.mount_volume(&vol_dev, &directory, clear_union) {
             if let Some(lease) = pooled_lease {
                 cache.pool().release_empty(lease, true, cache);
@@ -422,7 +385,7 @@ impl Service {
         let mut manifest = match known_manifest {
             Some(m) => m,
             None => match materialize_root(&base, operation.ports(), &directory) {
-                Ok(m) => m,
+                Ok(m) => Arc::new(m),
                 Err(detail) => {
                     if let Some(lease) = pooled_lease {
                         let _ = cache.unmount_only(&directory, true);
@@ -468,7 +431,6 @@ impl Service {
                 ));
             }
         };
-
         let allow_park = !had_whiteouts && lazy_server.is_none() && pooled_lease.is_none();
         let pristine_empty_pool =
             !had_whiteouts && pooled_lease.is_some() && manifest.entries.is_empty();
@@ -477,11 +439,9 @@ impl Service {
         } else {
             None
         };
-        let pristine_vol_stamp = if allow_park || pristine_empty_pool {
-            layerfs_os::process::volume_mod_stamp(&directory).ok()
-        } else {
-            None
-        };
+        let pristine_vol_stamp = (!had_whiteouts)
+            .then(|| layerfs_os::process::volume_mod_stamp(&directory).ok())
+            .flatten();
 
         let apfs = Arc::new(ApfsExport::new(
             dev_node,
@@ -515,7 +475,7 @@ impl Service {
         &self,
         workspace: &BoundWorkspace,
         mount_point: &Path,
-        manifest: &mut Manifest,
+        manifest: &mut Arc<Manifest>,
     ) -> Result<bool, String> {
         let route = workspace.route();
         let state = self
@@ -552,6 +512,7 @@ impl Service {
         if hidden.is_empty() {
             return Ok(false);
         }
+        let manifest_mut = Arc::make_mut(manifest);
         for rel in hidden {
             let full = join_rel_path(mount_point, &rel);
             if let Ok(meta) = fs::symlink_metadata(&full) {
@@ -563,7 +524,7 @@ impl Service {
                         .map_err(|e| format!("whiteout remove_file {}: {e}", full.display()))?;
                 }
             }
-            manifest.entries.retain(|k, _| {
+            manifest_mut.entries.retain(|k, _| {
                 k != &rel
                     && !(k.len() > rel.len()
                         && k.starts_with(&rel)

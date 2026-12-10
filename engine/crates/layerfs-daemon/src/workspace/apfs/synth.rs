@@ -4,7 +4,8 @@
 //! Builds valid multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees
 //! directly from a committed LayerFS `BaseView` without POSIX materialization.
 pub(crate) use super::synth_template::{
-    LazyExtent, LazyFileSource, LazyImageBacking, SynthesizedImage, LOCAL_SYNTH_MAX_BYTES,
+    open_aux_pool, LazyExtent, LazyFileSource, LazyImageBacking, SynthesizedImage,
+    LOCAL_SYNTH_MAX_BYTES,
 };
 use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
@@ -18,7 +19,7 @@ use super::{
         r_u32, r_u64, w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK,
     },
 };
-use crate::store::{BoundWorkspace, StorePorts};
+use crate::store::{AuxStoreReader, StorePorts};
 use layerfs_content::{
     filesystem::{
         objects::MAXIMUM_READ_DEMANDS,
@@ -107,7 +108,7 @@ struct DiscoveredEntry {
 pub(crate) fn synthesize_root(
     template: &ApfsTemplate,
     base: &BaseView,
-    workspace: &BoundWorkspace,
+    aux_pool: &[AuxStoreReader],
     ports: &StorePorts,
     _inline_budget_bytes: u64,
 ) -> Result<SynthOutcome, String> {
@@ -160,14 +161,12 @@ pub(crate) fn synthesize_root(
 
     // 1. Walk BaseView metadata in BFS level-batched (and parallel AuxStoreReader)
     //    waves; map each non-root serial to `16 + serial` so `st_ino` stays fixed.
-    let can_aux = matches!(workspace.open_aux_reader(), Ok(Some(_)));
     let mut frontier: Vec<(usize, ObjectId, Vec<u8>)> =
         vec![(0, root_val.content_root, Vec::new())];
     while !frontier.is_empty() {
         let mut next_frontier: Vec<(usize, ObjectId, Vec<u8>)> = Vec::new();
         for wave in frontier.chunks(DIR_FRONTIER_WAVE) {
-            let Some(expanded) = expand_frontier_wave(wave, table, workspace, objects, can_aux)?
-            else {
+            let Some(expanded) = expand_frontier_wave(wave, table, aux_pool, objects)? else {
                 return Ok(SynthOutcome::Fallback);
             };
             for (&(dir_idx, _, ref dir_rel), entries) in wave.iter().zip(expanded) {
@@ -739,43 +738,26 @@ pub(crate) fn synthesize_root(
 fn expand_frontier_wave(
     wave: &[(usize, ObjectId, Vec<u8>)],
     table: InodeTable,
-    workspace: &BoundWorkspace,
+    aux_pool: &[AuxStoreReader],
     objects: &dyn AuthenticatedObjects,
-    can_aux: bool,
 ) -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
-    if !can_aux || wave.len() < PARALLEL_DIR_MIN {
-        return expand_dir_slice(wave, table, objects);
+    if aux_pool.len() < 2 || wave.len() < PARALLEL_DIR_MIN {
+        let reader: &dyn AuthenticatedObjects = match aux_pool.first() {
+            Some(aux) => aux,
+            None => objects,
+        };
+        return expand_dir_slice(wave, table, reader);
     }
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(2, 6)
-        .min(wave.len() / 2)
-        .max(2);
+    let workers = aux_pool.len().min(wave.len() / 2).max(2);
     let chunk_sz = wave.len().div_ceil(workers);
     std::thread::scope(
         |scope| -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
             let mut handles = Vec::with_capacity(workers);
             for (idx, slice) in wave.chunks(chunk_sz).enumerate() {
+                let reader = &aux_pool[idx];
                 let h = std::thread::Builder::new()
                     .name(format!("layerfs-synth-dir-{idx}"))
-                    .spawn_scoped(
-                        scope,
-                        move || -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
-                            match workspace
-                                .open_aux_reader()
-                                .map_err(|e| format!("open aux dir reader: {e}"))?
-                            {
-                                Some(reader) => expand_dir_slice(slice, table, &reader),
-                                None => {
-                                    let op = workspace
-                                        .operation()
-                                        .map_err(|e| format!("open dir operation: {e}"))?;
-                                    expand_dir_slice(slice, table, op.ports())
-                                }
-                            }
-                        },
-                    )
+                    .spawn_scoped(scope, move || expand_dir_slice(slice, table, reader))
                     .map_err(|e| format!("spawn synth dir reader: {e}"))?;
                 handles.push(h);
             }

@@ -79,7 +79,11 @@ impl Local {
             std::os::unix::fs::symlink(mount_home, &paths.mounts)
         })();
         match made {
-            Ok(()) => Ok(sandbox),
+            Ok(()) => {
+                #[cfg(target_os = "macos")]
+                prestage_apfs_devices(&paths.directory, &self.environment);
+                Ok(sandbox)
+            }
             Err(error) => Err(fail(LocalPhase::Create, Some(sandbox), error.into())),
         }
     }
@@ -226,4 +230,83 @@ fn prepare(paths: &LocalPaths, config: &[u8], mount_home: Option<&Path>) -> io::
     };
     private(&paths.config)?.write_all(config)?;
     private(&paths.log)
+}
+
+#[cfg(target_os = "macos")]
+fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
+    let route_is_nfs = env_vars
+        .iter()
+        .find(|(k, _)| k == "LAYERFS_MACOS_ROUTE")
+        .map(|(_, v)| v.eq_ignore_ascii_case("nfs"))
+        .unwrap_or_else(|| {
+            std::env::var("LAYERFS_MACOS_ROUTE").is_ok_and(|v| v.eq_ignore_ascii_case("nfs"))
+        });
+    if route_is_nfs {
+        return;
+    }
+    let Some(run_dir) = sandbox_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|n| n == "run"))
+    else {
+        return;
+    };
+    let Some(machine_dir) = run_dir.parent() else {
+        return;
+    };
+    let tpl_16k = machine_dir.join("apfs-cache").join("template-16k.raw");
+    if !tpl_16k.is_file() {
+        return;
+    }
+    let pre_dir = sandbox_dir.join("apfs-pre");
+    if fs::DirBuilder::new().mode(0o755).create(&pre_dir).is_err() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        let pre_ref = &pre_dir;
+        let tpl_16k_ref = &tpl_16k;
+        let stage_16k = |raw_name: &'static str, meta_stem: &'static str, thread_name: &str| {
+            std::thread::Builder::new()
+                .name(thread_name.to_owned())
+                .spawn_scoped(scope, move || {
+                    let raw = pre_ref.join(raw_name);
+                    if layerfs_os::process::clonefile(tpl_16k_ref, &raw).is_err() {
+                        return;
+                    }
+                    let Some(s) = raw.to_str() else {
+                        let _ = fs::remove_file(&raw);
+                        return;
+                    };
+                    match layerfs_os::process::di2_attach(s, None, true) {
+                        Ok((whole, Some(vol))) => {
+                            let tmp = pre_ref.join(format!("{meta_stem}.tmp"));
+                            let dst = pre_ref.join(format!("{meta_stem}.meta"));
+                            if fs::write(&tmp, format!("{whole}\t{vol}\n")).is_ok()
+                                && fs::rename(&tmp, &dst).is_ok()
+                            {
+                                return;
+                            }
+                            let _ = fs::remove_file(&tmp);
+                            let _ = layerfs_os::process::eject_disk(&whole);
+                            let _ = fs::remove_file(&raw);
+                        }
+                        Ok((whole, None)) => {
+                            let _ = layerfs_os::process::eject_disk(&whole);
+                            let _ = fs::remove_file(&raw);
+                        }
+                        Err(_) => {
+                            let _ = fs::remove_file(&raw);
+                        }
+                    }
+                })
+                .ok()
+        };
+        let h1 = stage_16k("pool-1.raw", "pre-16k", "layerfs-apfs-pre16k");
+        let h_tiny = stage_16k("ws-0.raw", "pre-tiny16k", "layerfs-apfs-pretiny");
+        if let Some(h) = h1 {
+            let _ = h.join();
+        }
+        if let Some(h) = h_tiny {
+            let _ = h.join();
+        }
+    });
 }
