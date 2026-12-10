@@ -3,6 +3,10 @@
 //! it, the Store pushed to a worker machine and read there, then the project
 //! removed.
 use layerfs_api::home::{self, paths, write_record};
+use layerfs_inspect::doctor::probe::{Options, Probe};
+use layerfs_inspect::doctor::verdict::{Status, Verdict};
+use layerfs_inspect::node::kind::{Id, Kind};
+use layerfs_inspect::node::Node;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -758,6 +762,9 @@ fn worker_inited_project_keeps_manifest_across_move_to_native_and_back() {
         Some("api"),
     )
     .expect("host project discovery succeeds after moving back to worker");
+    // the move back wrote the entry the worker keeps: the project's own
+    // probe (its `project.manifest` asks the worker) is ok
+    assert_eq!(project_probe(&home), Verdict::ok());
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
@@ -1037,6 +1044,169 @@ fn move_skips_unreadable_project_record_and_still_repairs_incomplete_ones() {
         Some(22222)
     );
 
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The doctor's verdict on project node `shop/api` in `home` alone: its
+/// `project.manifest` asks the worker of the machine the Store is on for
+/// the entry it keeps. (`project.doctor` in these homes is blocked by the
+/// machine node: `box` is a Lima record with no virtual machine behind it.)
+fn project_probe(home: &Path) -> Verdict {
+    let node = Node::new(Id::new(Kind::Project, "shop/api"));
+    let options = Options::default();
+    let probe = Probe {
+        home,
+        node: &node,
+        options: &options,
+        deadline: std::time::Instant::now() + layerfs_inspect::doctor::probe::budget(Kind::Project),
+    };
+    let verdict = layerfs_inspect::doctor::probe::probe(&probe);
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    verdict
+}
+
+/// Store `shop` made on this computer with project `api`, then moved to
+/// the worker of `box`: what the store move to a machine always did.
+fn host_project_moved_to_box(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let (home, root) = worker_box_home(tag);
+    let folder = tempdir(&format!("{tag}-folder"));
+    std::fs::write(folder.join("hello.txt"), "hello\n").unwrap();
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/api")),
+            ("folder", t(&folder.display().to_string())),
+        ],
+    );
+    assert_eq!(project_probe(&home), Verdict::ok());
+    let moved = ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    assert!(moved.get_int("moved_bytes").unwrap_or(0) > 0, "{moved:?}");
+    (home, root, folder)
+}
+
+/// A project made while its Store was on this computer keeps a complete
+/// entry on the machine its Store moves to: the move writes it after the
+/// install, so the doctor's `project.manifest` (and a Sandbox there) reads
+/// it. Before, only `project init` wrote it, and the doctor said "no
+/// project record".
+#[test]
+fn a_move_to_a_worker_writes_the_project_entries_it_keeps() {
+    let (home, root, folder) = host_project_moved_to_box("move-entries");
+    let entry = layerfs_store::data::project::record::discovery::project(
+        Some(&root),
+        Some("shop"),
+        Some("api"),
+    )
+    .expect("the worker keeps the project's entry after the move");
+    assert!(
+        entry.installed.is_some(),
+        "the entry names its installed Store"
+    );
+    // written as the worker's own Init writes one: no `created`, so a
+    // Sandbox call's record merges into it instead of replacing it
+    let kept = layerfs_api::home::read_record(&paths::project_record(&root, "shop", "api"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.get("created"), None, "{kept:?}");
+    assert!(kept.get_text("stack").is_some(), "{kept:?}");
+    assert_eq!(project_probe(&home), Verdict::ok());
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("main")),
+            ("path", t("/hello.txt")),
+        ],
+    );
+    assert_eq!(content(&read), "hello\n");
+
+    // back to this computer and out again: the retire of the worker's copy
+    // removed its entries, and the second move writes them again
+    ok(
+        &home,
+        "store.move",
+        &[
+            ("store", t("shop")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+        ],
+    );
+    assert!(!paths::store_dir(&root, "shop").exists());
+    ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    assert_eq!(project_probe(&home), Verdict::ok());
+
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A Store a move brought to a machine before the move wrote its project
+/// entries there: the doctor's `project.manifest` fails and names `store
+/// move` to the same machine, which answers `unchanged` and rebuilds the
+/// entry from the Store the worker holds; the doctor is then ok.
+#[test]
+fn a_move_to_the_machine_the_store_is_on_rebuilds_missing_entries() {
+    let (home, root, folder) = host_project_moved_to_box("move-entries-repair");
+    // what a move before the entries step left on the worker: no entry
+    let entry = paths::project_dir(&root, "shop", "api");
+    std::fs::remove_dir_all(&entry).unwrap();
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+
+    let verdict = project_probe(&home);
+    assert_eq!(verdict.status, Status::Error, "{verdict:?}");
+    assert_eq!(verdict.check, Some("project.manifest"), "{verdict:?}");
+    let message = verdict.message.as_deref().unwrap_or_default();
+    assert!(
+        message.contains("as the machine box holds it"),
+        "{verdict:?}"
+    );
+    assert!(message.contains("no project record"), "{verdict:?}");
+    assert!(verdict.remedy.is_none(), "{verdict:?}");
+    let why = verdict.no_fix_reason.as_deref().unwrap_or_default();
+    assert!(why.contains("layerfs store move shop box"), "{verdict:?}");
+
+    let repaired = ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    assert_eq!(repaired.get_int("moved_bytes"), Some(0), "{repaired:?}");
+    let record = layerfs_api::home::read_record(&paths::store_record(&home, "shop"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.get_text("machine"), Some("box"));
+    layerfs_store::data::project::record::discovery::project(
+        Some(&root),
+        Some("shop"),
+        Some("api"),
+    )
+    .expect("the repair rebuilt the worker's entry");
+    assert_eq!(project_probe(&home), Verdict::ok());
+
+    // a second repair finds nothing to write and changes nothing
+    let before = std::fs::read(paths::project_record(&root, "shop", "api")).unwrap();
+    ok(
+        &home,
+        "store.move",
+        &[("store", t("shop")), ("machine", t("box"))],
+    );
+    let after = std::fs::read(paths::project_record(&root, "shop", "api")).unwrap();
+    assert_eq!(before, after);
+
+    layerfs_api::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(folder);
