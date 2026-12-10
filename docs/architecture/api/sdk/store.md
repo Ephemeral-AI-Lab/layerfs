@@ -574,7 +574,14 @@ and `last_transfer.retired: false`) at the start of the next `store move`,
 `store remove` deletes them (`store doctor` reports them, as
 `store.leftovers`, and deletes nothing)
 ([Store leftovers](../../control/doctor/checks.md#store-leftovers)); a succeeding `store.move` (including `unchanged`)
-clears a prior `store.move` `last_op`. It replaces `store.push` and `store.pull`, removed with no alias.
+clears a prior `store.move` `last_op`. A move to a machine's worker writes
+the project entries that worker keeps beside the Store (a Sandbox there and
+`project doctor` read them) after `install`, best effort: an entry not
+written is a line of `log/repair.jsonl` and fails nothing. A move to the
+machine a worker-held Store is already on writes the ones missing or
+incomplete there (the repair for a Store moved before moves wrote them,
+which `project doctor`'s `project.manifest` names); it answers `unchanged`,
+and `Unavailable` when that machine's worker does not answer. It replaces `store.push` and `store.pull`, removed with no alias.
 
 | Refusal | When |
 | --- | --- |

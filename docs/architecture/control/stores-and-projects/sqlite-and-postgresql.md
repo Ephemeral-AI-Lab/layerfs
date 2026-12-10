@@ -34,7 +34,10 @@ its own operation; on a host with no such machine every move is
 ([`move_phases.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/move_phases.rs)).
 
 ```text
- check     record unblocked; sides (unchanged when already on machine); InUse
+ check     record unblocked; sides (unchanged when already on machine: on a
+           worker, the Entries step there first, which writes the project
+           entries a move before it left out; a stopped worker Unavailable,
+           a failed step refuses); InUse
            (leases, Sandboxes) under the Store lock; both executors reached
            (stopped -> Unavailable); target Stat: no file there (Exists), free >= bytes + WAL +
            max(1 GiB, bytes/10) (Capacity, detail {needed, free});
@@ -47,6 +50,9 @@ its own operation; on a host with no such machine every move is
  record    incomplete SQLite project records without an `op` are completed
            read-only from the local `store.sqlite` (`restored::complete_existing`),
            best effort: each one left incomplete is a line of log/repair.jsonl;
+           on a worker target, the Entries step writes the project entries
+           the worker keeps (best effort the same way: each project left,
+           or a failed step, is a line of log/repair.jsonl);
            record names the new machine; last_transfer {.., retired:false};
            leftovers appends {kind: "store_copy", on: from, by: op.id, at}
  retire    stop read a last time -> delete the source's copy (Retire here,
@@ -65,12 +71,13 @@ its own operation; on a host with no such machine every move is
 | `Verify`, `Install` | compare the copy with the snapshot; rename it into place (0600) | same |
 | `Retire` | delete a copy the record does not name | same |
 | `Remove` | delete the Store's whole directory on the machine | same |
+| `Entries` | on a worker: the project entries it keeps beside the Store (`store/<s>/project/<p>/record.json`, which a Sandbox there and the doctor's `project.manifest` read), rebuilt from the Store file it holds by the record sent with the step (`restored::write_entries`, the restore's rebuild): one complete record per project the Store lists with a `main` Branch, written only where missing or incomplete (a new one without `created`, as the worker's own Init writes it, so a Sandbox call's record merges into it), nothing removed; answers `{ written, left }`. Before it only `project init` and a Workspace mount there (the Sandbox route writes the caller's record when the worker has none) wrote them, so a Store moved to a machine had none there until a mount | same, [`restored.rs`](../../../../control/crates/layerfs-store/src/data/project/record/restored.rs) |
 
 Steps run in the caller's process for the host machine and in the machine's worker
 (`store.file`, decoded once into `StepFrame`) for every other machine.
 Paths come from the root and the Store's name only. `Create`, `Snapshot`,
-`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove`
-serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
+`Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire`, `Remove` and
+`Entries` serialize per Store on `store/.<s>.steps.lock` (`120 s` wait, `Unavailable`),
 removed by `Remove` and `store.remove`; a local `Retire` (a source copy in
 this home retired after a move, or a leftover cleaned) keeps it, as it keeps
 the Store's folder and records. `store.remove` takes the step lock with no
