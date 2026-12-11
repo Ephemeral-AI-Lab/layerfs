@@ -71,7 +71,7 @@ Front-end problems: none.
 | `file.read` | project, branch, path | at, line, limit, offset, offset_proof | yes | yes | yes |
 | `file.stat` | project, branch, path | at | yes | yes | admin |
 | `file.list` | project, branch, path | at, limit, cursor | yes | yes | yes |
-| `file.glob` | project, branch, pattern, ?path | exclude, at, limit, cursor | yes | yes | yes |
+| `file.glob` | project, branch, pattern, ?path | patterns, exclude, at, limit, cursor | yes | yes | yes |
 | `file.grep` | project, branch, pattern, ?path | include, exclude, ignore_case, fixed, after_context, before_context, context, files_only, count, paths, at, limit, cursor | yes | yes | yes |
 | `file.history` | project, branch, path | at, traversal, limit, cursor | yes | yes | admin |
 | `file.blame` | project, branch, path | at, line, limit | yes | yes | admin |

@@ -88,6 +88,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         project: text(args, "project").unwrap_or_default(),
         branch: text(args, "branch").unwrap_or_default(),
         pattern: text(args, "pattern").unwrap_or_default(),
+        patterns: Vec::new(),
         path: text(args, "path"),
         include: text(args, "include"),
         exclude: text(args, "exclude"),

@@ -190,18 +190,31 @@ fn reads_answer_text_binary_windows_and_octal_modes_at_a_head_or_a_prefix() {
             )),
         "{stat:?}"
     );
-    // a window of more than 2000 lines is refused
-    let wide = refused(
+    // a window of more than 2000 lines is taken: the reply budget bounds
+    // the answer, not a line count; a window of none is refused
+    let wide = ok(
         &home,
         "file.read",
         &[
             p(),
             dev(),
             ("path", t("/a.txt")),
-            ("limit", SdkValue::Int(2001)),
+            ("limit", SdkValue::Int(50_000)),
         ],
     );
-    assert_eq!(wide.code, "InvalidInput");
+    assert_eq!(wide.get_text("text"), Some("ONE\ntwo\nthree\n"), "{wide:?}");
+    let none = refused(
+        &home,
+        "file.read",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("limit", SdkValue::Int(0)),
+        ],
+    );
+    assert_eq!(none.code, "InvalidInput");
+    assert!(none.message.contains("`limit` is 1 or more"), "{none:?}");
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -519,7 +532,74 @@ fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
             ("exclude", t("node_modules")),
         ],
     );
-    assert_eq!(items(&ts), vec![t("/src/0.ts"), t("/src/a.ts")]);
+    let entry = |path: &str| SdkValue::map([("path", t(path)), ("type", t("file"))]);
+    assert_eq!(items(&ts), vec![entry("/src/0.ts"), entry("/src/a.ts")]);
+    // several globs: a path matches when any does; the long row adds inode
+    let globs = ok(
+        &home,
+        "file.glob",
+        &[
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            (
+                "patterns",
+                SdkValue::List(vec![t("README.md"), t("src/0.*")]),
+            ),
+            detail(),
+        ],
+    );
+    let found: Vec<_> = (items(&globs).iter())
+        .map(|row| {
+            (
+                row.get_text("path").unwrap().to_owned(),
+                row.get_int("inode").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("/README.md".to_owned(), true),
+            ("/src/0.ts".to_owned(), true),
+            ("/src/a.ts".to_owned(), true)
+        ]
+    );
+    // a page's cursor carries the extra globs
+    let globbed = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            ("limit", SdkValue::Int(1)),
+        ];
+        args.extend(extra.iter().cloned());
+        ok(&home, "file.glob", &args)
+    };
+    let patterns = ("patterns", SdkValue::List(vec![t("README.md")]));
+    let first = globbed(std::slice::from_ref(&patterns));
+    assert_eq!(items(&first), vec![entry("/README.md")]);
+    let cursor = first.get_text("next_cursor").unwrap().to_owned();
+    let rest = globbed(&[("cursor", t(&cursor))]);
+    assert_eq!(items(&rest), vec![entry("/src/a.ts")]);
+    let other = refused(
+        &home,
+        "file.glob",
+        &[
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            ("patterns", SdkValue::List(vec![t("*.md")])),
+            ("cursor", t(&cursor)),
+        ],
+    );
+    assert_eq!(other.code, "InvalidInput", "{other:?}");
+    let bad = refused(
+        &home,
+        "file.glob",
+        &[p(), dev(), ("pattern", t("*")), ("patterns", t("*.md"))],
+    );
+    assert_eq!(bad.code, "InvalidInput", "{bad:?}");
     // grep: literal, --ignore-case, --include, --exclude
     let grep = |extra: &[(&str, SdkValue)]| {
         let mut args = vec![p(), dev(), ("pattern", t("login"))];

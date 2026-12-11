@@ -184,10 +184,15 @@ fn glob_pages_charge_escaped_paths_and_refuse_a_path_that_cannot_fit() {
             _ => Vec::new(),
         }
     });
-    let expected: Vec<SdkValue> = (0..FILES)
-        .map(|n| t(&format!("{shallow}/{}", name(n))))
+    let paths: Vec<&str> = items.iter().filter_map(|i| i.get_text("path")).collect();
+    let expected: Vec<String> = (0..FILES)
+        .map(|n| format!("{shallow}/{}", name(n)))
         .collect();
-    assert_eq!(items, expected);
+    assert_eq!(
+        paths,
+        expected.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    assert!(items.iter().all(|i| i.get_text("type") == Some("file")));
     assert!(count > 1, "{FILES} escaped paths fit one page");
 
     let file = format!("{long}/{}", "\u{1}".repeat(255));

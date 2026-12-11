@@ -306,7 +306,8 @@ fn file_family() {
         ])
     )
     .contains("`mode` is octal text"));
-    // a window is 1 to 2000 lines; `--old-string` is required
+    // a window is 1 line or more (the reply budget bounds its answer, not
+    // a line count); `--old-string` is required
     let read = |limit: &str| {
         code(
             "file.read",
@@ -318,11 +319,8 @@ fn file_family() {
             ]),
         )
     };
-    assert!(
-        read("2001").contains("`limit` is 1 to 2000"),
-        "{}",
-        read("2001")
-    );
+    assert!(read("0").contains("`limit` is 1 or more"), "{}", read("0"));
+    assert!(!read("50000").contains("`limit`"), "{}", read("50000"));
     assert!(code(
         "file.edit",
         map(&[
@@ -941,8 +939,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
                     call.name()
                 );
             }
-            // a paged call answers items (maps, or `file.glob`'s paths)
-            // and a cursor
+            // a paged call answers items and a cursor
             if call.paging == Paging::Cursor {
                 assert!(form.part("items").is_some(), "{}", call.name());
                 assert!(form.sometimes.contains(&"next_cursor"), "{}", call.name());

@@ -1,3 +1,4 @@
+mod glob_patterns;
 mod grep_reads;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]

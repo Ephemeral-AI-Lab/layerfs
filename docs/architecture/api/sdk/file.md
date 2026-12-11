@@ -57,7 +57,7 @@ Shared rules:
 | Version | a read reads the Branch's head, or `--at C`: a full Commit id or a prefix of 8 or more characters (a prefix more than one Commit starts with is `InvalidInput` with `matches`; a Branch name or a shorter prefix is `InvalidInput`, never read as a Branch). Every long form names the Commit read as `commit` (its full id), its `root` and the `path`. Reads never see a live Workspace | [`filesystem/root.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/root.rs) |
 | Paths | absolute, starting with `/`, at most 4096 bytes, no NUL, no trailing `/`, no empty, `.` or `..` component | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Pages | `list`, `glob`, `grep` and `history` answer `items` and `next_cursor`; `limit` is 1 to 1000 (100 by default), and a page also ends early at the reply budget, with a cursor. The cursor carries the call's filters and the Commit its first page read, so a later page reads the same tree while the Branch moves on. A cursor given with other filters or another pin, or to another call, is `InvalidInput`; one whose Commit is gone, `NotFound` | [`read.rs`](../../../../control/crates/layerfs-store/src/data/file/read.rs), [`cursor.rs`](../../../../control/crates/layerfs-home/src/reply/cursor.rs) |
-| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. With no line limit, a read returns up to 48 KiB and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
+| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (`read` 1 or more, `blame` 1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. A read returns up to 48 KiB whatever its line limit (the Store's reply budget, `window::BYTES`, bounds the answer, not the line count), and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
 | Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish`. The bind registers a mount admission, so a live Init of the project, a removal of the Branch or project, or a Store compaction refuses it; a publish or merge of any Branch, this one's included, does not (both only hold GC away, and the Commit meets a moved head as it always does) | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Write answer | `commit`, the new Commit's full id; `unchanged` when nothing changed (`commit` is then the head); `merged` when the Branch moved during the call and the change was merged; `overwritten` (the first 20, then `overwritten_count`) for the paths `.lww` rules took. The long form adds `outcome` (`committed`, `merged` or `unchanged`), `branch`, `parent`, `root`, `message` and `created_at` | [`write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
 | Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit` | same |
@@ -82,7 +82,7 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset
 | `path` | text | an absolute path |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `line` option | int | the first line, 1-based; default `1` |
-| `limit` option | int | explicit window of 1 to 2,000 lines. The default window ends at EOF or 48 KiB |
+| `limit` option | int | the most lines in the window, 1 or more (it was 1 to 2,000 before call surface 31). The window ends at EOF or 48 KiB either way, and `next_line` says where the rest starts |
 | `offset` option | int | byte offset matching `line` at a pinned Commit (`--at`). Use the returned `next_offset`, or `0` for line 1. |
 | `offset_proof` option | text | the returned `next_offset_proof` for a positive offset |
 
@@ -193,8 +193,8 @@ $ layerfs file list shop/api agent /
 Paths under a folder that match a glob.
 
 ```text
-CLI     layerfs file glob <project> <branch> <pattern> [path] [--exclude G] [--at C] [--limit 100] [--cursor C]
-Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, limit, cursor })
+CLI     layerfs file glob <project> <branch> <pattern> [pattern ...] [path] [--exclude G] [--at C] [--limit 100] [--cursor C]
+Node    await layerfs.file.glob(project, branch, pattern, path?, { patterns, exclude, at, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
@@ -203,6 +203,7 @@ Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, 
 | `branch` | name | a Branch name |
 | `pattern` | text | a glob |
 | `path` | text | the folder searched; optional, default `/` |
+| `patterns` option | JSON | more globs; a path matches when any glob does. Give them positionally in the CLI |
 | `exclude` option | text | a glob of paths to leave out, such as node_modules |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `limit` option | int | the most rows in one page, 1 to 1000; default `100` |
@@ -212,10 +213,20 @@ Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, 
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor, commit, root, path, skipped_hidden` |
-| `items[]` short | each a `path` |
+| `items[]` short | `path`, `type` |
+| `items[]` long | `path, type, inode` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-A row is a path. `--exclude` takes a glob in the `.lww` rules syntax that
+A row is `{path, type}` as a `file list` entry is (`type` is `file`, `dir`
+or `symlink`; the long row adds `inode`); before call surface 31 it was the
+path as a plain string. A glob is in the `.lww` rules syntax and is matched
+against the whole absolute path: one that holds a `/` is matched from `/`
+whether or not it starts with one (`src/*.ts` is `/src/*.ts`, even with a
+`path`), and one without a `/` matches a name at any depth (`*.md`). In the
+CLI every word after the first pattern is one more pattern, except a last
+word that starts with `/` and holds no `*`, `?` or `[`, which is the folder
+`path`; the patterns travel as `patterns`, and the cursor carries them.
+`--exclude` takes a glob in the `.lww` rules syntax that
 matches a path or one of its folders, so `--exclude node_modules` leaves out
 every `node_modules` folder and the walk does not enter it. In the long
 answer, `skipped_hidden` counts the remaining matches hidden by
@@ -224,8 +235,8 @@ size and cursor position. Each call uses the project's current removal markers.
 See the [Store visibility walk](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs).
 
 ```console
-$ layerfs file glob shop/api agent **/*.txt
-{"items":["/docs/a.txt"]}
+$ layerfs file glob shop/api agent '**/*.txt' '*.md' --json
+{"items":[{"path":"/README.md","type":"file"},{"path":"/docs/a.txt","type":"file"}]}
 ```
 
 ### file.grep
@@ -233,7 +244,7 @@ $ layerfs file glob shop/api agent **/*.txt
 Search one or more files or folders at a pinned snapshot.
 
 ```text
-CLI     layerfs file grep <project> <branch> <pattern> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]
+CLI     layerfs file grep <project> <branch> <pattern> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--include G] [--exclude G] [-i] [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed, before_context, after_context, context, files_only, count, include, exclude, ignore_case, at, limit, cursor })
 ```
 
@@ -249,7 +260,7 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed,
 | `files_only`, `count` | bool | return matching paths or counts of matching lines per path |
 | `include` option | text | search only paths that match this glob, such as *.ts |
 | `exclude` option | text | a glob of paths to leave out, such as node_modules |
-| `ignore_case` option | bool | match letters of either case |
+| `ignore_case` option | bool | match letters of either case; `-i` or `--ignore-case` in the CLI |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `limit` option | int | the most matching lines in one page, 1 to 1000; default `100` |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the pinned Commit and the filters |
@@ -263,7 +274,8 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed,
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Matching lines print as `path:line:text` and context lines as
-`path-line-text`. A line longer than the displayed prefix is marked
+`path-line-text`: every match answers its line, so the CLI accepts `-n` and
+it changes nothing. A line longer than the displayed prefix is marked
 `line_truncated`. Regex and context scans refuse lines beyond 1 MiB.
 Resumed `file.grep` cursors carry keyset coordinates (`path`, optional `root`,
 either `done: true` when the previous file finished or `offset`/`line` and

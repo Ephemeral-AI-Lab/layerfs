@@ -233,9 +233,9 @@ impl Method {
         match self {
             Self::Read => match (args.get_int("startLine"), args.get_int("endLine")) {
                 (Some(start), Some(end)) => {
+                    // any window: the Store's reply budget bounds the answer
                     start >= 1
                         && start <= end
-                        && (end == MAX_SAFE || end.saturating_sub(start) < MAX_LINES)
                         && end <= MAX_SAFE
                         && args.get_bool("binary")
                         && args
@@ -381,6 +381,11 @@ impl ReadMethod {
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
                     "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
                     "afterPath" => matches!(value, SdkValue::Text(_)),
+                    "patterns" => matches!(
+                        value,
+                        SdkValue::List(items) if items.len() <= 256
+                            && items.iter().all(|v| matches!(v, SdkValue::Text(_)))
+                    ),
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("pattern").is_some()

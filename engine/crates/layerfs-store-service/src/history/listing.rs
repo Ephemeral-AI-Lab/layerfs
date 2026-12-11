@@ -423,19 +423,21 @@ fn commit_row(record: &CommitRecord, branch: Option<&str>, used: Use) -> SdkValu
     map(fields)
 }
 
-/// A publication of main as a row: the Branch and Commit it came from, no
-/// message and no Save of its own.
-fn layer_row(record: &LayerRecord, source: Option<&str>, used: Use) -> SdkValue {
+/// A publication of main as a row: the Branch and Commit it came from, the
+/// message of that Commit (a Layer records none of its own), and no Save of
+/// its own.
+fn layer_row(record: &LayerRecord, source: Source<'_>, used: Use) -> SdkValue {
     let via = match record.source_commit {
         Some(_) => "publish",
         None => "init",
     };
+    let (text, cut) = message(source.message, used);
     let mut fields: Vec<(&str, SdkValue)> = vec![
         ("commit", SdkValue::text(hex(record.id.as_slice()))),
-        ("message", SdkValue::Null),
+        ("message", text),
     ];
     if used == Use::List {
-        fields.push(("messageTruncated", SdkValue::Bool(false)));
+        fields.push(("messageTruncated", SdkValue::Bool(cut)));
     }
     fields.extend([
         ("caller", SdkValue::Null),
@@ -450,7 +452,7 @@ fn layer_row(record: &LayerRecord, source: Option<&str>, used: Use) -> SdkValue 
         ("via", SdkValue::text(via)),
         ("createdMs", SdkValue::Null),
         ("mergedFrom", SdkValue::Null),
-        ("sourceBranch", SdkValue::opt_text(source)),
+        ("sourceBranch", SdkValue::opt_text(source.branch)),
         (
             "sourceCommit",
             SdkValue::opt_text(record.source_commit.map(|id| hex(id.as_slice()))),
@@ -480,10 +482,35 @@ fn row(store: &Arc<Store>, names: &mut BranchNames, saved: &Saved, used: Use) ->
             commit_row(record, branch.as_deref(), used)
         }
         Saved::Layer(record) => {
-            let source = names.of(store, record.source_branch)?;
-            layer_row(record, source.as_deref(), used)
+            let branch = names.of(store, record.source_branch)?;
+            let message = source_message(store, record)?;
+            let source = Source {
+                branch: branch.as_deref(),
+                message: message.as_deref(),
+            };
+            layer_row(record, source, used)
         }
     })
+}
+
+/// Where a publication of main came from: the Branch, and the message of
+/// the Commit it published.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    branch: Option<&'a str>,
+    message: Option<&'a str>,
+}
+
+/// The message of the Commit `record` published, read by its id; none for
+/// the project's first Layer, or when that Commit is no longer held.
+fn source_message(store: &Arc<Store>, record: &LayerRecord) -> Result<Option<String>> {
+    let Some(commit) = record.source_commit else {
+        return Ok(None);
+    };
+    let found = store
+        .published(|history| history.commit(commit))
+        .map_err(args::published)?;
+    Ok(found.and_then(|commit| commit.meta.message))
 }
 
 fn not_in_history(what: &str, branch: &str) -> SdkRefusal {

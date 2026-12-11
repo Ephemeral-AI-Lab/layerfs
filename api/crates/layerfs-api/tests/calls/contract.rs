@@ -1359,8 +1359,10 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 28: each row's write class and the new `home log` filters;
     // 29: the file writes' path guards `--create` and `--unchanged-since`;
     // 30: `commit list`'s `forked_from` and `commit diff`'s `no_text`;
-    // 31: `file cp --from` and `--overwrite`, `file read`'s `size` always
-    assert_eq!(spec.get_int("version"), Some(31));
+    // 31: `file cp --from` and `--overwrite`, `file read`'s `size` always;
+    // 32: `file glob`'s object rows and `--patterns`, `commit get`'s short
+    // `root`, `file read --limit` past 2000 and `file grep -i`
+    assert_eq!(spec.get_int("version"), Some(32));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

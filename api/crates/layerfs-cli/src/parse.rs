@@ -88,6 +88,25 @@ fn value(call: &Call, arg: &Arg, word: &str) -> Result<SdkValue, Usage> {
     }
 }
 
+/// `file glob <project> <branch> <pattern> [pattern ...] [path]`: takes
+/// the globs after the first out of `positionals` (whose table line holds
+/// `on_line` words, the folder last) and answers them. The last word is the
+/// folder when it starts with `/` and holds no `*`, `?` or `[`; every
+/// other word after the first pattern is one more pattern.
+fn more_globs<'w>(positionals: &mut Vec<&'w str>, on_line: usize) -> Vec<&'w str> {
+    // the words after project, branch and the first pattern
+    let after = on_line.saturating_sub(1);
+    if positionals.len() <= after {
+        return Vec::new();
+    }
+    let mut more = positionals.split_off(after);
+    let folder = |word: &&str| word.starts_with('/') && !word.contains(['*', '?', '[']);
+    if more.last().is_some_and(folder) {
+        positionals.extend(more.pop());
+    }
+    more
+}
+
 /// Bytes as text when they are UTF-8, else as bytes.
 fn content(bytes: Vec<u8>) -> SdkValue {
     match String::from_utf8(bytes) {
@@ -155,7 +174,12 @@ fn parse_with(
             Some((flag, inline)) if flag.starts_with("--") => (flag, Some(inline.to_owned())),
             _ => (word.as_str(), None),
         };
+        // `file grep -n`: every match already answers its line number
+        if call.name() == "file.grep" && word == "-n" {
+            continue;
+        }
         let (flag, inline) = match (call.name().as_str(), flag.as_bytes()) {
+            ("file.grep", b"-i") => ("--ignore-case", None),
             ("file.grep", [b'-', short @ (b'A' | b'B' | b'C'), rest @ ..]) => {
                 let flag = match short {
                     b'A' => "--after-context",
@@ -410,6 +434,10 @@ fn parse_with(
         return Err(usage(format!("{named} is missing {}", missing.join(" "))));
     }
     let variadic_paths = call.family == "file" && call.call == "grep";
+    let mut globs: Vec<&str> = Vec::new();
+    if call.family == "file" && call.call == "glob" {
+        globs = more_globs(&mut positionals, on_line.len());
+    }
     if !variadic_paths && positionals.len() > on_line.len() {
         let extra: Vec<&str> = positionals[on_line.len()..].to_vec();
         let (many, verb) = match extra.len() {
@@ -451,6 +479,17 @@ fn parse_with(
         fields.push((
             "paths".to_owned(),
             SdkValue::List(paths.iter().copied().map(SdkValue::text).collect()),
+        ));
+    }
+    if !globs.is_empty() {
+        if fields.iter().any(|(name, _)| name == "patterns") {
+            return Err(usage(
+                "give extra patterns positionally or with --patterns, not both",
+            ));
+        }
+        fields.push((
+            "patterns".to_owned(),
+            SdkValue::List(globs.into_iter().map(SdkValue::text).collect()),
         ));
     }
     if let Some(arg) = secret {

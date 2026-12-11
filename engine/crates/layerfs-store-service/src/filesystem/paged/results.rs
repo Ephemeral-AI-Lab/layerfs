@@ -276,7 +276,7 @@ pub fn glob(
     let skip = if cached.is_some() { 0 } else { page.skip };
     let (mut work, mut seen, mut items, mut more, mut last) =
         (Work::default(), 0u64, Vec::new(), false, None);
-    while let Some((file, _)) = walker.next()? {
+    while let Some((file, entry)) = walker.next()? {
         if visibility.hidden(&file).is_some() {
             continue;
         }
@@ -298,7 +298,9 @@ pub fn glob(
             skipped: 0,
             exhausted: false,
         });
-        items.push(SdkValue::text(file));
+        items.push(crate::filesystem::tree::positional::glob_item(
+            &file, &entry,
+        ));
     }
     complete(
         store,
