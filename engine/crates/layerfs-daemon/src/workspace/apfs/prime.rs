@@ -13,11 +13,13 @@
 //! later mounts of the root, in any Sandbox of the machine, attach it.
 //!
 //! The NFSv3 mount is the complete NFS route: status, Commit and unmount
-//! dispatch on the export's backend. Priming only reads the Store and writes
-//! a file of this daemon's own work directory before the atomic promotion,
-//! so a priming that fails or is cut short by the daemon's end leaves no
-//! cache entry. Larger roots, roots outside the synthetic subset and every
-//! warm root keep the APFSX attach.
+//! dispatch on the export's backend. Priming reads the Store through its
+//! control reader, so it goes on after that Workspace unmounts, and writes
+//! only a file of this daemon's own work directory before the atomic
+//! promotion: it attaches no device, so a priming that fails or that the
+//! daemon's end cuts short leaves no cache entry and nothing attached.
+//! Larger roots, roots outside the synthetic subset and every warm root keep
+//! the APFSX attach.
 use super::{
     image::ApfsCache,
     service::{classify_flat_root, FlatRootKind},
@@ -168,8 +170,9 @@ impl ApfsCache {
     }
 
     fn prime_once(&self, workspace: &BoundWorkspace, root: ObjectId) -> Result<(), String> {
+        // The control reader: this Workspace may unmount while priming reads.
         let operation = workspace
-            .operation()
+            .control_operation()
             .map_err(|error| format!("operation: {error:?}"))?;
         let base = operation
             .workspace()

@@ -89,6 +89,10 @@ impl Helpers {
         self.retained.exits()
     }
     pub fn run(self: &Arc<Self>, helper: &Helper, port: u16, directory: &str) -> Ran {
+        #[cfg(target_os = "macos")]
+        if let Some(ran) = super::direct::run(helper, port, directory, self.helper_wait) {
+            return ran;
+        }
         self.reap();
         let Some(mut command) = helper.command(port, directory) else {
             return Ran::Failed("empty helper command".into());

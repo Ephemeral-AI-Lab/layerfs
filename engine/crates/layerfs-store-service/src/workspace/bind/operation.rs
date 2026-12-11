@@ -103,6 +103,13 @@ impl BoundWorkspace {
         let ports = self.store.ports_for(self.snapshot()?.scope, self.identity);
         self.operation_with_ports(ports)
     }
+    /// An operation over this Workspace's base that reads through the
+    /// Store's control reader, so it keeps reading after the Workspace
+    /// closes (the daemon's background APFSX priming).
+    pub fn control_operation(&self) -> WorkspaceResult<StoreOperation> {
+        let ports = self.store.control_ports_for(self.snapshot()?.scope);
+        self.operation_with_ports(ports)
+    }
     pub(crate) fn captured_operation(
         &self,
         reads: Option<Arc<CapturedLocators>>,

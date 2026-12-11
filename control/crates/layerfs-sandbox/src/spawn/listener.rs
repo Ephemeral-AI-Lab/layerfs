@@ -15,6 +15,12 @@ use std::{
 pub(crate) const MARKER: &[u8] = b"LAYERFS_DAEMON_LISTEN ";
 /// Maximum pause between two reads of a starting daemon's output.
 const MAX_PAUSE: Duration = Duration::from_millis(10);
+/// For the first [`FAST_WINDOW`] the pause stays at most [`FAST_PAUSE`]: a
+/// daemon usually listens within tens of milliseconds, and a doubling pause
+/// would see its line up to [`MAX_PAUSE`] late. A read of the few lines
+/// appended since the last look costs microseconds.
+const FAST_PAUSE: Duration = Duration::from_millis(1);
+const FAST_WINDOW: Duration = Duration::from_millis(200);
 
 /// Waits until `log` names the daemon's loopback address, the daemon is no
 /// longer alive (as `alive` reports), or `wait` ends.
@@ -23,7 +29,8 @@ pub(crate) fn await_listener(
     wait: Duration,
     alive: &dyn Fn() -> bool,
 ) -> Result<u16, RuntimeError> {
-    let deadline = Instant::now() + wait;
+    let started = Instant::now();
+    let deadline = started + wait;
     let mut file = File::open(log)?;
     let mut offset = 0u64;
     let mut line = Vec::new();
@@ -65,6 +72,11 @@ pub(crate) fn await_listener(
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
         std::thread::sleep(pause);
-        pause = (pause * 2).min(MAX_PAUSE);
+        let cap = if started.elapsed() < FAST_WINDOW {
+            FAST_PAUSE
+        } else {
+            MAX_PAUSE
+        };
+        pause = (pause * 2).min(cap);
     }
 }

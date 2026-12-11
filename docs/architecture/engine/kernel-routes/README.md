@@ -98,7 +98,14 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     (newest `<root>.manifest` mtime, which every mount of it refreshes) as
     `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume, root
     hex), so the Sandbox's first mount of that cached root skips the
-    clone-and-attach. Initial Workspace mounts atomically claim the matching slot
+    clone-and-attach. That step also mounts the volume once at
+    `apfs-pre/pre-root.mnt` and unmounts it (`first_mount`): the first
+    `mount(2)` of a freshly attached device costs about 30 ms more than a
+    remount, wherever its image came from. Only when both the unmount and the
+    volume stamp taken just after mount and just before unmount agree does the
+    meta stay; a volume that stayed mounted or changed is ejected and not
+    offered. The daemon then mounts the claimed device as it mounts any
+    freshly attached volume (a `MNT_UNION` window, then `MNT_UPDATE`). Initial Workspace mounts atomically claim the matching slot
     (`take_prestaged_16k` for `Empty`, `take_prestaged_tiny16k` for `Tiny16k`,
     `take_prestaged_root` for that cached root only); any unclaimed slots are
     ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
@@ -148,7 +155,11 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     thread per root (utility QoS) synthesizes the root's image into the
     daemon's own `apfs/prime-<root>.raw` and promotes it into
     `apfs-cache/roots/` exactly as a clean pristine unmount promotes; later
-    mounts of the root, in any Sandbox of the machine, are warm APFSX. The
+    mounts of the root, in any Sandbox of the machine, are warm APFSX. It
+    reads through the Store's control reader (`BoundWorkspace::control_operation`),
+    so it goes on after the Workspace unmounts, and it attaches no device: a
+    background attach that a forced stop's `SIGKILL` interrupts could finish
+    in `diskimagesiod` after the Sandbox's cleanup and stay attached. The
     NFSv3 Workspace keeps the whole NFS route for its lifetime (status,
     Commit and unmount dispatch on the export's backend). A priming that
     fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache

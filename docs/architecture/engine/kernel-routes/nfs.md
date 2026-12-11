@@ -365,6 +365,7 @@ or container, where the environment is passed differently.
 ```text
  Attach:       bind 127.0.0.1:0 -> Server::start -> port P
                helper mount_nfs -o vers=3,tcp,port=P,mountport=P,... <dir>
+                 (macOS default helper: the same mount(2) made in-process)
                client MOUNT MNT "/" -> root handle, AUTH_UNIX
                read host mount table once -> tracked: is <dir> listed?
  Commit:       flush helper (else the export volume's own flush: sync_volume_np
@@ -383,6 +384,7 @@ or container, where the environment is passed differently.
 | The mount point itself is never resolved (a lookup through a wedged mount can block or fail); `listed` compares the configured path and the same name below the canonical mount home. | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) `listed` |
 | A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps `Retained(Detach)` and the export serving. A plain Linux `umount` drops the table entry before the superblock's shutdown, which flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detached_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | A helper past `KILL` and `REAP_WAIT` is reaped in the background by the shared retained queue, with nothing waiting for it or signalling twice. | [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
+| On macOS a helper equal to `Mounter::host`'s default mount, unmount or forced unmount runs in-process: `mount(2)` of type `nfs` with the XDR argument block (`NFS_ARGSVERSION_XDR`) `mount_nfs` builds from the default options (byte-identical to the one captured from `mount_nfs`, `MNT_NOATIME \| MNT_DONTBROWSE`), or `unmount(2)` (`MNT_FORCE` for the forced one). It saves the helper's process start, option parsing and 5 ms exit polling. The call runs on its own thread and is waited for at most `helper_wait`; past it the answer is `Interrupted` with the end not observed, as for a helper that did not finish; `EBUSY` is `Busy`. A configured helper (`LAYERFS_NFS_*`) still runs as a process. | [`direct.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/direct.rs), `mount_with_data` in [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs) |
 
 | MOUNT procedure | Answer |
 | --- | --- |

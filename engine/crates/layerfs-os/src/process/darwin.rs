@@ -227,6 +227,38 @@ fn clear_apfs_union(c_mnt: &CString, base_flags: libc::c_int) {
     }
 }
 
+/// Mounts a file system of type `fstype` at `dir` with `flags` through
+/// `mount(2)`, passing `data` as its type-specific argument block (for
+/// `nfs`, the XDR-encoded `NFS_ARGSVERSION_XDR` arguments `mount_nfs` hands
+/// the kernel).
+#[allow(unsafe_code)]
+pub fn mount_with_data(
+    fstype: &str,
+    dir: &Path,
+    flags: libc::c_int,
+    data: &mut [u8],
+) -> io::Result<()> {
+    let c_type = CString::new(fstype)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "type contains NUL"))?;
+    let c_dir = cpath(dir)?;
+    // SAFETY: `c_type` and `c_dir` are valid NUL-terminated strings and
+    // `data` is a live, writable buffer, all alive for the call; the kernel
+    // reads the argument block within the length it declares.
+    let rc = unsafe {
+        libc::mount(
+            c_type.as_ptr(),
+            c_dir.as_ptr(),
+            flags,
+            data.as_mut_ptr().cast(),
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Unmounts `path` directly via `unmount(2)` (`MNT_FORCE` when `force` is true).
 #[allow(unsafe_code)]
 pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {

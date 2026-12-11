@@ -106,6 +106,11 @@ impl Store {
     pub fn ports_for(self: &Arc<Self>, scope: ObjectId, workspace: WorkspaceId) -> Arc<StorePorts> {
         self.ports_in(scope, Some(workspace), None)
     }
+    /// Ports reading through the Store's control reader rather than a
+    /// Workspace's own: they keep reading after that Workspace closes.
+    pub fn control_ports_for(self: &Arc<Self>, scope: ObjectId) -> Arc<StorePorts> {
+        self.ports_in(scope, None, None)
+    }
     pub(crate) fn captured_ports_for(
         self: &Arc<Self>,
         scope: ObjectId,
