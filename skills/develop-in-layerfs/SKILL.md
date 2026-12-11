@@ -21,7 +21,7 @@ in a mounted Workspace: in a Sandbox, or on this host.
 - The user asks to work on, import or take work out of a project in a Store.
 - A task needs its own history, or several agents work on one project.
 - A dependency install or a build is expensive enough to keep.
-- A Sandbox or a host mount is needed for the platform the project targets.
+- A build or test needs a Sandbox (on `docker` by default), or a host mount for the host's own platform.
 
 Not for: LayerFS operator work (making Stores for other people, backups,
 moving machines) beyond the minimum the project needs; a local checkout the

@@ -23,7 +23,7 @@ afford to lose.
 | Dependencies | a rebuildable cache, not project state: the package cache in the Sandbox's home (`cargo fetch --locked`: 373 MB, 13 s), rebuilt when a Sandbox is recreated; nothing is committed for dependencies |
 | Build output | a project of its own, `<repo>-target`, with one build Branch per concurrent builder, continued from task to task; in the same Store by default, a separate build Store in the lab (`build/<repo>-target`) |
 | Freshness | the tool compares file times, absolute paths and features |
-| Platform | Linux in a Sandbox; macOS on a host mount |
+| Platform | Linux in a Docker Sandbox; a macOS host mount only for a check that needs macOS |
 | Never committed | test executables the next build will not reuse, caches of a different feature set |
 
 The package cache in the Sandbox's home is rebuildable, not project state:

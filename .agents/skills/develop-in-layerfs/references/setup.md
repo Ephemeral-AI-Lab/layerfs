@@ -67,7 +67,7 @@ The host mount is refused on Windows and as root; on Linux it needs FUSE.
 | --- | --- | --- |
 | Which is the slow part: installing dependencies, or building? | Time one cold install and one cold build, and write both down | what is committed, and what is rebuilt |
 | What does the build tool use to decide freshness? | file times, content hashes, absolute paths, flags, features | whether a freshness step is needed on mount ([work](work.md#freshness)) |
-| Which platform must build it? | the target platform of the artifact | Sandbox or host mount, and which one is authoritative |
+| Which platform must build it? | the target platform of the artifact | a Sandbox (on `docker` by default); a host mount only when the artifact must be built for this host's platform |
 | What must never be committed? | secrets, local caches, per-platform artifacts, throwaway test output | `.gitignore`, the prune step, `/.lww` |
 
 Two profiles cover most projects:

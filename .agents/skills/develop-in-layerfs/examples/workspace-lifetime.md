@@ -13,7 +13,7 @@ keep the Workspace mounted while the task runs.
 | --- | --- | --- |
 | a command, a check, a format, a quick test | **one-shot**: mount, exec, then commit or discard, unmount (0.15–0.25 s; #887, 2026-12-02) | nothing to keep; no overlay left on disk |
 | a build iterated before its result is worth committing | **long-lived for the task**, committed once at the end | per-call commits would record every intermediate build |
-| repeated builds on a host mount | long-lived for the task | a cold mount's first build is slower than a warm one |
+| repeated builds in one mount | long-lived for the task | a cold mount's first build is slower than a warm one |
 | dev servers, watchers, browser tests, a daemon under test | long-lived while they run | they outlive one command |
 | keeping it warm for the next task | **never**: commit, unmount, mount next time | the overlay stays at its peak size, and the mount does not follow its Branch |
 

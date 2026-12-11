@@ -2,8 +2,10 @@
 
 > **Status:** Current general guide. Measured on a TypeScript repository
 > (esbuild) in the #887 lab, 2026-12-03 and 2026-12-04: LayerFS 2.0, a
-> PostgreSQL Store, a macOS host mount. pnpm, Yarn Plug'n'Play and framework
-> build caches were not measured.
+> PostgreSQL Store. That run built on a macOS host mount; the loop below
+> builds in a Docker Sandbox instead (owner, 2026-12-11), which was not
+> timed on this repository. pnpm, Yarn Plug'n'Play and framework build
+> caches were not measured.
 
 ## When
 
@@ -19,7 +21,7 @@ walking up from the importing file.
 | Dependencies | committed with the source, written only by the install step, from one platform |
 | Build | cheap: the bundler 1 s, the type checker 11 s; output (`lib/`, `.dev*/`) is never committed |
 | Freshness | the bundler and the type checker use content and configuration, not only times |
-| Platform | the build ran on a macOS host mount: the bundler's native packages are that platform's |
+| Platform | Linux in a Docker Sandbox: install, build and test there, so the committed `node_modules` holds Linux's native packages (the bundler's binary is per platform). A macOS host mount only when the artifact must be built for macOS, and then do not commit `node_modules` from both platforms |
 | Merge | `/.lww` = `%include .gitignore` for `node_modules/` and generated output |
 
 ## The layout
@@ -48,7 +50,7 @@ show it as untracked.
 | import from a fresh clone after the install | 968 MB in 70,732 files; the Store grew 363 MB with `.git` |
 | fork | no bytes: a fork shares every object with `main` |
 | sync from upstream, no dependency change | 16 s |
-| host mount | 1 s |
+| mount (a macOS host mount in this run) | 1 s |
 | build script writing `lib/` | 1 s; `lib/` is 9 files, 6.2 MB |
 | type check | 11 s |
 | one page's tests | 3 s |
@@ -61,14 +63,17 @@ show it as untracked.
 ```text
 layerfs branch fork <store>/<repo> <task> main
 layerfs file edit <store>/<repo> <task> /src/app.ts --old-string ... --new-string ... -m ...
-layerfs workspace mount <store>/<repo> <task> --host --path /abs/empty --name <task>
-(cd /abs/empty && node scripts/build.mjs && npm test)
-layerfs workspace unmount host:<task> --discard
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task>
+layerfs workspace exec <sandbox>:<task> 'node scripts/build.mjs && npm test' --stream
+layerfs workspace unmount <sandbox>:<task> --discard
 ```
 
-The edits are already Commits on the Branch; `--discard` drops only the
-build and test output the mount made. For the next edit, edit again and
-remount: a host mount takes about a second.
+Edit with `file` calls, never in the mount: the edits are already Commits on
+the Branch, and `--discard` drops only the build and test output the mount
+made. For the next edit, edit again and remount; a mount takes well under a
+second. The Sandbox runs on `docker` unless the user named another machine
+([setup](../references/setup.md#2-where-commands-run)); a host mount is for
+git and the pull request.
 
 ## Check
 
@@ -86,7 +91,7 @@ remount: a host mount takes about a second.
   build.
 - **Nothing keeps generated output out of a Commit except how you work.**
   `.gitignore` and `/.lww` filter nothing from a `workspace commit`.
-- **The install is one platform's.** A Linux Sandbox needs its own install of
-  the platform-specific packages; the option is to install per mount from a
-  warm cache in the Sandbox's home, and to keep that install out of the
-  Store.
+- **The install is one platform's.** Install in the Sandbox, so the
+  committed tree is Linux's. A project that must also build on macOS installs
+  per mount from a warm cache in the Sandbox's home instead, and keeps that
+  install out of the Store.

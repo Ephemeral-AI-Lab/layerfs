@@ -21,7 +21,7 @@ the same choices.
 | Store | `<name>`: `<sqlite on machine M>` / `<PostgreSQL URL>` |
 | Machines attached | `<machine>`: `<what it does>` |
 | Sandbox | `<name>` on `<machine>`, image `<image>`, `<K>` Workspaces |
-| Host mount | `<for what>` (`--host --path <folder>`) |
+| Host mount | `<git and the pull request>` / `<a check that needs this host's platform>` (`--host --path <folder>`); edits use `file` calls and builds run in the Sandbox |
 | Who decides | `<person>`: upgrades, removals, compaction, backups |
 
 ## The build profile
@@ -33,7 +33,7 @@ the same choices.
 | Dependencies | `<committed>` / `<installed per mount from a cache>` |
 | Build output | `<rebuilt per mount and discarded>` / `<kept on Branch <branch> of <store>/<project>-target>` |
 | Freshness | `<content hash: nothing extra>` / `<file times: touch changed paths>` / `<manifest of the tool's own times>` |
-| Platform | `<Sandbox on machine M>` / `<host mount>`: `<why>` |
+| Platform | `<Sandbox on machine M (docker by default)>` / `<host mount>`: `<why the host's platform is needed>` |
 | Never committed | `<paths>` |
 | Merge rules | `/.lww`: `<patterns>` |
 
@@ -77,7 +77,7 @@ Answering the same checklist for LayerFS itself (#350, 2026-12-08/09):
 | Dependencies | the package cache in the Sandbox home, rebuilt when the Sandbox is recreated: 373 MB, 13 s |
 | Build output | a build Branch per builder in its own project, one writer, Workspaces named after the build Branch; a separate build Store in the lab |
 | Freshness | the tool compares file times; a manifest of the tool's own times took a task from 4 min 11 s to 1.2 s |
-| Platform | Linux in a Sandbox; macOS on a host mount |
+| Platform | Linux in a Docker Sandbox; a macOS host mount only for a check that needs macOS |
 | What stays warm | the build Branch, pruned by listing (46.6 GB of 75 freed once) |
 | Who decides | the owner: upgrades, Branch removal, compaction, backups |
 
