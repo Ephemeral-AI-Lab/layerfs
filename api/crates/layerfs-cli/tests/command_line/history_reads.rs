@@ -3,6 +3,7 @@
 //! it was forked at, and a modified file with no patch says why.
 use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
+use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 use std::process::Output;
 
@@ -118,7 +119,7 @@ fn an_empty_list_and_a_missing_patch_say_why() {
         call(&home, &words)
     };
     let answer = json::parse(&ok(diff(&["--json"]))).unwrap();
-    let Some(layerfs_protocol::sdk::SdkValue::List(items)) = answer.get("items") else {
+    let Some(SdkValue::List(items)) = answer.get("items") else {
         panic!("{answer:?}")
     };
     let item = |path: &str| {
@@ -202,13 +203,44 @@ fn a_cut_message_ends_in_an_ellipsis_and_takes_no_column() {
         &["commit", "list", "s/p", "dev", "--json"],
     )))
     .unwrap();
-    let Some(layerfs_protocol::sdk::SdkValue::List(items)) = rows.get("items") else {
+    let Some(SdkValue::List(items)) = rows.get("items") else {
         panic!("{rows:?}");
     };
     let flag = items[1].get("message_truncated");
-    assert_eq!(
-        flag,
-        Some(&layerfs_protocol::sdk::SdkValue::Bool(true)),
-        "{rows:?}"
+    assert_eq!(flag, Some(&SdkValue::Bool(true)), "{rows:?}");
+}
+
+/// A fork of a task Branch lists none of that Branch's Commits (Quarry v4,
+/// 2026-12-12): its list ends at the Commit it was forked at, and a Commit
+/// on the fork lists alone.
+#[test]
+fn a_fork_of_a_task_branch_lists_only_its_own_commits() {
+    let source = tempdir("history-fork-src");
+    let home = tempdir("history-fork-home");
+    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    write(&home, "dev", "/a.txt", b"a\n");
+    ok(call(&home, &["branch", "fork", "s/p", "sub", "dev"]));
+    let fresh = ok(call(&home, &["commit", "list", "s/p", "sub"]));
+    assert!(
+        fresh.starts_with("(none: no Commits since the Branch was forked"),
+        "{fresh}"
     );
+    write(&home, "sub", "/b.txt", b"b\n");
+    let rows = json::parse(&ok(call(
+        &home,
+        &["commit", "list", "s/p", "sub", "--json"],
+    )))
+    .unwrap();
+    let Some(SdkValue::List(items)) = rows.get("items") else {
+        panic!("{rows:?}");
+    };
+    assert_eq!(items.len(), 1, "{rows:?}");
+    let dev = json::parse(&ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]))).unwrap();
+    assert_eq!(rows.get("forked_from"), dev.get("commit"), "{rows:?}");
 }

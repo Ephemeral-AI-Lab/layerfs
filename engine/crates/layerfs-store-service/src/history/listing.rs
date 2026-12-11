@@ -587,7 +587,11 @@ pub fn commits(
         None => NodeId::Layer(stack.head_layer),
     };
     let limit = limit?;
+    // a Branch's own Commits end where it was forked, also when that is
+    // another Branch's Commit
+    let fork = record.as_ref().and_then(|record| record.forked_from);
     let chain = |node: NodeId| match (node, branch == MAIN) {
+        _ if fork == Some(node) => None,
         (NodeId::Layer(_), true) | (NodeId::Commit(_), false) => Some(node),
         _ => None,
     };
@@ -627,6 +631,9 @@ pub fn commits(
                             "Commit is not in this project",
                             SdkValue::Null,
                         ));
+                    }
+                    if fork == Some(NodeId::Commit(record.id)) {
+                        break 'walk;
                     }
                     let saved = Saved::Commit(Box::new(record));
                     current = parent(&saved).and_then(chain);
