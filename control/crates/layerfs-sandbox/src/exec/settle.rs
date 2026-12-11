@@ -14,7 +14,7 @@ use crate::record::exec::{self, ExecRecord, Route};
 use crate::record::lock_in;
 use crate::{Cancelled, Stop};
 use layerfs_home::disk::{log_line, now_ms, write_entity};
-use layerfs_home::reply::outcome::{failed, refused};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::Duration;
@@ -327,8 +327,19 @@ pub fn settle(
         }
     }
     let path = (live.first().map(|(_, r)| r)).or(claimed.first().map(|(_, r, _)| r));
-    let whose = match (workspace, path) {
-        (Some(_), Some(record)) => format!("Workspace {sandbox}:{}", record.path),
+    // The Workspace as its caller writes it, `<sandbox>:<name>` (#1147); a
+    // Workspace with no name only by its kernel path, which no call takes
+    // as a handle, so it gets no cancel command to run.
+    let named = match (workspace, path) {
+        (Some(_), Some(record)) => record
+            .name
+            .as_deref()
+            .map(|name| format!("{sandbox}:{name}")),
+        _ => None,
+    };
+    let whose = match (workspace, path, &named) {
+        (_, _, Some(handle)) => format!("Workspace {handle}"),
+        (Some(_), Some(record), None) => format!("Workspace {sandbox}:{}", record.path),
         _ => format!("Sandbox {sandbox}"),
     };
     if live.is_empty() {
@@ -336,17 +347,29 @@ pub fn settle(
     }
     let ids = || SdkValue::List(live.iter().map(|(_, r)| SdkValue::text(&r.id)).collect());
     if !force {
-        return Err(SdkRefusal {
+        let cancel = match (&named, workspace) {
+            (Some(handle), _) => format!("`layerfs workspace cancel {}`", shell_word(handle)),
+            (None, Some(_)) => "`layerfs workspace cancel`".to_owned(),
+            (None, None) => "`layerfs workspace cancel` in each Workspace".to_owned(),
+        };
+        let refusal = SdkRefusal {
             code: "Busy".to_owned(),
             message: format!(
-                "{whose} still runs {} command(s): cancel them with workspace.cancel, or \
-                 pass force: true to cancel them first",
+                "{whose} still runs {} command(s): cancel them with {cancel}, or pass \
+                 `--force` to cancel them first",
                 live.len()
             ),
             detail: SdkValue::map([
                 ("execs", ids()),
                 ("next", SdkValue::map([("running", ids())])),
             ]),
+        };
+        return Err(match &named {
+            Some(handle) => with_fix(
+                refusal,
+                format!("layerfs workspace cancel {}", shell_word(handle)),
+            ),
+            None => refusal,
         });
     }
     let grace = Duration::from_millis(GRACE_MS as u64);
