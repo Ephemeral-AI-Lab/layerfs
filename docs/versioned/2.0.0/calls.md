@@ -574,7 +574,8 @@ publication answers as a Commit. Every id in an answer is the full id.
   when the destination gains no new or changed file contents, keeping the
   incoming node's metadata. A divergent merge or a content-changing advance
   writes one merge Commit. New and
-  content-changed files take the merge time. When `branch` already holds
+  content-changed files take the merge time; a file with the same bytes and
+  a folder with the same listing keep the destination's time. When `branch` already holds
   `from`, a merge in place answers `unchanged`. `--into NEW` writes the result to a new
   Branch and leaves `branch` as it is (1.1.0's form). `--expected C`
   refuses `Conflict` unless `branch`'s head is `C`, its `commit` being the
@@ -590,7 +591,9 @@ publication answers as a Commit. Every id in an answer is the full id.
   ("merged", "fast_forward" or "unchanged"), branch, parent, second_parent,
   merge_base, root, units, units_count`.
 - **`publish`** publishes the Branch's head, or with `--at` one Commit of
-  its history (a Commit `main` already holds answers `unchanged`).
+  its history (a Commit `main` already holds answers `unchanged`, as does
+  one whose only changes are times: a file with the same bytes and a folder
+  with the same listing keep `main`'s time).
   `--expected C` refuses `Conflict` unless `main`'s head is `C`; without it
   the call is refused `Conflict` when `main` gained a publication since the
   Branch forked (merge `main` in and publish again), and `--force` publishes

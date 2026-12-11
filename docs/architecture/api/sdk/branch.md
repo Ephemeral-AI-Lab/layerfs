@@ -205,7 +205,8 @@ changes. If `branch` already holds `from`, merging in place answers `unchanged`.
 A divergent merge or an advance that brings in file contents writes one
 merge Commit, with `branch`'s head as `parent` when it is a Commit and
 `from`'s head as `second_parent`. In a merge Commit, new and content-changed
-files take the merge time, and unchanged files keep the destination's time.
+files take the merge time, and unchanged files keep the destination's time,
+as do folders whose listing (names and the inodes they bind) is unchanged.
 The merge time is the merge's own wall clock (later when a changed file
 already holds a later time), so a source the merge changed looks newer than
 output built before it. Two merges of the same sides therefore give the
@@ -268,11 +269,14 @@ Publishes the Branch's head, or with `--at` one Commit of its history, as
 `main`'s next head. `commit` is `main`'s new head. A Commit `main` already
 holds, or whose tree equals `main`'s head, answers `unchanged` with
 `main`'s head. `previous` is `main`'s head before, when it was not the
-Branch's base. The new Layer prepares file mtimes relative to the
-previous `main`: new or content-changed inodes get the publication clock,
-and unchanged inodes retain the destination's time. A byte-identical
-replacement at the same path also keeps that time when its new inode has
-one link. The Layer's `root`
+Branch's base. The new Layer prepares mtimes relative to the
+previous `main`: new or content-changed files get the publication clock,
+and unchanged inodes retain the destination's time: a file with the same
+bytes and a folder with the same listing keep it even when the Branch
+saved a new time for them (a `touch`), so a Branch whose only changes are
+times publishes as `unchanged`. A byte-identical replacement at the same
+path also keeps that time when its new inode has one link, and so does a
+folder replaced by one with the same listing. The Layer's `root`
 is its own immutable tree. `source_commit` still identifies the original
 Branch Commit, including when that Commit came from a Git checkout in a
 Workspace. Historical pins read the metadata recorded by their own roots

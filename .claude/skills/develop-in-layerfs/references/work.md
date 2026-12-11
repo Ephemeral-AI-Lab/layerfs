@@ -166,7 +166,9 @@ compares file times then takes stale output as fresh: a gate once ran 64 of
 2031 tests and reported a pass. The merge time is the merge's own clock, so
 two merges of the same sides differ only in those times: `commit diff`
 between them lists the paths as `mtime`, not `modified`; a saved `touch`
-reads `mtime` too.
+reads `mtime` too. A `touch` stays on its Branch: publish and merge give a
+file with the same bytes, and a folder with the same listing, the
+destination's time.
 
 The record says what the build tool compares. Content hashes: nothing to do.
 File times: every build on reused output starts with this step, not only
