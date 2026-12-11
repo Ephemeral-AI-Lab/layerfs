@@ -48,11 +48,13 @@ const METADATA_METHODS: [&str; 5] = [
 
 /// The fields a file write request's header may carry; content and changes
 /// never travel in it.
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 17] = [
     "branch",
     "path",
     "from",
     "to",
+    "at",
+    "overwrite",
     "mode",
     "message",
     "caller",

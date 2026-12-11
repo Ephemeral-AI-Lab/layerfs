@@ -2,6 +2,7 @@
 //! canonical construction publishes the whole change list; validation failures
 //! close only that private overlay. An uncertain Commit keeps its Workspace in
 //! the StoreService with its failure.
+use super::copy_at::Sources;
 use super::mutation::Mutation;
 use super::preview::Preview;
 use crate::filesystem::{root, tree::visibility::Visibility};
@@ -90,8 +91,16 @@ pub enum Change<'a> {
     Chmod { path: String, mode: u32 },
     /// Remove the entry; a folder that is not empty only when `recursive`.
     Rm { path: String, recursive: bool },
-    /// Copy the entry, recursively.
-    Cp { from: String, to: String },
+    /// Copy the entry, recursively: as the call's Workspace holds it, or
+    /// with `at` (a Branch name, `main`, or a Commit id or prefix) as that
+    /// one Commit holds it. An existing `to` is refused `Exists` unless
+    /// `overwrite`, which replaces it.
+    Cp {
+        from: String,
+        to: String,
+        at: Option<&'a str>,
+        overwrite: bool,
+    },
     /// Rename the entry.
     Mv { from: String, to: String },
 }
@@ -165,7 +174,12 @@ pub fn commit(
         }
     };
     let result = crate::telemetry::timed("files.change", |_| {
-        change(&workspace, changes, &options, branch_name, since.as_ref())
+        let call = Call {
+            project,
+            branch: branch_name,
+            since: since.as_ref(),
+        };
+        change(&workspace, changes, &options, call)
     })?;
     let (replaced, preview) = match result {
         Ok(result) => result,
@@ -379,6 +393,14 @@ fn lookup_answer(
     }
 }
 
+/// What a change run needs of its call besides the changes: the project
+/// and Branch it writes, and the Commit `unchanged_since` resolved to.
+struct Call<'c> {
+    project: &'c str,
+    branch: &'c str,
+    since: Option<&'c super::guard::Since>,
+}
+
 /// Applies `changes` to the private Workspace: how many texts its edits
 /// replaced, or the first refused change's refusal, after the changes
 /// before it are finished in the overlay.
@@ -386,9 +408,13 @@ fn change(
     workspace: &crate::store::BoundWorkspace,
     mut changes: Changes<'_, '_>,
     options: &WriteOptions<'_>,
-    branch: &str,
-    since: Option<&super::guard::Since>,
+    call: Call<'_>,
 ) -> Result<Result<(u64, Option<Preview>), SdkRefusal>, SdkRefusal> {
+    let Call {
+        project,
+        branch,
+        since,
+    } = call;
     // The bound node's raw tree and markers: the private Workspace's overlay
     // already whiteouts a hidden path, so its absence there is ambiguous.
     // The base view distinguishes a hidden path (a `Removed` refusal for
@@ -439,6 +465,7 @@ fn change(
     mutation.create_parents = options.create_parents;
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
+    let mut sources = Sources::default();
     // the paths the call changed, for `unchanged_since`
     let mut changed = Vec::new();
     for index in 0.. {
@@ -542,7 +569,21 @@ fn change(
                 Change::Chmod { path, mode } => mutation.chmod(path, *mode),
                 // `rm` treats a hidden path as absent for the same reason.
                 Change::Rm { path, recursive } => mutation.remove(path, *recursive),
-                Change::Cp { from, to } => match mutation.copy(from, to, index as u64) {
+                Change::Cp {
+                    from,
+                    to,
+                    at: Some(at),
+                    overwrite,
+                } => {
+                    let source = sources.get(&workspace.store, project, at)?;
+                    mutation.copy_at(source, from, to, index as u64, *overwrite)
+                }
+                Change::Cp {
+                    from,
+                    to,
+                    at: None,
+                    overwrite,
+                } => match mutation.copy(from, to, index as u64, *overwrite) {
                     Err(refusal) if refusal.code == "NoSuchPath" => match removed(from)? {
                         Some(hidden) => Err(hidden),
                         None => Err(refusal),
@@ -595,7 +636,7 @@ fn at_change(mut refusal: SdkRefusal, index: usize, change: Option<&Change<'_>>)
         Some(Change::Mkdir { path, .. }) => name("mkdir", path, None),
         Some(Change::Chmod { path, .. }) => name("chmod", path, None),
         Some(Change::Rm { path, .. }) => name("rm", path, None),
-        Some(Change::Cp { from, to }) => name("cp", from, Some(to)),
+        Some(Change::Cp { from, to, .. }) => name("cp", from, Some(to)),
         Some(Change::Mv { from, to }) => name("mv", from, Some(to)),
         None => {}
     }

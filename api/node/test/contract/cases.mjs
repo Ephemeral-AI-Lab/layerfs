@@ -116,7 +116,7 @@ export const steps = [
     { op: "write", path: "/d/abc.txt", content: { base64: "QUJD" } },
     { op: "write", path: "/d/empty.txt", content: "" },
     { op: "edit", path: "/d/é☃.json", old_string: '"s":"é☃"', new_string: '"s":""' },
-    { op: "cp", from: "/d/abc.txt", to: "/d/abc2.txt" },
+    { op: "cp", path: "/d/abc.txt", to: "/d/abc2.txt" },
     { op: "mv", from: "/d/abc2.txt", to: "/d/moved.txt" },
     { op: "chmod", path: "/d/moved.txt", mode: "0755" },
   ]], { message: "nested", detail: true }, { check: (v) => assert.deepEqual([v.outcome, v.message], ["committed", "nested"]) }),

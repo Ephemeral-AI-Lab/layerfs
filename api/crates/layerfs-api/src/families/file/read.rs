@@ -8,11 +8,11 @@ use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::file::{read, FileRead};
 
-/// `text` for a text file (an empty one `""`); `binary` and `size` for one
-/// that is not text (the short form shows `size` only then, the long form
-/// always); `next_line` while lines are left.
+/// `text` for a text file (an empty one `""`), `binary` for one that is
+/// not text; `size`, the whole file's bytes, always, so a window that is
+/// not the whole text shows it; `next_line` while lines are left.
 const FORM: Form = Form::of(
-    &["text"],
+    &["text", "size"],
     &[
         "start_line",
         "commit",
@@ -21,7 +21,6 @@ const FORM: Form = Form::of(
         "next_offset_proof",
         "line_truncated",
         "binary",
-        "size",
     ],
     &[
         "text",
@@ -38,17 +37,12 @@ const FORM: Form = Form::of(
         "end_line",
     ],
 )
-.short_when(&[("size", binary), ("commit", paged)]);
+.short_when(&[("commit", paged)]);
 
 fn paged(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {
     fields
         .iter()
         .any(|(key, value)| key == "next_line" && matches!(value, SdkValue::Int(_)))
-}
-
-/// Whether the read file is not text.
-fn binary(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {
-    (fields.iter()).any(|(key, value)| key == "binary" && *value == SdkValue::Bool(true))
 }
 
 /// Its table entry.

@@ -26,7 +26,7 @@ The `file` calls: read a Branch's files at its head or at a Commit without a mou
 
 | Call | Kind | Answer | MCP |
 | --- | --- | --- | --- |
-| [`file.read`](#fileread) | read, line window | `text`, or `binary` and `size` | `work` |
+| [`file.read`](#fileread) | read, line window | `text` and `size`, or `binary` and `size` | `work` |
 | [`file.stat`](#filestat) | read | `type`, `size`, `mode` | `admin` |
 | [`file.list`](#filelist) | read, paged | `{path, type}` rows | `work` |
 | [`file.glob`](#fileglob) | read, paged | paths | `work` |
@@ -88,7 +88,7 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset
 
 | Answer | Keys |
 | --- | --- |
-| short | `text` for text files, including an empty string. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `next_offset`, `next_offset_proof`, `line_truncated`, `binary`, `size` |
+| short | `text` for text files, including an empty string, and `size`, the whole file's bytes. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `next_offset`, `next_offset_proof`, `line_truncated`, `binary` |
 | long | `text, next_line, next_offset, next_offset_proof, line_truncated, binary, size, commit, root, path, start_line, end_line` |
 | call | a line window: `line`, `limit` and optional `offset` with `offset_proof`; writes one call-log line; MCP `work` |
 
@@ -96,8 +96,13 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset
 `next_offset` give the next line and, when available, its byte offset.
 `next_offset_proof` authenticates the byte offset and the validated text prefix.
 `line_truncated` says a long line was cut. A file that is not text answers
-`binary: true` and its `size` instead of `text` (the short form shows `size`
-only then; the long form always). The CLI numbers each displayed line and
+`binary: true` instead of `text`. Every answer carries `size`, the whole
+file's bytes, so a window that is not the whole text shows it: one read
+answers at most about 48 KiB of text, and a caller that pipes one
+`--json` answer on gets only that window. To take a whole file from another
+Branch or Commit, copy it with `file cp --from` (no bytes leave the Store);
+to read all of its text, page with `--line <next_line> --at <commit>` until
+no `next_line` is left. The CLI numbers each displayed line and
 prints the pinned next command (`--at`, `--offset`, `--offset-proof`, `--line`) on stderr. In
 JSON, resume with `next_line` as `line`, `next_offset` as `offset`, `next_offset_proof` as `offset_proof`, and the returned
 `commit` as `at`. The long form also includes `end_line`.
@@ -577,16 +582,18 @@ $ layerfs file mv shop/api agent /src/lib/a.txt /src/lib/b.txt
 Copy a path, a folder with everything in it; one Commit.
 
 ```text
-CLI     layerfs file cp <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]
-Node    await layerfs.file.cp(project, branch, from, to, { expected, unchanged_since, message })
+CLI     layerfs file cp <project> <branch> <path> <to> [--from R] [--overwrite] [--expected C] [--unchanged-since C] [-m msg]
+Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
-| `branch` | name | a Branch name |
-| `from` | text | the absolute path copied |
+| `branch` | name | a Branch name, the one written |
+| `path` | text | the absolute path copied |
 | `to` | text | the absolute path of the copy |
+| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
+| `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
 | `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
@@ -598,13 +605,40 @@ Node    await layerfs.file.cp(project, branch, from, to, { expected, unchanged_s
 | call | writes one call-log line; MCP `admin` |
 
 Copies a path, a folder with everything in it, with `mv`'s path rules. New
-entries get new inode serials; a file seen twice (a hard link) becomes a
-link to its first copy, tracked in the private overlay's indexed records,
-not in memory; bytes are copied in 128 KiB windows.
+entries get new inode serials and keep their modes; a file seen twice (a
+hard link) becomes a link to its first copy, tracked in the private
+overlay's indexed records, not in memory; bytes are copied in 128 KiB
+windows, binary or text alike, inside the Store: none pass through the
+caller.
+
+With `--from R` the path is read from another tree: `R` is `main`, a Branch
+name, else a Commit id or a prefix of 8 or more characters, as `commit
+diff` reads its references. It is resolved once, when the call starts, to
+the one Commit it stands at, and every byte is read from that Commit's
+immutable tree, so a Branch that moves meanwhile cannot tear the copy. `to`
+may then equal `path` (`take main's version`), and nothing under `path` in
+the written Branch is read. An unknown `R` is `NotFound` (detail `code`
+`NoSuchBranch`, or `NoSuchCommit` for an id), a path `R` does not hold
+`NotFound` naming it (`/a.txt does not exist at main@32bec26c8d9fe7`), one
+the project hides at `R` `NotFound` (raised `Removed`). The Commit that
+follows chunks the copy as any write's, so the content objects `R` already
+holds are reused, not stored again: a 200,000-byte binary copied to a new
+path grew a test Store by 7 small objects (1,273 canonical bytes).
+
+`to` must not exist, else `Exists`, unless `--overwrite`: a file copied
+onto a file is refilled in place (its inode kept; only the windows that
+differ are written, and its mode set to the source's), anything else at
+`to` is removed with everything under it first. Without `--from`,
+`--overwrite` refuses a `path` inside `to` (`InvalidInput`, `source and
+destination overlap`). `--unchanged-since` covers `to`, with everything
+under it; `path` is only read. A copy that leaves the Branch as it was
+answers `unchanged`. The parent of `to` must exist, as without `--from`.
 
 ```console
 $ layerfs file cp shop/api agent /docs/a.txt /src/lib/a.txt
 {"commit":"12d6ccf6b37d590640d1bddd29622928ad04aa505886f8000d4c8b0bc56af0aa3c"}
+$ layerfs file cp s/p task /big.txt /big.txt --from main --overwrite --unchanged-since "$H" --json
+{"commit":"1287f36f5840b64b883a1e33d662dbcdd7f4894dd27f6a30f334904ebf61dc7203"}
 ```
 
 ### file.apply
@@ -636,8 +670,8 @@ before it, and the first refused change stops the call with nothing
 committed. The refusal keeps its own code; its message starts with the
 change's 0-based index in the list and, when known, its `op` and path,
 `changes[1] (edit /src/app.js): the old text is not in /src/app.js`, and its
-detail carries `index`, `op` and `path` (a `cp` or `mv` names `from` as
-`path`, with `to`). An empty list commits nothing and answers `unchanged`.
+detail carries `index`, `op` and `path` (a `cp` names the path copied and
+an `mv` its `from` as `path`, with `to`). An empty list commits nothing and answers `unchanged`.
 `layerfs help file apply` shows both input forms with an example of each.
 Text output echoes the first 20 changed lines, then how many more; `--json`
 answers every line the answer holds. In the shell
@@ -657,7 +691,7 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
 | `rm` | `path`, `recursive` | remove a path |
-| `cp` | `from`, `to` | copy, keeping hard links |
+| `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path
@@ -676,7 +710,7 @@ printf '%s' '[{"op":"write","path":"/b.txt","content":"b\n"},{"op":"mkdir","path
 | --- | --- | --- |
 | `InvalidInput` | a bad argument, change or cursor; a write to `main` (raised `ReadOnly`); a folder where a file is needed, a binary file read as text, a non-empty folder without `--recursive`; a path outside a folder scope (`out of scope: path`); an `--unchanged-since` that is not a Commit id or a prefix of 8 or more characters | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
 | `NotFound` | the Store, project, Branch, Commit or path is missing; a path the project hides; an `--unchanged-since` Commit that is not in the Branch's history (raised `NotInHistory`) | [`resolve.rs`](../../../../control/crates/layerfs-store/src/admin/route/resolve.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
-| `Exists` | `mv` or `cp` onto a path that exists | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
+| `Exists` | `mv`, or `cp` without `--overwrite`, onto a path that exists | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | `Conflict` | the head is not `--expected`; a path the call changes changed since `--unchanged-since` (`reason` `changed`), or exists with `--create` (`reason` `exists`); or the Branch moved during the write and a changed path conflicts; nothing is committed; `commit` names the head and `conflicts` the paths (a head guard names none) | same, [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | `Capacity` | the Commit had no room | same |
 | `Busy`, `Unresolved`, `Unavailable` | a move or remove holds the Store; the worker is not reached | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |

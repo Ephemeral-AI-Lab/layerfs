@@ -59,7 +59,14 @@ fn refused_unread(change: &Arg<Change<'_>>) -> bool {
             permitted(path, InodeKind::Directory, mode.unwrap_or(0o755)).is_err()
         }
         Ok(Change::Rm { path, .. }) => *path == "/",
-        Ok(Change::Cp { from, to } | Change::Mv { from, to }) => overlap(from, to).is_err(),
+        Ok(Change::Cp {
+            from,
+            to,
+            at: None,
+            overwrite,
+        }) => overlap(from, to, *overwrite).is_err(),
+        Ok(Change::Cp { .. }) => false,
+        Ok(Change::Mv { from, to }) => overlap(from, to, false).is_err(),
         Ok(Change::Write { .. } | Change::Chmod { .. } | Change::Patch { .. }) => false,
         // A listed streamed write is refused before it reads (it has no
         // streamed input); streamed changes are never planned.
@@ -77,7 +84,12 @@ fn paths<'a>(change: &'a Change<'_>) -> [Option<&'a str>; 2] {
         | Change::Mkdir { path, .. }
         | Change::Chmod { path, .. }
         | Change::Rm { path, .. } => [Some(path), None],
-        Change::Cp { from, to } | Change::Mv { from, to } => [Some(from), Some(to)],
+        // a copy from another Commit reads `from` in that Commit's tree
+        Change::Cp {
+            from, to, at: None, ..
+        }
+        | Change::Mv { from, to } => [Some(from), Some(to)],
+        Change::Cp { to, .. } => [Some(to), None],
     }
 }
 

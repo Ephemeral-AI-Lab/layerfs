@@ -336,6 +336,39 @@ impl<'a> Mutation<'a> {
         self.write_at(serial, offset, piece)?;
         Ok(true)
     }
+    /// Refills the existing regular file `target` with `length` bytes that
+    /// `read` answers from an offset, a window at a time, and gives it
+    /// `mode`. Like [`Self::write_stream`], a piece is compared while every
+    /// byte before it was the same and only what differs is written.
+    pub(super) fn refill(
+        &mut self,
+        target: &ViewStat,
+        mode: u32,
+        length: u64,
+        mut read: impl FnMut(&Self, u64) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let existing = target.logical_len;
+        let (mut changed, mut offset) = (false, 0u64);
+        while offset < length {
+            let piece = read(self, offset)?;
+            if piece.is_empty() {
+                return Err(args::failed("copy shortened"));
+            }
+            for part in piece.chunks(layerfs_protocol::duplex::MAX_PLAINTEXT_BYTES) {
+                let end = offset + part.len() as u64;
+                let same = !changed && end <= existing;
+                changed |= self.put(target.serial, same, offset, part)?;
+                offset = end;
+            }
+        }
+        if changed || existing != offset {
+            self.truncate(target.serial, offset)?;
+        }
+        if target.metadata.mode != mode {
+            self.set_mode(target.serial, mode)?;
+        }
+        Ok(())
+    }
     fn set_mode(&mut self, serial: u64, mode: u32) -> Result<()> {
         self.apply(Operation::SetAttributes {
             serial,

@@ -218,8 +218,7 @@ pub struct FileMkdir {
     pub guard: Guard,
 }
 
-/// `file.mv(project, branch, from, to, { expected, message })`; `file.cp`
-/// takes the same.
+/// `file.mv(project, branch, from, to, { expected, message })`.
 #[derive(Clone, Debug, Default)]
 pub struct FileMv {
     /// The project.
@@ -234,8 +233,26 @@ pub struct FileMv {
     pub guard: Guard,
 }
 
-/// `file.cp`'s request.
-pub type FileCp = FileMv;
+/// `file.cp(project, branch, path, to, { from, overwrite, expected,
+/// unchanged_since, message })`.
+#[derive(Clone, Debug, Default)]
+pub struct FileCp {
+    /// The project.
+    pub project: String,
+    /// The Branch written.
+    pub branch: String,
+    /// The path copied.
+    pub path: String,
+    /// Where to.
+    pub to: String,
+    /// The Branch, `main` or Commit (an id or a prefix of 8 or more
+    /// characters) `path` is copied as; the Branch's own head when absent.
+    pub from: Option<String>,
+    /// Replace what `to` holds instead of refusing `Exists`.
+    pub overwrite: bool,
+    /// The head guard and message.
+    pub guard: Guard,
+}
 
 /// `file.apply(project, branch, changes, { expected, message })`.
 #[derive(Clone, Debug, Default)]

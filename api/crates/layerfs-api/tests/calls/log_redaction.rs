@@ -256,7 +256,7 @@ fn the_redacted_set_covers_every_path_bearing_call() {
         ("file.list", &["path"][..]),
         ("file.glob", &["path", "pattern"][..]),
         ("file.grep", &["path", "pattern"][..]),
-        ("file.cp", &["from", "to"][..]),
+        ("file.cp", &["path", "to"][..]),
         ("file.mv", &["from", "to"][..]),
         ("commit.diff", &["path"][..]),
     ] {

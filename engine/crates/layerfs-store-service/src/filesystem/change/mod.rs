@@ -1,5 +1,6 @@
 //! Atomic file changes: one private Workspace per call, changed, committed
 //! once and closed.
+pub mod copy_at;
 pub mod edit;
 pub mod guard;
 pub mod mutation;

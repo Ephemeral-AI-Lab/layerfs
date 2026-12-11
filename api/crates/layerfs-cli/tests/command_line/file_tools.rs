@@ -692,3 +692,138 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The whole text of `path` on Branch dev at its head, page by page as the
+/// skill's helper reads it: `--line <next_line> --at <commit>` until no
+/// `next_line` is left.
+fn whole(home: &Path, path: &str) -> String {
+    let at = head_of(home);
+    let (mut text, mut line) = (String::new(), "1".to_owned());
+    loop {
+        let args = [path, "--at", &at, "--line", &line, "--json"];
+        let page = json::parse(&ok(file(home, "read", &args, b""))).unwrap();
+        text.push_str(page.get_text("text").unwrap());
+        match page.get_int("next_line") {
+            Some(next) => line = next.to_string(),
+            None => return text,
+        }
+    }
+}
+
+/// The diff row of `path` between Branch dev and main, if they differ.
+fn against_main(home: &Path, path: &str) -> Option<layerfs_protocol::sdk::SdkValue> {
+    let args = [
+        "commit", "diff", "s/p", "dev", "--from", "main", "--path", path,
+    ];
+    let diff = ok(call(home, &[&args[..], &["--json", "--detail"]].concat()));
+    match json::parse(&diff).unwrap().get("items") {
+        Some(layerfs_protocol::sdk::SdkValue::List(items)) => items.first().cloned(),
+        other => panic!("no items: {other:?}"),
+    }
+}
+
+/// Taking main's version of a conflicting file: one `file read --json`
+/// holds only its first window (`size` says how much is missing), and
+/// `file cp --from main --overwrite` copies the whole file, text or binary,
+/// byte for byte, guarded by `--unchanged-since`.
+#[test]
+fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
+    let source = tempdir("file-cp-from-src");
+    let home = tempdir("file-cp-from-home");
+    let big: String = (0..5000)
+        .map(|n| format!("line {n}: {}\n", "xyz ".repeat(n % 20)))
+        .collect();
+    assert!(big.len() > 100_000);
+    let binary: Vec<u8> = (0..150_000u32).map(|n| (n * 31 % 256) as u8).collect();
+    std::fs::write(source.join("big.txt"), &big).unwrap();
+    std::fs::write(source.join("data.bin"), &binary).unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    let mine = big.replace("line 7:", "LINE SEVEN:");
+    ok(file(&home, "write", &["/big.txt"], mine.as_bytes()));
+    ok(file(&home, "write", &["/data.bin"], b"\0mine"));
+
+    // one read is one window: its size is the whole file's
+    let read = ok(call(
+        &home,
+        &["file", "read", "s/p", "main", "/big.txt", "--json"],
+    ));
+    let read = json::parse(&read).unwrap();
+    let window = read.get_text("text").unwrap().len();
+    assert!(window < big.len() && read.get_int("next_line").is_some());
+    assert_eq!(read.get_int("size"), Some(big.len() as i64));
+
+    let since = head_of(&home);
+    let take = |path: &str, extra: &[&str]| {
+        let args = [&[path, path, "--from", "main"][..], extra].concat();
+        file(&home, "cp", &args, b"")
+    };
+    // an existing path is refused without --overwrite
+    let held = refused_json(take("/big.txt", &["--json"]));
+    assert_eq!(held.get_text("error"), Some("Exists"), "{held:?}");
+    ok(take(
+        "/big.txt",
+        &["--overwrite", "--unchanged-since", &since],
+    ));
+    assert_eq!(whole(&home, "/big.txt"), big);
+    ok(take("/data.bin", &["--overwrite"]));
+    let row = against_main(&home, "/data.bin");
+    assert!(
+        row.as_ref().is_none_or(
+            |row| row.get("content") == Some(&layerfs_protocol::sdk::SdkValue::Bool(false))
+        ),
+        "{row:?}"
+    );
+    // to a new path
+    ok(file(
+        &home,
+        "cp",
+        &["/big.txt", "/copy.txt", "--from", "main"],
+        b"",
+    ));
+    assert_eq!(whole(&home, "/copy.txt"), big);
+
+    // the guard covers the destination: refused once another Commit changed it
+    ok(file(&home, "write", &["/big.txt"], b"moved on\n"));
+    let late = take(
+        "/big.txt",
+        &[
+            "--overwrite",
+            "--unchanged-since",
+            &since,
+            "--json",
+            "--detail",
+        ],
+    );
+    let late = refused_json(late);
+    assert_eq!(late.get_text("error"), Some("Conflict"), "{late:?}");
+    assert_eq!(
+        late.get("detail").unwrap().get_text("reason"),
+        Some("changed")
+    );
+
+    // an unknown reference; a path the reference does not hold
+    let args = [
+        "/big.txt", "/x.txt", "--from", "nosuch", "--json", "--detail",
+    ];
+    let unknown = refused_json(file(&home, "cp", &args, b""));
+    assert_eq!(unknown.get_text("error"), Some("NotFound"), "{unknown:?}");
+    assert_eq!(
+        unknown.get_text("message"),
+        Some("Branch nosuch does not exist")
+    );
+    let args = ["/gone.txt", "/x.txt", "--from", "main", "--json"];
+    let missing = refused_json(file(&home, "cp", &args, b""));
+    assert_eq!(missing.get_text("error"), Some("NotFound"), "{missing:?}");
+    let message = missing.get_text("message").unwrap();
+    assert!(
+        message.starts_with("/gone.txt does not exist at main@"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

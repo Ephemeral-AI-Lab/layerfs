@@ -796,8 +796,10 @@ fn a_patch_keeps_blank_lines_and_covers_added_files() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// `file.read`'s short form (conformance R2 F3, F4, F6): `size` only for a
-/// file that is not text; `next_line` only while a line is left, so a cut
+/// `file.read`'s short form (conformance R2 F4, F6): `size`, the whole
+/// file's bytes, always, so a window that is not the whole text shows it
+/// (F3 showed it only for a file that is not text); `next_line` only while
+/// a line is left, so a cut
 /// last line has none; `file.edit`'s `replaced` always in the long form,
 /// in the short form only past 1.
 #[test]
@@ -810,7 +812,7 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     };
     write(&home, "/a.txt", t("one\ntwo\n"));
     let text = read("/a.txt", &[]);
-    assert_eq!(text.get("size"), None, "{text:?}");
+    assert_eq!(text.get_int("size"), Some(8), "{text:?}");
     assert_eq!(read("/a.txt", &[detail()]).get_int("size"), Some(8));
     write(&home, "/bin", SdkValue::Bytes(vec![0, 255, 1]));
     let binary = read("/bin", &[]);
@@ -856,6 +858,77 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     write(&home, "/g.txt", t("oo\n"));
     let both = edit("/g.txt", &[("replace_all", SdkValue::Bool(true))]);
     assert_eq!(both.get_int("replaced"), Some(2), "{both:?}");
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// `file.cp` with `from` copies a path as another Branch or Commit holds
+/// it, `overwrite` replacing what the destination holds; a change list's
+/// `cp` takes the same fields. An unknown reference or a path it does not
+/// hold is `NotFound`.
+#[test]
+fn cp_from_copies_a_path_as_another_branch_or_commit_holds_it() {
+    let (home, folder) = project();
+    let code = |refusal: &SdkRefusal| layerfs_home::reply::outcome::public_code(&refusal.code);
+    let read = |path: &str| {
+        let read = ok(&home, "file.read", &[p(), dev(), ("path", t(path))]);
+        read.get_text("text").unwrap_or_default().to_owned()
+    };
+    let mine = write(&home, "/README.md", t("mine\n"));
+    let cp = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![
+            p(),
+            dev(),
+            ("path", t("/README.md")),
+            ("to", t("/README.md")),
+        ];
+        args.extend(extra.iter().cloned());
+        call(&home, "file.cp", &args)
+    };
+    let held = cp(&[("from", t("main"))]).unwrap_err();
+    assert_eq!(code(&held), "Exists", "{held:?}");
+    let over = ("overwrite", SdkValue::Bool(true));
+    let since = ("unchanged_since", t(&head(&mine)));
+    let taken = cp(&[("from", t("main")), over.clone(), since]).unwrap();
+    assert_ne!(head(&taken), head(&mine));
+    assert_eq!(read("/README.md"), "hello\n");
+    // a Commit by a prefix: the one written above
+    let at = head(&mine);
+    cp(&[("from", t(&at[..12])), over.clone()]).unwrap();
+    assert_eq!(read("/README.md"), "mine\n");
+    let unknown = cp(&[("from", t("nosuch")), over.clone()]).unwrap_err();
+    assert_eq!(code(&unknown), "NotFound", "{unknown:?}");
+    assert_eq!(unknown.message, "Branch nosuch does not exist");
+    // a change list's cp: `path`, `to`, `from`, `overwrite`
+    let change = |fields: &[(&str, SdkValue)]| {
+        let mut all = vec![("op", t("cp"))];
+        all.extend(fields.iter().cloned());
+        let changes = SdkValue::List(vec![map(&all)]);
+        call(&home, "file.apply", &[p(), dev(), ("changes", changes)])
+    };
+    let listed = [
+        ("path", t("/README.md")),
+        ("to", t("/README.md")),
+        ("from", t("main")),
+        over,
+    ];
+    change(&listed).unwrap();
+    assert_eq!(read("/README.md"), "hello\n");
+    let gone = change(&[("path", t("/gone")), ("to", t("/x")), ("from", t("main"))]);
+    let gone = gone.unwrap_err();
+    assert_eq!(code(&gone), "NotFound", "{gone:?}");
+    assert!(
+        gone.message
+            .starts_with("changes[0] (cp /gone): /gone does not exist at main@"),
+        "{gone:?}"
+    );
+    // the path copied is `path`: `from` alone is no longer it
+    let old = change(&[("from", t("/README.md")), ("to", t("/y"))]).unwrap_err();
+    assert_eq!(code(&old), "InvalidInput", "{old:?}");
+    assert!(
+        old.message.contains("names the path copied as `path`"),
+        "{old:?}"
+    );
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }

@@ -247,7 +247,7 @@
       "args": {
         "project": "shop/api",
         "branch": "work",
-        "from": "/a",
+        "path": "/a",
         "to": "/b"
       }
     }

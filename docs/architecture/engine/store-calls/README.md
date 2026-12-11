@@ -202,6 +202,7 @@ files::commit(service, project, branch, changes, message)
 | `mkdir` | `path`, `mode?` | Create with missing parents; `mode` default 0o755, parents 0o755. | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | `chmod` | `path`, `mode` | Set permission bits. | same |
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
+| `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
 
 A path is absolute, at most 4096 bytes, without NUL, trailing `/`, empty,
 `.` or `..` components; a mode is 0..=0o7777, and set-ID or sticky bits on a
@@ -215,6 +216,23 @@ map lives in the private overlay's indexed operation records (kind
 private overlay; serials come from the Store's pooled reservation
 ([`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs)).
 The Commit itself is the Workspace Commit; see [Commit](../commit/README.md).
+
+**Copies from another tree.** A `cp` with `at` resolves `at` once per call
+and reference, at its first copy, as `commit.diff` resolves its references
+(`resolve::reference`: `main`, a Branch, else a Commit; `NoSuchBranch`,
+`NoSuchCommit`), to the one node it stands at, and opens that node's tree
+with its markers (`copy_at::Sources`). The source path is looked up there
+(`NoSuchPath` naming `<ref>@<short id>`, `Removed` when hidden), a folder
+walked with the read calls' bounded `Walker` (one directory window per
+level; hidden entries skipped), and each entry made in the overlay: a
+folder or file with the source's mode, a symlink with its target, a file's
+bytes read through one `FileView` per file in `READ_WINDOW` pieces; a file
+with several names (`namespace_ref_count` > 1) is linked through the same
+operation-record map. The bytes stay in the Store process; the overlay has
+no operation that binds a committed content root to a new inode, so they
+are written, and the Commit's chunking finds the content objects the Store
+already holds (identical chunks have one id) and stores none again. The
+plan walks only `to` for such a `cp`.
 
 **Path walks.** A change resolves its paths from the root, overlay first,
 with a full stat of each component on a Store that plans no reads (SQLite:
@@ -288,7 +306,9 @@ conflicts.
 
 **Change refusals.** A refused change's detail carries its `index` in the
 call's list and, when it was read, its `op` and `path` (`from` for `cp` and
-`mv`, with `to`); a key the refusal already sets is kept.
+`mv`, with `to`); a key the refusal already sets is kept. A `cp` with `at`
+is not checked against the bound tree's hidden paths: its source is the
+other tree's.
 
 **Hidden paths.** The private overlay already whiteouts a path a
 `project.remove_file` marker hides, so `edit` and a `cp` source that come

@@ -10,13 +10,14 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The fields a change of `file.apply` may have.
-const CHANGE_FIELDS: [&str; 12] = [
+const CHANGE_FIELDS: [&str; 13] = [
     "action",
     "patch",
     "op",
     "path",
     "from",
     "to",
+    "overwrite",
     "content",
     "old_string",
     "new_string",
@@ -78,12 +79,37 @@ pub(crate) fn owned_change(input: Vec<(String, SdkValue)>) -> Result<SdkValue, S
         };
         fields.push((field.0.to_owned(), field.1));
     }
-    let removal =
-        (fields.iter()).any(|(name, value)| name == "op" && *value == SdkValue::text("rm"));
+    let op = |fields: &[(String, SdkValue)], name: &str| {
+        (fields.iter()).any(|(held, value)| held == "op" && *value == SdkValue::text(name))
+    };
+    if op(&fields, "cp") {
+        copy_fields(&mut fields)?;
+    }
+    let removal = op(&fields, "rm");
     if removal && !fields.iter().any(|(name, _)| name == "recursive") {
         fields.push(("recursive".to_owned(), SdkValue::Bool(false)));
     }
     Ok(SdkValue::Map(fields))
+}
+
+/// A `cp` change's fields under the Store's names: it takes `file.cp`'s,
+/// the path copied as `path` and the Branch or Commit it is copied as as
+/// `from`, which the Store calls `from` and `at`.
+fn copy_fields(fields: &mut [(String, SdkValue)]) -> Result<(), SdkRefusal> {
+    if !fields.iter().any(|(name, _)| name == "path") {
+        return Err(refused(
+            "InvalidInput",
+            "a cp change names the path copied as `path`, and the Branch or Commit it is copied as as `from`",
+        ));
+    }
+    for (name, _) in fields.iter_mut() {
+        match name.as_str() {
+            "from" => *name = "at".to_owned(),
+            "path" => *name = "from".to_owned(),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A change of `file.apply` as its refusal names it: `changes[1] (edit

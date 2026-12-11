@@ -247,9 +247,16 @@ pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
             path: p("path")?,
             recursive: flag(change, "recursive", true)?,
         },
+        // `at` reads `from` at that Branch or Commit instead of the call's own
         "cp" => Change::Cp {
             from: p("from")?,
             to: p("to")?,
+            at: match change.get("at") {
+                None | Some(SdkValue::Null) => None,
+                Some(SdkValue::Text(at)) => Some(at.as_str()),
+                Some(_) => return Err(invalid("at must be a Branch name or a Commit id")),
+            },
+            overwrite: flag(change, "overwrite", false)?,
         },
         "mv" => Change::Mv {
             from: p("from")?,

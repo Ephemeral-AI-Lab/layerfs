@@ -1,7 +1,7 @@
 {
- "version": 30,
+ "version": 31,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB).",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB). Version 31: file.cp gains --from R (copy the path as Branch, main or Commit R holds it, read at the one Commit R stands at when the call starts; the bytes stay in the Store) and --overwrite (replace what the destination holds instead of refusing `Exists`: a file onto a file in place, anything else removed first); its positionals are renamed `<path> <to>` (were `<from> <to>`), since `from` now names the reference, as `commit diff --from` does. A file.apply `cp` change takes the same fields: `path`, `to`, `from` (the reference) and `overwrite`; one without `path` is refused `InvalidInput`. An unknown reference is `NotFound` (detail code `NoSuchBranch` or `NoSuchCommit`), a path it does not hold `NotFound` naming it (`NoSuchPath`). file.read's short form always answers `size`, the whole file's bytes, so a window that is not the whole text shows it (before: only for a file that is not text).",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -1205,7 +1205,8 @@
      "profile": "agent",
      "short": {
       "always": [
-       "text"
+       "text",
+       "size"
       ],
       "sometimes": [
        "start_line",
@@ -1214,8 +1215,7 @@
        "next_offset",
        "next_offset_proof",
        "line_truncated",
-       "binary",
-       "size"
+       "binary"
       ]
      },
      "long": [
@@ -1235,7 +1235,7 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\"}",
+       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"size\":5120,\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\"}",
        "binary: {\"binary\":true,\"size\":90112}"
       ],
       "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\",\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
@@ -2448,7 +2448,7 @@
       "file.cp"
      ],
      "help": "copy a path, a folder with everything in it; one Commit",
-     "cli": "layerfs file cp <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]",
+     "cli": "layerfs file cp <project> <branch> <path> <to> [--from R] [--overwrite] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2459,7 +2459,7 @@
        "kind": "Name"
       },
       {
-       "name": "from",
+       "name": "path",
        "kind": "Text",
        "redact": true
       },
@@ -2470,6 +2470,16 @@
       }
      ],
      "options": [
+      {
+       "name": "from",
+       "kind": "Name",
+       "help": "copy the path as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it, read at the one Commit it stands at when the call starts; the Branch's own head when left out"
+      },
+      {
+       "name": "overwrite",
+       "kind": "Bool",
+       "help": "replace what `to` holds instead of refusing `Exists`: a file copied onto a file is refilled in place, anything else there is removed first"
+      },
       {
        "name": "expected",
        "kind": "Name",
@@ -2531,8 +2541,8 @@
      "dropped": [
       {
        "today": "<from_path>",
-       "now": "<from>",
-       "why": "shorter; the position says it is a path"
+       "now": "<path>",
+       "why": "the position says it is a path; `--from` names the Branch or Commit copied from"
       },
       {
        "today": "<to_path>",
@@ -2540,7 +2550,7 @@
        "why": "shorter; the position says it is a path"
       }
      ],
-     "new_work": "`--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+     "new_work": "`--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. `--from` and `--overwrite` are new (version 31): today a copy reads the Branch's own head and refuses an existing destination `Exists`."
     },
     {
      "call": "file.apply",

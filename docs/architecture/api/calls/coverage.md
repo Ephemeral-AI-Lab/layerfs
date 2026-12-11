@@ -80,7 +80,7 @@ Front-end problems: none.
 | `file.rm` | project, branch, path | recursive, expected, unchanged_since, message | yes | yes | yes |
 | `file.mkdir` | project, branch, path | mode, expected, message | yes | yes | admin |
 | `file.mv` | project, branch, from, to | expected, unchanged_since, message | yes | yes | yes |
-| `file.cp` | project, branch, from, to | expected, unchanged_since, message | yes | yes | admin |
+| `file.cp` | project, branch, path, to | from, overwrite, expected, unchanged_since, message | yes | yes | admin |
 | `file.apply` | project, branch, changes | expected, unchanged_since, message | yes | yes (stdin/--from, --patch) | admin |
 | `sandbox.create` | name | machine, image, workspaces, on_progress() | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | admin |

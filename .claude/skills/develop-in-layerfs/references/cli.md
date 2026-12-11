@@ -50,15 +50,16 @@ is refused.
 
 | Call | Note |
 | --- | --- |
-| `file read <project> <branch> <path> [--line N] [--limit N] [--at <commit>]` | a window of lines; a binary file answers `binary: true` and its size |
+| `file read <project> <branch> <path> [--line N] [--limit N] [--at <commit>]` | one window of lines, about 46 KB; `size` is the whole file's bytes, `next_line` the line to read next: page with `--line <next_line> --at <commit>` until there is none ([`whole`](work.md#read-and-edit)). A binary file answers `binary: true` and its size |
 | `file grep <project> <branch> <regex> [path ...] [--include G] [--exclude G] [--fixed] [--ignore-case] [-C N] [--files-only] [--count]` | a regular expression unless `--fixed`; line numbers always print (there is no `-n`) |
 | `file glob <project> <branch> '<glob>' [path]`; `file list <project> <branch> <dir>` | paths, paged with `--limit`/`--cursor`; no `{a,b}` (it matches nothing): one glob per call |
 | `file stat <project> <branch> <path>` | `type`, `size`, `mode` |
 | `file edit <project> <branch> <path> --old-string S --new-string T [--replace-all] -m M` | the old text must occur exactly once; several pairs in one call |
 | `file write <project> <branch> <path> [--create \| --unchanged-since <commit>] -m M <<'EOF'` | content on stdin (or `--from <file>`); replaces the whole file. `--create`: refused `Conflict` if the path exists |
 | `file apply <project> <branch> --patch - [--unchanged-since <commit>] -m M <<'EOF'` | a unified diff on stdin (or `--patch <file>`): all files or none, one Commit |
-| `file apply <project> <branch> [--unchanged-since <commit>] -m M <<'EOF'` | without `--patch`: a JSON list of changes, applied in order, such as `[{"op":"edit","path":"/a.js","old_string":"x","new_string":"y"}]`; `op` is `write` (`path`, `content`), `edit`, `rm`, `mv`/`cp` (`from`, `to`), `mkdir` or `chmod`; all or none |
-| `file rm <path> [--recursive]`, `file mkdir <path>`, `file mv <from> <to>`, `file cp <from> <to>` | after `<project> <branch>`; one Commit each |
+| `file apply <project> <branch> [--unchanged-since <commit>] -m M <<'EOF'` | without `--patch`: a JSON list of changes, applied in order, such as `[{"op":"edit","path":"/a.js","old_string":"x","new_string":"y"}]`; `op` is `write` (`path`, `content`), `edit`, `rm`, `mv` (`from`, `to`), `cp` (`path`, `to`, and `from` a Branch or Commit, `overwrite`), `mkdir` or `chmod`; all or none |
+| `file rm <path> [--recursive]`, `file mkdir <path>`, `file mv <from> <to>`, `file cp <path> <to>` | after `<project> <branch>`; one Commit each |
+| `file cp <project> <branch> <path> <to> --from <ref> [--overwrite] [--unchanged-since <commit>] -m M` | copies `<path>` as `<ref>` (a Branch, `main` or a Commit) holds it, a folder with everything under it, binary too, read at one Commit; no bytes leave the Store. An existing `<to>` is refused `Exists` unless `--overwrite`. `<to>` may be `<path>`: take `main`'s version |
 | `file history <project> <branch> <path>`; `file blame <project> <branch> <path>` | which Commits changed a file; who wrote each line |
 | `branch fork <project> <name> [from] [--at <commit>]` | from `from` (`main` when left out), or an older Commit |
 | `branch get <project> <branch>` | the head `commit`; `--detail` adds where it forked from |
@@ -88,7 +89,8 @@ over another agent's file shows nothing there (rule 9).
 `--- /dev/null`, a deleted one `+++ /dev/null`. `diff --git` and `index`
 lines are accepted; `diff -r …` and `Only in …` lines are refused. Context
 and removed lines must match the head exactly: take a base with
-`jq -j .text`.
+`jq -j .text`, every page of it for a file past one window
+([`whole`](work.md#read-and-edit)).
 
 ## Run commands
 
@@ -133,6 +135,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
 | `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--unchanged-since <commit you read at>`, or `--create` for a new file; without them another agent's newer Commit is replaced, with no warning |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
+| `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
 | `file grep` takes a regular expression | `--fixed` for literal text |
 | A Bash tool call is a new shell | `--caller` on every call; an exported variable lasts one tool call |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |

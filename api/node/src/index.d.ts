@@ -353,6 +353,8 @@ export interface FileMvOptions extends CallOptions {
 
 /** Options of `file.cp`; an unknown option is refused. */
 export interface FileCpOptions extends CallOptions {
+  from?: string;
+  overwrite?: boolean;
   expected?: string;
   unchanged_since?: string;
   message?: string;
@@ -765,7 +767,7 @@ export interface FileFamily {
   /** move a path; one Commit */
   mv(project: string, branch: string, from: string, to: string, options?: FileMvOptions): Promise<Result>;
   /** copy a path, a folder with everything in it; one Commit */
-  cp(project: string, branch: string, from: string, to: string, options?: FileCpOptions): Promise<Result>;
+  cp(project: string, branch: string, path: string, to: string, options?: FileCpOptions): Promise<Result>;
   /** apply a unified diff or a list of changes; one Commit, all or none */
   apply(project: string, branch: string, changes: Value, options?: FileApplyOptions): Promise<Result>;
 }

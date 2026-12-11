@@ -61,8 +61,27 @@ EOF
   all `--at` one Commit, as above.
 - `file apply --patch -` lands every file in one Commit, or none. A new
   file is `--- /dev/null`; the format is in [cli](cli.md#files-and-history).
-- `file read` answers a window of lines; page with `--line` and `--limit`.
 - One logical change per Commit, with a message that says why.
+
+**`file read` answers one window**, about 46 KB of text; `next_line` and
+`next_offset` mark the rest, and `size` is the whole file's bytes. One
+`file read --json | jq -j .text` keeps only that first window, and a write
+of it cuts the file. To copy a file or folder from another Branch or Commit,
+use `file cp --from` ([resolve a conflict](#resolve-a-conflict)): no bytes
+leave the Store, and binary files copy too. Only when you need the text
+itself, page with `--line <next_line> --at <commit>` until there is no
+`next_line`:
+
+```bash
+whole() {  # whole <branch> <path> <commit>: every page of a file's text at <commit>
+  local at=1 page
+  while [ -n "$at" ]; do
+    page=$(layerfs file read --caller <caller> <project> "$1" "$2" --at "$3" --line "$at" --json) || return
+    jq -j .text <<<"$page"
+    at=$(jq -r '.next_line // empty' <<<"$page")
+  done
+}
+```
 
 ## Run commands
 
@@ -190,13 +209,16 @@ Branch hold the other side's version, merge, then put your change back.
 H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)
 layerfs branch merge --caller <caller> <project> <task> main --json      # {"error":"Conflict", "conflicts":["/src/parser.ts"], ...}
 layerfs commit diff --caller <caller> <project> <task> --path /src/parser.ts --with patch    # your change since the fork point
-layerfs file read --caller <caller> <project> main /src/parser.ts --json | jq -j .text \
-  | layerfs file write --caller <caller> <project> <task> /src/parser.ts --unchanged-since "$H" -m 'take main for the merge'
+layerfs file cp --caller <caller> <project> <task> /src/parser.ts /src/parser.ts --from main --overwrite --unchanged-since "$H" -m 'take main for the merge'
 layerfs branch merge --caller <caller> <project> <task> main
 layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<main line>' --new-string '<combined line>' -m 'reapply <task> on main'
 ```
 
-- Pipe with `jq -j .text`, not `jq -r`: `-r` adds a newline at the end.
+- `file cp --from main --overwrite` copies the whole file as `main` holds it,
+  byte for byte, binary too, read at one Commit of `main`; a folder copies
+  with everything under it. Without `--overwrite` an existing path is
+  refused `Exists`. Never take the other side through
+  `file read | file write`: one read is one window, and the file is cut.
 - Your version stays readable at the old head:
   `file read <project> <task> /src/parser.ts --at "$H"`. Reapply your change
   with `file edit`, or several files at once with `file apply --patch -`.

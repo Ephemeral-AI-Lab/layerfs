@@ -344,8 +344,18 @@ const ARGS: &[(&str, &str, &str)] = &[
     ("file.mv", "from", "the absolute path moved"),
     (
         "file.cp",
-        "from",
+        "path",
         "the absolute path copied; a folder with everything in it",
+    ),
+    (
+        "file.cp",
+        "from",
+        "copy the path as this Branch, main or Commit holds it, read at one Commit; this Branch when left out",
+    ),
+    (
+        "file.cp",
+        "overwrite",
+        "replace what the destination holds instead of refusing Exists",
     ),
     ("sandbox.create", "name", "the new Sandbox's name"),
     (
