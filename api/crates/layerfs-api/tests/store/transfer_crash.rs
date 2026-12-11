@@ -720,13 +720,19 @@ fn a_move_here_leaves_no_store_folder_on_the_worker_and_follows_no_symlink_out_o
     // the home's records stay with the Store on native
     assert!(paths::store_record(&home, "shop").exists());
     assert!(paths::project_record(&home, "shop", "api").exists());
-    // a push finds the worker's root clean
+    // a push finds the worker's root clean (the folder is gone, above) and
+    // writes the project's entry from the Store it installs (#1140), as the
+    // worker's own Init writes one: complete, with no `created`
     call_ok(
         &home,
         "store.move",
         &[("store", t("shop")), ("machine", t("box"))],
     );
-    assert!(!paths::project_record(&root, "shop", "api").exists());
+    let entry = read_record(&paths::project_record(&root, "shop", "api"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.get("created"), None, "{entry:?}");
+    assert!(entry.get_text("stack").is_some(), "{entry:?}");
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(outside);

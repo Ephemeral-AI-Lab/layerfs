@@ -12,7 +12,12 @@
 //! 62 to 82) by another: step 3 -> 4's `ALTER TABLE` and version updates,
 //! with the author line added to the recorded source after `attempt` and the
 //! recorded definition taken from the live schema, as `store upgrade`
-//! refuses this hand-made Store (it has no `gc_intent`).
+//! refuses this hand-made Store (it has no `gc_intent`), and then to schema
+//! version 5 (#1133: the Commit author column renamed `caller`; versions 82
+//! to 102) by a third: step 4 -> 5's `RENAME COLUMN` and version updates,
+//! with the recorded source's author line renamed as the rename rewrites
+//! the schema text, its two version CHECKs moved as the live tables' are,
+//! and the recorded definition again taken from the live schema.
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
