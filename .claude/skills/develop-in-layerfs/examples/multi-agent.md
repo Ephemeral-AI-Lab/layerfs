@@ -29,8 +29,10 @@ every call.
 
 ## Steps
 
-1. **Lead:** fork `<task>`, merge newer `main` into it, note its head
-   Commit, write each piece's instructions with that Commit.
+1. **Lead:** fork `<task>` and merge newer `main` into it. Write the shared
+   skeleton (router, schema, layout, helpers) on `<task>` before launching
+   any piece: without it, pieces race to write it or draft their own. Note
+   the head Commit and write each piece's instructions with it.
 2. **Piece:** fork its Branch at that Commit; edit only its files with
    `file` calls; build and test in the Sandbox under its own mount names;
    end with nothing mounted; report its head.
@@ -50,8 +52,10 @@ Piece Branches stay as the record, like task Branches.
 
 ## Pitfalls
 
-- **Two agents on one Branch:** the second Commit can overwrite the first's
-  head. Pieces meet only through merges.
+- **Two agents on one Branch:** a broken file stops both, and an unguarded
+  write replaces the other's work. Pieces meet only through merges; a lead
+  who shares a Branch anyway follows rules 3 and 9
+  ([SKILL.md](../SKILL.md#rules)).
 - **Two builds into one build Branch:** give each piece its own, or take
   turns.
 - **A piece cannot see another's uncommitted work.** The other commits and

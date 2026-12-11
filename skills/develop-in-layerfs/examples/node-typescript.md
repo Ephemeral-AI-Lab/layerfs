@@ -28,7 +28,7 @@ macOS holds macOS binaries), then install in the Sandbox and commit:
 
 ```bash
 layerfs workspace mount --caller <caller> <project> setup --sandbox <sandbox> --name setup-install || exit
-layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/install.log 2>&1; rc=$?; tail -20 $HOME/install.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/setup-install.log 2>&1; rc=$?; tail -20 $HOME/setup-install.log; exit $rc'
 rc=$?
 [ $rc -eq 0 ] && layerfs workspace commit --caller <caller> <sandbox>:setup-install -m 'setup: npm ci (linux)'
 layerfs workspace unmount --caller <caller> <sandbox>:setup-install --discard
@@ -49,7 +49,7 @@ layerfs file edit --caller <caller> <project> <task> /src/app.ts --old-string '<
 ```bash
 # build and test: mount, run, always unmount
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/test.log 2>&1; rc=$?; tail -40 $HOME/test.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
@@ -57,6 +57,23 @@ exit $rc
 
 `--discard` drops only the build and test output; the edits are already
 Commits on the Branch.
+
+```bash
+# add a package: read package.json first, someone may have added it already
+layerfs file grep --caller <caller> <project> <task> --fixed '"<package>"' /package.json
+layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task>-install || exit
+layerfs workspace exec --caller <caller> <sandbox>:<task>-install 'npm install <package> > $HOME/<task>-install.log 2>&1; rc=$?; tail -20 $HOME/<task>-install.log; exit $rc'
+rc=$?
+[ $rc -eq 0 ] && { layerfs workspace commit --caller <caller> <sandbox>:<task>-install -m 'deps: add <package>'; rc=$?; }
+layerfs workspace unmount --caller <caller> <sandbox>:<task>-install --discard
+exit $rc
+```
+
+With several agents on one Branch, keep the install mount this short. When
+another install landed since your mount, `workspace commit` is refused
+`Conflict` on `/package.json` and `/package-lock.json` and commits nothing:
+run the block again; the new mount starts at the new head and npm adds your
+package to theirs ([work](../references/work.md#resolve-a-conflict)).
 
 ## Check
 
@@ -66,7 +83,8 @@ Commits on the Branch.
 ## Pitfalls
 
 - Two agents installing different versions make a tree nobody reviewed: a
-  dependency change is one reviewed Commit.
+  dependency change is one reviewed Commit. Two installing the same package
+  make two Commits: read `package.json` first.
 - The committed install is Linux's. A project that must also build on macOS
   installs per mount from a cache in the Sandbox's `$HOME` instead, and
   commits no `node_modules`.
