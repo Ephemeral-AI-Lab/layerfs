@@ -1,4 +1,4 @@
-//! Destination-relative file times for Branch merges and publications.
+//! Destination-relative file and folder times for Branch merges and publications.
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,6 +48,8 @@ pub struct MergeTimeContext<'a> {
 }
 
 /// Stamps additions and content changes against the destination's visible root.
+/// A retained file with the same bytes, and a retained directory with the same
+/// listing (the same names bound to the same serials), keep the destination's time.
 /// For a divergent three-way merge (`context: Some(...)`), also stamps source files
 /// changed on `ours` relative to `base` when `theirs` brought content changes, keeps
 /// derived (`/.lww` / unit) artifacts strictly older than changed sources, and advances
@@ -75,7 +77,8 @@ pub fn stamp_branch_merge(
 }
 
 /// Prepares a publication root against main. A single-link file that is
-/// replaced with identical bytes keeps the destination path's time.
+/// replaced with identical bytes, or a directory replaced by one with the
+/// same listing, keeps the destination path's time.
 pub fn stamp_publication(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
@@ -195,6 +198,15 @@ fn stamp(
                     if let Some(old) = old.filter(|old| old.kind == InodeKind::Directory) {
                         if old.content_root != new.content_root {
                             edit.defer_names(serial, *old, serial, *new)?;
+                        } else if old.metadata_root != new.metadata_root {
+                            // The same names bound to the same serials: like a
+                            // file with the same bytes, it keeps the destination's time.
+                            let prior = edit.metadata(old)?;
+                            edit.set_time(
+                                serial,
+                                *new,
+                                (prior.mtime_seconds, prior.mtime_nanoseconds),
+                            )?;
                         }
                     }
                 }
@@ -322,8 +334,8 @@ fn stamp(
 }
 
 /// Qualifies a Layer's publication root against the source Commit. Only
-/// regular-file and symlink mtimes may differ; opaque attributes and inode
-/// metadata representation must stay intact.
+/// mtimes may differ (a directory's too, with its listing unchanged); opaque
+/// attributes and inode metadata representation must stay intact.
 pub fn verify_publication_times(
     reader: &dyn AuthenticatedObjects,
     source: FilesystemRootId,
@@ -334,7 +346,7 @@ pub fn verify_publication_times(
     }
     let source = TreeTable::open(reader, source)?;
     let published = TreeTable::open(reader, published)?;
-    let invalid = || ContentError::InvalidRecord("publication changed more than file times");
+    let invalid = || ContentError::InvalidRecord("publication changed more than times");
     if source.root.scope() != published.root.scope()
         || source.root_serial() != published.root_serial()
     {
@@ -351,7 +363,7 @@ pub fn verify_publication_times(
             let (Some(old), Some(new)) = (old, new) else {
                 return Err(invalid());
             };
-            if old.kind == InodeKind::Directory || old.kind != new.kind {
+            if old.kind != new.kind {
                 return Err(invalid());
             }
             let meta = read_portable(
@@ -518,8 +530,16 @@ impl Edit<'_, '_, '_, '_> {
                 return Err(ContentError::InvalidRecord("merge time binding"));
             };
             if new.kind == InodeKind::Directory {
-                if old.kind == InodeKind::Directory && old.content_root != new.content_root {
-                    self.defer_names(old_serial, old, serial, new)?;
+                if old.kind == InodeKind::Directory {
+                    if old.content_root != new.content_root {
+                        self.defer_names(old_serial, old, serial, new)?;
+                    } else if self.keep_replacement_time {
+                        // Another directory with the same listing replaced it:
+                        // like a same-bytes file, keep the time seen on main.
+                        let prior = self.metadata(&old)?;
+                        let time = (prior.mtime_seconds, prior.mtime_nanoseconds);
+                        self.set_time(serial, new, time)?;
+                    }
                 }
             } else if !self.same_bytes(&old, &new)? {
                 self.record_changed(serial, new);
