@@ -46,7 +46,7 @@ Front-end problems: none.
 | --- | --- | --- | --- | --- | --- |
 | `home.init` | - | adopt | yes | yes | admin |
 | `home.get` | - | - | yes | yes | admin |
-| `home.log` | - | call, project, client, tag, outcome, since, limit, cursor | yes | yes | admin |
+| `home.log` | - | call, project, client, tag, store, outcome, by, workspace, not_by, not_tag, untagged, writes, since, limit, cursor | yes | yes | admin |
 | `home.clear_log` | - | - | yes | yes | admin |
 | `home.doctor` | - | full, on_progress() | yes | yes (--progress) | admin |
 | `home.move` | to | - | yes | yes | admin |
@@ -90,7 +90,7 @@ Front-end problems: none.
 | `sandbox.log` | sandbox | store, limit, cursor | yes | yes | admin |
 | `sandbox.tree` | sandbox | full | yes | yes | admin |
 | `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
-| `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes |
+| `workspace.list` | - | sandbox, project, by, limit, cursor | yes | yes | yes |
 | `workspace.mount` | project, branch | sandbox, host, path, name, writeback, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |

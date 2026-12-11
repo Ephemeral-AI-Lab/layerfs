@@ -59,6 +59,7 @@ pub(crate) const CALL: Call = call(
     "a machine's record and state",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::own(
     "live",

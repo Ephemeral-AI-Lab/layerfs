@@ -37,8 +37,9 @@ pub const DEFAULT_LIMIT: i64 = 200;
 /// The largest page `home.log` answers.
 pub const MAX_LIMIT: i64 = 1000;
 /// The size past which a page ends early with a cursor, in bytes of its
-/// rows as JSON text.
-pub const PAGE_BYTES: usize = 64 << 10;
+/// lines as stored: 1 MiB, so a page of [`MAX_LIMIT`] lines of a few
+/// hundred bytes each is whole.
+pub const PAGE_BYTES: usize = 1 << 20;
 /// The longest tag a line carries, in bytes.
 pub const MAX_TAG: usize = 128;
 
@@ -175,6 +176,10 @@ pub struct Filter {
     pub client: Option<String>,
     /// An exact tag, or a prefix ending in `:`.
     pub tag: Option<String>,
+    /// A Store: lines that named one of its projects (`<store>/<name>`),
+    /// or the Store itself as a word of a `store` or `backup` call or as
+    /// the value of `--store`.
+    pub store: Option<String>,
     /// An outcome word (`ok`, `committed`, `refused`) or a refusal code.
     pub outcome: Option<String>,
     /// Callers, comma-separated: the whole caller, or a prefix ending in
@@ -182,8 +187,56 @@ pub struct Filter {
     pub by: Option<String>,
     /// A Workspace handle (`<sandbox>:<name>`) or record id (64 hex).
     pub workspace: Option<String>,
+    /// Callers to leave out, comma-separated, each matched as in `by`; a
+    /// line with no caller stays.
+    pub not_by: Option<String>,
+    /// Tags to leave out: each a whole tag, or a prefix ending in `:`; a
+    /// line with no tag stays.
+    pub not_tag: Vec<String>,
+    /// Only lines made with no tag.
+    pub untagged: bool,
+    /// Only calls of the write class: the classifier [`page`] is given
+    /// says which calls change state.
+    pub writes: bool,
     /// Lines whose `at` is at or after this time (ms).
     pub since: Option<i64>,
+}
+
+/// Checks the `not_tag` entries: each 1 to [`MAX_TAG`] bytes, no control
+/// character, as a line's tag is.
+pub fn checked_not_tag(tags: &[String]) -> Result<(), SdkRefusal> {
+    match tags.iter().all(|entry| tag(entry).is_some()) {
+        true => Ok(()),
+        false => Err(refused(
+            "InvalidInput",
+            format!("`not_tag` names tags: each 1 to {MAX_TAG} bytes, no control character"),
+        )),
+    }
+}
+
+/// Whether `tag` is `want`, or starts with `want` when `want` ends in `:`.
+fn tag_matches(want: &str, tag: &str) -> bool {
+    match want.ends_with(':') {
+        true => tag.starts_with(want),
+        false => tag == want,
+    }
+}
+
+/// Whether a line's `argv` names Store `store`: a project word of it
+/// (`<store>/<name>`), its name as a word of a `store` or `backup` call,
+/// or its name after `--store`.
+fn names_store(argv: &[&str], store: &str) -> bool {
+    let own = matches!(argv.first(), Some(&"store" | &"backup"));
+    let mut after_flag = false;
+    for word in argv.iter().skip(2) {
+        let project = word.split_once('/').is_some_and(|(name, _)| name == store)
+            && crate::names::project(word).is_ok();
+        if project || (*word == store && (own || after_flag)) {
+            return true;
+        }
+        after_flag = *word == "--store";
+    }
+    false
 }
 
 /// Checks a `--by` filter and answers its normalized form: entries split on
@@ -225,14 +278,16 @@ pub fn by_matches(filter: &str, caller: Option<&str>) -> bool {
 const CURSOR_FOR: &str = "home.log";
 
 /// The filter's text fields with their names, in one order for the cursor.
-const TEXT_FILTERS: [&str; 7] = [
+const TEXT_FILTERS: [&str; 9] = [
     "call",
     "project",
     "client",
     "tag",
+    "store",
     "outcome",
     "by",
     "workspace",
+    "not_by",
 ];
 
 impl Filter {
@@ -242,14 +297,34 @@ impl Filter {
             "project" => &mut self.project,
             "client" => &mut self.client,
             "tag" => &mut self.tag,
+            "store" => &mut self.store,
             "outcome" => &mut self.outcome,
             "by" => &mut self.by,
+            "not_by" => &mut self.not_by,
             _ => &mut self.workspace,
         }
     }
 
-    /// Whether the stored `line`, answered as `row`, is one of these.
-    fn matches(&self, line: &SdkValue, row: &SdkValue) -> bool {
+    /// Refuses a filter that can match nothing by its own words: a `store`
+    /// that is no Store name, a tag and `untagged` together, or a
+    /// `not_tag` entry no tag can be.
+    fn check(&self) -> Result<(), SdkRefusal> {
+        if let Some(store) = &self.store {
+            crate::names::name("Store", store)
+                .map_err(|why| refused("InvalidInput", format!("home.log: {why}")))?;
+        }
+        if self.untagged && self.tag.is_some() {
+            return Err(refused(
+                "InvalidInput",
+                "home.log: give `tag` or `untagged`, not both",
+            ));
+        }
+        checked_not_tag(&self.not_tag)
+    }
+
+    /// Whether the stored `line`, answered as `row`, is one of these;
+    /// `writes` says whether a call (`family.call`) is of the write class.
+    fn matches(&self, line: &SdkValue, row: &SdkValue, writes: fn(&str) -> bool) -> bool {
         let argv = words(line);
         let same_call = |a: &str, b: &str| a.replace('-', "_") == b.replace('-', "_");
         if let Some(named) = &self.call {
@@ -271,6 +346,14 @@ impl Filter {
                 return false;
             }
         }
+        if let Some(store) = &self.store {
+            if !names_store(&argv, store) {
+                return false;
+            }
+        }
+        if self.writes && !row.get_text("call").is_some_and(writes) {
+            return false;
+        }
         if let Some(client) = &self.client {
             if line.get_text("client") != Some(client.as_str()) {
                 return false;
@@ -282,21 +365,27 @@ impl Filter {
                 return false;
             }
         }
+        let tag = line.get_text("tag");
         if let Some(want) = &self.tag {
-            let Some(tag) = line.get_text("tag") else {
+            if !tag.is_some_and(|tag| tag_matches(want, tag)) {
                 return false;
-            };
-            let found = if want.ends_with(':') {
-                tag.starts_with(want.as_str())
-            } else {
-                tag == want
-            };
-            if !found {
+            }
+        }
+        if self.untagged && tag.is_some() {
+            return false;
+        }
+        if let Some(tag) = tag {
+            if self.not_tag.iter().any(|want| tag_matches(want, tag)) {
                 return false;
             }
         }
         if let Some(by) = &self.by {
             if !by_matches(by, line.get_text("caller")) {
+                return false;
+            }
+        }
+        if let Some(not_by) = &self.not_by {
+            if by_matches(not_by, line.get_text("caller")) {
                 return false;
             }
         }
@@ -326,7 +415,19 @@ impl Filter {
                 )
             })
             .collect();
-        fields.push(("since", self.since.map_or(SdkValue::Null, SdkValue::Int)));
+        let not_tag = self.not_tag.iter().cloned().map(SdkValue::Text);
+        fields.extend([
+            (
+                "not_tag",
+                match self.not_tag.is_empty() {
+                    true => SdkValue::Null,
+                    false => SdkValue::List(not_tag.collect()),
+                },
+            ),
+            ("untagged", flag(self.untagged)),
+            ("writes", flag(self.writes)),
+            ("since", self.since.map_or(SdkValue::Null, SdkValue::Int)),
+        ]);
         fields
     }
 
@@ -349,7 +450,19 @@ impl Filter {
             SdkValue::Int(since) => Some(since),
             _ => None,
         };
+        let not_tag = match made.get("not_tag") {
+            SdkValue::List(tags) => (tags.iter())
+                .filter_map(|tag| match tag {
+                    SdkValue::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         let mut carried = Filter {
+            not_tag,
+            untagged: made.get("untagged") == SdkValue::Bool(true),
+            writes: made.get("writes") == SdkValue::Bool(true),
             since,
             ..Filter::default()
         };
@@ -357,6 +470,14 @@ impl Filter {
             *carried.text(name) = made.text(name).map(str::to_owned);
         }
         Ok((place, carried))
+    }
+}
+
+/// A flag as a cursor carries it: true, or left out.
+fn flag(set: bool) -> SdkValue {
+    match set {
+        true => SdkValue::Bool(true),
+        false => SdkValue::Null,
     }
 }
 
@@ -498,9 +619,19 @@ pub fn take_call_facts() -> CallFacts {
 /// `calls.1.jsonl`: `{ items, next_cursor, skipped }`, `next_cursor` null at
 /// the end. `cursor` is a previous page's `next_cursor`: it carries that
 /// call's filters, and after a rotation or reset it is stale and refused
-/// `InvalidInput`. A page ends early past [`PAGE_BYTES`]. A line that does
-/// not parse is counted in `skipped`, not answered.
-pub fn page(home: &Path, filter: &Filter, cursor: Option<&str>, limit: Option<i64>) -> Outcome {
+/// `InvalidInput`. A page holds `limit` matching lines and ends early, with
+/// a cursor, only past [`PAGE_BYTES`] of stored lines; the filters are
+/// applied while the files are read, so a filtered page is never short
+/// for want of a scan. `writes` says whether a call (`family.call`) is of
+/// the write class, for [`Filter::writes`]. A line that does not parse is
+/// counted in `skipped`, not answered.
+pub fn page(
+    home: &Path,
+    filter: &Filter,
+    cursor: Option<&str>,
+    limit: Option<i64>,
+    writes: fn(&str) -> bool,
+) -> Outcome {
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(refused(
@@ -520,6 +651,7 @@ pub fn page(home: &Path, filter: &Filter, cursor: Option<&str>, limit: Option<i6
         }
         None => (None, filter.clone()),
     };
+    filter.check()?;
     let mut items = Vec::new();
     let mut bytes = 0usize;
     let mut skipped = 0i64;
@@ -555,7 +687,7 @@ pub fn page(home: &Path, filter: &Filter, cursor: Option<&str>, limit: Option<i6
                 continue;
             };
             let row = row(&line);
-            if !filter.matches(&line, &row) {
+            if !filter.matches(&line, &row, writes) {
                 continue;
             }
             if items.len() == limit || bytes > PAGE_BYTES {

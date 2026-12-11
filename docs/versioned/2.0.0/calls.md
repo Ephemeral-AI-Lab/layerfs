@@ -329,6 +329,15 @@ The tree's shape (written from the contract, not run):
   gone, with no alias. A row's `at`, `ms`, `lines`, `has_more`
   and `next` became `logged_at`, `duration_ms`, `items` and `next_cursor`.
   The home's layout and settings are in [the home](home.md).
+- `home log` filters by Store (`--store S`: calls that named the Store or
+  one of its projects, removed ones included), by write class (`--writes`:
+  calls whose table entry may change state, refused ones too), and leaves
+  calls out (`--not-by callers` and `--not-tag T`, both repeatable;
+  `--untagged` keeps only untagged calls). A page holds `--limit` lines and
+  ends early, with a `next_cursor`, only past 1 MiB of stored lines (it was
+  64 KiB, about 450 lines). Each call's write class is `form.writes` in
+  `layerfs help --json` and Node's `table`
+  ([home.log](../../architecture/api/sdk/home.md#homelog)).
 
 ```console
 $ layerfs home log --limit 5

@@ -44,8 +44,8 @@ The call table and the one dispatcher every front end goes through: what a call 
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| Table | ten `Family { name, list }`; a `Call` is `{ family, call, args, options, help, run, quiet, opens, form, with, paging, profile, scope, policy, saves }`, an `Arg` `{ name, kind, optional, redact, shell, repeat, required }`; 90 calls, help order. Everything the machinery needs to know about one call is on its entry: no file under `calls/` lists call names | [`table.rs`](../../../../api/crates/layerfs-api/src/dispatch/table.rs), [`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs) `families` |
-| JSON form | `table_json()`: `[{ family, call, args: [{ name, kind, optional, shell?, repeat?, required? }], options, help, form }]` (an option that must be given is `required: true` and `optional: false`); every call's `form` is `{ short: { always, sometimes }, long, parts?, with: { <section>: { where, keys, form? } }, paging, progress, phases?, quiet, profile }` (`phases` lists `{ name, commit, bytes }` in order for calls with `progress: true`); Node's `table`; the CLI parser and help read the same `Call` values | `table.rs` `table_json` |
+| Table | ten `Family { name, list }`; a `Call` is `{ family, call, args, options, help, run, quiet, writes, opens, form, with, paging, profile, scope, policy, saves }`, an `Arg` `{ name, kind, optional, redact, shell, repeat, required }`; 90 calls, help order. Everything the machinery needs to know about one call is on its entry: no file under `calls/` lists call names | [`table.rs`](../../../../api/crates/layerfs-api/src/dispatch/table.rs), [`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs) `families` |
+| JSON form | `table_json()`: `[{ family, call, args: [{ name, kind, optional, shell?, repeat?, required? }], options, help, form }]` (an option that must be given is `required: true` and `optional: false`); every call's `form` is `{ short: { always, sometimes }, long, parts?, with: { <section>: { where, keys, form? } }, paging, progress, phases?, quiet, writes, profile }` (`phases` lists `{ name, commit, bytes }` in order for calls with `progress: true`); Node's `table`; the CLI parser and help read the same `Call` values | `table.rs` `table_json` |
 | Forms | every entry declares its answer ([forms](#forms)); the dispatcher shapes the one full map its run function returns into the short or the long form | [`form.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`shape.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs) |
 | Global options | `log_tag`, `detail` (Bool) and `with` (a list of section names, or one comma-separated text) are taken out of the arguments before the check, on every call; no entry declares them. A `with` name the entry does not list is `InvalidInput`, naming the ones it takes | `dispatch.rs` `take_tag`, `take_asked` |
 | Refusals | a refusal leaves the dispatcher with one of fourteen public codes; the raised code stays in `detail.code` and in the call log ([errors](errors-and-events.md#refusals)) | [`refusal.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/refusal.rs), [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS` |
@@ -172,6 +172,7 @@ const FORM: Form = Form::of(&["items"], &["next_cursor"], &["items", "next_curso
 pub(crate) const CALL: Call = call("home", "log", &[],
     &[/* call, project, client, tag, outcome, since */ opt("limit", Int), opt("cursor", Text).redact()],
     "the calls made against this home, newest first", run)
+    .reads()
     .quiet()
     .form(&FORM)
     .paged(Paging::Cursor);
@@ -183,6 +184,7 @@ pub(crate) const CALL: Call = call("home", "log", &[],
 | `.with(&[Section::own(name, keys), …])` | the sections `--with` takes: `own` answers under its name, `item` puts its keys into each item, `top` puts them at the top level; `.shaped(&Form)` gives an `own` section its form | `form.rs` |
 | `.paged(Paging::Cursor)` | a list: `limit` and `cursor` in, `items` and `next_cursor` out (15 calls) | `form.rs` |
 | `.paged(Paging::Line)` | a line window: `line` and `limit` in (`file.read`, `file.blame`) | `form.rs` |
+| `.reads()` | the read class: the call changes nothing, so `writes` is false (the table JSON's `form.writes`, each calls.json row's `writes`, and what `home.log --writes` leaves out); every other call is of the write class, refused or not | `table.rs` |
 | `.agent()` | the `agent` profile (the MCP `work` bucket); `full` (`admin`) is the default | `form.rs`, [MCP](../front-ends/mcp.md) |
 | `PROGRESS` among the options | the call sends progress events; `Call::progress()`, with `.phases(&[...])` listing each phase's `name`, `commit` and `bytes` flags | `table.rs` |
 

@@ -48,6 +48,7 @@ pub(crate) const CALL: Call = call(
     "a Branch's Commits, newest first",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
 .paged(Paging::Cursor)

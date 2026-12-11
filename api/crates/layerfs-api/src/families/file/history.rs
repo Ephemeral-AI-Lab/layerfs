@@ -53,6 +53,7 @@ pub(crate) const CALL: Call = call(
     "the Commits that changed one path, newest first",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
 .paged(Paging::Cursor);

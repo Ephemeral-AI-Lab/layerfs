@@ -119,6 +119,8 @@ export interface CallSpec {
     progress: boolean;
     phases?: readonly CallPhase[];
     quiet: boolean;
+    /** Whether the call may change state (the write class); false for a call that only reads. */
+    writes: boolean;
     profile: "agent" | "full";
   };
 }
@@ -141,9 +143,14 @@ export interface HomeLogOptions extends CallOptions {
   project?: string;
   client?: string;
   tag?: string;
+  store?: string;
   outcome?: string;
   by?: string;
   workspace?: string;
+  not_by?: string | readonly string[];
+  not_tag?: string | readonly string[];
+  untagged?: boolean;
+  writes?: boolean;
   since?: WholeNumber;
   limit?: WholeNumber;
   cursor?: string;

@@ -370,6 +370,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "sandbox",
         "list only this Sandbox's Workspaces",
     ),
+    (
+        "workspace.list",
+        "by",
+        "list only Workspaces mounted by these callers: a caller, a prefix ending in _, or a comma list",
+    ),
     ("workspace.mount", "project", "the project whose Branch it mounts"),
     ("workspace.mount", "branch", "a Branch other than main"),
     (
@@ -478,7 +483,42 @@ const ARGS: &[(&str, &str, &str)] = &[
         "since",
         "only calls at or after this time, in milliseconds since 1970",
     ),
-    ("home.log", "limit", "the most lines in one page"),
+    (
+        "home.log",
+        "by",
+        "only calls by these callers: a caller, a prefix ending in _, or a comma list",
+    ),
+    (
+        "home.log",
+        "workspace",
+        "only calls that named this Workspace, by handle or 64-hex id",
+    ),
+    (
+        "home.log",
+        "store",
+        "only calls that named this Store or one of its projects",
+    ),
+    (
+        "home.log",
+        "not_by",
+        "leave out calls by these callers, matched as --by; repeatable",
+    ),
+    (
+        "home.log",
+        "not_tag",
+        "leave out calls with this log tag, or a prefix ending in :; repeatable",
+    ),
+    ("home.log", "untagged", "only calls made with no log tag"),
+    (
+        "home.log",
+        "writes",
+        "only calls that may change state, whatever their outcome",
+    ),
+    (
+        "home.log",
+        "limit",
+        "the most lines in one page, 1 to 1000; a page past 1 MiB ends early",
+    ),
     (
         "home.move",
         "to",

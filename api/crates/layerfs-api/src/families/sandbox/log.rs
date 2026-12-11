@@ -27,6 +27,7 @@ pub(crate) const CALL: Call = call(
     "a Sandbox's daemon log: its last lines, or the lines before a cursor",
     run,
 )
+.reads()
 .quiet()
 .form(&FORM)
 .paged(Paging::Cursor);

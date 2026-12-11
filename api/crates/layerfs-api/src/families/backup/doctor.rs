@@ -20,6 +20,7 @@ pub(crate) const CALL: Call = call(
     "check a bucket: it answers a signed request with its saved key",
     run,
 )
+.reads()
 .unopened()
 .form(&BUCKET);
 

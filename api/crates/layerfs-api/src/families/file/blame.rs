@@ -48,6 +48,7 @@ pub(crate) const CALL: Call = call(
     "the Commit that last changed each line of a text file",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
 .paged(Paging::Line);

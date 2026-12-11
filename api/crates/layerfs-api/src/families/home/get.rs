@@ -242,6 +242,7 @@ pub(crate) const CALL: Call = call(
     "the home's state and build; with --with, the platforms this computer supports or the tree of everything in the home",
     run,
 )
+.reads()
 .unopened()
 .quiet()
 .form(&FORM)

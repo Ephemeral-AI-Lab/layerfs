@@ -22,6 +22,7 @@ pub(crate) const CALL: Call = call(
     "check one Workspace: its daemon lists it, its root answers and no outcome is uncertain",
     run,
 )
+.reads()
 .unopened()
 .form(&WORKSPACE)
 .phases(&[phase("self")]);

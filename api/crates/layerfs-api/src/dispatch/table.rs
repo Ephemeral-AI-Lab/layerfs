@@ -189,6 +189,11 @@ pub struct Call {
     /// polls (`sandbox.files`, `machine.files`), which would fill the log and writes
     /// nothing else either (layerfs-project#178, #179 B.1).
     pub quiet: bool,
+    /// Whether it is of the write class: it may change state (a record, a
+    /// Store, a machine, a Sandbox, a Workspace, a bucket or the call log).
+    /// Every call is, unless its entry says it only reads
+    /// ([`Call::reads`]); `home.log --writes` answers this class.
+    pub writes: bool,
     /// Whether the dispatcher opens (creates or converts) the home before
     /// it runs: every call but `home.init`, which opens it itself to say
     /// what it did, and `home.get` and the six doctors,
@@ -224,6 +229,14 @@ impl Call {
     pub const fn quiet(self) -> Self {
         Call {
             quiet: true,
+            ..self
+        }
+    }
+
+    /// This call, of the read class: it changes nothing ([`Call::writes`]).
+    pub const fn reads(self) -> Self {
+        Call {
+            writes: false,
             ..self
         }
     }
@@ -382,6 +395,7 @@ pub const fn call(
         help,
         run,
         quiet: false,
+        writes: true,
         opens: true,
         form: None,
         with: &[],
@@ -442,7 +456,8 @@ fn form_value(form: &Form) -> SdkValue {
 }
 
 /// A migrated call's declared answer: its form, `with` sections, paging,
-/// progress, quiet and profile, as the specification's data spells them.
+/// progress, quiet, writes and profile, as the specification's data spells
+/// them.
 fn declared(call: &Call, form: &Form) -> SdkValue {
     let section = |section: &Section| {
         let mut fields = vec![
@@ -482,6 +497,7 @@ fn declared(call: &Call, form: &Form) -> SdkValue {
     }
     fields.extend([
         ("quiet".to_owned(), SdkValue::Bool(call.quiet)),
+        ("writes".to_owned(), SdkValue::Bool(call.writes)),
         ("profile".to_owned(), SdkValue::text(call.profile.word())),
     ]);
     SdkValue::Map(fields)
@@ -493,7 +509,7 @@ fn declared(call: &Call, form: &Form) -> SdkValue {
 /// a secret option the shell reads from stdin; `required` is true on an
 /// option that must be given, whose `optional` is then false: the two never
 /// disagree). A migrated call has `form`: `{ short, long, parts?,
-/// with, paging, progress, phases?, quiet, profile }`.
+/// with, paging, progress, phases?, quiet, writes, profile }`.
 pub fn table_json(families: &'static [Family]) -> String {
     let arg = |a: &Arg| {
         let mut fields = vec![

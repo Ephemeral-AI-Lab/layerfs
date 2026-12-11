@@ -66,6 +66,7 @@ pub(crate) const CALL: Call = call(
     "every Store, from the home's records",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[
     Section::item("stats", &["size"]),

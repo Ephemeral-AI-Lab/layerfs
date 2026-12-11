@@ -46,6 +46,7 @@ pub(crate) const CALL: Call = call(
     "one Commit, by its id or a prefix of 8 or more characters",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM);
 

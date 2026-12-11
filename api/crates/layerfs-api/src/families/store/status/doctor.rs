@@ -25,6 +25,7 @@ pub(crate) const CALL: Call = call(
     "check a Store, then each of its projects; with --full, every level below",
     run,
 )
+.reads()
 .unopened()
 .form(&STORE)
 .phases(&[phase("self"), phase("store_reaches"), phase("projects")]);

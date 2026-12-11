@@ -42,6 +42,7 @@ pub(crate) const CALL: Call = call(
     "paths under a folder that match a glob",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
 .paged(Paging::Cursor)

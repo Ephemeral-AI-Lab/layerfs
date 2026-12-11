@@ -23,6 +23,7 @@ pub(crate) const CALL: Call = call(
     "a Sandbox and its daemons, from the records; with --full, their Workspaces too",
     run,
 )
+.reads()
 .unopened()
 .form(&SANDBOX_NODE);
 

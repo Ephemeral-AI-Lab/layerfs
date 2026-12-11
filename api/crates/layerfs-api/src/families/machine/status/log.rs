@@ -18,6 +18,7 @@ pub(crate) const CALL: Call = call(
     "a machine's worker log: its last lines, then the lines before a cursor",
     run,
 )
+.reads()
 .quiet()
 .form(&FORM)
 .paged(Paging::Cursor);

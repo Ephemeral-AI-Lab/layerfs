@@ -70,6 +70,7 @@ pub(crate) const CALL: Call = call(
     "read a text file, or a window of its lines",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
 .paged(Paging::Line)

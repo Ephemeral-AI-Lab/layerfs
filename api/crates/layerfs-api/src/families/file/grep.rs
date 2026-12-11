@@ -57,6 +57,7 @@ pub(crate) const CALL: Call = call(
     "search files and folders for lines matching a regular expression or literal text",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path", "paths"]))
 .form(&FORM)
 .paged(Paging::Cursor)

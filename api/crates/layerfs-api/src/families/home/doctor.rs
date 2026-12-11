@@ -19,6 +19,7 @@ pub(crate) const CALL: Call = call(
     "check the home, then each machine, Store and bucket; with --full, every level below",
     run,
 )
+.reads()
 .unopened()
 .form(&HOME)
 .phases(&[

@@ -37,6 +37,7 @@ pub(crate) const CALL: Call = call(
     "a path's type, size and mode",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path"]))
 .form(&FORM);
 

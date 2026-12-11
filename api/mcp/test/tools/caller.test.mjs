@@ -28,7 +28,7 @@ test("caller and author are unknown arguments before the call", () => {
 test("home_log and workspace_list expose the caller-aware filters", () => {
   const tools = new Map(toolsOf(table).map((tool) => [tool.name, tool]));
   for (const [name, properties] of [
-    ["home_log", ["by", "workspace"]],
+    ["home_log", ["by", "workspace", "store", "not_by", "not_tag", "untagged", "writes"]],
     ["workspace_list", ["project", "by"]],
   ]) {
     const schema = tools.get(name)?.inputSchema.properties;

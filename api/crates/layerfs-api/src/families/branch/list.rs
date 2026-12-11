@@ -32,6 +32,7 @@ pub(crate) const CALL: Call = call(
     "a project's Branches, main included, in name order",
     run,
 )
+.reads()
 .scoped(Rule::BranchList)
 .form(&FORM)
 .paged(Paging::Cursor);

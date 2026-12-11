@@ -35,6 +35,7 @@ pub(crate) const CALL: Call = call(
     "one project: its Store, state and main's head",
     run,
 )
+.reads()
 .form(&FORM);
 
 /// Runs `project.get`.

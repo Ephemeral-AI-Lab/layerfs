@@ -12,7 +12,7 @@
 ```js
 home.init({ adopt })            // { adopt: true } writes the marker for a home whose data is there
 home.get({ with: ["platforms", "tree"] })
-home.log({ call, project, client, tag, outcome, since, limit, cursor })
+home.log({ call, project, client, tag, store, outcome, by, workspace, not_by, not_tag, untagged, writes, since, limit, cursor })
 home.clear_log()
 home.doctor({ full, on_progress })
 home.move(to)
@@ -84,9 +84,15 @@ $ layerfs home get --with platforms                                            #
 The calls made against this home, newest first, from its call log
 (`trace/calls.jsonl`, then the one file it rotates to). Filters, each of
 which must match: `call` (such as `file.write`), `project`, `client` (`cli`,
-`node`, `rust`), `tag` (exact, or a prefix ending in `:`),
-`outcome` (a row's `outcome` or its `error`) and `since` (milliseconds since
-1970). `limit` is 1 to 1000, default 200.
+`node`, `rust`), `tag` (exact, or a prefix ending in `:`), `store` (calls
+that named the Store or one of its projects), `outcome` (a row's `outcome`
+or its `error`), `by` (callers: whole, a prefix ending in `_`, or a comma
+list), `workspace` (handle or id), `writes` (only calls that may change
+state, refused ones too) and `since` (milliseconds since 1970). Exclusions:
+`not_by` (callers, as `by`) and `not_tag` (tags, as `tag`) take one text or
+a list, and `untagged: true` keeps only untagged calls. `limit` is 1 to
+1000, default 200; a page ends early, with `next_cursor`, only past 1 MiB of
+stored lines.
 
 A row's short form is `{ call, outcome, logged_at }`, with `project` when
 the call named one and `error` (the public code) when it was refused; the
@@ -105,6 +111,9 @@ $ layerfs home log --limit 3                                           # seen 20
 ```
 
 ```js
+// every write of one Store, leaving out the plugin's own caller, newest first
+const writes = await layerfs.home.log({ store: "shop", writes: true, not_by: ["dsh-admin"], limit: 1000 });
+
 // every refused call of one project, newest first
 let cursor;
 do {

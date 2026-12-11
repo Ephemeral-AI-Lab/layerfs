@@ -54,6 +54,7 @@ pub(crate) const CALL: Call = call(
     "every mounted Workspace, or one Sandbox's",
     run,
 )
+.reads()
 .form(&FORM)
 .paged(Paging::Cursor)
 .agent();
