@@ -1,0 +1,163 @@
+# Bring a project in; take work out
+
+> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. Import copies
+> the project into the Store; from then on git is the bridge to upstream,
+> never the working copy.
+
+**Contents:** [Import](#import-project-init) · [After import](#after-import-main-is-read-only) · [The `/.lww` file](#the-lww-file) · [Dependencies](#dependencies-commit-them-or-install-per-mount) · [Keep main](#keep-main-mirroring-upstream) · [Deliver to main](#deliver-to-main) · [Export a folder](#export-a-folder)
+
+## Import: `project init`
+
+1. **Start from a clean folder.** A fresh clone, with no build output, no
+   cache and no local artifacts. If the profile commits dependencies, the
+   installed dependency tree is part of the source and comes along. The
+   folder must be absolute. Init reads it
+   as it is: `.gitignore` filters nothing, and hidden files, `.git`,
+   symlinks and permission bits come across.
+2. **Name it `<store>/<project>`** and import:
+   `layerfs project init <store>/<project> /abs/folder --progress`.
+   The Store must exist; Init never makes one. A folder holding a socket,
+   FIFO or device is refused before anything is sent.
+3. **Check what landed:** `project get`, `project stats`, `file list`,
+   `file read <project> main /README.md`.
+4. **Remove what should not be there.** `file rm` commits a deletion;
+   `project hide-path` hides one path from the project's whole history and
+   frees no bytes, so use it only for what must not be listed at all.
+5. **Add `/.lww` and `.gitignore` before parallel work:** in the source
+   folder before `project init`, or on a `setup` Branch (below).
+6. **Decide the dependencies** (below) and make the first build per the
+   build profile ([setup](setup.md#3-the-build-profile-four-questions)), on
+   that `setup` Branch. Commit build output only when the profile keeps it.
+
+A mid-sized repository took 1.9 s to import (#887, 2026-12-02). An
+already-installed dependency tree made a 968 MB, 70,732-file import and
+grew the Store by 363 MB (lab, 2026-12-03).
+
+## After import: `main` is read-only
+
+After `project init`, `main` is the imported tree and is read-only: a write
+to it is refused and it cannot be mounted. Record the setup files — `/.lww`,
+`.gitignore` and `PROJECT.md` — in one of two ways:
+
+1. **In the clean source folder, before `project init`** (the simplest):
+   write them there, then import.
+2. **On a `setup` Branch:** `layerfs branch fork <project> setup main`, add
+   them there, build and test there, and publish that Branch only when the
+   user asks: `branch publish` is what moves `main`.
+
+Never write or mount `main`.
+
+## The `/.lww` file
+
+A project's `/.lww` holds newer-write-wins rules for paths both sides
+changed. `%include .gitignore` takes the ignore file's patterns. It is not
+a Commit filter: `.gitignore` and `/.lww` decide nothing about what a
+Commit records.
+
+| Path | Committed | Merge rule | Why |
+| --- | --- | --- | --- |
+| source, manifests, lockfile | yes | normal, conflicts visible | a person decides |
+| dependencies (an installed or vendored tree) | yes, by the install step only | newer-write-wins via `/.lww` | cannot be merged by hand; rebuilt from the lockfile |
+| generated and build output | only when it is expensive to recreate | newer-write-wins via `/.lww` | deterministic output, not hand-merged |
+| `/.lww` | yes | normal, one line | it is small and deliberate |
+
+```text
+# <project>/.lww
+%include .gitignore
+/.git/index            # only when git runs inside a mount
+```
+
+- Write it before the first import (in the source folder) or on a `setup`
+  Branch ([above](#after-import-main-is-read-only)), and list `.lww` in the
+  clone's `.git/info/exclude` so git does not show it as untracked.
+- Add the lockfile to `/.lww` only if it keeps conflicting: hiding a real
+  dependency conflict is worse than resolving it once.
+- The patterns are the same syntax `file grep --include/--exclude` take;
+  the rules are worked through in [newer-write-wins paths](../examples/lww.md).
+
+## Dependencies: commit them or install per mount
+
+| | Commit them | Install per mount |
+| --- | --- | --- |
+| Choose when | installing is slower than building, and a lockfile change is rare | the dependency set is cheap to install, or it is platform-specific |
+| What it costs | a large Commit when the lockfile changes; a Store grown by the install | an install in every mount; a cache kept on the Sandbox's own disk |
+| After a merge that changed the lockfile | reinstall before the next build | reinstall, as every mount does |
+
+Whichever is chosen goes in `PROJECT.md`; a change of mind is a reviewed
+Commit that changes the layout, not a background habit.
+
+## Keep `main` mirroring upstream
+
+LayerFS `main` is where tasks integrate. Upstream follows it by
+fast-forward, so `main` is never rewritten and never force-pushed.
+
+Sync inward:
+
+1. `layerfs branch fork <project> sync-<stamp> main`
+2. Mount it on the host where git and its credentials live:
+   `layerfs workspace mount <project> sync-<stamp> --host --path /abs/empty --name sync-<stamp>`
+3. `git -C /abs/empty pull --ff-only origin main` — `--ff-only`, never a
+   plain pull, which can make a merge commit on its own.
+4. If it pulled something: `layerfs workspace commit host:sync-<stamp> -m ...`,
+   then `layerfs branch publish <project> sync-<stamp> --expected <main's head before the fork>`.
+5. `layerfs workspace unmount host:sync-<stamp> --discard` and remove the
+   sync Branch you made.
+
+If git is already level, nothing is committed or published; a no-op sync
+costs about 1.5 s (#887, 2026-12-02). If both sides gained work, treat it as
+a task: merge `origin/main` with git on a host mount of a fork, build and
+test the result, then publish it. After a sync that changed code, refresh the build
+bases ([work](work.md#freshness)).
+
+## Deliver to main
+
+1. **Merge the latest `main` onto a delivery Branch.** The task Branch stays
+   as it is: `layerfs branch merge <project> main <task> --into <task>-pub -m '<task> on main <head>'`.
+2. **Build and test the merge result.** It is a tree nobody has built yet.
+3. **Check what will be delivered:**
+   `layerfs commit diff <project> <task>-pub --from main` must list only the
+   paths the task meant to change. A stray test cache reached a lab's
+   `main` this way (#887, 2026-12-04).
+4. **One git commit, only here.**
+
+   ```text
+   layerfs workspace mount <project> <task>-pub --host --path /abs/empty --name <task>-pub
+   git -C /abs/empty add -A
+   git -C /abs/empty commit -m '<the message the upstream expects>'
+   layerfs workspace commit host:<task>-pub -m '<task>: git commit'
+   layerfs workspace unmount host:<task>-pub
+   ```
+
+   The git commit then sits on `main`'s git head, so upstream history stays
+   linear: one commit per published task.
+5. **Publish:**
+   `layerfs branch publish <project> <task>-pub --expected <main's head>`.
+   `Conflict` means another task published meanwhile: remove the delivery
+   Branch you made and merge again. `--force` is for the owner only, never
+   for delivery.
+6. **Upstream.** Push that same commit to a review Branch and open a pull
+   request; after review, push the same commit to `main` (a fast-forward),
+   which marks the request merged.
+
+| Refusal | Meaning | Next |
+| --- | --- | --- |
+| `Conflict` on publish | `main` gained a publication since the fork | merge `main` onto the delivery Branch again and publish |
+| `Conflict` on merge | conflicting paths, nothing changed | resolve them on a Branch with `file` calls, then merge again |
+| `InvalidInput` on merge into `main` | `main` takes changes only by publish | use `--into <delivery>-pub`, then publish |
+| `Exists` on `--into` | the delivery Branch name is taken | use another name |
+
+**Check:** `branch get` on `main` shows the publication; the git commit is
+the one pushed; `commit diff` lists the intended paths only.
+
+## Export a folder
+
+To hand the tree to another tool or a container:
+`layerfs project export <project> /abs/destination --branch <task>`. The
+destination must be absent or an empty real directory, outside the home.
+
+- The folder is a copy, not a Workspace: an edit made in it is no Commit.
+  Keep a change by making it with `file` calls on a Branch.
+- `--build-against <commit>` refreshes changed files' times against that
+  Commit when the exported tree is built incrementally; leave it off for a
+  plain snapshot.
+- `InvalidInput` with `detail.code` `NotEmpty`: choose an empty directory.
