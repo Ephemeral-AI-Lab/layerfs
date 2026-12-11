@@ -4,6 +4,7 @@ mod chunk_deltas;
 mod cost;
 mod edit_large_text;
 mod fs_mode;
+mod guard;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;

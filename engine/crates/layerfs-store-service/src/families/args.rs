@@ -304,6 +304,8 @@ fn commit_from(service: &StoreService, args: &SdkValue, changes: run::Changes<'_
             message: args.get_text("message"),
             caller: args.get_text("caller"),
             expected: args.get_text("expected"),
+            create: args.get_bool("create"),
+            unchanged_since: args.get_text("unchangedSince"),
             show_changes: args.get_bool("showChanges"),
             parent_floor: args.get_text("parentFloor"),
             create_parents: args.get_bool("createParents"),

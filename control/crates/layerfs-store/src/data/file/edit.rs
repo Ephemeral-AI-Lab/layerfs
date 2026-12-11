@@ -1,7 +1,7 @@
 //! `file.edit`: one text, or every occurrence of it, replaced in a file.
 use super::read::{run, take};
 use super::requests::FileEdit;
-use super::write::{answer, base, on_main, word};
+use super::write::{answer, base, of_change, on_main, word};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{with_fix, Outcome};
 use layerfs_protocol::sdk::SdkValue;
@@ -40,7 +40,12 @@ pub fn edit(home: &Path, events: &mut Events<'_>, request: &FileEdit) -> Outcome
                     word(&request.edits[0].1),
                 ),
             ),
-            _ => on_main(refusal, &request.project),
+            _ => match request.edits.len() {
+                1 => on_main(refusal, &request.project),
+                pairs => of_change(on_main(refusal, &request.project), |index, _| {
+                    format!("--old-string {} of {pairs}", index.saturating_add(1))
+                }),
+            },
         }
     })?;
     // without --replace-all exactly one occurrence was replaced

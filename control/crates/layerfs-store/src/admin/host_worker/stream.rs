@@ -399,9 +399,10 @@ fn each_element(
     if next(input)? == Some(b']') {
         input.consume(1);
     } else {
-        loop {
+        for index in 0.. {
             let element = json::read_value(input).map_err(|error| not_json(&error.0))?;
-            let change = crate::admin::host_worker::write::store_change(element)?;
+            let change = crate::admin::host_worker::write::store_change(element)
+                .map_err(|refusal| crate::data::file::with_index(refusal, index))?;
             if !each(change)? {
                 return Ok(false);
             }

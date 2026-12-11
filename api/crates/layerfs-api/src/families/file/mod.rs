@@ -44,10 +44,11 @@ fn text(args: &SdkValue, name: &str) -> Option<String> {
     args.get_text(name).map(str::to_owned)
 }
 
-/// A write's `--expected`, `-m` and caller.
+/// A write's `--expected`, `--unchanged-since`, `-m` and caller.
 fn guard(args: &SdkValue) -> Guard {
     Guard {
         expected: text(args, "expected"),
+        unchanged_since: text(args, "unchanged_since"),
         message: text(args, "message"),
         caller: text(args, crate::dispatch::CALLER),
         parent_floor: text(args, crate::dispatch::guard::scope::FILE_PARENT_FLOOR),

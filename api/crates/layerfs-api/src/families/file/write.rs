@@ -1,7 +1,7 @@
 //! `file.write`: write a file; one Commit.
 use super::{guard, text};
 use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::table::Kind::{Content, Name, Project, Text};
+use crate::dispatch::table::Kind::{Bool, Content, Name, Project, Text};
 use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
@@ -33,6 +33,9 @@ pub(super) const COMMITTED: Form = Form::of(
 /// A write's head guard.
 pub(super) const EXPECTED: crate::dispatch::table::Arg = opt("expected", Name);
 
+/// A write's guard of the paths it changes: each as it was at this Commit.
+pub(super) const UNCHANGED_SINCE: crate::dispatch::table::Arg = opt("unchanged_since", Name);
+
 /// Its table entry.
 pub(crate) const CALL: Call = call(
     "file",
@@ -43,7 +46,13 @@ pub(crate) const CALL: Call = call(
         a("path", Text).redact_path(),
         a("content", Content),
     ],
-    &[opt("mode", Text), EXPECTED, MESSAGE],
+    &[
+        opt("mode", Text),
+        opt("create", Bool),
+        EXPECTED,
+        UNCHANGED_SINCE,
+        MESSAGE,
+    ],
     "write a file; one Commit",
     run,
 )
@@ -64,6 +73,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
             _ => Body::Text(text(args, "content").unwrap_or_default()),
         },
         mode: text(args, "mode"),
+        create: args.get_bool("create"),
         guard: guard(args),
     };
     let (home, events) = context.parts();

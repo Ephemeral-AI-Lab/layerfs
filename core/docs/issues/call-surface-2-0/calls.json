@@ -1,7 +1,7 @@
 {
- "version": 28,
+ "version": 29,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before).",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message.",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -1947,7 +1947,7 @@
       "file.write"
      ],
      "help": "write a file; one Commit",
-     "cli": "layerfs file write <project> <branch> <path> [--mode M] [--expected C] [-m msg] < content",
+     "cli": "layerfs file write <project> <branch> <path> [--mode M] [--create] [--expected C] [--unchanged-since C] [-m msg] < content",
      "positionals": [
       {
        "name": "project",
@@ -1975,9 +1975,19 @@
        "help": "permission bits in octal, such as 0644, spelled as `file stat` answers them; a new file is 0644 and an existing one keeps its mode"
       },
       {
+       "name": "create",
+       "kind": "Bool",
+       "help": "refuse `Conflict` if the path exists at the head: write only a new file"
+      },
+      {
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2037,7 +2047,7 @@
       "file.edit"
      ],
      "help": "apply one or more replacement pairs in order; one Commit",
-     "cli": "layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [-m msg]",
+     "cli": "layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2077,6 +2087,11 @@
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2157,7 +2172,7 @@
       "file.rm"
      ],
      "help": "remove a path; one Commit",
-     "cli": "layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [-m msg]",
+     "cli": "layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2183,6 +2198,11 @@
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2327,7 +2347,7 @@
       "file.mv"
      ],
      "help": "move a path; one Commit",
-     "cli": "layerfs file mv <project> <branch> <from> <to> [--expected C] [-m msg]",
+     "cli": "layerfs file mv <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2353,6 +2373,11 @@
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2423,7 +2448,7 @@
       "file.cp"
      ],
      "help": "copy a path, a folder with everything in it; one Commit",
-     "cli": "layerfs file cp <project> <branch> <from> <to> [--expected C] [-m msg]",
+     "cli": "layerfs file cp <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2449,6 +2474,11 @@
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2519,7 +2549,7 @@
       "file.apply"
      ],
      "help": "apply a unified diff or a list of changes; one Commit, all or none",
-     "cli": "layerfs file apply <project> <branch> [--expected C] [-m msg] < changes.json",
+     "cli": "layerfs file apply <project> <branch> [--expected C] [--unchanged-since C] [-m msg] < changes.json",
      "positionals": [
       {
        "name": "project",
@@ -2540,6 +2570,11 @@
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",

@@ -253,7 +253,7 @@ paths with per-level reads. Answers are the same; only its round trips on
 PostgreSQL differ.
 
 **Binding by name.** A call on a named Branch other than `main` without
-`expected` binds through `Store::bind_named_private`: on PostgreSQL the
+`expected` or `unchangedSince` binds through `Store::bind_named_private`: on PostgreSQL the
 writer's one named snapshot statement and the admission message, on SQLite
 the Workspace reader's named snapshot, with no control-reader read (#818
 W2). The refusal order stays the lookups': a refused `branch` argument,
@@ -267,6 +267,28 @@ the project and Branch; only then do its `NoSuchProject` /
 `NoSuchBranch` answer with the lookups' texts, and its snapshot read
 failure as a lookup read failure, also when the reader's close after it
 failed.
+
+**Path guards.** `create` and `unchangedSince` are checked, as `expected`
+is, against the node the private Workspace bound to
+([`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs)).
+`unchangedSince` names a Commit of the project (an id or a prefix) that
+must be an ancestor of that node (`NotInHistory` otherwise), resolved before
+any change. Each change records the paths it changes (a folder that `rm`
+removes recursively, `mv` moves away or `cp` copies onto, with everything
+under it); after the last change those paths are looked up in the bound
+tree and the Commit's tree, each through the project's markers at its own
+node's serial, and any that differs (kind, content or metadata; a folder
+walked serial by serial while its listings are one object) refuses the call
+`Conflict` with `reason` `changed` and the paths as `conflicts`. A path absent
+at both is the same. `create` asks the private overlay, before a write,
+whether its path exists, and refuses `Conflict` with `reason` `exists`.
+Nothing is committed on either refusal. A Commit that lands after the bind
+merges with the call's change at its Commit, where a path both changed
+conflicts.
+
+**Change refusals.** A refused change's detail carries its `index` in the
+call's list and, when it was read, its `op` and `path` (`from` for `cp` and
+`mv`, with `to`); a key the refusal already sets is kept.
 
 **Hidden paths.** The private overlay already whiteouts a path a
 `project.remove_file` marker hides, so `edit` and a `cp` source that come

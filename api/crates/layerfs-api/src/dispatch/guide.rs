@@ -118,6 +118,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "expected",
         "refuse Conflict unless the Branch's head is this Commit",
     ),
+    (
+        "*",
+        "unchanged_since",
+        "refuse Conflict if a path this call changes differs at the head from this Commit",
+    ),
     ("*", "message", "the Commit message"),
     (
         "*",
@@ -302,6 +307,16 @@ const ARGS: &[(&str, &str, &str)] = &[
         "file.history",
         "traversal",
         "provenance follows the path into the Branches it came from; branch stays on this one",
+    ),
+    (
+        "file.apply",
+        "changes",
+        "a unified diff with --patch, else a JSON list of changes (see Input); from stdin or a file",
+    ),
+    (
+        "file.write",
+        "create",
+        "refuse Conflict if the path exists at the head: write only a new file",
     ),
     ("file.blame", "line", "the first line blamed"),
     ("file.blame", "limit", "the most lines blamed"),
@@ -788,7 +803,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "file.apply",
-        "layerfs file apply shop/web work --from changes.json -m \"refactor\"",
+        "git diff | layerfs file apply shop/web work --patch -m \"port 8080\"",
     ),
     (
         "sandbox.create",

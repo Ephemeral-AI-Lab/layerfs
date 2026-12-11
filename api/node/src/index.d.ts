@@ -313,7 +313,9 @@ export interface FileBlameOptions extends CallOptions {
 /** Options of `file.write`; an unknown option is refused. */
 export interface FileWriteOptions extends CallOptions {
   mode?: string;
+  create?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -323,6 +325,7 @@ export interface FileEditOptions extends CallOptions {
   new_string: string | readonly string[];
   replace_all?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -330,6 +333,7 @@ export interface FileEditOptions extends CallOptions {
 export interface FileRmOptions extends CallOptions {
   recursive?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -343,18 +347,21 @@ export interface FileMkdirOptions extends CallOptions {
 /** Options of `file.mv`; an unknown option is refused. */
 export interface FileMvOptions extends CallOptions {
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
 /** Options of `file.cp`; an unknown option is refused. */
 export interface FileCpOptions extends CallOptions {
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
 /** Options of `file.apply`; an unknown option is refused. */
 export interface FileApplyOptions extends CallOptions {
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 

@@ -64,7 +64,9 @@ pub fn empty_page(printed: String, value: &SdkValue) -> String {
     }
 }
 
-/// Show the head followed by the numbered lines of each applied operation.
+/// Show the head followed by the numbered lines of each applied operation:
+/// the first [`SHOWN`](layerfs_home::reply::values::SHOWN), then how many
+/// more (`--json` lists every line the answer holds).
 fn changes(value: &SdkValue, call: &Call) -> String {
     use std::fmt::Write as _;
     let mut summary = without(&without(value, "changed_lines"), "changed_lines_omitted");
@@ -77,13 +79,18 @@ fn changes(value: &SdkValue, call: &Call) -> String {
         out.push_str(&output::readable(&summary, call.form));
     }
     if let Some(SdkValue::List(rows)) = value.get("changed_lines") {
-        for row in rows {
+        let shown = layerfs_home::reply::values::SHOWN;
+        for row in rows.iter().take(shown) {
             let path = row.get_text("path").unwrap_or_default();
             let line = row.get_int("line").unwrap_or(0);
             let op = row.get_text("op").unwrap_or_default();
             let text = row.get_text("text").unwrap_or_default();
             let edit = row.get_int("edit").unwrap_or(0);
             let _ = writeln!(out, "{path}:{line}:{op} {text} (edit {edit})");
+        }
+        if rows.len() > shown {
+            let more = rows.len() - shown;
+            let _ = writeln!(out, "... and {more} more changed lines (--json lists them)");
         }
     }
     if value.get_bool("changed_lines_omitted") {

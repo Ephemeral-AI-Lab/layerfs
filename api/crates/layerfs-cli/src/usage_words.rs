@@ -87,6 +87,7 @@ const WORDS: &[(&str, &str)] = &[
     ("store", "S"),
     ("synchronous_commit", "S"),
     ("tag", "T"),
+    ("unchanged_since", "C"),
     ("units", "JSON"),
     ("user", "U"),
     ("workspace", "W"),

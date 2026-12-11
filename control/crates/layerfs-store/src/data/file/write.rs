@@ -1,7 +1,9 @@
 //! `file.write`, and what the `file` family's writes share: each one `file.*` Store call that makes one
 //! Commit on a Branch (never main). `--expected` is the head guard: the
 //! head the call's private Workspace bound to must be that Commit, else it
-//! is refused `Conflict` naming the head as `commit`. Each answers the
+//! is refused `Conflict` naming the head as `commit`. `--unchanged-since`
+//! and `file.write`'s `--create` guard single paths at that head instead,
+//! refused `Conflict` naming them as `conflicts`. Each answers the
 //! Commit as its full id, `unchanged` when nothing changed and `merged`
 //! when the Branch had moved and the change was merged.
 use super::read::{date, run, take};
@@ -98,6 +100,20 @@ pub(super) fn answer(value: &SdkValue, replaced: Option<SdkValue>) -> SdkValue {
     map_of(fields)
 }
 
+/// `refusal` of the change at its detail's `index` in a call that lists
+/// changes, its message led by the name `label` gives that change from its
+/// index and the detail. A refusal of no one change is left as it is.
+pub(super) fn of_change(
+    mut refusal: SdkRefusal,
+    label: impl Fn(usize, &SdkValue) -> String,
+) -> SdkRefusal {
+    if let Some(index) = refusal.detail.get_int("index") {
+        let index = usize::try_from(index).unwrap_or(usize::MAX);
+        refusal.message = format!("{}: {}", label(index, &refusal.detail), refusal.message);
+    }
+    refusal
+}
+
 /// The engine arguments every write starts with.
 pub(super) fn base(branch: &str, guard: &Guard) -> Args {
     let mut args = Args::default();
@@ -105,6 +121,7 @@ pub(super) fn base(branch: &str, guard: &Guard) -> Args {
         .opt("message", guard.message.as_deref())
         .opt("caller", guard.caller.as_deref())
         .opt("expected", guard.expected.as_deref())
+        .opt("unchangedSince", guard.unchanged_since.as_deref())
         .opt("parentFloor", guard.parent_floor.as_deref());
     args
 }
@@ -137,7 +154,8 @@ pub(super) fn commit(
 pub fn write(home: &Path, events: &mut Events<'_>, request: &FileWrite) -> Outcome {
     let mut args = base(&request.branch, &request.guard);
     args.text("path", &request.path)
-        .int("mode", mode(request.mode.as_deref())?);
+        .int("mode", mode(request.mode.as_deref())?)
+        .boolean("create", request.create.then_some(true));
     match &request.content {
         Content::Bytes(bytes) => args.put("bytes", SdkValue::Bytes(bytes.clone())),
         Content::Text(text) => args.put("content", SdkValue::text(text)),

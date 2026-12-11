@@ -1,7 +1,8 @@
 //! The `file` family on the call surface 2.0 (package F-file): reads at a
 //! Branch's head or at `--at` (an id or a prefix), a file that is not text
 //! answered as `binary` and its `size`, octal modes, the head guard
-//! `--expected`, `edit --replace-all`, `rm --recursive`, `apply` with the
+//! `--expected`, the path guards `--create` and `--unchanged-since`,
+//! `edit --replace-all`, `rm --recursive`, `apply` with the
 //! single calls' field names, and cursor pages that carry their filters
 //! and the Commit their first page read. Store calls: Linux only.
 #[path = "../support/root.rs"]
@@ -353,6 +354,96 @@ fn writes_guard_the_head_and_edit_rm_mkdir_and_apply_take_their_new_options() {
         fix(&main).starts_with("layerfs branch fork shop/api"),
         "{main:?}"
     );
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// `create` and `unchanged_since` guard single paths: `Conflict` with the
+/// head as `commit` and the paths as `conflicts`, flat for the next call,
+/// and `reason` in the detail; a Commit of another path refuses neither.
+/// A refused change of `apply` is named in its message by its index.
+#[test]
+fn path_guards_refuse_only_the_paths_a_write_changes() {
+    let (home, folder) = project();
+    let code = |refusal: &SdkRefusal| layerfs_home::reply::outcome::public_code(&refusal.code);
+    let made = write(&home, "/a.txt", t("a\n"));
+    let read = head(&made);
+    let create = ("create", SdkValue::Bool(true));
+    let taken = refused(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("content", t("b")),
+            create.clone(),
+        ],
+    );
+    assert_eq!(code(&taken), "Conflict");
+    assert_eq!(taken.detail.get_text("reason"), Some("exists"));
+    assert_eq!(next(&taken, "commit"), t(&read));
+    assert_eq!(next(&taken, "conflicts"), SdkValue::List(vec![t("/a.txt")]));
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/n.txt")),
+            ("content", t("n")),
+            create,
+        ],
+    );
+    // another path changed since `read`: a write of /a.txt still lands
+    let since = ("unchanged_since", t(&read[..10]));
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("content", t("mine\n")),
+            since.clone(),
+        ],
+    );
+    // /a.txt changed since `read` (the write above): an edit is refused
+    let changed = refused(
+        &home,
+        "file.edit",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("old_string", t("mine")),
+            ("new_string", t("x")),
+            since.clone(),
+        ],
+    );
+    assert_eq!(code(&changed), "Conflict");
+    assert_eq!(changed.detail.get_text("reason"), Some("changed"));
+    assert_eq!(
+        next(&changed, "conflicts"),
+        SdkValue::List(vec![t("/a.txt")])
+    );
+    assert!(changed.message.contains("since"), "{changed:?}");
+    // apply names the change it stopped at
+    let changes = SdkValue::List(vec![
+        map(&[("op", t("write")), ("path", t("/w")), ("content", t("w"))]),
+        map(&[
+            ("op", t("edit")),
+            ("path", t("/n.txt")),
+            ("old_string", t("missing")),
+            ("new_string", t("x")),
+        ]),
+    ]);
+    let stopped = refused(&home, "file.apply", &[p(), dev(), ("changes", changes)]);
+    assert_eq!(
+        stopped.message,
+        "changes[1] (edit /n.txt): the old text is not in /n.txt"
+    );
+    assert_eq!(stopped.detail.get_int("index"), Some(1));
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }

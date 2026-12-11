@@ -75,13 +75,13 @@ Front-end problems: none.
 | `file.grep` | project, branch, pattern, ?path | include, exclude, ignore_case, fixed, after_context, before_context, context, files_only, count, paths, at, limit, cursor | yes | yes | yes |
 | `file.history` | project, branch, path | at, traversal, limit, cursor | yes | yes | admin |
 | `file.blame` | project, branch, path | at, line, limit | yes | yes | admin |
-| `file.write` | project, branch, path, content | mode, expected, message | yes | yes (stdin/--from) | yes |
-| `file.edit` | project, branch, path | old_string, new_string, replace_all, expected, message | yes | yes | yes |
-| `file.rm` | project, branch, path | recursive, expected, message | yes | yes | yes |
+| `file.write` | project, branch, path, content | mode, create, expected, unchanged_since, message | yes | yes (stdin/--from) | yes |
+| `file.edit` | project, branch, path | old_string, new_string, replace_all, expected, unchanged_since, message | yes | yes | yes |
+| `file.rm` | project, branch, path | recursive, expected, unchanged_since, message | yes | yes | yes |
 | `file.mkdir` | project, branch, path | mode, expected, message | yes | yes | admin |
-| `file.mv` | project, branch, from, to | expected, message | yes | yes | yes |
-| `file.cp` | project, branch, from, to | expected, message | yes | yes | admin |
-| `file.apply` | project, branch, changes | expected, message | yes | yes (stdin/--from, --patch) | admin |
+| `file.mv` | project, branch, from, to | expected, unchanged_since, message | yes | yes | yes |
+| `file.cp` | project, branch, from, to | expected, unchanged_since, message | yes | yes | admin |
+| `file.apply` | project, branch, changes | expected, unchanged_since, message | yes | yes (stdin/--from, --patch) | admin |
 | `sandbox.create` | name | machine, image, workspaces, on_progress() | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | admin |
 | `sandbox.get` | sandbox | - | yes | yes | admin |

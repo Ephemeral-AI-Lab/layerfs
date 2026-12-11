@@ -139,6 +139,9 @@ pub struct FileBlame {
 pub struct Guard {
     /// The head the Branch must be at: an id or a prefix.
     pub expected: Option<String>,
+    /// A Commit of the Branch's history, an id or a prefix: the write is
+    /// refused when a path it changes differs at the head from it.
+    pub unchanged_since: Option<String>,
     /// The Commit message.
     pub message: Option<String>,
     /// Who makes the Commit (#1104).
@@ -147,7 +150,8 @@ pub struct Guard {
     pub parent_floor: Option<String>,
 }
 
-/// `file.write(project, branch, path, content, { mode, expected, message })`.
+/// `file.write(project, branch, path, content, { mode, create, expected,
+/// unchanged_since, message })`.
 #[derive(Clone, Debug)]
 pub struct FileWrite {
     /// The project.
@@ -160,6 +164,8 @@ pub struct FileWrite {
     pub content: Content,
     /// Its permission bits in octal text, `0644`.
     pub mode: Option<String>,
+    /// Refused when the path exists at the head.
+    pub create: bool,
     /// The head guard and message.
     pub guard: Guard,
 }

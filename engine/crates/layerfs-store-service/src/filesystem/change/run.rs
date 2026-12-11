@@ -100,6 +100,11 @@ pub struct WriteOptions<'a> {
     pub message: Option<&'a str>,
     pub caller: Option<&'a str>,
     pub expected: Option<&'a str>,
+    /// A write refuses `Conflict` when its path exists at the head.
+    pub create: bool,
+    /// A Commit id or prefix in the Branch's history: the call refuses
+    /// `Conflict` when a path it changes differs at the head from it.
+    pub unchanged_since: Option<&'a str>,
     pub show_changes: bool,
     pub parent_floor: Option<&'a str>,
     pub create_parents: bool,
@@ -111,7 +116,9 @@ pub struct WriteOptions<'a> {
 /// before it. With `expected` (a Commit id or prefix), the head the
 /// private Workspace bound to must be that Commit, else the call is
 /// refused `HeadMoved` naming the head, before any change; a head that
-/// moves after the bind merges as without it.
+/// moves after the bind merges as without it. `create` and
+/// `unchanged_since` guard single paths against the same bound head
+/// ([`guard`](super::guard)).
 pub fn commit(
     service: &StoreService,
     project: &str,
@@ -120,11 +127,11 @@ pub fn commit(
     options: WriteOptions<'_>,
 ) -> Answer {
     let store = &service.store;
-    let (branch_name, workspace) = match (branch, options.expected) {
+    let (branch_name, workspace, since) = match (branch, options.expected) {
         // #818 W2: the bind finds the project and Branch by name with its
         // snapshot, in one read.
-        (Ok(name), None) if name != crate::history::MAIN => {
-            (name, bind_named(service, project, name)?)
+        (Ok(name), None) if name != crate::history::MAIN && options.unchanged_since.is_none() => {
+            (name, bind_named(service, project, name)?, None)
         }
         (branch, expected) => {
             let (branch_name, branch, stack) =
@@ -134,25 +141,32 @@ pub fn commit(
             let workspace =
                 crate::telemetry::timed("files.bind", |timing| service.bind(id, branch.id, timing))
                     .map_err(args::failed)?;
-            if let Some(expected) = expected {
+            let mut since = None;
+            if expected.is_some() || options.unchanged_since.is_some() {
                 let bound = workspace
                     .snapshot()
                     .map_err(crate::filesystem::change::mutation::failure);
                 let guard = bound.and_then(|base| {
                     let head = crate::history::whiteout::node_of(&base);
                     let what = format!("Branch {branch_name}");
-                    crate::history::resolve::expect(store, &stack, Some(expected), &what, head)
+                    crate::history::resolve::expect(store, &stack, expected, &what, head)?;
+                    let given = options.unchanged_since;
+                    let resolve =
+                        |text| super::guard::since(store, &stack, branch_name, text, head);
+                    since = given.map(resolve).transpose()?;
+                    Ok(())
                 });
                 if let Err(refusal) = guard {
                     close(service, &workspace)?;
                     return Err(refusal);
                 }
             }
-            (branch_name, workspace)
+            (branch_name, workspace, since)
         }
     };
-    let result =
-        crate::telemetry::timed("files.change", |_| change(&workspace, changes, &options))?;
+    let result = crate::telemetry::timed("files.change", |_| {
+        change(&workspace, changes, &options, branch_name, since.as_ref())
+    })?;
     let (replaced, preview) = match result {
         Ok(result) => result,
         Err(error) if error.code == "Unknown" => return Err(error),
@@ -372,6 +386,8 @@ fn change(
     workspace: &crate::store::BoundWorkspace,
     mut changes: Changes<'_, '_>,
     options: &WriteOptions<'_>,
+    branch: &str,
+    since: Option<&super::guard::Since>,
 ) -> Result<Result<(u64, Option<Preview>), SdkRefusal>, SdkRefusal> {
     // The bound node's raw tree and markers: the private Workspace's overlay
     // already whiteouts a hidden path, so its absence there is ambiguous.
@@ -401,14 +417,17 @@ fn change(
             visibility
         }
     };
-    let removed = |path: &str| -> Result<Option<SdkRefusal>, SdkRefusal> {
-        let (reader, tree) = match tree.get() {
-            Some(opened) => opened,
+    let opened = || -> Result<&(Arc<crate::store::StorePorts>, TreeTable), SdkRefusal> {
+        match tree.get() {
+            Some(opened) => Ok(opened),
             None => {
                 let opened = open_tree(workspace, &base)?;
-                tree.get_or_init(|| opened)
+                Ok(tree.get_or_init(|| opened))
             }
-        };
+        }
+    };
+    let removed = |path: &str| -> Result<Option<SdkRefusal>, SdkRefusal> {
+        let (reader, tree) = opened()?;
         let exists = root::entry(reader, tree, path)?.is_some();
         Ok(exists
             .then(|| visibility.hidden(path))
@@ -420,6 +439,8 @@ fn change(
     mutation.create_parents = options.create_parents;
     let (mut result, mut replaced) = (Ok(()), 0u64);
     let mut preview = options.show_changes.then(Preview::default);
+    // the paths the call changed, for `unchanged_since`
+    let mut changed = Vec::new();
     for index in 0.. {
         // #818 W6: a listed call's next window of paths is planned before
         // its first change; a failed plan read refuses at that change. A
@@ -457,8 +478,23 @@ fn change(
                     }
                 },
             };
+        let current = change.as_ref().ok().copied();
         result = planned
-            .and_then(|()| match change? {
+            .and(change)
+            .and_then(|change| {
+                if since.is_some() {
+                    super::guard::changed(change, &mut changed);
+                }
+                match change {
+                    Change::Write { path, .. } | Change::Streamed { path, .. }
+                        if options.create && mutation.optional(path)?.is_some() =>
+                    {
+                        Err(super::guard::exists(path, branch, node))
+                    }
+                    _ => Ok(change),
+                }
+            })
+            .and_then(|change| match change {
                 Change::Write { path, bytes, mode } => mutation.write(path, bytes, *mode),
                 Change::Streamed { path, mode } => match source {
                     Some(source) => mutation.write_stream(path, *mode, source),
@@ -518,14 +554,7 @@ fn change(
                 // `edit`/`cp`-from it does not consult the base view.
                 Change::Mv { from, to } => mutation.rename(from, to),
             })
-            .map_err(|mut e| {
-                if let SdkValue::Map(fields) = &mut e.detail {
-                    fields.push(("index".into(), SdkValue::Int(index as i64)));
-                } else {
-                    e.detail = SdkValue::map([("index", SdkValue::Int(index as i64))]);
-                }
-                e
-            });
+            .map_err(|e| at_change(e, index, current));
         if result.is_err() {
             break;
         }
@@ -533,8 +562,54 @@ fn change(
     if result.as_ref().is_err_and(|e| e.code == "Unknown") {
         return Ok(result.map(|()| (replaced, preview)));
     }
+    if let (Ok(()), Some(since)) = (&result, since) {
+        let (reader, head) = opened()?;
+        let sides = super::guard::Sides {
+            reader,
+            head,
+            visibility: &visibility,
+            head_root: base.effective_root,
+        };
+        result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
+    }
     mutation.finish()?;
     Ok(result.map(|()| (replaced, preview)))
+}
+
+/// A refused change's refusal with the change named in its detail: its
+/// `index` in the call's list, its `op`, and its `path` (a copy's or move's
+/// `from`, with `to`), each unless the refusal names it already.
+fn at_change(mut refusal: SdkRefusal, index: usize, change: Option<&Change<'_>>) -> SdkRefusal {
+    let mut named = vec![("index", SdkValue::Int(index as i64))];
+    let mut name = |op: &'static str, path: &str, to: Option<&str>| {
+        named.push(("op", SdkValue::text(op)));
+        named.push(("path", SdkValue::text(path)));
+        named.extend(to.map(|to| ("to", SdkValue::text(to))));
+    };
+    match change {
+        Some(Change::Write { path, .. } | Change::Streamed { path, .. }) => {
+            name("write", path, None)
+        }
+        Some(Change::Edit { path, .. }) => name("edit", path, None),
+        Some(Change::Patch { path, .. }) => name("patch", path, None),
+        Some(Change::Mkdir { path, .. }) => name("mkdir", path, None),
+        Some(Change::Chmod { path, .. }) => name("chmod", path, None),
+        Some(Change::Rm { path, .. }) => name("rm", path, None),
+        Some(Change::Cp { from, to }) => name("cp", from, Some(to)),
+        Some(Change::Mv { from, to }) => name("mv", from, Some(to)),
+        None => {}
+    }
+    let mut fields = match std::mem::take(&mut refusal.detail) {
+        SdkValue::Map(fields) => fields,
+        _ => Vec::new(),
+    };
+    for (key, value) in named {
+        if !fields.iter().any(|(held, _)| held == key) {
+            fields.push((key.to_owned(), value));
+        }
+    }
+    refusal.detail = SdkValue::Map(fields);
+    refusal
 }
 
 /// The bound node's raw tree on the control reader, for the hidden-path check.

@@ -1,5 +1,5 @@
 //! `file.cp`: copy a path, a folder with everything in it; one Commit.
-use super::write::{COMMITTED, EXPECTED};
+use super::write::{COMMITTED, EXPECTED, UNCHANGED_SINCE};
 use super::{guard, text};
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Name, Project, Text};
@@ -19,7 +19,7 @@ pub(crate) const CALL: Call = call(
         a("from", Text).redact_path(),
         a("to", Text).redact_path(),
     ],
-    &[EXPECTED, MESSAGE],
+    &[EXPECTED, UNCHANGED_SINCE, MESSAGE],
     "copy a path, a folder with everything in it; one Commit",
     run,
 )

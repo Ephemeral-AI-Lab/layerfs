@@ -21,7 +21,7 @@ mod stat;
 mod write;
 
 pub use apply::apply;
-pub(crate) use apply::owned_change;
+pub(crate) use apply::{owned_change, with_index};
 pub use blame::blame;
 pub use cp::cp;
 pub use edit::edit;
