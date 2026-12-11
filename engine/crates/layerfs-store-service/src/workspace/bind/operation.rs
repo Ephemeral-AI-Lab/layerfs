@@ -221,6 +221,22 @@ impl BoundWorkspace {
         self.remember_logical(node, logical);
         Ok(logical)
     }
+    /// The recorded logical regular-file bytes of the node this Workspace
+    /// is bound over (its head Commit, else its base Layer); `None` when the
+    /// snapshot or the history read fails. Read on this Workspace's own
+    /// reader, so it opens no other session.
+    pub fn base_logical(&self) -> Option<u64> {
+        let branch = self.snapshot().ok()?.branch;
+        self.published(|history| match branch.head_commit {
+            Some(id) => history
+                .commit(id)
+                .map(|record| record.map(|record| record.meta.statistics.logical)),
+            None => history
+                .layer(branch.base_layer)
+                .map(|record| record.map(|record| record.logical)),
+        })
+        .ok()?
+    }
     /// Keeps `node`'s recorded size, in this Workspace and in its Store:
     /// one this Workspace read, or the statistics of a Commit it published.
     /// A poisoned slot keeps nothing, and the next Commit reads.

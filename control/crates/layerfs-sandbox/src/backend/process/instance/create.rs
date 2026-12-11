@@ -254,7 +254,9 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
         return;
     };
     let tpl_16k = machine_dir.join("apfs-cache").join("template-16k.raw");
-    if !tpl_16k.is_file() {
+    let tpl_16k = tpl_16k.is_file().then_some(tpl_16k);
+    let root = recent_cached_root(&machine_dir.join("apfs-cache").join("roots"));
+    if tpl_16k.is_none() && root.is_none() {
         return;
     }
     let pre_dir = sandbox_dir.join("apfs-pre");
@@ -263,13 +265,16 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
     }
     std::thread::scope(|scope| {
         let pre_ref = &pre_dir;
-        let tpl_16k_ref = &tpl_16k;
-        let stage_16k = |raw_name: &'static str, meta_stem: &'static str, thread_name: &str| {
+        // Clones `src` to `raw_name`, attaches it and records `<whole>\t<vol>`
+        // (plus `\t<tag>`) in `<meta_stem>.meta` for the daemon to claim.
+        let stage = |src: &Path, raw_name: &'static str, meta_stem: &'static str, tag: &str| {
+            let src = src.to_path_buf();
+            let tag = tag.to_owned();
             std::thread::Builder::new()
-                .name(thread_name.to_owned())
+                .name(format!("layerfs-apfs-{meta_stem}"))
                 .spawn_scoped(scope, move || {
                     let raw = pre_ref.join(raw_name);
-                    if layerfs_os::process::clonefile(tpl_16k_ref, &raw).is_err() {
+                    if layerfs_os::process::clonefile(&src, &raw).is_err() {
                         return;
                     }
                     let Some(s) = raw.to_str() else {
@@ -280,9 +285,12 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
                         Ok((whole, Some(vol))) => {
                             let tmp = pre_ref.join(format!("{meta_stem}.tmp"));
                             let dst = pre_ref.join(format!("{meta_stem}.meta"));
-                            if fs::write(&tmp, format!("{whole}\t{vol}\n")).is_ok()
-                                && fs::rename(&tmp, &dst).is_ok()
-                            {
+                            let line = if tag.is_empty() {
+                                format!("{whole}\t{vol}\n")
+                            } else {
+                                format!("{whole}\t{vol}\t{tag}\n")
+                            };
+                            if fs::write(&tmp, line).is_ok() && fs::rename(&tmp, &dst).is_ok() {
                                 return;
                             }
                             let _ = fs::remove_file(&tmp);
@@ -300,13 +308,38 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
                 })
                 .ok()
         };
-        let h1 = stage_16k("pool-1.raw", "pre-16k", "layerfs-apfs-pre16k");
-        let h_tiny = stage_16k("ws-0.raw", "pre-tiny16k", "layerfs-apfs-pretiny");
-        if let Some(h) = h1 {
-            let _ = h.join();
+        let mut handles = Vec::new();
+        if let Some(tpl) = tpl_16k.as_deref() {
+            handles.push(stage(tpl, "pool-1.raw", "pre-16k", ""));
+            handles.push(stage(tpl, "ws-0.raw", "pre-tiny16k", ""));
         }
-        if let Some(h) = h_tiny {
-            let _ = h.join();
+        if let Some((raw, hex)) = root.as_ref() {
+            handles.push(stage(raw, "root.raw", "pre-root", hex));
+        }
+        for handle in handles.into_iter().flatten() {
+            let _ = handle.join();
         }
     });
+}
+
+/// The machine's most recently used cached APFSX root image (`<hex>.raw`
+/// beside its `<hex>.manifest`, whose mtime each mount of it refreshes), if any.
+#[cfg(target_os = "macos")]
+fn recent_cached_root(roots: &Path) -> Option<(std::path::PathBuf, String)> {
+    fs::read_dir(roots)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let hex = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".manifest")?
+                .to_owned();
+            let raw = roots.join(format!("{hex}.raw"));
+            let used = entry.metadata().ok()?.modified().ok()?;
+            raw.is_file().then_some((used, raw, hex))
+        })
+        .max_by_key(|(used, _, _)| *used)
+        .map(|(_, raw, hex)| (raw, hex))
 }

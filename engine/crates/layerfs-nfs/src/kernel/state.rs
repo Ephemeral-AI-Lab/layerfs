@@ -211,6 +211,7 @@ impl Kernel {
                 uid,
                 gid,
                 fsid: mount.owner_id(),
+                fileid_offset: 0,
             },
             handles: SqliteHandles::new(mount.owner_id()),
             table: Mutex::default(),
@@ -227,6 +228,12 @@ impl Kernel {
             names_refused: AtomicU64::new(0),
             names_detached: AtomicU64::new(0),
         }
+    }
+    /// Shows every serial as `serial + offset` in `fileid` (attributes and
+    /// directory entries); handles and cookies keep the serial.
+    pub fn showing_fileids_from(mut self, offset: u64) -> Self {
+        self.identity.fileid_offset = offset;
+        self
     }
     /// Whether creating `._*` names is refused (see [`crate::kernel::names`]).
     pub fn refusing_apple_double(mut self, refuse: bool) -> Self {

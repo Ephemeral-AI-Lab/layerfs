@@ -123,7 +123,13 @@ impl Service {
             ws_img = cache.workspace_image_path(token.namespace, ext);
             warm_man_path = Some(man_path);
             is_warm = true;
-            AttachJob::CloneLocal(base_img)
+            match (ext == "raw")
+                .then(|| cache.take_prestaged_root(root_id, &ws_img))
+                .flatten()
+            {
+                Some((whole, vol)) => AttachJob::Immediate((whole, vol, None)),
+                None => AttachJob::CloneLocal(base_img),
+            }
         } else {
             match classify_flat_root(&base, root_serial, operation.ports()) {
                 FlatRootKind::Empty => AttachJob::PoolEmpty,
@@ -754,7 +760,7 @@ enum EitherAttach<'scope> {
     Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
 }
 
-enum FlatRootKind {
+pub(super) enum FlatRootKind {
     Empty,
     Tiny16k,
     General,
@@ -763,7 +769,7 @@ enum FlatRootKind {
 /// Classifies `base` into 0-entry empty roots (served from the 16 KiB multi-volume
 /// pool), tiny flat roots (`1..=16` root files `<= 1 MiB`, no subdirectories;
 /// served on 16 KiB sparse `.raw` and promoted/parked when clean), or general trees.
-fn classify_flat_root(
+pub(super) fn classify_flat_root(
     base: &layerfs_vfs::BaseView,
     root_serial: u64,
     ports: &crate::store::StorePorts,

@@ -350,10 +350,15 @@ impl Service {
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
     ) -> Result<Exported, Stop> {
+        // An unseen multi-directory root goes over NFSv3 and is primed (`apfs::prime`).
         #[cfg(target_os = "macos")]
-        if let Some(apfs) = serving.config.apfs.as_ref() {
-            return self.attach_apfs(serving, apfs, (token, name, target), workspace);
-        }
+        let primed = match serving.config.apfs.as_ref() {
+            Some(apfs) => match apfs.cold_nfs_root(workspace) {
+                Some(root) => Some((apfs, root)),
+                None => return self.attach_apfs(serving, apfs, (token, name, target), workspace),
+            },
+            None => None,
+        };
         let config = &serving.config;
         let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
             .map_err(Stop::Unattached)?;
@@ -428,6 +433,8 @@ impl Service {
             refuse_apple_double: config.refuse_apple_double,
             lookups_held: config.lookups_held,
             companion_spill_dir: Some(serving.companion_spill_dir(token)),
+            #[cfg(target_os = "macos")]
+            fileid_offset: primed.map_or(0, |_| super::super::apfs::synth::APFS_INO_OFFSET),
             ..ExportConfig::writable(config.command_uid, config.command_gid)
         };
         let started = TcpListener::bind((config.listen, 0)).and_then(|listener| {
@@ -484,6 +491,10 @@ impl Service {
                     kernel_failure(ControlCode::Failed, "attach:mount", detail),
                 ));
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((apfs, root)) = primed {
+            apfs.prime(workspace.clone(), root);
         }
         Ok(Exported {
             backend: ExportBackend::Nfs(Arc::new(server)),

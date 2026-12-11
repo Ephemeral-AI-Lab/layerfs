@@ -72,8 +72,14 @@ pub struct Identity {
     pub gid: u32,
     /// `fsid` of every attribute; one export is one filesystem.
     pub fsid: u64,
+    /// Added to every serial shown as a `fileid` (0: the serial itself).
+    pub fileid_offset: u64,
 }
 impl Identity {
+    /// The `fileid` a client sees for `serial`.
+    pub fn fileid(self, serial: u64) -> u64 {
+        serial.wrapping_add(self.fileid_offset)
+    }
     /// POSIX link count, as the FUSE adapter projects it: a directory's is
     /// derived (0 once removed, else two plus its child directories); any
     /// other kind's is its namespace reference count.
@@ -89,7 +95,8 @@ impl Identity {
         }
     }
     /// Encodes one `fattr3`. The Workspace keeps one timestamp; atime, mtime
-    /// and ctime all show it. `fileid` is the serial itself.
+    /// and ctime all show it. `fileid` is the serial plus the export's
+    /// [`Identity::fileid_offset`].
     pub fn fattr3(self, out: &mut Writer, value: &ViewStat) {
         let (seconds, nanoseconds) = time(
             value.metadata.mtime_seconds,
@@ -102,7 +109,7 @@ impl Identity {
         out.u32(self.uid).u32(self.gid);
         out.u64(value.logical_len).u64(used);
         out.u32(0).u32(0); // rdev
-        out.u64(self.fsid).u64(value.serial);
+        out.u64(self.fsid).u64(self.fileid(value.serial));
         for _ in 0..3 {
             out.u32(seconds).u32(nanoseconds);
         }

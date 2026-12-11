@@ -52,6 +52,10 @@ pub struct ExportConfig {
     /// Maximum AppleDouble companion index entries held at once;
     /// [`crate::apple_double::companions::HELD`] by default.
     pub companions_held: usize,
+    /// Added to every serial shown as a `fileid` (0 by default), so this
+    /// export shows the inode numbers another presentation of the same
+    /// tree uses.
+    pub fileid_offset: u64,
 }
 impl ExportConfig {
     /// A writable export of "/" shown as `uid`:`gid`, refusing AppleDouble
@@ -67,6 +71,7 @@ impl ExportConfig {
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
+            fileid_offset: 0,
         }
     }
 }
@@ -321,6 +326,7 @@ impl Server {
         let address = listener.local_addr()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
+            .showing_fileids_from(config.fileid_offset)
             .holding(config.lookups_held);
         kernel.configure_companions(
             config.companion_spill_dir.clone(),

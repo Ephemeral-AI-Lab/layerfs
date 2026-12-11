@@ -139,6 +139,15 @@ pub fn sync_volume_wait(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Moves the calling thread to the `utility` QoS class, below interactive
+/// work for CPU and I/O; a refusal leaves the thread as it was.
+#[allow(unsafe_code)]
+pub fn utility_qos_this_thread() {
+    // SAFETY: `pthread_set_qos_class_self_np` changes only the calling
+    // thread's scheduling class and takes a valid class and a zero offset.
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+}
+
 /// Copy-on-write clone `src` to `dst` on APFS (`clonefile(src, dst, 0)`).
 #[allow(unsafe_code)]
 pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {

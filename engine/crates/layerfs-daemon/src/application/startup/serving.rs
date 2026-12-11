@@ -107,6 +107,11 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
             .and_then(Path::parent)
             .map_or_else(|| own.join("apfs-cache"), |p| p.join("apfs-cache"));
         config.enable_apfs(cache_root, own.join("apfs"));
+        // Unseen multi-directory roots mount over NFSv3 while their APFSX
+        // image is primed in the background (`workspace::apfs::prime`).
+        if let Some(apfs) = config.apfs.as_ref() {
+            apfs.enable_cold_nfs();
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = nfs_override;

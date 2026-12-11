@@ -114,7 +114,7 @@ impl Entries {
         self.count += 1;
         self.out
             .bool(true)
-            .u64(entry.serial)
+            .u64(self.identity.fileid(entry.serial))
             .opaque(&entry.name)
             .u64(cookie);
         if self.plus {
@@ -168,7 +168,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         if name == ".." && serial != request.serial {
             kernel.saw_directory(request.serial, serial);
         }
-        if !entries.push_dot(serial, name.as_bytes(), cookie) {
+        if !entries.push_dot(entries.identity.fileid(serial), name.as_bytes(), cookie) {
             return finish(entries, None, handle, false);
         }
     }

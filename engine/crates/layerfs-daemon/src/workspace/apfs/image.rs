@@ -3,6 +3,7 @@
 use super::{
     manifest::Manifest,
     pool::{ApfsPool, FileReaper},
+    prime::Primer,
     synth_template::ApfsTemplate,
 };
 use layerfs_content::ObjectId;
@@ -61,6 +62,7 @@ pub(crate) struct ApfsCache {
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     pool: Arc<ApfsPool>,
+    pub(super) primer: Arc<Primer>,
 }
 
 impl fmt::Debug for ApfsCache {
@@ -89,6 +91,7 @@ impl ApfsCache {
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
+            primer: Arc::new(Primer::default()),
         }
     }
 
@@ -115,6 +118,15 @@ impl ApfsCache {
         Path::new(NEWFS_APFS).is_file()
             && Path::new(MOUNT_APFS).is_file()
             && Path::new(HDIUTIL).is_file()
+    }
+
+    /// A background priming image of `root_id` in this daemon's own work
+    /// directory (its parent made here), which `reclaim_work` clears.
+    pub(super) fn prime_image_path(&self, root_id: ObjectId) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.work_root)?;
+        Ok(self
+            .work_root
+            .join(format!("prime-{}.raw", hex_id(root_id))))
     }
 
     pub(crate) fn workspace_image_path(&self, namespace: i64, ext: &str) -> PathBuf {
@@ -232,6 +244,20 @@ impl ApfsCache {
     /// Claims the pre-staged 16 KiB `ws-*` image for `Tiny16k` mounts if present.
     pub(crate) fn take_prestaged_tiny16k(&self, dst_ws_img: &Path) -> Option<(String, String)> {
         self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img)
+    }
+
+    /// Claims the cached root image the Sandbox pre-staged (`root.raw`,
+    /// `pre-root.meta`: whole disk, volume, root hex) when it is `root_id`'s;
+    /// another root's stays for the daemon's end to eject.
+    pub(crate) fn take_prestaged_root(
+        &self,
+        root_id: ObjectId,
+        dst_ws_img: &Path,
+    ) -> Option<(String, String)> {
+        let pre_dir = self.pool.pre_dir()?;
+        let text = fs::read_to_string(pre_dir.join("pre-root.meta")).ok()?;
+        (text.split_whitespace().nth(2)? == hex_id(root_id))
+            .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_ws_img))?
     }
 
     fn take_prestaged_ready(

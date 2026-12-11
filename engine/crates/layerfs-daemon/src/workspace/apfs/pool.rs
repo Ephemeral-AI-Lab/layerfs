@@ -197,6 +197,16 @@ impl ApfsPool {
         parked.remove(pos)
     }
 
+    /// Whether a cleanly parked volume of `root_id` waits for reuse; takes nothing.
+    pub(crate) fn has_parked(&self, root_id: ObjectId) -> bool {
+        !self.inner.closed.load(Ordering::Acquire)
+            && self
+                .inner
+                .parked
+                .lock()
+                .is_ok_and(|parked| parked.iter().any(|v| v.root_id == root_id))
+    }
+
     /// Parks a cleanly unmounted local volume for instant reuse by the next
     /// mount of `root_id` in this daemon (bounded to `MAX_PARKED_VOLUMES`).
     pub(crate) fn park_clean(&self, vol: ParkedVolume, cache: &ApfsCache) {
@@ -561,6 +571,7 @@ fn reclaim_unclaimed_prestaged(pre_dir: &Path, idle_only: bool) {
     for (meta_name, raw_name) in [
         ("pre-16k.meta", "pool-1.raw"),
         ("pre-tiny16k.meta", "ws-0.raw"),
+        ("pre-root.meta", "root.raw"),
     ] {
         let src_meta = pre_dir.join(meta_name);
         let claimed = pre_dir.join(format!("reclaim-{pid}-{meta_name}"));

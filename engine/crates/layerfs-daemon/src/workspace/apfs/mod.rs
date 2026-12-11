@@ -15,6 +15,7 @@ pub(crate) mod manifest;
 pub(crate) mod materialize;
 pub(crate) mod plan;
 pub(crate) mod pool;
+pub(crate) mod prime;
 pub(crate) mod scan;
 pub(crate) mod service;
 pub(crate) mod serving;

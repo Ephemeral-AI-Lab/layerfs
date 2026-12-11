@@ -49,6 +49,9 @@ const DIR_FRONTIER_WAVE: usize = 512;
 const PARALLEL_DIR_MIN: usize = 8;
 const MAX_SYMLINK_BYTES: usize = 2048;
 const MAX_META_BLOCKS: u64 = 32_000;
+/// A synthesized non-root inode's number is `APFS_INO_OFFSET + serial`
+/// (APFS reserves the numbers below 16).
+pub(crate) const APFS_INO_OFFSET: u64 = 16;
 
 /// Result of [`synthesize_root`].
 pub(crate) enum SynthOutcome {
@@ -176,7 +179,7 @@ pub(crate) fn synthesize_root(
                     if entry.serial >= (1u64 << 58) {
                         return Ok(SynthOutcome::Fallback);
                     }
-                    let ino = 16 + entry.serial;
+                    let ino = APFS_INO_OFFSET + entry.serial;
                     next_ino = next_ino.max(ino + 1);
                     let child_rel = join_rel(dir_rel, &entry.name);
                     match entry.value.kind {

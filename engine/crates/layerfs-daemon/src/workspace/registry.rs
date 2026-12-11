@@ -274,6 +274,11 @@ impl Service {
     /// intent, so a stopped daemon cannot leave a permanent `MountsActive`,
     /// and the Store's producer handle returns its kept ordinals.
     pub(crate) fn close_bound(&self) {
+        // A running APFSX priming reads through a bound Workspace (`apfs::prime`).
+        #[cfg(target_os = "macos")]
+        if let Some(apfs) = self.export.as_ref().and_then(|e| e.config().apfs.clone()) {
+            apfs.wait_priming();
+        }
         let workspaces: Vec<Arc<BoundWorkspace>> = match self.entries.lock() {
             Ok(mut entries) => std::mem::take(&mut *entries)
                 .into_iter()

@@ -93,10 +93,16 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     pool container) and `<sandbox>/apfs-pre/ws-0.raw` (`pre-tiny16k.meta`,
     attached 16 KiB standalone workspace container) in parallel via
     `di2_attach(..., true)` so `DiskImages2` claims `DiskArbitration` ownership up
-    front. Initial Workspace mounts atomically claim the matching slot
-    (`take_prestaged_16k` for `Empty`, `take_prestaged_tiny16k` for `Tiny16k`);
-    any unclaimed slots are ejected on `ApfsPool::drop`, `SIGTERM`
-    (`shutdown_idle`), and `layerfs-sandbox` `macos/mounts.rs::detach`.
+    front. When `<machine>/apfs-cache/roots/` holds a `.raw` root image, the
+    same parallel step also clones and attaches the most recently used one
+    (newest `<root>.manifest` mtime, which every mount of it refreshes) as
+    `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume, root
+    hex), so the Sandbox's first mount of that cached root skips the
+    clone-and-attach. Initial Workspace mounts atomically claim the matching slot
+    (`take_prestaged_16k` for `Empty`, `take_prestaged_tiny16k` for `Tiny16k`,
+    `take_prestaged_root` for that cached root only); any unclaimed slots are
+    ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
+    `layerfs-sandbox` `macos/mounts.rs::detach`.
   - **Warm parked clean volume cache & `Arc<Manifest>` LRU (`pool.rs`,
     `image.rs`):** `ApfsCache` caches up to 16 parsed `Arc<Manifest>` entries in
     memory keyed by `(root_id, mtime)` so warm remounts and clean detach plans
@@ -127,8 +133,27 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     parked volume and `apfs-cache` caches first, and on cold mount adopt
     `pre-tiny16k.meta` (`ws-0.raw`) or clone `template-16k.raw` into an
     independent `ws-<ns>.raw` (never pooled).
-  - **Cached warm roots** clone `<machine>/apfs-cache/roots/<root>.raw` in
-    O(1) via `clonefile(2)` (LRU 16 roots).
+  - **Cached warm roots** adopt the Sandbox's pre-staged `root.raw` when it
+    is theirs, else clone `<machine>/apfs-cache/roots/<root>.raw` in O(1) via
+    `clonefile(2)` (LRU 16 roots).
+  - **Unseen multi-directory roots mount over NFSv3 first (`prime.rs`):**
+    production startup enables it (`ApfsCache::enable_cold_nfs`; daemons
+    built directly from `ExportServingConfig`, as the daemon tests are, keep
+    the APFSX attach). A `General` root with no parked volume and no cached
+    image whose recorded logical regular-file bytes (the bound node's history
+    record, read on the Workspace's own reader) are at most
+    `LOCAL_SYNTH_MAX_BYTES` takes the loopback NFSv3 export path of
+    `export_admitted`, which reads nothing ahead, instead of synthesis plus a
+    `DiskImages2` attach and probe. Once that mount is ready, one background
+    thread per root (utility QoS) synthesizes the root's image into the
+    daemon's own `apfs/prime-<root>.raw` and promotes it into
+    `apfs-cache/roots/` exactly as a clean pristine unmount promotes; later
+    mounts of the root, in any Sandbox of the machine, are warm APFSX. The
+    NFSv3 Workspace keeps the whole NFS route for its lifetime (status,
+    Commit and unmount dispatch on the export's backend). A priming that
+    fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache
+    entry; a normal close (`close_bound`, before closing Workspaces) and the
+    `SIGTERM` hook wait at most 3 s for running primings.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
     requires it) via `SEEK_DATA`/`SEEK_HOLE`, open a reusable pool of up to 4

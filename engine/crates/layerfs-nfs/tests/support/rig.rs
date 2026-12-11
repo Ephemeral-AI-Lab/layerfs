@@ -196,6 +196,7 @@ impl Rig {
                 companion_spill_dir: Some(self.spill_dir("export")),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                fileid_offset: 0,
             },
         )
         .unwrap()
@@ -267,6 +268,7 @@ impl Rig {
                 companion_spill_dir: Some(self.spill_dir(&format!("view-{}", view.1.owner_id()))),
                 companion_resident_bytes: self.companion_resident_bytes,
                 companions_held: self.companions_held,
+                fileid_offset: 0,
             },
         )
         .unwrap()
