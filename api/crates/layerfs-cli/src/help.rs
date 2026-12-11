@@ -48,6 +48,7 @@ const START: &[&str] = &[
 ];
 
 const OPTIONS: &[&str] = &[
+    "--caller NAME    who makes the call, recorded with its Commits; else LAYERFS_CALLER; required",
     "--text, --json   readable text (default); pass --json for one line of JSON",
     "--detail         every key of the result, and a refusal's detail ({ phase, committed, where } for Stopped)",
     "--with a,b       add the sections a call lists",
@@ -191,6 +192,7 @@ fn top() -> String {
     ));
     text.push_str(
         "Exit 0 done · 1 a doctor's rollup reached its --fail-on status · 2 wrong command line · \
+         3 outcome unknown (a second signal ended it before its answer; inspect before acting) · \
          125 refused · 130 stopped (Stopped; --detail adds { phase, committed, where }), with the reason on stderr\n",
     );
     text.push_str(
@@ -260,6 +262,12 @@ pub fn call_help(call: &Call) -> String {
     let mut options: Vec<(String, String)> = (call.options.iter())
         .filter_map(|a| Some((option_word(call, a)?, means(a.name))))
         .collect();
+    if call.family == "file" && call.call == "apply" {
+        let patch =
+            "a unified diff instead of the JSON list: from this file, or stdin with - or no file"
+                .to_owned();
+        options.push(("--patch [<file>|-]".to_owned(), patch));
+    }
     if piped(call) {
         let from = "read the content from this file instead of stdin".to_owned();
         options.push(("--from <file>".to_owned(), from));

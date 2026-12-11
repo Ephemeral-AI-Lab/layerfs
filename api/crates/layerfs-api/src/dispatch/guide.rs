@@ -23,7 +23,7 @@ const FAMILIES: &[(&str, &str)] = &[
     ),
     (
         "sandbox",
-        "Sandboxes: isolated places that run commands for one project",
+        "Sandboxes: isolated places that run commands; shared, bound to no project",
     ),
     (
         "workspace",

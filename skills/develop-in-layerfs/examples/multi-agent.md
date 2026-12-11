@@ -1,61 +1,58 @@
-# Tricky: several agents on one project
+# Example: several agents on one project
 
-> **Status:** Current general guide.
+A lead splits a task into pieces (modules, services, tests); each piece is a
+subagent working at the same time on its own Branch. Add `--caller` to
+every call.
 
-## When
+## Who owns what
 
-A task splits into pieces — modules, crates, services, tests — and more than
-one agent works at the same time. One writer per Branch and clear instructions per piece
-keep the work mergeable.
-
-## Setup
-
-| Piece | Branch | Caller | Owns |
+| Who | Branch | `--caller` | Owns |
 | --- | --- | --- | --- |
-| lead | `<task>` | `<agent>_<session>` | the pieces' instructions, the merges, the delivery |
-| piece A | `<task>-a`, forked from `<task>` | `<lead>_agent_a` | the files its instructions list |
-| piece B | `<task>-b`, forked from `<task>` | `<lead>_agent_b` | the files its instructions list |
+| lead | `<task>` | `<caller>` | the instructions, the merges, the delivery |
+| piece A | `<task>-a`, forked from `<task>` | `<caller>_agent_a` | the files its instructions list |
+| piece B | `<task>-b`, forked from `<task>` | `<caller>_agent_b` | the files its instructions list |
 
-The lead's instructions to each piece name:
+## The lead's instructions to each piece
 
+- the path of this skill (`skills/develop-in-layerfs/SKILL.md`), to read
+  first;
 - the goal, and what "done" means;
 - the files it owns, and the files not to touch;
-- its Branch, forked from the task Branch at a named Commit, and its
-  `--caller` (`<lead>_agent_<piece>`);
-- the Sandbox and mount names it uses;
+- its Branch and how to fork it:
+  `layerfs branch fork --caller <caller>_agent_a <project> <task>-a <task> --at <commit>`;
+- its `--caller`;
+- the Sandbox, and its own mount names (`<task>-a`), distinct from every
+  other piece's;
 - the checks to run;
-- the report: its head Commit, the checks' results, anything it changed
-  beyond the list, anything it could not do.
-
-Every piece reads `SKILL.md` first: edit with `file` calls, build with
-`workspace exec`, commit what the lead must see, end with nothing mounted.
+- the report: its head Commit, the checks' results, anything changed beyond
+  its files, anything it could not do.
 
 ## Steps
 
-1. **Lead:** fork `<task>` from `main`; if `main` moved, merge it in first;
-   write the instructions for each piece.
-2. **Piece:** fork its Branch from `<task>`; set its caller on every call;
-   edit only its files; commit each change; run its checks; report its head
-   Commit.
-3. **Lead:** merge each piece into `<task>`, one at a time
-   (`layerfs branch merge <project> <task> <piece>`); resolve conflicts with
-   `file` calls on `<task>`; build and test once.
-4. **Lead:** deliver `<task>` ([init and export](../references/init-export.md#deliver-to-main)).
+1. **Lead:** fork `<task>`, merge newer `main` into it, note its head
+   Commit, write each piece's instructions with that Commit.
+2. **Piece:** fork its Branch at that Commit; edit only its files with
+   `file` calls; build and test in the Sandbox under its own mount names;
+   end with nothing mounted; report its head.
+3. **Lead:** merge each piece into `<task>`, one at a time:
+   `layerfs branch merge <project> <task> <task>-a`. On `Conflict`,
+   [resolve it](../references/work.md#resolve-a-conflict) on `<task>`, or
+   send it back to the piece that owns the file.
+4. **Lead:** build and run the tests the change touches on `<task>`, then
+   [deliver](../references/deliver.md).
+
+Piece Branches stay as the record, like task Branches.
 
 ## Check
 
-- `commit list` shows each piece's Commits under its own caller.
-- `branch get <project> <task>` shows the merge heads in the order they were
-  merged.
-- The task Branch's tree passed the full check after the last merge.
+- `commit list <project> <task>` shows each piece's Commits under its own
+  caller, and one merge Commit per piece.
 
 ## Pitfalls
 
-- **Two agents writing one Branch.** The second Commit can overwrite the
-  first agent's head; a merge is the only way pieces meet.
-- **Two agents building on one output Branch.** A build tree is not
-  mergeable while it is being written: give each its own, or take turns.
-- **A piece reading another piece's uncommitted work.** It cannot: a mount
-  sees only Commits. The other piece commits and reports its head.
-- **Pieces forked from a moving task Branch.** Fork from the head the lead
-  names; if the task moved, the lead merges `main` and says so.
+- **Two agents on one Branch:** the second Commit can overwrite the first's
+  head. Pieces meet only through merges.
+- **Two builds into one build Branch:** give each piece its own, or take
+  turns.
+- **A piece cannot see another's uncommitted work.** The other commits and
+  reports its head first.

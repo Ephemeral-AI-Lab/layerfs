@@ -1,106 +1,72 @@
-# Example: expensive dependencies (TypeScript, esbuild)
+# Example: expensive dependencies (TypeScript)
 
-> **Status:** Current general guide. Measured on a TypeScript repository
-> (esbuild) in the #887 lab, 2026-12-03 and 2026-12-04: LayerFS 2.0, a
-> PostgreSQL Store. That run built on a macOS host mount; the tool calls below
-> builds in a Docker Sandbox instead (owner, 2026-12-11), which was not
-> timed on this repository. pnpm, Yarn Plug'n'Play and framework build
-> caches were not measured.
+Installing is the slow part (`node_modules` of about 1 GB in 70,000 files);
+building is cheap (a bundler in seconds, the type checker in about 10 s).
+The dependency tree must sit inside the source tree, because Node finds it
+by walking up from the importing file. Add `--caller <caller>` to every
+call.
 
-## When
-
-Installing dependencies is the slow part; building is cheap. The dependency
-tree must sit inside the source tree, because the ecosystem finds it by
-walking up from the importing file.
-
-## The setup checklist, answered
+## Setup answers
 
 | Question | Answer |
 | --- | --- |
-| Slow part | installing: `node_modules` is 968 MB in 70,732 files |
-| Dependencies | committed with the source, written only by the install step, from one platform |
-| Build | cheap: the bundler 1 s, the type checker 11 s; output (`lib/`, `.dev*/`) is never committed |
-| Freshness | the bundler and the type checker use content and configuration, not only times |
-| Platform | Linux in a Docker Sandbox: install, build and test there, so the committed `node_modules` holds Linux's native packages (the bundler's binary is per platform). A macOS host mount only when the artifact must be built for macOS, and then do not commit `node_modules` from both platforms |
-| Merge | `/.lww` = `%include .gitignore` for `node_modules/` and generated output |
+| Slow part | installing |
+| Dependencies | `node_modules` committed, installed in the Sandbox (Linux), written only by the install step |
+| Build output | `lib/`, `dist/`: never committed; a mount rebuilds it in seconds |
+| Staleness | the bundler and type checker read content: no freshness step |
+| Machine and image | `docker`, image `node:22-bookworm` |
+| Merge rules | `/.lww` with `%include .gitignore`: `node_modules/` and output take the newer write |
 
-## The layout
+`.gitignore` lists `node_modules/`, `lib/`, `dist/`, `coverage/`, `.cache/`.
+`node_modules` is still committed: `.gitignore` filters nothing in LayerFS;
+it only feeds `/.lww`.
 
-| Path | Committed | Merge |
-| --- | --- | --- |
-| source, `package.json`, the lockfile | yes | normal; add the lockfile to `/.lww` only if it keeps conflicting |
-| `node_modules/` | yes, by the install step only | newer-write-wins through `/.lww` |
-| build output (`lib/`, `dist/`) and test output | no; a mount rebuilds it in seconds | newer-write-wins, if it is ever committed |
-| `/.lww` | yes, one line | normal |
+## First install, on the `setup` Branch
 
-`/.lww`:
-
-```text
-%include .gitignore
-```
-
-`.gitignore` lists `node_modules/`, `lib/`, `dist/`, `coverage/`, `.cache/`
-and `*.log`; list `.lww` in the clone's `.git/info/exclude` so git does not
-show it as untracked.
-
-## Measured
-
-| Step | Result |
-| --- | --- |
-| import from a fresh clone after the install | 968 MB in 70,732 files; the Store grew 363 MB with `.git` |
-| fork | no bytes: a fork shares every object with `main` |
-| sync from upstream, no dependency change | 16 s |
-| mount (a macOS host mount in this run) | 1 s |
-| build script writing `lib/` | 1 s; `lib/` is 9 files, 6.2 MB |
-| type check | 11 s |
-| one page's tests | 3 s |
-| one whole task (37 source paths, several build and review rounds, one delivery) | the Store grew 13.5 MB |
-
-`node_modules` is the only large part, and it is stored once.
-
-## Each tool call
+Import from a clean clone **without** `node_modules` (an install made on
+macOS holds macOS binaries), then install in the Sandbox and commit:
 
 ```bash
-# once: fork
-layerfs branch fork --caller <caller> <store>/<repo> <task> main
+layerfs workspace mount --caller <caller> <project> setup --sandbox <sandbox> --name setup-install || exit
+layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/install.log 2>&1; rc=$?; tail -20 $HOME/install.log; exit $rc'
+rc=$?
+[ $rc -eq 0 ] && layerfs workspace commit --caller <caller> <sandbox>:setup-install -m 'setup: npm ci (linux)'
+layerfs workspace unmount --caller <caller> <sandbox>:setup-install --discard
+exit $rc
+```
 
+Do the same, on the task Branch, after any merge that changed
+`package-lock.json`: one Commit that changes the lockfile and
+`node_modules` together.
+
+## Each task
+
+```bash
 # edit: one Commit per edit
-layerfs file edit --caller <caller> <store>/<repo> <task> /src/app.ts --old-string ... --new-string ... -m ...
+layerfs file edit --caller <caller> <project> <task> /src/app.ts --old-string '<old>' --new-string '<new>' -m '<why>'
+```
 
+```bash
 # build and test: mount, run, always unmount
-layerfs workspace mount --caller <caller> <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task> 'node scripts/build.mjs && npm test' --stream
+layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
+layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/test.log 2>&1; rc=$?; tail -40 $HOME/test.log; exit $rc'
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
 ```
 
-Each block is one Bash tool call.
-
-Edit with `file` calls, never in the mount: the edits are already Commits on
-the Branch, and `--discard` drops only the build and test output the mount
-made. For the next edit, edit again and remount; a mount takes well under a
-second. The Sandbox runs on `docker` unless the user named another machine
-([setup](../references/setup.md#2-machines)); a host mount is for
-git and the pull request.
+`--discard` drops only the build and test output; the edits are already
+Commits on the Branch.
 
 ## Check
 
-- `workspace status` inside the mount lists only generated output, never a
-  source edit (edits are committed by the `file` call).
-- `commit diff <project> <task> --from main` lists source paths only.
-- A dependency change is one Commit that touches the lockfile and
-  `node_modules` together.
+- `commit diff <project> <task> --from main` lists source paths only, or
+  the lockfile and `node_modules` together.
 
 ## Pitfalls
 
-- **A dependency update is one reviewed Commit.** Two agents installing
-  different versions into `node_modules` make a tree nobody reviewed.
-- **Reinstall after a merge that changed the lockfile**, before the next
-  build.
-- **Nothing keeps generated output out of a Commit except how you work.**
-  `.gitignore` and `/.lww` filter nothing from a `workspace commit`.
-- **The install is one platform's.** Install in the Sandbox, so the
-  committed tree is Linux's. A project that must also build on macOS installs
-  per mount from a warm cache in the Sandbox's home instead, and keeps that
-  install out of the Store.
+- Two agents installing different versions make a tree nobody reviewed: a
+  dependency change is one reviewed Commit.
+- The committed install is Linux's. A project that must also build on macOS
+  installs per mount from a cache in the Sandbox's `$HOME` instead, and
+  commits no `node_modules`.

@@ -1,57 +1,43 @@
 # Work on a task
 
-> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. A task step
-> by step with the `layerfs` command, its rules and its measured costs. Every
-> call's options are in [cli](cli.md).
+Each task, step by step. Add `--caller <caller>` to every call; the short
+examples leave it out. Every option is in [cli](cli.md).
 
-**Contents:** [Start](#start) · [Read and edit](#read-and-edit) · [Run commands](#run-commands) · [Build](#build) · [Freshness](#freshness) · [Test](#test) · [Take newer main](#take-newer-main) · [Deliver](#deliver) · [Several agents](#several-agents) · [What it costs](#what-it-costs) · [Developing LayerFS itself](#developing-layerfs-itself)
-
-| Step | Do | Why |
-| --- | --- | --- |
-| 1. Start | set the caller, fork a task Branch from `main` | a Branch is the worktree and the record |
-| 2. Read and edit | `file` calls on the Branch; one Commit per change | every agent sees each change at once |
-| 3. Run | mount in a Sandbox, `exec`, then commit or discard, unmount | a mount sees the Branch only at its next commit |
-| 4. Build | per the build profile | build tools reuse work only at stable paths and times |
-| 5. Test | a fast tier per task, the full suite once per new `main` | minutes per change |
-| 6. Newer `main` | `branch merge`, remount | a mount does not follow its Branch |
-| 7. Deliver | [init and export](init-export.md#deliver-to-main) | merge onto the latest `main`, then publish once |
+**Contents:** [Start](#start) · [Read and edit](#read-and-edit) · [Run commands](#run-commands) · [Build](#build) · [Freshness](#freshness) · [Test](#test) · [Take newer main](#take-newer-main) · [Resolve a conflict](#resolve-a-conflict) · [Resume a task](#resume-a-task)
 
 ## Start
 
 ```bash
-layerfs branch fork --caller <caller> <store>/<project> <task> main
+layerfs branch fork --caller <caller> <project> <task> main
 ```
 
-Pass `--caller <caller>` on every call; it is left out of the shorter
-examples below.
-
-- A fork copies nothing: 0.04–0.08 s (#887, 2026-12-02).
-- The task Branch is kept after delivery as the record. Never remove another
-  agent's task Branch.
-- When another agent may write the same Branch, pass `--expected <commit>`:
-  the write refuses `Conflict` instead of overwriting.
+- Fork from `setup` instead while the project's `setup` Branch is not yet
+  published ([setup](setup.md#2-in-order), step 9).
+- A fork copies nothing and takes well under a second.
+- Never write to another agent's Branch. If you must make sure a head has
+  not moved, pass `--expected <commit>`: the write is refused `Conflict`
+  instead of landing.
 
 ## Read and edit
 
-Your harness's own file tools and scratch folder are for notes, scripts and
-output you throw away. The project's files are read and edited with `file`
-calls on your Branch (`SKILL.md` rule 8): no mount, export or local copy,
-and each change is a Commit other agents see at once. Never edit in a
-mount: the change is invisible until that mount commits, and lost with it.
+The project's files are read and edited with `file` calls on your Branch
+(rule 8). No mount is needed, and each change is a Commit every agent sees.
 
-```text
-layerfs file grep <p> <task> 'fn open_store' /engine --include '*.rs'
-layerfs file read <p> <task> /engine/src/store.rs --line 120 --limit 60
-layerfs file edit <p> <task> /engine/src/store.rs --old-string 'retry(3)' --new-string 'once()' -m 'store: one attempt'
-layerfs file apply <p> <task> --patch rename.diff -m 'rename Store::open'   # a unified diff: several files, one Commit
+```bash
+layerfs file grep --caller <caller> <project> <task> 'fn open_store' /engine --include '*.rs'
+layerfs file read --caller <caller> <project> <task> /engine/src/store.rs --line 120 --limit 60
+layerfs file edit --caller <caller> <project> <task> /engine/src/store.rs --old-string 'retry(3)' --new-string 'once()' -m 'store: one attempt'
+layerfs file apply --caller <caller> <project> <task> --patch <scratch>/rename.diff -m 'rename Store::open'
 ```
 
-- One logical change per Commit; the message is what the next agent and the
-  delivery read.
-- `file apply` is the call for a change that must land together (a move and
-  its import rewrite).
-- A diff for `file apply` may be written anywhere (your scratch folder, a
-  heredoc); the Branch is what holds the result.
+- `file edit`: the old text must occur exactly once; `--replace-all` for
+  every occurrence. Several `--old-string`/`--new-string` pairs in one call
+  are one Commit.
+- `file apply --patch`: a unified diff, written in your scratch folder;
+  every file in it lands in one Commit, or none does. Use it for a change
+  that must land together.
+- `file read` answers a window of lines; page with `--line` and `--limit`.
+- One logical change per Commit, with a message that says why.
 
 ## Run commands
 
@@ -59,162 +45,139 @@ Mount, run and unmount in one Bash tool call, and unmount even when the
 command fails:
 
 ```bash
-layerfs workspace mount --caller <caller> <p> <task> --sandbox <s> --name <n> || exit
-layerfs workspace exec --caller <caller> <s>:<n> '<command>' --stream
+layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
+layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/run.log 2>&1; rc=$?; tail -40 $HOME/run.log; exit $rc'
 rc=$?
-layerfs workspace commit --caller <caller> <s>:<n> -m '<what it made>'     # only when a later step starts from it
-layerfs workspace unmount --caller <caller> <s>:<n> --discard
+layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>'    # only when a later step starts from it
+layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
 ```
 
-- **The Sandbox is the default place to run.** On `docker` unless the user
-  named another machine ([setup](setup.md#2-machines)); a host mount only
-  for git, a pull request, or a check that needs this host's platform.
-- **`main` cannot be mounted**: fork a Branch.
-- **A mount is the whole tree, unfiltered.** `.gitignore` keeps nothing out
-  of a `workspace commit`; `--discard` and pruning do.
-- **A mount sees its Branch only at its next commit.** After `file` edits,
-  `workspace commit <ws> -m sync` (or remount) before the next build.
-- **Output:** up to 1 MiB comes back inline. For a long build, redirect to a
-  log in the Sandbox (`> $HOME/logs/build.log 2>&1; tail -40 …`) and read
-  more of it with another `exec` (`grep`, `sed -n`). Never rerun a build to
-  see more output.
-- **Long commands** keep running if the client goes away;
-  `workspace cancel <ws>` ends them, and unmount is `Busy` until they end.
-
-**One-shot or long-lived.** Mount, exec, commit and unmount together cost
-0.15–0.25 s (#887, 2026-12-02), so the default is one mount per step.
-
-| Situation | Workspace |
-| --- | --- |
-| a check, a format, a quick test | one-shot: mount, exec, `--discard` or commit, unmount |
-| a build iterated before its result is worth keeping | mounted for the task, committed once at the end |
-| a dev server, a watcher, a daemon under test | mounted while it runs |
-| keeping it warm for the next task | never: commit, unmount, and mount again next time |
+- **Where:** the Sandbox, on `docker` unless the user named another machine.
+  A host mount only for git, a pull request or a host-only check.
+- **`main` cannot be mounted:** fork a Branch.
+- **A mount is committed whole.** `.gitignore` keeps nothing out of a
+  `workspace commit`; end with `--discard` to drop build and test output.
+- **Logs:** `workspace exec` answers up to 1 MiB of output. Write a long
+  log to `$HOME` in the Sandbox and read more of it with another
+  `workspace exec` (`grep`, `sed -n`), while the Workspace is still mounted
+  or before the Sandbox is recreated. Never rerun a build to see more
+  output.
+- **A long run:** start the `workspace exec` call itself with your
+  harness's background run (for example Bash `run_in_background`), writing
+  its log to `$HOME`. Check it with another `workspace exec <ws> 'tail -5
+  $HOME/long.log'`; stop it with `workspace cancel <ws>`. Never detach it
+  inside the command (`nohup … &`): a detached process escapes
+  `workspace cancel` and keeps running after the task.
+- `workspace unmount` is refused `Busy` while a command runs.
+- **One-shot or kept:** one mount per step is the default. Keep a mount for
+  a dev server, a watcher, or a build iterated before its result is worth
+  keeping; never keep one from one task to the next.
 
 ## Build
 
-| Profile (from the agent guide) | What to do |
+| Profile (from the record) | What to do |
 | --- | --- |
-| committed dependencies | install in the Sandbox once and commit the result; reinstall after a merge that changed the lockfile |
-| build output kept | output on a build Branch of `<project>-target`, one writer, fixed names, pruned before each commit ([example](../examples/rust-layerfs.md)) |
+| committed dependencies | after a merge that changed the lockfile, install again in the Sandbox and commit the install |
+| build output kept | build into a build Branch with fixed mount names ([Rust example](../examples/rust-layerfs.md)) |
 
-- **Fixed names keep a build warm.** A compiler's fingerprints include the
-  path. A Workspace's path follows its name, so the same name in the same
-  Sandbox lands on the same path; a new name costs a rebuild. Name the
+- **Fixed names keep a build warm.** A compiler's records include absolute
+  paths. A Workspace's path follows its name: the same name in the same
+  Sandbox lands on the same path; a new name rebuilds everything. Name the
   mounts after the build Branch (`<build>-src`, `<build>-target`), never
-  after a task or a session. A second mount of a name in that Sandbox is
-  refused `Exists`, which keeps one writer.
-- **`--writeback` for build output.** It caches writes in the kernel, which
-  speeds a write-heavy build; commit, status and a normal unmount write the
-  cache out first. Use it on a build output mount with one writer. Leave it
-  off for source, for a mount several processes or agents share, and where
-  merged Commits land in files a command holds open. Refused on a macOS
-  host mount.
-- **Commit output only when a later step starts from it.** Otherwise end the
-  mount with `--discard`: the output goes, the source edits stay on the
-  Branch.
+  after a task or a session.
+- **`--writeback` on build output only.** It caches writes in the kernel and
+  speeds a write-heavy build; commit, status and unmount write the cache out
+  first. Use it on a build output mount with one writer. Leave it off for
+  source and for any mount that several processes or agents share.
+- **Commit output only when a later step starts from it.** Otherwise unmount
+  with `--discard`.
 - **Prune before the Commit.** Ask the build tool which artifacts the next
-  build reuses, delete the rest, then commit. One lab freed 46.6 GB of 75
-  (#350, 2026-12-08).
-- **Same paths, same flags.** A build Branch forked to another path, or
-  built with other features, rebuilds and stores almost everything again
-  ([costs](#what-it-costs)).
+  build reuses, delete the rest, then commit.
+- **One warm build Branch per builder.** Builds along one Branch share
+  almost all their storage; independent builds of the same source share
+  little, because compiled output differs by path and flags.
 
 ## Freshness
 
-A build is fresh only when the tool sees every difference from what it last
-built. A merge stamps the files it changed with the merge time, so a reused
-output tree can look newer than it is. A Commit keeps a change to a file's
-time alone since layerfs-project#387.
+After a merge, every file the merge changed carries the merge time. A build
+tool that compares file times may then take stale output as fresh.
 
-1. Record in the agent guide what the tool compares: file times, content
-   hashes, or both.
-2. Content hashes: nothing else is needed.
-3. File times: before building on a reused output tree, touch every path
-   that differs from the tree last fully built, or clean that part.
+1. The record says what the build tool compares: content hashes or file
+   times.
+2. Content hashes: nothing to do.
+3. File times: before building on reused output, `touch` every path that
+   differs from the tree it was last built from
+   (`commit diff <project> <task> --from <commit last built>`), or clean
+   that part of the output.
 
 ## Test
 
 | When | Run | How often |
 | --- | --- | --- |
-| after an edit | a compile or type check of the changed unit (seconds) | many times |
+| after an edit | a compile or type check of the changed unit | many times |
 | after a change works | one test target with a filter | a few times |
-| before delivery | linters over the changed part, then the targets the change names | once |
-| per new `main` | the full suite, batched across landings | once per `main` |
+| before delivery | the linters over the changed files, then the targets the change touches | once |
+| after `main` moves | the full suite | once per new `main` |
 
-- **Cap memory per run.** Every Sandbox on a machine shares its memory; a
-  test run that spawns a job per core can be killed (9 OOM kills in one run,
-  Quarry F24). Set the tool's parallelism from free memory
-  (`machine stats <m>`): `CARGO_BUILD_JOBS`, `--test-threads`, `-j`,
-  `NODE_OPTIONS=--max-old-space-size`, passed with `--env` or in the
-  command.
-- **Bound every run** with the project's own timeout, and `workspace cancel`
-  a run that hangs.
-- A failure belongs to your change, to `main` as it was, or to the
-  environment (a missing tool, memory, a port). Run the same test on `main`
-  before chasing it; report the last two, do not fix them.
-- Keep a baseline of `main`'s tests so a red suite is sorted in minutes.
-- Never rerun an identical command for a better look: read the saved log.
-  In one lab about 45% of compile calls had no edit since the previous one
-  (#350, 2026-12-08).
+- **Cap memory.** Every Sandbox on a machine shares its memory; a test run
+  that starts a job per core can be killed (exit 137). Set the parallelism
+  from free memory (`machine stats <machine>`): `CARGO_BUILD_JOBS`,
+  `--test-threads`, `-j`, `NODE_OPTIONS=--max-old-space-size`, passed with
+  `--env` or in the command.
+- **Bound every run** with the project's own timeout; `workspace cancel` a
+  run that hangs.
+- **Before chasing a failure, run the same test on `main`.** `main` cannot
+  be mounted, so fork a plumbing Branch, run it, unmount, and remove the
+  Branch:
+
+  ```bash
+  layerfs branch fork --caller <caller> <project> base-<task> main
+  # mount base-<task>, run the one test, unmount --discard
+  layerfs branch remove --caller <caller> <project> base-<task>
+  ```
+
+  A failure that also happens on `main`, or comes from the environment (a
+  missing tool, memory, a port), is reported, not fixed.
 
 ## Take newer `main`
 
-1. `layerfs branch merge <p> <task> main`: a fast-forward when the task
-   gained nothing, else one merge Commit.
-2. Remount, or `workspace commit` the mount; it does not follow the Branch.
-3. Rebuild only what the merge changed, with the freshness step.
+1. `layerfs branch merge <project> <task> main`: merges `main` into your
+   task Branch. A fast-forward when the task gained nothing, else one merge
+   Commit. A `Conflict` changes nothing ([resolve it](#resolve-a-conflict)).
+2. Mount again; an old mount does not follow its Branch.
+3. Rebuild, with the freshness step.
 
-## Deliver
+## Resolve a conflict
 
-Follow [init and export](init-export.md#deliver-to-main): merge onto the
-latest `main` as `<task>-pub`, build and test that tree, one git commit on a
-host mount, then `branch publish --expected <main's head>`.
+A merge refused `Conflict` changes nothing, and its `conflicts` lists the
+paths both sides changed differently. For each path: make your Branch hold
+the other side's version, merge, then put your change back.
 
-## Several agents
+```bash
+layerfs branch merge --caller <caller> <project> <task> main --json      # {"error":"Conflict", "conflicts":["/src/parser.ts"], ...}
+layerfs file read --caller <caller> <project> main /src/parser.ts --json | jq -r .text > <scratch>/parser.main.ts
+layerfs file read --caller <caller> <project> <task> /src/parser.ts --json | jq -r .text > <scratch>/parser.task.ts
+layerfs file write --caller <caller> <project> <task> /src/parser.ts --from <scratch>/parser.main.ts -m 'take main for the merge'
+layerfs branch merge --caller <caller> <project> <task> main
+layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<main line>' --new-string '<combined line>' -m 'reapply <task> on main'
+```
 
-One writer per Branch, instructions per piece, and the lead merges:
-[several agents](../examples/multi-agent.md). Read the project's own agent
-rules (`AGENTS.md` or equivalent) first; they override this skill's
-defaults.
+- Compare the two scratch copies to see what your change was, and reapply
+  it with `file edit` (or a diff with `file apply --patch`).
+- A path that conflicts on every merge and is generated or installed belongs
+  in `/.lww` ([setup](setup.md#5-the-lww-file)).
 
-## What it costs
+## Resume a task
 
-| Call | Time (#887, 2026-12-02) |
-| --- | --- |
-| `branch fork` | 0.04–0.08 s |
-| mount, exec, commit, unmount | 0.15–0.25 s |
-| `workspace exec true` | 0.02 s |
-| `workspace commit`, nothing changed | 0.12 s |
-| `workspace commit`, 893 MB new | 4.7 s |
-| `workspace status`, a large change | 1.3–2.1 s |
-| `branch publish` | 0.06 s |
+A new session continues a task on the same Branch; it never forks a second
+one for the same work.
 
-Storage, from a build Store holding LayerFS's Rust output (2026-12-11):
-
-| What | Store growth |
-| --- | --- |
-| a fork | nothing: it shares every object |
-| rebuilding one crate on a warm build Branch | +65 MB (commit 15 s) |
-| rebuilding 10 crates | +0.70 GB (commit 151 s) |
-| rebuilding 34 crates | +7.7 GB |
-| the whole Store: 75 Branches, 10 distinct heads | 324 GB of content stored in 91 GB |
-
-Content is deduplicated within a Store and compressed about 3.6×. A chain
-of builds on one Branch shares nearly everything; independent builds of the
-same source share little, because compiled output differs with its path,
-flags and time. Keep one warm build Branch per builder rather than many
-cold ones. One host and one Store; a different build differs.
-
-## Developing LayerFS itself
-
-When the project *is* LayerFS, the runtime you use is older than the code
-you develop.
-
-- Stage a new runtime in its own folder from its own build; never overwrite
-  the runtime other agents use.
-- Never test a change against the Store you work in: use a scratch home
-  (`LAYERFS_ROOT`), a scratch Store and a throwaway project.
-- Stay off the user's default root, ports and credentials unless the task is
-  about them. Publish only when the user asks for a delivery.
+1. `layerfs branch get <project> <task>`: the head Commit.
+2. `layerfs commit list <project> <task> --limit 20`: what was done, by
+   which caller.
+3. `layerfs workspace list --project <project>`: a mount left by the old
+   session. Unmount it only if it was that session's and its work is
+   committed; otherwise ask.
+4. Take newer `main`, then go on. The new session has a new caller; the
+   Branch keeps one writer at a time.
