@@ -290,6 +290,20 @@ impl StagingGuard {
             .parent()
             .ok_or_else(|| refused("InvalidInput", "destination has no parent"))?;
         check_destination_state(dest, parent)?;
+        // macOS refuses (EACCES) to rename a folder its owner cannot write
+        // onto an existing empty folder, as a read-only root (an exported
+        // read-only project root or `path` folder) has by now: lend the
+        // owner write for the rename, then give the recorded mode back.
+        let mode = fs::symlink_metadata(&self.staging)
+            .map_err(failed)?
+            .permissions()
+            .mode()
+            & 0o7777;
+        let lend = mode & 0o200 == 0;
+        if lend {
+            fs::set_permissions(&self.staging, fs::Permissions::from_mode(mode | 0o200))
+                .map_err(failed)?;
+        }
         fs::rename(&self.staging, dest).map_err(|e| {
             let code = match e.raw_os_error() {
                 Some(libc::ENOTEMPTY | libc::EEXIST) => "NotEmpty",
@@ -300,6 +314,17 @@ impl StagingGuard {
         })?;
         self.committed = true;
         self.release_tracking();
+        if lend {
+            fs::set_permissions(dest, fs::Permissions::from_mode(mode)).map_err(|e| {
+                refused(
+                    "Failed",
+                    format!(
+                        "{} is in place but its mode was not restored: {e}",
+                        dest.display()
+                    ),
+                )
+            })?;
+        }
         Ok(())
     }
 
