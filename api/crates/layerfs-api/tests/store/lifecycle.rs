@@ -479,18 +479,25 @@ fn a_move_refuses_the_wrong_side_and_a_stopped_machine_naming_machine_start() {
     );
     std::fs::remove_dir_all(home).unwrap();
 
-    // on the stopped `vm`: a move there answers unchanged, one here names its start
+    // on the stopped `vm`: a move there writes the project entries its worker
+    // keeps (#1140), so it names the start too, as does one here
     let home = home_with_stopped(t("vm"));
     let args = [
         ("store", t("shop")),
         ("machine", t("vm")),
         ("detail", SdkValue::Bool(true)),
     ];
-    let same = call(&home, "store.move", &args).unwrap();
-    assert_eq!(same.get_int("moved_bytes"), Some(0));
-    assert_eq!(same.get_text("outcome"), Some("unchanged"));
-    assert_eq!(same.get_text("from"), Some("vm"));
-    assert_eq!(same.get_text("to"), Some("vm"));
+    let there = refusal(&home, "store.move", &args);
+    assert_eq!(there.code, "Unavailable", "{}", there.message);
+    assert!(
+        there.message.contains("`layerfs machine start vm`"),
+        "{}",
+        there.message
+    );
+    assert_eq!(
+        there.detail.get_text("fix"),
+        Some("layerfs machine start vm")
+    );
     assert_eq!(record(&home).get("op"), None);
     assert_eq!(record(&home).get_text("machine"), Some("vm"));
     let (code, message) = call(&home, "store.move", &here).unwrap_err();

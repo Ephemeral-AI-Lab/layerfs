@@ -304,7 +304,7 @@ const FIXTURE: &str = concat!(
 /// `stage_stop`'s upgrade cases name the same value).
 const BINDING: &str = "5783dd07143509d9d2abeb956d528d528b66fceb4cfc6f54af390e4a3dd38c66";
 
-/// A home with the frozen schema-2 fixture installed as Store `fx` on
+/// A home with the frozen schema-4 fixture installed as Store `fx` on
 /// `native` (the record takes the fixture's binding; each project gets the
 /// minimal record a Store call needs). `None`, saying NOT_RUN, when the
 /// fixture is missing.
@@ -780,7 +780,9 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
     let Some(home_commit) = fixture_home("commit") else {
         return;
     };
-    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 23);
+    // the v4 fixture's chain is `BEGIN`, step 4 -> 5's ten statements and
+    // `COMMIT`: statement 12 is the COMMIT (layerfs-persistence `sqlite_crash`)
+    let (mut child, _gate) = at_failpoint(&home_commit, "commit", 12);
     child.kill().unwrap();
     common::ended(&mut child);
     settle_dead_op(&home_commit, true);
