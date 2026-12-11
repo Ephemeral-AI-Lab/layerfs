@@ -32,7 +32,7 @@ names give the same paths, so cargo's records stay valid.
 ```bash
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <build>-src || exit
 TGT=$(layerfs workspace mount --caller <caller> <project>-target <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
-layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'cargo test --locked -p <crate> <filter> > $HOME/build.log 2>&1; rc=$?; tail -40 $HOME/build.log; exit $rc' --env CARGO_TARGET_DIR="$TGT" --env CARGO_BUILD_JOBS=4
+layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'cargo test --locked -p <crate> <filter> > $HOME/<build>-src.log 2>&1; rc=$?; tail -40 $HOME/<build>-src.log; exit $rc' --env CARGO_TARGET_DIR="$TGT" --env CARGO_BUILD_JOBS=4
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard
 layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m '<task> build'    # after pruning, when the build is kept

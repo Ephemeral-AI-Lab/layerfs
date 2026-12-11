@@ -71,7 +71,7 @@ command fails:
 
 ```bash
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/run.log 2>&1; rc=$?; tail -40 $HOME/run.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>'    # only when a later step starts from it
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
@@ -87,11 +87,13 @@ exit $rc
   log to `$HOME` in the Sandbox and read more of it with another
   `workspace exec` (`grep`, `sed -n`), while the Workspace is still mounted
   or before the Sandbox is recreated. Never rerun a build to see more
-  output.
+  output. Every Workspace in a Sandbox shares one `$HOME`: name the log
+  after your Workspace (`$HOME/<task>.log`), or another agent's run
+  overwrites it.
 - **A long run:** start the `workspace exec` call itself with your
   harness's background run (for example Bash `run_in_background`), writing
   its log to `$HOME`. Check it with another `workspace exec <ws> 'tail -5
-  $HOME/long.log'`; stop it with `workspace cancel <ws>`. Never detach it
+  $HOME/<task>.log'`; stop it with `workspace cancel <ws>`. Never detach it
   inside the command (`nohup … &`): a detached process escapes
   `workspace cancel` and keeps running after the task.
 - `workspace unmount` is refused `Busy` while a command runs, and while a

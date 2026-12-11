@@ -28,7 +28,7 @@ macOS holds macOS binaries), then install in the Sandbox and commit:
 
 ```bash
 layerfs workspace mount --caller <caller> <project> setup --sandbox <sandbox> --name setup-install || exit
-layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/install.log 2>&1; rc=$?; tail -20 $HOME/install.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/setup-install.log 2>&1; rc=$?; tail -20 $HOME/setup-install.log; exit $rc'
 rc=$?
 [ $rc -eq 0 ] && layerfs workspace commit --caller <caller> <sandbox>:setup-install -m 'setup: npm ci (linux)'
 layerfs workspace unmount --caller <caller> <sandbox>:setup-install --discard
@@ -49,7 +49,7 @@ layerfs file edit --caller <caller> <project> <task> /src/app.ts --old-string '<
 ```bash
 # build and test: mount, run, always unmount
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/test.log 2>&1; rc=$?; tail -40 $HOME/test.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
@@ -62,7 +62,7 @@ Commits on the Branch.
 # add a package: read package.json first, someone may have added it already
 layerfs file grep --caller <caller> <project> <task> --fixed '"<package>"' /package.json
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task>-install || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task>-install 'npm install <package> > $HOME/install.log 2>&1; rc=$?; tail -20 $HOME/install.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:<task>-install 'npm install <package> > $HOME/<task>-install.log 2>&1; rc=$?; tail -20 $HOME/<task>-install.log; exit $rc'
 rc=$?
 [ $rc -eq 0 ] && { layerfs workspace commit --caller <caller> <sandbox>:<task>-install -m 'deps: add <package>'; rc=$?; }
 layerfs workspace unmount --caller <caller> <sandbox>:<task>-install --discard

@@ -141,7 +141,7 @@ EOF
 ```bash
 # 3. build and test: mount, run, always unmount, keep the build's exit code
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec --caller <caller> <sandbox>:<task> '<build and test> > $HOME/build.log 2>&1; rc=$?; tail -40 $HOME/build.log; exit $rc'
+layerfs workspace exec --caller <caller> <sandbox>:<task> '<build and test> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
