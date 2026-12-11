@@ -73,7 +73,7 @@ one before it.
 | No free connection in 60 s | `Busy`, "nothing was attempted" | yes | `daemon/pool.rs` |
 | A thread the OS refused to start: a fence, the 2 s bound of a capacity read, or an exec's report | `Unavailable`, in words; nothing was sent, or the command did not run | yes: not attempted | [`channel/fence.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/fence.rs), [`status/capacity.rs`](../../../../control/crates/layerfs-sandbox/src/status/capacity.rs), [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 | Daemon not `ControlReady`, or another instance | `StaleSandbox` | yes | `daemon/pool.rs` |
-| Commit conflict | `Conflict` with `head`, `base`, `markers`, `conflicts`, `written` | yes: nothing committed | `commit` in `daemon/values.rs` |
+| Commit conflict | `Conflict` with `head`, `base`, `markers` (refused for markers an earlier merge left; no merge ran), `merged` (a merge ran and is installed in the Workspace, which follows `head`), `markersWritten` (files that merge marked), `conflicts`, `written`; the message names the Workspace's state and both ways on (fix and commit, or unmount `--discard` and remount) | yes: nothing committed | `commit` in [`machine/values.rs`](../../../../control/crates/layerfs-workspace/src/machine/values.rs) |
 | Unmount with uncommitted changes | `Dirty` with `changed`, `pendingMerge` | yes | `unmounted` in `daemon/values.rs` |
 
 No step is retried, rebound or re-attached on the caller's behalf.

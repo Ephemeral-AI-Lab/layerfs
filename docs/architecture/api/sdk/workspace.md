@@ -96,7 +96,12 @@ keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)
 A Sandbox whose machine, or which itself, is not ready is named in
 `not_listed` with `blocked_by`; one whose worker did not answer with
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
-`message`). Rows carry no state: `workspace status` and `sandbox get` ask
+`message`). With `--project` or `--by`, a Sandbox that is not ready is
+named only when it may hold a Workspace they select: one whose records the
+home keeps (on the host machine, or reached directly) and none of which
+match is left out, so another caller's lost Sandbox does not appear; one
+whose records a worker keeps is still named, as its records were not read.
+`workspace list` with no filter and `sandbox list` name every one. Rows carry no state: `workspace status` and `sandbox get` ask
 the daemon. A record with no name (mounted before every Workspace had one)
 is listed as `<sandbox>:<id>`, its record's id, the handle `workspace
 unmount` takes for it (by its path when a worker of an earlier build sends
@@ -502,7 +507,7 @@ committed, and is never merged with. `--force --expected C` replaces only
 
 | Refusal | When |
 | --- | --- |
-| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count` |
+| `Conflict` | a path conflicts, or the head is not `--expected`; nothing is committed. It carries `commit` (the head), `conflicts` (the first 20 paths) and `conflicts_count`. A conflicted merge is installed in the Workspace, which then follows the new head: the message says so and names both ways on, for example "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. The Workspace now holds the merge with the new head (commit): the head's changes, and conflict markers in 2 of them. Fix those files and commit again, or unmount with --discard and mount again at the head to redo the change there". `detail.merged` is true then and `detail.markersWritten` counts the files given marker blocks (a binary, type or mode conflict keeps one side's version unmarked); `detail.markers` is true only for a Commit refused because marker blocks an earlier merge left remain ("1 file(s) still contain conflict markers from an earlier merge; nothing was committed. Remove every marker block and commit again, or unmount with --discard and mount again at the head to redo the change there"), when no merge ran |
 | `InvalidInput` | an `--expected` prefix several Commits start with (`matches`) |
 | `Busy` | another control operation runs on the Workspace ([`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs)); or, `--writeback`, a file open for writing was renamed or linked while the Commit wrote out cached data: nothing was published, commit again |
 | `Unknown` | an earlier Commit's outcome was unknown or its install failed, and the one resolution this Commit ran first did not settle it (`detail.phase: "admission"`, the reason in `detail`): the daemon keeps that custody and refuses new Commits; or the reply was lost |

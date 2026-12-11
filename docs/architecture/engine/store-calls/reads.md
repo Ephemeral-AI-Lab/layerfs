@@ -167,6 +167,8 @@ fs.diff_files {left, right}          branch.diff_commits / diff_branches
   else Equal | Binary                  plan = plans::find(roots) or make
   hunks in 48 KiB, else hunksOmitted   walk changes after pagePos / cursor
                                        <= pageSize, <= 48 KiB
+                                       (commit.diff narrowed by path: 128 KiB)
+                                       no lines: noText binary | too_large
 ```
 
 | Call | Sides | Answer | Source |

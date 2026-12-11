@@ -66,15 +66,21 @@ Node    await layerfs.commit.list(project, branch, { at, limit, cursor })
 
 | Answer | Keys |
 | --- | --- |
-| short | `items`; when set: `next_cursor` |
-| long | `items, next_cursor` |
+| short | `items`; when set: `next_cursor`, `forked_from` |
+| long | `items, next_cursor, forked_from` |
 | `items[]` short | `commit`; when set: `message`, `message_truncated`, `caller`, `source_branch` |
 | `items[]` long | `commit, message, message_truncated, caller, source_branch, branch, parent, second_parent, base, root, via, created_at, merged_from, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Starts at the Branch's head, or at `--at` (`NotFound` when it is not in the
 Branch's history), and follows first parents; a merge's second parent is a
-field, not a row. On `main` the rows are its publications, each with the
+field, not a row. A Branch lists only its own Commits, the ones made since
+it was forked: its last page answers `forked_from`, the node it was forked
+at (a publication of `main`, else the Commit given to `fork --at`). A fresh
+fork lists no Commit while `branch get` names that node as its head; the
+text output then says `(none: no Commits since the Branch was forked at
+<forked_from>, its head; `commit list <project> main` lists the history
+before it)`. On `main` the rows are its publications, each with the
 `source_branch` it came from. A message is cut at 128 characters in a list
 (`message_truncated`); `commit get` answers it whole. `via` is how the
 Commit was made: `workspace`, `file` or `merge`, and on `main` `publish` or
@@ -147,7 +153,7 @@ Node    await layerfs.commit.diff(project, ref, { from, path, limit, cursor, wit
 | long | `items, next_cursor, from, to, from_root, to_root` |
 | `items[]` short | `path`, `change` |
 | `items[]` long | `path, change, type, content, metadata, metadata_fields, identity` |
-| `--with patch` | adds `hunks`, `hunks_omitted` |
+| `--with patch` | adds `hunks`; when set: `hunks_omitted`, `no_text` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Compares `from` to `ref`. Each is read as a Branch name first and, when no
@@ -167,7 +173,18 @@ folder whose only change is in its children is not listed.
 `--with patch` adds each changed text file's lines as `hunks` (rows
 `{op, text}`, `op` one of `' '`, `-`, `+`; an added file's lines all `+`, a
 removed file's all `-`; every `\n` ends a line, so a blank line's `text` is
-empty) and `hunks_omitted` when they did not fit the page. The answer's
+empty) and `hunks_omitted` when they did not fit the page. A page has a
+48 KiB budget for its rows and lines, every line both sides share
+included; a page narrowed by `--path` has 128 KiB, so one file's lines
+fit up to about that size (a host-worker reply frame of 1 MiB still holds
+it with every byte escaped in JSON). A changed regular file with no lines
+to compare answers `no_text`: `binary` (not UTF-8 text, or it holds a NUL
+byte) or `too_large` (a side is larger than 1 MiB, the most a line diff
+compares). The CLI's patch view prints each file without lines on stderr
+with its reason, for example `layerfs: no text diff for /package-lock.json:
+its lines did not fit this answer beside the other files; read them alone
+with --path /package-lock.json`; with `--path` it names `file read --at`
+on both sides instead. The answer's
 long form adds `from`, `to`, `from_root` and `to_root` (`from` and
 `from_root` null for the empty tree). The `next_cursor` carries both
 Commits the first page compared and the filters, so a later page compares

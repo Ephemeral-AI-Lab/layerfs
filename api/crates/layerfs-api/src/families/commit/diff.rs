@@ -26,11 +26,13 @@ const ROW: Form = Form::of(
 /// One line of a `--with patch` hunk list: `op` and `text` in both forms,
 /// a blank line's empty `text` too.
 const HUNK: Form = Form::of(&["op", "text"], &[], &["op", "text"]);
-/// What `--with patch` adds to an item.
+/// What `--with patch` adds to an item: `no_text` is why a changed file
+/// has no lines (`binary`, or `too_large` past 1 MiB); `hunks_omitted`
+/// that its lines did not fit the answer.
 const PATCH: Form = Form::of(
     &[],
-    &["hunks", "hunks_omitted"],
-    &["hunks", "hunks_omitted"],
+    &["hunks", "hunks_omitted", "no_text"],
+    &["hunks", "hunks_omitted", "no_text"],
 )
 .parts(&[("hunks", Part::Rows(&HUNK))]);
 const FORM: Form = Form::of(
@@ -57,7 +59,7 @@ pub(crate) const CALL: Call = call(
 .reads()
 .scoped(Rule::History)
 .form(&FORM)
-.with(&[Section::item("patch", &["hunks", "hunks_omitted"]).shaped(&PATCH)])
+.with(&[Section::item("patch", &["hunks", "hunks_omitted", "no_text"]).shaped(&PATCH)])
 .paged(Paging::Cursor)
 .agent();
 

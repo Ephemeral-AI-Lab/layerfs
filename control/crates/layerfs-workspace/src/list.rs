@@ -5,7 +5,9 @@
 //! by its machine's worker, asked once per ready machine with the names of
 //! that machine's Sandboxes ([`OP`], [`in_worker`]). A machine that is not
 //! ready is not contacted: its Sandboxes are named in `not_listed` with
-//! `blocked_by`, as is a Sandbox that is not ready itself; a worker that
+//! `blocked_by`, as is a Sandbox that is not ready itself (with `--project`
+//! or `--by`, only one that may hold a Workspace they select: not one
+//! whose records, kept in the home, all belong to others); a worker that
 //! does not answer names them with `reason` (`timeout`, `busy`, `lost`, or
 //! `refused` with its refusal in `message`). Rows are ordered by Sandbox,
 //! then name, and paged by cursor: a cursor carries the `--sandbox` filter
@@ -72,6 +74,11 @@ impl Select<'_> {
             }
         }
         true
+    }
+
+    /// Whether `--project` or `--by` was given.
+    fn filters(&self) -> bool {
+        self.project.is_some() || self.by.is_some()
     }
 
     /// The same test on a row's value form, as a worker of an earlier
@@ -341,6 +348,26 @@ pub fn in_worker(root: &Path, args: &SdkValue) -> Outcome {
     Ok(SdkValue::map([("sandboxes", SdkValue::List(answered))]))
 }
 
+/// Whether Sandbox `record`, which is not ready, may hold a Workspace
+/// `select` takes: false only when its Workspace records are kept in the
+/// home (a Sandbox on this host or reached directly), were read, and none
+/// matches. A worker keeps the others' records, and a Sandbox that is not
+/// ready is not asked, so those may.
+fn may_hold(home: &Path, record: &SandboxRecord, select: &Select<'_>) -> bool {
+    let local = layerfs_sandbox::route::direct::forwarded(record)
+        || matches!(
+            executor::on_machine_read(home, record.machine()),
+            Ok(Executor::Local)
+        );
+    if !local {
+        return true;
+    }
+    match discovery::workspaces(&record.dir(home)) {
+        Ok(found) => found.iter().any(|(_, kept)| select.record(kept)),
+        Err(_) => true,
+    }
+}
+
 /// One `not_listed` entry: `{ sandbox, blocked_by, reason, message }`.
 fn not_listed(
     sandbox: &str,
@@ -498,6 +525,12 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
             .blocks("machine", machine)
             .or_else(|| record.status(&State::Ready).blocks("sandbox", name));
         if let Some(State::Blocked(by)) = blocked {
+            // a list filtered by project or caller names a Sandbox it
+            // cannot read only when it may hold a Workspace the filter
+            // selects: another caller's lost Sandbox is not this list's
+            if select.filters() && !may_hold(home, record, &select) {
+                continue;
+            }
             let message = format!("{} {} is {}", by.thing, by.handle, by.reason);
             skipped.push((
                 name.to_owned(),

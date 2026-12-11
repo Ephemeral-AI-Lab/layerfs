@@ -1356,8 +1356,9 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
 fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     let spec = read(SPEC);
     // 27: the global option `caller` and the Commit's caller (#1104);
-    // 28: each row's write class and the new `home log` filters
-    assert_eq!(spec.get_int("version"), Some(28));
+    // 28: each row's write class and the new `home log` filters;
+    // 29: `commit list`'s `forked_from` and `commit diff`'s `no_text`
+    assert_eq!(spec.get_int("version"), Some(29));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

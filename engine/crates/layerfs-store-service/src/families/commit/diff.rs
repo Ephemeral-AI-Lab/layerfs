@@ -149,11 +149,12 @@ fn added(
 }
 
 /// A change as a row: its path, how it changed and what differs; `hunks`
-/// and `hunksOmitted` answer only when the lines were asked for.
+/// and `hunksOmitted` answer only when the lines were asked for, and
+/// `noText` only when a changed regular file has no lines to compare.
 fn row(item: SdkValue) -> SdkValue {
     let take = |key: &str| item.get(key).cloned().unwrap_or_default();
     let change = item.get_text("kind").unwrap_or("").to_ascii_lowercase();
-    SdkValue::map([
+    let row = SdkValue::map([
         ("path", take("path")),
         ("change", SdkValue::Text(change)),
         ("type", take("type")),
@@ -163,5 +164,12 @@ fn row(item: SdkValue) -> SdkValue {
         ("identity", take("identity")),
         ("hunks", take("hunks")),
         ("hunksOmitted", take("hunksOmitted")),
-    ])
+    ]);
+    match (row, item.get("noText")) {
+        (SdkValue::Map(mut fields), Some(reason)) => {
+            fields.push(("noText".to_owned(), reason.clone()));
+            SdkValue::Map(fields)
+        }
+        (row, _) => row,
+    }
 }

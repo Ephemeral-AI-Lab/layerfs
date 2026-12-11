@@ -5,7 +5,9 @@
 //! directory whose only change is its children is not listed, as in the
 //! simulator. Every answer fits one control record: tree differences resume
 //! after `nextPagePos`, and lines that do not fit the remaining budget are left
-//! out (`hunksOmitted`).
+//! out (`hunksOmitted`); a page narrowed by `path` has a larger budget
+//! ([`SCOPED_REPLY_BUDGET`]). A changed regular file with no lines to
+//! compare says why (`noText`: `binary`, or `too_large` past the text bound).
 use super::super::root::{self, kind_name, Snap};
 use super::super::tree::positional::REPLY_BUDGET;
 use super::super::tree::visibility::Visibility;
@@ -25,6 +27,12 @@ use std::sync::Arc;
 
 /// Budget one listed change costs besides its path and lines.
 const ITEM_COST: usize = 160;
+/// The reply budget of a page narrowed by `path` (`commit diff --path`):
+/// one file's lines are charged with every line both sides share, so a
+/// 50 KiB lockfile does not fit [`REPLY_BUDGET`] even alone. A host-worker
+/// reply frame (1 MiB) still holds this page with every byte escaped
+/// six-fold in JSON (`host_worker/read.rs` asserts it).
+pub const SCOPED_REPLY_BUDGET: usize = 128 * 1024;
 
 /// Lines as SDK values, or `None` when they do not fit `budget`.
 pub(crate) fn hunks(lines: &[DiffLine], budget: &mut usize) -> Option<SdkValue> {
@@ -109,6 +117,8 @@ pub(crate) fn change(
     let mut fields = Vec::new();
     let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
     let mut omitted = false;
+    // why a changed regular file has no lines: binary, or past the text bound
+    let mut no_text = None;
     if let (Some(l), Some(r)) = (change.left, change.right) {
         let directories = l.value.kind == InodeKind::Directory && l.value.kind == r.value.kind;
         identity = l.serial != r.serial;
@@ -138,18 +148,24 @@ pub(crate) fn change(
             && l.value.kind == InodeKind::RegularFile
             && r.value.kind == l.value.kind
         {
-            if let (Some(a), Some(b)) = (root::text(reader, Some(l))?, root::text(reader, Some(r))?)
-            {
-                match hunks(&line_diff(&a, &b), budget) {
+            let sides = (
+                root::text_or_why(reader, Some(l))?,
+                root::text_or_why(reader, Some(r))?,
+            );
+            match sides {
+                (Some(Ok(a)), Some(Ok(b))) => match hunks(&line_diff(&a, &b), budget) {
                     Some(value) => lines = value,
                     None => omitted = true,
-                }
+                },
+                (a, b) => no_text = why(a).max(why(b)),
             }
         }
     } else if with_hunks {
         // an added or removed text file: every line `+`, or every line `-`
         let side = change.right.or(change.left);
-        if let Some(text) = root::text(reader, side)? {
+        let text = root::text_or_why(reader, side)?;
+        no_text = why(text.clone());
+        if let Some(Ok(text)) = text {
             let op = match change.right {
                 Some(_) => LineOp::Added,
                 None => LineOp::Removed,
@@ -166,7 +182,7 @@ pub(crate) fn change(
             }
         }
     }
-    Ok(Some(SdkValue::map([
+    let mut row = vec![
         ("path", SdkValue::text(change.path.as_str())),
         ("kind", SdkValue::text(kind)),
         ("type", SdkValue::opt_text(shown.map(kind_name))),
@@ -178,7 +194,20 @@ pub(crate) fn change(
         ("metadataFields", SdkValue::List(fields)),
         ("hunks", lines),
         ("hunksOmitted", SdkValue::Bool(omitted)),
-    ])))
+    ];
+    if let Some(reason) = no_text {
+        row.push(("noText", SdkValue::text(reason.as_str())));
+    }
+    Ok(Some(SdkValue::Map(
+        row.into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
+    )))
+}
+
+/// Why one side has no text, when it is a regular file without any.
+fn why(side: Option<Result<String, root::NoText>>) -> Option<root::NoText> {
+    side.and_then(Result::err)
 }
 
 /// Where a page starts and what it lists: the caller's cursor (the last path
@@ -308,7 +337,11 @@ fn emit(
     right_seen: &Visibility,
 ) -> Result<(Vec<SdkValue>, SdkValue), SdkRefusal> {
     let limit = request.limit;
-    let (mut items, mut budget, mut more) = (Vec::new(), REPLY_BUDGET, false);
+    let budget = match request.scope {
+        Some(_) => SCOPED_REPLY_BUDGET,
+        None => REPLY_BUDGET,
+    };
+    let (mut items, mut budget, mut more) = (Vec::new(), budget, false);
     let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
     let mut last = None;
     while let Some(pair) = walk.next_pair().map_err(args::content)? {

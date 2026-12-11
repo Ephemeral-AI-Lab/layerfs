@@ -1,0 +1,169 @@
+//! What `commit list` and `commit diff --with patch` say when they show
+//! nothing (shop runs, 2026-12-11): a fresh fork's empty list names the node
+//! it was forked at, and a modified file with no patch says why.
+use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
+use layerfs_home::json;
+use std::path::Path;
+use std::process::Output;
+
+fn ok(out: Output) -> String {
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn call(home: &Path, args: &[&str]) -> Output {
+    run(&mut bare_layerfs(home, args))
+}
+
+fn write(home: &Path, branch: &str, path: &str, bytes: &[u8]) {
+    let words = ["file", "write", "s/p", branch, path];
+    ok(run_with_stdin(&mut bare_layerfs(home, &words), bytes));
+}
+
+/// A lockfile-like text of `entries` blocks, about 200 bytes each.
+fn lock(entries: usize, changed: usize) -> String {
+    let mut text = String::from("{\n  \"packages\": {\n");
+    for i in 0..entries {
+        let version = if i == changed { 2 } else { 1 };
+        text.push_str(&format!(
+            "    \"node_modules/pkg{i}\": {{\n      \"version\": \"{version}.0.{i}\",\n      \
+             \"resolved\": \"https://registry.example/pkg{i}/-/pkg{i}-1.0.{i}.tgz\",\n      \
+             \"integrity\": \"sha512-{}\"\n    }},\n",
+            "A".repeat(40)
+        ));
+    }
+    text.push_str("  }\n}\n");
+    text
+}
+
+#[test]
+fn an_empty_list_and_a_missing_patch_say_why() {
+    let source = tempdir("history-reads-src");
+    let home = tempdir("history-reads-home");
+    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+
+    // a fresh fork: no Commit of its own; its head is the fork point
+    let head = json::parse(&ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]))).unwrap();
+    let head = head.get_text("commit").unwrap().to_owned();
+    let listed = json::parse(&ok(call(
+        &home,
+        &["commit", "list", "s/p", "dev", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(
+        listed.get_text("forked_from"),
+        Some(head.as_str()),
+        "{listed:?}"
+    );
+    assert_eq!(
+        ok(call(&home, &["commit", "list", "s/p", "dev"])),
+        format!(
+            "(none: no Commits since the Branch was forked at {head}, its head; \
+             `commit list <project> main` lists the history before it)\n"
+        )
+    );
+    // main lists its publications and names no fork
+    let main = json::parse(&ok(call(
+        &home,
+        &["commit", "list", "s/p", "main", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(main.get("forked_from"), None, "{main:?}");
+
+    let old = lock(250, usize::MAX);
+    write(&home, "dev", "/package-lock.json", old.as_bytes());
+    write(&home, "dev", "/logo.bin", b"\0one");
+    write(
+        &home,
+        "dev",
+        "/big.txt",
+        "line\n".repeat(220_000).as_bytes(),
+    );
+    ok(call(&home, &["branch", "publish", "s/p", "dev"]));
+    ok(call(&home, &["branch", "fork", "s/p", "next"]));
+    let new = lock(250, 9);
+    assert!(
+        new.len() > 48 * 1024 && new.len() < 64 * 1024,
+        "{}",
+        new.len()
+    );
+    write(&home, "next", "/package-lock.json", new.as_bytes());
+    write(&home, "next", "/logo.bin", b"\0two");
+    write(
+        &home,
+        "next",
+        "/big.txt",
+        "line\n".repeat(220_001).as_bytes(),
+    );
+    // its own Commits, then the fork point on the last page
+    let listed = json::parse(&ok(call(
+        &home,
+        &["commit", "list", "s/p", "next", "--json"],
+    )))
+    .unwrap();
+    assert!(listed.get_text("forked_from").is_some(), "{listed:?}");
+
+    let diff = |extra: &[&str]| {
+        let words = [
+            &["commit", "diff", "s/p", "next", "--with", "patch"][..],
+            extra,
+        ]
+        .concat();
+        call(&home, &words)
+    };
+    let answer = json::parse(&ok(diff(&["--json"]))).unwrap();
+    let Some(layerfs_protocol::sdk::SdkValue::List(items)) = answer.get("items") else {
+        panic!("{answer:?}")
+    };
+    let item = |path: &str| {
+        items
+            .iter()
+            .find(|item| item.get_text("path") == Some(path))
+            .unwrap()
+    };
+    assert_eq!(item("/big.txt").get_text("no_text"), Some("too_large"));
+    assert_eq!(item("/logo.bin").get_text("no_text"), Some("binary"));
+    assert!(item("/package-lock.json").get_bool("hunks_omitted"));
+    assert_eq!(item("/package-lock.json").get("no_text"), None);
+
+    let all = diff(&[]);
+    assert!(all.status.success());
+    let said = text(&all.stderr);
+    assert!(
+        said.contains(
+            "layerfs: no text diff for /big.txt: a side is larger than 1 MiB, the most a line \
+             diff compares"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "layerfs: no text diff for /logo.bin: a binary file (not UTF-8 text, or it holds a \
+             NUL byte)"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "layerfs: no text diff for /package-lock.json: its lines did not fit this answer \
+             beside the other files; read them alone with `--path /package-lock.json`"
+        ),
+        "{said}"
+    );
+    // alone, a ~55 KiB file's lines fit the larger budget of one path
+    let alone = ok(diff(&["--path", "/package-lock.json"]));
+    assert!(
+        alone.starts_with("--- a/package-lock.json\n+++ b/package-lock.json\n@@ "),
+        "{alone}"
+    );
+    assert!(
+        alone.contains("\n-      \"version\": \"1.0.9\",\n+      \"version\": \"2.0.9\",\n"),
+        "{alone}"
+    );
+}

@@ -1,7 +1,7 @@
 {
- "version": 28,
+ "version": 29,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before).",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB).",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -4956,12 +4956,14 @@
        "items"
       ],
       "sometimes": [
-       "next_cursor"
+       "next_cursor",
+       "forked_from"
       ]
      },
      "long": [
       "items",
-      "next_cursor"
+      "next_cursor",
+      "forked_from"
      ],
      "item": {
       "short": {
@@ -5159,9 +5161,10 @@
        "where": "item",
        "keys": [
         "hunks",
-        "hunks_omitted"
+        "hunks_omitted",
+        "no_text"
        ],
-       "help": "each changed text file's lines as a list of {op, text}, op being ' ', '-' or '+'; hunks_omitted is true when they did not fit the page"
+       "help": "each changed text file's lines as a list of {op, text}, op being ' ', '-' or '+'; hunks_omitted is true when they did not fit the page; no_text says why a changed file has no lines: binary, or too_large past 1 MiB"
       }
      },
      "paging": "cursor",
