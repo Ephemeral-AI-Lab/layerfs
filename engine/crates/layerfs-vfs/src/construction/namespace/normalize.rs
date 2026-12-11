@@ -308,7 +308,9 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
             add(&mut shared.borrow_mut().work.base_lookups, 1);
             base.lookup_inodes(&demanded)?
         };
-        // The overlay's digests of this page's fresh files, one demand.
+        // The overlay's digests of this page's files, one demand: a fresh
+        // file's (#364), or a base file's the Workspace emptied and rewrote
+        // as appends (#344). A file without one answers None.
         let followed: Vec<u64> = match builder.digests {
             None => Vec::new(),
             Some(_) => rows
@@ -317,7 +319,6 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                     inode.kind == InodeKind::File
                         && inode.nlink != 0
                         && inode.serial != facts.root_serial
-                        && facts.reader.created_above(inode.born)
                 })
                 .map(|inode| inode.serial)
                 .collect(),

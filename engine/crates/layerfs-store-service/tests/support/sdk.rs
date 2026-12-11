@@ -26,6 +26,8 @@ pub enum Change<'a> {
     Mtime(&'a str, i64),
     /// Overwrite the bytes from offset 0.
     Write(&'a str, &'a [u8]),
+    /// Truncate to zero bytes, the shape an `O_TRUNC` open takes.
+    Truncate(&'a str),
     /// Save as git and editors do: the bytes go to a new sibling
     /// `<name>.save` in 64 KiB writes, which is then renamed over the path.
     SaveOver(&'a str, &'a [u8]),
@@ -241,6 +243,12 @@ impl Fixture {
                     serial: lookup(path),
                     position: Position::At(0),
                     data: bytes.to_vec().into(),
+                }),
+                Change::Truncate(path) => apply(Operation::SetAttributes {
+                    serial: lookup(path),
+                    mode: None,
+                    mtime: None,
+                    size: Some(0),
                 }),
                 Change::SaveOver(path, bytes) => {
                     let (parent, name) = split(path);

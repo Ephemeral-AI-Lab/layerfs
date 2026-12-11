@@ -102,6 +102,12 @@ pub fn try_change(workspace: &BoundWorkspace, change: Change<'_>) -> Result<(), 
             position: Position::At(0),
             data: bytes.to_vec().into(),
         }),
+        Change::Truncate(path) => apply(Operation::SetAttributes {
+            serial: lookup(path)?,
+            mode: None,
+            mtime: None,
+            size: Some(0),
+        }),
         Change::Create(path, bytes) => {
             let (parent, name) = split(path)?;
             apply(Operation::Create {

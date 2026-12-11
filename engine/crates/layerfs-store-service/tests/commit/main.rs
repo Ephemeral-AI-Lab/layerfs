@@ -12,6 +12,7 @@ mod lane_rules;
 mod live;
 mod live_merge;
 mod markers;
+mod parent_reuse;
 mod pipeline;
 mod publish_expected_base;
 mod reclaim;

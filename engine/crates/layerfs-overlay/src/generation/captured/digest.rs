@@ -1,10 +1,13 @@
 //! Whole-content digests of files written as appends (#364).
 //!
-//! A regular file this Workspace creates is followed while every byte it
-//! gains is an append at its current end: the BLAKE3 state of its bytes so
-//! far is kept in the open state, about 2 KiB and no byte. Anything else
-//! that could change its bytes ends the following for good: a write at
-//! another offset, a cell change, a size that is not the followed length,
+//! A regular file this Workspace creates or empties is followed while every
+//! byte it gains is an append at its current end: the BLAKE3 state of its
+//! bytes so far is kept in the open state, about 2 KiB and no byte. An
+//! emptied file is followed from zero, created or truncated back (#344), so
+//! a file rewritten in place earns the same digest as a fresh one. Anything
+//! else that could change its bytes ends the following for good: a write at
+//! another offset, a cell change, a size that is not the followed length
+//! (but a truncate back to zero starts the following over, from empty),
 //! a second link or a removal. When the file has no open descriptor, the
 //! digest is written to `fs_digest`, pinned to the content sequence of the
 //! row that holds those bytes. A later job that changes no byte (a mode or
@@ -149,13 +152,14 @@ impl Overlay {
     ) -> OverlayResult<()> {
         {
             let mut open = self.open.borrow_mut();
-            if let Some(serial) = changes.created {
-                let fresh = changes.inodes.iter().any(|inode| {
-                    inode.serial == serial && inode.kind == InodeKind::File && inode.size == 0
-                });
-                if fresh {
+            // A file the job leaves empty is followed from empty, created or
+            // truncated back to zero (#344): every later append extends the
+            // digest, and a write anywhere else ends it. A truncate starts
+            // over: any earlier state is dropped with the bytes.
+            for inode in &changes.inodes {
+                if inode.kind == InodeKind::File && inode.nlink == 1 && inode.size == 0 {
                     open.digests.put(
-                        integer(serial)?,
+                        integer(inode.serial)?,
                         Digesting {
                             hasher: blake3::Hasher::new(),
                             length: 0,

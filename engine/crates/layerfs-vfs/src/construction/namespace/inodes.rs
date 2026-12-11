@@ -90,6 +90,13 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
             // A base file whose bytes the capture left as they are keeps
             // its base content root: nothing is read or built (#810 F5).
             (InodeKind::File, Some(stored), _) if window.kept(inode.serial) => stored.content_root,
+            // A base file the Workspace emptied and rewrote as appends whose
+            // digest a saved root matches reuses that object the same way
+            // (#344): the digest names the bytes, so this cannot be stale.
+            (InodeKind::File, Some(_), Some(root)) => {
+                add(&mut self.shared.borrow_mut().work.files_reused, 1);
+                root
+            }
             (InodeKind::File, _, _) => self.file(
                 inode.serial,
                 stored.is_none(),

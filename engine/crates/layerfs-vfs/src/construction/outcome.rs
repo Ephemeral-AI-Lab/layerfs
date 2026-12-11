@@ -72,9 +72,10 @@ pub struct CapturedNamespaceWork {
     /// Kept-base (mtime-only) inodes whose live row was carried past the
     /// install (STORAGE_BATCH_SPEC §4.8).
     pub live_rows_kept: u64,
-    /// Fresh files whose whole-content digest was recorded in the Store.
+    /// Files whose whole-content digest was recorded in the Store.
     pub digests_recorded: u64,
-    /// Fresh files that reused a saved root with the same bytes (#364).
+    /// Files that reused a saved root with the same bytes (#364), fresh or
+    /// emptied and rewritten as appends (#344).
     pub files_reused: u64,
     /// Base name lookups for names bound over a lower binding: each asks
     /// which regular file the base held at that path (#88).
