@@ -194,7 +194,7 @@ after `cargo +1.85.1 build -p layerfs-cli`.
   `{ items, next_cursor }`. `next_cursor` is left out on the last page; pass
   it back as `cursor`, with the same filters. Defaults: 100 rows for lists,
   200 lines for logs, 2000 lines for text windows; at most 1000; a page also
-  ends early past 64 KiB, with a cursor.
+  ends early past 64 KiB (`home.log`: 1 MiB of stored lines), with a cursor.
 - **Counts:** a list inside an answer (`overwritten`, `conflicts`,
   `changes`, `projects`) holds its first 20 entries; `<list>_count` is set
   only when it was cut.

@@ -140,14 +140,16 @@ fn refused(home: &Home, filter: &Filter, cursor: Option<&str>) -> String {
 }
 
 /// `--store` names a Store's calls by their words: a project of it (also
-/// one removed since: no project list is read), the Store as a word of a
+/// one removed since: no project list is read), the Store argument of a
 /// `store` or `backup` call, or after `--store`; not a project of a Store
-/// whose name only starts with it, nor the name as another call's word.
+/// whose name only starts with it, nor the name as another call's word or
+/// as a machine or bucket of a `store` or `backup` call.
 #[test]
 fn the_store_filter_matches_its_projects_and_its_own_calls_by_their_words() {
     let home = Home::with(
         "store",
         &[
+            line(&["backup", "restore", "r2", "f", "shop"]),
             line(&["file", "write", "shop/api", "main", "<4 bytes>"]),
             line(&["project", "init", "shop/gone", "<9 bytes>"]),
             line(&["file", "read", "shopping/web", "main", "<4 bytes>"]),
@@ -158,6 +160,11 @@ fn the_store_filter_matches_its_projects_and_its_own_calls_by_their_words() {
             line(&["branch", "fork", "lab/x", "shop", "main"]),
             line(&["store", "list"]),
             line(&["store", "get", "shopping"]),
+            line(&["store", "list", "--machine", "shop"]),
+            line(&["store", "move", "lab", "shop"]),
+            line(&["backup", "create", "lab", "shop"]),
+            line(&["backup", "doctor", "shop"]),
+            line(&["backup", "restore", "shop", "f", "lab"]),
         ],
     );
     let filter = Filter {
@@ -173,6 +180,7 @@ fn the_store_filter_matches_its_projects_and_its_own_calls_by_their_words() {
             "store get shop",
             "project init shop/gone <9 bytes>",
             "file write shop/api main <4 bytes>",
+            "backup restore r2 f shop",
         ]
     );
     // with the project filter both must match
@@ -188,7 +196,7 @@ fn the_store_filter_matches_its_projects_and_its_own_calls_by_their_words() {
     let first = page(&home, &filter, None, Some(2));
     let cursor = first.get_text("next_cursor").expect("a next page");
     let rest = page(&home, &Filter::default(), Some(cursor), None);
-    assert_eq!(argvs(&rest).len(), 4);
+    assert_eq!(argvs(&rest).len(), 5);
     assert_eq!(argvs(&rest)[0], "backup create shop r2");
     let other = Filter {
         store: Some("lab".to_owned()),
@@ -335,10 +343,19 @@ fn writes_keeps_the_write_class_and_the_cursor_carries_the_new_filters() {
         ..Filter::default()
     };
     assert_eq!(refused(&home, &changed, Some(cursor)), "InvalidInput");
+    // the same tags in another order are the same filter
+    let two = |tags: [&str; 2]| Filter {
+        not_tag: tags.map(str::to_owned).to_vec(),
+        ..Filter::default()
+    };
+    let first = page(&home, &two(["host.files:", "agent:t9"]), None, Some(1));
+    let cursor = first.get_text("next_cursor").expect("a next page");
+    let reordered = page(&home, &two(["agent:t9", "host.files:"]), Some(cursor), None);
+    assert!(!argvs(&reordered).is_empty());
 }
 
-/// A page holds its limit: 1000 lines of about 300 bytes (64 KiB held
-/// about 200 of them) come back whole with no cursor; lines past
+/// A page holds its limit: 1000 lines of about 300 bytes (64 KiB of stored
+/// lines cut such a page short) come back whole with no cursor; lines past
 /// [`PAGE_BYTES`] end a page early, and it says so with a cursor.
 #[test]
 fn a_page_holds_its_limit_up_to_its_byte_budget() {

@@ -189,10 +189,13 @@ pub struct Call {
     /// polls (`sandbox.files`, `machine.files`), which would fill the log and writes
     /// nothing else either (layerfs-project#178, #179 B.1).
     pub quiet: bool,
-    /// Whether it is of the write class: it may change state (a record, a
-    /// Store, a machine, a Sandbox, a Workspace, a bucket or the call log).
-    /// Every call is, unless its entry says it only reads
-    /// ([`Call::reads`]); `home.log --writes` answers this class.
+    /// Whether it is of the write class: a call made to change state (a
+    /// record, a Store, a machine, a Sandbox, a Workspace, a bucket or the
+    /// call log). Every call is, unless its entry says it is a read
+    /// ([`Call::reads`]); a read may still refresh a recorded state or
+    /// reason (`sandbox.get`, `machine.get`/`list --with live`) or export
+    /// to a host folder (`project.export`). `home.log --writes` answers
+    /// this class.
     pub writes: bool,
     /// Whether the dispatcher opens (creates or converts) the home before
     /// it runs: every call but `home.init`, which opens it itself to say
@@ -233,7 +236,8 @@ impl Call {
         }
     }
 
-    /// This call, of the read class: it changes nothing ([`Call::writes`]).
+    /// This call, of the read class: it is made to read, not to change
+    /// state ([`Call::writes`]).
     pub const fn reads(self) -> Self {
         Call {
             writes: false,

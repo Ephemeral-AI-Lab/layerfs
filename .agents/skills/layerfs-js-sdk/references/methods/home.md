@@ -87,7 +87,7 @@ which must match: `call` (such as `file.write`), `project`, `client` (`cli`,
 `node`, `rust`), `tag` (exact, or a prefix ending in `:`), `store` (calls
 that named the Store or one of its projects), `outcome` (a row's `outcome`
 or its `error`), `by` (callers: whole, a prefix ending in `_`, or a comma
-list), `workspace` (handle or id), `writes` (only calls that may change
+list), `workspace` (handle or id), `writes` (only calls made to change
 state, refused ones too) and `since` (milliseconds since 1970). Exclusions:
 `not_by` (callers, as `by`) and `not_tag` (tags, as `tag`) take one text or
 a list, and `untagged: true` keeps only untagged calls. `limit` is 1 to

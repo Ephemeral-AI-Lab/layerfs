@@ -177,8 +177,8 @@ pub struct Filter {
     /// An exact tag, or a prefix ending in `:`.
     pub tag: Option<String>,
     /// A Store: lines that named one of its projects (`<store>/<name>`),
-    /// or the Store itself as a word of a `store` or `backup` call or as
-    /// the value of `--store`.
+    /// or the Store itself as the Store argument of a `store` or `backup`
+    /// call or as the value of `--store`.
     pub store: Option<String>,
     /// An outcome word (`ok`, `committed`, `refused`) or a refusal code.
     pub outcome: Option<String>,
@@ -223,15 +223,25 @@ fn tag_matches(want: &str, tag: &str) -> bool {
 }
 
 /// Whether a line's `argv` names Store `store`: a project word of it
-/// (`<store>/<name>`), its name as a word of a `store` or `backup` call,
-/// or its name after `--store`.
+/// (`<store>/<name>`), the value of `--store`, or the Store argument of a
+/// `store` or `backup` call. A logged `argv` puts the positionals first, in
+/// table order, so that argument is the first word after a `store` call
+/// (when it is no option), the first after `backup create` and the third
+/// after `backup restore`; a machine or bucket of the same name is no match.
 fn names_store(argv: &[&str], store: &str) -> bool {
-    let own = matches!(argv.first(), Some(&"store" | &"backup"));
+    let at = match (argv.first(), argv.get(1)) {
+        (Some(&"store"), _) | (Some(&"backup"), Some(&"create")) => Some(2),
+        (Some(&"backup"), Some(&"restore")) => Some(4),
+        _ => None,
+    };
+    if at.and_then(|at| argv.get(at)) == Some(&store) {
+        return true;
+    }
     let mut after_flag = false;
     for word in argv.iter().skip(2) {
         let project = word.split_once('/').is_some_and(|(name, _)| name == store)
             && crate::names::project(word).is_ok();
-        if project || (*word == store && (own || after_flag)) {
+        if project || (after_flag && *word == store) {
             return true;
         }
         after_flag = *word == "--store";
@@ -305,9 +315,8 @@ impl Filter {
         }
     }
 
-    /// Refuses a filter that can match nothing by its own words: a `store`
-    /// that is no Store name, a tag and `untagged` together, or a
-    /// `not_tag` entry no tag can be.
+    /// Refuses a `store` that is no Store name, a tag and `untagged`
+    /// together, and a `not_tag` entry no tag can be.
     fn check(&self) -> Result<(), SdkRefusal> {
         if let Some(store) = &self.store {
             crate::names::name("Store", store)
@@ -415,7 +424,11 @@ impl Filter {
                 )
             })
             .collect();
-        let not_tag = self.not_tag.iter().cloned().map(SdkValue::Text);
+        // one order, so the same tags given in another order continue
+        let mut not_tag = self.not_tag.clone();
+        not_tag.sort();
+        not_tag.dedup();
+        let not_tag = not_tag.into_iter().map(SdkValue::Text);
         fields.extend([
             (
                 "not_tag",

@@ -184,7 +184,7 @@ pub(crate) const CALL: Call = call("home", "log", &[],
 | `.with(&[Section::own(name, keys), …])` | the sections `--with` takes: `own` answers under its name, `item` puts its keys into each item, `top` puts them at the top level; `.shaped(&Form)` gives an `own` section its form | `form.rs` |
 | `.paged(Paging::Cursor)` | a list: `limit` and `cursor` in, `items` and `next_cursor` out (15 calls) | `form.rs` |
 | `.paged(Paging::Line)` | a line window: `line` and `limit` in (`file.read`, `file.blame`) | `form.rs` |
-| `.reads()` | the read class: the call changes nothing, so `writes` is false (the table JSON's `form.writes`, each calls.json row's `writes`, and what `home.log --writes` leaves out); every other call is of the write class, refused or not | `table.rs` |
+| `.reads()` | the read class: the call is made to read, not to change state (a read may still refresh a recorded state or reason, or export to a host folder), so `writes` is false (the table JSON's `form.writes`, each calls.json row's `writes`, and what `home.log --writes` leaves out); every other call is of the write class, refused or not | `table.rs` |
 | `.agent()` | the `agent` profile (the MCP `work` bucket); `full` (`admin`) is the default | `form.rs`, [MCP](../front-ends/mcp.md) |
 | `PROGRESS` among the options | the call sends progress events; `Call::progress()`, with `.phases(&[...])` listing each phase's `name`, `commit` and `bytes` flags | `table.rs` |
 

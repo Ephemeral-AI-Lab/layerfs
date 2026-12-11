@@ -512,7 +512,7 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "home.log",
         "writes",
-        "only calls that may change state, whatever their outcome",
+        "only calls of the write class (made to change state), whatever their outcome",
     ),
     (
         "home.log",
