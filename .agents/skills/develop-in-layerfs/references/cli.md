@@ -89,7 +89,9 @@ over another agent's file shows nothing there (rule 9).
 **A patch:** `--- a/<path>` and `+++ b/<path>` per file; a new file is
 `--- /dev/null`, a deleted one `+++ /dev/null`. `diff --git` and `index`
 lines are accepted; `diff -r …` and `Only in …` lines are refused. Context
-and removed lines must match the head exactly: take a base with
+and removed lines must match the head exactly, at the hunk's own line
+numbers: there is no fuzz, so a hunk whose lines moved is refused
+`Conflict` and is rebuilt from the head. Take a base with
 `jq -j .text`, every page of it for a file past one window
 ([`whole`](work.md#read-and-edit)).
 
