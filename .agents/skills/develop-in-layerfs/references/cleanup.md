@@ -12,12 +12,14 @@ and the record kept. Add `--caller <caller>` to every call.
    the commit, the deletion is what gets recorded.
 3. **Commit or discard.** `workspace status <ws>` shows what is left. Commit
    what a later step starts from; unmount the rest with `--discard`.
-4. **Unmount your own Workspaces.** An overlay keeps its peak size on disk
-   until unmount.
+4. **Remove your files in the Sandbox's shared `$HOME`**
+   (`$HOME/<task>.log`, `$HOME/<task>/`) with an `exec` in your last mount,
+   **then unmount your own Workspaces.** An overlay keeps its peak size on
+   disk until unmount.
 5. **Remove only Sandboxes you made** and nobody else uses; say which you
    left running and why.
 6. **Remove your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
-   `base-…`) once their step is done.
+   `check-…`) once their step is done.
 7. **Report:** the task Branch and its head Commit, the checks and their
    results, anything still running, anything you could not resolve.
 

@@ -27,7 +27,7 @@ is authoritative for the build in front of you.
 | **doctor** | a read-only health check: `home doctor`, `store doctor <store>`, `sandbox doctor <sandbox>` |
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
 | **build Branch** | a Branch of a separate `<name>-target` project that holds build output, kept warm from task to task |
-| **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `base-…`); its maker removes it when done |
+| **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
 
 ## Placeholders
 
@@ -73,8 +73,9 @@ The user decides. Propose these with their cost, and record the answers
 ## Rules
 
 1. **Commit what must be kept.** Mounts and Sandboxes are disposable: their
-   uncommitted work ends with them. Unmount at the end of every step; a
-   mount costs under a second. Delete what the next build will not reuse
+   uncommitted work ends with them, and a machine restart closes every mount
+   in the Sandbox. Commit often; unmount at the end of every step; a mount
+   costs under a second. Delete what the next build will not reuse
    *before* committing; a Commit keeps what it recorded.
 2. **A `file` call sees Commits only; a mount sees its Branch only at its
    next commit.** After `file` edits, run `workspace commit <ws> -m sync` or
@@ -86,14 +87,16 @@ The user decides. Propose these with their cost, and record the answers
    `file apply` once left a head no test could import for 105 s. If the lead
    shares a Branch anyway, change shared files with `file edit` in small
    steps, and run the suite from a fresh mount right after each.
-4. **After a merge, the changed files carry the merge time.** A build tool
-   that compares file times needs the freshness step
-   ([work](references/work.md#freshness)).
+4. **Every build on reused output starts with the freshness step.** After a
+   merge or fork, changed files can look older than the build output, and a
+   build tool that compares file times takes stale output as fresh. Touch what changed
+   since the last build, in the source mount; never `workspace commit` that
+   mount afterwards ([work](references/work.md#freshness)).
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after
    `main` moves.
-6. **Deliver by merging onto the latest `main` and publishing once.** Never
-   `--force`.
+6. **Deliver by merging onto the latest `main` and publishing once,** after
+   reading the [gate](references/work.md#a-gate)'s output. Never `--force`.
 7. **The user decides what is removed, compacted or upgraded.**
 8. **Work on the project through `layerfs`, never through copies.** Read,
    create and change the project's files with `file` calls straight on your

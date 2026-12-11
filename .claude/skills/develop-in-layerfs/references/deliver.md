@@ -19,11 +19,16 @@ call. git runs only on a host mount, where git and its credentials live;
    `main` nor `<task>` changes:
 
    ```bash
-   layerfs branch merge --caller <caller> <project> main <task> --into <task>-pub --expected "$H" -m '<task> on main'
+   layerfs branch merge --caller <caller> <project> main <task> --into <task>-pub --expected "$H" -m '<task> on main; gate <passed>/<total>'
    ```
 
-3. **Build and test `<task>-pub`** with the run block
-   ([work](work.md#run-commands)): it is a tree nobody has built yet.
+   Write the counts of the gate you ran on `<task>` in the message now. A
+   wrong message is not worth a new merge Branch: note the correction in
+   your report or ledger.
+
+3. **Gate `<task>-pub`** ([work](work.md#a-gate)), with the freshness
+   step: it is a tree nobody has built yet. Read the output; go on only
+   when every step passed with the full count.
 4. **Check what will land:** `layerfs commit diff <project> <task>-pub
    --from main` lists only the paths the task meant to change.
 5. **One git commit**, on a host mount of `<task>-pub` (skip when the
@@ -37,7 +42,8 @@ call. git runs only on a host mount, where git and its credentials live;
    layerfs workspace unmount --caller <caller> host:<task>-pub
    ```
 
-6. **Publish**, refusing if `main` moved since step 1:
+6. **Publish**, by hand after reading the gate (never `gate && publish`),
+   refusing if `main` moved since step 1:
 
    ```bash
    layerfs branch publish --caller <caller> <project> <task>-pub --expected "$H"
@@ -53,7 +59,7 @@ call. git runs only on a host mount, where git and its credentials live;
 | --- | --- |
 | step 2, `Conflict` with `conflicts` | [resolve it on `<task>`](work.md#resolve-a-conflict), then start again at step 1 |
 | step 2 or 6, `Conflict` with `commit` (main moved) | remove `<task>-pub`; start again at step 1 as `<task>-pub-2`. A removed name stays taken, and the git commit must be remade on `main`'s new head |
-| step 3, build or tests fail | fix on `<task>` with `file` calls; remove `<task>-pub`; start again at step 1 as `<task>-pub-2` |
+| step 3, the gate fails or counts short | publish nothing; fix on `<task>` with `file` calls (a short count: the freshness step); remove `<task>-pub`; start again at step 1 as `<task>-pub-2` |
 | step 4, unexpected paths | remove them on `<task>` (`file rm`), then start again at step 1 |
 | step 5, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
 | step 5, `git commit` needs an identity | ask the user; do not invent a name or email |

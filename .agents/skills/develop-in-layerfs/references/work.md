@@ -99,16 +99,21 @@ exit $rc
 
 - **Where:** the Sandbox, on `docker` unless the user named another machine.
   A host mount only for git, a pull request or a host-only check.
-- **`main` cannot be mounted:** fork a Branch.
+- **`main` cannot be mounted** ("main is the project's published line, not
+  a Branch"). To build or test `main`, fork a check Branch from it
+  (`branch fork <project> check-<n>`) and mount that.
 - **A mount is committed whole.** `.gitignore` keeps nothing out of a
   `workspace commit`; end with `--discard` to drop build and test output.
 - **Logs:** `workspace exec` answers up to 1 MiB of output. Write a long
   log to `$HOME` in the Sandbox and read more of it with another
   `workspace exec` (`grep`, `sed -n`), while the Workspace is still mounted
   or before the Sandbox is recreated. Never rerun a build to see more
-  output. Every Workspace in a Sandbox shares one `$HOME`: name the log
-  after your Workspace (`$HOME/<task>.log`), or another agent's run
-  overwrites it.
+  output.
+- **`$HOME` is shared.** Every Workspace in a Sandbox has the same `$HOME`
+  (`/layerfs/home`). Keep your files there under your own name: the log as
+  `$HOME/<task>.log`, test folders and scratch homes under `$HOME/<task>/`.
+  Remove them when the task ends. A shared name lets another agent's run
+  overwrite yours.
 - **A long run:** start the `workspace exec` call itself with your
   harness's background run (for example Bash `run_in_background`), writing
   its log to `$HOME`. Check it with another `workspace exec <ws> 'tail -5
@@ -151,16 +156,23 @@ exit $rc
 
 ## Freshness
 
-After a merge, every file the merge changed carries the merge time. A build
-tool that compares file times may then take stale output as fresh.
+After a merge or fork, files that differ from the last build can look older
+than its output (a merge gives them the merge time). A build tool that
+compares file times then takes stale output as fresh: a gate once ran 64 of
+2031 tests and reported a pass.
 
-1. The record says what the build tool compares: content hashes or file
-   times.
-2. Content hashes: nothing to do.
-3. File times: before building on reused output, `touch` every path that
-   differs from the tree it was last built from
-   (`commit diff <project> <task> --from <commit last built>`), or clean
-   that part of the output.
+The record says what the build tool compares. Content hashes: nothing to do.
+File times: every build on reused output starts with this step, not only
+the first after a merge.
+
+1. `<built>` is the source Commit the output was last built from (record it
+   in the output's Commit message, as the
+   [Rust example](../examples/rust-layerfs.md#build-in-one-tool-call) does).
+2. In the source mount, `touch` every path
+   `commit diff <project> <source commit> --from <built>` lists. Past 1000
+   paths, page with `--cursor`, or clean the output.
+3. Never `workspace commit` the source mount after touching it: the Commit
+   can record time-only changes. Unmount it `--discard`.
 
 ## Test
 
@@ -179,17 +191,41 @@ tool that compares file times may then take stale output as fresh.
 - **Bound every run** with the project's own timeout; `workspace cancel` a
   run that hangs.
 - **Before chasing a failure, run the same test on `main`.** `main` cannot
-  be mounted, so fork a plumbing Branch, run it, unmount, and remove the
+  be mounted, so fork a check Branch, run it, unmount, and remove the
   Branch:
 
   ```bash
-  layerfs branch fork --caller <caller> <project> base-<task> main
-  # mount base-<task>, run the one test, unmount --discard
-  layerfs branch remove --caller <caller> <project> base-<task>
+  layerfs branch fork --caller <caller> <project> check-<n> main
+  # mount check-<n>, run the one test, unmount --discard
+  layerfs branch remove --caller <caller> <project> check-<n>
   ```
 
   A failure that also happens on `main`, or comes from the environment (a
   missing tool, memory, a port), is reported, not fixed.
+
+### A gate
+
+The checks before a publish, in one `exec` that exits honestly: every step
+runs, each prints its exit code, the test step prints its counts, and any
+failure exits non-zero.
+
+```bash
+layerfs workspace exec --caller <caller> <ws> '
+mkdir -p $HOME/<task>; fail=0
+run() { n=$1; shift; "$@" > $HOME/<task>/$n.log 2>&1; rc=$?; echo "$n: exit $rc"; [ $rc = 0 ] || fail=1; }
+run lint <lint command>
+run test <test command>
+grep -E "<the runner summary line>" $HOME/<task>/test.log
+exit $fail'
+```
+
+- Take `rc=$?` straight after the command: `cmd | tail` exits with `tail`'s
+  code. `set -e` also exits honestly, but stops at the first failure.
+- **Never chain `gate && publish`.** Read the output first: every step
+  `exit 0`, and the test total equal to the last full run's (2031/2031). Far
+  fewer tests means stale output: run the freshness step and gate again.
+- **On a failure, publish nothing.** Fix it on `<task>` with `file` calls
+  and gate again, or report it if it also fails on `main`.
 
 ## Take newer `main`
 
