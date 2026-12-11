@@ -33,7 +33,7 @@ pub(crate) const CALL: Call = call(
         a("branch", Name),
         a("path", Text).redact_path(),
     ],
-    &[opt("at", Name)],
+    &[opt("at", Name).commit_id()],
     "a path's type, size and mode",
     run,
 )

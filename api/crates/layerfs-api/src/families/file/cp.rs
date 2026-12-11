@@ -21,7 +21,7 @@ pub(crate) const CALL: Call = call(
         a("to", Text).redact_path(),
     ],
     &[
-        opt("from", Name),
+        opt("from", Name).commit_id(),
         opt("overwrite", Bool),
         EXPECTED,
         UNCHANGED_SINCE,

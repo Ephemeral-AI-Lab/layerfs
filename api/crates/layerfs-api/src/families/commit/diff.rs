@@ -47,9 +47,9 @@ const FORM: Form = Form::of(
 pub(crate) const CALL: Call = call(
     "commit",
     "diff",
-    &[a("project", Project), a("ref", Name)],
+    &[a("project", Project), a("ref", Name).commit_id()],
     &[
-        opt("from", Name),
+        opt("from", Name).commit_id(),
         opt("path", Text).redact_path(),
         opt("limit", Int),
         opt("cursor", Text).redact(),

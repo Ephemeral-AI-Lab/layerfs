@@ -31,10 +31,11 @@ pub(super) const COMMITTED: Form = Form::of(
 );
 
 /// A write's head guard.
-pub(super) const EXPECTED: crate::dispatch::table::Arg = opt("expected", Name);
+pub(super) const EXPECTED: crate::dispatch::table::Arg = opt("expected", Name).commit_id();
 
 /// A write's guard of the paths it changes: each as it was at this Commit.
-pub(super) const UNCHANGED_SINCE: crate::dispatch::table::Arg = opt("unchanged_since", Name);
+pub(super) const UNCHANGED_SINCE: crate::dispatch::table::Arg =
+    opt("unchanged_since", Name).commit_id();
 
 /// Its table entry.
 pub(crate) const CALL: Call = call(

@@ -42,7 +42,7 @@ pub(crate) const CALL: Call = call(
     &[
         opt("into", Name),
         opt("units", Json).redact(),
-        opt("expected", Name),
+        opt("expected", Name).commit_id(),
         MESSAGE,
     ],
     "merge one Branch into another, or into a new Branch",

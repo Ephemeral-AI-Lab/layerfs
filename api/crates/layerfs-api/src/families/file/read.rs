@@ -55,7 +55,7 @@ pub(crate) const CALL: Call = call(
         a("path", Text).redact_path(),
     ],
     &[
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("line", Int),
         opt("limit", Int),
         opt("offset", Int),

@@ -28,7 +28,7 @@ pub(crate) const CALL: Call = call(
     "project",
     "stats",
     &[a("project", Project)],
-    &[opt("branch", Name), opt("at", Name)],
+    &[opt("branch", Name), opt("at", Name).commit_id()],
     "entry counts and size of the tree at a Branch's head or a Commit",
     run,
 )

@@ -44,7 +44,11 @@ pub(crate) const CALL: Call = call(
         a("branch", Name),
         a("path", Text).redact_path(),
     ],
-    &[opt("at", Name), opt("line", Int), opt("limit", Int)],
+    &[
+        opt("at", Name).commit_id(),
+        opt("line", Int),
+        opt("limit", Int),
+    ],
     "the Commit that last changed each line of a text file",
     run,
 )
