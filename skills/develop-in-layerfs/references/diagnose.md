@@ -50,7 +50,7 @@ on `Busy`. `--detail` adds `detail`.
 | `InUse` | something holds it: commit or unmount the Workspaces the message lists, if they are yours |
 | `Busy` | another operation runs on it (a command in the mount, another call): wait for it, or `workspace cancel` your own command |
 | `Dirty` | uncommitted changes stand in the way: commit, or unmount with `--discard` |
-| `Conflict` | with `conflicts`: [resolve the merge](work.md#resolve-a-conflict). With `commit`: the head moved; start the step again from the new head. Never `--force` |
+| `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount `--discard`, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since`, or the head is not `--expected`; read the file again and redo the change. Never `--force` |
 | `Capacity` | a limit: the Workspaces a daemon holds (default 16), or disk; free one |
 | `Unsupported` | not possible on this machine or platform: read `detail`, use another machine |
 | `Unavailable` | a machine, worker or server cannot be reached: start it, or fix its address |
@@ -59,13 +59,21 @@ on `Busy`. `--detail` adds `detail`.
 | `Stopped` | stopped at a checkpoint (exit 130): `--detail` says whether it committed; read the state |
 | `Unknown` | the outcome is not known: **read the state, do not retry** |
 
+Patch refusals from `file apply --patch` ([format](cli.md#files-and-history)):
+
+| Refusal | What to do |
+| --- | --- |
+| `Conflict`: `patch does not match <path> at line N` | the file at the head differs from the patch's base there: another Commit changed it, or the base was taken with `jq -r`. Read it at the head again, rebuild the patch, apply with `--unchanged-since` |
+| `NotFound`: `NoSuchPath`, `<path> does not exist` | the patch changes a path that does not exist: a new file needs `--- /dev/null` |
+| `InvalidInput`: `expected the "--- " patch file header` | a line before a file's `---` header is not a diff header: drop `diff -r …` and `Only in …` lines |
+
 ## Common failures
 
 | Failure | Signs | What to do |
 | --- | --- | --- |
 | A Sandbox lost after a machine restart | mounts and `exec` fail; `sandbox doctor` says it has no record | one agent recreates it: `sandbox get <sandbox> --detail` for its machine and image, `sandbox remove <sandbox>`, `sandbox create <sandbox> --machine <machine> --image <image>`; every agent mounts again under the same names; caches in `$HOME` are gone |
 | A Store not reachable from a machine | `store get` is `blocked`; calls are `Unavailable` | `machine start <machine>`; a PostgreSQL URL the machine's VM can reach (no `localhost`); `store attach <store> --machine <machine> --dry-run` |
-| Unmount refused `Busy` | a command still runs in the mount | `workspace cancel <ws>`, then unmount; `--force` only on your own mount, last |
+| Unmount refused `Busy` | a command still runs in the mount, or a process it left running (a server started with `&`) | `workspace cancel <ws>`, then unmount; `--force` only on your own mount, last. Next time stop it in the same command ([work](work.md#run-commands)) |
 | A mount does not show an edit | the edit is on the Branch, not yet in the mount | `workspace commit <ws> -m sync`, or mount again |
 | A build rebuilds everything, or uses stale output | wrong mount name, or merge times | the same mount names and flags as the last build; the freshness step ([work](work.md#freshness)) |
 | A tool missing | `command not found` | [the Sandbox's image](setup.md#3-the-sandboxs-image-and-environment) |

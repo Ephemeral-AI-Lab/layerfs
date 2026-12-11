@@ -81,7 +81,11 @@ The user decides. Propose these with their cost, and record the answers
    mount again before building. `workspace status` answers `branch_moved`
    when a mount is behind its Branch.
 3. **One writer per Branch.** Each agent works on its own Branch; work meets
-   only through `branch merge`.
+   only through `branch merge`. On a shared Branch a broken file stops every
+   agent at once, and nothing can check it before it lands: one bad
+   `file apply` once left a head no test could import for 105 s. If the lead
+   shares a Branch anyway, change shared files with `file edit` in small
+   steps, and run the suite from a fresh mount right after each.
 4. **After a merge, the changed files carry the merge time.** A build tool
    that compares file times needs the freshness step
    ([work](references/work.md#freshness)).
@@ -93,22 +97,26 @@ The user decides. Propose these with their cost, and record the answers
 7. **The user decides what is removed, compacted or upgraded.**
 8. **Work on the project through `layerfs`, never through copies.** Read,
    create and change the project's files with `file` calls straight on your
-   Branch: a new file with `file write` and its content in a heredoc, a
-   change with `file edit`, a change across files with `file apply --patch -`
-   and the diff in a heredoc. Never draft a project file in your scratch
-   folder or with your harness's file tools and push it back: the copy is
-   stale as soon as another agent commits. Scratch is for notes and copies
+   Branch: a new file with `file write --create` and its content in a
+   heredoc, a change with `file edit`, a change across files with
+   `file apply --patch -` and the diff in a heredoc. Never draft a project
+   file in your scratch folder or with your harness's file tools and push it
+   back: the copy is stale as soon as another agent commits. Scratch is for notes and copies
    of logs. Run every check, a syntax check included, with `workspace exec`
    in a Sandbox, never on this computer. Never edit inside a mount or in the
    user's folder: a `file` call is a Commit every agent sees at once, and an
    edit in a mount is lost with it.
-9. **Replace a whole file only against the head you read.** `file write`
-   over an existing file and `file apply` replace what is there without a
-   warning, even work committed a second before. Read the head first
-   (`branch get <project> <task> --json | jq -r .commit`) and pass
-   `--expected <head>`; on `Conflict`, read the file again and redo the
-   change. `file edit` needs no `--expected`: its old text must still be
-   there.
+9. **Guard every write that creates or replaces a file.** `file write` over
+   an existing file and `file apply` replace what is there without a
+   warning, even work committed a second before.
+   - Create a file with `file write --create`: refused `Conflict` if the path
+     already exists.
+   - Replace or patch a file with `--unchanged-since <commit>`, the Commit
+     you read it at (`file read --json` answers it as `commit`): refused
+     `Conflict` if the file changed since. Not `--expected <head>`: on a busy
+     Branch it refuses for every unrelated Commit.
+   - On `Conflict`, read the file again and redo the change.
+   - `file edit` needs no guard: its old text must still be there.
 
 ## A task in tool calls
 
@@ -125,7 +133,7 @@ layerfs branch fork --caller <caller> <project> <task> main
 layerfs file grep --caller <caller> <project> <task> 'parseHeader' /src --include '*.ts'
 layerfs file read --caller <caller> <project> <task> /src/parser.ts --line 40 --limit 60
 layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<old>' --new-string '<new>' -m 'parser: <why>'
-layerfs file write --caller <caller> <project> <task> /src/lexer.ts -m 'lexer: <why>' <<'EOF'
+layerfs file write --caller <caller> <project> <task> /src/lexer.ts --create -m 'lexer: <why>' <<'EOF'
 <the new file's content>
 EOF
 ```
@@ -160,7 +168,8 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 
 ## Done when
 
-- `branch get <project> <task>` answers the Commit you tested.
+- `branch get <project> <task>` answers the Commit you tested: the `commit`
+  of `workspace mount --detail` (or `workspace status <ws> --detail`).
 - `commit diff <project> <task> --from main` lists only the paths the task
   meant to change.
 - `workspace list --by <caller>` is empty.

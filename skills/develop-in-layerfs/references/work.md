@@ -14,9 +14,7 @@ layerfs branch fork --caller <caller> <project> <task> main
 - Fork from `setup` instead while the project's `setup` Branch is not yet
   published ([setup](setup.md#2-in-order), step 9).
 - A fork copies nothing and takes well under a second.
-- Never write to another agent's Branch. If you must make sure a head has
-  not moved, pass `--expected <commit>`: the write is refused `Conflict`
-  instead of landing.
+- Never write to another agent's Branch.
 
 ## Read and edit
 
@@ -27,36 +25,42 @@ The project's files are read and edited with `file` calls on your Branch
 layerfs file grep --caller <caller> <project> <task> 'fn open_store' /engine --include '*.rs'
 layerfs file read --caller <caller> <project> <task> /engine/src/store.rs --line 120 --limit 60
 layerfs file edit --caller <caller> <project> <task> /engine/src/store.rs --old-string 'retry(3)' --new-string 'once()' -m 'store: one attempt'
-layerfs file write --caller <caller> <project> <task> /engine/src/retry.rs -m 'store: retry policy' <<'EOF'
+layerfs file write --caller <caller> <project> <task> /engine/src/retry.rs --create -m 'store: retry policy' <<'EOF'
 pub fn once() {}
 EOF
 ```
 
 A change across several files that must land together, as one diff on
-stdin:
+stdin, read and guarded at one Commit:
 
 ```bash
 H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)
-layerfs file apply --caller <caller> <project> <task> --patch - --expected "$H" -m 'rename Store::open' <<'EOF'
+layerfs file read --caller <caller> <project> <task> /engine/src/store.rs --at "$H" --limit 40
+layerfs file apply --caller <caller> <project> <task> --patch - --unchanged-since "$H" -m 'rename Store::open' <<'EOF'
 --- a/engine/src/store.rs
 +++ b/engine/src/store.rs
 @@ -1,1 +1,1 @@
 -pub fn open() {}
 +pub fn open_store() {}
+--- /dev/null
++++ b/engine/src/open.rs
+@@ -0,0 +1,1 @@
++pub use crate::store::open_store;
 EOF
 ```
 
-- **Create** a file with `file write` and its content in a quoted heredoc
-  (`<<'EOF'`), straight on your Branch. Never write it in your scratch
-  folder first (rule 8).
+- **Create** a file with `file write --create` and its content in a quoted
+  heredoc (`<<'EOF'`), straight on your Branch, never in scratch first
+  (rule 8). It is refused `Conflict` if another agent created it first.
 - **Change** a file with `file edit`: the old text must occur exactly once;
   `--replace-all` changes every occurrence. Several
   `--old-string`/`--new-string` pairs in one call are one Commit.
 - **Replace** a whole file (`file write` over it, or `file apply`) only with
-  `--expected <head>` (rule 9): without it the write lands on whatever is
-  there, even another agent's newer Commit, and nothing warns you.
-- `file apply --patch -` reads the diff from stdin; every file in it lands
-  in one Commit, or none does.
+  `--unchanged-since <commit>`, the Commit you read it at (rule 9;
+  `file read --json` answers it as `commit`). For several files, read them
+  all `--at` one Commit, as above.
+- `file apply --patch -` lands every file in one Commit, or none. A new
+  file is `--- /dev/null`; the format is in [cli](cli.md#files-and-history).
 - `file read` answers a window of lines; page with `--line` and `--limit`.
 - One logical change per Commit, with a message that says why.
 
@@ -90,7 +94,12 @@ exit $rc
   $HOME/long.log'`; stop it with `workspace cancel <ws>`. Never detach it
   inside the command (`nohup … &`): a detached process escapes
   `workspace cancel` and keeps running after the task.
-- `workspace unmount` is refused `Busy` while a command runs.
+- `workspace unmount` is refused `Busy` while a command runs, and while a
+  process it started is left running. Stop everything in the same command.
+- **A server smoke test** starts, checks and stops the server in one `exec`:
+  `'timeout 30 node server.js & pid=$!; sleep 1; curl -fsS localhost:3000/ >/dev/null; rc=$?; kill $pid; wait; exit $rc'`.
+- **The Commit you tested** is the `commit` of `workspace mount --detail`,
+  or of `workspace status <ws> --detail` (with `branch_head`).
 - **One-shot or kept:** one mount per step is the default. Keep a mount for
   a dev server, a watcher, or a build iterated before its result is worth
   keeping; never keep one from one task to the next.
@@ -171,16 +180,16 @@ tool that compares file times may then take stale output as fresh.
 
 ## Resolve a conflict
 
-A merge refused `Conflict` changes nothing, and its `conflicts` lists the
-paths both sides changed differently. For each path: make your Branch hold
-the other side's version, merge, then put your change back.
+A `branch merge` refused `Conflict` changes nothing, and its `conflicts`
+lists the paths both sides changed differently. For each path: make your
+Branch hold the other side's version, merge, then put your change back.
 
 ```bash
 H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)
 layerfs branch merge --caller <caller> <project> <task> main --json      # {"error":"Conflict", "conflicts":["/src/parser.ts"], ...}
 layerfs commit diff --caller <caller> <project> <task> --path /src/parser.ts --with patch    # your change since the fork point
 layerfs file read --caller <caller> <project> main /src/parser.ts --json | jq -j .text \
-  | layerfs file write --caller <caller> <project> <task> /src/parser.ts --expected "$H" -m 'take main for the merge'
+  | layerfs file write --caller <caller> <project> <task> /src/parser.ts --unchanged-since "$H" -m 'take main for the merge'
 layerfs branch merge --caller <caller> <project> <task> main
 layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<main line>' --new-string '<combined line>' -m 'reapply <task> on main'
 ```
@@ -191,6 +200,14 @@ layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string
   with `file edit`, or several files at once with `file apply --patch -`.
 - A path that conflicts on every merge and is generated or installed belongs
   in `/.lww` ([setup](setup.md#5-the-lww-file)).
+
+**A refused `workspace commit`.** A Commit landed since your mount that
+changed a path your mount changed too (often `/package.json` and the
+lockfile, after another agent's install). Nothing was committed. "Markers"
+means the mount now holds an unfinished merge: the new Commits are in its
+files, and each path in `conflicts` holds `<<<<<<<`/`>>>>>>>` blocks. Never
+build from it or edit the markers out (rule 8): unmount it `--discard`,
+mount again (at the new head), redo the step, and commit.
 
 ## Resume a task
 

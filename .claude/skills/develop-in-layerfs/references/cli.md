@@ -29,9 +29,10 @@ layerfs help <family> <call>      # one call's arguments, options and answer
 | `--detail` | every key of the answer, and a refusal's `detail` |
 | `--with a,b` | extra sections a call lists (`store get --with stats`) |
 
-On some calls only: `--expected <commit>` (file writes, `branch merge`,
-`branch publish`, `workspace commit`: refuse `Conflict` unless the head is
-that Commit) and `--progress` (long calls: progress on stderr).
+On some calls only: `--expected <commit>` (`branch merge`, `branch publish`,
+`workspace commit`, file writes: refuse `Conflict` unless the Branch's head
+is that Commit; on a file write use `--unchanged-since` instead) and
+`--progress` (long calls: progress on stderr).
 
 | Exit | Meaning |
 | --- | --- |
@@ -50,12 +51,13 @@ is refused.
 | Call | Note |
 | --- | --- |
 | `file read <project> <branch> <path> [--line N] [--limit N] [--at <commit>]` | a window of lines; a binary file answers `binary: true` and its size |
-| `file grep <project> <branch> <regex> [path ...] [--include G] [--exclude G] [--fixed] [--ignore-case] [-C N] [--files-only] [--count]` | a regular expression unless `--fixed` |
-| `file glob <project> <branch> '<glob>' [path]`; `file list <project> <branch> <dir>` | paths, paged with `--limit`/`--cursor` |
+| `file grep <project> <branch> <regex> [path ...] [--include G] [--exclude G] [--fixed] [--ignore-case] [-C N] [--files-only] [--count]` | a regular expression unless `--fixed`; line numbers always print (there is no `-n`) |
+| `file glob <project> <branch> '<glob>' [path]`; `file list <project> <branch> <dir>` | paths, paged with `--limit`/`--cursor`; no `{a,b}` (it matches nothing): one glob per call |
 | `file stat <project> <branch> <path>` | `type`, `size`, `mode` |
 | `file edit <project> <branch> <path> --old-string S --new-string T [--replace-all] -m M` | the old text must occur exactly once; several pairs in one call |
-| `file write <project> <branch> <path> [--expected <head>] -m M <<'EOF'` | content on stdin (or `--from <file>`); replaces the whole file |
-| `file apply <project> <branch> --patch - [--expected <head>] -m M <<'EOF'` | a unified diff on stdin (or `--patch <file>`): all files or none, one Commit |
+| `file write <project> <branch> <path> [--create \| --unchanged-since <commit>] -m M <<'EOF'` | content on stdin (or `--from <file>`); replaces the whole file. `--create`: refused `Conflict` if the path exists |
+| `file apply <project> <branch> --patch - [--unchanged-since <commit>] -m M <<'EOF'` | a unified diff on stdin (or `--patch <file>`): all files or none, one Commit |
+| `file apply <project> <branch> [--unchanged-since <commit>] -m M <<'EOF'` | without `--patch`: a JSON list of changes, applied in order, such as `[{"op":"edit","path":"/a.js","old_string":"x","new_string":"y"}]`; `op` is `write` (`path`, `content`), `edit`, `rm`, `mv`/`cp` (`from`, `to`), `mkdir` or `chmod`; all or none |
 | `file rm <path> [--recursive]`, `file mkdir <path>`, `file mv <from> <to>`, `file cp <from> <to>` | after `<project> <branch>`; one Commit each |
 | `file history <project> <branch> <path>`; `file blame <project> <branch> <path>` | which Commits changed a file; who wrote each line |
 | `branch fork <project> <name> [from] [--at <commit>]` | from `from` (`main` when left out), or an older Commit |
@@ -64,11 +66,29 @@ is refused.
 | `branch merge <project> <into> <from> [--into <new>] [--expected <commit>] -m M` | merges `<from>` into `<into>`, or into a new Branch with `--into`; `main` changes only by publish |
 | `branch publish <project> <branch> [--at <commit>] --expected <main's head>` | moves `main` to that Commit; never `--force` |
 | `branch remove <project> <branch>` | only a plumbing Branch you made |
-| `commit list <project> <branch> [--limit N]` | history: message, caller, time |
-| `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history; `--detail` adds stored bytes |
-| `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths; `--with patch` for the text |
+| `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
+| `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
+| `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |
 | `project init <project> <folder> [--progress]`; `project export <project> <folder> [--branch B]` | import; export |
 | `project get <project>`; `project stats <project> [--branch B]` | state; sizes (of `main` unless `--branch`) |
+
+`--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,
+`cp`) refuses `Conflict` if a path the call changes differs at the head from
+that Commit; unrelated Commits do not matter.
+
+**A write's answer:** `commit`, the new head; `unchanged: true` when nothing
+changed (no Commit; `commit` is the head); `merged: true` when the Branch
+gained Commits during the call (for `workspace commit`, since the mount) and
+the change was merged with them; `overwritten`, the paths a `/.lww` rule
+gave the newer write in that merge (first 20, then `overwritten_count`).
+An empty `overwritten` does not mean nothing was replaced: a `file write`
+over another agent's file shows nothing there (rule 9).
+
+**A patch:** `--- a/<path>` and `+++ b/<path>` per file; a new file is
+`--- /dev/null`, a deleted one `+++ /dev/null`. `diff --git` and `index`
+lines are accepted; `diff -r …` and `Only in …` lines are refused. Context
+and removed lines must match the head exactly: take a base with
+`jq -j .text`.
 
 ## Run commands
 
@@ -111,13 +131,13 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | --- | --- |
 | A mount does not follow its Branch | `workspace commit` it or mount again after `file` writes or a merge |
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
-| `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--expected <head>`; without it another agent's newer Commit is replaced, with no warning |
+| `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--unchanged-since <commit you read at>`, or `--create` for a new file; without them another agent's newer Commit is replaced, with no warning |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file grep` takes a regular expression | `--fixed` for literal text |
 | A Bash tool call is a new shell | `--caller` on every call; an exported variable lasts one tool call |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
-| A command detached inside `exec` (`nohup … &`) escapes `workspace cancel` | run long commands in the foreground of an `exec` started in the background |
+| A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |
 | `--force` discards work: publish over `main`, commit over a moved head, mount ends the Sandbox's daemon, `sandbox remove` drops uncommitted changes | never pass it |
 | `--writeback` on a macOS host mount | refused; use it in a Sandbox |
