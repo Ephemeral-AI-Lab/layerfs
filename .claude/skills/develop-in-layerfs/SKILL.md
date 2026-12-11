@@ -5,10 +5,28 @@ description: Use when a coding agent develops a project inside LayerFS with the 
 
 # Develop a project inside LayerFS
 
-The only interface is the `layerfs` command. `layerfs help <family> <call>`
-is authoritative for the build in front of you.
+The only interface is the `layerfs` command.
 
-**Contents:** [Words](#words) · [Placeholders](#placeholders) · [Caller](#the-caller) · [Defaults](#defaults) · [Rules](#rules) · [A task in tool calls](#a-task-in-tool-calls) · [Safety](#safety) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
+**Contents:** [Your build](#your-build) · [Words](#words) · [Placeholders](#placeholders) · [Caller](#the-caller) · [Defaults](#defaults) · [Rules](#rules) · [A task in tool calls](#a-task-in-tool-calls) · [Safety](#safety) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
+
+## Your build
+
+This skill describes the LayerFS source it ships with, at the same
+repository commit. The installed `layerfs` can be another build; an older
+one lacks options the skill names.
+
+- **Check once per session:** `layerfs --version --json` answers the
+  installed build as `.commit`. When it differs from the commit of the
+  checkout your copy of the skill comes from (`git -C <checkout> rev-parse
+  HEAD`), expect differences.
+- **`layerfs help <family> <call>` wins** over this skill for the options
+  and answers of the build in front of you.
+- **An option refused as unknown** (exit 2, `unknown option`, nothing was
+  called): read `layerfs help <family> <call>`, or the accepted options the
+  refusal lists, and use the older form the build has, for example
+  `--expected <head>` where `--unchanged-since` is missing. Never retry the
+  same line, and never just drop a guard. With no older form, stop and
+  report.
 
 ## Words
 
@@ -46,9 +64,10 @@ is authoritative for the build in front of you.
 ## The caller
 
 Pass `--caller <caller>` on every call. A call without a caller is refused
-before it does anything. `LAYERFS_CALLER` works too, but a Bash tool call is
-a new shell and an export does not reach the next one. If your harness sets
-a caller, use that one.
+before it does anything; only `layerfs help` and `layerfs --version` take
+none. `LAYERFS_CALLER` works too, but a Bash tool call is a new shell and an
+export does not reach the next one. If your harness sets a caller, use that
+one.
 
 | Who | `<caller>` |
 | --- | --- |
@@ -89,9 +108,10 @@ The user decides. Propose these with their cost, and record the answers
    steps, and run the suite from a fresh mount right after each.
 4. **Every build on reused output starts with the freshness step.** After a
    merge or fork, changed files can look older than the build output, and a
-   build tool that compares file times takes stale output as fresh. Touch what changed
-   since the last build, in the source mount; never `workspace commit` that
-   mount afterwards ([work](references/work.md#freshness)).
+   build tool that compares file times takes stale output as fresh. Touch
+   what changed since the last build, in the source mount; never
+   `workspace commit` that mount afterwards
+   ([work](references/work.md#freshness)).
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after
    `main` moves.
@@ -104,11 +124,11 @@ The user decides. Propose these with their cost, and record the answers
    heredoc, a change with `file edit`, a change across files with
    `file apply --patch -` and the diff in a heredoc. Never draft a project
    file in your scratch folder or with your harness's file tools and push it
-   back: the copy is stale as soon as another agent commits. Scratch is for notes and copies
-   of logs. Run every check, a syntax check included, with `workspace exec`
-   in a Sandbox, never on this computer. Never edit inside a mount or in the
-   user's folder: a `file` call is a Commit every agent sees at once, and an
-   edit in a mount is lost with it.
+   back: the copy is stale as soon as another agent commits. Scratch is for
+   notes and copies of logs. Run every check, a syntax check included, with
+   `workspace exec` in a Sandbox, never on this computer. Never edit inside
+   a mount or in the user's folder: a `file` call is a Commit every agent
+   sees at once, and an edit in a mount is lost with it.
 9. **Guard every write that creates or replaces a file.** `file write` over
    an existing file and `file apply` replace what is there without a
    warning, even work committed a second before.
@@ -116,15 +136,26 @@ The user decides. Propose these with their cost, and record the answers
      already exists.
    - Replace or patch a file with `--unchanged-since <commit>`, the Commit
      you read it at (`file read --json` answers it as `commit`): refused
-     `Conflict` if the file changed since. Not `--expected <head>`: on a busy
-     Branch it refuses for every unrelated Commit.
+     `Conflict` if the file changed since. `--expected <head>` only on a
+     build without `--unchanged-since` ([your build](#your-build)): on a
+     busy Branch it refuses for every unrelated Commit.
    - On `Conflict`, read the file again and redo the change.
    - `file edit` needs no guard: its old text must still be there.
+10. **Check that every write landed before the next step.** A refused write
+    changes nothing, and inside a chain its refusal is one line of output
+    that scrolls past: a worker once went on as if a refused write had
+    landed. Run each `layerfs` write (`file`, `branch`, `workspace commit`)
+    as its own command, or end it with `|| exit` or read `$?` right after
+    it; never chain writes with `;`. Then read its answer
+    ([cli](references/cli.md#files-and-history)): `commit` is the new head,
+    `unchanged: true` means nothing changed, exit 3 means unknown
+    ([safety](#safety)).
 
 ## A task in tool calls
 
-One Bash tool call can hold several `layerfs` calls. Each block below is one
-tool call.
+One Bash tool call can hold several `layerfs` calls; each write in it ends
+with `|| exit`, so a refusal stops the call (rule 10). Each block below is
+one tool call.
 
 ```bash
 # 1. once per task: fork
@@ -135,8 +166,8 @@ layerfs branch fork --caller <caller> <project> <task> main
 # 2. read, then edit or create; each change is a Commit
 layerfs file grep --caller <caller> <project> <task> 'parseHeader' /src --include '*.ts'
 layerfs file read --caller <caller> <project> <task> /src/parser.ts --line 40 --limit 60
-layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<old>' --new-string '<new>' -m 'parser: <why>'
-layerfs file write --caller <caller> <project> <task> /src/lexer.ts --create -m 'lexer: <why>' <<'EOF'
+layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<old>' --new-string '<new>' -m 'parser: <why>' || exit
+layerfs file write --caller <caller> <project> <task> /src/lexer.ts --create -m 'lexer: <why>' <<'EOF' || exit
 <the new file's content>
 EOF
 ```
@@ -158,8 +189,10 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 
 - **Never remove a Store, its database or its volume.**
 - **Never unmount another agent's Workspace or remove a Sandbox you did not
-  make.** Exception: a Sandbox whose `sandbox doctor` says it has no record
-  is recreated by whoever finds it ([diagnose](references/diagnose.md#common-failures)).
+  make.** Exceptions: a Sandbox whose `sandbox doctor` says it has no record
+  is recreated by whoever finds it ([diagnose](references/diagnose.md#common-failures));
+  a lead unmounts the Workspaces of a subagent it has stopped
+  ([several agents](examples/multi-agent.md#watch-the-pieces)).
 - **Never pass `--force`** to `branch publish`, `workspace commit`,
   `sandbox remove`, or to `workspace mount` in a shared Sandbox: each one
   discards someone's work.

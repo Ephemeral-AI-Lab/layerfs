@@ -74,9 +74,9 @@ import: each step needs the one before.
    the record in the project's agent guide ([below](#6-the-record)).
 
    ```bash
-   layerfs branch fork --caller <caller> <project> setup main
-   printf '%%include .gitignore\n' | layerfs file write --caller <caller> <project> setup /.lww -m 'setup: merge rules'
-   layerfs file edit --caller <caller> <project> setup /AGENTS.md --old-string '<last line>' --new-string '<last line><LayerFS section>' -m 'setup: LayerFS record'
+   layerfs branch fork --caller <caller> <project> setup main || exit
+   printf '%%include .gitignore\n' | layerfs file write --caller <caller> <project> setup /.lww --create -m 'setup: merge rules' || exit
+   layerfs file edit --caller <caller> <project> setup /AGENTS.md --old-string '<last line>' --new-string '<last line><LayerFS section>' -m 'setup: LayerFS record' || exit
    ```
 
 8. **First build, on `setup`.** Mount `setup` in the Sandbox, install
