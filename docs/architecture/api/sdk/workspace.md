@@ -685,8 +685,8 @@ Node    await layerfs.workspace.changes(workspace, { path, limit, cursor })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `path` option | text | list only changes under this folder of the Workspace; it filters within each page |
-| `limit` option | whole number | the most overlay rows one page reads, 1 to 1000 (default 100) |
+| `path` option | text | list only changes under this folder of the Workspace; it filters within each page and reads on past empty ones |
+| `limit` option | whole number | the most overlay rows one page reads, 1 to 1000 (default 100); fewer when the page would pass one control record |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the Workspace and `--path` |
 
 | Answer | Keys |
@@ -706,8 +706,18 @@ The daemon
 ([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs))
 reads at most `limit` overlay rows from the position: changed name bindings
 first, then changed inodes, in the overlay's index order rather than path
-order. So a page can hold fewer entries than rows, or none under `--path`,
-while `next_cursor` still leads on; read until it is null. A page that
+order. So a page can hold fewer entries than rows while `next_cursor`
+still leads on; read until it is null. Under `--path`, a page that holds
+nothing reads on from its `next`, up to 16 pages in one call, so an empty
+page with a cursor comes only from a long run of changes outside the path
+(the CLI then prints `(none on this page)`). An answer is never larger than
+one control record (`u16::MAX - 16` bytes): a page whose entries would pass
+it is read again from the same position with half the rows, so `--limit` is
+a ceiling and long paths give shorter pages; when even one row's entries do
+not fit, the call is refused `InvalidInput` (raised `TooLarge`: list a
+narrower `--path`); `workspace status`'s bounded read keeps the first
+entries that fit and says `partial`
+([`list_changed.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changed.rs)). A page that
 holds only some bindings streams the rest of them (at most 262,144),
 keeping only which inode each binds, so a name whose folder was made or
 renamed on another page still has its path, and a changed inode a binding
@@ -744,7 +754,7 @@ Source: [`workspace.doctor`](../../../../api/crates/layerfs-api/src/families/wor
 | `NotFound` | no such Sandbox (or its daemon ended itself when idle); the handle is not mounted (raised `NoSuchSandbox`, `NotMounted`) | same |
 | `Busy`, `Unresolved` | a `sandbox create` or `remove` holds the Sandbox (not for `status`); no daemon connection lent in time | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) |
 | `Unavailable` | the machine's worker is not recorded or does not answer; a saved daemon that is not ready (raised `StaleSandbox`) | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), `daemon/pool.rs` |
-| `InvalidInput` | a request over one control record (raised `TooLarge`) | [`daemon/call.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/call.rs) |
+| `InvalidInput` | a request over one control record (raised `TooLarge`); a `changes` page whose one overlay row's entries do not fit one record (raised `TooLarge`, after the request was answered) | [`daemon/call.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/call.rs) |
 | daemon codes | a daemon control refusal keeps its own code with `detail.phase`, folded to its public code | `daemon/values.rs` |
 | `Failed` | a daemon exchange failed, in words. When the request was sent and no answer settled it, the message ends "the request was sent; its outcome is not known" and the refusal carries `attempted: true` (beside `error`, and in the long form's `detail`): read the Workspace's state before acting again | [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) `failure`, [`daemon/failure.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/failure.rs) |
 | `Unknown` | the worker's answer was lost after the request was sent | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
