@@ -103,7 +103,8 @@ fn a_file_written_away_and_back_through_the_store_is_no_content_change() {
     let changed = item(&fixture, &start, &away).expect("the edit is listed");
     assert!(changed.get_bool("content"), "{changed:?}");
     if let Some(listed) = item(&fixture, &start, &back) {
-        assert_eq!(listed.get_text("change"), Some("modified"), "{listed:?}");
+        // the same bytes and mode in the same inode: only the write's time
+        assert_eq!(listed.get_text("change"), Some("mtime"), "{listed:?}");
         assert!(!listed.get_bool("content"), "{listed:?}");
     }
 

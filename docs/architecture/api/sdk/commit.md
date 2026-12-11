@@ -162,12 +162,18 @@ is a Branch's fork point, a Commit's parent, the base of a Branch's first
 Commit, and for `main`'s first publication the empty tree (every path
 `added`); `main`, which has no fork, is compared as its head Commit is.
 `--path P` keeps only `P` and what is under it. A row's short form is
-`{ path, change }` (`added`, `removed`, `modified`); its long form adds
+`{ path, change }` (`added`, `removed`, `modified`, or `mtime` when the
+same inode keeps its kind, content and mode and only its modification time
+differs); its long form adds
 `type`, `content`, `metadata` and `identity` (which of them differ), and
 `metadata_fields`, the saved metadata that differs: `mode`, `mtime` or both
 (empty when `metadata` is false). A file whose bytes were changed and then
-restored keeps the time of the edit, so it reads `content: false`,
-`metadata: true`, `metadata_fields: ["mtime"]` (layerfs-project#280). A
+restored keeps the time of the edit, so it reads `change: "mtime"`,
+`content: false`, `metadata: true`, `metadata_fields: ["mtime"]`
+(layerfs-project#280). So does a time-only change a Commit saved
+(layerfs-project#387), and each file two merges of the same sides stamped
+with their own times ([Branch merge
+timestamps](../../core/compare-and-merge/merge.md#branch-merge-timestamps)). A
 folder whose only change is in its children is not listed.
 
 `--with patch` adds each changed text file's lines as `hunks` (rows

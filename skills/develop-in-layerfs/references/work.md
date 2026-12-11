@@ -133,7 +133,10 @@ exit $rc
 ## Freshness
 
 After a merge, every file the merge changed carries the merge time. A build
-tool that compares file times may then take stale output as fresh.
+tool that compares file times may then take stale output as fresh. The
+merge time is the merge's own clock, so two merges of the same sides give
+the same files with different times: `commit diff` between them lists
+those paths as `mtime`, not `modified`. A saved `touch` reads `mtime` too.
 
 1. The record says what the build tool compares: content hashes or file
    times.

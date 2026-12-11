@@ -205,7 +205,14 @@ changes. If `branch` already holds `from`, merging in place answers `unchanged`.
 A divergent merge or an advance that brings in file contents writes one
 merge Commit, with `branch`'s head as `parent` when it is a Commit and
 `from`'s head as `second_parent`. In a merge Commit, new and content-changed
-files take the merge time, and unchanged files keep the destination's time. `--into NEW`
+files take the merge time, and unchanged files keep the destination's time.
+The merge time is the merge's own wall clock (later when a changed file
+already holds a later time), so a source the merge changed looks newer than
+output built before it. Two merges of the same sides therefore give the
+same files but not the same `root`: they differ in those files' times
+alone, and `commit diff` between the two results lists each such path as
+`mtime` (no content, mode, kind or inode change), never as `modified`
+(Quarry v3). `--into NEW`
 writes the result to a new Branch and changes neither side. `main` takes
 changes through `publish`. Merging into it without `--into` is `InvalidInput`.
 
