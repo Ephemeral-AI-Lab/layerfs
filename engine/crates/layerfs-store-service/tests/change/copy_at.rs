@@ -55,10 +55,14 @@ fn differing(fixture: &Fixture, from: &str, path: &str) -> Vec<String> {
         panic!("no items: {diff:?}");
     };
     (items.iter())
-        .filter(|item| {
-            item.get_text("change") != Some("modified")
-                || item.get_text("type") != Some("dir")
+        .filter(|item| match item.get_text("change") {
+            // a copy is stamped with its own time: a time-only difference
+            Some("mtime") => false,
+            Some("modified") => {
+                item.get_text("type") != Some("dir")
                     && item.get("content") != Some(&SdkValue::Bool(false))
+            }
+            _ => true,
         })
         .map(|item| item.get_text("path").unwrap_or_default().to_owned())
         .collect()
