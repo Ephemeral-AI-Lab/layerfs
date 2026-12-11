@@ -41,9 +41,10 @@ every call.
    skeleton (router, schema, layout, helpers) on `<task>` before launching
    any piece: without it, pieces race to write it or draft their own.
    Split each file several pieces would edit (a facade `lib.rs`, a shared
-   enum or context struct) into one module per piece now: a conflict is
-   per file, even when the hunks are far apart, and a hot shared file
-   conflicts on nearly every merge. Note the head Commit and write each
+   enum or context struct) into one module per piece now. Edits far apart
+   in one file merge cleanly, but edits at the same place conflict: every
+   piece adding its `mod` line at the end of one list, or its variant at
+   the end of one enum, conflicts on nearly every merge. Note the head Commit and write each
    piece's instructions with it.
 2. **Piece:** fork its Branch at that Commit; edit only its files with
    `file` calls; build and test in the Sandbox under its own mount names;
