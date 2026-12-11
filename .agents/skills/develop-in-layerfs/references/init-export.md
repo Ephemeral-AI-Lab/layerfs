@@ -37,7 +37,7 @@ grew the Store by 363 MB (lab, 2026-12-03).
 
 After `project init`, `main` is the imported tree and is read-only: a write
 to it is refused and it cannot be mounted. Record the setup files — `/.lww`,
-`.gitignore` and `PROJECT.md` — in one of two ways:
+`.gitignore` and the agent guide's LayerFS section — in one of two ways:
 
 1. **In the clean source folder, before `project init`** (the simplest):
    write them there, then import.
@@ -91,7 +91,7 @@ Commit records.
 | What it costs | a large Commit when the lockfile changes; a Store grown by the install | an install in every mount; a cache kept on the Sandbox's own disk |
 | After a merge that changed the lockfile | reinstall before the next build | reinstall, as every mount does |
 
-Whichever is chosen goes in `PROJECT.md`; a change of mind is a reviewed
+Whichever is chosen goes in the agent guide; a change of mind is a reviewed
 Commit that changes the layout, not a background habit.
 
 ## Keep `main` mirroring upstream

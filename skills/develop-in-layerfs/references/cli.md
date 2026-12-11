@@ -39,8 +39,8 @@ is refused `InvalidInput` before it has any effect.
 | a person | `user_<login>` |
 | an unattended job | its own job name |
 
-If your harness already sets a caller, keep it. The parent puts a piece's
-name in its brief. The caller is recorded with every Commit (`commit list`,
+If your harness already sets a caller, keep it. The parent gives a piece its
+name in the piece's instructions. The caller is recorded with every Commit (`commit list`,
 `commit get`) and in the call log (`home log --by <caller>`); it is never
 checked and grants nothing.
 

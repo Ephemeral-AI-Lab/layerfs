@@ -44,8 +44,10 @@ it grants nothing.
 
 ## Defaults: the user decides
 
-Propose the default with its cost, ask, and record the answer in
-`PROJECT.md`. A default is never a decision the agent makes alone.
+Propose the default with its cost, ask, and record the answer in a
+"LayerFS" section of the project's agent guide (`AGENTS.md`, `CLAUDE.md` or
+its equivalent), where the next agent reads it. A default is never a
+decision the agent makes alone.
 
 | Choice | Default | Other option |
 | --- | --- | --- |
@@ -177,7 +179,7 @@ Exit 125 is a refusal (reason on stderr), 130 a call stopped by a signal,
 
 | File | Read it when |
 | --- | --- |
-| [setup](references/setup.md) | first time on a project: machine, Store, Sandbox and its environment, build profile, budgets, `PROJECT.md` |
+| [setup](references/setup.md) | first time on a project: machine, Store, Sandbox and its environment, build profile, budgets, the record |
 | [cli](references/cli.md) | every call and option, output and exit codes, the sharp edges |
 | [work](references/work.md) | a task step by step: read, edit, run, build, freshness, test, newer `main`, costs |
 | [init and export](references/init-export.md) | importing, `/.lww` merge rules, dependencies, syncing `main`, delivering, exporting |
@@ -186,4 +188,3 @@ Exit 125 is a refusal (reason on stderr), 130 a call stopped by a signal,
 | [Rust example](examples/rust-layerfs.md) | building is the slow part: output on a build Branch, fixed names, pruned |
 | [TypeScript example](examples/node-typescript.md) | installing is the slow part: `node_modules` committed |
 | [several agents](examples/multi-agent.md) | a task split into pieces, one Branch each |
-| [`PROJECT.md`](assets/PROJECT.md), [`BRIEF.md`](assets/BRIEF.md) | the project's record; a piece's brief |

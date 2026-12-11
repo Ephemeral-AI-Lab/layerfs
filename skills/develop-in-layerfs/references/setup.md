@@ -1,14 +1,14 @@
 # Setup: once per project
 
 > **Status:** Current general guide. LayerFS 2.0, 2026-12-11. Suggestions,
-> not rules: the user decides, and the answers go into
-> [`assets/PROJECT.md`](../assets/PROJECT.md). Numbers are one lab's
+> not rules: the user decides, and the answers go into a "LayerFS" section
+> of the project's agent guide ([the record](#7-the-record)). Numbers are one lab's
 > observations, cited with their date.
 
 Setup is a checklist, not a script. Run it the first time you touch a
 project, and again only when a choice changes.
 
-**Contents:** [Decide](#1-decide-with-the-user) · [Machines](#2-machines) · [Build profile](#3-the-build-profile) · [The setup, in order](#4-the-setup-in-order) · [The Sandbox's environment](#5-the-sandboxs-environment) · [Budgets](#6-budgets)
+**Contents:** [Decide](#1-decide-with-the-user) · [Machines](#2-machines) · [Build profile](#3-the-build-profile) · [The setup, in order](#4-the-setup-in-order) · [The Sandbox's environment](#5-the-sandboxs-environment) · [Budgets](#6-budgets) · [The record](#7-the-record)
 
 ## 1. Decide, with the user
 
@@ -85,10 +85,11 @@ generated output in a Commit of its own.
      every machine that builds; then a `<project>-target` project in it
      (import a folder holding a short README) and a build Branch forked
      from its `main`.
-4. **The project.** Put `/.lww`, `.gitignore` and `PROJECT.md` in the clean
-   folder, then [import it](init-export.md#import-project-init) once; `main`
-   is read-only from then on. An existing project with no `PROJECT.md` gets
-   one on a `setup` Branch.
+4. **The project.** Put `/.lww`, `.gitignore` and the agent guide's LayerFS
+   section in the clean folder, then
+   [import it](init-export.md#import-project-init) once; `main` is
+   read-only from then on. An imported project gets the section on a
+   `setup` Branch.
 5. **The Sandbox.** `layerfs sandbox create <name> --machine <m> [--image I]`
    (about 0.2 s once the image is unpacked; #887, 2026-12-02). Share one
    between agents; `--workspaces K` sets how many Workspaces each daemon
@@ -96,8 +97,7 @@ generated output in a Commit of its own.
 6. **The first build.** On the `setup` Branch: mount, build cold, write down
    what it took. Commit output only when the profile keeps it.
 7. **The budgets** (below).
-8. **The record.** Fill in `PROJECT.md` on the `setup` Branch; a project with
-   several agents also gets a [`BRIEF.md`](../assets/BRIEF.md) per piece.
+8. **The record** (below).
 
 **Check:** `project get` is `ready`; `sandbox doctor <sandbox>` is `ok`;
 `home doctor` reports no errors; a mount and `workspace exec <ws> true` work.
@@ -105,7 +105,7 @@ generated output in a Commit of its own.
 ## 5. The Sandbox's environment
 
 A Sandbox runs commands in its image as an ordinary user, with a home of its
-own. Check once, record in `PROJECT.md`, and do not assume:
+own. Check once, record it, and do not assume:
 
 ```text
 layerfs workspace exec <sandbox>:<n> 'echo $PATH; command -v cargo node git sqlite3; nproc; free -g; df -h / /tmp $HOME'
@@ -134,3 +134,21 @@ layerfs workspace exec <sandbox>:<n> 'echo $PATH; command -v cargo node git sqli
 | the cold install and cold build | measured once | the profile's numbers and the user's choice |
 
 Decide how many builds run at once from free memory, not the core count.
+
+## 7. The record
+
+The answers go where the project's agents already look: a "LayerFS" section
+of its agent guide (`AGENTS.md`, `CLAUDE.md` or its equivalent; create
+`AGENTS.md` if there is none), committed with the setup. Keep it short:
+
+| Line | Example |
+| --- | --- |
+| Project and Store | `shop/web`, SQLite on `docker` |
+| Sandbox | `web` on `docker`, image `<image>`; `PATH` and `/tmp` as checked |
+| Build profile | dependencies committed / output on build Branch `<b>` of `shop/web-target`; freshness by content hash / file times |
+| Platform | Linux in the Sandbox; host mount only for git and the pull request |
+| Never committed | `dist/`, `coverage/`, `.cache/` |
+| Budgets | 12 CPUs, 12 GiB, 2 builds at once (measured 2026-12-11) |
+| Who decides | `<person>`: upgrades, removals, compaction, backups |
+
+Change an answer with a reviewed Commit, never in the background.

@@ -94,7 +94,7 @@ exit $rc
 
 ## Build
 
-| Profile (from `PROJECT.md`) | What to do |
+| Profile (from the agent guide) | What to do |
 | --- | --- |
 | committed dependencies | install in the Sandbox once and commit the result; reinstall after a merge that changed the lockfile |
 | build output kept | output on a build Branch of `<project>-target`, one writer, fixed names, pruned before each commit ([example](../examples/rust-layerfs.md)) |
@@ -128,7 +128,7 @@ built. A merge stamps the files it changed with the merge time, so a reused
 output tree can look newer than it is. A Commit keeps a change to a file's
 time alone since layerfs-project#387.
 
-1. Record in `PROJECT.md` what the tool compares: file times, content
+1. Record in the agent guide what the tool compares: file times, content
    hashes, or both.
 2. Content hashes: nothing else is needed.
 3. File times: before building on a reused output tree, touch every path
@@ -174,7 +174,7 @@ host mount, then `branch publish --expected <main's head>`.
 
 ## Several agents
 
-One writer per Branch, a brief per piece, and the lead merges:
+One writer per Branch, instructions per piece, and the lead merges:
 [several agents](../examples/multi-agent.md). Read the project's own agent
 rules (`AGENTS.md` or equivalent) first; they override this skill's
 defaults.

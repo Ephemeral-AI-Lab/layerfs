@@ -5,25 +5,35 @@
 ## When
 
 A task splits into pieces — modules, crates, services, tests — and more than
-one agent works at the same time. One writer per Branch and a brief per piece
+one agent works at the same time. One writer per Branch and clear instructions per piece
 keep the work mergeable.
 
 ## Setup
 
 | Piece | Branch | Caller | Owns |
 | --- | --- | --- | --- |
-| lead | `<task>` | `<agent>_<session>` | the briefs, the merges, the delivery |
-| piece A | `<task>-a`, forked from `<task>` | `<lead>_agent_a` | the files listed in its brief |
-| piece B | `<task>-b`, forked from `<task>` | `<lead>_agent_b` | the files listed in its brief |
+| lead | `<task>` | `<agent>_<session>` | the pieces' instructions, the merges, the delivery |
+| piece A | `<task>-a`, forked from `<task>` | `<lead>_agent_a` | the files its instructions list |
+| piece B | `<task>-b`, forked from `<task>` | `<lead>_agent_b` | the files its instructions list |
 
-A brief says: the goal, the files owned (and the files not to touch), the
-Branch, the caller name, the checks to run and the shape of the report
-([template](../assets/BRIEF.md)).
+The lead's instructions to each piece name:
+
+- the goal, and what "done" means;
+- the files it owns, and the files not to touch;
+- its Branch, forked from the task Branch at a named Commit, and its
+  `--caller` (`<lead>_agent_<piece>`);
+- the Sandbox and mount names it uses;
+- the checks to run;
+- the report: its head Commit, the checks' results, anything it changed
+  beyond the list, anything it could not do.
+
+Every piece reads `SKILL.md` first: edit with `file` calls, build with
+`workspace exec`, commit what the lead must see, end with nothing mounted.
 
 ## Steps
 
 1. **Lead:** fork `<task>` from `main`; if `main` moved, merge it in first;
-   write one brief per piece.
+   write the instructions for each piece.
 2. **Piece:** fork its Branch from `<task>`; set its caller on every call;
    edit only its files; commit each change; run its checks; report its head
    Commit.
