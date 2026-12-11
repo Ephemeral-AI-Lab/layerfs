@@ -49,14 +49,43 @@ pub(super) struct PinnedSnapshot {
     pub(super) label: String,
     pub(super) node: String,
     pub(super) root: String,
-    /// The bytes the node's record counts: regular files once per inode,
-    /// hidden ones included. The export's `total` starts from it.
-    pub(super) logical: u64,
+    /// Where the export's `total` starts: the bytes the node's record counts
+    /// (regular files once per inode, hidden ones included) for the whole
+    /// tree, a file's length for one file, a symlink's 0, and none for a
+    /// folder below the root (no record counts it; `total` follows `done`).
+    pub(super) total: Option<u64>,
     tree: TreeTable,
     /// §4.3: the pinned node's marker visibility. Hidden entries are omitted
     /// from the exported folder and from its counts.
     visibility: Visibility,
     comparison: Option<Comparison>,
+    /// The exported entry: the root, or the one `path` names.
+    start: Start,
+}
+
+/// The entry an export starts from.
+struct Start {
+    /// Its path relative to the root, without the leading `/`: empty for
+    /// the root. Hidden-path checks below it join this prefix.
+    prefix: Vec<u8>,
+    value: InodeValue,
+    /// The comparison tree's entry at the same path, when there is one.
+    prior: Option<InodeValue>,
+}
+
+impl PinnedSnapshot {
+    /// The exported entry's name when it is a file or symlink: the export
+    /// writes that one entry, named so in staging, and places it as the
+    /// destination. `None` for a folder, which becomes the destination.
+    pub(super) fn entry(&self) -> Option<&[u8]> {
+        (self.start.value.kind != InodeKind::Directory).then(|| {
+            self.start
+                .prefix
+                .rsplit(|b| *b == b'/')
+                .next()
+                .unwrap_or(&[])
+        })
+    }
 }
 
 struct Comparison {
@@ -68,12 +97,15 @@ struct Comparison {
 /// Resolves `(project, branch, at)` once into an immutable `(NodeId,
 /// ObjectId, TreeTable)` snapshot: the Branch's head, or the Commit `at`
 /// names (a full id or a prefix of 8 or more characters, resolved in one
-/// read), which must be in the Branch's history.
+/// read), which must be in the Branch's history. `path`, a checked absolute
+/// path other than `/`, picks the one folder, file or symlink exported; a
+/// missing or hidden one is refused before anything is written.
 pub(super) fn pin_snapshot(
     service: &StoreService,
     project: &str,
     branch: &str,
     at: Option<&str>,
+    path: Option<&str>,
     build: Option<(&str, (i64, u32))>,
 ) -> Result<PinnedSnapshot> {
     let stack = lookup::project(&service.store, project)?;
@@ -115,16 +147,111 @@ pub(super) fn pin_snapshot(
     } else {
         None
     };
+    let objects: &dyn AuthenticatedObjects = reader.as_ref();
+    let prefix = path
+        .map(|path| path.trim_start_matches('/').as_bytes().to_vec())
+        .unwrap_or_default();
+    let value = if prefix.is_empty() {
+        root_entry(objects, &tree, "snapshot")?
+    } else {
+        let shown = path.unwrap_or("/");
+        if let Some(frontier) = visibility.hidden_relative(&prefix) {
+            return Err(Visibility::refusal(shown, frontier));
+        }
+        entry_at(objects, &tree, &prefix)?
+            .ok_or_else(|| refused("NotFound", format!("{shown} does not exist at {label}")))?
+    };
+    let prior = match &comparison {
+        Some(comparison) if comparison.visibility.hidden_relative(&prefix).is_none() => {
+            if prefix.is_empty() {
+                Some(root_entry(objects, &comparison.tree, "comparison")?)
+            } else {
+                entry_at(objects, &comparison.tree, &prefix)?
+            }
+        }
+        _ => None,
+    };
+    let total = match value.kind {
+        _ if prefix.is_empty() => Some(logical),
+        InodeKind::Directory => None,
+        InodeKind::Symlink => Some(0),
+        InodeKind::RegularFile => {
+            let canonical = objects
+                .read_canonical(value.content_root)
+                .map_err(lookup::content)?;
+            let view =
+                FileView::from_canonical(value.content_root, canonical).map_err(lookup::content)?;
+            Some(view.logical_len())
+        }
+    };
     Ok(PinnedSnapshot {
         reader,
         label,
         node: node_text(node),
         root: hex(root.as_bytes()),
-        logical,
+        total,
         tree,
         visibility,
         comparison,
+        start: Start {
+            prefix,
+            value,
+            prior,
+        },
     })
+}
+
+/// A tree's root entry, which must be a folder.
+fn root_entry(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    what: &str,
+) -> Result<InodeValue> {
+    let value = tree
+        .value(reader, tree.root_serial())
+        .map_err(lookup::content)?
+        .ok_or_else(|| lookup::failed(format!("missing {what} root inode")))?;
+    if value.kind != InodeKind::Directory {
+        return Err(lookup::failed(format!("{what} root is not a directory")));
+    }
+    Ok(value)
+}
+
+/// The entry at `relative` (a checked path without the leading `/`), one
+/// lookup per component; `None` when a component is missing or a parent is
+/// not a folder.
+fn entry_at(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    relative: &[u8],
+) -> Result<Option<InodeValue>> {
+    let mut value = root_entry(reader, tree, "snapshot")?;
+    for component in relative.split(|b| *b == b'/') {
+        if value.kind != InodeKind::Directory {
+            return Ok(None);
+        }
+        let text = std::str::from_utf8(component)
+            .map_err(|_| refused("InvalidInput", "`path` must be valid UTF-8"))?;
+        let name = PathName::new(text).map_err(lookup::content)?;
+        let serial = lookup_many(
+            reader,
+            DirectoryRoot(value.content_root),
+            &[name],
+            &mut DirectoryReadWork::default(),
+        )
+        .map_err(lookup::content)?
+        .into_iter()
+        .next()
+        .flatten();
+        let Some(serial) = serial else {
+            return Ok(None);
+        };
+        let Some(next) = tree.value(reader, serial).map_err(lookup::content)? else {
+            return Err(lookup::failed("missing bound inode"));
+        };
+        value = next;
+    }
+    Ok(Some(value))
 }
 
 #[derive(Default)]
@@ -216,34 +343,44 @@ pub(super) fn stream_snapshot(
 ) -> Result<Counts> {
     let cached = Cached::new(&pinned.reader)?;
     let memo = Memo::new(&cached);
-    let root_serial = pinned.tree.root_serial();
-    let root_value = pinned
-        .tree
-        .value(&memo, root_serial)
-        .map_err(lookup::content)?
-        .ok_or_else(|| lookup::failed("missing root inode"))?;
-    if root_value.kind != InodeKind::Directory {
-        return Err(lookup::failed("snapshot root is not a directory"));
-    }
-    let prior = if let Some(comparison) = &pinned.comparison {
-        let value = comparison
-            .tree
-            .value(&memo, comparison.tree.root_serial())
-            .map_err(lookup::content)?
-            .ok_or_else(|| lookup::failed("missing comparison root inode"))?;
-        if value.kind != InodeKind::Directory {
-            return Err(lookup::failed("comparison root is not a directory"));
-        }
-        Some(value)
-    } else {
-        None
-    };
+    let start = &pinned.start;
     let mut part = Vec::with_capacity(PART_LIMIT.min(256 << 10));
     let mut counts = Counts::default();
+    if let Some(name) = pinned.entry() {
+        // one file or symlink: written under its own name in staging
+        let leaf = Leaf {
+            rel: name,
+            value: &start.value,
+            prior: start.prior,
+        };
+        emit_leaf(
+            pinned,
+            &cached,
+            &memo,
+            leaf,
+            &mut counts,
+            &mut part,
+            on_part,
+        )?;
+        flush_part(&mut part, on_part)?;
+        return Ok(counts);
+    }
+    // hidden-path checks see each entry's path from the root
+    let from_root = |rel: &[u8]| -> Vec<u8> {
+        if start.prefix.is_empty() {
+            return rel.to_vec();
+        }
+        let mut full = start.prefix.clone();
+        full.push(b'/');
+        full.extend_from_slice(rel);
+        full
+    };
     let mut stack = vec![DirFrame {
         rel: Vec::new(),
-        value: root_value,
-        prior,
+        value: start.value,
+        prior: start
+            .prior
+            .filter(|entry| entry.kind == InodeKind::Directory),
         after: None,
         pending: Vec::new().into_iter(),
         exhausted: false,
@@ -303,54 +440,89 @@ pub(super) fn stream_snapshot(
         rel.extend_from_slice(name.as_bytes());
         // A hidden entry is omitted; a hidden directory's subtree with it, as
         // the read surface omits it and the marker hides everything below it.
-        if pinned.visibility.hidden_relative(&rel).is_some() {
+        let full = from_root(&rel);
+        if pinned.visibility.hidden_relative(&full).is_some() {
             continue;
         }
         let prior = prior.filter(|_| {
             pinned
                 .comparison
                 .as_ref()
-                .is_some_and(|comparison| comparison.visibility.hidden_relative(&rel).is_none())
+                .is_some_and(|comparison| comparison.visibility.hidden_relative(&full).is_none())
         });
-        match value.kind {
-            InodeKind::Directory => {
-                counts.directories += 1;
-                push_record(Record::Directory { path: &rel }, &mut part, on_part)?;
-                stack.push(DirFrame {
-                    rel,
-                    value,
-                    prior: prior.filter(|entry| entry.kind == InodeKind::Directory),
-                    after: None,
-                    pending: Vec::new().into_iter(),
-                    exhausted: false,
-                });
-            }
-            InodeKind::Symlink => {
-                counts.symlinks += 1;
-                let canonical = memo
-                    .read_canonical(value.content_root)
-                    .map_err(lookup::content)?;
-                let target = SymlinkTarget::decode(&canonical).map_err(lookup::content)?;
-                push_record(
-                    Record::Link {
-                        path: &rel,
-                        target: target.as_bytes(),
-                    },
-                    &mut part,
-                    on_part,
-                )?;
-                emit_entry_meta(pinned, &memo, &rel, &value, prior, &mut part, on_part)?;
-            }
-            InodeKind::RegularFile => {
-                counts.files += 1;
-                let file_bytes = emit_file(&cached, &rel, &value, &mut part, on_part)?;
-                counts.bytes += file_bytes;
-                emit_entry_meta(pinned, &memo, &rel, &value, prior, &mut part, on_part)?;
-            }
+        if value.kind == InodeKind::Directory {
+            counts.directories += 1;
+            push_record(Record::Directory { path: &rel }, &mut part, on_part)?;
+            stack.push(DirFrame {
+                rel,
+                value,
+                prior: prior.filter(|entry| entry.kind == InodeKind::Directory),
+                after: None,
+                pending: Vec::new().into_iter(),
+                exhausted: false,
+            });
+            continue;
         }
+        let leaf = Leaf {
+            rel: &rel,
+            value: &value,
+            prior,
+        };
+        emit_leaf(
+            pinned,
+            &cached,
+            &memo,
+            leaf,
+            &mut counts,
+            &mut part,
+            on_part,
+        )?;
     }
     flush_part(&mut part, on_part)?;
     Ok(counts)
+}
+
+/// One file or symlink to write, with the comparison's entry at its path.
+struct Leaf<'a> {
+    rel: &'a [u8],
+    value: &'a InodeValue,
+    prior: Option<InodeValue>,
+}
+
+/// Writes one file or symlink and its metadata, and counts it.
+fn emit_leaf(
+    pinned: &PinnedSnapshot,
+    cached: &dyn AuthenticatedObjects,
+    memo: &dyn AuthenticatedObjects,
+    leaf: Leaf<'_>,
+    counts: &mut Counts,
+    part: &mut Vec<u8>,
+    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let Leaf { rel, value, prior } = leaf;
+    match value.kind {
+        InodeKind::Directory => return Err(lookup::failed("a folder is not a leaf")),
+        InodeKind::Symlink => {
+            counts.symlinks += 1;
+            let canonical = memo
+                .read_canonical(value.content_root)
+                .map_err(lookup::content)?;
+            let target = SymlinkTarget::decode(&canonical).map_err(lookup::content)?;
+            push_record(
+                Record::Link {
+                    path: rel,
+                    target: target.as_bytes(),
+                },
+                part,
+                on_part,
+            )?;
+        }
+        InodeKind::RegularFile => {
+            counts.files += 1;
+            counts.bytes += emit_file(cached, rel, value, part, on_part)?;
+        }
+    }
+    emit_entry_meta(pinned, memo, rel, value, prior, part, on_part)
 }
 
 fn portable(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<PortableMetadata> {

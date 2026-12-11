@@ -170,6 +170,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "project.export",
+        "path",
+        "export only this folder or file, such as /src/app; a file needs an absent destination",
+    ),
+    (
+        "project.export",
         "build_against",
         "refresh changed file times relative to this Commit or Layer",
     ),

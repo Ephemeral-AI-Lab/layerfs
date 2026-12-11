@@ -470,6 +470,11 @@ includes binary files, empty directories, `.git`, ignored files, symlinks,
 permission bits and nanosecond `mtime` where the host supports them. Host
 name/case collisions are `Conflict`, rather than silent overwrites.
 
+`--path P` exports only one folder, file or symlink of the pinned tree, with
+the same fidelity: a folder becomes the destination folder, a file or
+symlink becomes the destination itself (which must then be absent). A
+missing path is `NotFound`; a hidden one is refused like a read of it.
+
 For an existing build target, add `--build-against <id>` with the Commit
 or Layer that fed that target. Use `build_against` in Node options and MCP
 tool input. The export gives changed files fresh mtimes, keeps the

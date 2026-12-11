@@ -1,4 +1,4 @@
-//! `project.export(project, destination, { branch, at, on_progress })`:
+//! `project.export(project, destination, { branch, at, path, on_progress })`:
 //! the call, its three Store routes (`native` SQLite and PostgreSQL in
 //! this process, SQLite behind a machine's worker) and the worker's side.
 //! Its answer is the exported tree's counts (`file_count`, `size`,
@@ -7,6 +7,9 @@
 //! `finalize`, `done` the bytes written so far, `total` the pinned node's
 //! recorded logical bytes, never below `done` and exact at `finalize`). A
 //! worker sends that estimate in its `prepare` event, before any part.
+//! With `path`, only that folder, file or symlink is exported: a folder
+//! becomes the destination folder, a file or symlink the destination entry;
+//! `total` is then the file's length, or null for a folder until `finalize`.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::record::store::{StoreRecord, StoreRef};
@@ -19,6 +22,7 @@ use layerfs_history::HistoryName;
 use layerfs_home::names::ProjectRef;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
+use layerfs_home::reply::values::map_of;
 use layerfs_protocol::sdk::unhex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::MAIN;
@@ -43,6 +47,9 @@ pub struct ProjectExport {
     pub at: Option<String>,
     /// The snapshot feeding the existing build, named by Commit or Layer id.
     pub build_against: Option<String>,
+    /// The one folder, file or symlink exported instead of the whole tree:
+    /// an absolute path in the project; `/` or absent for the whole tree.
+    pub path: Option<String>,
 }
 
 /// What one export pins: its Branch and, when given, the Commit.
@@ -50,6 +57,7 @@ pub struct ProjectExport {
 struct Pin<'a> {
     branch: &'a str,
     at: Option<&'a str>,
+    path: Option<&'a str>,
     build: Option<(&'a str, (i64, u32))>,
 }
 
@@ -71,6 +79,7 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
     let destination_text = request.destination.as_str();
     let branch = request.branch.as_deref().unwrap_or(MAIN);
     validate_branch_arg(branch)?;
+    let path = export_path(request.path.as_deref())?;
     let build = if let Some(against) = request.build_against.as_deref() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -84,6 +93,7 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
     let pin = Pin {
         branch,
         at: request.at.as_deref(),
+        path: path.as_deref(),
         build,
     };
     let destination = check_destination(&home, destination_text)?;
@@ -129,6 +139,15 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
     Ok(build_result(summary))
 }
 
+/// The checked `path`; `None` for the whole tree (absent or `/`).
+fn export_path(path: Option<&str>) -> Result<Option<String>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = layerfs_store_service::filesystem::change::run::path(path)?;
+    Ok((path != "/").then_some(path))
+}
+
 /// Rejects invalid branch names and 66-char hex Commit/Layer identities before
 /// any effect.
 fn validate_branch_arg(branch: &str) -> Result<()> {
@@ -162,11 +181,12 @@ fn export_in_process(
         return Err(stopped(Some("prepare"), false, None));
     }
     crate::admin::open::service::with_service(open_args, |service| {
-        let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.build)?;
+        let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
         }
-        let mut writer = LocalWriter::start(context, owner, dest, Some(pinned.logical))?;
+        let entry = pinned.entry().map(<[u8]>::to_vec);
+        let mut writer = LocalWriter::start(context, owner, dest, pinned.total, entry)?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             if context.stopped() {
                 return Err(stopped(Some("export"), false, None));
@@ -201,13 +221,16 @@ fn export_on_worker(
         project: target.project.clone(),
         branch: Some(pin.branch.to_owned()),
         at: pin.at.map(str::to_owned),
+        path: pin.path.map(str::to_owned),
         build: pin.build.map(|(against, time)| (against.to_owned(), time)),
         store_record: Some(record.to_record().clone()),
     }
     .encode();
     let mut writer: Option<LocalWriter> = None;
-    // the worker's `prepare` event names the estimate before any part
+    // the worker's `prepare` event names the estimate, and the one entry
+    // when the path is a file or symlink, before any part
     let mut total = None;
+    let mut entry: Option<Vec<u8>> = None;
     // a local failure refuses the event: the connection closes and the
     // worker stops streaming at its next part
     let value = worker.call_until("project.export", request, &mut |event| {
@@ -223,13 +246,22 @@ fn export_on_worker(
             Some(SdkValue::Bytes(part)) => Some(part),
             _ if event.get_text("phase") == Some("prepare") => {
                 total = event.get_int("total").and_then(|n| u64::try_from(n).ok());
+                if let Some(SdkValue::Bytes(name)) = event.get("entry") {
+                    entry = Some(name.clone());
+                }
                 None
             }
             _ => return Ok(()),
         };
         let w = match writer.as_mut() {
             Some(w) => w,
-            None => writer.insert(LocalWriter::start(context, owner, dest, total)?),
+            None => writer.insert(LocalWriter::start(
+                context,
+                owner,
+                dest,
+                total,
+                entry.clone(),
+            )?),
         };
         match part {
             Some(part) => w.write_part(context, part),
@@ -245,10 +277,16 @@ fn export_on_worker(
             "worker did not apply export build timestamps",
         ));
     }
+    if pin.path.is_some() && value.get_text("path") != pin.path {
+        return Err(refused(
+            "Unsupported",
+            "worker did not apply the export path",
+        ));
+    }
     let expected = worker_counts(&value)?;
     let w = match writer {
         Some(w) => w,
-        None => LocalWriter::start(context, owner, dest, total)?,
+        None => LocalWriter::start(context, owner, dest, total, entry)?,
     };
     let counts = w.finish(context, dest, expected)?;
     Ok(SnapshotSummary {
@@ -271,6 +309,7 @@ pub fn in_worker(
     let project = request.project.as_str();
     let branch = request.branch.as_deref().unwrap_or(MAIN);
     validate_branch_arg(branch)?;
+    let path = export_path(request.path.as_deref())?;
     let _lease = lease::hold_locked(&root, store)?;
     let open = OpenArgs::in_root(&root, store, request.store_record.clone()).with_project(project);
     crate::admin::open::service::with_service(&open, |service| {
@@ -278,16 +317,22 @@ pub fn in_worker(
             .build
             .as_ref()
             .map(|(against, time)| (against.as_str(), *time));
-        let pinned = pin_snapshot(service, project, branch, request.at.as_deref(), build)?;
-        let total = i64::try_from(pinned.logical).unwrap_or(i64::MAX);
-        events(SdkValue::map([
-            ("phase", SdkValue::text("prepare")),
-            ("total", SdkValue::Int(total)),
-        ]))?;
+        let at = request.at.as_deref();
+        let pinned = pin_snapshot(service, project, branch, at, path.as_deref(), build)?;
+        let total = pinned.total.map_or(SdkValue::Null, |total| {
+            SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX))
+        });
+        let mut prepare = vec![("phase", SdkValue::text("prepare")), ("total", total)];
+        prepare.extend(
+            pinned
+                .entry()
+                .map(|name| ("entry", SdkValue::Bytes(name.to_vec()))),
+        );
+        events(map_of(prepare))?;
         let counts = stream_snapshot(&pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;
-        Ok(SdkValue::map([
+        let mut answer = vec![
             ("snapshot", SdkValue::text(&pinned.label)),
             ("node", SdkValue::text(&pinned.node)),
             ("root", SdkValue::text(&pinned.root)),
@@ -296,7 +341,9 @@ pub fn in_worker(
             ("directories", SdkValue::Int(counts.directories as i64)),
             ("symlinks", SdkValue::Int(counts.symlinks as i64)),
             ("bytes", SdkValue::Int(counts.bytes as i64)),
-        ]))
+        ];
+        answer.extend(path.as_deref().map(|path| ("path", SdkValue::text(path))));
+        Ok(map_of(answer))
     })
 }
 

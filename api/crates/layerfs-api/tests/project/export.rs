@@ -1170,6 +1170,40 @@ fn worker_sqlite_export_and_midstream_disconnect_cleanup() {
         ],
     );
     assert_same_tree(&source, &built);
+
+    // 4. `path` through the worker: one folder, then one file
+    let folder = out_parent.join("worker-src");
+    let res = ok(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/app")),
+            ("destination", t(folder.to_str().unwrap())),
+            ("path", t("/src")),
+        ],
+    );
+    assert_eq!(res.get_int("file_count"), Some(2));
+    assert_same_tree(&source.join("src"), &folder);
+    let file = out_parent.join("worker-readme.md");
+    let mut events = Vec::new();
+    let res = call_with_events(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/app")),
+            ("destination", t(file.to_str().unwrap())),
+            ("path", t("/README.md")),
+        ],
+        &mut |e| events.push(e),
+    )
+    .unwrap();
+    assert_eq!(res.get_int("file_count"), Some(1));
+    assert_same_tree(&source.join("README.md"), &file);
+    for event in &events {
+        let progress = event.get("progress").unwrap();
+        assert_eq!(progress.get_int("total"), Some(9), "{event:?}");
+    }
+
     unlock_readonly(&built);
     unlock_readonly(&source);
     unlock_readonly(&dest);
@@ -2051,6 +2085,201 @@ fn cooperative_stop_before_and_at_export_commit() {
     assert!(dest_after.join("big.bin").is_file());
 
     for d in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `path` exports one folder (it becomes the destination folder) or one file
+/// or symlink (it becomes the destination entry), with the same fidelity as
+/// the whole tree; `/` is the whole tree.
+#[test]
+fn path_exports_one_folder_file_or_symlink() {
+    let home = private_home("path-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("path-src");
+    let big = populate_sample(&source);
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let out_parent = tempdir("path-out");
+    let export = |dest: &Path, path: &str, events: &mut Vec<SdkValue>| {
+        call_with_events(
+            &home,
+            "project.export",
+            &[
+                ("project", t("shop/app")),
+                ("destination", t(dest.to_str().unwrap())),
+                ("path", t(path)),
+            ],
+            &mut |e| events.push(e),
+        )
+    };
+
+    // a folder: its entries, modes and times; `total` is null until
+    // `finalize` (no record counts a folder), which is exact
+    let folder = out_parent.join("src");
+    let mut events = Vec::new();
+    let res = export(&folder, "/src", &mut events).unwrap();
+    assert_eq!(res.get_int("file_count"), Some(2));
+    assert_eq!(res.get_int("dir_count"), Some(1));
+    assert_eq!(res.get_int("symlink_count"), Some(1));
+    assert_eq!(res.get_int("size"), Some(big.len() as i64 + 4));
+    assert_same_tree(&source.join("src"), &folder);
+    let (last, rest) = events.split_last().unwrap();
+    for event in rest {
+        let progress = event.get("progress").unwrap();
+        assert_eq!(progress.get("total"), Some(&SdkValue::Null), "{event:?}");
+    }
+    let last = last.get("progress").unwrap();
+    assert_eq!(last.get_text("phase"), Some("finalize"));
+    assert_eq!(last.get_int("total"), res.get_int("size"));
+
+    // a folder below a read-only one, into an existing empty folder
+    let sub = out_parent.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    export(&sub, "/readonly/sub", &mut Vec::new()).unwrap();
+    assert_same_tree(&source.join("readonly/sub"), &sub);
+
+    // a file: written as the destination itself, `total` exact throughout
+    let readme = out_parent.join("README.copy.md");
+    let mut events = Vec::new();
+    let res = export(&readme, "/README.md", &mut events).unwrap();
+    assert_eq!(res.get_int("file_count"), Some(1));
+    assert_eq!(res.get_int("dir_count"), Some(0));
+    assert_eq!(res.get_int("size"), Some(9));
+    assert_same_tree(&source.join("README.md"), &readme);
+    for event in &events {
+        let progress = event.get("progress").unwrap();
+        assert_eq!(progress.get_int("total"), Some(9), "{event:?}");
+    }
+    let phases: Vec<_> = events.iter().filter_map(phase_of).collect();
+    assert_eq!(phases.first().map(String::as_str), Some("prepare"));
+    assert_eq!(phases.last().map(String::as_str), Some("finalize"));
+
+    // an executable, a file under a read-only folder, a large file, an empty one
+    for (path, name) in [
+        ("/run.sh", "run.sh"),
+        ("/readonly/sub/locked.txt", "locked.txt"),
+        ("/src/big.bin", "big.bin"),
+        ("/zero.txt", "zero.txt"),
+    ] {
+        let dest = out_parent.join(format!("one-{name}"));
+        export(&dest, path, &mut Vec::new()).unwrap();
+        assert_same_tree(&source.join(&path[1..]), &dest);
+    }
+
+    // a symlink: its target, never followed
+    let link = out_parent.join("link");
+    let res = export(&link, "/link_to_bin", &mut Vec::new()).unwrap();
+    assert_eq!(res.get_int("symlink_count"), Some(1));
+    assert_eq!(res.get_int("size"), Some(0));
+    assert_same_tree(&source.join("link_to_bin"), &link);
+
+    // `/` is the whole tree
+    let whole = out_parent.join("whole");
+    let res = export(&whole, "/", &mut Vec::new()).unwrap();
+    assert_eq!(res.get_int("file_count"), Some(9));
+    assert_same_tree(&source, &whole);
+
+    // nothing but the destinations: no staging folder is left
+    let mut left: Vec<_> = std::fs::read_dir(&out_parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert!(
+        left.iter()
+            .all(|name| !name.starts_with(".layerfs-export-")),
+        "{left:?}"
+    );
+
+    unlock_readonly(&source);
+    unlock_readonly(&whole);
+    let _ = std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755));
+    for d in [home, source, out_parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A bad, missing or hidden `path`, and a file exported onto an existing
+/// folder, are refused before anything is written.
+#[test]
+fn path_refusals_write_nothing() {
+    let home = private_home("pathno-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("pathno-src");
+    std::fs::write(source.join("a.txt"), "a\n").unwrap();
+    std::fs::create_dir(source.join("dir")).unwrap();
+    std::fs::write(source.join("dir/c.txt"), "c\n").unwrap();
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    layerfs_store::admin::open::service::with_service(
+        &layerfs_store::admin::open::args::OpenArgs {
+            home: Some(home.clone()),
+            store: Some("shop".to_owned()),
+            store_path: Some(paths::store_file(&home, "shop").display().to_string()),
+            ..Default::default()
+        },
+        |service| {
+            let call = layerfs_protocol::sdk::SdkCall {
+                method: "project.hide_path".to_owned(),
+                args: SdkValue::map([("project", t("app")), ("path", t("/dir"))]),
+            };
+            layerfs_store_service::methods::call(service, &call)
+        },
+    )
+    .unwrap();
+    let out_parent = tempdir("pathno-out");
+    let dest = out_parent.join("out");
+    let refuse = |dest: &Path, path: &str| {
+        call(
+            &home,
+            "project.export",
+            &[
+                ("project", t("shop/app")),
+                ("destination", t(dest.to_str().unwrap())),
+                ("path", t(path)),
+            ],
+        )
+        .unwrap_err()
+    };
+    for path in ["dir", "/dir/", "/a.txt/../dir", "//a.txt", ""] {
+        let (code, message) = refuse(&dest, path);
+        assert_eq!(code, "InvalidInput", "{path}: {message}");
+    }
+    for path in ["/missing", "/a.txt/inside"] {
+        let (code, message) = refuse(&dest, path);
+        assert_eq!(code, "NotFound", "{path}: {message}");
+    }
+    // a hidden folder and what is under it are not part of the tree
+    for path in ["/dir", "/dir/c.txt"] {
+        let (code, message) = refuse(&dest, path);
+        assert_eq!(code, "NotFound", "{path}: {message}");
+        assert!(message.contains("removed"), "{path}: {message}");
+        assert!(!dest.exists(), "{path}");
+    }
+    assert_eq!(std::fs::read_dir(&out_parent).unwrap().count(), 0);
+
+    // a file needs an absent destination: an empty folder stays untouched
+    let folder = out_parent.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let (code, message) = refuse(&folder, "/a.txt");
+    assert_eq!(code, "Exists", "{message}");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&out_parent).unwrap().count(), 1);
+
+    for d in [home, source, out_parent] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -12,7 +12,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::destination::{StagingGuard, StagingOwner};
+use super::destination::{check_entry_destination, StagingGuard, StagingOwner};
 use super::walk::Counts;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -30,9 +30,13 @@ pub(super) struct LocalWriter {
     directories: u64,
     symlinks: u64,
     bytes: u64,
-    /// The estimate `total` starts from; `None` from a worker that sent
-    /// none, whose events then carry a null `total` until `finalize`.
+    /// The estimate `total` starts from; `None` for a folder below the root,
+    /// or from a worker that sent none, whose events then carry a null
+    /// `total` until `finalize`.
     total: Option<u64>,
+    /// The one file or symlink exported, by its name in staging; `None`
+    /// when the staging folder itself becomes the destination.
+    entry: Option<Vec<u8>>,
     last_emit: Instant,
     emitted_final_counts: bool,
 }
@@ -43,7 +47,11 @@ impl LocalWriter {
         owner: StagingOwner<'_>,
         dest: &Path,
         total: Option<u64>,
+        entry: Option<Vec<u8>>,
     ) -> Result<Self> {
+        if entry.is_some() {
+            check_entry_destination(dest)?;
+        }
         let guard = StagingGuard::create(owner, dest)?;
         let mut writer = Self {
             guard,
@@ -52,6 +60,7 @@ impl LocalWriter {
             symlinks: 0,
             bytes: 0,
             total,
+            entry,
             last_emit: Instant::now(),
             emitted_final_counts: false,
         };
@@ -154,7 +163,10 @@ impl LocalWriter {
         // the last event's total is exact: the bytes written
         self.total = Some(self.bytes);
         let finalize = self.phase_event("finalize", SdkValue::Int(self.bytes as i64));
-        self.guard.publish(dest)?;
+        match self.entry.take() {
+            Some(name) => self.guard.publish_entry(&name, dest)?,
+            None => self.guard.publish(dest)?,
+        }
         context.progress(finalize);
         Ok(expected)
     }

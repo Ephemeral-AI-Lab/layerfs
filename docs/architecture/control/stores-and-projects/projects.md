@@ -122,9 +122,10 @@ root
 
 ## Export (`export/`)
 
-`project.export(project, destination, {branch, at, build_against})` writes a project's
-committed Branch snapshot (default `main`) to a local folder on the
-caller's host, on all three routes: host-machine SQLite and PostgreSQL in this
+`project.export(project, destination, {branch, at, path, build_against})` writes a project's
+committed Branch snapshot (default `main`), or with `path` one folder, file
+or symlink of it, to a local folder (or, for a file or symlink, a local
+entry) on the caller's host, on all three routes: host-machine SQLite and PostgreSQL in this
 process, SQLite behind a worker
 ([`export/run.rs`](../../../../control/crates/layerfs-store/src/data/project/export/run.rs)).
 

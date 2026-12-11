@@ -94,6 +94,8 @@ pub struct ExportFrame {
     /// The Commit of the Branch's history exported instead of its head: a
     /// full id or a prefix of 8 or more characters.
     pub at: Option<String>,
+    /// The one folder, file or symlink exported instead of the whole tree.
+    pub path: Option<String>,
     /// Build export: comparison node reference and caller's Unix time.
     pub build: Option<(String, (i64, u32))>,
     /// The Store's record.
@@ -254,6 +256,7 @@ impl ExportFrame {
                 .map(|b| ("branch", SdkValue::text(b))),
         );
         fields.extend(self.at.as_deref().map(|at| ("at", SdkValue::text(at))));
+        fields.extend(self.path.as_deref().map(|p| ("path", SdkValue::text(p))));
         if let Some((against, (seconds, nanos))) = &self.build {
             fields.push(("build_against", SdkValue::text(against)));
             fields.push(("build_seconds", SdkValue::Int(*seconds)));
@@ -273,6 +276,7 @@ impl ExportFrame {
             project,
             branch: frame.get_text("branch").map(str::to_owned),
             at: frame.get_text("at").map(str::to_owned),
+            path: frame.get_text("path").map(str::to_owned),
             build: match frame.get("build_against") {
                 None => None,
                 Some(_) => {

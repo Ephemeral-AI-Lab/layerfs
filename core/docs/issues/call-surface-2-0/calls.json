@@ -857,7 +857,7 @@
       "project.export"
      ],
      "help": "export a Branch's committed tree to a folder on this computer",
-     "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C]",
+     "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--path P] [--build-against C]",
      "positionals": [
       {
        "name": "project",
@@ -879,6 +879,12 @@
        "name": "at",
        "kind": "Name",
        "help": "export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters"
+      },
+      {
+       "name": "path",
+       "kind": "Text",
+       "help": "export only this folder, file or symlink: an absolute path in the project; a folder becomes the destination folder, a file or symlink the destination itself (absent)",
+       "redact": true
       },
       {
        "name": "build_against",
