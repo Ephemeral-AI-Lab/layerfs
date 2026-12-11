@@ -167,3 +167,48 @@ fn an_empty_list_and_a_missing_patch_say_why() {
         "{alone}"
     );
 }
+
+/// A message `commit list` cuts short (Quarry v4, 2026-12-12) ends in `…`
+/// under the table; `message_truncated` is no column of its own.
+#[test]
+fn a_cut_message_ends_in_an_ellipsis_and_takes_no_column() {
+    let source = tempdir("history-cut-src");
+    let home = tempdir("history-cut-home");
+    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    let long = format!("long {}", "x".repeat(300));
+    let words = ["file", "write", "s/p", "dev", "/a.txt", "-m", long.as_str()];
+    ok(run_with_stdin(&mut bare_layerfs(&home, &words), b"a\n"));
+    write(&home, "dev", "/b.txt", b"b\n");
+    let listed = ok(call(&home, &["commit", "list", "s/p", "dev"]));
+    assert!(!listed.contains("TRUNCATED"), "{listed}");
+    let cut = listed
+        .lines()
+        .find(|l| l.contains("long xxx"))
+        .expect("the long message");
+    assert!(cut.ends_with(" …"), "{cut}");
+    let short = listed
+        .lines()
+        .filter(|l| l.contains(':') && !l.contains("long xxx"));
+    assert!(short.clone().count() > 0, "{listed}");
+    assert!(short.clone().all(|l| !l.ends_with('…')), "{listed}");
+    let rows = json::parse(&ok(call(
+        &home,
+        &["commit", "list", "s/p", "dev", "--json"],
+    )))
+    .unwrap();
+    let Some(layerfs_protocol::sdk::SdkValue::List(items)) = rows.get("items") else {
+        panic!("{rows:?}");
+    };
+    let flag = items[1].get("message_truncated");
+    assert_eq!(
+        flag,
+        Some(&layerfs_protocol::sdk::SdkValue::Bool(true)),
+        "{rows:?}"
+    );
+}

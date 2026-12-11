@@ -680,7 +680,8 @@ fn state(row: &SdkValue) -> String {
 /// state keeps its STATE column when every row left `state: ready` out, in
 /// the place its long form gives it; the STATE cell carries the row's
 /// reason and what blocks it ([`state`]). A row's fix and message are
-/// lines under the table, named by the row's first cell. A `*_not_listed`
+/// lines under the table, named by the row's first cell; a message cut
+/// short (`message_truncated`) ends in `…` and takes no column. A `*_not_listed`
 /// flag is no column: a note under the table names the rows it is set on.
 fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
     let mut columns: Vec<&str> = Vec::new();
@@ -694,6 +695,7 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
                     }
                 } else if scalar(value)
                     && !BESIDE.contains(&key.as_str())
+                    && key != "message_truncated"
                     && !columns.contains(&key.as_str())
                 {
                     columns.push(key);
@@ -758,12 +760,16 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
     let beside: Vec<(String, String)> = (rows.iter().zip(&cells))
         .flat_map(|(row, cells)| {
             BESIDE.iter().filter_map(move |key| {
-                let said = row.get_text(key)?;
+                let mut said = row.get_text(key)?.to_owned();
+                if *key == "message" && row.get("message_truncated") == Some(&SdkValue::Bool(true))
+                {
+                    said.push_str(" …");
+                }
                 let named = match *key {
                     "fix" => format!("fix {}:", cells[0]),
                     _ => format!("{}:", cells[0]),
                 };
-                Some((named, said.to_owned()))
+                Some((named, said))
             })
         })
         .collect();
