@@ -145,8 +145,9 @@ exit $rc
 | build output kept | build into a build Branch with fixed mount names ([Rust example](../examples/rust-layerfs.md)) |
 
 - **Fixed names keep a build warm.** A compiler's records include absolute
-  paths. A Workspace's path follows its name: the same name in the same
-  Sandbox lands on the same path; a new name rebuilds everything. Name the
+  paths. A Workspace's path follows its name alone,
+  `/layerfs/workspaces/<name>` in every Sandbox: the same name lands on the
+  same path in any Sandbox; a new name rebuilds everything. Name the
   mounts after the build Branch (`<build>-src`, `<build>-target`), never
   after a task or a session.
 - **`--writeback` on build output only.** It caches writes in the kernel and
@@ -166,7 +167,10 @@ exit $rc
 After a merge or fork, files that differ from the last build can look older
 than its output (a merge gives them the merge time). A build tool that
 compares file times then takes stale output as fresh: a gate once ran 64 of
-2031 tests and reported a pass. The merge time is the merge's own clock, so
+2031 tests and reported a pass. Any output you did not build yourself is
+reused output: one shared by several Branches, or forked from another
+Branch's build Branch. Built after your merge, it is newer than every file
+you changed: a release build once finished in 0 s and compiled nothing. The merge time is the merge's own clock, so
 two merges of the same sides differ only in those times: `commit diff`
 between them lists the paths as `mtime`, not `modified`; a saved `touch`
 reads `mtime` too. A `touch` stays on its Branch: publish and merge give a
