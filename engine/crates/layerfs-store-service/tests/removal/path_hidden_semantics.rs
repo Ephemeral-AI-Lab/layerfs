@@ -66,9 +66,9 @@ fn paged_glob(fixture: &Fixture, pattern: &str, page: i64, page_size: i64) -> Sd
 fn matched(value: &SdkValue) -> Vec<&str> {
     items(value)
         .iter()
-        .map(|item| match item {
-            SdkValue::Text(text) => text.as_str(),
-            other => panic!("glob item is not a path: {other:?}"),
+        .map(|item| match item.get_text("path") {
+            Some(path) => path,
+            None => panic!("glob item has no path: {item:?}"),
         })
         .collect()
 }

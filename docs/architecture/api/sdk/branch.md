@@ -270,6 +270,13 @@ is its own immutable tree. `source_commit` still identifies the original
 Branch Commit, including when that Commit came from a Git checkout in a
 Workspace. Historical pins read the metadata recorded by their own roots
 ([`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs)).
+A Layer records no message or caller of its own: `commit list <project>
+main` and `commit get` answer the published Commit's `message`
+([`history/listing.rs`](../../../../engine/crates/layerfs-store-service/src/history/listing.rs)),
+so give the message to the Commit published (`file write -m`, `workspace
+commit -m`, `branch merge -m`). A Commit's message is part of its identity
+and a Commit whose tree equals its parent's is `unchanged`, so a head's
+message is not changed after the fact; there is no `publish -m`.
 
 Without `--force` the publish is refused `Conflict` when `main` gained a
 publication since the Branch forked, so no work on `main` is dropped: merge

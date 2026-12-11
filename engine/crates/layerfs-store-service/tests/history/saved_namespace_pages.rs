@@ -147,15 +147,19 @@ fn nested_glob_cache_keys_isolate_patterns_page_sizes_and_pinned_moving_heads() 
     assert_eq!(warm.get("items"), cold.get("items"));
     assert_eq!(warm.get("hasMore"), cold.get("hasMore"));
     assert_eq!(warm.get("at"), cold.get("at"));
-    assert!(items(&first).iter().chain(items(&warm)).all(
-        |v| matches!(v,SdkValue::Text(p) if p.starts_with("/allowed/src/") && !p.contains("src2"))
-    ));
+    assert!(items(&first).iter().chain(items(&warm)).all(|v| {
+        matches!(v.get_text("path"), Some(p) if p.starts_with("/allowed/src/") && !p.contains("src2"))
+    }));
     let grouped = query(primary, 1, 2, Some(&at));
     assert_eq!(items(&grouped).len(), 2);
     assert_eq!(items(&grouped)[0], items(&first)[0]);
     assert_eq!(items(&grouped)[1], items(&warm)[0]);
     let alternate = query("/allowed/src/nested/*.ts", 1, 1, Some(&at));
-    assert_eq!(items(&alternate), &[text("/allowed/src/nested/f.ts")]);
+    let paths: Vec<_> = items(&alternate)
+        .iter()
+        .map(|v| v.get_text("path"))
+        .collect();
+    assert_eq!(paths, [Some("/allowed/src/nested/f.ts")]);
     let old_all = query(primary, 1, 50, Some(&at));
     f.apply(
         "work",

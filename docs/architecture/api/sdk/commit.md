@@ -81,7 +81,9 @@ fork lists no Commit while `branch get` names that node as its head; the
 text output then says `(none: no Commits since the Branch was forked at
 <forked_from>, its head; `commit list <project> main` lists the history
 before it)`. On `main` the rows are its publications, each with the
-`source_branch` it came from. A message is cut at 128 characters in a list
+`source_branch` it came from and the `message` of the Commit it published
+(a publication records no message or caller of its own; `branch publish
+--at` publishes an older Commit, whose message it then shows). A message is cut at 128 characters in a list
 (`message_truncated`); `commit get` answers it whole. `via` is how the
 Commit was made: `workspace`, `file` or `merge`, and on `main` `publish` or
 `init`. The long row always carries the byte counts the Commit's Save added
@@ -115,15 +117,15 @@ Node    await layerfs.commit.get(project, commit, { branch })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `branch`, `parent`, `message`, `caller` |
+| short | each when set: `branch`, `parent`, `message`, `caller`, `root` (in the short form since call surface 31) |
 | long | `branch, parent, message, caller, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | writes one call-log line; MCP `admin` |
 
 Reads one Commit of the project in one Store call, without naming its
 Branch; `branch` in the answer is the Branch the Commit was made on.
 `--branch B` refuses `NotFound` unless the Commit is in `B`'s history. On
-`main` a publication's id is accepted, and it answers `source_branch` and
-`source_commit`. The long form has the list row's keys (no
+`main` a publication's id is accepted, and it answers `source_branch`,
+`source_commit` and that Commit's `message`. The long form has the list row's keys (no
 `message_truncated`) and `displaced` (the head a forced Commit replaced),
 `overwritten` (the paths a merge took from the side with the later write,
 the first 20), `overwritten_count` (only when that list was cut, by the 20

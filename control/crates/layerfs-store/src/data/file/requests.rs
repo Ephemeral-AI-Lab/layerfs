@@ -65,6 +65,9 @@ pub struct FileSearch {
     pub branch: String,
     /// The glob or grep expression.
     pub pattern: String,
+    /// More globs beside `pattern` (`file.glob`): a path matches when any
+    /// of them does.
+    pub patterns: Vec<String>,
     /// The folder searched; `/` when absent.
     pub path: Option<String>,
     /// Only paths this glob matches (`file.grep`).

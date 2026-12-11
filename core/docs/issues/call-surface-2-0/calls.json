@@ -1,7 +1,7 @@
 {
- "version": 30,
+ "version": 31,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB).",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB). Version 31: file.glob answers each path as an object, {path, type} as file.list answers an entry (the long form adds inode), and gains --patterns (more globs, given as extra positionals in the CLI; a path matches when any glob does); commit.get's short form adds root; file.read's --limit takes any number of lines (it was 1 to 2000): the answer still stops at the 48 KiB reply budget and answers next_line; file.grep takes -i for --ignore-case and accepts -n, which changes nothing (every match answers its line). A publication of main answers the message of the Commit it published in commit.get and commit.list (it answered none).",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -1183,7 +1183,7 @@
       {
        "name": "limit",
        "kind": "Int",
-       "help": "explicit window of 1 to 2000 lines; default: as much of the file as fits 48 KiB"
+       "help": "the most lines in the window, 1 or more; the answer stops at 48 KiB either way; default: as much of the file as fits 48 KiB"
       },
       {
        "name": "offset",
@@ -1442,7 +1442,7 @@
       "file.glob"
      ],
      "help": "paths under a folder that match a glob",
-     "cli": "layerfs file glob <project> <branch> <pattern> [path] [--exclude G] [--at C] [--limit 100] [--cursor C]",
+     "cli": "layerfs file glob <project> <branch> <pattern> [pattern ...] [path] [--exclude G] [--at C] [--limit 100] [--cursor C]",
      "positionals": [
       {
        "name": "project",
@@ -1466,6 +1466,12 @@
       }
      ],
      "options": [
+      {
+       "name": "patterns",
+       "kind": "Json",
+       "help": "more globs, given as extra positionals in the CLI; a path matches when any glob does",
+       "redact": true
+      },
       {
        "name": "exclude",
        "kind": "Text",
@@ -1514,14 +1520,25 @@
       "skipped_hidden"
      ],
      "item": {
-      "scalar": "path"
+      "short": {
+       "always": [
+        "path",
+        "type"
+       ],
+       "sometimes": []
+      },
+      "long": [
+       "path",
+       "type",
+       "inode"
+      ]
      },
      "examples": {
       "short": [
-       "{\"items\":[\"/src/app.ts\",\"/src/db/pool.ts\"]}",
-       "more pages: {\"items\":[\"/src/app.ts\"],\"next_cursor\":\"L3NyYy9hcHAudHM\"}"
+       "{\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\"},{\"path\":\"/src/db/pool.ts\",\"type\":\"file\"}]}",
+       "more pages: {\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\"}],\"next_cursor\":\"L3NyYy9hcHAudHM\"}"
       ],
-      "long": "{\"items\":[\"/src/app.ts\",\"/src/db/pool.ts\"],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/\",\"skipped_hidden\":0}"
+      "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\",\"inode\":12},{\"path\":\"/src/db/pool.ts\",\"type\":\"file\",\"inode\":19}],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/\",\"skipped_hidden\":0}"
      },
      "dropped": [
       {
@@ -1554,7 +1571,7 @@
       "file.grep"
      ],
      "help": "search files and folders for lines matching a regular expression or literal text",
-     "cli": "layerfs file grep <project> <branch> <pattern> [path ...] [--include G] [--exclude G] [--ignore-case] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--at C] [--limit 100] [--cursor C]",
+     "cli": "layerfs file grep <project> <branch> <pattern> [path ...] [--include G] [--exclude G] [-i] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--at C] [--limit 100] [--cursor C]",
      "positionals": [
       {
        "name": "project",
@@ -1593,7 +1610,7 @@
       {
        "name": "ignore_case",
        "kind": "Bool",
-       "help": "match letters of either case"
+       "help": "match letters of either case (-i)"
       },
       {
        "name": "fixed",
@@ -5103,7 +5120,8 @@
        "branch",
        "parent",
        "message",
-       "caller"
+       "caller",
+       "root"
       ]
      },
      "long": [
@@ -5132,7 +5150,7 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\"}"
+       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\",\"root\":\"c41d77e2\"}"
       ],
       "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
      },

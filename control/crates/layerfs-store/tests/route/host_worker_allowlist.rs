@@ -149,6 +149,21 @@ fn list_glob_and_grep_resume_arguments_are_accepted() {
     };
     assert!(!refused("file.glob", glob(SdkValue::text("/d000/f001.py"))));
     assert!(refused("file.glob", glob(SdkValue::Int(1))));
+    // more globs travel as a list of texts
+    let globs = |patterns: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("*.md")),
+            ("patterns", patterns),
+        ])
+    };
+    let listed = SdkValue::List(vec![SdkValue::text("*.txt"), SdkValue::text("/src/*")]);
+    assert!(!refused("file.glob", globs(listed)));
+    assert!(refused("file.glob", globs(SdkValue::text("*.txt"))));
+    assert!(refused(
+        "file.glob",
+        globs(SdkValue::List(vec![SdkValue::Int(1)]))
+    ));
 
     let grep = |skip: i64| {
         SdkValue::map([
@@ -222,6 +237,18 @@ fn list_glob_and_grep_resume_arguments_are_accepted() {
         "file.read",
         read_offset(Some("abcdef01"), 4096, None)
     ));
+    // a window of any number of lines: the reply budget bounds the answer
+    let window = |start: i64, end: i64| {
+        SdkValue::map([
+            ("branch", main()),
+            ("path", SdkValue::text("/big.log")),
+            ("startLine", SdkValue::Int(start)),
+            ("endLine", SdkValue::Int(end)),
+            ("binary", SdkValue::Bool(true)),
+        ])
+    };
+    assert!(!refused("file.read", window(1, 50_000)));
+    assert!(refused("file.read", window(10, 9)));
 
     let list_after = |after: SdkValue| {
         SdkValue::map([

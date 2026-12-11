@@ -332,10 +332,11 @@ fn byte_limited_windows_preserve_diff_grep_and_glob_membership() {
                 ("pagePos", SdkValue::Int(0)),
             ],
         );
-        let expected: Vec<_> = (0..count)
-            .map(|n| SdkValue::text(format!("/wide/{}", name(n))))
+        let expected: Vec<_> = (0..count).map(|n| format!("/wide/{}", name(n))).collect();
+        let globbed: Vec<_> = (items(&glob).iter())
+            .map(|item| item.get_text("path").unwrap_or_default().to_owned())
             .collect();
-        assert_eq!(items(&glob), expected);
+        assert_eq!(globbed, expected);
         assert!(!glob.get_bool("hasMore"));
         let grep = fixture.call(
             "file.grep",

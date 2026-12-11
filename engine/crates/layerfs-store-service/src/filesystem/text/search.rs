@@ -2,7 +2,7 @@
 //! a whole text part, with line numbers counted across the gaps and line
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
-use layerfs_content::merge::Rules;
+use layerfs_content::merge::{Rule, Rules};
 use layerfs_content::{compare::EntryFacts, file::FileView, AuthenticatedObjects, ObjectId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::HashMap;
@@ -62,6 +62,82 @@ impl Filters {
         self.include
             .as_ref()
             .is_none_or(|rules| rules.matching(path).is_some())
+    }
+}
+
+/// The globs of a `file.glob`: its `pattern` and the `patterns` given
+/// beside it. A path is a result when any of them matches it.
+pub struct Globs {
+    rules: Vec<Rule>,
+    patterns: Vec<String>,
+}
+
+impl Globs {
+    /// The globs a `file.glob` call's `pattern` and `patterns` arguments
+    /// name, in that order.
+    pub fn of(args: &SdkValue) -> Result<Self, SdkRefusal> {
+        let invalid =
+            |what: &str| crate::lookup::invalid(format!("{what} must be a nonempty glob"));
+        let mut patterns = match args.get("pattern") {
+            Some(SdkValue::Text(glob)) if !glob.is_empty() => vec![glob.clone()],
+            _ => return Err(invalid("pattern")),
+        };
+        match args.get("patterns") {
+            None | Some(SdkValue::Null) => {}
+            Some(SdkValue::List(more)) => {
+                for glob in more {
+                    match glob {
+                        SdkValue::Text(glob) if !glob.is_empty() => patterns.push(glob.clone()),
+                        _ => return Err(invalid("each of patterns")),
+                    }
+                }
+            }
+            Some(_) => {
+                return Err(crate::lookup::invalid(
+                    "patterns must be a list of nonempty globs",
+                ))
+            }
+        }
+        let rules = patterns.iter().map(|glob| Rule::glob(glob)).collect();
+        Ok(Self { rules, patterns })
+    }
+
+    /// The globs, in the order given.
+    pub fn patterns(&self) -> &[String] {
+        &self.patterns
+    }
+
+    /// Whether more than the one `pattern` was given.
+    pub fn several(&self) -> bool {
+        self.patterns.len() > 1
+    }
+
+    /// Whether any glob matches the whole absolute `path`.
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.rules.iter().any(|rule| rule.matches_path(path))
+    }
+
+    /// The literal folders every glob's results start with, as
+    /// [`walk::leading`](crate::filesystem::tree::walk::leading) gives one
+    /// glob's: their common folders, none when any glob may match anywhere.
+    pub fn leading(&self) -> Option<String> {
+        let mut common: Option<String> = None;
+        for glob in &self.patterns {
+            let folders = crate::filesystem::tree::walk::leading(glob)?;
+            common = Some(match common {
+                None => folders,
+                Some(held) => {
+                    let same = (held.bytes().zip(folders.bytes()))
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let cut = (held.as_bytes()[..same].iter())
+                        .rposition(|byte| *byte == b'/')
+                        .map_or(0, |slash| slash + 1);
+                    held[..cut].to_owned()
+                }
+            });
+        }
+        common
     }
 }
 

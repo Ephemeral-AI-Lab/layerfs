@@ -12,7 +12,10 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
-/// The most lines one window of `file.read` or `file.blame` may ask for.
+/// The most lines one window of `file.blame` may ask for. A `file.read`
+/// window takes any number of lines: its answer stops at the Store's reply
+/// budget (48 KiB of text) and answers `next_line`, however many lines
+/// were asked for.
 pub const MAX_LINES: i64 = 2000;
 /// The largest line number the Store takes: 2^53 - 1.
 pub(crate) const MAX_SAFE: i64 = 9_007_199_254_740_991;
@@ -64,11 +67,14 @@ pub(super) fn text(value: &Option<String>) -> SdkValue {
     value.clone().map_or(SdkValue::Null, SdkValue::Text)
 }
 
-/// The first and last line of a window of `limit` lines from `line`.
+/// The first and last line of a window of `limit` lines from `line`, a
+/// limit of at most `most` lines (`file.blame`'s [`MAX_LINES`]), or any
+/// positive number when `most` is none (`file.read`).
 pub(super) fn window(
     call: &str,
     line: Option<i64>,
     limit: Option<i64>,
+    most: Option<i64>,
 ) -> Result<(i64, i64), SdkRefusal> {
     let (line, limit) = (line.unwrap_or(1), limit.unwrap_or(MAX_LINES));
     if line < 1 {
@@ -77,11 +83,20 @@ pub(super) fn window(
             format!("{call}: `line` is 1-based"),
         ));
     }
-    if !(1..=MAX_LINES).contains(&limit) {
-        return Err(refused(
-            "InvalidInput",
-            format!("{call}: `limit` is 1 to {MAX_LINES}"),
-        ));
+    match most {
+        Some(most) if !(1..=most).contains(&limit) => {
+            return Err(refused(
+                "InvalidInput",
+                format!("{call}: `limit` is 1 to {most}"),
+            ))
+        }
+        None if limit < 1 => {
+            return Err(refused(
+                "InvalidInput",
+                format!("{call}: `limit` is 1 or more"),
+            ))
+        }
+        _ => {}
     }
     // the last line stays a safe integer: a window that reaches past it
     // ends where the file does anyway
@@ -183,8 +198,11 @@ pub(super) fn own_text(value: &SdkValue) -> Option<&str> {
 /// answers `binary` and its `size`.
 pub fn read(home: &Path, events: &mut Events<'_>, request: &FileRead) -> Outcome {
     let (start, end) = match request.limit {
-        Some(limit) => window("file.read", request.line, Some(limit))?,
-        None => (window("file.read", request.line, Some(1))?.0, MAX_SAFE),
+        Some(limit) => window("file.read", request.line, Some(limit), None)?,
+        None => (
+            window("file.read", request.line, Some(1), None)?.0,
+            MAX_SAFE,
+        ),
     };
     if let Some(offset) = request.offset {
         if offset < 0 {

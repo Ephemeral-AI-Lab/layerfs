@@ -272,6 +272,7 @@ export interface FileListOptions extends CallOptions {
 
 /** Options of `file.glob`; an unknown option is refused. */
 export interface FileGlobOptions extends CallOptions {
+  patterns?: readonly string[];
   exclude?: string;
   at?: string;
   limit?: WholeNumber;

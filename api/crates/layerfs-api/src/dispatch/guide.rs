@@ -262,7 +262,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "only this file, or this folder and what is under it",
     ),
     ("file.read", "line", "the first line read"),
-    ("file.read", "limit", "the most lines read"),
+    (
+        "file.read",
+        "limit",
+        "the most lines read, 1 or more; the answer stops at 48 KiB either way",
+    ),
     (
         "file.read",
         "offset",
@@ -278,8 +282,21 @@ const ARGS: &[(&str, &str, &str)] = &[
         "path",
         "an absolute folder in the project; / is the root",
     ),
-    ("file.glob", "pattern", "a glob, such as **/*.ts"),
-    ("file.glob", "path", "the folder searched; / when left out"),
+    (
+        "file.glob",
+        "pattern",
+        "a glob, such as **/*.ts, more than one allowed; one with a / is matched from / (src/*.ts is /src/*.ts), one without matches a name at any depth",
+    ),
+    (
+        "file.glob",
+        "path",
+        "the folder searched, given last: a last word that starts with / and holds no *, ? or [; / when left out",
+    ),
+    (
+        "file.glob",
+        "patterns",
+        "more globs, given positionally in the CLI; a path matches when any glob does",
+    ),
     (
         "file.grep",
         "pattern",
@@ -295,7 +312,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "include",
         "search only paths that match this glob",
     ),
-    ("file.grep", "ignore_case", "match letters of either case"),
+    (
+        "file.grep",
+        "ignore_case",
+        "match letters of either case; also --ignore-case",
+    ),
     ("file.grep", "fixed", "match literal text instead of an expression"),
     ("file.grep", "before_context", "show N lines before a match"),
     ("file.grep", "after_context", "show N lines after a match"),

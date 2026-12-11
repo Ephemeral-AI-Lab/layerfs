@@ -395,10 +395,7 @@ fn paged_list_and_glob_skip_hidden_entries_before_paging() {
     let matched: Vec<&str> = match globbed.get("items") {
         Some(SdkValue::List(items)) => items
             .iter()
-            .filter_map(|item| match item {
-                SdkValue::Text(name) => Some(name.as_str()),
-                _ => None,
-            })
+            .filter_map(|item| item.get_text("path"))
             .collect(),
         other => panic!("no glob items: {other:?}"),
     };

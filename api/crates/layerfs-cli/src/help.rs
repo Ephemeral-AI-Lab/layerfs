@@ -82,6 +82,9 @@ pub fn usage(call: &Call) -> String {
             true if call.family == "file" && call.call == "grep" && arg.name == "path" => {
                 "[path ...]".to_owned()
             }
+            false if call.family == "file" && call.call == "glob" && arg.name == "pattern" => {
+                "<pattern> [pattern ...]".to_owned()
+            }
             true => format!("[{}]", shell(arg.name)),
             false => format!("<{}>", shell(arg.name)),
         };
@@ -136,7 +139,11 @@ fn option_word(call: &Call, arg: &Arg) -> Option<String> {
         (_, "context", Kind::Int) if call.family == "file" && call.call == "grep" => {
             "-C N".to_owned()
         }
+        (_, "ignore_case", Kind::Bool) if call.family == "file" && call.call == "grep" => {
+            "-i".to_owned()
+        }
         (_, "paths", Kind::Json) if call.family == "file" && call.call == "grep" => return None,
+        (_, "patterns", Kind::Json) if call.family == "file" && call.call == "glob" => return None,
         (_, name, Kind::Bool | Kind::Content) => format!("--{}", shell(name)),
         (_, name, Kind::Json) if arg.repeat => format!("--{} K=V", shell(name)),
         (_, name, _) => format!(
@@ -291,6 +298,11 @@ pub fn call_help(call: &Call) -> String {
             "the input is a unified diff, not a JSON list: from this file, or stdin with - or no file"
                 .to_owned();
         options.push(("--patch [<file>|-]".to_owned(), patch));
+    }
+    if call.family == "file" && call.call == "grep" {
+        let numbered =
+            "accepted and changes nothing: every match answers its line number".to_owned();
+        options.push(("-n".to_owned(), numbered));
     }
     if piped(call) {
         let from = "read the content from this file instead of stdin".to_owned();

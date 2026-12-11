@@ -33,8 +33,10 @@ function argument(spec, arg) {
 function option(spec, opt) {
   let type = opt.kind === "function" ? FUNCTION[opt.name] : ARGUMENT[opt.kind];
   if (opt.kind === "text" && opt.repeat) type = "string | readonly string[]";
-  // The call table exposes paths as JSON; file.grep accepts only strings in that list.
-  if (spec.family === "file" && spec.call === "grep" && opt.name === "paths" && opt.kind === "json") {
+  // The call table exposes these lists as JSON; file.grep's paths and
+  // file.glob's patterns accept only strings.
+  const strings = { grep: "paths", glob: "patterns" };
+  if (spec.family === "file" && strings[spec.call] === opt.name && opt.kind === "json") {
     type = "readonly string[]";
   }
   if (!type) throw new Error(`${spec.family}.${spec.call}: no type for option "${opt.name}" of kind "${opt.kind}"`);
