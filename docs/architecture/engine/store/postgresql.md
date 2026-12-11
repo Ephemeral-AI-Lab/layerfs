@@ -1151,8 +1151,9 @@ writer message, one round trip, after the snapshot read
  2  mount/lock.sql: every key tried; any refused, the granted ones given
     back in the same statement, which then fails (all or none)
  3  mount/insert.sql: INSERT ... SELECT ... WHERE the Branch exists
-    (branch_branch_by_id) AND no live operation conflicts
-    (gc_intent_ops_branch) ON CONFLICT DO NOTHING; fails unless one row
+    (branch_branch_by_id) AND no live Init, removal or compaction
+    conflicts (gc_intent_ops_branch; a merge or publish row is none)
+    ON CONFLICT DO NOTHING; fails unless one row
  4  COMMIT
  5  paths_node_markers, fenced autocommit, only when the mount asks
 ```

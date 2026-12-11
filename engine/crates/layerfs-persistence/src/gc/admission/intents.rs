@@ -5,15 +5,20 @@
 //! intent, a removal scans the intents in its scope and then writes its
 //! marker in the same write transaction, and a compaction registers an
 //! exclusive Store intent. A live mount refuses a removal with
-//! `MountsActive`; a live operation refuses a mount or another removal with
-//! `Busy`; a dead, uncertain owner is `Unresolved`, while a dead, certain one
-//! is adopted.
+//! `MountsActive`; a live Init, removal or compaction refuses a mount or
+//! another removal with `Busy`; a dead, uncertain owner is `Unresolved`,
+//! while a dead, certain one is adopted.
 //!
-//! A merge registers at project scope, so every mount, Init, removal and
-//! compaction in the project sees it. Two merges conflict only when they name
-//! the same target Branch: merges into different Branches share the project,
-//! since each publishes under the epoch fence with a compare-and-set on its
-//! target head (`HeadMoved`) or name (`NameTaken`) (#776 G3).
+//! A merge (and `branch.publish`, a merge into main) registers at project
+//! scope, so every Init, removal and compaction in the project sees it. Two
+//! merges conflict only when they name the same target Branch: merges into
+//! different Branches share the project, since each publishes under the epoch
+//! fence with a compare-and-set on its target head (`HeadMoved`) or name
+//! (`NameTaken`) (#776 G3). A mount never conflicts with a merge, in either
+//! order: both only hold GC away from what they read, the merge already
+//! admits beside every live mount, and a mounted Workspace's Commit meets a
+//! moved head under the same compare-and-set. So a write to one Branch is
+//! never refused because another Branch is publishing.
 //!
 //! The place adds a second authority: an intent that records a machine
 //! incarnation or a Sandbox generation is classified from the bounded
@@ -453,10 +458,11 @@ pub(super) fn query(
 }
 
 /// The live intents `intent` conflicts with. A merge registers at project
-/// scope, so mounts, Inits, removals and compactions in the project see it;
-/// two merges conflict only when they name the same target Branch (#776 G3).
-/// A merge into another Branch is left out before settling, so a dead one is
-/// settled by the next mount, removal or compaction instead.
+/// scope, so Inits, removals and compactions in the project see it; a mount's
+/// scan (`gc_intent_ops_branch`) leaves merges out, and two merges conflict
+/// only when they name the same target Branch (#776 G3). A merge into another
+/// Branch is left out before settling, so a dead one is settled by the next
+/// removal or compaction instead.
 pub(super) fn conflicts_for(
     tx: &Transaction<'_>,
     intent: &GcIntent,
@@ -467,7 +473,7 @@ pub(super) fn conflicts_for(
 }
 
 /// The conflict-set pruning every merge admission applies: a merge into
-/// another Branch is not a conflict and is left to the next mount, removal or
+/// another Branch is not a conflict and is left to the next removal or
 /// compaction.  The failure-path sweep applies the same rule, so it judges the
 /// rows the admission judged.
 pub(super) fn prune_merges(intent: &GcIntent, found: &mut Vec<GcIntent>) {

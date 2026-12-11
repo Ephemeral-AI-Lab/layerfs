@@ -5,7 +5,7 @@ SELECT op_id, kind, scope_kind, scope_id, workspace, sandbox, machine, project, 
        evidence, updated_ms
 FROM gc_intent
 WHERE state <> 'done'
-  AND kind IN ('init', 'merge', 'removal', 'compaction')
+  AND kind IN ('init', 'removal', 'compaction')
   AND (
       scope_kind = 'store'
       OR (scope_kind = 'project' AND scope_id = $1)
