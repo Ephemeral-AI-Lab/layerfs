@@ -227,14 +227,24 @@ fn blame(value: &SdkValue) -> String {
     output::readable(&SdkValue::map([("items", SdkValue::List(rows))]), None)
 }
 
-/// Rebuild both text sides from the structured hunk rows. Their JSON form
-/// splits on LF and includes a final empty entry for a trailing newline.
+/// Lines of context around each change in a `--with patch` hunk.
+const CONTEXT: usize = 3;
+
+/// One line of a file's difference: its operation (`' '`, `'-'` or `'+'`),
+/// its text, and whether a newline ends it on its side.
+type PatchLine<'a> = (char, &'a str, bool);
+
+/// The answer's per-line difference as a unified diff: one hunk per group
+/// of changes with [`CONTEXT`] lines around it, so `file apply --patch`
+/// takes it back. The rows split the text on LF, as the Store compared it:
+/// the last row of a side has no newline, and an empty last row is the
+/// newline that ends the file.
 fn diff(value: &SdkValue) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for item in items(value) {
         let path = item.get_text("path").unwrap_or_default();
-        let Some(SdkValue::List(hunks)) = item.get("hunks") else {
+        let Some(SdkValue::List(rows)) = item.get("hunks") else {
             output::diagnostic(&format!("layerfs: no text diff for {path}"));
             continue;
         };
@@ -244,18 +254,17 @@ fn diff(value: &SdkValue) -> String {
             ));
             continue;
         }
-        let side = |skip| {
-            hunks
-                .iter()
-                .filter(|line| line.get_text("op") != Some(skip))
-                .filter_map(|line| line.get_text("text"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let old = side("+");
-        let new = side("-");
-        let left: Vec<_> = old.split_inclusive('\n').collect();
-        let right: Vec<_> = new.split_inclusive('\n').collect();
+        let rows: Vec<(char, &str)> = (rows.iter())
+            .map(|row| {
+                let op = match row.get_text("op") {
+                    Some("-") => '-',
+                    Some("+") => '+',
+                    _ => ' ',
+                };
+                (op, row.get_text("text").unwrap_or(""))
+            })
+            .collect();
+        let lines = patch_lines(&rows);
         let old_path = format!("a{path}");
         let new_path = format!("b{path}");
         let (from, to) = match item.get_text("change") {
@@ -263,39 +272,78 @@ fn diff(value: &SdkValue) -> String {
             Some("removed") => (old_path.as_str(), "/dev/null"),
             _ => (old_path.as_str(), new_path.as_str()),
         };
-        let range = |size| {
-            if size == 0 {
-                "0,0".to_owned()
-            } else {
-                format!("1,{size}")
-            }
-        };
-        let _ = writeln!(
-            out,
-            "--- {from}\n+++ {to}\n@@ -{} +{} @@",
-            range(left.len()),
-            range(right.len())
-        );
-        let prefix = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
-        let suffix = left[prefix..]
-            .iter()
-            .rev()
-            .zip(right[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut emit = |op: char, lines: &[&str]| {
-            for line in lines {
+        let groups = groups(&lines);
+        // a change of metadata only has no line to show
+        if groups.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "--- {from}\n+++ {to}");
+        for (start, end) in groups {
+            let before = |op: char| lines[..start].iter().filter(|l| l.0 != op).count();
+            let count = |op: char| lines[start..end].iter().filter(|l| l.0 != op).count();
+            let range = |op: char| {
+                let (before, count) = (before(op), count(op));
+                let first = if count == 0 { before } else { before + 1 };
+                format!("{first},{count}")
+            };
+            let _ = writeln!(out, "@@ -{} +{} @@", range('+'), range('-'));
+            for &(op, text, newline) in &lines[start..end] {
                 out.push(op);
-                out.push_str(line);
-                if !line.ends_with('\n') {
-                    out.push_str("\n\\ No newline at end of file\n");
+                out.push_str(text);
+                out.push('\n');
+                if !newline {
+                    out.push_str("\\ No newline at end of file\n");
                 }
             }
-        };
-        emit(' ', &left[..prefix]);
-        emit('-', &left[prefix..left.len() - suffix]);
-        emit('+', &right[prefix..right.len() - suffix]);
-        emit(' ', &left[left.len() - suffix..]);
+        }
+    }
+    out
+}
+
+/// The rows as patch lines: each side's last row ends without a newline,
+/// and is left out when empty (the file ended with one). A line both sides
+/// share whose newline differs is shown removed, then added.
+fn patch_lines<'a>(rows: &[(char, &'a str)]) -> Vec<PatchLine<'a>> {
+    let left_last = rows.iter().rposition(|row| row.0 != '+');
+    let right_last = rows.iter().rposition(|row| row.0 != '-');
+    let mut lines = Vec::with_capacity(rows.len());
+    for (at, &(op, text)) in rows.iter().enumerate() {
+        let on_left = op != '+';
+        let on_right = op != '-';
+        let left_end = on_left && Some(at) == left_last;
+        let right_end = on_right && Some(at) == right_last;
+        // the empty last row of a side is the newline that ends that side
+        let left = on_left && !(left_end && text.is_empty());
+        let right = on_right && !(right_end && text.is_empty());
+        match (left, right) {
+            (true, true) if left_end == right_end => lines.push((' ', text, !left_end)),
+            (true, true) => {
+                lines.push(('-', text, !left_end));
+                lines.push(('+', text, !right_end));
+            }
+            (true, false) => lines.push(('-', text, !left_end)),
+            (false, true) => lines.push(('+', text, !right_end)),
+            (false, false) => {}
+        }
+    }
+    lines
+}
+
+/// The `[start, end)` ranges of `lines` each hunk shows: every changed
+/// line with up to [`CONTEXT`] unchanged lines on each side, two groups
+/// joined when their context would meet.
+fn groups(lines: &[PatchLine<'_>]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        if line.0 == ' ' {
+            continue;
+        }
+        let start = at.saturating_sub(CONTEXT);
+        let end = (at + 1 + CONTEXT).min(lines.len());
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
     }
     out
 }

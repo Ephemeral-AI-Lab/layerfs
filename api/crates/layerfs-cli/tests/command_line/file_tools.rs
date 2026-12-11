@@ -381,6 +381,82 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
         Some("new trailing line without LF")
     );
 
+    // Two edits far apart are two small hunks, not one block from the
+    // first change to the last, and the patch applies back.
+    let long: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    ok(file(&home, "write", &["/docs/long"], long.as_bytes()));
+    let before = ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]));
+    let before = json::parse(&before).unwrap();
+    let before = before.get_text("commit").unwrap();
+    ok(file(
+        &home,
+        "edit",
+        &[
+            "/docs/long",
+            "--old-string",
+            "line 2\n",
+            "--new-string",
+            "line two\n",
+            "--old-string",
+            "line 50\n",
+            "--new-string",
+            "line fifty\nline fifty-one\n",
+        ],
+        b"",
+    ));
+    let diff = ok(call(
+        &home,
+        &[
+            "commit",
+            "diff",
+            "s/p",
+            "dev",
+            "--from",
+            before,
+            "--path",
+            "/docs/long",
+            "--with",
+            "patch",
+        ],
+    ));
+    assert_eq!(
+        diff,
+        "--- a/docs/long\n+++ b/docs/long\n\
+         @@ -1,5 +1,5 @@\n line 1\n-line 2\n+line two\n line 3\n line 4\n line 5\n\
+         @@ -47,7 +47,8 @@\n line 47\n line 48\n line 49\n-line 50\n+line fifty\n+line fifty-one\n line 51\n line 52\n line 53\n"
+    );
+    ok(call(
+        &home,
+        &[
+            "branch",
+            "fork",
+            "s/p",
+            "replay-long",
+            "dev",
+            "--at",
+            before,
+        ],
+    ));
+    ok(run_with_stdin(
+        &mut bare_layerfs(
+            &home,
+            &["file", "apply", "s/p", "replay-long", "--patch", "-"],
+        ),
+        diff.as_bytes(),
+    ));
+    let replayed = ok(call(
+        &home,
+        &["file", "read", "s/p", "replay-long", "/docs/long", "--json"],
+    ));
+    let edited = ok(call(
+        &home,
+        &["file", "read", "s/p", "dev", "/docs/long", "--json"],
+    ));
+    assert_eq!(
+        json::parse(&replayed).unwrap().get_text("text"),
+        json::parse(&edited).unwrap().get_text("text")
+    );
+
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

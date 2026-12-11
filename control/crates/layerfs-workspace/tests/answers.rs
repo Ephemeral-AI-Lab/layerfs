@@ -181,13 +181,48 @@ fn change(path: &str, kind: &str) -> SdkValue {
 }
 
 fn dirty(entries: Vec<SdkValue>, partial: bool) -> SdkValue {
-    let refusal = layerfs_home::reply::outcome::refused("Dirty", "1 uncommitted change(s)");
+    dirty_refusal(entries, partial)
+        .detail
+        .get("next")
+        .cloned()
+        .unwrap()
+}
+
+fn dirty_refusal(entries: Vec<SdkValue>, partial: bool) -> layerfs_protocol::sdk::SdkRefusal {
+    let refusal = layerfs_home::reply::outcome::refused("Dirty", "256 uncommitted change(s)");
     let read = SdkValue::map([
         ("entries", SdkValue::List(entries)),
         ("partial", SdkValue::Bool(partial)),
     ]);
-    let refusal = layerfs_workspace::machine::serve::dirty_fields(refusal, Some(&read));
-    refusal.detail.get("next").cloned().unwrap()
+    layerfs_workspace::machine::serve::dirty_fields(refusal, Some(&read))
+}
+
+/// A Dirty refusal's message counts the changes its fields list, not the
+/// daemon's path list, which stops at 256.
+#[test]
+fn a_dirty_refusal_message_counts_what_it_lists() {
+    let many = (0..218).map(|i| change(&format!("/{i}"), "file")).collect();
+    let refusal = dirty_refusal(many, false);
+    assert!(
+        refusal.message.starts_with("218 uncommitted change(s)"),
+        "{}",
+        refusal.message
+    );
+    assert_eq!(
+        refusal
+            .detail
+            .get("next")
+            .and_then(|n| n.get_int("changes_count")),
+        Some(218)
+    );
+    let refusal = dirty_refusal(vec![change("/a.txt", "file")], true);
+    assert!(
+        refusal
+            .message
+            .starts_with("1 or more uncommitted change(s)"),
+        "{}",
+        refusal.message
+    );
 }
 
 /// A Dirty refusal lists its changes as `workspace status`'s short form

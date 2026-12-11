@@ -919,8 +919,10 @@ fn dirty(
 /// [`layerfs_home::reply::values::SHOWN`] entries of the overlay read `read`, each `{ path, change,
 /// type }`, `type` left out for a file), `changes_count` only beside a cut
 /// list (RC-A F3), and `pending_merge`. With no read, the daemon's own
-/// paths stand, each as `{ path }`.
-pub fn dirty_fields(refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
+/// paths stand, each as `{ path }`. The message counts the same changes
+/// the fields list, "or more" when the list is cut: the daemon's own
+/// paths stop at 256, so their number is no count.
+pub fn dirty_fields(mut refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
     let (entries, partial) = match read.and_then(|found| found.get("entries")) {
         Some(SdkValue::List(entries)) => (
             entries.iter().map(status_entry).collect(),
@@ -937,6 +939,11 @@ pub fn dirty_fields(refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal 
         },
     };
     let pending = refusal.detail.get_bool("pendingMerge");
+    let more = if partial { " or more" } else { "" };
+    refusal.message = format!(
+        "{}{more} uncommitted change(s); unmount with discard to drop them",
+        entries.len()
+    );
     let (shown, count) = layerfs_home::reply::values::shown(entries, 0, partial);
     let mut refusal = with_next(refusal, "changes", shown);
     if count != SdkValue::Null {
