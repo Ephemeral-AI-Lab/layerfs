@@ -1,7 +1,8 @@
 //! Last-writer-wins rules from `/.lww`.
 //!
-//! The file holds gitignore-style patterns, one per line; `#` starts a
-//! comment, `!` negates, a trailing `/` is ignored, a pattern containing `/`
+//! The file holds gitignore-style patterns, one per line; a line starting
+//! with `#` is a comment (a `#` later in a line is part of its pattern, and
+//! a merge that meets such a rule names it, #1149), `!` negates, a trailing `/` is ignored, a pattern containing `/`
 //! is anchored at the root, `*` and `?` stay within one name and `**` spans
 //! names. `%include <file>` reads another file of the same tree (for example
 //! `.gitignore`) in place. The last matching rule decides; a negated one
@@ -78,6 +79,24 @@ impl Rules {
     /// True when no rule exists.
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    /// The patterns that hold a `#` after whitespace, in rule order. As in
+    /// gitignore, only a whole line starting with `#` is a comment, so a
+    /// trailing `# note` is part of its pattern and such a rule most likely
+    /// matches nothing; a merge names them rather than stay silent (#1149).
+    pub fn trailing_comments(&self) -> Vec<&str> {
+        (self.rules.iter())
+            .map(|rule| rule.pattern.as_str())
+            .filter(|pattern| {
+                let mut previous = None;
+                pattern.chars().any(|c| {
+                    let after_space = c == '#' && previous.is_some_and(char::is_whitespace);
+                    previous = Some(c);
+                    after_space
+                })
+            })
+            .collect()
     }
 
     /// Reads files once, in forward include order, to preserve admission and

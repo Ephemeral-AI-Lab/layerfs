@@ -86,7 +86,7 @@ The same as `.gitignore`, with one addition, `%include`:
 
 | Pattern | Meaning |
 | --- | --- |
-| `# text` | A comment |
+| `# text` | A comment, only as a whole line: `*.json # note` is one pattern that matches nothing (a `branch.merge` Conflict then names it) |
 | `node_modules/` | A name at any depth; a trailing `/` is ignored. A folder match covers everything below it |
 | `/dist` or `config/local.json` | Contains a `/`: anchored at the project root |
 | `*.log` | `*` matches within one name; `?` matches one character |

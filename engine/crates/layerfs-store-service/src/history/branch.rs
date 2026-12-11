@@ -460,10 +460,26 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         if !merged.clean() {
             // Nothing is created: the unfinished Save is dropped.
             drop(save);
+            // a rule whose trailing `# note` is part of its pattern most
+            // likely matched nothing: say so where its absence shows (#1149)
+            let commented = (merged.rules.as_ref())
+                .map(|loaded| loaded.rules().trailing_comments())
+                .unwrap_or_default();
+            let hint = match commented.as_slice() {
+                [] => String::new(),
+                [pattern, rest @ ..] => format!(
+                    "; /.lww rule `{pattern}`{} holds a `#` after whitespace, which is part of \
+                     its pattern: a comment must be a whole line",
+                    match rest.len() {
+                        0 => String::new(),
+                        more => format!(" and {more} more"),
+                    }
+                ),
+            };
             return Err(refuse(
                 "Conflict",
                 format!(
-                    "{left} + {right} conflict in {} file(s); nothing changed",
+                    "{left} + {right} conflict in {} file(s); nothing changed{hint}",
                     merged.conflicts.len()
                 ),
                 SdkValue::map([
@@ -486,6 +502,10 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                         SdkValue::Int(i64::try_from(merged.conflicts.len()).unwrap_or(i64::MAX)),
                     ),
                     ("lww", lww),
+                    (
+                        "lwwComments",
+                        SdkValue::List(commented.iter().map(|p| SdkValue::text(*p)).collect()),
+                    ),
                     (
                         "conflictsTruncated",
                         SdkValue::Bool(layerfs_protocol::sdk::conflicts_truncated(
