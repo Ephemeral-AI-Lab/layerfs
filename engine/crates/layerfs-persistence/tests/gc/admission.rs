@@ -304,7 +304,7 @@ fn a_path_marker_refuses_a_head_the_caller_did_not_check() {
     assert_eq!(epoch(&path, project_id), 1);
 }
 
-/// #776 G3: a merge holds the project against mounts, Inits, removals and
+/// #776 G3: a merge holds the project against Inits, removals and
 /// compaction, but two merges conflict only when they target the same
 /// Branch; each publishes under a compare-and-set on its own target.
 #[test]
@@ -337,6 +337,64 @@ fn merges_into_different_branches_share_the_project() {
     history.gc_release(&op(10)).unwrap();
     history.gc_register(&merge(project_id, "a", 11)).unwrap();
     history.gc_release(&op(11)).unwrap();
+}
+
+/// A merge or publish never refuses a mount, in either order: a write to one
+/// Branch (a private Workspace's bind is a mount) lands while another Branch
+/// publishes, and while a merge targets the mounted Branch itself. Both only
+/// hold GC away; a removal still sees both.
+#[test]
+fn a_mount_shares_the_project_with_live_merges() {
+    let temp = Temp::new("admission-mount-merge");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+
+    // A publish of another Branch (`branch.publish` admits as a merge
+    // naming its source) and a merge into the mounted Branch, both live.
+    let publish = merge(project_id, "pager-pub-4", 20).with_phase(Some("publish"));
+    history.gc_register(&publish).unwrap();
+    history.gc_register(&merge(project_id, "work", 21)).unwrap();
+    history
+        .gc_register(&mount(project_id, branch, 22))
+        .expect("a mount is admitted beside live merges");
+
+    // A merge admits beside the live mount, as it always did.
+    history
+        .gc_register(&merge(project_id, "other", 23))
+        .unwrap();
+
+    // A removal still sees them: the mount first, as a holder.
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 24))
+        .unwrap_err();
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    history.gc_release(&op(22)).unwrap();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 24))
+        .unwrap_err();
+    let HistoryError::BusyOp(state) = &refusal else {
+        panic!("a live merge is a Busy operation for a removal: {refusal:?}");
+    };
+    assert_eq!(state.kind, GcIntentKind::Merge);
+
+    // An Init in the project still refuses a mount.
+    for tag in [20, 21, 23] {
+        history.gc_release(&op(tag)).unwrap();
+    }
+    history.gc_register(&init(project_id, 25)).unwrap();
+    let refusal = history
+        .gc_register(&mount(project_id, branch, 26))
+        .unwrap_err();
+    let HistoryError::BusyOp(state) = &refusal else {
+        panic!("an Init refuses a mount: {refusal:?}");
+    };
+    assert_eq!(state.kind, GcIntentKind::Init);
+    history.gc_release(&op(25)).unwrap();
+    history.gc_register(&mount(project_id, branch, 26)).unwrap();
+    history.gc_release(&op(26)).unwrap();
 }
 
 #[test]

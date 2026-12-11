@@ -244,7 +244,8 @@ pub(crate) fn register(provider: &HistoryProvider, intent: &GcIntent) -> History
 /// path-removal marker) takes a key that conflicts with the mount's before
 /// it scans, so under READ COMMITTED the mount's scan, which follows its own
 /// key grant, sees every such row that committed; mounts never refuse each
-/// other. Init and merge take only shared keys and refuse each other by their
+/// other, and a merge or publish never refuses a mount (its row is not in the
+/// mount's scan: neither excludes the other). Init and merge take only shared keys and refuse each other by their
 /// rows alone, so off the lane two of them could both register: they stay on
 /// the lane, and so do the rare compaction and removal registrations.
 pub(crate) fn register_separately(

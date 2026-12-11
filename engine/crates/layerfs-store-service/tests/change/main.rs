@@ -9,6 +9,7 @@ mod guard;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod publish_overlap;
 mod refusals;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]

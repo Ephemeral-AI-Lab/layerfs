@@ -147,9 +147,9 @@ pub fn commit(
                 crate::telemetry::timed("files.resolve", |_| resolve(store, project, branch))?;
             let id = workspace_id()?;
             store.prepare_history_write().map_err(args::history)?;
-            let workspace =
-                crate::telemetry::timed("files.bind", |timing| service.bind(id, branch.id, timing))
-                    .map_err(args::failed)?;
+            let workspace = crate::telemetry::timed("files.bind", |timing| {
+                service.bind(id, branch.id, timing)
+            })?;
             let mut since = None;
             if expected.is_some() || options.unchanged_since.is_some() {
                 let bound = workspace
@@ -364,9 +364,9 @@ fn bind_named(
             refusal,
             looked_up: false,
         } => lookups_first(args::failed(refusal)),
-        NamedBindFailure::Bind { refusal, .. } => {
-            lookup_answer(&refusal, project, branch).unwrap_or_else(|| args::failed(refusal))
-        }
+        NamedBindFailure::Bind { refusal, .. } => lookup_answer(&refusal, project, branch)
+            .or_else(|| args::bind_admission(&refusal))
+            .unwrap_or_else(|| args::failed(refusal)),
     })
 }
 

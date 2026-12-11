@@ -274,20 +274,24 @@ impl StoreService {
         }
     }
 
-    /// One private Workspace on `branch` for one file-changing call.
+    /// One private Workspace on `branch` for one file-changing call. An
+    /// admission refusal keeps its code and names what holds the Branch
+    /// ([`crate::lookup::bind_admission`]); any other failure is `Failed`.
     pub fn bind(
         &self,
         workspace: WorkspaceId,
         branch: BranchId,
         timing: &TimingScope<'_, Active>,
-    ) -> Result<Arc<BoundWorkspace>, String> {
-        let owner = self.admit()?;
+    ) -> Result<Arc<BoundWorkspace>, SdkRefusal> {
+        let owner = self.admit().map_err(crate::lookup::failed)?;
         let bound = crate::telemetry::phase(timing, "store.bind", || {
             self.store
                 .bind_private(owner, BindRequest { workspace, branch })
         });
-        self.bound_or_released(bound)
-            .map_err(|refusal| refusal.to_string())
+        self.bound_or_released(bound).map_err(|refusal| {
+            crate::lookup::bind_admission(&refusal)
+                .unwrap_or_else(|| crate::lookup::failed(refusal))
+        })
     }
 
     /// [`Self::bind`] of Branch `branch` of `project` by name: the bind

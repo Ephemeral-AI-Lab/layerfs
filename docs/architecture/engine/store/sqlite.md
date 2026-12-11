@@ -711,7 +711,7 @@ Measured by `mount::round_trips` and `postgresql_gc::sessions`:
 
 | Operation | Writer (statements / tx) | Notes |
 | --- | --- | --- |
-| Mount registration (`gc_register`) | `3 / 1` (was `5 / 1`) | Clean Branch mounts run one conditional `INSERT … SELECT … WHERE EXISTS (branch) AND NOT EXISTS (conflicts)` (`sql/sqlite/gc/intent/mount_insert.sql`) inside `BEGIN IMMEDIATE`; any conflict, missing Branch, dead owner to settle, or existing `op_id` falls through inside the same transaction. |
+| Mount registration (`gc_register`) | `3 / 1` (was `5 / 1`) | Clean Branch mounts run one conditional `INSERT … SELECT … WHERE EXISTS (branch) AND NOT EXISTS (conflicts)` (`sql/sqlite/gc/intent/mount_insert.sql`) inside `BEGIN IMMEDIATE`; any conflict, missing Branch, dead owner to settle, or existing `op_id` falls through inside the same transaction. The conflicts are live Init, removal and compaction rows (`gc_intent_ops_branch`); a merge or publish row is none, so a mount, and a file call's private bind, is admitted while another Branch publishes. |
 | Mount release (`gc_release`) | `3 / 1` | `BEGIN IMMEDIATE`, `DELETE … RETURNING`, `COMMIT`. Accepted floor: every SQLite write runs inside a directory-flocked, file-identity-checked `BEGIN IMMEDIATE` transaction. |
 | `Store::bind` Workspace reader | `47 / 4` (first), `42 / 4` (repeated) | ~36 statements (2 txs) are the fresh `open_read_only` profile/schema check plus 6 statements (2 txs) for the snapshot and removal markers (and 5 first-time content reads). SQLite intentionally keeps no idle Workspace reader, because an idle reader pins `-wal`/`-shm` open across compaction exclusion and last-close WAL checkpointing. |
 
