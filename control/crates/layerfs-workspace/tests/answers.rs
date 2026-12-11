@@ -451,3 +451,99 @@ fn a_held_fuse_mount_names_no_forced_unmount() {
         assert!(!refusal.detail.get_text("fix").unwrap().contains("--force"));
     }
 }
+
+fn refused_commit(
+    markers: bool,
+    conflicts: Vec<(&str, layerfs_content::merge::ConflictKind, usize)>,
+) -> layerfs_protocol::sdk::SdkRefusal {
+    use layerfs_content::merge::{Conflict, Hunk};
+    let conflicts = (conflicts.into_iter())
+        .map(|(path, kind, hunks)| Conflict {
+            path: path.to_owned(),
+            kind,
+            hunks: (0..hunks)
+                .map(|line| Hunk {
+                    line: line + 1,
+                    ours: vec!["ours".to_owned()],
+                    theirs: vec!["theirs".to_owned()],
+                })
+                .collect(),
+        })
+        .collect();
+    let report = layerfs_protocol::daemon::ConflictReport {
+        head: None,
+        base: None,
+        markers,
+        conflicts,
+        lww: Vec::new(),
+        written: vec!["/package.json".to_owned()],
+        truncated: false,
+    };
+    let reply = layerfs_sandbox::route::daemon::workspace::CommitReply::Conflict(Box::new(report));
+    layerfs_workspace::machine::values::commit(&reply).unwrap_err()
+}
+
+/// A refused Commit's message agrees with its detail (shop run 2026-12-11:
+/// "markers are written" beside `markers: false`). A merge that conflicted
+/// says it is in the Workspace now, how many files carry markers, and both
+/// ways on; `merged` and `markers_written` say the same in fields, and
+/// `markers` stays true only for marker blocks an earlier merge left.
+#[test]
+fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
+    use layerfs_content::merge::ConflictKind::{Binary, Content};
+    let merged = refused_commit(
+        false,
+        vec![
+            ("/package-lock.json", Content, 2),
+            ("/package.json", Content, 1),
+        ],
+    );
+    assert_eq!(merged.code, "Conflict");
+    assert_eq!(
+        merged.message,
+        "the head moved and 2 file(s) conflict with this Workspace; nothing was committed. \
+         The Workspace now holds the merge with the new head (commit): the head's changes, and \
+         conflict markers in 2 of them. Fix those files and commit again, or unmount with \
+         --discard and mount again at the head to redo the change there"
+    );
+    assert!(!merged.message.contains("markers are written"));
+    assert_eq!(merged.detail.get("markers"), Some(&SdkValue::Bool(false)));
+    assert_eq!(merged.detail.get("merged"), Some(&SdkValue::Bool(true)));
+    assert_eq!(merged.detail.get_int("markersWritten"), Some(2));
+
+    let mixed = refused_commit(
+        false,
+        vec![("/a.txt", Content, 1), ("/logo.png", Binary, 0)],
+    );
+    assert!(
+        mixed
+            .message
+            .contains("conflict markers in 1 of them; 1 keep one side's version."),
+        "{}",
+        mixed.message
+    );
+    assert_eq!(mixed.detail.get_int("markersWritten"), Some(1));
+    let binary = refused_commit(false, vec![("/logo.png", Binary, 0)]);
+    assert!(
+        binary
+            .message
+            .contains("no conflict markers: 1 of them keep one side's version."),
+        "{}",
+        binary.message
+    );
+    assert_eq!(binary.detail.get_int("markersWritten"), Some(0));
+
+    let left = refused_commit(
+        true,
+        vec![("/a.txt", layerfs_content::merge::ConflictKind::Markers, 0)],
+    );
+    assert_eq!(
+        left.message,
+        "1 file(s) still contain conflict markers from an earlier merge; nothing was committed. \
+         Remove every marker block and commit again, or unmount with --discard and mount again \
+         at the head to redo the change there"
+    );
+    assert_eq!(left.detail.get("markers"), Some(&SdkValue::Bool(true)));
+    assert_eq!(left.detail.get("merged"), Some(&SdkValue::Bool(false)));
+    assert_eq!(left.detail.get_int("markersWritten"), Some(0));
+}

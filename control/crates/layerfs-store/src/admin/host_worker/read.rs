@@ -559,10 +559,19 @@ pub(crate) fn routed(
     // rows copy the basename into both name and path. Allow six JSON bytes
     // per input byte, duplicated header fields, and fixed reply metadata.
     // The other routed reads answer within the engine's own reply budgets:
-    // 48 KiB for glob, grep, history, blame and commit diff pages, 64 KiB for
+    // 48 KiB for glob, grep, history, blame and commit diff pages (128 KiB
+    // for a commit diff page narrowed by `path`), 64 KiB for
     // commit and branch list pages (a message is at most 4 KiB), a few KiB
     // for commit get and the statistics, all far under this bound.
     const _: () = assert!(12 * 48 * 1024 + 2 * HOST_MAX_REQUEST + 4096 <= HOST_MAX_REPLY);
+    // A commit diff page narrowed by `path` has its own, larger budget; its
+    // rows are not duplicated, so six JSON bytes per budget byte.
+    const _: () = assert!(
+        6 * layerfs_store_service::filesystem::compare::diff::SCOPED_REPLY_BUDGET
+            + 2 * HOST_MAX_REQUEST
+            + 4096
+            <= HOST_MAX_REPLY
+    );
     let project = match checked.store_wide() {
         true => "",
         false => target.project.as_str(),

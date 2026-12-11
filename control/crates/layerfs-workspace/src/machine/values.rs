@@ -6,7 +6,7 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{ConflictReport, ForcedOutcome, WorkspaceStatus};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -130,21 +130,22 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
         )),
         CommitReply::Conflict(report) => Err(SdkRefusal {
             code: "Conflict".to_owned(),
-            message: if report.markers {
-                format!(
-                    "{} file(s) still contain conflict markers; nothing committed",
-                    report.conflicts.len()
-                )
-            } else {
-                format!(
-                    "the head moved and {} file(s) conflict with this Workspace; markers are written and nothing was committed",
-                    report.conflicts.len()
-                )
-            },
+            message: conflict_message(report),
             detail: SdkValue::map([
                 ("head", head(report.head)),
                 ("base", head(report.base)),
+                // true: refused for marker blocks an earlier merge left (no
+                // merge ran); false: this Commit merged the moved head
                 ("markers", SdkValue::Bool(report.markers)),
+                ("merged", SdkValue::Bool(!report.markers)),
+                (
+                    "markersWritten",
+                    SdkValue::Int(if report.markers {
+                        0
+                    } else {
+                        marked(report) as i64
+                    }),
+                ),
                 ("conflicts", conflicts(&report.conflicts)),
                 ("lww", lww(&report.lww)),
                 (
@@ -179,6 +180,48 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
             ]),
         }),
     }
+}
+
+/// The conflicts of `report` the merge wrote marker blocks into: a text
+/// file both sides changed or added, and the kept side of a text file one
+/// side deleted (its hunk is the whole file). A binary, type or mode
+/// conflict keeps one side's entry unmarked.
+fn marked(report: &ConflictReport) -> usize {
+    (report.conflicts.iter())
+        .filter(|conflict| match conflict.kind.as_str() {
+            "content" | "add/add" => true,
+            "modify/delete" | "delete/modify" => !conflict.hunks.is_empty(),
+            _ => false,
+        })
+        .count()
+}
+
+/// The message of a refused Commit: what is in the Workspace now and the
+/// two ways on. A merge that conflicted is installed in the Workspace,
+/// which then follows the new head; nothing is published either way.
+pub fn conflict_message(report: &ConflictReport) -> String {
+    let count = report.conflicts.len();
+    let redo = "or unmount with --discard and mount again at the head to redo the change there";
+    if report.markers {
+        return format!(
+            "{count} file(s) still contain conflict markers from an earlier merge; nothing was \
+             committed. Remove every marker block and commit again, {redo}"
+        );
+    }
+    let marked = marked(report);
+    let unmarked = count - marked;
+    let held = match (marked, unmarked) {
+        (marked, 0) => format!("conflict markers in {marked} of them"),
+        (0, unmarked) => format!("no conflict markers: {unmarked} of them keep one side's version"),
+        (marked, unmarked) => {
+            format!("conflict markers in {marked} of them; {unmarked} keep one side's version")
+        }
+    };
+    format!(
+        "the head moved and {count} file(s) conflict with this Workspace; nothing was committed. \
+         The Workspace now holds the merge with the new head (commit): the head's changes, and \
+         {held}. Fix those files and commit again, {redo}"
+    )
 }
 
 /// `sandbox.unmount` with `force`: what the forced teardown established.

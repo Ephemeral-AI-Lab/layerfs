@@ -540,7 +540,10 @@ fn parent(saved: &Saved) -> Option<NodeId> {
 /// on `main`, of its publications. The answer's `at` is the Commit the
 /// first page started at, which a later page names as `at` beside `after`:
 /// it then lists what that Commit's history holds even if the Branch has
-/// moved, and is refused `NoSuchCommit` when that Commit is gone.
+/// moved, and is refused `NoSuchCommit` when that Commit is gone. A
+/// Branch's list holds only its own Commits, so its last page also answers
+/// `forkedFrom`, the node the Branch was forked at: a fresh fork lists no
+/// Commit, and its head is that node.
 pub fn commits(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
@@ -548,7 +551,14 @@ pub fn commits(
     from: From<'_>,
     limit: args::Arg<usize>,
 ) -> Answer {
-    let head = head(store, stack, branch)?;
+    let record = match branch == MAIN {
+        true => None,
+        false => Some(args::branch(store, stack, branch)?),
+    };
+    let head = match &record {
+        Some(record) => args::branch_node(record),
+        None => NodeId::Layer(stack.head_layer),
+    };
     let limit = limit?;
     let chain = |node: NodeId| match (node, branch == MAIN) {
         (NodeId::Layer(_), true) | (NodeId::Commit(_), false) => Some(node),
@@ -606,8 +616,13 @@ pub fn commits(
             break;
         }
     }
+    let last = !page.more;
     let mut fields = page.answer("commit");
     fields.push(("at", SdkValue::opt_text(start.map(node_text))));
+    if let (Some(record), true) = (&record, last) {
+        let fork = (record.forked_from).unwrap_or(NodeId::Layer(record.base_layer));
+        fields.push(("forkedFrom", SdkValue::text(node_text(fork))));
+    }
     crate::filesystem::root::answer(fields)
 }
 

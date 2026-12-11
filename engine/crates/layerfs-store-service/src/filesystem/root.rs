@@ -425,12 +425,41 @@ pub fn size_in(cached: &Cached, entry: &EntryFacts) -> Result<u64, SdkRefusal> {
     }
 }
 
+/// Why a regular file has no text to compare by lines; a larger file
+/// orders after a binary one, the reason a pair reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum NoText {
+    /// Not UTF-8 text, or it holds a NUL byte.
+    Binary,
+    /// Larger than [`MAXIMUM_TEXT_BYTES`], the most a line diff compares.
+    TooLarge,
+}
+
+impl NoText {
+    /// The SDK's name for the reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
 /// A regular file's text within the text bound; `None` for anything else, a
 /// binary file or a larger one.
 pub fn text(
     reader: &dyn AuthenticatedObjects,
     entry: Option<EntryFacts>,
 ) -> Result<Option<String>, SdkRefusal> {
+    Ok(text_or_why(reader, entry)?.and_then(Result::ok))
+}
+
+/// [`text`], saying why a regular file has none: `None` for anything that
+/// is not a regular file.
+pub fn text_or_why(
+    reader: &dyn AuthenticatedObjects,
+    entry: Option<EntryFacts>,
+) -> Result<Option<Result<String, NoText>>, SdkRefusal> {
     let Some(entry) = entry.filter(|entry| entry.value.kind == InodeKind::RegularFile) else {
         return Ok(None);
     };
@@ -445,8 +474,10 @@ pub fn text(
         )
     });
     match read {
-        Ok(_) => Ok(as_text(&bytes).map(str::to_owned)),
-        Err(ContentError::BoundedCapacityExceeded { .. }) => Ok(None),
+        Ok(_) => Ok(Some(
+            as_text(&bytes).map(str::to_owned).ok_or(NoText::Binary),
+        )),
+        Err(ContentError::BoundedCapacityExceeded { .. }) => Ok(Some(Err(NoText::TooLarge))),
         Err(error) => Err(args::content(error)),
     }
 }

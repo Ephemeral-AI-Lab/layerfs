@@ -535,3 +535,90 @@ fn unreadable_exec_records_answer_running_and_commands_null() {
     };
     unknown(&records[0]);
 }
+
+/// A list filtered by `--by` or `--project` names a Sandbox it could not
+/// read only when that Sandbox may hold a Workspace the filter selects:
+/// another caller's lost Sandbox on this host (its records in the home, none
+/// matching) is left out, while the whole-home list names every one. A
+/// Sandbox whose records its machine's worker keeps, unread, is still named.
+#[test]
+fn a_filtered_list_leaves_out_unrelated_lost_sandboxes() {
+    let fx = Fixture::new("unrelated-lost");
+    let host = layerfs_home::names::HOST_MACHINE;
+    let lost = |name: &str| {
+        write_entity(
+            &paths::sandbox_record(&fx.0, name),
+            &SdkValue::map([
+                ("name", SdkValue::text(name)),
+                ("machine", SdkValue::text(host)),
+                ("id", SdkValue::text("runtime")),
+                ("reason", SdkValue::text("lost")),
+            ]),
+        )
+        .unwrap();
+    };
+    let make = |sandbox: &str, id: usize, caller: &str| {
+        let file = paths::workspace_dir(&fx.0, sandbox).join(format!("{id:064x}.json"));
+        layerfs_sandbox::record::WorkspaceRecord::mounted_by(
+            format!("{id:064x}"),
+            Some("w"),
+            ("project", "store"),
+            ("dev", "/w"),
+            id as i64,
+            Some(caller),
+        )
+        .write(&file)
+        .unwrap();
+    };
+    fx.sandbox("mine", host);
+    make("mine", 1, "user_me");
+    lost("lost-empty");
+    lost("lost-mine");
+    make("lost-mine", 2, "user_me");
+    lost("lost-other");
+    make("lost-other", 3, "user_other");
+    fx.sandbox("on-stopped", "stopped");
+    write_entity(
+        &paths::machine_record(&fx.0, "stopped"),
+        &SdkValue::map([
+            ("name", SdkValue::text("stopped")),
+            ("platform", SdkValue::text("lima")),
+            ("state", SdkValue::text("stopped")),
+        ]),
+    )
+    .unwrap();
+    let listed = |by: Option<&str>, project: Option<&str>| {
+        list(
+            &fx.0,
+            &ListRequest {
+                by: by.map(str::to_owned),
+                project: project.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let all = listed(None, None);
+    assert_eq!(
+        rows(&all, "not_listed", "sandbox"),
+        ["lost-empty", "lost-mine", "lost-other", "on-stopped"]
+    );
+    let mine = listed(Some("user_me"), None);
+    assert_eq!(rows(&mine, "items", "workspace"), ["mine:w"]);
+    assert_eq!(
+        rows(&mine, "not_listed", "sandbox"),
+        ["lost-mine", "on-stopped"]
+    );
+    let nobody = listed(Some("user_nobody"), None);
+    assert_eq!(rows(&nobody, "not_listed", "sandbox"), ["on-stopped"]);
+    let other_project = listed(None, Some("store/other"));
+    assert_eq!(
+        rows(&other_project, "not_listed", "sandbox"),
+        ["on-stopped"]
+    );
+    let project = listed(None, Some("store/project"));
+    assert_eq!(
+        rows(&project, "not_listed", "sandbox"),
+        ["lost-mine", "lost-other", "on-stopped"]
+    );
+}

@@ -17,7 +17,10 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
         "file.grep" => grep(value),
         "file.edit" | "file.apply" => changes(value, call),
         "file.blame" => blame(value),
-        "commit.diff" if patch => diff(value),
+        "commit.diff" if patch => diff(value, scoped(words)),
+        "commit.list" if items(value).is_empty() && value.get_text("forked_from").is_some() => {
+            since_fork(value)
+        }
         _ => output::readable(&without(value, "next_cursor"), call.form),
     };
     output::write_stdout(&empty_page(printed, value))?;
@@ -62,6 +65,17 @@ pub fn empty_page(printed: String, value: &SdkValue) -> String {
         Some(_) if printed == "(none)\n" => "(none on this page)\n".to_owned(),
         _ => printed,
     }
+}
+
+/// An empty `commit list` of a Branch: it lists only the Branch's own
+/// Commits, so a fresh fork has none and its head is the node it was
+/// forked at.
+pub fn since_fork(value: &SdkValue) -> String {
+    let fork = value.get_text("forked_from").unwrap_or_default();
+    format!(
+        "(none: no Commits since the Branch was forked at {fork}, its head; \
+         `commit list <project> main` lists the history before it)\n"
+    )
 }
 
 /// Show the head followed by the numbered lines of each applied operation:
@@ -246,13 +260,13 @@ type PatchLine<'a> = (char, &'a str, bool);
 /// takes it back. The rows split the text on LF, as the Store compared it:
 /// the last row of a side has no newline, and an empty last row is the
 /// newline that ends the file.
-fn diff(value: &SdkValue) -> String {
+fn diff(value: &SdkValue, scoped: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for item in items(value) {
         let path = item.get_text("path").unwrap_or_default();
         let Some(SdkValue::List(rows)) = item.get("hunks") else {
-            output::diagnostic(&format!("layerfs: no text diff for {path}"));
+            output::diagnostic(&no_text_diff(item, path, scoped));
             continue;
         };
         if path.contains(['\t', '\r', '\n']) {
@@ -305,6 +319,36 @@ fn diff(value: &SdkValue) -> String {
         }
     }
     out
+}
+
+/// Whether the command line narrowed the diff with `--path`.
+fn scoped(words: &[String]) -> bool {
+    (words.iter()).any(|word| word == "--path" || word.starts_with("--path="))
+}
+
+/// Why `item`, a listed change, shows no lines, and how to read them when
+/// it has some: binary, past the 1 MiB a line diff compares, or left out
+/// because the answer was full.
+pub fn no_text_diff(item: &SdkValue, path: &str, scoped: bool) -> String {
+    let read = format!(
+        "compare the two sides with `layerfs file read <project> <branch> {path} --at <commit>`, \
+         the Commits `commit diff --detail` names as from and to"
+    );
+    let why = match (item.get_text("no_text"), item.get_bool("hunks_omitted")) {
+        (Some("binary"), _) => "a binary file (not UTF-8 text, or it holds a NUL byte)".to_owned(),
+        (Some("too_large"), _) => {
+            format!("a side is larger than 1 MiB, the most a line diff compares; {read}")
+        }
+        (_, true) if scoped => {
+            format!("its lines do not fit one answer (128 KiB with --path); {read}")
+        }
+        (_, true) => format!(
+            "its lines did not fit this answer beside the other files; \
+             read them alone with `--path {path}`"
+        ),
+        _ => "no lines changed (a folder, a link, or only its mode or time changed)".to_owned(),
+    };
+    format!("layerfs: no text diff for {path}: {why}")
 }
 
 /// The rows as patch lines: each side's last row ends without a newline,
