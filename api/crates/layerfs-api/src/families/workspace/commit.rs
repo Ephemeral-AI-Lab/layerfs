@@ -36,7 +36,11 @@ pub(crate) const CALL: Call = call(
     "workspace",
     "commit",
     &[a("workspace", Text)],
-    &[MESSAGE, opt("expected", Name), opt("force", Bool)],
+    &[
+        MESSAGE,
+        opt("expected", Name).commit_id(),
+        opt("force", Bool),
+    ],
     "commit a Workspace's changes to its Branch",
     run,
 )

@@ -1269,3 +1269,63 @@ fn a_remedy_step_s_argv_is_the_call_table_s() {
         assert!(words.join(" ").starts_with(&shell), "{name}: {words:?}");
     }
 }
+
+/// An empty Commit id (`--expected ""` from a failed shell lookup) is
+/// refused `InvalidInput` as the Store refuses any text that is no Commit
+/// id, before any route is chosen: in an empty home, so no Store is read.
+#[test]
+fn an_empty_commit_id_is_refused_before_any_route() {
+    let refusal =
+        "InvalidInput: `` is not a Commit id: give its 66 characters, or a prefix of 8 or more";
+    let mut marked = Vec::new();
+    for entry in layerfs_api::calls() {
+        let all = || entry.args.iter().chain(entry.options);
+        for guard in all().filter(|arg| arg.commit_id) {
+            marked.push(format!("{}.{}", entry.name(), guard.name));
+            let args: Vec<(&str, SdkValue)> = all()
+                .filter(|arg| arg.name == guard.name || !arg.optional || arg.required)
+                .map(|arg| {
+                    let value = match arg.kind {
+                        _ if arg.name == guard.name => t(""),
+                        Kind::Project => t("shop/api"),
+                        Kind::Int => SdkValue::Int(1),
+                        Kind::Bool => SdkValue::Bool(true),
+                        Kind::Json => SdkValue::List(Vec::new()),
+                        _ if arg.name == "path" || arg.name == "to" => t("/a"),
+                        _ => t("x"),
+                    };
+                    (arg.name, value)
+                })
+                .collect();
+            let name = entry.name();
+            assert_eq!(code(&name, map(&args)), refusal, "{name} {}", guard.name);
+        }
+    }
+    // every head guard, path guard and `at`, and the references that may
+    // name a Commit
+    for entry in layerfs_api::calls() {
+        for arg in entry.options {
+            if matches!(arg.name, "expected" | "unchanged_since" | "at") {
+                assert!(arg.commit_id, "{}.{}", entry.name(), arg.name);
+            }
+        }
+    }
+    for named in [
+        "file.write.unchanged_since",
+        "file.edit.expected",
+        "file.rm.unchanged_since",
+        "file.mv.expected",
+        "file.cp.from",
+        "file.apply.expected",
+        "commit.get.commit",
+        "commit.diff.ref",
+        "commit.diff.from",
+        "branch.fork.from",
+        "branch.fork.at",
+        "branch.merge.expected",
+        "branch.publish.expected",
+        "workspace.commit.expected",
+    ] {
+        assert!(marked.iter().any(|m| m == named), "{named} is not marked");
+    }
+}

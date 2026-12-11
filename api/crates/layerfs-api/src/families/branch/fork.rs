@@ -18,8 +18,12 @@ const FORM: Form = Form::of(
 pub(crate) const CALL: Call = call(
     "branch",
     "fork",
-    &[a("project", Project), a("name", Name), opt("from", Name)],
-    &[opt("at", Name)],
+    &[
+        a("project", Project),
+        a("name", Name),
+        opt("from", Name).commit_id(),
+    ],
+    &[opt("at", Name).commit_id()],
     "a new Branch from another Branch's head, or from a Commit",
     run,
 )

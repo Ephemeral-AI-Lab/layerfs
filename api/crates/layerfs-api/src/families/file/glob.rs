@@ -38,7 +38,7 @@ pub(crate) const CALL: Call = call(
     &[
         opt("patterns", Json).redact(),
         opt("exclude", Text).redact(),
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],

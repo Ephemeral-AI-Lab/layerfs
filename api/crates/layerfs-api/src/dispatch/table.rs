@@ -81,6 +81,10 @@ pub struct Arg {
     /// call before any effect, and Node and MCP mark it required.
     /// Positionals say this with `optional` instead.
     pub required: bool,
+    /// Whether it names a Commit (`expected`, `unchanged_since`, `at`) or a
+    /// reference that may be one (`from`, `ref`): an empty value is refused
+    /// `InvalidInput` before any route is chosen, never read as left out.
+    pub commit_id: bool,
 }
 
 impl Arg {
@@ -122,6 +126,14 @@ impl Arg {
     pub const fn required(self) -> Arg {
         Arg {
             required: true,
+            ..self
+        }
+    }
+
+    /// This argument, naming a Commit or a reference ([`Arg::commit_id`]).
+    pub const fn commit_id(self) -> Arg {
+        Arg {
+            commit_id: true,
             ..self
         }
     }
@@ -359,6 +371,7 @@ pub const fn a(name: &'static str, kind: Kind) -> Arg {
         shell: None,
         repeat: false,
         required: false,
+        commit_id: false,
     }
 }
 
@@ -372,6 +385,7 @@ pub const fn opt(name: &'static str, kind: Kind) -> Arg {
         shell: None,
         repeat: false,
         required: false,
+        commit_id: false,
     }
 }
 

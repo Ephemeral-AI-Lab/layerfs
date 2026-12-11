@@ -48,7 +48,7 @@ pub(crate) const CALL: Call = call(
     "list",
     &[a("project", Project), a("branch", Name)],
     &[
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],

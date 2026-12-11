@@ -1222,3 +1222,67 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// An empty head or path guard (`--expected ""`, `--unchanged-since ""`)
+/// and an empty `at` or `from` are refused `InvalidInput` as any text that
+/// is no Commit id is, on the direct route, and nothing is committed.
+#[test]
+fn an_empty_commit_id_is_refused_and_commits_nothing() {
+    let (home, _folder) = project();
+    write(&home, "/a.txt", t("a\n"));
+    let listed = |home: &Path| items(&ok(home, "commit.list", &[p(), dev()])).len();
+    let before = listed(&home);
+    let change = SdkValue::List(vec![SdkValue::map([
+        ("op", t("write")),
+        ("path", t("/z")),
+        ("content", t("z")),
+    ])]);
+    let writes: Vec<(&str, Vec<(&str, SdkValue)>)> = vec![
+        (
+            "file.write",
+            vec![("path", t("/a.txt")), ("content", t("b\n"))],
+        ),
+        (
+            "file.edit",
+            vec![
+                ("path", t("/a.txt")),
+                ("old_string", t("a")),
+                ("new_string", t("b")),
+            ],
+        ),
+        ("file.rm", vec![("path", t("/a.txt"))]),
+        ("file.mv", vec![("from", t("/a.txt")), ("to", t("/b.txt"))]),
+        ("file.cp", vec![("path", t("/a.txt")), ("to", t("/b.txt"))]),
+        ("file.apply", vec![("changes", change)]),
+    ];
+    let mut tried = Vec::new();
+    for (name, args) in &writes {
+        for guard in ["expected", "unchanged_since"] {
+            tried.push((*name, args.clone(), guard));
+        }
+    }
+    tried.push(("file.mkdir", vec![("path", t("/d"))], "expected"));
+    tried.push((
+        "file.cp",
+        vec![("path", t("/a.txt")), ("to", t("/b.txt"))],
+        "from",
+    ));
+    for read in ["file.read", "file.stat", "file.history", "file.blame"] {
+        tried.push((read, vec![("path", t("/a.txt"))], "at"));
+    }
+    for (name, args, guard) in tried {
+        let mut all = vec![p(), dev()];
+        all.extend(args);
+        all.push((guard, t("")));
+        let refusal = refused(&home, name, &all);
+        assert_eq!(refusal.code, "InvalidInput", "{name} {guard}: {refusal:?}");
+        assert_eq!(
+            refusal.message,
+            "`` is not a Commit id: give its 66 characters, or a prefix of 8 or more",
+            "{name} {guard}"
+        );
+    }
+    assert_eq!(listed(&home), before);
+    let read = ok(&home, "file.read", &[p(), dev(), ("path", t("/a.txt"))]);
+    assert_eq!(read.get_text("text"), Some("a\n"));
+}

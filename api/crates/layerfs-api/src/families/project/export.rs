@@ -30,7 +30,7 @@ pub(crate) const CALL: Call = call(
     &[a("project", Project), a("destination", Text)],
     &[
         opt("branch", Name),
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("build_against", Name),
         PROGRESS,
     ],

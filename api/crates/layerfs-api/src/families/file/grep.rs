@@ -50,7 +50,7 @@ pub(crate) const CALL: Call = call(
         opt("files_only", Bool),
         opt("count", Bool),
         opt("paths", Json).redact(),
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],
