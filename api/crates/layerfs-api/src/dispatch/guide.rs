@@ -159,6 +159,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "the Branch counted; main when left out",
     ),
     (
+        "project.stats",
+        "path",
+        "count only below this folder, or this one file, such as /src/app",
+    ),
+    (
         "project.export",
         "branch",
         "the Branch exported; main when left out",

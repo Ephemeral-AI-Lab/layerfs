@@ -1,6 +1,6 @@
 //! `project.stats`: entry counts and size of the tree at a Branch's head or
 //! a Commit.
-use crate::dispatch::table::Kind::{Name, Project};
+use crate::dispatch::table::Kind::{Name, Project, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form};
 use layerfs_home::reply::outcome::Outcome;
@@ -28,7 +28,11 @@ pub(crate) const CALL: Call = call(
     "project",
     "stats",
     &[a("project", Project)],
-    &[opt("branch", Name), opt("at", Name).commit_id()],
+    &[
+        opt("branch", Name),
+        opt("at", Name).commit_id(),
+        opt("path", Text).redact_path(),
+    ],
     "entry counts and size of the tree at a Branch's head or a Commit",
     run,
 )
@@ -41,6 +45,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         project: args.get_text("project").unwrap_or("").to_owned(),
         branch: args.get_text("branch").unwrap_or("main").to_owned(),
         at: args.get_text("at").map(str::to_owned),
+        path: args.get_text("path").map(str::to_owned),
     };
     let (home, events) = context.parts();
     stats(home, events, &request)

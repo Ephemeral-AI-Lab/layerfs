@@ -483,7 +483,7 @@ impl ReadMethod {
                 }) && valid_limit(args.get_int("limit"))
             }
             Self::ProjectStats => fields.iter().all(|(name, value)| match name.as_str() {
-                "branch" | "commit" => matches!(value, SdkValue::Text(_)),
+                "branch" | "commit" | "path" => matches!(value, SdkValue::Text(_)),
                 _ => false,
             }),
             Self::StoreStats => fields.is_empty(),

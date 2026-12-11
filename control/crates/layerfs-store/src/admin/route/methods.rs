@@ -181,7 +181,9 @@ impl StoreOp<'_> {
         let mut args = Args::default();
         match self {
             Self::Statistics => &mut args,
-            Self::ProjectStats(r) => args.at(&r.branch, r.at.as_deref()),
+            Self::ProjectStats(r) => args
+                .at(&r.branch, r.at.as_deref())
+                .opt("path", r.path.as_deref()),
             Self::HidePath(r) => args.text("path", &r.path),
             Self::ListBranches { name, page } => args.opt("name", *name).int("limit", page.size),
             Self::Branches { names, limit } => args

@@ -18,8 +18,10 @@ use std::sync::Arc;
 /// `project.stats`: resolve the Branch-qualified immutable pin once, then
 /// count it. The pin (`commit`) is a full id or a prefix of 8 or more
 /// characters, resolved by the catalog in one read; it must be in the
-/// Branch's history.
+/// Branch's history. `path`, when given, counts only that folder, file or
+/// symlink.
 pub fn stats(service: &StoreService, args: &SdkValue) -> Answer {
+    let path = crate::families::args::optional_path(args)?;
     let stack = project(service, args)?;
     let branch = args.get_text("branch").unwrap_or(MAIN);
     let node = stats_pin(&service.store, &stack, branch, args.get_text("commit"))?;
@@ -35,6 +37,7 @@ pub fn stats(service: &StoreService, args: &SdkValue) -> Answer {
         &reader,
         &snap,
         crate::families::args::text(args, "project")?,
+        &path,
     )
 }
 

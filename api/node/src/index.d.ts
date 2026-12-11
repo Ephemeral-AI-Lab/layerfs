@@ -180,6 +180,7 @@ export interface ProjectListOptions extends CallOptions {
 export interface ProjectStatsOptions extends CallOptions {
   branch?: string;
   at?: string;
+  path?: string;
 }
 
 /** Options of `project.doctor`; an unknown option is refused. */

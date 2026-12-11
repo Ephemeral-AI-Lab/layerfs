@@ -206,8 +206,8 @@ $ layerfs project get shop/api
 Entry counts and size of the tree at a Branch's head or a Commit.
 
 ```text
-CLI     layerfs project stats <project> [--branch B] [--at C]
-Node    await layerfs.project.stats(project, { branch, at })
+CLI     layerfs project stats <project> [--branch B] [--at C] [--path P]
+Node    await layerfs.project.stats(project, { branch, at, path })
 ```
 
 | Argument | Kind | Rule |
@@ -215,6 +215,7 @@ Node    await layerfs.project.stats(project, { branch, at })
 | `project` | project | `<store>/<project>` |
 | `branch` option | name | the Branch counted; default `main` |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
+| `path` option | text | count only what is below this folder, or this one file or symlink: an absolute path in the project |
 
 | Answer | Keys |
 | --- | --- |
@@ -233,6 +234,13 @@ less the files `project hide-path` hides. The walk shares the saved-read
 work bound; past it the counts are partial and `partial: true`, never a
 silent cap. An object read error is a refusal, not a partial answer
 ([`tree/stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
+
+With `--path`, only what is below that folder is counted (the folder
+itself left out), or that one file or symlink. `size` is then the summed
+length of the visible files it reached, a hard link once per path: the
+bytes `project export --path` writes, so a client can show an export's
+progress against it. A missing path is refused `NotFound`, and a path
+`project hide-path` hides is refused like a read of it.
 
 ```console
 $ layerfs project stats shop/api

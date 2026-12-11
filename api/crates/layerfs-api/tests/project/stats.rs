@@ -285,3 +285,62 @@ fn hidden_paths_are_not_counted() {
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(source).unwrap();
 }
+
+/// `path` counts only below a folder, or one file or symlink; its size is
+/// the summed length of the files reached (a hard link per path), and a
+/// missing or hidden path is refused.
+#[test]
+fn a_path_counts_one_folder_or_file() {
+    let home = folder("path-home");
+    call(&home, "store.create", &[("name", t("trees"))]);
+    let source = folder("path-source");
+    std::fs::create_dir_all(source.join("app/lib")).unwrap();
+    std::fs::write(source.join("app/main.rs"), "hello").unwrap();
+    std::fs::write(source.join("app/lib/x.rs"), "abc").unwrap();
+    std::fs::hard_link(source.join("app/main.rs"), source.join("app/alias.rs")).unwrap();
+    symlink("main.rs", source.join("app/link")).unwrap();
+    std::fs::write(source.join("other.txt"), "0123456789").unwrap();
+    call(
+        &home,
+        "project.init",
+        &[
+            ("project", t("trees/p")),
+            ("folder", t(source.to_str().unwrap())),
+        ],
+    );
+    let stats = |path: &str| {
+        layerfs_api::call(
+            Some(crate::root::root_of(&home)),
+            "project.stats",
+            args(
+                "project.stats",
+                &[("project", t("trees/p")), ("path", t(path))],
+            ),
+            &mut |_| {},
+        )
+    };
+    // below /app: main.rs, alias.rs (per path), lib/x.rs, link, lib
+    check_counts(&stats("/app").unwrap(), 3, 1, 1, 13);
+    check_counts(&stats("/app/lib").unwrap(), 1, 0, 0, 3);
+    check_counts(&stats("/other.txt").unwrap(), 1, 0, 0, 10);
+    check_counts(&stats("/app/link").unwrap(), 0, 0, 1, 0);
+    let whole = stats("/").unwrap();
+    assert_eq!(whole.get_int("file_count"), Some(4), "{whole:?}");
+    for path in ["app", "/app/", "/app/../other.txt"] {
+        let refusal = stats(path).unwrap_err();
+        assert_eq!(refusal.code, "InvalidInput", "{path}: {refusal:?}");
+    }
+    let refusal = stats("/missing").unwrap_err();
+    assert_eq!(refusal.code, "NotFound", "{refusal:?}");
+    call(
+        &home,
+        "project.hide_path",
+        &[("project", t("trees/p")), ("path", t("/app/lib"))],
+    );
+    let refusal = stats("/app/lib/x.rs").unwrap_err();
+    assert_eq!(refusal.code, "NotFound", "{refusal:?}");
+    check_counts(&stats("/app").unwrap(), 2, 0, 1, 10);
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(source).unwrap();
+}
