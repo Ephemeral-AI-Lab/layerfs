@@ -1,8 +1,11 @@
 //! Commit options, merged Commits and conflict reports on the control wire.
 //!
-//! A conflict report is bounded by the control record. Conflicts and hunk
-//! lines are written while they fit. Text fields are cut at UTF-8 boundaries,
-//! and omitted hunk lines or clipped hunk text set `truncated`.
+//! A conflict report is bounded by the control record. Conflicts, then each
+//! kept conflict's hunks, are written while they fit, and the hunks of one
+//! conflict leave room for the headers of the conflicts after it (#689).
+//! A kept hunk keeps all its lines. Text fields are cut at UTF-8
+//! boundaries, and omitted conflicts or hunks, or clipped hunk text, set
+//! `truncated`.
 use crate::{
     daemon::history::{
         boolean, head, node, outcome, put_head, put_node, put_outcome, put_token, token,
@@ -236,6 +239,22 @@ pub(crate) fn lines(input: &mut Reader<'_>) -> Result<Vec<String>, ControlError>
     (0..count).map(|_| input.text(TEXT_FIELD_LIMIT)).collect()
 }
 
+/// Bytes a conflict takes before its hunks: path, kind and hunk count.
+fn header_size(conflict: &Conflict) -> usize {
+    conflict.path.len().min(TEXT_FIELD_LIMIT) + 5
+}
+
+/// Bytes a hunk takes: its line, both line counts and its clipped lines.
+fn hunk_size(hunk: &Hunk) -> usize {
+    let lines = |lines: &[String]| -> usize {
+        lines
+            .iter()
+            .map(|line| line.len().min(TEXT_FIELD_LIMIT) + 2)
+            .sum()
+    };
+    8 + lines(&hunk.ours) + lines(&hunk.theirs)
+}
+
 pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(), ControlError> {
     put_head(out, value.head)?;
     put_head(out, value.base)?;
@@ -245,18 +264,30 @@ pub(crate) fn put_report(out: &mut Writer, value: &ConflictReport) -> Result<(),
         .conflicts
         .iter()
         .scan(0usize, |size, conflict| {
-            *size += conflict.path.len().min(TEXT_FIELD_LIMIT) + 8;
+            *size += header_size(conflict);
             Some(*size)
         })
         .take_while(|size| fits(out, *size))
         .count();
     truncated |= kept < value.conflicts.len();
     out.put(&(kept as u16).to_be_bytes())?;
+    // Headers of the kept conflicts not yet written: their hunks must not
+    // take the room these need.
+    let mut headers: usize = value.conflicts[..kept].iter().map(header_size).sum();
     for conflict in &value.conflicts[..kept] {
+        headers -= header_size(conflict);
         put_text(out, &clip(&conflict.path))?;
         let kind = KINDS.iter().position(|kind| *kind == conflict.kind);
         out.byte(kind.map_or(0, |index| index as u8 + 1))?;
-        let hunks = conflict.hunks.iter().take_while(|_| fits(out, 64)).count();
+        let hunks = conflict
+            .hunks
+            .iter()
+            .scan(2 + headers, |size, hunk| {
+                *size += hunk_size(hunk);
+                Some(*size)
+            })
+            .take_while(|size| fits(out, *size))
+            .count();
         truncated |= hunks < conflict.hunks.len();
         out.put(&(hunks as u16).to_be_bytes())?;
         for hunk in &conflict.hunks[..hunks] {

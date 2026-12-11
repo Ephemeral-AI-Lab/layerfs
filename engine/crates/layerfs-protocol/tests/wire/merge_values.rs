@@ -151,3 +151,110 @@ fn conflict_reply_flags_clipped_hunk_lines() {
         assert_eq!(report.conflicts[0].hunks[0].theirs, [expected]);
     }
 }
+
+/// One control record's most bytes (`u16::MAX - 16`).
+const RECORD: usize = u16::MAX as usize - 16;
+
+fn hunk(index: usize) -> Hunk {
+    let line = |side: char, k: usize| format!("{side}{}", "x".repeat(39 - (index + k) % 7));
+    Hunk {
+        line: index * 4 + 1,
+        ours: (0..3).map(|k| line('a', k)).collect(),
+        theirs: (0..3).map(|k| line('b', k)).collect(),
+    }
+}
+
+fn conflict_answer(conflicts: Vec<Conflict>, written: Vec<String>) -> Answer {
+    Answer {
+        id: 7,
+        reply: Reply::Conflict(Box::new(ConflictReport {
+            head: None,
+            base: None,
+            markers: false,
+            conflicts,
+            lww: Vec::new(),
+            written,
+            truncated: false,
+        })),
+    }
+}
+
+/// Encodes within one record and decodes back to a conflict report.
+fn round_trip(answer: &Answer) -> ConflictReport {
+    let bytes = answer
+        .encode()
+        .expect("a conflict report the merge can produce must encode");
+    assert!(bytes.len() <= RECORD, "{} bytes", bytes.len());
+    let Reply::Conflict(report) = Answer::decode(&bytes).unwrap().reply else {
+        panic!("expected a conflict reply");
+    };
+    *report
+}
+
+#[test]
+fn a_conflict_with_more_hunks_than_fit_keeps_the_first_and_says_truncated() {
+    for count in [20, 300, 600, 1200] {
+        let hunks: Vec<_> = (0..count).map(hunk).collect();
+        let answer = conflict_answer(
+            vec![Conflict {
+                path: "/project/generated.config".into(),
+                kind: ConflictKind::Content,
+                hunks: hunks.clone(),
+            }],
+            Vec::new(),
+        );
+        let report = round_trip(&answer);
+        let kept = &report.conflicts[0].hunks;
+        assert_eq!(kept[..], hunks[..kept.len()], "{count} hunks");
+        assert_eq!(report.truncated, kept.len() < count, "{count} hunks");
+        if report.truncated {
+            // The next hunk (under 300 bytes) did not fit: the record is
+            // full but for the encoder's 1,024-byte trailer room.
+            let bytes = answer.encode().unwrap().len();
+            assert!(bytes + 300 > RECORD - 1024, "{count} hunks: {bytes} bytes");
+        }
+    }
+}
+
+#[test]
+fn many_conflicting_files_with_hunks_fit_one_record() {
+    // A Cargo target merged against another build of it (#689): thousands
+    // of conflicting files, each with a few hunks.
+    let conflicts: Vec<_> = (0..3000)
+        .map(|index| Conflict {
+            path: format!(
+                "/target/debug/.fingerprint/long-package-name-{index:016x}/output-build-script-build"
+            ),
+            kind: ConflictKind::Content,
+            hunks: (0..3).map(hunk).collect(),
+        })
+        .collect();
+    let written: Vec<_> = (0..3000)
+        .map(|index| format!("/target/debug/deps/liblong_package_name-{index:016x}.rmeta"))
+        .collect();
+    let report = round_trip(&conflict_answer(conflicts.clone(), written));
+    assert!(report.truncated);
+    assert!(!report.conflicts.is_empty() && report.conflicts.len() < conflicts.len());
+    for (kept, original) in report.conflicts.iter().zip(&conflicts) {
+        assert_eq!(kept.path, original.path);
+        assert_eq!(kept.hunks[..], original.hunks[..kept.hunks.len()]);
+    }
+}
+
+#[test]
+fn many_files_of_ten_hunks_and_paths_without_hunks_fit_one_record() {
+    for (files, hunks, kind) in [
+        (60, 10, ConflictKind::Content),
+        (12_000, 0, ConflictKind::Binary),
+    ] {
+        let conflicts: Vec<_> = (0..files)
+            .map(|index| Conflict {
+                path: format!("/src/module_{index:05}/file.rs"),
+                kind,
+                hunks: (0..hunks).map(hunk).collect(),
+            })
+            .collect();
+        let report = round_trip(&conflict_answer(conflicts, Vec::new()));
+        assert!(report.truncated, "{files} files");
+    }
+}
