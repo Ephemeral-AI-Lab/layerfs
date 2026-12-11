@@ -14,6 +14,7 @@
 - [Lessons](lesson/README.md): short rules learned in merged work, by category
 - [Recursive development](../skills/develop-in-layerfs/SKILL.md): building projects inside
   LayerFS (LayerFS itself included), a skill with measured examples
+- [Use case: Quarry v4](use_case/quarry_v4/README.md): eleven agents build a SQLite-compatible engine inside LayerFS; storage, workflow and speed, measured
 - [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
 
 ## LayerFS 1.1.0
