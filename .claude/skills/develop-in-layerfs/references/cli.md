@@ -54,8 +54,8 @@ is refused.
 | `file glob <project> <branch> '<glob>' [path]`; `file list <project> <branch> <dir>` | paths, paged with `--limit`/`--cursor` |
 | `file stat <project> <branch> <path>` | `type`, `size`, `mode` |
 | `file edit <project> <branch> <path> --old-string S --new-string T [--replace-all] -m M` | the old text must occur exactly once; several pairs in one call |
-| `file write <project> <branch> <path> --from <file> -m M` | or content on stdin |
-| `file apply <project> <branch> --patch <file>\|- -m M` | a unified diff: all files or none, one Commit |
+| `file write <project> <branch> <path> [--expected <head>] -m M <<'EOF'` | content on stdin (or `--from <file>`); replaces the whole file |
+| `file apply <project> <branch> --patch - [--expected <head>] -m M <<'EOF'` | a unified diff on stdin (or `--patch <file>`): all files or none, one Commit |
 | `file rm <path> [--recursive]`, `file mkdir <path>`, `file mv <from> <to>`, `file cp <from> <to>` | after `<project> <branch>`; one Commit each |
 | `file history <project> <branch> <path>`; `file blame <project> <branch> <path>` | which Commits changed a file; who wrote each line |
 | `branch fork <project> <name> [from] [--at <commit>]` | from `from` (`main` when left out), or an older Commit |
@@ -111,6 +111,8 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | --- | --- |
 | A mount does not follow its Branch | `workspace commit` it or mount again after `file` writes or a merge |
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
+| `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--expected <head>`; without it another agent's newer Commit is replaced, with no warning |
+| `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file grep` takes a regular expression | `--fixed` for literal text |
 | A Bash tool call is a new shell | `--caller` on every call; an exported variable lasts one tool call |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |

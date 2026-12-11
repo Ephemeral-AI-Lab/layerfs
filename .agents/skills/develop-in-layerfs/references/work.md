@@ -27,15 +27,36 @@ The project's files are read and edited with `file` calls on your Branch
 layerfs file grep --caller <caller> <project> <task> 'fn open_store' /engine --include '*.rs'
 layerfs file read --caller <caller> <project> <task> /engine/src/store.rs --line 120 --limit 60
 layerfs file edit --caller <caller> <project> <task> /engine/src/store.rs --old-string 'retry(3)' --new-string 'once()' -m 'store: one attempt'
-layerfs file apply --caller <caller> <project> <task> --patch <scratch>/rename.diff -m 'rename Store::open'
+layerfs file write --caller <caller> <project> <task> /engine/src/retry.rs -m 'store: retry policy' <<'EOF'
+pub fn once() {}
+EOF
 ```
 
-- `file edit`: the old text must occur exactly once; `--replace-all` for
-  every occurrence. Several `--old-string`/`--new-string` pairs in one call
-  are one Commit.
-- `file apply --patch`: a unified diff, written in your scratch folder;
-  every file in it lands in one Commit, or none does. Use it for a change
-  that must land together.
+A change across several files that must land together, as one diff on
+stdin:
+
+```bash
+H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)
+layerfs file apply --caller <caller> <project> <task> --patch - --expected "$H" -m 'rename Store::open' <<'EOF'
+--- a/engine/src/store.rs
++++ b/engine/src/store.rs
+@@ -1,1 +1,1 @@
+-pub fn open() {}
++pub fn open_store() {}
+EOF
+```
+
+- **Create** a file with `file write` and its content in a quoted heredoc
+  (`<<'EOF'`), straight on your Branch. Never write it in your scratch
+  folder first (rule 8).
+- **Change** a file with `file edit`: the old text must occur exactly once;
+  `--replace-all` changes every occurrence. Several
+  `--old-string`/`--new-string` pairs in one call are one Commit.
+- **Replace** a whole file (`file write` over it, or `file apply`) only with
+  `--expected <head>` (rule 9): without it the write lands on whatever is
+  there, even another agent's newer Commit, and nothing warns you.
+- `file apply --patch -` reads the diff from stdin; every file in it lands
+  in one Commit, or none does.
 - `file read` answers a window of lines; page with `--line` and `--limit`.
 - One logical change per Commit, with a message that says why.
 
@@ -155,16 +176,19 @@ paths both sides changed differently. For each path: make your Branch hold
 the other side's version, merge, then put your change back.
 
 ```bash
+H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)
 layerfs branch merge --caller <caller> <project> <task> main --json      # {"error":"Conflict", "conflicts":["/src/parser.ts"], ...}
-layerfs file read --caller <caller> <project> main /src/parser.ts --json | jq -r .text > <scratch>/parser.main.ts
-layerfs file read --caller <caller> <project> <task> /src/parser.ts --json | jq -r .text > <scratch>/parser.task.ts
-layerfs file write --caller <caller> <project> <task> /src/parser.ts --from <scratch>/parser.main.ts -m 'take main for the merge'
+layerfs commit diff --caller <caller> <project> <task> --path /src/parser.ts --with patch    # your change since the fork point
+layerfs file read --caller <caller> <project> main /src/parser.ts --json | jq -j .text \
+  | layerfs file write --caller <caller> <project> <task> /src/parser.ts --expected "$H" -m 'take main for the merge'
 layerfs branch merge --caller <caller> <project> <task> main
 layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<main line>' --new-string '<combined line>' -m 'reapply <task> on main'
 ```
 
-- Compare the two scratch copies to see what your change was, and reapply
-  it with `file edit` (or a diff with `file apply --patch`).
+- Pipe with `jq -j .text`, not `jq -r`: `-r` adds a newline at the end.
+- Your version stays readable at the old head:
+  `file read <project> <task> /src/parser.ts --at "$H"`. Reapply your change
+  with `file edit`, or several files at once with `file apply --patch -`.
 - A path that conflicts on every merge and is generated or installed belongs
   in `/.lww` ([setup](setup.md#5-the-lww-file)).
 

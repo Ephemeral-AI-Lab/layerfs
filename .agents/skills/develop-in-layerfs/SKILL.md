@@ -91,12 +91,24 @@ The user decides. Propose these with their cost, and record the answers
 6. **Deliver by merging onto the latest `main` and publishing once.** Never
    `--force`.
 7. **The user decides what is removed, compacted or upgraded.**
-8. **Work on the project through `layerfs`; keep your own tools for
-   scratch.** Your harness's file tools and scratch folder are for notes,
-   diffs and copies of logs. Read and edit the project with `file` calls on
-   your Branch; build and test with `workspace exec` in a Sandbox. Never
-   edit inside a mount or in the user's folder: a `file` call is a Commit
-   every agent sees at once, and an edit in a mount is lost with it.
+8. **Work on the project through `layerfs`, never through copies.** Read,
+   create and change the project's files with `file` calls straight on your
+   Branch: a new file with `file write` and its content in a heredoc, a
+   change with `file edit`, a change across files with `file apply --patch -`
+   and the diff in a heredoc. Never draft a project file in your scratch
+   folder or with your harness's file tools and push it back: the copy is
+   stale as soon as another agent commits. Scratch is for notes and copies
+   of logs. Run every check, a syntax check included, with `workspace exec`
+   in a Sandbox, never on this computer. Never edit inside a mount or in the
+   user's folder: a `file` call is a Commit every agent sees at once, and an
+   edit in a mount is lost with it.
+9. **Replace a whole file only against the head you read.** `file write`
+   over an existing file and `file apply` replace what is there without a
+   warning, even work committed a second before. Read the head first
+   (`branch get <project> <task> --json | jq -r .commit`) and pass
+   `--expected <head>`; on `Conflict`, read the file again and redo the
+   change. `file edit` needs no `--expected`: its old text must still be
+   there.
 
 ## A task in tool calls
 
@@ -109,10 +121,13 @@ layerfs branch fork --caller <caller> <project> <task> main
 ```
 
 ```bash
-# 2. read, then edit; each edit is a Commit
+# 2. read, then edit or create; each change is a Commit
 layerfs file grep --caller <caller> <project> <task> 'parseHeader' /src --include '*.ts'
 layerfs file read --caller <caller> <project> <task> /src/parser.ts --line 40 --limit 60
 layerfs file edit --caller <caller> <project> <task> /src/parser.ts --old-string '<old>' --new-string '<new>' -m 'parser: <why>'
+layerfs file write --caller <caller> <project> <task> /src/lexer.ts -m 'lexer: <why>' <<'EOF'
+<the new file's content>
+EOF
 ```
 
 ```bash
