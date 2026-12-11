@@ -278,9 +278,13 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "file.grep",
         "pattern",
-        "a literal text, not a regular expression",
+        "a regular expression; literal text with --fixed",
     ),
-    ("file.grep", "path", "the folder searched; / when left out"),
+    (
+        "file.grep",
+        "path",
+        "a file or folder searched, more than one allowed; / when left out",
+    ),
     (
         "file.grep",
         "include",
