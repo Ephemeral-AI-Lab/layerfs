@@ -582,11 +582,9 @@ impl Measured {
             self.counters.nodes_created,
             self.counters.payloads_created,
             self.counters.peak_deferred_bytes,
-            if self.final_len == 0 {
-                "null".to_string()
-            } else {
-                ((self.payload_acquired + self.node_acquired) * 1_000 / self.final_len).to_string()
-            }
+            ((self.payload_acquired + self.node_acquired) * 1_000)
+                .checked_div(self.final_len)
+                .map_or_else(|| "null".to_string(), |v| v.to_string())
         );
     }
 }

@@ -422,11 +422,11 @@ impl Ctx<'_, '_> {
                 self.plan.value(s, f)?;
             }
             (_, Some(f), Some(_)) if one_sided => self.plan.value(s, f)?,
-            (Some(b), None, Some(_)) if is_directory(Some(b)) => {
-                if self.spill.get(SURVIVE, single(s))?.is_some() {
-                    let mut listing = self.listing_of(c, PathSlot::Name(self.into, s));
-                    self.names(&mut listing, Mode::Emit)?;
-                }
+            (Some(b), None, Some(_))
+                if is_directory(Some(b)) && self.spill.get(SURVIVE, single(s))?.is_some() =>
+            {
+                let mut listing = self.listing_of(c, PathSlot::Name(self.into, s));
+                self.names(&mut listing, Mode::Emit)?;
             }
             _ => {}
         }

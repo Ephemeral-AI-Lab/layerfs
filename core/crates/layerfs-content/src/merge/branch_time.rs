@@ -54,6 +54,7 @@ pub struct MergeTimeContext<'a> {
 /// changed on `ours` relative to `base` when `theirs` brought content changes, keeps
 /// derived (`/.lww` / unit) artifacts strictly older than changed sources, and advances
 /// the merge clock past any future-skewed mtime among changed files.
+#[allow(clippy::too_many_arguments)]
 pub fn stamp_branch_merge(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
@@ -143,6 +144,7 @@ fn collect_derived_serials(
     Ok(matched)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stamp(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
