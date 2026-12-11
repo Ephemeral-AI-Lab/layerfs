@@ -24,7 +24,10 @@ call. git runs only on a host mount, where git and its credentials live;
 
    Write the counts of the gate you ran on `<task>` in the message now. A
    wrong message is not worth a new merge Branch: note the correction in
-   your report or ledger.
+   your report or ledger. The merge stays `<task>-pub`'s last Commit:
+   `main` shows the published Commit's message, so a later Commit there
+   (a `cargo fmt`, a fix) would replace it. Make fixes on `<task>`, gated,
+   before step 1.
 
 3. **Gate `<task>-pub`** ([work](work.md#a-gate)), with the freshness
    step: it is a tree nobody has built yet. Read the output; go on only

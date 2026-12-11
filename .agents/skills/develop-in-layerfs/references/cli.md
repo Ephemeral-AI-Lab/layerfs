@@ -135,6 +135,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | A mount does not follow its Branch | `workspace commit` it or mount again after `file` writes or a merge |
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
 | `file write` over an existing file, and `file apply`, land on whatever the head is | guard them ([rule 9](../SKILL.md#rules)): without a guard another agent's newer Commit is replaced, with no warning |
+| `branch list` answers one page (`more: … --cursor`) | for one Branch's head use `branch get <project> <branch> --json \| jq -r .commit`, never `branch list \| awk`; check a looked-up id is non-empty before passing it to a guard |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
 | `file grep` takes a regular expression, and has no `-n`, `-i` or `-r` | `--fixed` for literal text, `--ignore-case`, `-A`/`-B`/`-C N` for context; line numbers always print, folders are searched whole; `layerfs help file grep` |
