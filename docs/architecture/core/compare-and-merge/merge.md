@@ -152,6 +152,16 @@ share one timestamp. The timestamp pass skips equal inode and directory pages,
 keeps its work in bounded merge records, and rewrites metadata with the
 existing inode formats. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
 
+The stamp is the caller's wall clock, advanced past any later time a
+changed file already holds, never a time derived from the sides: output
+built after both heads were saved (a target kept in another Branch or
+outside LayerFS) must still look older than a source the merge changed.
+The merge result is therefore deterministic in its files, not in its root:
+two merges of the same sides give the same bindings, bytes and modes, and
+differ only in the times of the inodes this pass stamped. `commit.diff`
+lists a path whose only difference is its time as `mtime` with
+`content: false` ([Commit diff](../../api/sdk/commit.md#commitdiff)).
+
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines

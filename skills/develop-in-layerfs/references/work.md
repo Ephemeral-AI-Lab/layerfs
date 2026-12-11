@@ -159,7 +159,10 @@ exit $rc
 After a merge or fork, files that differ from the last build can look older
 than its output (a merge gives them the merge time). A build tool that
 compares file times then takes stale output as fresh: a gate once ran 64 of
-2031 tests and reported a pass.
+2031 tests and reported a pass. The merge time is the merge's own clock, so
+two merges of the same sides differ only in those times: `commit diff`
+between them lists the paths as `mtime`, not `modified`; a saved `touch`
+reads `mtime` too.
 
 The record says what the build tool compares. Content hashes: nothing to do.
 File times: every build on reused output starts with this step, not only

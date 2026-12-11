@@ -100,13 +100,17 @@ fn facts(entry: Option<EntryFacts>) -> SdkValue {
 }
 
 /// One listed change, or `None` for a directory whose children changed.
+/// A pair that differs only in its modification time (the same inode,
+/// kind, content and mode) is listed as `Mtime`, not `Modified`: a Branch
+/// merge stamps the files it changes with its own time, so two merges of
+/// the same sides differ there alone.
 pub(crate) fn change(
     reader: &dyn AuthenticatedObjects,
     change: &PathChange,
     budget: &mut usize,
     with_hunks: bool,
 ) -> Result<Option<SdkValue>, SdkRefusal> {
-    let kind = match change.kind {
+    let mut kind = match change.kind {
         ChangeKind::Added => "Added",
         ChangeKind::Removed => "Removed",
         ChangeKind::Modified => "Modified",
@@ -135,7 +139,7 @@ pub(crate) fn change(
             if (before.mtime_seconds, before.mtime_nanoseconds)
                 != (after.mtime_seconds, after.mtime_nanoseconds)
             {
-                fields.push(SdkValue::text("mtime"));
+                fields.push(mtime_field());
             }
         }
         metadata = !fields.is_empty();
@@ -143,6 +147,9 @@ pub(crate) fn change(
             return Ok(None);
         }
         content = !directories && !same_content(reader, &l, &r)?;
+        if !content && !identity && l.value.kind == r.value.kind && fields == [mtime_field()] {
+            kind = "Mtime";
+        }
         if with_hunks
             && content
             && l.value.kind == InodeKind::RegularFile
@@ -203,6 +210,11 @@ pub(crate) fn change(
             .map(|(name, value)| (name.to_owned(), value))
             .collect(),
     )))
+}
+
+/// The `metadataFields` name of the modification time.
+fn mtime_field() -> SdkValue {
+    SdkValue::text("mtime")
 }
 
 /// Why one side has no text, when it is a regular file without any.
