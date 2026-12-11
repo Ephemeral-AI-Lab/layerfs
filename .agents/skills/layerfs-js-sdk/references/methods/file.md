@@ -158,12 +158,12 @@ $ layerfs file glob shop/api agent '**/*.txt'                                  #
 
 ## `file.grep`
 
-Lines under `path` (default `/`) that contain `pattern`. **`pattern` is
-literal text, not a regular expression.** `ignore_case` folds ASCII letters;
-`include` and `exclude` take globs as `glob`'s `exclude` does. Rows are
-`{ path, line, text }` (the line without its end), with `line_truncated`;
-the answer's long form adds `skipped_binary`. For regular expressions run
-`grep -rn` in a Workspace.
+Lines under `path` (default `/`, more roots in `paths`) that match
+`pattern`. **`pattern` is a regular expression**; `fixed: true` matches it
+as literal text (so `fn main(` needs `fixed` or `fn main\(`). `ignore_case`
+folds ASCII letters; `include` and `exclude` take globs as `glob`'s
+`exclude` does. Rows are `{ path, line, text }` (the line without its end),
+with `line_truncated`; the answer's long form adds `skipped_binary`.
 
 ```bash
 $ layerfs file grep shop/api agent two                                         # seen
