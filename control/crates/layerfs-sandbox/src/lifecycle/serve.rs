@@ -52,9 +52,10 @@ pub const DAEMON_CONNECTIONS: u16 = 8;
 pub const IDLE_TTL_MS: u32 = 60_000;
 
 /// A decoded request still in flight this long is expired (#547 slice 5):
-/// long enough that a 64 MiB Commit finishes normally, short enough that a
-/// fence/Store/diagnostic wait cannot hold a pool slot forever.
-pub const REQUEST_DEADLINE_MS: u32 = 300_000;
+/// one hour, so a Commit of a large target (tens of GiB, minutes in the
+/// publish phase) answers its caller rather than an unknown outcome (#1144),
+/// and a fence/Store/diagnostic wait still cannot hold a pool slot forever.
+pub const REQUEST_DEADLINE_MS: u32 = 3_600_000;
 
 pub fn setup(
     private: [u8; 32],
