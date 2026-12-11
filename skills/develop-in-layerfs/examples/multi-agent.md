@@ -21,11 +21,15 @@ every call.
 - its Branch and how to fork it:
   `layerfs branch fork --caller <caller>_agent_a <project> <task>-a <task> --at <commit>`;
 - its `--caller`;
-- the Sandbox, and its own mount names (`<task>-a`), distinct from every
-  other piece's;
-- the checks to run;
-- the report: its head Commit, the checks' results, anything changed beyond
-  its files, anything it could not do.
+- the Sandbox, its own mount names (`<task>-a`) and its own build Branch,
+  distinct from every other piece's;
+- its own files in the Sandbox's shared `$HOME`: the log
+  `$HOME/<task>-a.log`, everything else under `$HOME/<task>-a/`, removed
+  when it is done;
+- the checks to run, as a [gate](../references/work.md#a-gate) with the
+  freshness step first;
+- the report: its head Commit, the gate's output with its counts, anything
+  changed beyond its files, anything it could not do.
 
 ## Steps
 
@@ -40,8 +44,9 @@ every call.
    `layerfs branch merge <project> <task> <task>-a`. On `Conflict`,
    [resolve it](../references/work.md#resolve-a-conflict) on `<task>`, or
    send it back to the piece that owns the file.
-4. **Lead:** build and run the tests the change touches on `<task>`, then
-   [deliver](../references/deliver.md).
+4. **Lead:** build `<task>` with the freshness step (the merges changed
+   files), run the [gate](../references/work.md#a-gate), read its counts,
+   then [deliver](../references/deliver.md) with them in the message.
 
 Piece Branches stay as the record, like task Branches.
 
@@ -58,5 +63,9 @@ Piece Branches stay as the record, like task Branches.
   ([SKILL.md](../SKILL.md#rules)).
 - **Two builds into one build Branch:** give each piece its own, or take
   turns.
+- **One `$HOME` for every Workspace in the Sandbox** (`/layerfs/home`): test
+  folders pile up there, and a shared log name lets one agent's run
+  overwrite another's. Each agent keeps to `$HOME/<task>-a/` or its own
+  mounts.
 - **A piece cannot see another's uncommitted work.** The other commits and
   reports its head first.

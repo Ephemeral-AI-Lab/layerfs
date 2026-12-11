@@ -133,10 +133,11 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
 | `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--unchanged-since <commit you read at>`, or `--create` for a new file; without them another agent's newer Commit is replaced, with no warning |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
-| `file grep` takes a regular expression | `--fixed` for literal text |
+| `file grep` takes a regular expression, and has no `-n`, `-i` or `-r` | `--fixed` for literal text, `--ignore-case`, `-A`/`-B`/`-C N` for context; line numbers always print, folders are searched whole; `layerfs help file grep` |
 | A Bash tool call is a new shell | `--caller` on every call; an exported variable lasts one tool call |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
+| A `file` write refused `Busy` (`BusyOp`) while another agent publishes | safe to run again after a few seconds (until a fix lands). Read the answer of every write: never assume it landed |
 | A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |
 | `--force` discards work: publish over `main`, commit over a moved head, mount ends the Sandbox's daemon, `sandbox remove` drops uncommitted changes | never pass it |

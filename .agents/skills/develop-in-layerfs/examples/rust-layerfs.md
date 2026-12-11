@@ -6,7 +6,7 @@ lives on a build Branch of a second project, `<project>-target`, in the
 same Store, and stays warm from task to task. Add `--caller <caller>` to
 every call.
 
-**Contents:** [Setup answers](#setup-answers) · [Build in one tool call](#build-in-one-tool-call) · [Freshness](#freshness) · [Prune](#prune) · [Test tiers](#test-tiers) · [Pitfalls](#pitfalls) · [When the project is LayerFS](#when-the-project-is-layerfs)
+**Contents:** [Setup answers](#setup-answers) · [Build in one tool call](#build-in-one-tool-call) · [Prune](#prune) · [Test tiers](#test-tiers) · [Pitfalls](#pitfalls) · [When the project is LayerFS](#when-the-project-is-layerfs)
 
 ## Setup answers
 
@@ -27,16 +27,22 @@ other's head to start warm).
 ## Build in one tool call
 
 Two mounts named after the build Branch, never after the task: the same
-names give the same paths, so cargo's records stay valid.
+names give the same paths, so cargo's records stay valid. The third call is
+the [freshness step](../references/work.md#freshness), on every build:
+`<built>` is the `source` in the build Branch's last Commit message
+(`commit list <project>-target <build> --limit 1`); skip it only on a new
+target.
 
 ```bash
-layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <build>-src || exit
+SRC=$(layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <build>-src --json --detail | jq -r .commit) || exit
 TGT=$(layerfs workspace mount --caller <caller> <project>-target <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
+layerfs commit diff --caller <caller> <project> "$SRC" --from <built> --limit 1000 --json | jq -r '.items[].path | ltrimstr("/")' \
+  | layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'xargs -r -d "\n" touch -c --' --stdin
 layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'cargo test --locked -p <crate> <filter> > $HOME/<build>-src.log 2>&1; rc=$?; tail -40 $HOME/<build>-src.log; exit $rc' --env CARGO_TARGET_DIR="$TGT" --env CARGO_BUILD_JOBS=4
 rc=$?
-layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard
-layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m '<task> build'    # after pruning, when the build is kept
-layerfs workspace unmount --caller <caller> <sandbox>:<build>-target
+layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard    # never commit the touched source
+layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m "<task> build, source $SRC"    # after pruning, when the build is kept
+layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
 exit $rc
 ```
 
@@ -44,18 +50,6 @@ exit $rc
 - A second mount of `<build>-target` in the same Sandbox is refused
   `Exists`: that keeps one writer per build Branch.
 - `CARGO_BUILD_JOBS` from free memory: each rustc job takes 0.5–1.2 GB.
-
-## Freshness
-
-Before building on the reused target, touch every source path that differs
-from the tree the target was last built from:
-
-```bash
-layerfs commit diff --caller <caller> <project> <task> --from <commit last built> --json | jq -r '.items[].path'
-```
-
-Pass those paths to `touch` inside the `exec`. Without it, cargo can take a
-stale artifact as fresh after a merge.
 
 ## Prune
 
@@ -71,8 +65,8 @@ Pruning this way once freed 46.6 GB of 75 GB (2026-12-08).
 | --- | --- |
 | after an edit | `cargo check -p <crate>` (`--tests` when test code changed), with the build's own feature set |
 | after a change works | `cargo test --test <target> <filter>` |
-| before delivery | `cargo clippy` over the changed crates, then the targets the change touches |
-| after `main` moves | the full suite |
+| before delivery | `cargo clippy` over the changed crates, then the targets the change touches, as a [gate](../references/work.md#a-gate) |
+| after `main` moves | the full suite, as a gate; its total (`2031/2031`) is the count later gates must reach |
 
 ## Pitfalls
 
@@ -87,9 +81,9 @@ Pruning this way once freed 46.6 GB of 75 GB (2026-12-08).
 
 The runtime you use is older than the code you change.
 
-- Test a change against a scratch home (`LAYERFS_ROOT=<scratch>`), a
-  scratch Store and a throwaway project, never against the Store you work
-  in.
+- Test a change against a scratch home (`LAYERFS_ROOT=$HOME/<task>/home`
+  in the Sandbox), a scratch Store and a throwaway project, never against
+  the Store you work in. Remove `$HOME/<task>` when done: `$HOME` is shared.
 - Stage a new runtime in its own folder; never replace the one other agents
   use.
 - Read the repository's `AGENTS.md` first: its checks and rules come first.
