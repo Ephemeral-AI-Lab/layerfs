@@ -12,9 +12,8 @@
 //! case changes a hard-linked file through one name and edits it through the
 //! other.
 //!
-//! An mtime-only change is not a change at Commit (#360 item 2, §4.8): the
-//! Workspace keeps its live row and the Commit answers UpToDate, so such a
-//! change never reaches a merge. The last test pins that rule.
+//! An mtime-only change is saved at Commit (layerfs-project#387), as a mode
+//! change is. The last test pins that rule.
 use crate::installed;
 use crate::support;
 use crate::view;
@@ -410,9 +409,16 @@ fn chmods_to_different_modes_on_both_sides_conflict() {
 }
 
 #[test]
-fn an_mtime_only_change_is_no_change_at_commit() {
-    let fixture = open("metadata-only-mtime");
+fn an_mtime_only_change_is_saved_at_commit() {
+    // A Store this build writes, so the rule is checked on the current form.
+    let fixture = Fixture::new("metadata-only-mtime", |source| {
+        std::fs::create_dir(source.join("f")).unwrap();
+        std::fs::write(source.join("f/mode.txt"), b"mode\n").unwrap();
+        std::fs::write(source.join("f/other.txt"), b"other\n").unwrap();
+        3
+    });
     fork(&fixture, "t", "main");
+    let before = view(&fixture, "t");
     let committed = fixture.workspace_commit(
         "t",
         &[Change::Mtime("/f/mode.txt", 2_000_000_000)],
@@ -420,9 +426,19 @@ fn an_mtime_only_change_is_no_change_at_commit() {
         || {},
     );
     assert!(
-        matches!(committed.history, Some(CommitOutcome::UpToDate { .. })),
+        matches!(committed.history, Some(CommitOutcome::Committed { .. })),
         "{:?}",
         committed.history
     );
+    let after = view(&fixture, "t");
+    let line = &after["/f/mode.txt"];
+    assert!(line.contains("mtime=2000000000."), "{line}");
+    assert_ne!(before["/f/mode.txt"], *line);
+    // Only the touched file's line changed.
+    for (path, rest) in &before {
+        if path != "/f/mode.txt" {
+            assert_eq!(after.get(path), Some(rest), "{path}");
+        }
+    }
     fixture.cleanup();
 }

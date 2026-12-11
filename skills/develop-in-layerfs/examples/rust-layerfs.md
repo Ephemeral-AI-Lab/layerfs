@@ -68,10 +68,11 @@ Before a build on the reused target, every path that differs from the tree
 last fully built (`built_from`) is touched. A control run showed that without
 it the tool took a stale artifact as fresh.
 
-The tool's own decision of "last build" is a file's time, and a LayerFS
-Commit does not keep an mtime-only change, so a manifest of those times is
-written before the commit and restored at mount: **4 min 11 s became 1.2 s**
-(#350, 2026-12-08).
+The tool's own decision of "last build" is a file's time. Before
+layerfs-project#387 a LayerFS Commit did not keep an mtime-only change, so a
+manifest of those times was written before the commit and restored at mount:
+**4 min 11 s became 1.2 s** (#350, 2026-12-08). A Commit now keeps those
+times and no manifest is needed.
 
 ## Prune by listing
 
@@ -127,7 +128,7 @@ A deep change still took about 7.6 min (#350, 2026-12-08).
 - `-p <crate>` unifies features differently from the workspace build and
   makes a cold variant: use it only for a quick check whose feature set
   matches the build; build and test with the workspace's own feature set.
-- A commit drops an mtime-only change, so the manifest step is needed until
-  the Store keeps it.
+- With a `layerfs` older than layerfs-project#387 a commit drops an
+  mtime-only change, so the manifest step is needed there.
 - A new mount path or Workspace name invalidates fingerprints: keep the
   names fixed.

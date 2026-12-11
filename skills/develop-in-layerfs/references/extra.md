@@ -39,7 +39,7 @@ build in front of you.
 
 | Edge | What to do | Tracked by |
 | --- | --- | --- |
-| A Commit drops a change to a file's time alone (a bare touch, an identical rewrite), and a merge stamps the files it changed with the merge time | the freshness step ([work](work.md#freshness)); keep the build tool's own time record in the Workspace if it needs one | #350 |
+| A merge stamps the files it changed with the merge time | the freshness step ([work](work.md#freshness)) | #350 |
 | A mount does not follow its Branch; it sees new Commits only at its next commit | commit from the mount, or remount after a merge or another agent's Commits | #1103 |
 | `file read` returns a window, not the whole file; a binary file answers `binary: true` and its `size`, with no `text` | page with `--line`/`--limit`; open a binary in a Workspace | — |
 | `file edit` replaces one text per call; the text must occur once | use `--replace-all` for every occurrence, or `file apply` for several edits | — |

@@ -233,13 +233,11 @@ fn r5_1_external_bash_changes_of_every_kind_are_committed_and_read_back_on_a_fre
     let mount = root(&first);
     let base_root = rig.harness.status(first.token).binding.effective_root;
     assert_same(&rig.base, &host(mount), "the mounted base");
-    let base_inodes = model::inode_numbers(mount);
 
     // The same script, by the same unregistered identity: on the mount, and
     // on a kernel directory the same builder filled.
     passed(&bash_in(COMMAND, mount, EVERY_KIND), "script on the mount");
     let expected = host(mount);
-    let expected_inodes = model::inode_numbers(mount);
     every_kind_happened(&expected);
     let replay = rig.replay();
     passed(&bash_in(COMMAND, &replay, EVERY_KIND), "script on the copy");
@@ -268,12 +266,10 @@ fn r5_1_external_bash_changes_of_every_kind_are_committed_and_read_back_on_a_fre
     let before = kernel(mount);
     let record = rig.committed(first.token, "R5-1");
     assert_ne!(record.root, base_root);
-    // §4.8: history keeps the base's time for the mtime-only edits
-    // (`touch -d` of unchanged files and directories); the same mount keeps
-    // its own until unmount.
-    let committed = model::committed_view(&expected, &expected_inodes, &rig.base, &base_inodes);
+    // History holds the live view, the mtime-only edits (`touch -d` of
+    // unchanged files and directories) included (layerfs-project#387).
     let published = rig.published(record.root);
-    assert_same(&committed, &published, "the published root, fresh bind");
+    assert_same(&expected, &published, "the published root, fresh bind");
     assert_same(&expected, &host(mount), "the same mount after install");
     let after = kernel(mount);
     let moved: Vec<String> = before
@@ -290,9 +286,9 @@ fn r5_1_external_bash_changes_of_every_kind_are_committed_and_read_back_on_a_fre
         record.root
     );
     let again = host(root(&fresh));
-    assert_same(&committed, &again, "the fresh mount");
+    assert_same(&expected, &again, "the fresh mount");
     let table = kernel(root(&fresh));
-    assert_kernel(&committed, &table, "R5-1 fresh mount");
+    assert_kernel(&expected, &table, "R5-1 fresh mount");
     let same_inodes = table
         .iter()
         .filter(|(path, stat)| after.get(*path).is_some_and(|old| old.ino == stat.ino))
@@ -331,7 +327,6 @@ fn symlink_hardlinks_keep_inode_target_and_count_after_commit_and_remount() {
     });
     let first = rig.mount(1);
     let mount = root(&first);
-    let base_inodes = model::inode_numbers(mount);
     // LINK uses flags=0 explicitly: the source inode, not its existing target.
     assert_eq!(
         unsafe {
@@ -391,11 +386,9 @@ ln -P opaque opaque-alias
     };
     check(mount);
     let expected = host(mount);
-    let live_inodes = model::inode_numbers(mount);
-    let committed = model::committed_view(&expected, &live_inodes, &rig.base, &base_inodes);
     let record = rig.committed(first.token, "symlink aliases");
     assert_same(
-        &committed,
+        &expected,
         &rig.published(record.root),
         "symlink canonical root",
     );
@@ -403,7 +396,7 @@ ln -P opaque opaque-alias
     let fresh = rig.mount(2);
     let mount = root(&fresh);
     check(mount);
-    assert_same(&committed, &host(mount), "symlink fresh mount");
+    assert_same(&expected, &host(mount), "symlink fresh mount");
     passed(
         &bash_in(COMMAND, mount, "rm opaque"),
         "unlink one symlink name",
@@ -690,11 +683,6 @@ fn r5_8_five_incremental_commits_on_one_mount_each_read_back_completely() {
     let mount = root(&ready);
     let mut parent = rig.harness.status(ready.token).binding.branch.head_commit;
     let mut expected = host(mount);
-    // What history holds after each round: §4.8 keeps the base's time for
-    // an mtime-only change, so each round's committed view is taken over
-    // the previous one; the same mount keeps its own times.
-    let mut committed = expected.clone();
-    let mut inodes = model::inode_numbers(mount);
     let mut records = Vec::new();
     for (round, script) in ROUNDS.iter().enumerate() {
         let what = format!("R5-8 round {}", round + 1);
@@ -702,13 +690,11 @@ fn r5_8_five_incremental_commits_on_one_mount_each_read_back_completely() {
         let changed = host(mount);
         assert!(changed != expected, "{what}: the round changed nothing");
         expected = changed;
-        let changed_inodes = model::inode_numbers(mount);
         let record = rig.committed(ready.token, &what);
         assert_eq!(record.parent, parent, "{what}: parent is the previous head");
-        committed = model::committed_view(&expected, &changed_inodes, &committed, &inodes);
-        inodes = changed_inodes;
+        // History holds the live view, times included (layerfs-project#387).
         let published = rig.published(record.root);
-        assert_same(&committed, &published, &format!("{what}: published root"));
+        assert_same(&expected, &published, &format!("{what}: published root"));
         // The mount is still mounted and serves the same tree after install.
         assert_same(&expected, &host(mount), &format!("{what}: same mount"));
         println!(
@@ -762,8 +748,8 @@ fn r5_8_five_incremental_commits_on_one_mount_each_read_back_completely() {
 
     let fresh = rig.mount(2);
     assert_eq!(rig.harness.status(fresh.token).binding.effective_root, last);
-    assert_same(&committed, &host(root(&fresh)), "the fresh mount");
-    assert_kernel(&committed, &kernel(root(&fresh)), "R5-8 fresh mount");
+    assert_same(&expected, &host(root(&fresh)), "the fresh mount");
+    assert_kernel(&expected, &kernel(root(&fresh)), "R5-8 fresh mount");
     println!(
         "R5-8 commits={} history_records={} final_paths={}",
         records.len(),
@@ -943,17 +929,15 @@ fn the_kernel_replay_starts_from_the_same_tree_as_the_mounted_base() {
     rig.finish();
 }
 
-/// STORAGE_BATCH_SPEC §4.8, both halves on one file. An mtime-only edit is
-/// not a change: the Commit beside it keeps the base's time in history while
-/// the same mount keeps its own. A later real change to that file (its mode)
-/// commits the live time with it, and a fresh mount then shows both.
+/// An mtime-only edit is a change (layerfs-project#387): the Commit beside
+/// it saves the live time, so history, the same mount and a fresh mount all
+/// show it. A later mode change to that file keeps it.
 #[test]
-fn an_mtime_only_edit_stays_live_and_a_later_real_change_commits_its_time() {
+fn an_mtime_only_edit_is_committed_and_a_later_mode_change_keeps_it() {
     const TOUCHED: (i64, u32) = (1_046_660_583, 300_000_000);
     let rig = Rig::new("r5-mtime");
     let ready = rig.mount(1);
     let mount = root(&ready);
-    let base_inodes = model::inode_numbers(mount);
     passed(
         &bash_in(
             COMMAND,
@@ -964,21 +948,17 @@ touch -d '2003-03-03 03:03:03.3 UTC' src/main.rs",
         "an mtime-only edit beside a real one",
     );
     let live = host(mount);
-    let live_inodes = model::inode_numbers(mount);
     assert_eq!(at(&live, "src/main.rs").mtime, TOUCHED);
+    assert_ne!(at(&rig.base, "src/main.rs").mtime, TOUCHED);
     let first = rig.committed(ready.token, "R5-mtime first");
     let published = rig.published(first.root);
     assert_eq!(
         at(&published, "src/main.rs").mtime,
-        at(&rig.base, "src/main.rs").mtime,
-        "history keeps the base's time"
+        TOUCHED,
+        "history holds the touched time"
     );
-    assert_same(
-        &model::committed_view(&live, &live_inodes, &rig.base, &base_inodes),
-        &published,
-        "the first root",
-    );
-    assert_same(&live, &host(mount), "the same mount keeps its own time");
+    assert_same(&live, &published, "the first root");
+    assert_same(&live, &host(mount), "the same mount");
 
     passed(
         &bash_in(COMMAND, mount, "chmod 0600 src/main.rs"),
@@ -996,7 +976,7 @@ touch -d '2003-03-03 03:03:03.3 UTC' src/main.rs",
             at(&published, "src/main.rs").mtime
         ),
         (0o600, TOUCHED),
-        "the real change carries the live time"
+        "the mode change keeps the saved time"
     );
     assert_same(&changed, &host(mount), "the same mount after the change");
     rig.unmount(&ready);
@@ -1008,11 +988,9 @@ touch -d '2003-03-03 03:03:03.3 UTC' src/main.rs",
     rig.finish();
 }
 
-/// #359 E10: a row kept live for an mtime-only change is not an uncommitted
-/// change. After the Commit that kept it, and after a second Commit that
-/// carries it again and finds the Branch up to date, an Unmount without
-/// `discard` is not refused: the kept time is the live half of §4.8, which
-/// ends at unmount.
+/// #359 E10: after a Commit that saves an mtime-only change and a second
+/// Commit that finds the Branch up to date, nothing is uncommitted: an
+/// Unmount without `discard` is not refused.
 #[test]
 fn an_unmount_without_discard_succeeds_after_an_mtime_only_commit() {
     use layerfs_protocol::daemon::{Reply, Request, UnmountControl};

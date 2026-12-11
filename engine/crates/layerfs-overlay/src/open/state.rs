@@ -130,9 +130,6 @@ pub(crate) struct OpenState {
     pub lookups: OwnerTable<i64, LookupOwner>,
     pub custody: JournalMap<i64, FileReferences>,
     pub orphans: OrphanMap,
-    /// Serials whose active row `keep_live_row` carried and nothing wrote
-    /// since: their only change is a live mtime, which is not counted dirty.
-    pub kept_live: JournalMap<i64, ()>,
     /// Files followed as appends for their whole-content digest (#364).
     pub digests: JournalMap<i64, crate::generation::captured::digest::Digesting>,
     /// The last file finished with no descriptor: serial, content sequence
@@ -164,7 +161,6 @@ impl OpenState {
         self.lookups.commit();
         self.custody.commit();
         self.orphans.commit();
-        self.kept_live.commit();
         self.digests.commit();
         self.resumable.commit();
         self.waits.commit();
@@ -187,7 +183,6 @@ impl OpenState {
         self.lookups.rollback();
         self.custody.rollback();
         self.orphans.rollback();
-        self.kept_live.rollback();
         self.digests.rollback();
         self.resumable.rollback();
         self.waits.rollback();

@@ -1352,10 +1352,8 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
   `created_at`, `merged_from`, `displaced`. A change to a modification
-  time alone (`touch`) is shown in the mount until unmount but not saved:
-  with nothing else to commit the answer is `unchanged: true`
-  (STORAGE_BATCH_SPEC §4.8; layerfs-project#280); a Commit that also
-  changes the bytes or mode saves the time with them.
+  time alone (`touch`) is saved like any other change
+  (layerfs-project#387).
   `--expected C` refuses `Conflict` unless the Branch's head is `C`, a
   Commit id or a prefix of 8 or more of its characters resolved as
   `commit get` resolves it (a prefix several Commits start with is

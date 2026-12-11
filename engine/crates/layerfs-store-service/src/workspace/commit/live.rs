@@ -104,9 +104,7 @@ pub(super) fn union(first: &[u64], second: &[u64]) -> Vec<u64> {
 impl BoundWorkspace {
     /// Up to `LIVE_CONFLICT_PATHS` serials of `changed` that a row of the
     /// active generation overlaps: an inode row of a changed serial, or a
-    /// name binding under a changed directory. A row carried for an
-    /// mtime-only capture and not written since holds no data of its own: it
-    /// is no overlap, and the install deletes it when its serial changed.
+    /// name binding under a changed directory.
     /// Each changed serial costs two index seeks, in owner jobs of
     /// `OVERLAP_WINDOW` serials: the work follows what the merge changed,
     /// never the rows written since the capture (#776 R3). With `kernel`

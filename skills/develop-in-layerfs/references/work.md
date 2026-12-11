@@ -118,19 +118,20 @@ Apply the profile chosen in `PROJECT.md`:
 ## Freshness
 
 A build is fresh only when the tool sees every difference from what it last
-built. A Commit drops a change to a file's time alone (a bare touch, an
-identical rewrite), and a merge stamps the files it changed with the merge
-time, so a reused output tree can look newer than it is.
+built. A merge stamps the files it changed with the merge time, so a reused
+output tree can look newer than it is. A Commit saves a change to a file's
+time alone (a bare touch, an identical rewrite) since layerfs-project#387;
+an older `layerfs` dropped it.
 
 1. In `PROJECT.md`, record what the build tool uses: file times, a content
    hash, or both.
 2. If it hashes content, nothing else is needed.
 3. If it compares times, before building on a reused output tree, touch every
    path that differs from the tree last fully built — or clean that part.
-4. If the tool's own record of the last build is a file's time (a dep-info
-   file, a manifest), save those times before the Commit and restore them at
-   the next mount. A lab went from 4 min 11 s to 1.2 s per task this way
-   (#350, 2026-12-08).
+4. With a `layerfs` older than layerfs-project#387, if the tool's own record
+   of the last build is a file's time (a dep-info file, a manifest), save
+   those times before the Commit and restore them at the next mount. A lab
+   went from 4 min 11 s to 1.2 s per task this way (#350, 2026-12-08).
 
 ## Test
 

@@ -196,19 +196,12 @@ fn a_resumed_walk_lists_what_the_whole_walk_lists_after_its_cursor() {
     assert_eq!(flag("/a/sub"), modified(false, false, true));
     // a write in place: content, and the write's time
     assert_eq!(flag("/b/f1"), modified(true, false, true));
+    // a time alone, which a Commit records (layerfs-project#387)
+    assert_eq!(flag("/a/f6"), modified(false, false, true));
     // a recreated directory and its files are new inodes
     assert!(flag("/b2").2 && flag("/b2/f0").2);
-    // unchanged entries, symlinks included, are not listed, nor is a regular
-    // file's time alone, which a Commit does not record
-    for path in [
-        "/a/f6",
-        "/a/still",
-        "/a/sub/up",
-        "/a/sub/g0",
-        "/a/f0",
-        "/b/f0",
-        "/z",
-    ] {
+    // unchanged entries, symlinks included, are not listed
+    for path in ["/a/still", "/a/sub/up", "/a/sub/g0", "/a/f0", "/b/f0", "/z"] {
         assert!(listed.iter().all(|item| item.0 != path), "{path} listed");
     }
     fixture.cleanup();

@@ -37,7 +37,7 @@ When [Overlay](README.md) state can be released and how it is reclaimed: generat
 | --- | --- | --- |
 | Capture | `capture()`: active g becomes captured, active g+1; dirty counts 0; copies no rows | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | Known success | `install(capture, root)`: `installed = g`, `base_root = root`, queue `RETIRE g` | same |
-| Known success, merged root | `install_merged(capture, root, changed)`: as `install`, and in the same transaction deletes the active row `keep_live_row` carried for each serial in `changed` (it would let bytes fall through to the merge's different ones). The caller refuses the install while any other active row overlaps `changed`, and holds mutations from that check to the install ([Commit](../commit/README.md#what-it-does)) | same |
+| Known success, merged root | The same `install(capture, root)`. The caller refuses the install while any active row overlaps what the merge changed, and holds mutations from that check to the install ([Commit](../commit/README.md#what-it-does)) | same |
 | Definite failure | `resolve_failed_capture`: `consolidating = g`, queue `FOLD g` | [`failed.rs`](../../../../engine/crates/layerfs-overlay/src/generation/failed.rs) |
 
 The frontier rule lives in the Workspace lock, not the engine: while a

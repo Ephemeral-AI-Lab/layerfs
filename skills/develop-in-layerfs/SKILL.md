@@ -95,9 +95,10 @@ never a decision the agent makes alone.
    until unmount and blocks compaction; remounting costs under a second.
 6. **Prune before you commit.** A Commit keeps what it recorded until the
    Branch is removed, so delete what the next build will not reuse first.
-7. **A build is fresh only when the tool sees what changed.** A Commit drops
-   a change to a file's time alone (a bare touch, an identical rewrite), and a
-   merge stamps the files it changed with the merge time.
+7. **A build is fresh only when the tool sees what changed.** A merge stamps
+   the files it changed with the merge time. A Commit keeps a change to a
+   file's time alone (a bare touch, an identical rewrite) since
+   layerfs-project#387; an older `layerfs` dropped it.
 8. **A fast tier per task; the full suite once per new `main`.** Minutes per
    change, and nobody chases a failure that is not theirs.
 9. **Deliver by merging onto the latest `main` and publishing once, never with

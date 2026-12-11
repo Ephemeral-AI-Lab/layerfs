@@ -84,7 +84,10 @@ struct Wire {
 // the files to open are asked in one length demand and fetched in one
 // object batch per captured inode page (two pages here). In
 // `commit.hidden` five of its seven files are opened (bytes changed, or
-// size not the base length) and two kept (mode only, mtime only).
+// size not the base length) and two kept (mode only, mtime only). The
+// `commit.hidden` root moved with layerfs-project#387: file 5's mtime-only
+// change is now saved, so its value (and the root) differ from
+// `e11d8c8d0f`'s; the read demands do not.
 const PINS: &[Pin] = &[
     Pin {
         scenario: "commit.warm",
@@ -104,7 +107,7 @@ const PINS: &[Pin] = &[
 ];
 const HIDDEN: &[Pin] = &[Pin {
     scenario: "commit.hidden",
-    root: "65c70deea0ad66ec74c90b46eadc7083e4c47c632879bc924a24bfea244e98bd",
+    root: "cdb1de5ed3ae5acbf821a54225ce0e78a66277efb8225678669edd001245a7b9",
     demands: [1, 1],
 }];
 
@@ -353,6 +356,10 @@ fn hidden(dir: &Path, selection: &dyn Fn() -> StoreSelection, branch: BranchId) 
         assert_eq!(bytes, want, "{target}: committed bytes");
         assert_eq!(stat.logical_len, want.len() as u64, "{target}: length");
         assert_eq!(stat.metadata.mode & 0o7777, mode, "{target}: mode");
+        // File 5's only change was its mtime: the Commit saved it.
+        if index == 5 {
+            assert_eq!(stat.metadata.mtime_seconds, NOW - 5, "{target}: mtime");
+        }
     }
     m.finish().unwrap();
     opened.unmount(workspace);

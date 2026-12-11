@@ -79,10 +79,9 @@ fn a_file_created_held_written_unlinked_and_written_again_is_never_constructed()
     d.write_open(file, "held", 0, &[5; 70_000]);
     d.remove("held");
     d.orphan_write(file, 10, b"after the last name is gone");
-    // The root's names end as they began, so its new time is an mtime-only
-    // change and not a change (#360 F-027 item 2, spec §4.8): the walk
-    // expects the base's stored time.
-    d.model.utimens("", oracle::BASE);
+    // The root's names end as they began, but its time changed: a time-only
+    // change is saved (layerfs-project#387), so the walk expects the live
+    // time the model already holds.
 
     let (built, recording) = capture(&d, "created and held");
     let row = tombstone(&recording, serial, "created and held");
@@ -99,9 +98,6 @@ fn a_file_created_held_written_unlinked_and_written_again_is_never_constructed()
     never_constructed(&b, &built, &recording, serial, "created and held");
     // Only the touched root has a value: its time changed, its names did not.
     assert_eq!(built.work.values_written, 1);
-    // Spec §4.8, live half: the install keeps the root's live time on the
-    // mount, so its row stays in the active generation.
-    assert_eq!(built.work.live_rows_kept, 1);
     drop(recording);
     built.install(&b);
     drain(&b);
@@ -117,11 +113,9 @@ fn a_file_created_held_written_unlinked_and_written_again_is_never_constructed()
         "R3 row 1 next capture: inode_rows={} entry_rows={} tombstones_skipped={}",
         again.work.inode_rows, again.work.entry_rows, again.work.tombstones_skipped
     ));
-    // The kept root row was captured again and is still mtime-only (§4.8):
-    // it builds nothing, and is carried into the new active generation once
-    // more so the mount keeps its live time.
-    assert_eq!((again.work.inode_rows, again.work.entry_rows), (1, 0));
-    assert_eq!(again.work.live_rows_kept, 1);
+    // The root's time was saved with the install, so no row of it is left
+    // in the active generation: the next capture has no rows at all.
+    assert_eq!((again.work.inode_rows, again.work.entry_rows), (0, 0));
     assert_eq!(again.work.files_constructed, 0);
     assert_eq!(recording.log.borrow().file_calls(), 0);
     never_constructed(&b, &again, &recording, serial, "next capture");

@@ -2,9 +2,7 @@
 //! Rows written after the capture were computed against the old base, so an
 //! install under rows that overlap what the merge changed is refused
 //! (`LiveConflict`) before anything is published: the capture folds back,
-//! nothing is lost, and the next Commit takes everything. A row carried only
-//! for an mtime-only change holds no data: the merged install drops it when
-//! its serial changed. Mutations that arrive between the check and the
+//! nothing is lost, and the next Commit takes everything. Mutations that arrive between the check and the
 //! install wait for the install.
 use crate::live;
 use crate::support;
