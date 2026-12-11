@@ -9,50 +9,63 @@ call. git runs only on a host mount, where git and its credentials live;
 
 ## Deliver to main
 
+The gate runs on `<task>` with `main` already merged in, so its counts
+are known before the merge message is written, and the publish that
+follows takes seconds, not a gate's length.
+
 1. **Save `main`'s head.** Everything below is checked against it.
 
    ```bash
    H=$(layerfs branch get --caller <caller> <project> main --json | jq -r .commit); echo "$H"
    ```
 
-2. **Merge the task onto `main`, into a new Branch** `<task>-pub`; neither
-   `main` nor `<task>` changes:
+2. **Take `main` into `<task>`:** `layerfs branch merge <project> <task>
+   main -m 'take main'` (it answers `unchanged` when `<task>` already holds
+   it; a `Conflict`: [resolve it](work.md#resolve-a-conflict)).
+3. **Gate `<task>`** ([work](work.md#a-gate)), with the freshness step.
+   Read the output; go on only when every step passed with the full count.
+   Fixes (a `cargo fmt`, a lint) go on `<task>` and are gated here too.
+4. **Did `main` move during the gate?** Read its head again. If it is not
+   `$H`, set `H` to it and go back to step 2: only the new work merges in,
+   and the gate's second run is incremental. Overtaken twice running, ask
+   your lead for a publish turn rather than racing again.
+5. **Merge `<task>` onto `main`, into a new Branch** `<task>-pub`, with
+   the counts you just read:
 
    ```bash
    layerfs branch merge --caller <caller> <project> main <task> --into <task>-pub --expected "$H" -m '<task> on main; gate <passed>/<total>'
    ```
 
-   Write the counts of the gate you ran on `<task>` in the message now. A
-   wrong message is not worth a new merge Branch: note the correction in
-   your report or ledger.
-
-3. **Gate `<task>-pub`** ([work](work.md#a-gate)), with the freshness
-   step: it is a tree nobody has built yet. Read the output; go on only
-   when every step passed with the full count.
-4. **Check what will land:** `layerfs commit diff <project> <task>-pub
+   `<task>` holds `$H`, so this is the tree you gated: `layerfs commit diff
+   <project> <task>-pub --from <task>` lists only `mtime` rows (the merge
+   stamps times). Any other row: go back to step 2.
+6. **Check what will land:** `layerfs commit diff <project> <task>-pub
    --from "$H"` lists only the paths the task meant to change. Diff from
    the saved head, never `--from main`: once `main` moves, that lists
    other agents' new work as removed or modified, which looks like a
    revert.
-5. **One git commit**, on a host mount of `<task>-pub` (skip when the
-   project has no git upstream):
+7. **One git commit**, on a host mount of `<task>-pub` (skip when the
+   project has no git upstream). `main` shows the published Commit's
+   message, so this last Commit carries the delivery message:
 
    ```bash
    mkdir -p <dir>
    layerfs workspace mount --caller <caller> <project> <task>-pub --host --path <dir> --name <task>-pub || exit
    git -C <dir> add -A && git -C <dir> commit -m '<the message upstream expects>'
-   layerfs workspace commit --caller <caller> host:<task>-pub -m '<task>: git commit' || exit
+   layerfs workspace commit --caller <caller> host:<task>-pub -m '<task> on main; gate <passed>/<total>' || exit
    layerfs workspace unmount --caller <caller> host:<task>-pub
    ```
 
-6. **Publish**, by hand after reading the gate (never `gate && publish`),
-   refusing if `main` moved since step 1:
+   Make no other Commit on `<task>-pub`: a later one replaces the
+   delivery message on `main`.
+8. **Publish** at once, by hand after reading the gate (never `gate &&
+   publish`), refusing if `main` moved since step 4:
 
    ```bash
    layerfs branch publish --caller <caller> <project> <task>-pub --expected "$H"
    ```
 
-7. **Push upstream** ([below](#push-upstream-and-open-the-pull-request)).
+9. **Push upstream** ([below](#push-upstream-and-open-the-pull-request)).
    `<task>` stays as the record; `<task>-pub` is plumbing, which you may
    remove unless the project keeps every Branch.
 
@@ -60,21 +73,22 @@ call. git runs only on a host mount, where git and its credentials live;
 
 | What failed | Do |
 | --- | --- |
-| step 2, `Conflict` with `conflicts` | [resolve it on `<task>`](work.md#resolve-a-conflict), then start again at step 1 |
-| step 2 or 6, `Conflict` with `commit` (main moved) | leave `<task>-pub` unpublished (never reuse it); start again at step 1 as `<task>-pub-2`, then `-3`, on `main`'s new head. A name stays taken even after a removal, and the git commit must be remade there |
-| step 3, the gate fails or counts short | publish nothing; fix on `<task>` with `file` calls (a short count: the freshness step); leave `<task>-pub` unpublished and start again at step 1 as `<task>-pub-2` |
-| step 4, unexpected paths | remove them on `<task>` (`file rm`), then start again at step 1 |
-| step 5, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
-| step 5, `git commit` needs an identity | ask the user; do not invent a name or email |
-| step 6, exit 3 | `layerfs branch get <project> main`: if its head is `<task>-pub`'s head, it landed |
-| step 7, push rejected as not a fast-forward | upstream gained commits: [sync `main`](#sync-main-from-upstream), deliver again, push again. Never force-push |
-| step 7, push needs credentials | ask the user; never put a token on a command line |
+| step 2, `Conflict` with `conflicts` | [resolve it on `<task>`](work.md#resolve-a-conflict), then go on from step 2 |
+| step 3, the gate fails or counts short | publish nothing; fix on `<task>` with `file` calls (a short count: the freshness step), then gate again |
+| step 5 or 8, `Conflict` with `commit` (main moved) | leave `<task>-pub` unpublished (never reuse it); set `H` to `main`'s new head and go back to step 2; deliver as `<task>-pub-2`, then `-3`. A name stays taken even after a removal, and the git commit must be remade there |
+| step 5, the diff from `<task>` has rows other than `mtime` | `main` moved between steps 4 and 5: as above |
+| step 6, unexpected paths | remove them on `<task>` (`file rm`), then go back to step 3 |
+| step 7, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
+| step 7, `git commit` needs an identity | ask the user; do not invent a name or email |
+| step 8, exit 3 | `layerfs branch get <project> main`: if its head is `<task>-pub`'s head, it landed |
+| step 9, push rejected as not a fast-forward | upstream gained commits: [sync `main`](#sync-main-from-upstream), deliver again, push again. Never force-push |
+| step 9, push needs credentials | ask the user; never put a token on a command line |
 
 ## Push upstream and open the pull request
 
 A publication does not reach the git remote. Push from a host mount of a
 plumbing Branch forked from the new `main`; `HEAD` there is the git commit
-made in step 5.
+made in step 7.
 
 ```bash
 layerfs branch fork --caller <caller> <project> push-<task> main

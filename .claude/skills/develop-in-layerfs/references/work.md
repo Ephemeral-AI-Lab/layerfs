@@ -120,6 +120,9 @@ exit $rc
   $HOME/<task>.log'`; stop it with `workspace cancel <ws>`. Never detach it
   inside the command (`nohup … &`): a detached process escapes
   `workspace cancel` and keeps running after the task.
+- `workspace exec` has no `--timeout`: bound a long gate inside the
+  command, `'timeout 1800 cargo test …'`, and read exit 124 as the
+  deadline, not a failure of the code.
 - **Wait in a bounded loop:** check, pause, check again, up to a deadline
   set from the run's own timeout; at the deadline, `workspace cancel` and
   report. Never wait on a watcher, a notification or a background job you
