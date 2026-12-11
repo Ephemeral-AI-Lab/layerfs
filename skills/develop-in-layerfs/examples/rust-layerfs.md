@@ -6,7 +6,7 @@ lives on a build Branch of a second project, `<project>-target`, in the
 same Store, and stays warm from task to task. Add `--caller <caller>` to
 every call.
 
-**Contents:** [Setup answers](#setup-answers) · [Build in one tool call](#build-in-one-tool-call) · [Prune](#prune) · [Test tiers](#test-tiers) · [Pitfalls](#pitfalls) · [When the project is LayerFS](#when-the-project-is-layerfs)
+**Contents:** [Setup answers](#setup-answers) · [Build in one tool call](#build-in-one-tool-call) · [Prune](#prune) · [Test tiers](#test-tiers) · [Share main's build](#share-mains-build) · [Pitfalls](#pitfalls) · [When the project is LayerFS](#when-the-project-is-layerfs)
 
 ## Setup answers
 
@@ -68,17 +68,37 @@ Pruning this way once freed 46.6 GB of 75 GB (2026-12-08).
 | before delivery | `cargo clippy` over the changed crates, then the targets the change touches, as a [gate](../references/work.md#a-gate) |
 | after `main` moves | the full suite, as a gate; its total (`2031/2031`) is the count later gates must reach |
 
+## Share main's build
+
+Optional, for several pieces on a large workspace. Taking `main` into a
+task stamps every file `main` changed, so the task's own build recompiles
+them. Merging the task onto `main` instead keeps `main`'s times, and only
+the task's own changes recompile over a build of `main`.
+
+1. After each publish, build `main`'s exact head under fixed names
+   (`<project>-src`, `<project>-target`) and commit the target to one
+   shared build Branch, with `--expected` (one writer); the message names
+   the source Commit.
+2. To take `main`, a piece merges its task onto it into a new Branch,
+   `branch merge <project> main <task> --into <task>-tN --expected "$H"`,
+   and works on there. It forks its build Branch from the shared one and
+   mounts both under the same fixed names, in a Sandbox of its own.
+3. The [freshness step](../references/work.md#freshness), with the shared
+   build's source Commit as `<built>`, before every build: without it a
+   release build once compiled nothing.
+
+Measured on a 12-crate workspace (Quarry v4, 2026-12-12): 5 crates
+recompiled instead of 12, debug build 51 s instead of 89 s, release no
+gain; tests, corpus count and the release binary's hash matched a clean
+build. It pays when the task's changes reach few crates and builds are
+long; it costs a Sandbox per piece and a Branch per take.
+
 ## Pitfalls
 
 - `-p <crate>` can unify features differently from the workspace build and
   produce a cold variant; build and test with the workspace's own feature
   set.
 - A new mount name or Sandbox gives a new path and a full rebuild.
-- One build shared by several Branches stops helping once a Branch takes
-  `main`: a merge stamps every file it changes with the merge's time, so
-  each Branch's own build sees the change, and cargo (which judges
-  freshness by time) rebuilds those crates over any shared build. Keep one
-  build Branch per piece.
 - Never build into a target inside a macOS host mount: parallel rustc fails
   there (E0463).
 
