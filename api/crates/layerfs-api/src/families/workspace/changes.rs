@@ -35,6 +35,7 @@ pub(crate) const CALL: Call = call(
     "every uncommitted change of a Workspace, one page at a time",
     run,
 )
+.reads()
 .form(&FORM)
 .paged(Paging::Cursor)
 .scoped(Rule::Workspace);

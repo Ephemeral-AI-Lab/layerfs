@@ -42,6 +42,7 @@ pub(crate) const CALL: Call = call(
     "a folder's entries",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path"]))
 .form(&FORM)
 .paged(Paging::Cursor)

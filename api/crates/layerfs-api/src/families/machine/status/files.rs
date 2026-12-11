@@ -68,6 +68,7 @@ pub(crate) const CALL: Call = call(
     "a machine's files: its LayerFS folders by role, or a folder or file of the machine",
     run,
 )
+.reads()
 .quiet()
 .form(&FORM)
 .paged(Paging::Cursor);

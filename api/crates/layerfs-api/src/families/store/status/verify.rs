@@ -13,6 +13,7 @@ pub(crate) const CALL: Call = call(
     "audit the Store's physical integrity, history and every stored object",
     run,
 )
+.reads()
 .unopened()
 .form(&verify::STORE)
 .phases(&[phase("physical"), phase("structural"), phase("content")]);

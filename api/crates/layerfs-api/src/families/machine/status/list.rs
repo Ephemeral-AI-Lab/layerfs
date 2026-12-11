@@ -60,6 +60,7 @@ pub(crate) const CALL: Call = call(
     "every machine, from the home's records",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::item("live", &["observed_at"])]);
 

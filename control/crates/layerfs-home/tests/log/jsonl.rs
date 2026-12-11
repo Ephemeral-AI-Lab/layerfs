@@ -231,6 +231,11 @@ fn the_by_filter_matches_whole_prefix_bare_and_comma_callers() {
     }
 }
 
+/// A write classifier for tests that do not filter by class.
+fn no_writes(_: &str) -> bool {
+    false
+}
+
 /// `home.log` pages by `--by` and `--workspace`, the cursor carries both,
 /// a filter left off continues and one given again must be the same.
 #[test]
@@ -281,7 +286,7 @@ fn the_call_log_pages_by_caller_and_workspace_with_their_cursor() {
     fs::write(paths::calls_file(&home.0), &written).unwrap();
 
     let page = |filter: calls::Filter, cursor: Option<&str>| {
-        calls::page(&home.0, &filter, cursor, None).unwrap()
+        calls::page(&home.0, &filter, cursor, None, no_writes).unwrap()
     };
     let callers = |answer: &SdkValue| -> Vec<String> {
         match answer.get("items") {
@@ -316,7 +321,7 @@ fn the_call_log_pages_by_caller_and_workspace_with_their_cursor() {
     assert_eq!(callers(&page(wsid, None)), vec!["dsh_root"]);
 
     // the cursor carries the filters: a page of one rows, continued
-    let answer = calls::page(&home.0, &by, None, Some(1)).unwrap();
+    let answer = calls::page(&home.0, &by, None, Some(1), no_writes).unwrap();
     assert_eq!(callers(&answer), vec!["dsh_root"]);
     let cursor = answer.get_text("next_cursor").expect("a next page");
     // the filter left off is the cursor's
@@ -330,6 +335,6 @@ fn the_call_log_pages_by_caller_and_workspace_with_their_cursor() {
         by: Some("dsh_root".to_owned()),
         ..Default::default()
     };
-    let refusal = calls::page(&home.0, &changed, Some(cursor), None).unwrap_err();
+    let refusal = calls::page(&home.0, &changed, Some(cursor), None, no_writes).unwrap_err();
     assert_eq!(refusal.code, "InvalidInput");
 }

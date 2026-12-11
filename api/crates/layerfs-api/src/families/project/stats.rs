@@ -32,6 +32,7 @@ pub(crate) const CALL: Call = call(
     "entry counts and size of the tree at a Branch's head or a Commit",
     run,
 )
+.reads()
 .form(&FORM);
 
 /// Runs `project.stats`.

@@ -54,6 +54,7 @@ pub(crate) const CALL: Call = call(
     "the paths that differ between two Commits or Branches",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
 .with(&[Section::item("patch", &["hunks", "hunks_omitted"]).shaped(&PATCH)])

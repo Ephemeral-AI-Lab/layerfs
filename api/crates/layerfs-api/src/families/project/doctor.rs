@@ -21,6 +21,7 @@ pub(crate) const CALL: Call = call(
     "check one project: its record, its Store's list and its manifest",
     run,
 )
+.reads()
 .unopened()
 .form(&PROJECT)
 .phases(&[phase("self")]);

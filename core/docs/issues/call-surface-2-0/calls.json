@@ -1,7 +1,7 @@
 {
- "version": 27,
+ "version": 28,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before).",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -556,6 +556,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -627,6 +628,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -722,6 +724,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -803,6 +806,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -887,6 +891,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -933,6 +938,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -983,6 +989,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -1028,6 +1035,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -1095,6 +1103,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1192,6 +1201,7 @@
      "paging": "line",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1284,6 +1294,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1366,6 +1377,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1483,6 +1495,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1641,6 +1654,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1764,6 +1778,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1877,6 +1892,7 @@
      "paging": "line",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1976,6 +1992,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2074,6 +2091,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2179,6 +2197,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2263,6 +2282,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2347,6 +2367,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2442,6 +2463,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2532,6 +2554,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2616,6 +2639,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [],
@@ -2715,6 +2739,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -2875,6 +2900,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -3055,6 +3081,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -3168,6 +3195,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -3276,6 +3304,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -3343,6 +3372,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -3409,6 +3439,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -3541,6 +3572,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -3666,6 +3698,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -3801,6 +3834,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -3898,6 +3932,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [],
@@ -3989,6 +4024,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -4077,6 +4113,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4159,6 +4196,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -4286,6 +4324,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4345,6 +4384,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -4439,6 +4479,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4514,6 +4555,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4575,6 +4617,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -4661,6 +4704,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4757,6 +4801,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4830,6 +4875,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4903,6 +4949,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -5011,6 +5058,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -5119,6 +5167,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -5248,6 +5297,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -5677,6 +5727,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -5759,7 +5810,7 @@
       "logs.list"
      ],
      "help": "the calls made against this home, newest first",
-     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--by callers] [--workspace W] [--since T] [--limit 200] [--cursor C]",
+     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--store S] [--outcome O] [--by callers] [--workspace W] [--not-by callers]... [--not-tag T]... [--untagged] [--writes] [--since T] [--limit 200] [--cursor C]",
      "positionals": [],
      "options": [
       {
@@ -5770,7 +5821,7 @@
       {
        "name": "project",
        "kind": "Project",
-       "help": "only calls that named this project"
+       "help": "only calls that named this project as a word of the call"
       },
       {
        "name": "client",
@@ -5781,6 +5832,11 @@
        "name": "tag",
        "kind": "Text",
        "help": "only calls made with this log tag: the whole tag, or a prefix that ends in `:`"
+      },
+      {
+       "name": "store",
+       "kind": "Name",
+       "help": "only calls that named this Store: one of its projects (<store>/<name>), the Store argument of a store or backup call, or the value of --store; a removed project still counts"
       },
       {
        "name": "outcome",
@@ -5798,6 +5854,28 @@
        "help": "only calls that named this Workspace, by handle or 64-hex id"
       },
       {
+       "name": "not_by",
+       "kind": "Text",
+       "help": "leave out calls by these callers, each matched as `by` matches; a comma list, and repeatable; a line with no caller stays",
+       "repeat": true
+      },
+      {
+       "name": "not_tag",
+       "kind": "Text",
+       "help": "leave out calls made with this log tag: the whole tag, or a prefix that ends in `:`; repeatable; a line with no tag stays",
+       "repeat": true
+      },
+      {
+       "name": "untagged",
+       "kind": "Bool",
+       "help": "only calls made with no log tag; refused with `tag`"
+      },
+      {
+       "name": "writes",
+       "kind": "Bool",
+       "help": "only calls of the write class (the row's `writes`), whatever their outcome; a call this build does not know is left out"
+      },
+      {
        "name": "since",
        "kind": "Int",
        "help": "only calls at or after this time, in milliseconds since 1970, as today"
@@ -5805,7 +5883,7 @@
       {
        "name": "limit",
        "kind": "Int",
-       "help": "the most lines in one page, 1 to 1000",
+       "help": "the most lines in one page, 1 to 1000; a page ends early, with a next_cursor, only past 1 MiB of stored lines",
        "default": 200
       },
       {
@@ -5820,6 +5898,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -5880,7 +5959,7 @@
        "why": "`op` is only ever the state companion; a log row names its call"
       }
      ],
-     "new_work": "The call moves from the `logs` family; the reader and its filters are today's. Changes to a row: `at` (milliseconds) to `logged_at`, `ms` to `duration_ms`, `lines` to `items`, `next` and `has_more` to `next_cursor`. `call` and `project` are new as keys: a line stores the call's `argv`, and the filters already derive both from it; `--op` becomes `--call`. Redaction is today's (byte counts in `argv`); the list of redacted arguments moves from one name list to each argument's `redact` field. `outcome` splits: today it is `ok` or the refusal code, with the result's word in `kind`; now the word is `outcome` and the code is `error`. `v` and `layer` leave the row. The default page is 200 lines (100 today)."
+     "new_work": "The call moves from the `logs` family; the reader and its filters are today's. Changes to a row: `at` (milliseconds) to `logged_at`, `ms` to `duration_ms`, `lines` to `items`, `next` and `has_more` to `next_cursor`. `call` and `project` are new as keys: a line stores the call's `argv`, and the filters already derive both from it; `--op` becomes `--call`. Redaction is today's (byte counts in `argv`); the list of redacted arguments moves from one name list to each argument's `redact` field. `outcome` splits: today it is `ok` or the refusal code, with the result's word in `kind`; now the word is `outcome` and the code is `error`. `v` and `layer` leave the row. The default page is 200 lines (100 today). Version 28: --store matches a line's argv words (no project list is read, so a removed project's calls stay), --writes uses the call table's write class at read time, so older lines are classed too, and the cursor carries the new filters. A page held at most 64 KiB of stored lines, whatever the limit; it now holds 1 MiB, so a page of 1000 lines of up to 1 KiB each is whole, and a short page always has a next_cursor."
     },
     {
      "call": "home.clear_log",
@@ -5897,6 +5976,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -5938,6 +6018,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6068,6 +6149,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6126,6 +6208,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6236,6 +6319,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6345,6 +6429,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6441,6 +6526,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6562,6 +6648,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6673,6 +6760,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6773,6 +6861,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6876,6 +6965,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6939,6 +7029,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7001,6 +7092,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7103,6 +7195,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7153,6 +7246,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7233,6 +7327,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7298,6 +7393,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7371,6 +7467,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -7480,6 +7577,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7621,6 +7719,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7740,6 +7839,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7816,6 +7916,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7889,6 +7990,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7947,6 +8049,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8002,6 +8105,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8050,6 +8154,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8101,6 +8206,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -8152,6 +8258,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8268,6 +8375,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8415,6 +8523,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8560,6 +8669,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -8636,6 +8746,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -8723,6 +8834,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -8802,6 +8914,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8863,6 +8976,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -8917,6 +9031,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -9005,6 +9120,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -9067,6 +9183,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -9123,6 +9240,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -9212,6 +9330,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],

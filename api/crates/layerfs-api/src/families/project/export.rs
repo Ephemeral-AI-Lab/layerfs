@@ -37,6 +37,7 @@ pub(crate) const CALL: Call = call(
     "export a Branch's committed tree to a folder on this computer",
     run,
 )
+.reads()
 .form(&FORM)
 .phases(&[
     phase("prepare"),

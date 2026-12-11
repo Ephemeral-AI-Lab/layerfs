@@ -172,6 +172,8 @@ export interface CallSpec {
     progress: boolean;
     phases?: readonly CallPhase[];
     quiet: boolean;
+    /** Whether the call is of the write class (made to change state); false for the read class. */
+    writes: boolean;
     profile: "agent" | "full";
   };
 }

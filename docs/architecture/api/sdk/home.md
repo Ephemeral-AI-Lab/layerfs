@@ -216,8 +216,8 @@ request is refused `InvalidInput`.
 The calls made against this home, newest first.
 
 ```text
-CLI     layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--by callers] [--workspace W] [--since T] [--limit 200] [--cursor C]
-Node    await layerfs.home.log({ call, project, client, tag, outcome, by, workspace, since, limit, cursor })
+CLI     layerfs home log [--call C] [--project P] [--client C] [--tag T] [--store S] [--outcome O] [--by callers] [--workspace W] [--not-by callers]... [--not-tag T]... [--untagged] [--writes] [--since T] [--limit 200] [--cursor C]
+Node    await layerfs.home.log({ call, project, client, tag, store, outcome, by, workspace, not_by, not_tag, untagged, writes, since, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
@@ -226,11 +226,16 @@ Node    await layerfs.home.log({ call, project, client, tag, outcome, by, worksp
 | `project` option | project | only calls that named this project |
 | `client` option | name | only calls from this front end: cli, node or rust |
 | `tag` option | text | only calls made with this log tag: the whole tag, or a prefix that ends in `:` |
+| `store` option | name | only calls that named this Store: one of its projects, the Store argument of a `store` or `backup` call, or the value of `--store` |
 | `outcome` option | text | only calls with this outcome word or refusal code |
 | `by` option | text | only calls made by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list |
 | `workspace` option | text | only calls that named this Workspace, by handle or 64-hex id |
+| `not_by` option | text, repeatable | leave out calls by these callers, each matched as `by` matches |
+| `not_tag` option | text, repeatable | leave out calls made with this log tag: the whole tag, or a prefix that ends in `:` |
+| `untagged` option | bool | only calls made with no log tag |
+| `writes` option | bool | only calls of the write class, whatever their outcome |
 | `since` option | int | only calls at or after this time, in milliseconds since 1970, as today |
-| `limit` option | int | the most lines in one page, 1 to 1000; default `200` |
+| `limit` option | int | the most lines in one page, 1 to 1000; default `200`; a page ends early only past 1 MiB of stored lines |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the filters |
 
 | Answer | Keys |
@@ -250,9 +255,14 @@ then `trace/calls.1.jsonl`. Every option given must match.
 | `project` | lines whose `argv` names this project |
 | `client` | `cli`, `node` or `rust` (a line from before the Python binding was removed may say `python`) |
 | `tag` | an exact tag, or a prefix ending in `:` |
+| `store` | a word of the line's `argv` after the call: a project `<store>/<name>` of this Store, the Store argument of a `store` call (its first positional), of `backup create` (the first) or of `backup restore` (the third), or the word after `--store`; a machine or bucket of the same name does not match. A word shaped like a project (a path `src/x` matches a Store `src`) counts, as it does for `project`. No project list is read, so a removed project's calls still match; a Workspace call that names only its handle does not (match it with `workspace`). Refused `InvalidInput` when it is no Store name |
 | `outcome` | a row's `outcome` (`ok`, `refused`, a result's word such as `committed`) or its `error` (a public refusal code) |
 | `by` | each comma-separated entry matches the whole caller; one ending in `_` also matches the bare name without that `_` |
 | `workspace` | the line's Workspace handle, or its 64-hex `workspace_id` |
+| `not_by` | leaves out a line whose caller matches an entry as `by` matches it; a comma list, and the option may repeat (the entries add up); a line with no caller stays |
+| `not_tag` | leaves out a line whose tag is an entry, or starts with one ending in `:`; the option may repeat; a line with no tag stays; an entry that is empty, over 128 bytes or holds a control character is refused `InvalidInput` |
+| `untagged` | only lines with no tag; refused `InvalidInput` with `tag` |
+| `writes` | only calls whose table entry is of the write class (the table's `writes`, true for every call but the read class, such as the lists, gets, reads, trees, doctors, logs, stats and verifies; `form.writes` says it for each call. A read may still refresh a recorded state or reason, as `sandbox.get` and `machine.get`/`list --with live` do, or export to a host folder, as `project.export` does), refused ones included; the class is this build's, applied at read time, so older lines are classed too, and a call this build does not know is left out |
 | `since` | lines that started at or after this time (ms since 1970) |
 | `limit` | 1 to 1000 (`MAX_LIMIT`); default 200 (`DEFAULT_LIMIT`) |
 | `cursor` | `next_cursor` from a previous page |
@@ -275,7 +285,11 @@ as:
 
 `skipped` (long form) counts lines of the page that do not parse (a torn
 tail after a crash), which are never answered. A page ends at `limit` rows,
-or early past 64 KiB (`PAGE_BYTES`), with a cursor. `next_cursor` carries
+or early past 1 MiB of stored lines (`PAGE_BYTES`, so a page of 1000 lines
+of up to 1 KiB each is whole), with a cursor: a
+page shorter than `limit` with a `next_cursor` is that budget, never a
+partial scan. The filters are applied while the log is read, however far
+back the next match is. `next_cursor` carries
 the call it is for and the filters that made it: a later call may leave the
 filters out, a filter given again must be the same, and a cursor of another
 call is refused. Errors: `InvalidInput` (a bad option, `limit` out of range,

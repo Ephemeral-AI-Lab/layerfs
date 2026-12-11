@@ -123,6 +123,7 @@ pub(crate) const CALL: Call = call(
     "one Sandbox: its state and its Workspaces",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::own("stats", &STATS_KEYS).shaped(&STATS)]);
 
