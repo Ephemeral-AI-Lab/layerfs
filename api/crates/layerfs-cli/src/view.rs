@@ -20,7 +20,7 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
         "commit.diff" if patch => diff(value),
         _ => output::readable(&without(value, "next_cursor"), call.form),
     };
-    output::write_stdout(&printed)?;
+    output::write_stdout(&empty_page(printed, value))?;
     if call.name() == "file.read" && value.get_bool("line_truncated") {
         output::diagnostic("layerfs: a line exceeded 48 KiB and was clipped");
     }
@@ -53,6 +53,15 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
         output::diagnostic(&line);
     }
     Ok(())
+}
+
+/// `printed`, the readable form of any paged `value`, saying `(none on
+/// this page)` rather than `(none)` when a next page follows (#1146).
+pub fn empty_page(printed: String, value: &SdkValue) -> String {
+    match value.get_text("next_cursor") {
+        Some(_) if printed == "(none)\n" => "(none on this page)\n".to_owned(),
+        _ => printed,
+    }
 }
 
 /// Show the head followed by the numbered lines of each applied operation.

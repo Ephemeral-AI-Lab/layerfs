@@ -263,6 +263,18 @@ fn records_read_as_aligned_labels() {
     assert_eq!(readable(&paths, None), "/a\n/b\n");
     let none = SdkValue::map([("items", SdkValue::List(Vec::new()))]);
     assert_eq!(readable(&none, None), "(none)\n");
+    // an empty page that a cursor follows says so (#1146)
+    let empty_page = layerfs_cli::view::empty_page;
+    let followed = SdkValue::map([
+        ("items", SdkValue::List(Vec::new())),
+        ("next_cursor", t("c")),
+    ]);
+    assert_eq!(
+        empty_page("(none)\n".into(), &followed),
+        "(none on this page)\n"
+    );
+    assert_eq!(empty_page("(none)\n".into(), &none), "(none)\n");
+    assert_eq!(empty_page("/a\n".into(), &followed), "/a\n");
     let flagged = SdkValue::map([(
         "items",
         SdkValue::List(vec![

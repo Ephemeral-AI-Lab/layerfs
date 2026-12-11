@@ -42,8 +42,11 @@ pub(crate) const CALL: Call = call(
 
 /// Runs `workspace.changes`: one page of at most `limit` overlay rows, read
 /// in the overlay's order (not path order), from where `cursor` left off.
-/// A page can hold fewer changes than rows, none at all under `path`, while
-/// `next_cursor` still leads on; `partial` says a row's path was not found.
+/// A page can hold fewer changes than rows while `next_cursor` still leads
+/// on. Under `path` the daemon reads on past pages that hold nothing, up to
+/// 16 of them, so an empty page with a cursor is rare (#1146); a page is
+/// never larger than one control record (#1145). `partial` says a row's
+/// path was not found.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let ws = args.get_text("workspace").unwrap_or("").to_owned();
     let rows = limit(NAME, args.get_int("limit"), DEFAULT_LIMIT)?;
