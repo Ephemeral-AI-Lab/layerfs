@@ -271,7 +271,7 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 | Running tests outside CI (PostgreSQL-backed binaries or a full pass) | every lesson in [docs/lesson/testing/](docs/lesson/testing/) |
 | Reviewing, triaging or measuring a performance issue | the [lesson index](docs/lesson/README.md)'s symptom table, then every lesson in [docs/lesson/store-access/](docs/lesson/store-access/) and [docs/lesson/measurement/](docs/lesson/measurement/) |
 | A measurement | [measurement workflow](docs/general/agent-measurement-policy.md), [benchmark rules](docs/general/benchmark_rules.md), [report template](docs/general/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
-| Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [recursive development skill](docs/recursive_development/SKILL.md), then [rust.md](docs/recursive_development/references/postgresql/rust.md) and [workflow.md](docs/recursive_development/references/postgresql/workflow.md); [multi-repo.md](docs/recursive_development/references/postgresql/multi-repo.md) when dsh-layerfs changes too |
+| Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [develop-in-layerfs skill](skills/develop-in-layerfs/SKILL.md), then its [Rust example](skills/develop-in-layerfs/examples/rust-layerfs.md) and [work](skills/develop-in-layerfs/references/work.md); [multi-agent](skills/develop-in-layerfs/examples/multi-agent.md) when several agents change it |
 
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build

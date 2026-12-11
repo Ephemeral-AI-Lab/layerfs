@@ -1,0 +1,49 @@
+// The skill this package ships: the copy the build step puts in skill/, or the
+// repository's skills/develop-in-layerfs when running from a checkout.
+import { statSync } from "node:fs";
+import path from "node:path";
+import { readTree, sha256 } from "./files.js";
+
+export const SKILL_NAME = "develop-in-layerfs";
+
+function isFile(target) {
+  try {
+    return statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function isSkillDir(dir) {
+  return isFile(path.join(dir, "SKILL.md"));
+}
+
+// Candidates are tried in order: the packaged copy first, so an installed
+// package never picks up a skill folder that happens to sit above it. The
+// repository copy is the fallback that makes the checkout work without a build.
+export function skillCandidates(packageRoot) {
+  const candidates = [path.join(packageRoot, "skill", SKILL_NAME)];
+  let dir = packageRoot;
+  for (;;) {
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    candidates.push(path.join(parent, "skills", SKILL_NAME));
+    dir = parent;
+  }
+  return candidates;
+}
+
+export function resolveSkill(packageRoot) {
+  const candidates = skillCandidates(packageRoot);
+  const found = candidates.find(isSkillDir);
+  if (found === undefined) {
+    throw new Error(
+      `the package does not carry the ${SKILL_NAME} skill; run \`npm run build:skill\` in ${packageRoot} ` +
+        `(looked in ${candidates.join(", ")})`,
+    );
+  }
+  const files = readTree(found);
+  const hashes = new Map();
+  for (const [relative, bytes] of files) hashes.set(relative, sha256(bytes));
+  return { name: SKILL_NAME, dir: found, files, hashes };
+}

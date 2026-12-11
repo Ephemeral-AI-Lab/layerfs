@@ -1,0 +1,93 @@
+# @layerfs/skills
+
+Installs the [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md)
+skill into a project, so Claude Code or an agents-convention runner finds it.
+Node 22 or newer, the standard library only, no network at run time.
+
+> **Status:** Current. LayerFS 2.0. The package is the installer; the skill
+> itself lives in `skills/develop-in-layerfs` and is the repository's copy.
+
+## Install formats
+
+Two project-level formats, and no other:
+
+| `--agent` | Folder |
+| --- | --- |
+| `claude` | `.claude/skills/develop-in-layerfs/` |
+| `agents` | `.agents/skills/develop-in-layerfs/` |
+
+Both are below the project root. There is no user-home install and no Codex,
+Pi or Cursor target. `--agent` may be repeated; the default is both.
+
+## Commands
+
+```bash
+npx @layerfs/skills install                  # both formats, in this repository
+npx @layerfs/skills install --project ../app --agent claude
+npx @layerfs/skills list --project ../app
+npx @layerfs/skills update --project ../app
+npx @layerfs/skills uninstall --project ../app
+```
+
+| Command | What it does |
+| --- | --- |
+| `install` | writes the whole skill, and the install record, into each selected folder |
+| `list` | says for each format whether it is missing, up to date, outdated or changed, and prints the differing paths |
+| `update` | brings copies the user did not edit up to the version this package ships; it never creates a missing install |
+| `uninstall` | removes the install, its record included |
+
+`install`, `update` and `uninstall` print every path they wrote or removed, and
+the absolute folder they acted in.
+
+## Options
+
+| Option | Meaning |
+| --- | --- |
+| `--project DIR` | the project root. Default: the current git repository (its top level, also from a subfolder), or the current folder outside one |
+| `--agent claude\|agents` | install one format; repeat for both. Default: both |
+| `--force` | replace or remove a folder that changed since it was installed |
+| `-h`, `--help` | the usage text |
+
+Exit status: `0` done or nothing to do, `1` a folder was kept, `2` a wrong
+command line.
+
+## A folder the user changed
+
+The installer writes `.layerfs-skills.json` at the root of an installed folder:
+the package version and the SHA-256 of every file it wrote. That record is how
+a user's change is told apart from an older copy of the skill.
+
+- **A clean install** (matching the record) is updated in place: changed files
+  are written, files the new version does not ship are removed.
+- **A changed folder** (an edited, added or deleted file) is never overwritten
+  or removed. `list` prints `~`, `+` and `-` paths for what differs, and
+  `install`, `update` and `uninstall` keep the folder and exit `1`. `--force`
+  replaces it with the shipped copy, user additions included, or removes it.
+
+## The carried skill
+
+`npm pack` runs `scripts/build-skill.mjs`, which copies
+`skills/develop-in-layerfs` from the repository into `skill/develop-in-layerfs`
+before the tarball is written. `skill/` is git-ignored, so the repository keeps
+three copies of the skill, not four. `npm run build:skill` performs the copy
+for a local checkout. The installer looks for the packaged copy first and falls
+back to the repository's `skills/develop-in-layerfs`, so the command also works
+from a checkout that has not been built.
+
+## Tests
+
+```bash
+node --test api/skills/test/*.test.mjs
+```
+
+The installer tests build their own temporary project and drive the command:
+
+```bash
+node --test api/skills/test/installer.test.mjs
+```
+
+They cover `install`, `list`, `update`, `uninstall`, the changed-folder
+refusal for all three write commands, `--force`, one-format installs, the
+current-repository default, and bad command lines. The package tests check the
+metadata, the licence, the git-ignored build copy, and that the build step
+copies the repository skill and refuses to overwrite it.
