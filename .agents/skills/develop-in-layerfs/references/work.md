@@ -37,6 +37,15 @@ layerfs branch fork <store>/<project> <task> main
 
 ## Read and edit
 
+Your harness's own file tools and a local scratch folder are yours for notes,
+scripts and output you will throw away. For the project's files, prefer the
+calls below (`SKILL.md` rule 11): they work on the Branch directly, need no
+mount, export or local copy, and each change is a Commit other agents see at
+once. Do not edit through a mount, in a Sandbox or on the host, when a `file`
+call does the job: the mount sees the change only at its next commit, and
+nobody else sees it before then. After `file` changes, commit the mount
+(`workspace commit <ws> -m sync`) before the next build so it sees them.
+
 | Call | Note |
 | --- | --- |
 | `file read <p> <b> <path> [--at C] [--line N] [--limit N]` | a window of text, not the whole file; a binary file answers `binary: true` and its `size`, with no `text` |
@@ -44,7 +53,7 @@ layerfs branch fork <store>/<project> <task> main
 | `file glob`, `file list` | paths under a folder, paged |
 | `file edit <p> <b> <path> --old-string S --new-string T -m M` | the text must occur exactly once; `--replace-all` for every occurrence |
 | `file write <p> <b> <path> -m M` | content from stdin or `--from`; one Commit |
-| `file apply <p> <b> -m M` | a list of changes or a patch; one Commit, all or none |
+| `file apply <p> <b> -m M` | a list of changes or a patch; one Commit, all or none; `--patch -` reads a unified diff from stdin, the easiest form for a multi-line change |
 | `file rm`, `file mkdir`, `file mv`, `file cp` | each one Commit |
 
 - A write to `main` is refused; fork a Branch.

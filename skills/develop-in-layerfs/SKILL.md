@@ -106,8 +106,21 @@ never a decision the agent makes alone.
    overwrites other people's work.
 10. **The user decides what is removed, compacted or upgraded.** These are
     irreversible or shared.
+11. **Prefer LayerFS's calls to your own tools for the project.** Your
+    harness may give you file tools (read, edit, search on local paths) and a
+    local scratch folder. Use them for notes, throwaway scripts and copies of
+    logs. For the project itself, read and edit with `file` calls on your
+    Branch, run commands with `workspace exec` in a mount, and keep a host
+    mount for what needs the host (its toolchains, git, a pull request), not
+    as a folder to edit in. A `file` call is a Commit that every agent, merge
+    and doctor sees at once. An edit made in a mount stays invisible until
+    that mount commits and is lost with it (rules 1 and 3), and a local copy
+    drifts from the Branch while others commit.
 
 ## The calls you will use most
+
+These are the tools for the project's files and commands (rule 11); your
+harness's own tools and scratch folder are for everything else.
 
 | Job | Call |
 | --- | --- |

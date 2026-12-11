@@ -55,6 +55,10 @@ Send the lead:
 ## Rules
 
 - Read [`SKILL.md`](../SKILL.md) first; its safety rules hold.
+- Read and edit the project with `file` calls on your Branch and run commands
+  with `workspace exec` (rule 11). Your own tools and a local scratch folder
+  are for notes and throwaway output; a host mount is for host tools, git
+  and a pull request, not for editing.
 - One writer per Branch: never commit to `<task>` or another piece's Branch.
 - Commit every change you want the lead to see; uncommitted work is invisible
   to a merge.
