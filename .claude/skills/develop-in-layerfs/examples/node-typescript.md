@@ -2,7 +2,7 @@
 
 > **Status:** Current general guide. Measured on a TypeScript repository
 > (esbuild) in the #887 lab, 2026-12-03 and 2026-12-04: LayerFS 2.0, a
-> PostgreSQL Store. That run built on a macOS host mount; the loop below
+> PostgreSQL Store. That run built on a macOS host mount; the tool calls below
 > builds in a Docker Sandbox instead (owner, 2026-12-11), which was not
 > timed on this repository. pnpm, Yarn Plug'n'Play and framework build
 > caches were not measured.
@@ -58,15 +58,27 @@ show it as untracked.
 
 `node_modules` is the only large part, and it is stored once.
 
-## The loop
+## Each tool call
 
-```text
+```bash
+# once: fork
+export LAYERFS_CALLER=<agent>_<session id>
 layerfs branch fork <store>/<repo> <task> main
+
+# edit: one Commit per edit
+export LAYERFS_CALLER=<agent>_<session id>
 layerfs file edit <store>/<repo> <task> /src/app.ts --old-string ... --new-string ... -m ...
-layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task>
+
+# build and test: mount, run, always unmount
+export LAYERFS_CALLER=<agent>_<session id>
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
 layerfs workspace exec <sandbox>:<task> 'node scripts/build.mjs && npm test' --stream
+rc=$?
 layerfs workspace unmount <sandbox>:<task> --discard
+exit $rc
 ```
+
+Each block is one Bash tool call.
 
 Edit with `file` calls, never in the mount: the edits are already Commits on
 the Branch, and `--discard` drops only the build and test output the mount

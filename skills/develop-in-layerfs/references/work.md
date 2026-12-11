@@ -1,7 +1,7 @@
 # Work on a task
 
-> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. The per-task
-> loop with the `layerfs` command, its rules and its measured costs. Every
+> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. A task step
+> by step with the `layerfs` command, its rules and its measured costs. Every
 > call's options are in [cli](cli.md).
 
 **Contents:** [Start](#start) · [Read and edit](#read-and-edit) · [Run commands](#run-commands) · [Build](#build) · [Freshness](#freshness) · [Test](#test) · [Take newer main](#take-newer-main) · [Deliver](#deliver) · [Several agents](#several-agents) · [What it costs](#what-it-costs) · [Developing LayerFS itself](#developing-layerfs-itself)
@@ -53,11 +53,17 @@ layerfs file apply <p> <task> --patch rename.diff -m 'rename Store::open'   # a 
 
 ## Run commands
 
-```text
-layerfs workspace mount <p> <task> --sandbox <s> --name <n>
+Mount, run and unmount in one Bash tool call, and unmount even when the
+command fails:
+
+```bash
+export LAYERFS_CALLER=<agent>_<session id>
+layerfs workspace mount <p> <task> --sandbox <s> --name <n> || exit
 layerfs workspace exec <s>:<n> '<command>' --stream
+rc=$?
 layerfs workspace commit <s>:<n> -m '<what it made>'     # only when a later step starts from it
 layerfs workspace unmount <s>:<n> --discard
+exit $rc
 ```
 
 - **The Sandbox is the default place to run.** On `docker` unless the user

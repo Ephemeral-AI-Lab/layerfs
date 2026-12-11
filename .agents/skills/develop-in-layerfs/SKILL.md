@@ -10,7 +10,7 @@ description: Use when a coding agent develops a project inside LayerFS with the 
 > <family> <call>` is authoritative for the build in front of you. Numbers
 > carry the date and source they were measured from.
 
-**Contents:** [Model](#the-model) · [Caller](#name-the-caller-first) · [Defaults](#defaults-the-user-decides) · [Rules](#rules) · [The loop](#the-loop) · [Calls](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
+**Contents:** [Model](#the-model) · [Caller](#name-the-caller-first) · [Defaults](#defaults-the-user-decides) · [Rules](#rules) · [Each tool call](#each-tool-call) · [Calls](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
 
 An agent develops a project whose source, history and, by the user's choice,
 dependencies and build output live in a LayerFS Store. It edits with `file`
@@ -89,19 +89,42 @@ The details and measured costs are in [setup](references/setup.md).
    is lost with it. A host mount (`--host`) is for git, a pull request, or
    a check that needs this host's platform.
 
-## The loop
+## Each tool call
 
-```text
+One Bash tool call can hold several `layerfs` calls. Put together what
+belongs together, and start every tool call with the caller: a tool call is
+a new shell, and nothing survives from the last one.
+
+**Start a task** (once):
+
+```bash
 export LAYERFS_CALLER=<agent>_<session id>
 layerfs branch fork <store>/<repo> <task> main
-layerfs file grep <store>/<repo> <task> '<pattern>' --include '*.rs'
-layerfs file edit <store>/<repo> <task> /src/lib.rs --old-string '<old>' --new-string '<new>' -m '<why>'
-layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task>
-layerfs workspace exec <sandbox>:<task> '<build and test> > /tmp/out.log 2>&1; tail -40 /tmp/out.log' --stream
-layerfs workspace unmount <sandbox>:<task> --discard     # or commit first, when its output is kept
 ```
 
-Edit again and remount for the next round. Deliver with
+**Read, then edit:** as many `file` calls as the change needs; each edit is
+a Commit.
+
+```bash
+export LAYERFS_CALLER=<agent>_<session id>
+layerfs file grep <store>/<repo> <task> '<pattern>' --include '*.rs'
+layerfs file edit <store>/<repo> <task> /src/lib.rs --old-string '<old>' --new-string '<new>' -m '<why>'
+```
+
+**Build and test:** mount, run and unmount in one tool call, and unmount
+even when the build fails, so no mount is left behind.
+
+```bash
+export LAYERFS_CALLER=<agent>_<session id>
+ws=<sandbox>:<task>
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
+layerfs workspace exec "$ws" '<build and test> > $HOME/build.log 2>&1; rc=$?; tail -40 $HOME/build.log; exit $rc'
+rc=$?
+layerfs workspace unmount "$ws" --discard    # commit before it when the output is kept
+exit $rc
+```
+
+Repeat the last two for each round. Deliver with
 [init and export](references/init-export.md#deliver-to-main); end with
 [clean up](references/cleanup.md).
 
@@ -158,7 +181,7 @@ Exit 125 is a refusal (reason on stderr), 130 a call stopped by a signal,
 | --- | --- |
 | [setup](references/setup.md) | first time on a project: machine, Store, Sandbox and its environment, build profile, budgets, `PROJECT.md` |
 | [cli](references/cli.md) | every call and option, output and exit codes, the sharp edges |
-| [work](references/work.md) | the per-task loop: read, edit, run, build, freshness, test, newer `main`, costs |
+| [work](references/work.md) | a task step by step: read, edit, run, build, freshness, test, newer `main`, costs |
 | [init and export](references/init-export.md) | importing, `/.lww` merge rules, dependencies, syncing `main`, delivering, exporting |
 | [diagnose](references/diagnose.md) | a doctor, a refusal, a lost Sandbox, a stale build; reading what a run did |
 | [clean up](references/cleanup.md) | end of a task, disk, Branches, verify and compaction |
