@@ -4,7 +4,30 @@
 > the project into the Store; from then on git is the bridge to upstream,
 > never the working copy.
 
-**Contents:** [Import](#import-project-init) · [After import](#after-import-main-is-read-only) · [The `/.lww` file](#the-lww-file) · [Dependencies](#dependencies-commit-them-or-install-per-mount) · [Keep main](#keep-main-mirroring-upstream) · [Deliver to main](#deliver-to-main) · [Export a folder](#export-a-folder)
+**Contents:** [Before the import](#before-the-import) · [Import](#import-project-init) · [After import](#after-import-main-is-read-only) · [The `/.lww` file](#the-lww-file) · [Dependencies](#dependencies-commit-them-or-install-per-mount) · [Keep main](#keep-main-mirroring-upstream) · [Deliver to main](#deliver-to-main) · [Export a folder](#export-a-folder)
+
+## Before the import
+
+`project init` never makes a Store, and it needs the Store's machine running
+and the Store reachable from where Sandboxes mount it. Check first, in one
+Bash tool call; every line is a read:
+
+```bash
+layerfs machine list --caller <caller> --with live              # the Store's machine is running
+layerfs store get --caller <caller> <store> --with live          # ready, on (or attached to) the Sandbox's machine
+layerfs store doctor --caller <caller> <store>                   # no errors
+layerfs project get --caller <caller> <store>/<project>          # NotFound: the name is free
+layerfs machine stats --caller <caller> <m> --with space         # free space for the import
+git -C <folder> status --porcelain; du -sh <folder>              # a clean folder, and its size
+```
+
+- A stopped machine: `layerfs machine start <m>`. A PostgreSQL Store not
+  attached to the Sandbox's machine: `store attach <store> --machine <m>
+  --dry-run`, then without `--dry-run`.
+- The folder is absolute, clean (no build output, no caches) and already
+  holds `/.lww`, `.gitignore` and the agent guide's LayerFS section.
+- Any check failing: fix it first; do not start the import to see what
+  happens.
 
 ## Import: `project init`
 

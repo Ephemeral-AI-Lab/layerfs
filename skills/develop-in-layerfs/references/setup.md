@@ -68,36 +68,44 @@ generated output in a Commit of its own.
 
 ## 4. The setup, in order
 
-1. **The home.** `layerfs home get`; if it is `missing`, `layerfs home init`.
+Machine first, then the Store on it, then a Sandbox on the same machine,
+and only then the import: each step needs the one before it, and a missing
+tool or a full disk shows up before the import rather than after it.
+
+1. **Decide with the user** ([decide](#1-decide-with-the-user)): machine,
+   Store, dependencies, what stays warm.
+2. **The home.** `layerfs home get`; if it is `missing`, `layerfs home init`.
    Keep the default root (`~/.layerfs`); set `LAYERFS_ROOT` on every call
    only when a setup needs isolation.
-2. **The machine.** As in [machines](#2-machines). `layerfs machine list
-   --with live`; `layerfs machine start <m>` for one that is stopped.
-3. **The Store.** SQLite: `layerfs store create <store> --machine <m>`, on
-   the machine whose Sandboxes will mount it. PostgreSQL:
+3. **The machine.** As in [machines](#2-machines): `layerfs machine list
+   --with live`; `layerfs machine start <m>` for one that is stopped. Read
+   its [budgets](#6-budgets) now with `layerfs machine stats <m> --with
+   space`: they decide how many builds fit, and whether the import fits.
+4. **The Store, on that machine.** SQLite:
+   `layerfs store create <store> --machine <m>`. PostgreSQL:
    `layerfs store connect <store> <url> --user <user> --password-stdin`, then
    `layerfs store attach <store> --machine <m> --dry-run`, and again without
    `--dry-run`, for every machine that runs Sandboxes. The URL is dialled as
    written from every attached machine: no loopback when the Sandbox is in a
    VM, and an address that does not change (a lab's DHCP address changed on
-   2026-12-03 and blocked its Store).
-   - A second Store for build output: the same call under another name, on
-     every machine that builds; then a `<project>-target` project in it
-     (import a folder holding a short README) and a build Branch forked
-     from its `main`.
-4. **The project.** Put `/.lww`, `.gitignore` and the agent guide's LayerFS
-   section in the clean folder, then
+   2026-12-03 and blocked its Store). Then `layerfs store doctor <store>`.
+   A second Store for build output is made the same way, under another name.
+5. **The Sandbox, on the same machine.** `layerfs sandbox create <name>
+   --machine <m> [--image I]` (about 0.2 s once the image is unpacked; #887,
+   2026-12-02). Share one between agents; `--workspaces K` sets how many
+   Workspaces each daemon holds (default 16). Check
+   [its environment](#5-the-sandboxs-environment) before going on.
+6. **The import.** Put `/.lww`, `.gitignore` and the agent guide's LayerFS
+   section in the clean folder, run
+   [the checks before import](init-export.md#before-the-import), then
    [import it](init-export.md#import-project-init) once; `main` is
-   read-only from then on. An imported project gets the section on a
-   `setup` Branch.
-5. **The Sandbox.** `layerfs sandbox create <name> --machine <m> [--image I]`
-   (about 0.2 s once the image is unpacked; #887, 2026-12-02). Share one
-   between agents; `--workspaces K` sets how many Workspaces each daemon
-   holds (default 16). Then check its environment (below).
-6. **The first build.** On the `setup` Branch: mount, build cold, write down
-   what it took. Commit output only when the profile keeps it.
-7. **The budgets** (below).
-8. **The record** (below).
+   read-only from then on. With build output kept, also import a
+   `<project>-target` project (a folder holding a short README) and fork its
+   build Branch.
+7. **The first build.** On a `setup` Branch: mount in the Sandbox, build
+   cold, write down what it took. Commit output only when the profile keeps
+   it.
+8. **The record** ([below](#7-the-record)), on the `setup` Branch.
 
 **Check:** `project get` is `ready`; `sandbox doctor <sandbox>` is `ok`;
 `home doctor` reports no errors; a mount and `workspace exec <ws> true` work.
