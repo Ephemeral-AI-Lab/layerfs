@@ -56,7 +56,10 @@ checked, and grants nothing. See [extra](references/extra.md#callers).
 ## First time, then every task
 
 First time on a project: the four choices, the Store, its machines, a
-Sandbox, the build profile and `PROJECT.md`. Setup files go in before
+Sandbox, the build profile and `PROJECT.md`. Machine: the one the user
+names, else on macOS `docker` (then `apple-container` or `lima`); the native
+host only for what needs it (setup's
+[Where commands run](references/setup.md#2-where-commands-run)). Setup files go in before
 import, or on a `setup` Branch: `main` is read-only. Every task: caller,
 fork, edit, build, test, commit, deliver. Something refused or broken: doctors
 first, then the refusal. End of a task: prune, commit or discard,
@@ -67,7 +70,7 @@ unmount, report. Delivery: publish, a git commit, a pull request.
 
 | Question | Suggested default | Other option | Cost (measured) |
 | --- | --- | --- | --- |
-| Where the Store lives | SQLite on the machine that runs the commands | PostgreSQL when the host and Sandboxes on other machines mount it | PostgreSQL: a server, a login, and a URL every attached machine reaches |
+| Where the Store lives | SQLite, unless the user asks for PostgreSQL: local work, one machine | PostgreSQL for distributed work with local work: Branches mounted from different machines | PostgreSQL: a server, a login, and a URL every attached machine reaches |
 | One Store or two | one | a second Store for build output | a second Store: one more daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
 | Dependencies | commit them when installing is the slow part | install per mount from a warm cache | committing them: 968 MB in 70,732 files, a Store grown 363 MB (lab, 2026-12-03) |
 | What stays warm | nothing; rebuild in the mount | build output in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a 7+ minute cold build (lab, 2026-12-08) |

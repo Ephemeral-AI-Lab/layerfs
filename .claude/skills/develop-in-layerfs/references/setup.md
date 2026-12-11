@@ -14,7 +14,7 @@ project, and again only when a choice changes.
 
 | Question | Suggested default | Other option | What it costs |
 | --- | --- | --- | --- |
-| Where the Store lives | SQLite on the machine that runs the commands: a file, nothing to administer | PostgreSQL when this host and Sandboxes on other machines mount the same Branches | PostgreSQL: a server the user runs, a login saved in this home, and a URL every attached machine reaches |
+| Where the Store lives | **SQLite, unless the user asks for PostgreSQL.** SQLite is for local work: one machine, a file, nothing to administer | PostgreSQL for distributed work, together with local work: the same Branches mounted from different machines | PostgreSQL: a server the user runs, a login saved in this home, and a URL every attached machine reaches |
 | One Store or two | one Store for the project | a second Store for build output | a second Store: one more Store daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
 | Dependencies | commit them when installing them is the slow part | install per mount from a warm cache | committing them: a dependency tree of 968 MB in 70,732 files, and the Store grew 363 MB (lab, 2026-12-03) |
 | What stays warm | nothing; a mount rebuilds | build output kept in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a cold build over 7 minutes (lab, 2026-12-08) |
@@ -27,6 +27,29 @@ record it. When the answer is unknown, measure once (a cold install, a cold
 build) and ask again.
 
 ## 2. Where commands run
+
+**Pick the machine first.** Use the machine the user names. Otherwise:
+
+| This computer | Machine for Sandboxes | Note |
+| --- | --- | --- |
+| macOS | **`docker`** (Docker Desktop's VM) | the default when the user does not say |
+| macOS, user prefers it or Docker is not there | `apple-container` or `lima` (`layerfs machine create <name> apple-container\|lima`) | each is a Linux VM; check it with `machine list` and `sandbox doctor` |
+| Linux | `docker` when it is installed | the same reasons: Linux Sandboxes, isolated from the host |
+
+**Be careful with the native host** (`host`, a host mount with `--host`):
+commands run directly on the user's computer, with the user's files,
+processes and credentials, and nothing isolates them. Use it only for what
+needs that platform or host tools (a macOS toolchain, git, a pull request),
+or when the user asks.
+
+- **macOS host mounts** are served over NFS:
+  - `--host --writeback` is refused (`Unsupported`).
+  - A build target inside a macOS host mount fails under parallel builds. Rust's `E0463` reproduced at `-j 4` (lab, 2026-12-09).
+  - Build into a local folder, and copy the result in if it must be kept.
+- **Linux host mounts** need FUSE, and are refused as root.
+
+`layerfs home get --with platforms` shows what this computer supports;
+`machine list` shows the machines and their state.
 
 | Work | Where | Why |
 | --- | --- | --- |
@@ -68,10 +91,11 @@ in [two Stores](../examples/two-stores.md).
    `layerfs home init` makes the home. Keep the default root: front ends that
    use it then show the same Stores. Give a setup a private root
    (`LAYERFS_ROOT`) only when it needs isolation, and set it on every call.
-2. **The machines.** `layerfs machine list`; start one that is stopped
-   (`machine start <machine>`); `layerfs home get --with platforms` shows
-   what this computer supports.
-3. **The Store.** A SQLite Store: `layerfs store create <store>`, or
+2. **The machines.** Pick one as in [Where commands run](#2-where-commands-run)
+   (on macOS `docker` unless the user says otherwise). `layerfs machine
+   list`; start one that is stopped (`machine start <machine>`); `layerfs
+   home get --with platforms` shows what this computer supports.
+3. **The Store.** SQLite unless the user asks for PostgreSQL. A SQLite Store: `layerfs store create <store>`, or
    `--machine <machine>` to make it there directly. A PostgreSQL Store:
    `layerfs store connect <store> <url> --user <user> --password-stdin`, then
    `layerfs store attach <store> --machine <machine> --dry-run` and without
