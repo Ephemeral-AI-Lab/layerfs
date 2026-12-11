@@ -65,7 +65,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 
 | Syntax | Meaning |
 | --- | --- |
-| `#` | comment |
+| `#` at the start of a line | comment. As in gitignore, a `#` later in a line is part of the pattern, so `*.json # note` matches nothing; a `branch.merge` Conflict names such rules in its message and as `lwwComments` (#1149) |
 | `!pattern` | negates: clears an earlier match |
 | trailing `/` | ignored |
 | pattern containing `/` | anchored at the root |

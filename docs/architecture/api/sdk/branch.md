@@ -221,7 +221,7 @@ the final publish holds it.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them; or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
+| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |
