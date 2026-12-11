@@ -10,7 +10,7 @@ description: Use when a coding agent develops a project inside LayerFS, or the u
 > is authoritative. Numbers carry the date and source they were measured
 > from.
 
-**Contents:** [When to use it](#when-to-use-it) · [The model](#the-model) · [Name the caller first](#name-the-caller-first) · [First time, then every task](#first-time-then-every-task) · [The five choices](#the-five-choices-belong-to-the-user) · [Rules, with their reasons](#rules-with-their-reasons) · [The calls you will use most](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
+**Contents:** [When to use it](#when-to-use-it) · [The model](#the-model) · [Name the caller first](#name-the-caller-first) · [First time, then every task](#first-time-then-every-task) · [The four choices](#the-four-choices-belong-to-the-user) · [Rules, with their reasons](#rules-with-their-reasons) · [The calls you will use most](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
 
 An agent develops a project whose source, history and — by the user's
 choice — dependencies and build output live in a LayerFS Store. Commands run
@@ -55,7 +55,7 @@ checked, and grants nothing. See [extra](references/extra.md#callers).
 
 ## First time, then every task
 
-First time on a project: the five choices, the Store, its machines, a
+First time on a project: the four choices, the Store, its machines, a
 Sandbox, the build profile and `PROJECT.md`. Setup files go in before
 import, or on a `setup` Branch: `main` is read-only. Every task: caller,
 fork, edit, build, test, commit, deliver. Something refused or broken: doctors
@@ -63,15 +63,17 @@ first, then the refusal. End of a task: prune, commit or discard,
 unmount, report. Delivery: publish, a git commit, a pull request.
 [Where the details are](#where-the-details-are) links each page.
 
-## The five choices belong to the user
+## The four choices belong to the user
 
 | Question | Suggested default | Other option | Cost (measured) |
 | --- | --- | --- | --- |
 | Where the Store lives | SQLite on the machine that runs the commands | PostgreSQL when the host and Sandboxes on other machines mount it | PostgreSQL: a server, a login, and a URL every attached machine reaches |
 | One Store or two | one | a second Store for build output | a second Store: one more daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
 | Dependencies | commit them when installing is the slow part | install per mount from a warm cache | committing them: 968 MB in 70,732 files, a Store grown 363 MB (lab, 2026-12-03) |
-| What stays warm | nothing; rebuild in the mount | build output on its own Branch, one writer, stable paths | output kept warm: a 28 GB test target and a 7+ minute cold build (lab, 2026-12-08) |
-| Who decides | the user: upgrades, removals, compaction, backups | the agent proposes | the agent deciding: irreversible or shared |
+| What stays warm | nothing; rebuild in the mount | build output in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a 7+ minute cold build (lab, 2026-12-08) |
+
+Who decides is not a choice: upgrades, removals, compaction and backups are
+the user's, always (rule 10).
 
 At a choice: **propose with the reason and the measured numbers, ask the
 user, then record the answer in `PROJECT.md` and follow it.** A default is
@@ -93,9 +95,9 @@ never a decision the agent makes alone.
    until unmount and blocks compaction; remounting costs under a second.
 6. **Prune before you commit.** A Commit keeps what it recorded until the
    Branch is removed, so delete what the next build will not reuse first.
-7. **A build is fresh only when the tool sees what changed.** LayerFS keeps a
-   file's time only when its content changes, and a merge stamps changed files
-   with the merge time.
+7. **A build is fresh only when the tool sees what changed.** A Commit drops
+   a change to a file's time alone (a bare touch, an identical rewrite), and a
+   merge stamps the files it changed with the merge time.
 8. **A fast tier per task; the full suite once per new `main`.** Minutes per
    change, and nobody chases a failure that is not theirs.
 9. **Deliver by merging onto the latest `main` and publishing once, never with
@@ -124,7 +126,8 @@ never a decision the agent makes alone.
 | scripts | add `--json`; `--detail` for every field; `--caller` or `LAYERFS_CALLER` |
 
 Output is readable text by default; `--json` is one line for a script. A
-refusal is on stderr with exit 125, a wrong command line with exit 2.
+refusal is on stderr with exit 125, a call stopped by a signal exits 130
+(`Stopped`), a wrong command line exits 2.
 
 ## Safety: the only "must"
 
@@ -133,12 +136,17 @@ refusal is on stderr with exit 125, a wrong command line with exit 2.
   database and volume belong to the user.
 - **Never unmount another agent's Workspace or remove a Sandbox you did not
   create.** Its uncommitted changes are lost with it, and it is another
-  agent's work.
+  agent's work. The one exception is a lost Sandbox (`sandbox doctor` says it
+  has no record): whoever finds it recreates it under the same name and image
+  ([diagnose](references/diagnose.md#common-failures)).
+- **Never `workspace mount --force` in a shared Sandbox.** It ends the
+  project's Store daemon there and closes every Workspace it serves, other
+  agents' included, losing their uncommitted changes.
 - **Never `branch publish --force`.** It overwrites what `main` gained.
 - **Never remove Branches, compact a Store or upgrade a Store without the
   owner.** Removal and compaction are irreversible and shared (rule 10); the
-  only Branch you may remove is a delivery or sync Branch you made, after its
-  publication landed ([clean up](references/cleanup.md#keep-the-record)).
+  only Branch you may remove is a delivery, sync or push Branch you made,
+  once it is done or abandoned ([clean up](references/cleanup.md#keep-the-record)).
 - **Never put a password or secret on a command line.** `--password-stdin`
   exists.
 
@@ -169,7 +177,7 @@ The examples, with their measured numbers:
 | Example | Read it when |
 | --- | --- |
 | [expensive dependencies](examples/node-typescript.md) | installing is the slow part: a TypeScript repository, its `node_modules` committed |
-| [expensive build output](examples/rust-layerfs.md) | building is the slow part: a target Branch kept warm, pruned by listing |
+| [expensive build output](examples/rust-layerfs.md) | building is the slow part: an output project kept warm, pruned by listing |
 | [newer-write-wins paths](examples/lww.md) | a dependency or generated path keeps conflicting on a merge |
 | [several agents](examples/multi-agent.md) | a task splits into pieces and more than one agent works at once |
 | [Workspace lifetime](examples/workspace-lifetime.md) | one-shot or long-lived mounts, dev servers and repeated builds |

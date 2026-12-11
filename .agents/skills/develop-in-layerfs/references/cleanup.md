@@ -25,9 +25,10 @@
 - **Task Branches stay.** They are the record of the work, even after
   delivery; the owner removes one. Never remove another agent's task
   Branch.
-- **A delivery or sync Branch is plumbing.** One its creator made
-  (`<task>-pub`, a sync Branch) may be removed once its publication is on
-  `main`; the task Branch is what is kept. Remove only what you made.
+- **A delivery, sync or push Branch is plumbing.** One its creator made
+  (`<task>-pub`, `sync-<stamp>`, `push-<stamp>`) may be removed once its
+  publication is on `main`, its push is done, or it was abandoned after a
+  `Conflict`; the task Branch is what is kept. Remove only what you made.
 - **No compaction in this skill.** `store compact` is the owner's operation:
   it is refused `InUse` while any Workspace of the Store is mounted, and it
   reclaims dead bytes, not live history.

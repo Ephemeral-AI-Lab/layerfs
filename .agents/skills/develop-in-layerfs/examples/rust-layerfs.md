@@ -3,9 +3,11 @@
 > **Status:** Current general guide. Measured in the #887 lab and the
 > build-lane work (#350, 2026-12-08/09): LayerFS itself, a Rust workspace,
 > 2.0, a PostgreSQL Store, a macOS host and a Linux Sandbox. The numbers are
-> observations, not limits.
+> observations, not limits. The lab ran this through a pool of four "lanes"
+> with a script; the script was retired on 2026-12-10, and what follows is
+> the pattern without the pool.
 
-**Contents:** [When](#when) · [The setup checklist](#the-setup-checklist-answered) · [A lane](#a-lane-a-slot-with-fixed-names) · [Freshness](#freshness) · [Prune by listing](#prune-by-listing) · [The inner loop](#the-inner-loop) · [Measured](#measured-one-narrow-task) · [Check](#check) · [Pitfalls](#pitfalls)
+**Contents:** [When](#when) · [The setup checklist](#the-setup-checklist-answered) · [Fixed names](#a-build-branch-with-fixed-names) · [Freshness](#freshness) · [Prune by listing](#prune-by-listing) · [The inner loop](#the-inner-loop) · [Measured](#measured-one-narrow-task) · [Check](#check) · [Pitfalls](#pitfalls)
 
 ## When
 
@@ -19,35 +21,46 @@ afford to lose.
 | --- | --- |
 | Slow part | build output: the test target is about 28 GB; a cold build takes over 7 minutes |
 | Dependencies | a rebuildable cache, not project state: the package cache in the Sandbox's home (`cargo fetch --locked`: 373 MB, 13 s), rebuilt when a Sandbox is recreated; nothing is committed for dependencies |
-| Build output | its own Branch, `<lane>-target`, continued from task to task; one Store by default, a separate build Store in the lab (`build/<repo>-target`) |
+| Build output | a project of its own, `<repo>-target`, with one build Branch per concurrent builder, continued from task to task; in the same Store by default, a separate build Store in the lab (`build/<repo>-target`) |
 | Freshness | the tool compares file times, absolute paths and features |
 | Platform | Linux in a Sandbox; macOS on a host mount |
 | Never committed | test executables the next build will not reuse, caches of a different feature set |
 
 The package cache in the Sandbox's home is rebuildable, not project state:
 a recreated Sandbox fetches it again, and the profile commits nothing for
-dependencies; only the target Branch is kept. The commands run in the
-Sandbox (Linux); a host mount (macOS) runs the same commands when a check
-needs that platform, under the same lane names.
+dependencies; only the build Branch is kept. The commands run in the
+Sandbox (Linux). When a check needs macOS, a host mount of the source runs
+it, but the lab kept that target in a local folder outside the mount: a
+target inside a macOS host mount failed with E0463 under parallel rustc
+(2026-12-09).
 
-## A lane: a slot with fixed names
+## A build Branch with fixed names
 
-A lane is a pool slot (`l1`…`l4`) that one task uses at a time:
+A build Branch of `<repo>-target` belongs to one builder at a time, and its
+two Workspaces are named after it, never after the task or the session:
 
 | Piece | Name | Why |
 | --- | --- | --- |
-| source Workspace | `<lane>-src`, the task's Branch | one writer |
-| output Workspace | `<lane>-target`, the target Branch | the same path and flags for every task keep the fingerprints valid |
-| target Branch | continues from task to task | the build is kept, the test output is not |
+| source Workspace | `<build>-src`, the task's Branch | the same source path for every task |
+| output Workspace | `<build>-target`, the build Branch | the same output path and flags keep the fingerprints valid |
+| build Branch | continues from task to task | the build is kept, the test output is not |
 
 ```text
 layerfs branch fork <store>/<repo> <task> main
-layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name l1-src
-layerfs workspace mount <build>/<repo>-target <lane-target> --sandbox <sandbox> --name l1-target
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <build>-src
+layerfs workspace mount <store>/<repo>-target <build> --sandbox <sandbox> --name <build>-target
 # build with the output path pointing into the target mount
-layerfs workspace unmount <sandbox>:l1-src
-layerfs workspace unmount <sandbox>:l1-target      # commit first when the build is kept
+layerfs workspace unmount <sandbox>:<build>-src --discard
+layerfs workspace commit <sandbox>:<build>-target -m '<task> build'    # only when the build is kept
+layerfs workspace unmount <sandbox>:<build>-target
 ```
+
+Several agents building at once each take their own build Branch (fork one
+from another's head to start warm); a name already mounted in the Sandbox
+is refused `Exists`, which is what keeps one writer per build Branch.
+How many build at once is the agents' call from the free memory
+([setup budgets](../references/setup.md#5-budgets-worth-recording)), not a
+fixed pool.
 
 ## Freshness
 
@@ -63,9 +76,10 @@ written before the commit and restored at mount: **4 min 11 s became 1.2 s**
 ## Prune by listing
 
 The tool can list the executables the next run will use; delete the others
-(the stale variants of a different feature set or crate). The first lane
-freed 46.6 GB of 75, and keeping the current executables avoided relinking
-every test binary on the next task (#350, 2026-12-08).
+(the stale variants of a different feature set or crate). The first build
+Branch pruned this way freed 46.6 GB of 75, and keeping the current
+executables avoided relinking every test binary on the next task (#350,
+2026-12-08).
 
 ## The inner loop
 
@@ -91,19 +105,19 @@ Rules:
 
 ## Measured, one narrow task
 
-| | Lane | Before (forked from the base) |
+| | Warm build Branch | Before (forked from the base) |
 | --- | --- | --- |
 | build | 1 min 06 s, one crate | — |
 | tests | 158 s | — |
 | commit | 9 s, +0.01 GB of Store | — |
 | overlay | 6 GB | 25–30 GB |
-| total | 4.6 min + 45 s lane end | about 10 min (19 with a commit) |
+| total | 4.6 min + 45 s to prune and commit | about 10 min (19 with a commit) |
 
 A deep change still took about 7.6 min (#350, 2026-12-08).
 
 ## Check
 
-- `commit list` on the target Branch shows one commit per task, under the
+- `commit list` on the build Branch shows one commit per task, under the
   task's caller.
 - A rebuild after a one-line edit touches only the changed crate.
 - The task's source Branch has no target files in its diff.

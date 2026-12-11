@@ -8,17 +8,19 @@
 Setup is a checklist, not a script. Run it the first time you touch a
 project, and again only when a choice changes.
 
-**Contents:** [The five questions](#1-the-five-questions-for-the-user) · [Where commands run](#2-where-commands-run) · [The build profile](#3-the-build-profile-four-questions) · [The setup, in order](#4-the-setup-in-order) · [Budgets](#5-budgets-worth-recording)
+**Contents:** [The four questions](#1-the-four-questions-for-the-user) · [Where commands run](#2-where-commands-run) · [The build profile](#3-the-build-profile-four-questions) · [The setup, in order](#4-the-setup-in-order) · [Budgets](#5-budgets-worth-recording)
 
-## 1. The five questions for the user
+## 1. The four questions for the user
 
 | Question | Suggested default | Other option | What it costs |
 | --- | --- | --- | --- |
 | Where the Store lives | SQLite on the machine that runs the commands: a file, nothing to administer | PostgreSQL when this host and Sandboxes on other machines mount the same Branches | PostgreSQL: a server the user runs, a login saved in this home, and a URL every attached machine reaches |
 | One Store or two | one Store for the project | a second Store for build output | a second Store: one more Store daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
 | Dependencies | commit them when installing them is the slow part | install per mount from a warm cache | committing them: a dependency tree of 968 MB in 70,732 files, and the Store grew 363 MB (lab, 2026-12-03) |
-| What stays warm | nothing; a mount rebuilds | build output kept on a Branch, one writer, stable paths | output kept warm: a 28 GB test target and a cold build over 7 minutes (lab, 2026-12-08) |
-| Who decides | the user: LayerFS upgrades, Branch removal, compaction, backups | the agent proposes with numbers | the agent deciding: irreversible or shared |
+| What stays warm | nothing; a mount rebuilds | build output kept in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a cold build over 7 minutes (lab, 2026-12-08) |
+
+Who decides is not a question: LayerFS upgrades, Branch removal, compaction
+and backups are the user's; the agent proposes them with numbers.
 
 Propose each answer with the measured cost for *this* project, ask, and
 record it. When the answer is unknown, measure once (a cold install, a cold
@@ -50,7 +52,7 @@ Two profiles cover most projects:
 | Profile | What is kept | When | Cost |
 | --- | --- | --- | --- |
 | **Committed dependencies** | source and dependencies in one project | installing is slower than building, or the project cannot find its dependencies elsewhere | large Commits when the lockfile changes; install once per platform |
-| **Build output on its own Branch** | source in the project, output on a Branch of its own (or a second Store) | building is the slow part | one writer, stable paths, a freshness step, pruning before each commit |
+| **Build output in its own project** | source in the project, output in a project of its own (`<store>/<project>-target`, or one in a second Store) | building is the slow part | one writer, fixed Workspace names, a freshness step, pruning before each commit |
 
 **Both profiles in one project** (one part of the tree with expensive
 dependencies, another with expensive build output): apply each rule to its
@@ -83,7 +85,8 @@ in [two Stores](../examples/two-stores.md).
 5. **The Sandbox.** `layerfs sandbox create <name> --machine <machine>`
    (about 0.2 s once its image is unpacked; #887, 2026-12-02); share one
    Sandbox between agents instead of making one each; `--workspaces K`
-   sets how many Workspaces its daemons hold (default 16, up to 256).
+   sets how many Workspaces each of its daemons holds (1 to 256; the
+   machine's setting when left out, else 16).
    Record its image: recreating a lost Sandbox with the same image is
    cheaper than another one.
 6. **The first build.** On the `setup` Branch (or in the source folder
@@ -101,7 +104,7 @@ in [two Stores](../examples/two-stores.md).
 
 **An existing project with no `PROJECT.md`:** create it on a `setup` Branch
 (or in the source folder before the next import): copy
-[`assets/PROJECT.md`](../assets/PROJECT.md), ask the five questions, fill it
+[`assets/PROJECT.md`](../assets/PROJECT.md), ask the four questions, fill it
 in and commit it there. `main` is read-only: never write or mount it
 ([init and export](init-export.md#after-import-main-is-read-only)).
 

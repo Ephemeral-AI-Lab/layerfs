@@ -132,16 +132,35 @@ bases ([work](work.md#freshness)).
    linear: one commit per published task.
 5. **Publish:**
    `layerfs branch publish <project> <task>-pub --expected <main's head>`.
-   `Conflict` means another task published meanwhile: remove the delivery
-   Branch you made and merge again. `--force` is for the owner only, never
-   for delivery.
-6. **Upstream.** Push that same commit to a review Branch and open a pull
-   request; after review, push the same commit to `main` (a fast-forward),
-   which marks the request merged.
+   `--force` is for the owner only, never for delivery.
+6. **On `Conflict`, start again from step 1 under a new name**
+   (`<task>-pub-2`). Another task published meanwhile, so the git commit
+   must be remade on `main`'s new git head: merging the new `main` into the
+   old delivery Branch would merge two `.git` histories. A removed Branch's
+   name stays taken until compaction, so the old name cannot be reused;
+   remove the abandoned delivery Branch, which is plumbing.
+7. **Upstream.** A publication does not reach the git remote. Push from a
+   host mount of a `push-` Branch, where git and its credentials live:
+
+   ```text
+   layerfs branch fork <project> push-<stamp> main
+   layerfs workspace mount <project> push-<stamp> --host --path /abs/empty --name push-<stamp>
+   git -C /abs/empty push origin <commit>:refs/heads/<task>   # the review branch; open the pull request from it
+   layerfs workspace unmount host:push-<stamp> --discard
+   layerfs branch remove <project> push-<stamp>
+   ```
+
+   After review, the same five lines with a new stamp land it:
+   `git -C /abs/empty push origin <commit>:main`, a fast-forward, which
+   shows the request merged. Nothing stays mounted while the review waits.
+   A push changes no tracked file but writes `.git` refs and logs in the
+   mount, hence `--discard`. Never use the remote's squash or rebase merge:
+   the histories diverge and the next sync refuses. Land in publish order: a
+   later commit pushed first carries every earlier one with it.
 
 | Refusal | Meaning | Next |
 | --- | --- | --- |
-| `Conflict` on publish | `main` gained a publication since the fork | merge `main` onto the delivery Branch again and publish |
+| `Conflict` on publish | `main` gained a publication since the fork | start again from step 1 on a new delivery Branch (step 6) |
 | `Conflict` on merge | conflicting paths, nothing changed | resolve them on a Branch with `file` calls, then merge again |
 | `InvalidInput` on merge into `main` | `main` takes changes only by publish | use `--into <delivery>-pub`, then publish |
 | `Exists` on `--into` | the delivery Branch name is taken | use another name |

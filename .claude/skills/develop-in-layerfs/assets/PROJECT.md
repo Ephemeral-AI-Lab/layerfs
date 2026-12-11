@@ -31,7 +31,7 @@ the same choices.
 | Slow part | `<installing dependencies>` / `<building>` / `<neither>` |
 | Measured | cold install `<time>`; cold build `<time>`; on `<date>`, `<source>` |
 | Dependencies | `<committed>` / `<installed per mount from a cache>` |
-| Build output | `<rebuilt per mount and discarded>` / `<kept on Branch <branch> of <store>>` |
+| Build output | `<rebuilt per mount and discarded>` / `<kept on Branch <branch> of <store>/<project>-target>` |
 | Freshness | `<content hash: nothing extra>` / `<file times: touch changed paths>` / `<manifest of the tool's own times>` |
 | Platform | `<Sandbox on machine M>` / `<host mount>`: `<why>` |
 | Never committed | `<paths>` |
@@ -75,10 +75,10 @@ Answering the same checklist for LayerFS itself (#350, 2026-12-08/09):
 | --- | --- |
 | Slow part | build output: the test target is about 28 GB; a cold build over 7 minutes |
 | Dependencies | the package cache in the Sandbox home, rebuilt when the Sandbox is recreated: 373 MB, 13 s |
-| Build output | a target Branch, one writer, fixed lane names; a separate build Store in the lab |
+| Build output | a build Branch per builder in its own project, one writer, Workspaces named after the build Branch; a separate build Store in the lab |
 | Freshness | the tool compares file times; a manifest of the tool's own times took a task from 4 min 11 s to 1.2 s |
 | Platform | Linux in a Sandbox; macOS on a host mount |
-| What stays warm | the target Branch, pruned by listing (46.6 GB of 75 freed once) |
+| What stays warm | the build Branch, pruned by listing (46.6 GB of 75 freed once) |
 | Who decides | the owner: upgrades, Branch removal, compaction, backups |
 
 That record reproduced what the lab's own guide said, with dates.

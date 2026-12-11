@@ -39,7 +39,7 @@ build in front of you.
 
 | Edge | What to do | Tracked by |
 | --- | --- | --- |
-| A Commit keeps a file's time only when its content changes, and a merge stamps changed files with the merge time | the freshness step ([work](work.md#freshness)); keep the build tool's own time record in the Workspace if it needs one | #350 |
+| A Commit drops a change to a file's time alone (a bare touch, an identical rewrite), and a merge stamps the files it changed with the merge time | the freshness step ([work](work.md#freshness)); keep the build tool's own time record in the Workspace if it needs one | #350 |
 | A mount does not follow its Branch; it sees new Commits only at its next commit | commit from the mount, or remount after a merge or another agent's Commits | #1103 |
 | `file read` returns a window, not the whole file; a binary file answers `binary: true` and its `size`, with no `text` | page with `--line`/`--limit`; open a binary in a Workspace | — |
 | `file edit` replaces one text per call; the text must occur once | use `--replace-all` for every occurrence, or `file apply` for several edits | — |
@@ -48,9 +48,9 @@ build in front of you.
 | A shell call is a new process | export the caller and the root on every command; nothing survives between calls | — |
 | `workspace exec` prints output after the command ends; a stream over 1 MiB is kept to a file | redirect a long log to a file in the Workspace and `file read` it, or use `--stream` | — |
 | `workspace exec` exits with the command's own code; 125 still means a refusal | test `125` before the code, or use `--json` | — |
-| `--force` means different things: publish overwrites `main`, commit overwrites a moved head, unmount ends the connection | never `--force` on publish, commit or another agent's mount | — |
+| `--force` means different things: publish overwrites `main`, commit overwrites a moved head, unmount ends the connection, and mount ends the Store daemon in that Sandbox and closes every Workspace it serves | never `--force` on publish, commit, another agent's mount, or a mount in a shared Sandbox | — |
 | `--expected <commit>` checks the head a write binds to | pass it when another agent may write the same Branch | — |
-| Project calls take absolute paths; a Workspace command uses paths relative to its root | never hard-code a mount path: the next mount gets another one | — |
+| Project calls take absolute paths; a Workspace command uses paths relative to its root | read the mount's path from the `workspace mount` answer; it follows the Workspace's name, so keep the name fixed rather than hard-coding the path | — |
 | `sandbox create --image` is refused by the macOS host environment | create on a machine that runs images, or use the host mount | — |
 | A password is read from stdin only | `--password-stdin`; never on a command line | — |
 | Text is the default output; `--json` is for a script | add `--json` and `--detail` when parsing | — |

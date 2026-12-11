@@ -29,10 +29,16 @@ whatever it found; `--fail-on error|warning|not_checked` makes a script exit
 | 0 | the call succeeded; `workspace exec` exits with the command's own code |
 | 1 | a doctor's rollup reached its `--fail-on` severity |
 | 2 | the command line is wrong; nothing was called |
+| 3 | a second signal ended the process before its answer was written: the outcome is unknown, so inspect before acting |
 | 125 | refused or failed; the refusal is on stderr |
+| 130 | `Stopped`: a stoppable call (`project init`, `project export`, `sandbox create`, `sandbox remove`, the `machine` and Store maintenance calls) ended at a checkpoint on the first `SIGINT`/`SIGTERM` |
 
 `workspace exec` exits with the command's own code, which may be any of
 these numbers; 125 still means a refusal.
+
+A `Stopped` refusal's `detail` (with `--detail`) is `{ phase, committed,
+where }`: `committed: true` means the change landed before the stop, so read
+the entity before running the call again.
 
 A refusal is `{error, message}` with `fix` when LayerFS knows one runnable
 line, and the fields the next call needs (`commit` on a `Conflict`, `op` on
@@ -52,6 +58,7 @@ line, and the fields the next call needs (`commit` on a `Conflict`, `op` on
 | `Unavailable` | a machine, worker or server cannot be reached: start it, or fix its address |
 | `Unresolved` | an earlier operation never settled: read the entity's state, then run the call its message names |
 | `Failed` | tried and did not happen: whatever exists is kept; read the state before trying again |
+| `Stopped` | the call ended at a checkpoint on a stop request (exit 130): read `detail.committed`, then the entity's state, before acting again |
 | `Unknown` | the outcome is not known: **inspect, do not retry.** Use `list`, `get` or `status`, then act once |
 
 A refusal with `attempted: true` (a `Failed`, or an `Unavailable` that ended
@@ -69,7 +76,7 @@ the connection) is uncertain the same way. Nothing is resent by LayerFS.
 | Slow commits | `workspace commit` takes seconds or more | the overlay holds too much: prune, commit less, `--discard` throwaway output |
 | Disk full | `Capacity`, or `machine stats <m> --with space` near the disk | unmount Workspaces, `machine prune <m> --unused`, clear caches outside the Store; ask the owner before compaction |
 | A 17th Workspace | `Capacity` on mount | unmount one; the limit is per Sandbox (default 16) |
-| `publish` refused `Conflict` | `main` gained a publication | merge `main` onto the delivery Branch again and publish; never `--force` |
+| `publish` refused `Conflict` | `main` gained a publication | deliver again on a new delivery Branch ([init and export](init-export.md#deliver-to-main)); never `--force` |
 | `branch remove` says mounts active after a lost Sandbox | no such Workspace in `workspace list` | `store repair-mount-holders <project> <branch> preview`, then `settle` and `release` its rows; this is an operator call, so report it |
 | `sandbox create` says a runtime path exists | a lost Sandbox's folder is still on the machine | report it to whoever owns the machine; do not delete another agent's runtime folder |
 | An image is refused for its architecture | `Unsupported` with `architecture` (`os` for another OS) | create on a machine of that architecture, or use its own image |

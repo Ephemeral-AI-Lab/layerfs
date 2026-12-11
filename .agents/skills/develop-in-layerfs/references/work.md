@@ -13,7 +13,7 @@
 | 2. Read | `file read`, `grep`, `glob`, `list` | reads see committed state only |
 | 3. Edit | `file edit`, `write`, `apply`, `rm`; one Commit per call | every change is recorded at once |
 | 4. Run | mount, `exec`, `commit`, `unmount` | commands see the tree only at its next commit |
-| 5. Build | per the build profile: committed dependencies, or output kept warm on a Branch | build tools reuse work only at stable paths and times |
+| 5. Build | per the build profile: committed dependencies, or output kept warm in a project of its own | build tools reuse work only at stable paths and times |
 | 6. Test | a fast tier per task, the full suite once per new `main` | minutes per change; not someone else's failures |
 | 7. Newer `main` | commit, `branch merge`, remount | a mount does not follow its Branch |
 | 8. Deliver | [init and export](init-export.md#deliver-to-main) | merge onto the latest `main`, then publish |
@@ -30,7 +30,8 @@ layerfs branch fork <store>/<project> <task> main
   (#887, 2026-12-02).
 - A task Branch is kept after delivery as the record. Delivery happens on
   `<task>-pub`, which is plumbing: the one who made it may remove it once
-  the publication is on `main`. Never remove another agent's task Branch.
+  the publication is on `main` or it was abandoned after a `Conflict`.
+  Never remove another agent's task Branch.
 - When a call must not land on a head that moved, pass `--expected <commit>`:
   the write, merge or publish then refuses `Conflict` instead of overwriting.
 
@@ -92,11 +93,16 @@ Apply the profile chosen in `PROJECT.md`:
 | Profile | What to do |
 | --- | --- |
 | committed dependencies | install once, commit the result; after a merge that changed the lockfile, install again before building |
-| build output kept | one writer per build Branch, stable Workspace names and paths, prune before committing |
+| build output kept | output in its own project, one writer per build Branch, fixed Workspace names, prune before committing |
 
-- **Stable paths keep a build warm.** A compiler's fingerprints include the
-  path and the flags; a new mount path or a different name costs a rebuild.
-  Give an agent's build Workspace the same name every time.
+- **Fixed names keep a build warm.** A compiler's fingerprints include the
+  path and the flags. A Workspace's path follows its name: mounted again
+  under the same name, in the same Sandbox, it lands on the same path; a new
+  name costs a rebuild. Without `--name` the name is the Branch's, so a task
+  Branch gives a new path every task. Name the source and output Workspaces
+  after the build Branch (`<build>-src`, `<build>-target`), never after a
+  task or a session; the build Branch's one writer is the one using the
+  names, and a second mount of a name in that Sandbox is refused `Exists`.
 - **One writer per build Branch.** Two builds appending to one output tree
   produce a tree neither of them tested.
 - **Commit output only when a later step starts from it** (a handoff, a
@@ -112,9 +118,9 @@ Apply the profile chosen in `PROJECT.md`:
 ## Freshness
 
 A build is fresh only when the tool sees every difference from what it last
-built. LayerFS keeps a file's time only when its content changes, and a merge
-stamps content-changed files with the merge time, so a reused output tree can
-look newer than it is.
+built. A Commit drops a change to a file's time alone (a bare touch, an
+identical rewrite), and a merge stamps the files it changed with the merge
+time, so a reused output tree can look newer than it is.
 
 1. In `PROJECT.md`, record what the build tool uses: file times, a content
    hash, or both.

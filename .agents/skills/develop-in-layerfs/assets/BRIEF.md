@@ -32,8 +32,9 @@
   `LAYERFS_CALLER=<lead>_agent_<piece>`; if your harness already sets a
   caller, keep it and do not override it
 - Sandbox: `<name>` on `<machine>`; mount names `<piece>-src` (and
-  `<piece>-target` when the build output is kept)
-- Build profile: `<dependencies committed>` / `<output on Branch <branch>>`;
+  `<build>-src`/`<build>-target`, named after your build Branch, when the
+  build output is kept)
+- Build profile: `<dependencies committed>` / `<output on Branch <branch> of <store>/<project>-target>`;
   freshness step: `<none>` / `<the steps in PROJECT.md>`
 
 ## Checks to run
