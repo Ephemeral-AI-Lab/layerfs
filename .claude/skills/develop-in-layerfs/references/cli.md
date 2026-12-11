@@ -1,7 +1,8 @@
 # The `layerfs` command
 
 Every call an agent needs, with its options. When the build in front of you
-differs, `layerfs help <family> <call>` wins.
+differs, `layerfs help <family> <call>` wins
+([your build](../SKILL.md#your-build)).
 
 **Contents:** [Shape](#the-shape-of-a-call) · [Output and exits](#output-and-exits) · [Files and history](#files-and-history) · [Run commands](#run-commands) · [Set up and look after](#set-up-and-look-after) · [Sharp edges](#sharp-edges)
 
@@ -38,7 +39,7 @@ is that Commit; on a file write use `--unchanged-since` instead) and
 | --- | --- |
 | 0 | done; `workspace exec` exits with the command's own code instead |
 | 1 | a doctor's rollup reached its `--fail-on` status |
-| 2 | the command line is wrong; nothing was called |
+| 2 | the command line is wrong; nothing was called. `unknown option`: an older build ([your build](../SKILL.md#your-build)) |
 | 3 | the outcome is unknown (a second signal ended the call before its answer): read the state before acting |
 | 125 | refused or failed; the reason is on stderr ([refusals](diagnose.md#read-the-refusal)) |
 | 130 | stopped at a checkpoint on the first `SIGINT`/`SIGTERM`; `--detail` says whether it had already committed |
@@ -133,14 +134,12 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | --- | --- |
 | A mount does not follow its Branch | `workspace commit` it or mount again after `file` writes or a merge |
 | `file write` and `file apply` read stdin when no file is given | pass `--from <file>` or `--patch <file>`; a bare call waits for input |
-| `file write` over an existing file, and `file apply`, land on whatever the head is | pass `--unchanged-since <commit you read at>`, or `--create` for a new file; without them another agent's newer Commit is replaced, with no warning |
+| `file write` over an existing file, and `file apply`, land on whatever the head is | guard them ([rule 9](../SKILL.md#rules)): without a guard another agent's newer Commit is replaced, with no warning |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
 | `file grep` takes a regular expression, and has no `-n`, `-i` or `-r` | `--fixed` for literal text, `--ignore-case`, `-A`/`-B`/`-C N` for context; line numbers always print, folders are searched whole; `layerfs help file grep` |
-| A Bash tool call is a new shell | `--caller` on every call; an exported variable lasts one tool call |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
-| A `file` write refused `Busy` (`BusyOp`) while another agent publishes | safe to run again after a few seconds (until a fix lands). Read the answer of every write: never assume it landed |
 | A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |
 | `--force` discards work: publish over `main`, commit over a moved head, mount ends the Sandbox's daemon, `sandbox remove` drops uncommitted changes | never pass it |

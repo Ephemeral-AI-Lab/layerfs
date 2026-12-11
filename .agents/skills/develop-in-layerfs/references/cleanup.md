@@ -38,6 +38,6 @@ and the record kept. Add `--caller <caller>` to every call.
 
 ## Check
 
-- `workspace list --by <caller>` is empty.
-- `branch get <project> <task>` answers the head you reported.
-- `home doctor` reports no error you caused.
+The task is [done](../SKILL.md#done-when): nothing of yours is mounted, the
+task Branch answers the head you reported, and `home doctor` reports no
+error you caused.

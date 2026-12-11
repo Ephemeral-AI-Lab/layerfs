@@ -92,7 +92,7 @@ command fails:
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
 layerfs workspace exec --caller <caller> <sandbox>:<task> '<command> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
-layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>'    # only when a later step starts from it
+layerfs workspace commit --caller <caller> <sandbox>:<task> -m '<what it made>' || rc=$?    # only when a later step starts from it
 layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
 ```
@@ -120,6 +120,10 @@ exit $rc
   $HOME/<task>.log'`; stop it with `workspace cancel <ws>`. Never detach it
   inside the command (`nohup … &`): a detached process escapes
   `workspace cancel` and keeps running after the task.
+- **Wait in a bounded loop:** check, pause, check again, up to a deadline
+  set from the run's own timeout; at the deadline, `workspace cancel` and
+  report. Never wait on a watcher, a notification or a background job you
+  do not poll: it may never fire.
 - `workspace unmount` is refused `Busy` while a command runs, and while a
   process it started is left running. Stop everything in the same command.
 - **A server smoke test** starts, checks and stops the server in one `exec`:
@@ -243,6 +247,7 @@ exit $fail'
 A `branch merge` refused `Conflict` changes nothing, and its `conflicts`
 lists the paths both sides changed differently. For each path: make your
 Branch hold the other side's version, merge, then put your change back.
+Run the lines one at a time and read each answer (rule 10).
 
 ```bash
 H=$(layerfs branch get --caller <caller> <project> <task> --json | jq -r .commit)

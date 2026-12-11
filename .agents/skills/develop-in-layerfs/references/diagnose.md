@@ -40,7 +40,9 @@ error.
 A refusal (exit 125) is `{error, message}` on stderr, with `fix` when
 LayerFS knows the next call, and the fields that call needs: `commit` (the
 head found) on a `Conflict`, `conflicts` (paths) on a merge conflict, `op`
-on `Busy`. `--detail` adds `detail`.
+on `Busy`. `--detail` adds `detail`. Exit 2 with `unknown option` is no
+refusal: nothing was called, and the installed build is older than the
+skill ([your build](../SKILL.md#your-build)).
 
 | Code | What to do |
 | --- | --- |
@@ -48,7 +50,7 @@ on `Busy`. `--detail` adds `detail`.
 | `NotFound` | a name or path does not exist: list its parent (`branch list`, `file list`) |
 | `Exists` | the name is taken: choose another name, or unmount your old Workspace of that name |
 | `InUse` | something holds it: commit or unmount the Workspaces the message lists, if they are yours |
-| `Busy` | another operation runs on it (a command in the mount, another call): wait for it, or `workspace cancel` your own command. A `file` write refused `Busy` while another agent publishes is safe to run again after a few seconds |
+| `Busy` | another operation runs on it (a command in the mount, another call): wait for it, or `workspace cancel` your own command. A `file` write refused `Busy` (`BusyOp`) while another agent publishes is safe to run again after a few seconds |
 | `Dirty` | uncommitted changes stand in the way: commit, or unmount with `--discard` |
 | `Conflict` | from `branch merge`: [resolve the merge](work.md#resolve-a-conflict). From `workspace commit`: unmount `--discard`, mount again, redo the step ([work](work.md#resolve-a-conflict)). From a `file` write: the path exists (`--create`), changed since `--unchanged-since`, or the head is not `--expected`; read the file again and redo the change. Never `--force` |
 | `Capacity` | a limit: the Workspaces a daemon holds (default 16), or disk; free one |

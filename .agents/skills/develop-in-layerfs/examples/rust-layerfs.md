@@ -41,7 +41,7 @@ layerfs commit diff --caller <caller> <project> "$SRC" --from <built> --limit 10
 layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'cargo test --locked -p <crate> <filter> > $HOME/<build>-src.log 2>&1; rc=$?; tail -40 $HOME/<build>-src.log; exit $rc' --env CARGO_TARGET_DIR="$TGT" --env CARGO_BUILD_JOBS=4
 rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard    # never commit the touched source
-layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m "<task> build, source $SRC"    # after pruning, when the build is kept
+layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m "<task> build, source $SRC" || rc=$?    # after pruning, when the build is kept
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
 exit $rc
 ```

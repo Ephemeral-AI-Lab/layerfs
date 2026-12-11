@@ -38,7 +38,7 @@ call. git runs only on a host mount, where git and its credentials live;
    mkdir -p <dir>
    layerfs workspace mount --caller <caller> <project> <task>-pub --host --path <dir> --name <task>-pub || exit
    git -C <dir> add -A && git -C <dir> commit -m '<the message upstream expects>'
-   layerfs workspace commit --caller <caller> host:<task>-pub -m '<task>: git commit'
+   layerfs workspace commit --caller <caller> host:<task>-pub -m '<task>: git commit' || exit
    layerfs workspace unmount --caller <caller> host:<task>-pub
    ```
 
@@ -100,9 +100,9 @@ layerfs branch fork --caller <caller> <project> sync-<date> main
 mkdir -p <dir>
 layerfs workspace mount --caller <caller> <project> sync-<date> --host --path <dir> --name sync-<date> || exit
 git -C <dir> pull --ff-only origin main
-layerfs workspace commit --caller <caller> host:sync-<date> -m 'sync from upstream'
+layerfs workspace commit --caller <caller> host:sync-<date> -m 'sync from upstream' || exit
 layerfs workspace unmount --caller <caller> host:sync-<date> --discard
-layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H"
+layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H" || exit
 layerfs branch remove --caller <caller> <project> sync-<date>
 ```
 
