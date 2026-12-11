@@ -72,7 +72,7 @@ Edit with `file` calls, never in the mount: the edits are already Commits on
 the Branch, and `--discard` drops only the build and test output the mount
 made. For the next edit, edit again and remount; a mount takes well under a
 second. The Sandbox runs on `docker` unless the user named another machine
-([setup](../references/setup.md#2-where-commands-run)); a host mount is for
+([setup](../references/setup.md#2-machines)); a host mount is for
 git and the pull request.
 
 ## Check

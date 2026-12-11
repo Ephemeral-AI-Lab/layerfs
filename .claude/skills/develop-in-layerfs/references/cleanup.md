@@ -29,9 +29,12 @@
   (`<task>-pub`, `sync-<stamp>`, `push-<stamp>`) may be removed once its
   publication is on `main`, its push is done, or it was abandoned after a
   `Conflict`; the task Branch is what is kept. Remove only what you made.
-- **No compaction in this skill.** `store compact` is the owner's operation:
-  it is refused `InUse` while any Workspace of the Store is mounted, and it
-  reclaims dead bytes, not live history.
+- **No compaction or verify in this skill.** `store compact` and
+  `store verify` are the owner's: both read the whole Store. Verify read
+  about 11 MB/s on a 91 GB PostgreSQL Store, hours in all
+  (layerfs-project#388, 2026-12-11). Compaction is refused `InUse` while any
+  Workspace of the Store is mounted, and reclaims dead bytes, not live
+  history. Propose either with the Store's size; never start one.
 - **A removed Branch's Commits stay** until compaction; that is why removing
   Branches is a decision, not housekeeping.
 

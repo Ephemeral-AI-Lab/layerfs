@@ -24,17 +24,9 @@ whatever it found; `--fail-on error|warning|not_checked` makes a script exit
 
 ## Read the refusal
 
-| Exit | Meaning |
-| --- | --- |
-| 0 | the call succeeded; `workspace exec` exits with the command's own code |
-| 1 | a doctor's rollup reached its `--fail-on` severity |
-| 2 | the command line is wrong; nothing was called |
-| 3 | a second signal ended the process before its answer was written: the outcome is unknown, so inspect before acting |
-| 125 | refused or failed; the refusal is on stderr |
-| 130 | `Stopped`: a stoppable call (`project init`, `project export`, `sandbox create`, `sandbox remove`, the `machine` and Store maintenance calls) ended at a checkpoint on the first `SIGINT`/`SIGTERM` |
-
-`workspace exec` exits with the command's own code, which may be any of
-these numbers; 125 still means a refusal.
+Exit 125 is a refusal, 130 `Stopped`, 3 an unknown outcome
+([exit codes](cli.md#output-and-exits)). `workspace exec` exits with the
+command's own code, which may be any of these numbers.
 
 A `Stopped` refusal's `detail` (with `--detail`) is `{ phase, committed,
 where }`: `committed: true` means the change landed before the stop, so read
@@ -72,7 +64,8 @@ the connection) is uncertain the same way. Nothing is resent by LayerFS.
 | A Store unreachable from one machine | `store get` is `blocked`; calls from that machine are `Unavailable` | `machine start <m>`; `store connect` with a URL that machine reaches (no loopback for a VM); `store attach --dry-run` |
 | A busy unmount | `Unresolved`/`Busy` on `workspace unmount`, naming a phase | find the holder (`lsof +D <folder>`), stop only your own process, unmount again; `--discard --force` only on your own mount, last |
 | A mount that does not show an edit | the edit is on the Branch, not in the mount | `workspace commit` the mount, or unmount and mount again |
-| Build output treated as stale or as fresh wrongly | rebuilds too little, or everything | the freshness step ([work](work.md#freshness)); record what the tool compares |
+| Build output treated as stale or as fresh wrongly | rebuilds too little, or everything | the freshness step ([work](work.md#freshness)); record what the tool compares; same mount names and flags as the last build |
+| A tool missing, or a test killed | `command not found`; exit 137 or a killed process in a large run | check the Sandbox's environment ([setup](setup.md#5-the-sandboxs-environment)); cap the run's parallelism from free memory ([work](work.md#test)) |
 | Slow commits | `workspace commit` takes seconds or more | the overlay holds too much: prune, commit less, `--discard` throwaway output |
 | Disk full | `Capacity`, or `machine stats <m> --with space` near the disk | unmount Workspaces, `machine prune <m> --unused`, clear caches outside the Store; ask the owner before compaction |
 | A 17th Workspace | `Capacity` on mount | unmount one; the limit is per Sandbox (default 16) |
@@ -81,13 +74,30 @@ the connection) is uncertain the same way. Nothing is resent by LayerFS.
 | `sandbox create` says a runtime path exists | a lost Sandbox's folder is still on the machine | report it to whoever owns the machine; do not delete another agent's runtime folder |
 | An image is refused for its architecture | `Unsupported` with `architecture` (`os` for another OS) | create on a machine of that architecture, or use its own image |
 
+## What a run did
+
+Everything here is a read; it changes nothing.
+
+| Question | Call |
+| --- | --- |
+| which calls ran, by whom, how long, and which failed | `layerfs home log --by <caller> --since <time> [--outcome O] [--writes]` |
+| what each step committed | `layerfs commit list <p> <b> --detail` (message, caller, time, new stored bytes per Commit); `commit diff <p> <C>` |
+| who changed a file, and when | `layerfs file history <p> <b> <path>`; `file blame <p> <b> <path>` |
+| what a mount holds uncommitted | `layerfs workspace status <ws>`; `workspace changes <ws>` |
+| what runs where, and overlay sizes | `layerfs sandbox get <s> --with stats`; `workspace list --by <caller>` |
+| how big the Store is, how well it deduplicates | `layerfs store get <s> --with stats --detail`; `machine stats <m> --with space` |
+| what the Sandbox's daemon or a worker printed | `layerfs sandbox log <s>`; `machine log <m>`; `sandbox files <s> <path>` |
+
+Save `sandbox log` before a Sandbox is removed: removal deletes its run
+folder. Ask agents to put a step label in each Commit message, so `commit
+list` reads as the run. One run's numbers are diagnostic, not a benchmark.
+
 ## Before acting again
 
 1. Read the entity: `sandbox get`, `branch get`, `workspace status`,
    `store get`, `machine get`.
-2. Read what happened: `layerfs home log --limit 20` names the calls, their
-   callers and outcomes; `sandbox log <s>` and `machine log <m>` read a
-   daemon's or a worker's log.
+2. Read what happened ([above](#what-a-run-did)): `layerfs home log --limit
+   20` names the calls, their callers and outcomes.
 3. Only then act once. After `Unknown`/`attempted`, never repeat the write
    blindly: check whether it landed.
 4. Never stop a machine or remove a Sandbox another agent uses, and never

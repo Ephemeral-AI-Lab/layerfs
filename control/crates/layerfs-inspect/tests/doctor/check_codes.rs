@@ -1,6 +1,6 @@
-//! The check codes in the doctor docs, the JS SDK skill and `calls.json`
-//! come from `probe::CHECKS`, the one source (layerfs-project#227 §2.3):
-//! the two pages list the same codes in the same order under their
+//! The check codes in the doctor catalogue and `calls.json` come from
+//! `probe::CHECKS`, the one source (layerfs-project#227 §2.3): the
+//! catalogue lists the same codes in the same order under its
 //! `## Check codes` heading, and `calls.json` `doctor.checks` is the same
 //! list.
 use layerfs_home::json;
@@ -9,7 +9,6 @@ use layerfs_protocol::sdk::SdkValue;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const CATALOGUE: &str = "docs/architecture/control/doctor/checks.md";
-const SKILL: &str = ".agents/skills/layerfs-js-sdk/references/methods/doctor.md";
 const CALLS: &str = "core/docs/issues/call-surface-2-0/calls.json";
 
 fn read(path: &str) -> String {
@@ -106,11 +105,6 @@ fn the_codes_are_unique_and_named_for_their_kind() {
 #[test]
 fn the_doctor_catalogue_lists_every_code_in_order() {
     same(CATALOGUE, &page_codes(CATALOGUE));
-}
-
-#[test]
-fn the_js_sdk_skill_lists_every_code_in_order() {
-    same(SKILL, &page_codes(SKILL));
 }
 
 #[test]

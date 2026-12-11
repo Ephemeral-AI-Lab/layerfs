@@ -1,201 +1,168 @@
 ---
 name: develop-in-layerfs
-description: Use when a coding agent develops a project inside LayerFS, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch") — importing a project and setting it up once, then per task forking a Branch, reading and editing with file calls, building and testing in a mounted Workspace (a Sandbox or this host), committing, merging, delivering and cleaning up. Also covers several agents on one project, expensive dependencies or build output, two Stores, newer-write-wins paths, and diagnosing refusals, lost Sandboxes and stale builds.
+description: Use when a coding agent develops a project inside LayerFS with the `layerfs` command, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch"). Covers choosing the machine and Store, importing a project and setting it up once, then per task forking a Branch, reading and editing with `layerfs file` calls, building and testing with `layerfs workspace exec` in a Sandbox, committing, merging, delivering and cleaning up; several agents on one project, expensive dependencies or build output, and diagnosing refusals, lost Sandboxes and stale builds.
 ---
 
 # Develop a project inside LayerFS
 
-> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. The interface
-> this skill uses is the `layerfs` command; `layerfs help <family> <call>`
-> is authoritative. Numbers carry the date and source they were measured
-> from.
+> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. The only
+> interface this skill uses is the `layerfs` command; `layerfs help
+> <family> <call>` is authoritative for the build in front of you. Numbers
+> carry the date and source they were measured from.
 
-**Contents:** [When to use it](#when-to-use-it) · [The model](#the-model) · [Name the caller first](#name-the-caller-first) · [First time, then every task](#first-time-then-every-task) · [The four choices](#the-four-choices-belong-to-the-user) · [Rules, with their reasons](#rules-with-their-reasons) · [The calls you will use most](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
+**Contents:** [Model](#the-model) · [Caller](#name-the-caller-first) · [Defaults](#defaults-the-user-decides) · [Rules](#rules) · [The loop](#the-loop) · [Calls](#the-calls-you-will-use-most) · [Safety](#safety-the-only-must) · [Tell that it worked](#tell-that-it-worked) · [Where the details are](#where-the-details-are)
 
-An agent develops a project whose source, history and — by the user's
-choice — dependencies and build output live in a LayerFS Store. Commands run
-in a mounted Workspace: in a Sandbox, or on this host.
+An agent develops a project whose source, history and, by the user's choice,
+dependencies and build output live in a LayerFS Store. It edits with `file`
+calls and runs commands in a Workspace mounted in a Sandbox.
 
-## When to use it
-
-- The user asks to work on, import or take work out of a project in a Store.
-- A task needs its own history, or several agents work on one project.
-- A dependency install or a build is expensive enough to keep.
-- A build or test needs a Sandbox (on `docker` by default), or a host mount for the host's own platform.
-
-Not for: LayerFS operator work (making Stores for other people, backups,
-moving machines) beyond the minimum the project needs; a local checkout the
-user already works in.
+Not for: LayerFS operator work (Stores for other people, backups, moving
+machines) beyond what the project needs; a local checkout the user already
+works in.
 
 ## The model
 
 | Piece | What it is | What it means for you |
 | --- | --- | --- |
-| **Store** | the durable database of projects and history: one SQLite file on one machine, or a PostgreSQL database several machines reach | the only durable copy; never remove it |
-| **Project** | `<store>/<name>`: one folder tree with history; `main` is its published version | every call names it; import once |
+| **Store** | the database of projects and history: SQLite on one machine, or PostgreSQL several machines reach | the only durable copy; never remove it |
+| **Project** | `<store>/<name>`: a folder tree with history; `main` is its published version | every call names it; import once |
 | **Branch** | a line of Commits; `main` moves only by `branch publish` | your worktree: one task, one Branch |
-| **Commit** | a saved tree; every file write and every Workspace commit is one | the record and the deliverable |
-| **Sandbox** | an environment on a machine where commands run; bound to no project | where a Workspace mounts; shared, disposable |
-| **Workspace** | a Branch mounted in a Sandbox, or on this host (`--host`); commands run in its tree | sees its Branch only at its next commit |
-| **Host** | this computer, built in as the Sandbox `host` | host mounts for host-only tools and platforms |
-
-The loop is: **edit committed files, mount, run, commit, unmount.** A mount
-and a Sandbox are disposable; the Commit on the Branch is what lasts.
+| **Commit** | a saved tree; every `file` write and every Workspace commit makes one | the record and the deliverable |
+| **Machine** | where Stores and Sandboxes live: `docker`, `apple-container`, `lima`, or this host | `docker` unless the user names another |
+| **Sandbox** | an isolated place to run commands, on a machine; bound to no project | shared between agents, disposable |
+| **Workspace** | a Branch mounted in a Sandbox, written `<sandbox>:<name>` | sees its Branch only at its next commit |
 
 ## Name the caller first
 
-Every call names who makes it: `--caller <name>`, or `LAYERFS_CALLER` set
-once per shell or task. If your harness already sets a caller, keep it and
-do not override it; otherwise set `LAYERFS_CALLER`. Use
-`<agent>_<session id>`. In-session forks, subagents and side questions add
-their own suffix (`_fork_<name>`, `_agent_<name>`, `_btw`); the parent puts
-the name in the brief. A call with no caller is refused before it has any
-effect. The caller is a label: it is recorded with every Commit, never
-checked, and grants nothing. See [extra](references/extra.md#callers).
+Every call names who makes it: `LAYERFS_CALLER` (or `--caller`). If your
+harness already sets one, keep it. Otherwise use `<agent>_<session id>`;
+an in-session fork adds `_fork_<name>`, a subagent `_agent_<name>`, a side
+question `_btw`, and a person is `user_<login>`. A call without one is
+refused before it does anything. The caller is recorded with every Commit;
+it grants nothing. A shell tool call is a new process: set it on every
+command.
 
-## First time, then every task
+## Defaults: the user decides
 
-First time on a project: the four choices, the Store, its machines, a
-Sandbox, the build profile and `PROJECT.md`. Machine: the one the user
-names, else on macOS `docker` (then `apple-container` or `lima`); the native
-host only for what needs it (setup's
-[Where commands run](references/setup.md#2-where-commands-run)). Setup files go in before
-import, or on a `setup` Branch: `main` is read-only. Every task: caller,
-fork, edit, build, test, commit, deliver. Something refused or broken: doctors
-first, then the refusal. End of a task: prune, commit or discard,
-unmount, report. Delivery: publish, a git commit, a pull request.
-[Where the details are](#where-the-details-are) links each page.
+Propose the default with its cost, ask, and record the answer in
+`PROJECT.md`. A default is never a decision the agent makes alone.
 
-## The four choices belong to the user
+| Choice | Default | Other option |
+| --- | --- | --- |
+| Machine | the one the user names; else on macOS `docker`, then `apple-container` or `lima`; on Linux `docker` | this host (`host`) only for what needs its platform or tools: git, a pull request, a macOS-only check |
+| Store | **SQLite**, unless the user asks for PostgreSQL: local work, one machine | PostgreSQL for distributed work: the same Branches mounted from several machines |
+| One Store or two | one | a second Store for build output: one more daemon per Sandbox (90–270 MB) and no deduplication across Stores |
+| Dependencies | commit them when installing is the slow part | install per mount from a warm cache |
+| What stays warm | nothing; a mount rebuilds | build output on a build Branch of its own project, fixed Workspace names |
 
-| Question | Suggested default | Other option | Cost (measured) |
-| --- | --- | --- | --- |
-| Where the Store lives | SQLite, unless the user asks for PostgreSQL: local work, one machine | PostgreSQL for distributed work with local work: Branches mounted from different machines | PostgreSQL: a server, a login, and a URL every attached machine reaches |
-| One Store or two | one | a second Store for build output | a second Store: one more daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
-| Dependencies | commit them when installing is the slow part | install per mount from a warm cache | committing them: 968 MB in 70,732 files, a Store grown 363 MB (lab, 2026-12-03) |
-| What stays warm | nothing; rebuild in the mount | build output in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a 7+ minute cold build (lab, 2026-12-08) |
+Upgrades, Branch removal, compaction and backups are always the user's.
+The details and measured costs are in [setup](references/setup.md).
 
-Who decides is not a choice: upgrades, removals, compaction and backups are
-the user's, always (rule 10).
+## Rules
 
-At a choice: **propose with the reason and the measured numbers, ask the
-user, then record the answer in `PROJECT.md` and follow it.** A default is
-never a decision the agent makes alone.
+1. **Commit what must be kept; mounts and Sandboxes are disposable.** Their
+   uncommitted work and disk end with them. Nothing stays mounted between
+   tasks: an overlay keeps its peak size until unmount, and a mount costs
+   under a second. Prune what the next build will not reuse *before* the
+   Commit; a Commit keeps what it recorded.
+2. **A `file` call sees Commits; a mount sees its Branch only at its next
+   commit.** A mount's uncommitted changes are invisible to `file read`,
+   `grep` and `glob`; your `file` writes and other agents' Commits reach a
+   mount when it commits (`workspace commit <ws> -m sync`) or is remounted.
+3. **One writer per Branch.** Two agents committing to one Branch overwrite
+   each other's head. Give each piece its own Branch and merge.
+4. **A build is fresh only when the tool sees what changed.** A merge stamps
+   the files it changed with the merge time; a Commit keeps a change to a
+   file's time alone (since layerfs-project#387).
+5. **A fast tier per task; the full suite once per new `main`.**
+6. **Deliver by merging onto the latest `main` and publishing once, never
+   with `--force`.** Publish refuses to skip what `main` gained.
+7. **The user decides what is removed, compacted or upgraded.** These are
+   irreversible or shared.
+8. **Work on the project through `layerfs`; keep your own tools for
+   scratch.** Your harness may have file tools and a local scratch folder:
+   use them for notes, throwaway scripts and copies of logs. Read and edit
+   the project with `file` calls on your Branch, and run builds and tests
+   with `workspace exec` in a Sandbox. Never edit in a mount or on a host
+   folder: a `file` call is a Commit every agent, merge and doctor sees at
+   once, while an edit in a mount is invisible until that mount commits and
+   is lost with it. A host mount (`--host`) is for git, a pull request, or
+   a check that needs this host's platform.
 
-## Rules, with their reasons
+## The loop
 
-1. **Commit what must be kept; a mount and a Sandbox are disposable.** Their
-   uncommitted work and their disk end with them.
-2. **File calls see committed state only.** A mount's uncommitted changes are
-   invisible to `file read`, `grep` and `glob`.
-3. **A mount sees its Branch only at its next commit.** Your own `file`
-   writes and other agents' Commits reach it then; commit before any step that
-   needs the current tree.
-4. **One writer per Branch.** Two agents committing to one Branch overwrite
-   each other's head; give each piece its own Branch and merge through
-   Commits.
-5. **Nothing stays mounted between tasks.** An overlay keeps its peak size
-   until unmount and blocks compaction; remounting costs under a second.
-6. **Prune before you commit.** A Commit keeps what it recorded until the
-   Branch is removed, so delete what the next build will not reuse first.
-7. **A build is fresh only when the tool sees what changed.** A merge stamps
-   the files it changed with the merge time. A Commit keeps a change to a
-   file's time alone (a bare touch, an identical rewrite) since
-   layerfs-project#387; an older `layerfs` dropped it.
-8. **A fast tier per task; the full suite once per new `main`.** Minutes per
-   change, and nobody chases a failure that is not theirs.
-9. **Deliver by merging onto the latest `main` and publishing once, never with
-   `--force`.** Publish refuses to skip what `main` gained; `--force`
-   overwrites other people's work.
-10. **The user decides what is removed, compacted or upgraded.** These are
-    irreversible or shared.
-11. **Prefer LayerFS's calls to your own tools for the project.** Your
-    harness may give you file tools (read, edit, search on local paths) and a
-    local scratch folder. Use them for notes, throwaway scripts and copies of
-    logs. For the project itself, read and edit with `file` calls on your
-    Branch, run commands with `workspace exec` in a mount, and keep a host
-    mount for what needs the host (its toolchains, git, a pull request), not
-    as a folder to edit in. A `file` call is a Commit that every agent, merge
-    and doctor sees at once. An edit made in a mount stays invisible until
-    that mount commits and is lost with it (rules 1 and 3), and a local copy
-    drifts from the Branch while others commit.
+```text
+export LAYERFS_CALLER=<agent>_<session id>
+layerfs branch fork <store>/<repo> <task> main
+layerfs file grep <store>/<repo> <task> '<pattern>' --include '*.rs'
+layerfs file edit <store>/<repo> <task> /src/lib.rs --old-string '<old>' --new-string '<new>' -m '<why>'
+layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task>
+layerfs workspace exec <sandbox>:<task> '<build and test> > /tmp/out.log 2>&1; tail -40 /tmp/out.log' --stream
+layerfs workspace unmount <sandbox>:<task> --discard     # or commit first, when its output is kept
+```
+
+Edit again and remount for the next round. Deliver with
+[init and export](references/init-export.md#deliver-to-main); end with
+[clean up](references/cleanup.md).
 
 ## The calls you will use most
 
-These are the tools for the project's files and commands (rule 11); your
-harness's own tools and scratch folder are for everything else.
+Every call, its options and the CLI's sharp edges are in
+[cli](references/cli.md).
 
 | Job | Call |
 | --- | --- |
-| see the home | `layerfs home get` |
-| make or connect a Store | `layerfs store create <store> [--machine M]`; `layerfs store connect <store> <url> --user U --password-stdin`; `layerfs store attach <store> --machine M` (PostgreSQL only) |
-| import a project | `layerfs project init <store>/<project> <absolute folder>` |
-| export a Branch | `layerfs project export <store>/<project> <absolute empty folder> --branch B` |
-| fork a task | `layerfs branch fork <project> <task> main` |
-| read and search | `layerfs file read <project> <branch> <path> [--at C]`; `file grep`; `file glob`; `file list` |
-| edit | `layerfs file edit <project> <branch> <path> --old-string S --new-string T -m M`; `file write`; `file apply` |
-| run commands | `layerfs sandbox create <name> [--machine M]`; `layerfs workspace mount <project> <branch> --sandbox <name>`; `layerfs workspace exec <ws> '<command>' --stream` |
-| commit a mount | `layerfs workspace commit <ws> -m M`; `layerfs workspace unmount <ws>` |
-| take newer `main` | `layerfs branch merge <project> <task> main` |
-| deliver | `layerfs branch merge <project> main <task> --into <task>-pub`; `layerfs branch publish <project> <task>-pub --expected C` |
-| check state | `layerfs workspace status <ws>`; `layerfs branch get <project> <branch>`; `layerfs commit diff` |
-| look after | `layerfs machine stats <machine>` (`--with space` for disk); `layerfs home doctor` |
-| scripts | add `--json`; `--detail` for every field; `--caller` or `LAYERFS_CALLER` |
+| see the home and machines | `layerfs home get --with platforms` · `layerfs machine list --with live` · `layerfs machine start <m>` |
+| make a Store | `layerfs store create <store> --machine <m>` (SQLite) · `layerfs store connect <store> <url> --user U --password-stdin` then `store attach <store> --machine <m>` (PostgreSQL) |
+| import, export | `layerfs project init <store>/<p> <absolute folder> --progress` · `layerfs project export <store>/<p> <absolute empty folder> --branch B` |
+| fork | `layerfs branch fork <p> <task> main` (`--at C` for an older Commit) |
+| read, search | `layerfs file read <p> <b> <path> [--line N --limit N] [--at C]` · `file grep <p> <b> <regex> [path] [--include G] [--fixed]` · `file glob <p> <b> '<glob>'` · `file list <p> <b> <dir>` |
+| edit | `layerfs file edit <p> <b> <path> --old-string S --new-string T -m M` · `file write <p> <b> <path> --from <file> -m M` · `file apply <p> <b> --patch - -m M` (a unified diff, one Commit) · `file rm`, `mv`, `cp` |
+| run | `layerfs sandbox create <name> --machine <m>` · `layerfs workspace mount <p> <b> --sandbox <s> --name <n> [--writeback]` · `layerfs workspace exec <s>:<n> '<cmd>' --stream [--cwd D] [--env K=V]` · `workspace cancel <s>:<n>` |
+| save, end | `layerfs workspace commit <s>:<n> -m M` · `layerfs workspace unmount <s>:<n> [--discard]` |
+| merge, deliver | `layerfs branch merge <p> <task> main` · `branch merge <p> main <task> --into <task>-pub` · `branch publish <p> <task>-pub --expected C` |
+| check | `layerfs workspace status <ws>` · `branch get <p> <b>` · `commit list <p> <b>` · `commit diff <p> <b> --from main` · `home doctor` |
 
-Output is readable text by default; `--json` is one line for a script. A
-refusal is on stderr with exit 125, a call stopped by a signal exits 130
-(`Stopped`), a wrong command line exits 2.
+Output is text; add `--json` for a script and `--detail` for every field.
+Exit 125 is a refusal (reason on stderr), 130 a call stopped by a signal,
+2 a wrong command line; `workspace exec` exits with the command's own code.
 
 ## Safety: the only "must"
 
-- **Never remove a Store, its database or its volume.** `store remove` deletes
-  every project in it; `store disconnect` forgets a PostgreSQL Store; the
-  database and volume belong to the user.
+- **Never remove a Store, its database or its volume.** `store remove`
+  deletes every project in it; the database and volume are the user's.
 - **Never unmount another agent's Workspace or remove a Sandbox you did not
-  create.** Its uncommitted changes are lost with it, and it is another
-  agent's work. The one exception is a lost Sandbox (`sandbox doctor` says it
-  has no record): whoever finds it recreates it under the same name and image
+  create.** The one exception: a Sandbox `sandbox doctor` says has no record
+  is recreated by whoever finds it, under the same name and image
   ([diagnose](references/diagnose.md#common-failures)).
 - **Never `workspace mount --force` in a shared Sandbox.** It ends the
-  project's Store daemon there and closes every Workspace it serves, other
-  agents' included, losing their uncommitted changes.
+  Store's daemon there and closes every Workspace it serves.
 - **Never `branch publish --force`.** It overwrites what `main` gained.
-- **Never remove Branches, compact a Store or upgrade a Store without the
-  owner.** Removal and compaction are irreversible and shared (rule 10); the
-  only Branch you may remove is a delivery, sync or push Branch you made,
-  once it is done or abandoned ([clean up](references/cleanup.md#keep-the-record)).
-- **Never put a password or secret on a command line.** `--password-stdin`
-  exists.
+- **Never remove Branches, compact or upgrade a Store without the owner.**
+  The only Branch you may remove is a delivery, sync or push Branch you made
+  ([clean up](references/cleanup.md#keep-the-record)).
+- **Never put a password on a command line.** Use `--password-stdin`.
 
 ## Tell that it worked
 
 - `branch get` shows your Commit as the Branch's head.
-- `workspace status` is empty after the commit or discard.
-- `commit diff <project> <branch> --from main` lists only the paths the task
-  meant to change.
-- `sandbox list` shows nothing of yours still running, unless the task needs
-  it to.
-- `home doctor` reports no errors you made.
+- `commit diff <p> <task> --from main` lists only the paths the task meant to
+  change.
+- `workspace list --by <your caller>` is empty at the end of the task.
+- `home doctor` reports no error you caused.
 - The tree that was published is the tree you built and tested.
 
 ## Where the details are
 
 | File | Read it when |
 | --- | --- |
-| [setup](references/setup.md) | choosing the Store, machines, Sandboxes, build profile and budgets; writing `PROJECT.md` |
-| [init and export](references/init-export.md) | importing a project, `/.lww`, dependencies, syncing `main`, delivering to `main`, exporting a folder |
-| [work](references/work.md) | the per-task loop: read, edit, build, test, merge, deliver, several agents |
-| [diagnose](references/diagnose.md) | a doctor, a refusal code, a lost Sandbox, a stale build, a busy unmount |
-| [clean up](references/cleanup.md) | end of task, disk, Branches, Sandboxes, compaction |
-| [extra](references/extra.md) | caller names, the CLI's sharp edges, the Node and Python front ends, developing LayerFS itself |
-
-The examples, with their measured numbers:
-
-| Example | Read it when |
-| --- | --- |
-| [expensive dependencies](examples/node-typescript.md) | installing is the slow part: a TypeScript repository, its `node_modules` committed |
-| [expensive build output](examples/rust-layerfs.md) | building is the slow part: an output project kept warm, pruned by listing |
-| [newer-write-wins paths](examples/lww.md) | a dependency or generated path keeps conflicting on a merge |
-| [several agents](examples/multi-agent.md) | a task splits into pieces and more than one agent works at once |
-| [Workspace lifetime](examples/workspace-lifetime.md) | one-shot or long-lived mounts, dev servers and repeated builds |
-| [two Stores](examples/two-stores.md) | source and build output need separate removal, compaction or backup |
+| [setup](references/setup.md) | first time on a project: machine, Store, Sandbox and its environment, build profile, budgets, `PROJECT.md` |
+| [cli](references/cli.md) | every call and option, output and exit codes, the sharp edges |
+| [work](references/work.md) | the per-task loop: read, edit, run, build, freshness, test, newer `main`, costs |
+| [init and export](references/init-export.md) | importing, `/.lww` merge rules, dependencies, syncing `main`, delivering, exporting |
+| [diagnose](references/diagnose.md) | a doctor, a refusal, a lost Sandbox, a stale build; reading what a run did |
+| [clean up](references/cleanup.md) | end of a task, disk, Branches, verify and compaction |
+| [Rust example](examples/rust-layerfs.md) | building is the slow part: output on a build Branch, fixed names, pruned |
+| [TypeScript example](examples/node-typescript.md) | installing is the slow part: `node_modules` committed |
+| [several agents](examples/multi-agent.md) | a task split into pieces, one Branch each |
+| [`PROJECT.md`](assets/PROJECT.md), [`BRIEF.md`](assets/BRIEF.md) | the project's record; a piece's brief |

@@ -7,9 +7,7 @@ give, what each kind's probe reads, the invariants the codes stand for, what
 left the doctor, and where LayerFS removes leftovers itself. The codes have
 one source, `CHECKS` in
 [`probe/checks.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/checks.rs);
-this page, the JS SDK skill's
-[`doctor.md`](../../../../.agents/skills/layerfs-js-sdk/references/methods/doctor.md)
-and `calls.json` `doctor.checks` are tested against it
+this page and `calls.json` `doctor.checks` are tested against it
 ([`check_codes.rs`](../../../../control/crates/layerfs-inspect/tests/doctor/check_codes.rs)).
 
 | | |

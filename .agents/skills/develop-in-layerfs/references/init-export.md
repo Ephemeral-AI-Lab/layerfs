@@ -26,7 +26,7 @@
 5. **Add `/.lww` and `.gitignore` before parallel work:** in the source
    folder before `project init`, or on a `setup` Branch (below).
 6. **Decide the dependencies** (below) and make the first build per the
-   build profile ([setup](setup.md#3-the-build-profile-four-questions)), on
+   build profile ([setup](setup.md#3-the-build-profile)), on
    that `setup` Branch. Commit build output only when the profile keeps it.
 
 A mid-sized repository took 1.9 s to import (#887, 2026-12-02). An
@@ -70,10 +70,18 @@ Commit records.
 - Write it before the first import (in the source folder) or on a `setup`
   Branch ([above](#after-import-main-is-read-only)), and list `.lww` in the
   clone's `.git/info/exclude` so git does not show it as untracked.
-- Add the lockfile to `/.lww` only if it keeps conflicting: hiding a real
-  dependency conflict is worse than resolving it once.
-- The patterns are the same syntax `file grep --include/--exclude` take;
-  the rules are worked through in [newer-write-wins paths](../examples/lww.md).
+- Add the lockfile to `/.lww` only if it keeps conflicting, and only after a
+  person decided which side wins: hiding a real dependency conflict is worse
+  than resolving it once.
+- When a path keeps conflicting and is safe to take from one side, add its
+  pattern in a Commit of its own. A rule applies from the next merge on, not
+  to merges already made.
+- A merge answers `overwritten`: the paths a rule decided (the first 20, then
+  `overwritten_count`; `commit get --detail` shows them later). Check the
+  list is what you expected. A source file changed on both sides still
+  answers `Conflict`.
+- Never put hand-written files under a rule: the older side's edits are lost.
+- The patterns are the syntax `file grep --include/--exclude` take.
 
 ## Dependencies: commit them or install per mount
 

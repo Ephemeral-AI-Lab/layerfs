@@ -48,18 +48,21 @@ two Workspaces are named after it, never after the task or the session:
 ```text
 layerfs branch fork <store>/<repo> <task> main
 layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <build>-src
-layerfs workspace mount <store>/<repo>-target <build> --sandbox <sandbox> --name <build>-target
+layerfs workspace mount <store>/<repo>-target <build> --sandbox <sandbox> --name <build>-target --writeback
 # build with the output path pointing into the target mount
 layerfs workspace unmount <sandbox>:<build>-src --discard
 layerfs workspace commit <sandbox>:<build>-target -m '<task> build'    # only when the build is kept
 layerfs workspace unmount <sandbox>:<build>-target
 ```
 
+`--writeback` on the output mount only: it has one writer and its bytes are
+regenerable; the source mount stays without it.
+
 Several agents building at once each take their own build Branch (fork one
 from another's head to start warm); a name already mounted in the Sandbox
 is refused `Exists`, which is what keeps one writer per build Branch.
 How many build at once is the agents' call from the free memory
-([setup budgets](../references/setup.md#5-budgets-worth-recording)), not a
+([setup budgets](../references/setup.md#6-budgets)), not a
 fixed pool.
 
 ## Freshness
@@ -98,8 +101,9 @@ previous one (an upper bound); roughly 17 h of compiler time in total.
 
 Rules:
 
-- **Save the output to a file** in the Workspace and read it with `file read`
-  or `file grep`; never rerun a build to see more output.
+- **Save the output to a log** in the Sandbox (outside the source tree) and
+  read it with another `workspace exec`; never rerun a build to see more
+  output.
 - **Do not rerun an identical command** unless something changed (an edit, a
   merge, a remount) or you are taking a sample.
 - **Start a long build once in the background** and wait for that run.

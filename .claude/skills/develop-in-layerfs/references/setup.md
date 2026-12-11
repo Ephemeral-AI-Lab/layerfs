@@ -1,146 +1,136 @@
-# Setup: the choices, once per project
+# Setup: once per project
 
-> **Status:** Current general guide. Suggestions, not rules; the user
-> decides. The answers are written into
-> [`assets/PROJECT.md`](../assets/PROJECT.md) in one Commit. Numbers are one
-> lab's observations, cited with their date.
+> **Status:** Current general guide. LayerFS 2.0, 2026-12-11. Suggestions,
+> not rules: the user decides, and the answers go into
+> [`assets/PROJECT.md`](../assets/PROJECT.md). Numbers are one lab's
+> observations, cited with their date.
 
 Setup is a checklist, not a script. Run it the first time you touch a
 project, and again only when a choice changes.
 
-**Contents:** [The four questions](#1-the-four-questions-for-the-user) · [Where commands run](#2-where-commands-run) · [The build profile](#3-the-build-profile-four-questions) · [The setup, in order](#4-the-setup-in-order) · [Budgets](#5-budgets-worth-recording)
+**Contents:** [Decide](#1-decide-with-the-user) · [Machines](#2-machines) · [Build profile](#3-the-build-profile) · [The setup, in order](#4-the-setup-in-order) · [The Sandbox's environment](#5-the-sandboxs-environment) · [Budgets](#6-budgets)
 
-## 1. The four questions for the user
+## 1. Decide, with the user
 
-| Question | Suggested default | Other option | What it costs |
+| Choice | Suggested default | Other option | What the other option costs |
 | --- | --- | --- | --- |
-| Where the Store lives | **SQLite, unless the user asks for PostgreSQL.** SQLite is for local work: one machine, a file, nothing to administer | PostgreSQL for distributed work, together with local work: the same Branches mounted from different machines | PostgreSQL: a server the user runs, a login saved in this home, and a URL every attached machine reaches |
-| One Store or two | one Store for the project | a second Store for build output | a second Store: one more Store daemon in each Sandbox (90–270 MB; #887, 2026-12-02), and no deduplication between Stores |
-| Dependencies | commit them when installing them is the slow part | install per mount from a warm cache | committing them: a dependency tree of 968 MB in 70,732 files, and the Store grew 363 MB (lab, 2026-12-03) |
-| What stays warm | nothing; a mount rebuilds | build output kept in a project of its own, one writer, fixed Workspace names | output kept warm: a 28 GB test target and a cold build over 7 minutes (lab, 2026-12-08) |
-
-Who decides is not a question: LayerFS upgrades, Branch removal, compaction
-and backups are the user's; the agent proposes them with numbers.
+| Machine for Sandboxes | the one the user names; else `docker` (on macOS Docker Desktop's VM) | `apple-container` or `lima` on macOS; this host only for what needs it ([machines](#2-machines)) | a VM of your own to create and start |
+| Where the Store lives | **SQLite, unless the user asks for PostgreSQL**: local work, one machine, a file, nothing to administer | PostgreSQL for distributed work: the same Branches mounted from different machines, together with local work | a server the user runs, a login saved in the home, a URL every attached machine reaches |
+| One Store or two | one Store; source and build output as two projects in it | a second Store for build output, when it must be compacted, backed up or dropped apart from the source | one more Store daemon in each Sandbox (90–270 MB; #887, 2026-12-02), no deduplication across Stores, a backup decision of its own |
+| Dependencies | commit them when installing is the slow part | install per mount from a warm cache in the Sandbox's home | committed: 968 MB in 70,732 files, the Store grew 363 MB (lab, 2026-12-03) |
+| What stays warm | nothing; a mount rebuilds | build output on a build Branch of `<project>-target`, one writer, fixed Workspace names | a 28 GB test target, a cold build over 7 minutes (lab, 2026-12-08) |
 
 Propose each answer with the measured cost for *this* project, ask, and
-record it. When the answer is unknown, measure once (a cold install, a cold
-build) and ask again.
+record it. When the cost is unknown, measure once (a cold install, a cold
+build) and ask again. Upgrades, Branch removal, compaction and backups are
+not questions: they are the user's, and the agent proposes them with
+numbers.
 
-## 2. Where commands run
+## 2. Machines
 
-**Pick the machine first.** Use the machine the user names. Otherwise:
-
-| This computer | Machine for Sandboxes | Note |
+| This computer | Sandboxes run on | How |
 | --- | --- | --- |
-| macOS | **`docker`** (Docker Desktop's VM) | the default when the user does not say |
-| macOS, user prefers it or Docker is not there | `apple-container` or `lima` (`layerfs machine create <name> apple-container\|lima`) | each is a Linux VM; check it with `machine list` and `sandbox doctor` |
+| macOS | **`docker`** unless the user says otherwise | Docker Desktop running; `layerfs machine list` shows it |
+| macOS, the user prefers it or Docker is absent | `apple-container` or `lima` | `layerfs machine create <name> apple-container\|lima [--cpus N] [--memory 8G] [--disk 60G]`, then `machine start <name>` |
 | Linux | `docker` when it is installed | the same reasons: Linux Sandboxes, isolated from the host |
 
-**Be careful with the native host** (`host`, a host mount with `--host`):
-commands run directly on the user's computer, with the user's files,
-processes and credentials, and nothing isolates them. Use it only for what
-needs that platform or host tools (a macOS toolchain, git, a pull request),
-or when the user asks.
+**Be careful with this host** (the Sandbox `host`, a mount with `--host`):
+commands run on the user's computer with the user's files, processes and
+credentials, and nothing isolates them. Use it only for git, a pull
+request, or a check that needs this host's platform, or when the user asks.
 
-- **macOS host mounts** are served over NFS:
-  - `--host --writeback` is refused (`Unsupported`).
-  - A build target inside a macOS host mount fails under parallel builds. Rust's `E0463` reproduced at `-j 4` (lab, 2026-12-09).
-  - Build into a local folder, and copy the result in if it must be kept.
-- **Linux host mounts** need FUSE, and are refused as root.
+- **macOS host mounts** are served over NFS: `--writeback` is refused
+  (`Unsupported`), and a build target inside one fails under parallel builds
+  (Rust `E0463` at `-j 4`, lab, 2026-12-09). Build in the Sandbox.
+- **Linux host mounts** need FUSE and are refused as root.
+- Tests that need root, a kernel feature or a device run outside a Sandbox
+  (a Sandbox command is not root and has no capabilities): export the tree
+  to a privileged container.
 
-`layerfs home get --with platforms` shows what this computer supports;
-`machine list` shows the machines and their state.
+`layerfs home get --with platforms` shows what this computer supports.
 
-| Work | Where | Why |
-| --- | --- | --- |
-| reading, searching, editing | `file` calls on a Branch | no mount; each change is a Commit |
-| builds and tests whose target is the Sandbox's platform | `workspace exec` in a Sandbox | isolated files, processes and network |
-| host-only platforms, host toolchains, git, a pull request | `workspace mount … --host --path <empty folder>` | the host's tools and credentials |
-| tests that need root, a kernel feature or a device | outside a Sandbox, from an exported tree or a privileged container | a Sandbox command is not root and has no capabilities |
-
-A Workspace mounts a Branch in **one** Sandbox or **one** host at a time.
-The host mount is refused on Windows and as root; on Linux it needs FUSE.
-
-## 3. The build profile: four questions
+## 3. The build profile
 
 | Question | How to answer | What it decides |
 | --- | --- | --- |
-| Which is the slow part: installing dependencies, or building? | Time one cold install and one cold build, and write both down | what is committed, and what is rebuilt |
-| What does the build tool use to decide freshness? | file times, content hashes, absolute paths, flags, features | whether a freshness step is needed on mount ([work](work.md#freshness)) |
-| Which platform must build it? | the target platform of the artifact | a Sandbox (on `docker` by default); a host mount only when the artifact must be built for this host's platform |
-| What must never be committed? | secrets, local caches, per-platform artifacts, throwaway test output | `.gitignore`, the prune step, `/.lww` |
-
-Two profiles cover most projects:
+| Which is slow: installing dependencies, or building? | time one cold install and one cold build in the Sandbox | what is committed, what is rebuilt |
+| What does the build tool use for freshness? | file times, content hashes, absolute paths, flags, features | whether a freshness step is needed ([work](work.md#freshness)) |
+| Which platform builds it? | the artifact's target platform | the Sandbox (Linux), unless the artifact must be built for this host |
+| What must never be committed? | secrets, local caches, other platforms' artifacts, test output | `.gitignore`, the prune step, `/.lww` |
 
 | Profile | What is kept | When | Cost |
 | --- | --- | --- | --- |
-| **Committed dependencies** | source and dependencies in one project | installing is slower than building, or the project cannot find its dependencies elsewhere | large Commits when the lockfile changes; install once per platform |
-| **Build output in its own project** | source in the project, output in a project of its own (`<store>/<project>-target`, or one in a second Store) | building is the slow part | one writer, fixed Workspace names, a freshness step, pruning before each commit |
+| **Committed dependencies** | source and dependencies in one project | installing is slower than building | a large Commit when the lockfile changes; install on one platform ([example](../examples/node-typescript.md)) |
+| **Build output in its own project** | output on a build Branch of `<store>/<project>-target` (or a project in a second Store) | building is the slow part | one writer, fixed names, a freshness step, pruning before each commit ([example](../examples/rust-layerfs.md)) |
 
-**Both profiles in one project** (one part of the tree with expensive
-dependencies, another with expensive build output): apply each rule to its
-part of the tree; a Commit can hold either, but keep generated output in a
-Commit of its own.
-
-A second Store for the build output, with what it costs, is worked through
-in [two Stores](../examples/two-stores.md).
+Both in one project: apply each rule to its part of the tree, and keep
+generated output in a Commit of its own.
 
 ## 4. The setup, in order
 
-1. **The home.** `layerfs home get`; if it answers `broken`/`missing`,
-   `layerfs home init` makes the home. Keep the default root: front ends that
-   use it then show the same Stores. Give a setup a private root
-   (`LAYERFS_ROOT`) only when it needs isolation, and set it on every call.
-2. **The machines.** Pick one as in [Where commands run](#2-where-commands-run)
-   (on macOS `docker` unless the user says otherwise). `layerfs machine
-   list`; start one that is stopped (`machine start <machine>`); `layerfs
-   home get --with platforms` shows what this computer supports.
-3. **The Store.** SQLite unless the user asks for PostgreSQL. A SQLite Store: `layerfs store create <store>`, or
-   `--machine <machine>` to make it there directly. A PostgreSQL Store:
+1. **The home.** `layerfs home get`; if it is `missing`, `layerfs home init`.
+   Keep the default root (`~/.layerfs`); set `LAYERFS_ROOT` on every call
+   only when a setup needs isolation.
+2. **The machine.** As in [machines](#2-machines). `layerfs machine list
+   --with live`; `layerfs machine start <m>` for one that is stopped.
+3. **The Store.** SQLite: `layerfs store create <store> --machine <m>`, on
+   the machine whose Sandboxes will mount it. PostgreSQL:
    `layerfs store connect <store> <url> --user <user> --password-stdin`, then
-   `layerfs store attach <store> --machine <machine> --dry-run` and without
-   `--dry-run` for every machine that runs Sandboxes. The URL is dialled
-   exactly as written from every attached machine: no loopback when a
-   Sandbox is another machine or VM, and an address that will not change
-   (a lab's DHCP address changed on 2026-12-03 and blocked its Store).
+   `layerfs store attach <store> --machine <m> --dry-run`, and again without
+   `--dry-run`, for every machine that runs Sandboxes. The URL is dialled as
+   written from every attached machine: no loopback when the Sandbox is in a
+   VM, and an address that does not change (a lab's DHCP address changed on
+   2026-12-03 and blocked its Store).
+   - A second Store for build output: the same call under another name, on
+     every machine that builds; then a `<project>-target` project in it
+     (import a folder holding a short README) and a build Branch forked
+     from its `main`.
 4. **The project.** Put `/.lww`, `.gitignore` and `PROJECT.md` in the clean
-   folder, then [import it](init-export.md#after-import-main-is-read-only)
-   once; `main` is read-only from then on.
-5. **The Sandbox.** `layerfs sandbox create <name> --machine <machine>`
-   (about 0.2 s once its image is unpacked; #887, 2026-12-02); share one
-   Sandbox between agents instead of making one each; `--workspaces K`
-   sets how many Workspaces each of its daemons holds (1 to 256; the
-   machine's setting when left out, else 16).
-   Record its image: recreating a lost Sandbox with the same image is
-   cheaper than another one.
-6. **The first build.** On the `setup` Branch (or in the source folder
-   before `project init`), run the build once cold and write down what it
-   took; `main` cannot be mounted. Commit its output only when the profile
-   says so.
-7. **The budgets.** `layerfs machine stats <machine> --with space`;
-   record processors, memory, free disk and the Store's size, with the date.
-   Decide how many builds may run at once from the free memory, not from the
-   core count.
-8. **The record.** Fill in `PROJECT.md` and commit it on the `setup` Branch
-   (or put it in the source folder before `project init`); a project with
-   several agents also gets a `BRIEF.md` per piece
-   ([template](../assets/BRIEF.md)).
+   folder, then [import it](init-export.md#import-project-init) once; `main`
+   is read-only from then on. An existing project with no `PROJECT.md` gets
+   one on a `setup` Branch.
+5. **The Sandbox.** `layerfs sandbox create <name> --machine <m> [--image I]`
+   (about 0.2 s once the image is unpacked; #887, 2026-12-02). Share one
+   between agents; `--workspaces K` sets how many Workspaces each daemon
+   holds (default 16). Then check its environment (below).
+6. **The first build.** On the `setup` Branch: mount, build cold, write down
+   what it took. Commit output only when the profile keeps it.
+7. **The budgets** (below).
+8. **The record.** Fill in `PROJECT.md` on the `setup` Branch; a project with
+   several agents also gets a [`BRIEF.md`](../assets/BRIEF.md) per piece.
 
-**An existing project with no `PROJECT.md`:** create it on a `setup` Branch
-(or in the source folder before the next import): copy
-[`assets/PROJECT.md`](../assets/PROJECT.md), ask the four questions, fill it
-in and commit it there. `main` is read-only: never write or mount it
-([init and export](init-export.md#after-import-main-is-read-only)).
+**Check:** `project get` is `ready`; `sandbox doctor <sandbox>` is `ok`;
+`home doctor` reports no errors; a mount and `workspace exec <ws> true` work.
 
-**Check:** `project get` is `ready`; `sandbox doctor <sandbox>` reports
-`ok`; `home doctor` reports no errors; a mount and an exec of `true` work.
+## 5. The Sandbox's environment
 
-## 5. Budgets worth recording
+A Sandbox runs commands in its image as an ordinary user, with a home of its
+own. Check once, record in `PROJECT.md`, and do not assume:
 
-| Number | Where it comes from | Why it matters |
+```text
+layerfs workspace exec <sandbox>:<n> 'echo $PATH; command -v cargo node git sqlite3; nproc; free -g; df -h / /tmp $HOME'
+```
+
+- **Tools on `PATH`.** An image's own environment settings may not reach the
+  command; in one run the Rust toolchain was installed but not on `PATH`, and
+  `sqlite3` was absent (Quarry, F01/F02). Pass what is missing with
+  `--env K=V` on every `exec`, or set it at the start of the command.
+- **`/tmp` may be a small tmpfs** (3.9 GB in that run). Point build and test
+  scratch at the Workspace or the Sandbox's home instead.
+- **The home is the Sandbox's disk.** Package caches there (`~/.cargo`,
+  `~/.npm`) are rebuildable and are lost when the Sandbox is recreated;
+  never keep project state there. A seed tar made on macOS must be made with
+  `COPYFILE_DISABLE=1`, or its `._*` files break a cold build.
+- **Record the image.** A lost Sandbox is recreated with the same name and
+  image ([diagnose](diagnose.md#common-failures)).
+
+## 6. Budgets
+
+| Number | Where from | Why |
 | --- | --- | --- |
-| processors, memory, free disk of each machine | `machine stats` | admission for parallel builds |
-| data disk used by Stores and Sandboxes | `machine stats --with space` | an overlay takes its peak size until unmount |
-| Store daemon memory per Sandbox | 90–270 MB (#887, 2026-12-02) | several Stores in one Sandbox add up |
-| compiler memory per job | 0.5–1.2 GB (#887, 2026-12-02) | two builds can fill a small VM |
-| the project's cold install and cold build | measured once | the profile's numbers, and the user's choice |
+| processors, memory, free disk of each machine | `layerfs machine stats <m> --with space` | how many builds and test runs fit at once |
+| Store daemon per Sandbox | 90–270 MB (#887, 2026-12-02) | several Stores in one Sandbox add up |
+| compiler memory per job | 0.5–1.2 GB (#887, 2026-12-02) | two parallel builds can fill a small VM |
+| the cold install and cold build | measured once | the profile's numbers and the user's choice |
+
+Decide how many builds run at once from free memory, not the core count.
