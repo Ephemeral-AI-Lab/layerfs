@@ -34,13 +34,13 @@ works in.
 
 ## Name the caller first
 
-Every call names who makes it: `LAYERFS_CALLER` (or `--caller`). If your
-harness already sets one, keep it. Otherwise use `<agent>_<session id>`;
-an in-session fork adds `_fork_<name>`, a subagent `_agent_<name>`, a side
+Every call names who makes it: pass `--caller <caller>` on each call
+(`LAYERFS_CALLER` works too, but a tool call is a new shell and an export
+does not outlive it). If your harness already sets a caller, keep it.
+Otherwise the caller is `<agent>_<session id>`; an in-session fork adds `_fork_<name>`, a subagent `_agent_<name>`, a side
 question `_btw`, and a person is `user_<login>`. A call without one is
 refused before it does anything. The caller is recorded with every Commit;
-it grants nothing. A shell tool call is a new process: set it on every
-command.
+it grants nothing.
 
 ## Defaults: the user decides
 
@@ -92,35 +92,32 @@ The details and measured costs are in [setup](references/setup.md).
 ## Each tool call
 
 One Bash tool call can hold several `layerfs` calls. Put together what
-belongs together, and start every tool call with the caller: a tool call is
-a new shell, and nothing survives from the last one.
+belongs together, and pass `--caller` on every one: a tool call is a new
+shell, and nothing survives from the last one.
 
 **Start a task** (once):
 
 ```bash
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs branch fork <store>/<repo> <task> main
+layerfs branch fork --caller <caller> <store>/<repo> <task> main
 ```
 
 **Read, then edit:** as many `file` calls as the change needs; each edit is
 a Commit.
 
 ```bash
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs file grep <store>/<repo> <task> '<pattern>' --include '*.rs'
-layerfs file edit <store>/<repo> <task> /src/lib.rs --old-string '<old>' --new-string '<new>' -m '<why>'
+layerfs file grep --caller <caller> <store>/<repo> <task> '<pattern>' --include '*.rs'
+layerfs file edit --caller <caller> <store>/<repo> <task> /src/lib.rs --old-string '<old>' --new-string '<new>' -m '<why>'
 ```
 
 **Build and test:** mount, run and unmount in one tool call, and unmount
 even when the build fails, so no mount is left behind.
 
 ```bash
-export LAYERFS_CALLER=<agent>_<session id>
 ws=<sandbox>:<task>
-layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec "$ws" '<build and test> > $HOME/build.log 2>&1; rc=$?; tail -40 $HOME/build.log; exit $rc'
+layerfs workspace mount --caller <caller> <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
+layerfs workspace exec --caller <caller> "$ws" '<build and test> > $HOME/build.log 2>&1; rc=$?; tail -40 $HOME/build.log; exit $rc'
 rc=$?
-layerfs workspace unmount "$ws" --discard    # commit before it when the output is kept
+layerfs workspace unmount --caller <caller> "$ws" --discard    # commit before it when the output is kept
 exit $rc
 ```
 
@@ -131,7 +128,8 @@ Repeat the last two for each round. Deliver with
 ## The calls you will use most
 
 Every call, its options and the CLI's sharp edges are in
-[cli](references/cli.md).
+[cli](references/cli.md). Add `--caller <caller>` to each; the table leaves
+it out.
 
 | Job | Call |
 | --- | --- |

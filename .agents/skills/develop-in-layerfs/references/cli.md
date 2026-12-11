@@ -25,7 +25,8 @@ layerfs help <family> <call>      # one call's arguments and options
 
 ## Callers
 
-Every call names who makes it: `--caller <name>` or `LAYERFS_CALLER`. A call
+Every call names who makes it: `--caller <name>` on the call (the form this
+skill uses), or `LAYERFS_CALLER` in the environment. A call
 with none, an empty one, one over 255 bytes or one with a control character
 is refused `InvalidInput` before it has any effect.
 
@@ -121,7 +122,7 @@ These need no mount; each write is one Commit on the Branch. A write to
 | `file read` answers a window, not the whole file | page with `--line`/`--limit` | — |
 | `file write` and `file apply` read stdin | use `--from <file>`, a heredoc, or `--patch -`; a bare call waits for input | — |
 | `file grep` takes a regular expression | `--fixed` for literal text | — |
-| A shell tool call is a new process | set `LAYERFS_CALLER` (and `LAYERFS_ROOT`, if used) on every command | — |
+| A shell tool call is a new process | pass `--caller` on every call; an exported `LAYERFS_CALLER` or `LAYERFS_ROOT` lasts only for that tool call | — |
 | `workspace exec` keeps output to the end; over 1 MiB goes to a file the answer names | `--stream`, or redirect to a log in the Sandbox and read it with another `exec` | — |
 | `workspace exec` exits with the command's code, which may itself be 125 | use `--json` when a script must tell a refusal from the command's code | — |
 | A command outlives the client that started it | `workspace cancel <ws>` ends it; unmount is `Busy` until it ends | — |

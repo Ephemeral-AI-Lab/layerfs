@@ -62,19 +62,16 @@ show it as untracked.
 
 ```bash
 # once: fork
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs branch fork <store>/<repo> <task> main
+layerfs branch fork --caller <caller> <store>/<repo> <task> main
 
 # edit: one Commit per edit
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs file edit <store>/<repo> <task> /src/app.ts --old-string ... --new-string ... -m ...
+layerfs file edit --caller <caller> <store>/<repo> <task> /src/app.ts --old-string ... --new-string ... -m ...
 
 # build and test: mount, run, always unmount
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs workspace mount <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
-layerfs workspace exec <sandbox>:<task> 'node scripts/build.mjs && npm test' --stream
+layerfs workspace mount --caller <caller> <store>/<repo> <task> --sandbox <sandbox> --name <task> || exit
+layerfs workspace exec --caller <caller> <sandbox>:<task> 'node scripts/build.mjs && npm test' --stream
 rc=$?
-layerfs workspace unmount <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
 exit $rc
 ```
 

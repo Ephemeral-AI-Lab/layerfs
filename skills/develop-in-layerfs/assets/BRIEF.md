@@ -28,9 +28,8 @@
 ## Your Branch and caller
 
 - Branch: `layerfs branch fork <store>/<project> <piece> <task>`
-- Caller, on every call: `--caller <lead>_agent_<piece>` or
-  `LAYERFS_CALLER=<lead>_agent_<piece>`; if your harness already sets a
-  caller, keep it and do not override it
+- Caller, on every call: `--caller <lead>_agent_<piece>`; if your harness
+  already sets a caller, keep it and do not override it
 - Sandbox: `<name>` on `<machine>`; mount names `<piece>-src` (and
   `<build>-src`/`<build>-target`, named after your build Branch, when the
   build output is kept)

@@ -18,10 +18,12 @@
 
 ## Start
 
-```text
-export LAYERFS_CALLER=<agent>_<session id>    # on every shell command
-layerfs branch fork <store>/<project> <task> main
+```bash
+layerfs branch fork --caller <caller> <store>/<project> <task> main
 ```
+
+Pass `--caller <caller>` on every call; it is left out of the shorter
+examples below.
 
 - A fork copies nothing: 0.04–0.08 s (#887, 2026-12-02).
 - The task Branch is kept after delivery as the record. Never remove another
@@ -57,12 +59,11 @@ Mount, run and unmount in one Bash tool call, and unmount even when the
 command fails:
 
 ```bash
-export LAYERFS_CALLER=<agent>_<session id>
-layerfs workspace mount <p> <task> --sandbox <s> --name <n> || exit
-layerfs workspace exec <s>:<n> '<command>' --stream
+layerfs workspace mount --caller <caller> <p> <task> --sandbox <s> --name <n> || exit
+layerfs workspace exec --caller <caller> <s>:<n> '<command>' --stream
 rc=$?
-layerfs workspace commit <s>:<n> -m '<what it made>'     # only when a later step starts from it
-layerfs workspace unmount <s>:<n> --discard
+layerfs workspace commit --caller <caller> <s>:<n> -m '<what it made>'     # only when a later step starts from it
+layerfs workspace unmount --caller <caller> <s>:<n> --discard
 exit $rc
 ```
 
