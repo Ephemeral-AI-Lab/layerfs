@@ -74,6 +74,11 @@ Pruning this way once freed 46.6 GB of 75 GB (2026-12-08).
   produce a cold variant; build and test with the workspace's own feature
   set.
 - A new mount name or Sandbox gives a new path and a full rebuild.
+- One build shared by several Branches stops helping once a Branch takes
+  `main`: a merge stamps every file it changes with the merge's time, so
+  each Branch's own build sees the change, and cargo (which judges
+  freshness by time) rebuilds those crates over any shared build. Keep one
+  build Branch per piece.
 - Never build into a target inside a macOS host mount: parallel rustc fails
   there (E0463).
 

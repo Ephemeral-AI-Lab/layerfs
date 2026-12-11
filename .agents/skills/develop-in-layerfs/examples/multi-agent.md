@@ -4,7 +4,7 @@ A lead splits a task into pieces (modules, services, tests); each piece is a
 subagent working at the same time on its own Branch. Add `--caller` to
 every call.
 
-**Contents:** [Who owns what](#who-owns-what) · [Instructions](#the-leads-instructions-to-each-piece) · [Steps](#steps) · [Watch the pieces](#watch-the-pieces) · [Change a contract](#change-a-contract) · [Check](#check) · [Pitfalls](#pitfalls)
+**Contents:** [Who owns what](#who-owns-what) · [Instructions](#the-leads-instructions-to-each-piece) · [Steps](#steps) · [Pieces that publish](#pieces-that-publish-to-main) · [Watch the pieces](#watch-the-pieces) · [Change a contract](#change-a-contract) · [Check](#check) · [Pitfalls](#pitfalls)
 
 ## Who owns what
 
@@ -39,8 +39,12 @@ every call.
 
 1. **Lead:** fork `<task>` and merge newer `main` into it. Write the shared
    skeleton (router, schema, layout, helpers) on `<task>` before launching
-   any piece: without it, pieces race to write it or draft their own. Note
-   the head Commit and write each piece's instructions with it.
+   any piece: without it, pieces race to write it or draft their own.
+   Split each file several pieces would edit (a facade `lib.rs`, a shared
+   enum or context struct) into one module per piece now: a conflict is
+   per file, even when the hunks are far apart, and a hot shared file
+   conflicts on nearly every merge. Note the head Commit and write each
+   piece's instructions with it.
 2. **Piece:** fork its Branch at that Commit; edit only its files with
    `file` calls; build and test in the Sandbox under its own mount names;
    end with nothing mounted; report its head.
@@ -56,6 +60,25 @@ every call.
    then [deliver](../references/deliver.md) with them in the message.
 
 Piece Branches stay as the record, like task Branches.
+
+## Pieces that publish to main
+
+With many pieces, each may [deliver](../references/deliver.md) to `main`
+itself instead of the lead merging them (one run had nine publishers).
+
+- **Keep a piece's gate short:** format, lint, the tests of the crates it
+  changed, and its own checks. The lead runs the full suites on `main`
+  after each publish and owns what regresses. Gates of 5 to 12 minutes
+  that each ran every suite caused most lost publish races.
+- **Publish early and often:** the first publish within about 45 minutes,
+  then at least hourly. A piece with many Commits and no publish blocks
+  everyone who needs its work.
+- **Publish turns:** a piece overtaken twice running asks the lead, who
+  holds the others' publishes until it lands.
+- **Before moving work to another piece,** `file grep` the current owner's
+  Branch for it: three reassignments once collided with code the owner
+  had already written. Each piece's first report lists what it has
+  started.
 
 ## Watch the pieces
 
@@ -113,3 +136,13 @@ required trait method without telling the pieces.
   turns.
 - **A piece cannot see another's uncommitted work.** The other commits and
   reports its head first.
+- **Never rebuild a conflicted file with `git merge-file --union`:** it
+  keeps both sides' lines and put them in the wrong struct or enum. Resolve
+  the [skill's way](../references/work.md#resolve-a-conflict).
+- **A clean merge can still break the build:** one side removed an import
+  the other side's new code used. Gate after every merge.
+- **Never commit a mount you touched to force a rebuild,** and never
+  regenerate frozen files in place: a commit records time-only changes, so
+  `main` gets dozens of files with only new times. Change files with
+  `file` calls; regenerate in a copy and bring back only the files that
+  differ.
