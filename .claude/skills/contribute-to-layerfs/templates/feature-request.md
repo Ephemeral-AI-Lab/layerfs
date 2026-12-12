@@ -28,4 +28,4 @@
 
 <Harness, model and what it did; or: None.>
 
-Proposed labels: new feature, <topics>
+Proposed labels: <priority>, new feature, <topics>

@@ -1,0 +1,44 @@
+name: LayerFS cannot run
+description: LayerFS will not install, start or reach a machine, so there is no call log to make evidence from.
+labels:
+  - bug
+body:
+  - type: textarea
+    id: cannot_run
+    attributes:
+      label: Cannot run LayerFS
+      description: |
+        Only when `layerfs` will not install, start or reach a machine. A bug found while LayerFS runs, or by
+        reading the source, is a Bug report with evidence. Give `layerfs --version --json`, or the install
+        command and its full output.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: The operating system, its version and the CPU kind.
+    validations:
+      required: true
+  - type: textarea
+    id: doctors
+    attributes:
+      label: Doctors
+      description: "`layerfs home doctor` and `layerfs machine doctor <machine>` output, if they run."
+      render: text
+  - type: textarea
+    id: ai
+    attributes:
+      label: AI use
+      description: Harness, model and what it did; or None.
+    validations:
+      required: true
+  - type: input
+    id: labels
+    attributes:
+      label: Proposed labels
+      description: One priority (P0–P3), the type `bug`, then topics, from the label table in docs/policy/code-review.md.
+      placeholder: P1, bug, api/sdk
+    validations:
+      required: true

@@ -1,19 +1,59 @@
 name: Feature request
-description: Propose a user-facing improvement to LayerFS.
+description: Propose a capability; nothing is built before a maintainer's Implementation approval.
 labels:
   - new feature
 body:
-  - type: textarea
-    id: use_case
+  - type: markdown
     attributes:
-      label: Use case
-      description: Describe what you are trying to accomplish and where the current workflow falls short.
+      value: |
+        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/references/issue.md#a-feature).
+        A new capability, public call, CLI option, backend, platform or dependency is a feature. Build nothing
+        until a maintainer comments `Implementation approval` on the issue.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: The user problem, and why it belongs in LayerFS.
     validations:
       required: true
   - type: textarea
-    id: outcome
+    id: behaviour
     attributes:
-      label: Desired outcome
-      description: Describe what LayerFS should let you do.
+      label: Proposed behaviour
+      description: What LayerFS should do, with an example.
+    validations:
+      required: true
+  - type: textarea
+    id: surface
+    attributes:
+      label: Public surface
+      description: Call, CLI, Node or MCP changes; or none.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected modules, scope and verification plan
+      description: Modules, platforms and Store kinds; compatibility and migration; alternatives considered; how it will be verified; dependencies, security and performance risks.
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: LayerFS usage behind it
+      description: Optional. The evidence.md block from work under the tag gh:layerfs:<n> that ran into the limit.
+  - type: textarea
+    id: ai
+    attributes:
+      label: AI use
+      description: Harness, model and what it did; or None.
+    validations:
+      required: true
+  - type: input
+    id: labels
+    attributes:
+      label: Proposed labels
+      description: One priority (P0–P3), the type `new feature`, then topics, from the label table in docs/policy/code-review.md.
+      placeholder: P3, new feature, api/sdk
     validations:
       required: true

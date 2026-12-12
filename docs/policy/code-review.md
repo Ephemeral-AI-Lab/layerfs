@@ -319,7 +319,30 @@ commit that did it), so one can be restored from its tip:
 ## Issue intake and planning
 
 [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
-public product bugs and feature requests. Maintainers file internal
+public product bugs and feature requests, filed as
+[contribute-to-layerfs](../../skills/contribute-to-layerfs/references/issue.md)
+says (owner, 2026-12-12; blank issues are off).
+
+**Triage check.** The `triage` workflow
+([.github/workflows/triage.yml](../../.github/workflows/triage.yml),
+[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue
+and pull request, label change, and `Implementation approval` comment. It
+reads only the body, labels, events and comments through the GitHub API and
+never runs contributed code; it gates nothing.
+
+| Label | Set while |
+| --- | --- |
+| `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
+| `cannot-run` | the issue is a `Cannot run LayerFS` report |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer |
+| `needs-triage` | the item lacks exactly one priority and one type, or carries a retired label |
+
+It also applies the proposed type when the item has none; it never copies
+a proposed priority or topic. An issue still labelled `needs-evidence`
+7 days after the comment is closed as not planned by a triager; a pull
+request labelled `needs-evidence` is not reviewed. A maintainer can run it
+by hand (`python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
+the workflow's manual run, which defaults to a dry run). Maintainers file internal
 implementation, verification and planning work in
 [layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues).
 When a public report needs a private task, link the task to the original
@@ -375,7 +398,7 @@ S1 in any layer, a typo is S4 in any layer.
 
 | Priority | Expectation |
 | --- | --- |
-| **P0** | assigned at triage. The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](release-policy.md#release-requirements)). |
+| **P0** | assigned at triage by the owner only (owner, 2026-12-12; the triage workflow removes an issue's `P0` that anyone else adds). The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](release-policy.md#release-requirements)). |
 | **P1** | assigned at triage; regression test; fixed for the next release unless the owner waives it under the release policy |
 | **P2** | scheduled at triage; does not block a release |
 | **P3** | backlog; `good first issue` candidates |
@@ -389,8 +412,12 @@ never a public issue.
 ## Labels
 
 Each PR and issue carries one priority, one or more topics and one type. The
-author sets them and the reviewer or triager corrects them. They are set by
-hand (there is no CI).
+author proposes them on a `Proposed labels:` line (outside contributors
+cannot set labels); a triager sets and corrects them. The
+[triage check](#issue-intake-and-planning) refuses a proposed name that is
+not a label, applies only the proposed type, and keeps `needs-triage` on
+until one priority and one type are set. `P0` on an issue is the owner's
+alone.
 
 **Priority: exactly one.** On a PR it is the tier; on an issue it is the
 priority from the severity and urgency table. Search separates the two:

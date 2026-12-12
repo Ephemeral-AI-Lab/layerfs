@@ -92,8 +92,37 @@ log to read. Open the issue without an evidence block, write
 - `layerfs home doctor` and `layerfs machine doctor <machine>` output, if
   they run.
 
+The output goes in a code block. This route is only for LayerFS that will
+not install, start or reach a machine: a bug found while LayerFS runs, or
+by reading the source, is [a bug](#a-bug) with evidence. The issue form
+*LayerFS cannot run* writes the first line for you.
+
 ## Labels
 
 Authors cannot set labels; a triager sets them. Suggest them in the body
 as one line, `Proposed labels: <priority>, <type>, <topics>`, with the
-names from the [label table](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#labels).
+names from the [label table](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#labels):
+exactly one priority (`P0` to `P3`), exactly one type, then topics. Every
+name must be a label of the repository, not a retired one (`enhancement`)
+and not one triage sets (`needs-evidence`, `needs-triage`, `cannot-run`,
+`awaiting-approval`).
+
+## The triage check
+
+`evidence.py check --issue <n>` passes an issue on one of three routes,
+and also checks its `Proposed labels:` line:
+
+| Route | Passes when |
+| --- | --- |
+| bug | the body holds an unedited issue block tagged `gh:<repo>:<n>` with this issue's own number |
+| LayerFS cannot run | the first line is `Cannot run LayerFS` and the body shows output in a code block |
+| feature | the proposed type is `new feature`; no evidence is needed |
+
+The repository's triage workflow runs the same check on every new or
+edited issue and pull request and labels it: `needs-evidence` with one
+comment saying what fails while it fails, `cannot-run` or
+`awaiting-approval` for those routes (until a maintainer's
+`Implementation approval` comment), the proposed type, and `needs-triage`
+until a triager has set one priority and one type. `P0` on an issue is the
+owner's alone; the workflow removes it when anyone else adds it. An issue
+still failing after 7 days is closed as not planned.

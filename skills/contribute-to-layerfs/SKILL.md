@@ -98,9 +98,13 @@ A bug report is steps 1, 2 and 4, then [the issue's evidence](references/issue.m
 
 ## Done when
 
-- The issue or pull request body holds an evidence block, and
+- The issue or pull request body holds an evidence block (or the issue is
+  a `Cannot run LayerFS` report or a feature request), its
+  `Proposed labels:` line names one priority and one type, and
   `python3 skills/contribute-to-layerfs/scripts/evidence.py check --pr <number>`
-  (or `--issue <n>`) answers `PASS`.
+  (or `--issue <n>`) answers `PASS`. The repository's triage workflow runs
+  the same check and labels what fails `needs-evidence`
+  ([the triage check](references/issue.md#the-triage-check)).
 - A pull request's head commit ends in the trailers `make` printed.
 - Its Tests section names the command of every final check, in order, with
   its result.

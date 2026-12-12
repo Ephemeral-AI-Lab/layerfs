@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Label and comment on one LayerFS issue or pull request from its body and labels.
+
+The triage workflow (.github/workflows/triage.yml) runs it on every issue and
+pull request event; a maintainer can run it by hand. It never builds or runs
+the contribution: it reads the body, labels, events and comments through the
+GitHub API and judges the body with the contribute-to-layerfs evidence check.
+
+    python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --number 1234 [--dry-run]
+
+What it does (docs/policy/code-review.md#issue-intake-and-planning):
+
+- `P0` on an issue stays only when an owner (LAYERFS_P0_OWNERS, comma
+  separated) added it last; otherwise it is removed.
+- `needs-evidence` while the evidence check fails, with one comment listing
+  what fails, edited in place on every later run.
+- `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
+  feature request until a maintainer comments `Implementation approval`.
+- The proposed type label when the item has no type yet; never a priority or
+  topic.
+- `needs-triage` until the item carries exactly one priority and one type and
+  no retired label.
+
+A closed item is left alone. Exits 0 when it is done, 2 when a call failed.
+Python 3 standard library only.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EVIDENCE = ROOT / "skills" / "contribute-to-layerfs" / "scripts" / "evidence.py"
+MARKER = "<!-- layerfs-triage -->"
+SKILL = "https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/SKILL.md"
+MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+
+
+def load_evidence():
+    spec = importlib.util.spec_from_file_location("evidence", EVIDENCE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+evidence = load_evidence()
+
+
+def gh(*words, data=None):
+    """One `gh api` call; its parsed JSON answer, or None for an empty one."""
+    run = subprocess.run(
+        ["gh", "api", *words, *(["--input", "-"] if data is not None else [])],
+        input=json.dumps(data) if data is not None else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if run.returncode != 0:
+        raise evidence.Refused(f"gh api {' '.join(words)}: {run.stderr.strip()}")
+    return json.loads(run.stdout) if run.stdout.strip() else None
+
+
+def every(path):
+    """Every item of a paginated list."""
+    return [item for page in gh("--paginate", "--slurp", path) for item in page]
+
+
+def last_labeller(repo, number, name):
+    """Who added the label `name` to the item most recently, or None."""
+    added = [e for e in every(f"repos/{repo}/issues/{number}/events?per_page=100") if e.get("event") == "labeled"]
+    added = [e for e in added if e.get("label", {}).get("name") == name]
+    return (added[-1].get("actor") or {}).get("login") if added else None
+
+
+def approved(comments):
+    """Whether a maintainer has answered the feature request."""
+    return any(
+        c.get("author_association") in MAINTAINERS
+        and (c.get("body") or "").lstrip().startswith("Implementation approval")
+        for c in comments
+    )
+
+
+def comment_text(kind, problems, p0_removed):
+    lines = [MARKER]
+    if p0_removed:
+        lines += [
+            "",
+            (
+                "`P0` was removed: on an issue it means data loss, corruption or a security breach, "
+                "and only the owner sets it. A triager sets the priority."
+            ),
+        ]
+    if problems:
+        lines += ["", f"This {kind} does not meet the contribution rules yet:", ""]
+        lines += [f"- {problem}" for problem in problems]
+        lines += [
+            "",
+            f"Please read and use [contribute-to-layerfs]({SKILL}) for issue and pull request submission. "
+            "Edit the body to fix these; this check runs again on every edit. "
+            + (
+                "A pull request that fails is not reviewed."
+                if kind == "pull request"
+                else "An issue that still fails after 7 days is closed as not planned."
+            ),
+        ]
+    elif not p0_removed:
+        lines += ["", "The contribution checks pass."]
+    return "\n".join(lines)
+
+
+def plan(repo, number, item, existing, comments, p0_labeller, owners):
+    """The labels to add and remove and the comment to write, from what was read."""
+    is_pr = "pull_request" in item
+    labels = {label["name"] for label in item.get("labels", [])}
+    args = argparse.Namespace(repo=repo, issue=None if is_pr else number, pr=number if is_pr else None)
+    if is_pr:
+        route, _, problems = evidence.judge(args)
+    else:
+        route, _, problems = evidence.judge_issue(item.get("body") or "", repo, number, existing)
+    p0_removed = not is_pr and "P0" in labels and p0_labeller not in owners
+    after = set(labels) - ({"P0"} if p0_removed else set())
+    after -= set(evidence.TRIAGE)
+    if problems:
+        after.add("needs-evidence")
+    if route == "cannot-run":
+        after.add("cannot-run")
+    if route == "feature" and not is_pr and not approved(comments):
+        after.add("awaiting-approval")
+    if not after & set(evidence.TYPES):
+        proposed = [name for name in evidence.proposed_labels(item.get("body") or "") or [] if name in evidence.TYPES]
+        if len(proposed) == 1:
+            after.add(proposed[0])
+    priorities = after & set(evidence.PRIORITIES)
+    types = after & set(evidence.TYPES)
+    if len(priorities) != 1 or len(types) != 1 or after & set(evidence.RETIRED):
+        after.add("needs-triage")
+    mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)
+    text = comment_text("pull request" if is_pr else "issue", problems, p0_removed)
+    if mine is None and not (problems or p0_removed):
+        text = None  # nothing to say and nothing said before
+    elif mine is not None and mine.get("body") == text:
+        text = None  # already says this
+    return {
+        "add": sorted(after - labels),
+        "remove": sorted(labels - after),
+        "comment": text,
+        "comment_id": mine.get("id") if mine else None,
+        "route": route,
+        "problems": problems,
+    }
+
+
+def apply(repo, number, steps):
+    for name in steps["remove"]:
+        gh("-X", "DELETE", f"repos/{repo}/issues/{number}/labels/{urllib.parse.quote(name, safe='')}")
+    if steps["add"]:
+        gh("-X", "POST", f"repos/{repo}/issues/{number}/labels", data={"labels": steps["add"]})
+    if steps["comment"] is not None:
+        if steps["comment_id"]:
+            gh("-X", "PATCH", f"repos/{repo}/issues/comments/{steps['comment_id']}", data={"body": steps["comment"]})
+        else:
+            gh("-X", "POST", f"repos/{repo}/issues/{number}/comments", data={"body": steps["comment"]})
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="label and comment on one issue or pull request")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--number", type=int, required=True)
+    parser.add_argument("--dry-run", action="store_true", help="print what would change; change nothing")
+    args = parser.parse_args(argv)
+    owners = {name.strip() for name in os.environ.get("LAYERFS_P0_OWNERS", "").split(",") if name.strip()}
+    try:
+        item = gh(f"repos/{args.repo}/issues/{args.number}")
+        if item.get("state") != "open":
+            print(f"#{args.number} is {item.get('state')}: left alone")
+            return 0
+        names = {label["name"] for label in item.get("labels", [])}
+        p0_labeller = last_labeller(args.repo, args.number, "P0") if "P0" in names else None
+        comments = every(f"repos/{args.repo}/issues/{args.number}/comments?per_page=100")
+        steps = plan(args.repo, args.number, item, evidence.repo_labels(args.repo), comments, p0_labeller, owners)
+        print(json.dumps({key: value for key, value in steps.items() if key != "comment_id"}, indent=2))
+        if not args.dry_run:
+            apply(args.repo, args.number, steps)
+    except evidence.Refused as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

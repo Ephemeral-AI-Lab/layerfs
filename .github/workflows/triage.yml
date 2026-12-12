@@ -1,0 +1,63 @@
+# Issue and pull request triage: checks the body and labels, then labels and
+# comments (tools/triage.py). It never checks out, builds, tests or runs a
+# contribution and never gates a merge: there is still no CI (AGENTS.md §4).
+# pull_request_target runs on the default branch's copy of the scripts, so a
+# pull request cannot change the code that judges it.
+name: triage
+
+on:
+  issues:
+    types: [opened, edited, reopened, labeled, unlabeled]
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Issue or pull request number
+        required: true
+        type: number
+      dry_run:
+        description: Print what would change; change nothing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: triage-${{ github.event.issue.number || github.event.pull_request.number || inputs.number }}
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    # A comment matters only when it answers a feature request.
+    if: github.event_name != 'issue_comment' || startsWith(github.event.comment.body, 'Implementation approval')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: |
+            tools/triage.py
+            skills/contribute-to-layerfs/scripts/evidence.py
+          sparse-checkout-cone-mode: false
+      - name: Triage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.number }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          # P0 on an issue is the owner's alone (docs/policy/code-review.md#labels).
+          LAYERFS_P0_OWNERS: yifanxuaaa
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 tools/triage.py --repo "$REPO" --number "$NUMBER" --dry-run
+          else
+            python3 tools/triage.py --repo "$REPO" --number "$NUMBER"
+          fi

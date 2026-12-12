@@ -4,8 +4,9 @@
 
 ### Evidence
 
-<Paste evidence.md here, whole and unchanged. If LayerFS cannot run, write
-"Cannot run LayerFS" and give the version, install output and system instead.>
+<Paste evidence.md here, whole and unchanged. If LayerFS will not install or
+start, do not use this template: the issue's first line is "Cannot run
+LayerFS" (references/issue.md#layerfs-cannot-run).>
 
 ### Reproduction
 
@@ -24,4 +25,4 @@ Actual: <what it did>
 
 <Harness, model and what it did; or: None.>
 
-Proposed labels: bug, <topics>
+Proposed labels: <priority>, bug, <topics>
