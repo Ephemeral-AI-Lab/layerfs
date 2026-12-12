@@ -450,6 +450,12 @@ trying candidates until one wins. Corruption, provider failure, or failed
 acquisition after a candidate is selected propagates as an error. That is distinct
 from the declared absent/ineligible/no-benefit decisions in the diagram.
 
+For an offline replay of candidate selection, only use bases that the same
+candidate source could have offered from the Store view at that Save. A prior
+Git commit does not establish that its bytes were available to the selector.
+Report best-of-many comparisons separately: they are not a replay of the
+one-trial policy.
+
 The whole-file signature index is a proposal mechanism, not authentication. It
 uses eight folded hashes derived from payload signatures, with fixed 8,192 slots
 and 65,536 reference entries, declared index budget 704 KiB. Rows persist through
