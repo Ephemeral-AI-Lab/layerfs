@@ -23,13 +23,6 @@
 //! in the daemon's work directory too, which a Sandbox's cleanup or the next
 //! daemon's reclaim ejects and deletes. Larger roots, roots outside the
 //! synthetic subset and every warm root keep the APFSX attach.
-//!
-//! An empty or tiny flat root attaches a copy of the machine's
-//! `template-16k.raw` (or the Sandbox's pre-staged one). While the machine's
-//! cache holds none yet, such a root also mounts over NFSv3 first, and the
-//! background thread builds `template-16k.raw` instead of the mount: its
-//! later mounts attach a copy, and the next Sandbox created on the machine
-//! pre-stages one.
 use super::{
     image::ApfsCache,
     service::{classify_flat_root, FlatRootKind},
@@ -132,11 +125,10 @@ impl ApfsCache {
     }
 
     /// The root to prime when `workspace` mounts over NFSv3 now: enabled,
-    /// no parked volume and no cached image of its base root, and either a
-    /// `General` root with at most [`LOCAL_SYNTH_MAX_BYTES`] of recorded
-    /// regular-file bytes, or an empty or tiny root while this machine has
-    /// no `template-16k.raw`. `None` (also when a read fails) keeps the
-    /// APFSX attach, which then reports any failure itself.
+    /// no parked volume and no cached image of its base root, a `General`
+    /// root, and at most [`LOCAL_SYNTH_MAX_BYTES`] of recorded regular-file
+    /// bytes. `None` (also when a read fails) keeps the APFSX attach, which
+    /// then reports any failure itself.
     pub(crate) fn cold_nfs_root(&self, workspace: &BoundWorkspace) -> Option<ObjectId> {
         if !self.primer.enabled.load(Ordering::Acquire) {
             return None;
@@ -148,14 +140,13 @@ impl ApfsCache {
             return None;
         }
         let serial = base.root().root_inode().serial();
-        match classify_flat_root(&base, serial, operation.ports()) {
-            FlatRootKind::General => {
-                (workspace.base_logical()? <= LOCAL_SYNTH_MAX_BYTES).then_some(root)
-            }
-            FlatRootKind::Empty | FlatRootKind::Tiny16k => {
-                (!self.has_16k_raw_template()).then_some(root)
-            }
+        if !matches!(
+            classify_flat_root(&base, serial, operation.ports()),
+            FlatRootKind::General
+        ) {
+            return None;
         }
+        (workspace.base_logical()? <= LOCAL_SYNTH_MAX_BYTES).then_some(root)
     }
 
     /// Starts one background priming of `root` unless one already runs.
@@ -192,13 +183,6 @@ impl ApfsCache {
             .map_err(|error| format!("base: {error:?}"))?;
         if base.identity().0 != root {
             return Err("the Workspace base changed".to_owned());
-        }
-        let serial = base.root().root_inode().serial();
-        if !matches!(
-            classify_flat_root(&base, serial, operation.ports()),
-            FlatRootKind::General
-        ) {
-            return self.ensure_16k_raw_template().map(drop);
         }
         let aux = open_aux_pool(workspace, PRIME_READERS);
         let (template_path, template) = self.load_template()?;

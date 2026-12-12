@@ -390,11 +390,6 @@ impl ApfsCache {
         Ok((path, tpl))
     }
 
-    /// Whether this machine's cache already holds `template-16k.raw`.
-    pub(super) fn has_16k_raw_template(&self) -> bool {
-        self.cache_root.join("template-16k.raw").is_file()
-    }
-
     /// Ensures the blank formatted Case-Sensitive 16 KiB Apple-Silicon-aligned
     /// APFS sparse raw template (`template-16k.raw`) exists once per machine
     /// cache, combining 16 KiB sequential write speed (~2x native APFS) with

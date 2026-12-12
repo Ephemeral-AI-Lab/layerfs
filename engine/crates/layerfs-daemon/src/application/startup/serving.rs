@@ -45,7 +45,7 @@ pub(super) fn user_route(setup: &DaemonSetup) -> bool {
 }
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
-pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
+pub fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
     if !nfs_route(setup) {
         return Ok(None);
     }

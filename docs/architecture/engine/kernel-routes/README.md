@@ -164,13 +164,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     Commit and unmount dispatch on the export's backend). A priming that
     fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache
     entry; a normal close (`close_bound`, before closing Workspaces) and the
-    `SIGTERM` hook wait at most 3 s for running primings. An empty or tiny
-    flat root with no parked volume and no cached image takes the same NFSv3
-    path while `<machine>/apfs-cache/template-16k.raw` does not exist yet,
-    and its background thread builds that template (the `newfs_apfs` build
-    above, its temporary image in the daemon's own `apfs/`) instead of the
-    mount or `sandbox create`: later empty and tiny mounts attach a copy, and
-    the next Sandbox created on the machine pre-stages them.
+    `SIGTERM` hook wait at most 3 s for running primings.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
     requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint

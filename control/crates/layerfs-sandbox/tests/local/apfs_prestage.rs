@@ -1,26 +1,30 @@
 //! Verifies that creating a macOS process Sandbox builds nothing while the
-//! machine has no `template-16k.raw` (the daemon builds it, off `sandbox
-//! create`), and that once the machine has it, the next Sandbox pre-stages
-//! `pool-1.raw` / `ws-0.raw` up front so its first empty-root mount claims
-//! the pre-staged slice.
+//! machine has no `template-16k.raw`; that the first empty-root mount of its
+//! daemon's production serving still attaches APFSX, building the template on
+//! that mount path, so an application database there can use WAL; and that
+//! once the machine has it, the next Sandbox pre-stages `pool-1.raw` /
+//! `ws-0.raw` up front so its first empty-root mount claims the pre-staged
+//! slice.
 #![cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/installed_store.rs"]
 mod installed;
 
 use layerfs_daemon::{
-    workspace::{ExportServing, ExportServingConfig, Helper, Mounter, Service},
-    Owner, OwnerConfig,
+    application::internals::assemble_export, workspace::Service, Owner, OwnerConfig,
 };
 use layerfs_history::{CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{
-    CommitControl, ReadyMount, Reply, Request, UnmountControl, WorkspaceToken,
+use layerfs_protocol::{
+    daemon::{CommitControl, ReadyMount, Reply, Request, UnmountControl, WorkspaceToken},
+    duplex,
+    provision::daemon_setup::{DaemonLimits, DaemonSetup},
+    DaemonStore, KernelRoute,
 };
 use layerfs_sandbox::process::ProcessProvider;
 use layerfs_sandbox::{CommandIdentity, LaunchRequest, ProviderLaunchOptions, Runtime};
 use layerfs_storage::ReservationBlocks;
 use layerfs_store_service::store::open::open_store_observed;
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, time::Duration};
 
 struct SandboxCleanup {
     sandbox: Option<layerfs_sandbox::Sandbox>,
@@ -117,11 +121,28 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
         OwnerConfig::default(),
     )
     .unwrap();
-    // 3. An empty-root mount in that Sandbox's daemon builds the machine's
-    //    `template-16k.raw` (here on its mount path: the production daemon's
-    //    cold-NFS route, which builds it in the background, is not enabled).
-    let service = serve(&opened, &owner, &run_dir.join("sb-first"), &apfs_cache);
-    let (token, _) = mount_empty(&service, 98, &fixture);
+    // 3. The first empty-root mount of that Sandbox's daemon serving, as
+    //    production assembles it (cold-NFS route on), attaches APFSX: it
+    //    builds the machine's `template-16k.raw` on its mount path, and an
+    //    application SQLite database there gets WAL. Facts are read before
+    //    the unmount and asserted after it, so a failure leaves no mount.
+    let service = serve(&opened, &owner, &run_dir.join("sb-first"));
+    let (token, ready) = mount_empty(&service, 98, &fixture);
+    let first_mnt = PathBuf::from(&ready.directory);
+    let fs_type = nix::sys::statfs::statfs(&first_mnt)
+        .map(|stat| stat.filesystem_type_name().to_owned())
+        .unwrap();
+    let built_by_ready = tpl_16k.is_file();
+    let sqlite = Command::new("/usr/bin/sqlite3")
+        .current_dir(&first_mnt)
+        .args([
+            "-bail",
+            "app.db",
+            "PRAGMA journal_mode=WAL; CREATE TABLE item(value); \
+             INSERT INTO item VALUES (7); SELECT value FROM item;",
+        ])
+        .output()
+        .unwrap();
     let u_reply = service
         .execute_control(&Request::Unmount(UnmountControl {
             token,
@@ -131,9 +152,19 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
         .reply;
     assert!(matches!(u_reply, Reply::Unmounted(_)));
     drop(service);
+    assert_eq!(
+        fs_type, "apfs",
+        "the first empty-root mount must attach APFSX, not NFSv3"
+    );
     assert!(
-        tpl_16k.is_file(),
-        "expected the daemon to build template-16k.raw"
+        built_by_ready,
+        "expected the first empty-root mount to build template-16k.raw"
+    );
+    assert!(sqlite.status.success(), "sqlite3: {sqlite:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&sqlite.stdout),
+        "wal\n7\n",
+        "an application database on the first empty-root mount must get WAL"
     );
 
     // 4. The next Sandbox on the machine pre-stages `pre-16k.meta` &
@@ -155,7 +186,7 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
 
     // 5. First empty-root mount inside this sandbox must adopt `pre-16k.meta`
     //    (consuming it) and mount a 16 KiB APFSX volume.
-    let service = serve(&opened, &owner, &sb_dir, &apfs_cache);
+    let service = serve(&opened, &owner, &sb_dir);
     let (token, ready) = mount_empty(&service, 99, &fixture);
     let mnt_path = PathBuf::from(&ready.directory);
     assert!(
@@ -203,29 +234,44 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
     drop(apfs_env);
 }
 
-/// An APFSX export service whose daemon folder is `sb_dir`'s `daemon/s0`.
+/// The export serving a production daemon of `sb_dir` (folder `daemon/s0`,
+/// overlay template `overlay/template.sqlite`) starts with
+/// ([`assemble_export`]), under a control Service.
 fn serve(
     opened: &layerfs_store_service::store::open::OpenedStore,
     owner: &Owner,
     sb_dir: &std::path::Path,
-    apfs_cache: &std::path::Path,
 ) -> Service {
-    let apfs_work = sb_dir.join("daemon/s0/apfs");
-    fs::create_dir_all(&apfs_work).unwrap();
-    let helper = Helper(vec!["/usr/bin/true".into()]);
-    let mut cfg = ExportServingConfig::new(
-        sb_dir.join("workspaces"),
-        nix::unistd::Uid::effective().as_raw(),
-        nix::unistd::Gid::effective().as_raw(),
-        Mounter {
-            mount: helper.clone(),
-            unmount: helper.clone(),
-            force: helper,
-            ..Mounter::host()
+    let own = sb_dir.join("daemon/s0");
+    fs::create_dir_all(own.join("overlay")).unwrap();
+    let setup = DaemonSetup {
+        listen: "127.0.0.1:0".into(),
+        private_key: [82; 32],
+        control_peer: duplex::public_key(&[81; 32]).unwrap(),
+        route: KernelRoute::Nfs,
+        overlay: own.join("overlay/template.sqlite").display().to_string(),
+        mounts: sb_dir.join("workspaces").display().to_string(),
+        command_uid: nix::unistd::Uid::effective().as_raw(),
+        command_gid: nix::unistd::Gid::effective().as_raw(),
+        limits: DaemonLimits {
+            connections: 8,
+            handshake_ms: 10_000,
+            idle_ttl_ms: 60_000,
+            request_deadline_ms: 60_000,
+            cache_bytes: 1024 * 1024,
+            namespaces: 16,
+            pager_kib: 1024,
+            serial_low_water: 256,
         },
-    );
-    cfg.enable_apfs(apfs_cache.to_path_buf(), apfs_work);
-    let export = Arc::new(ExportServing::start(cfg));
+        store: DaemonStore::Sqlite {
+            locator: own.join("store.sqlite").display().to_string(),
+            install: None,
+        },
+        idle_exit: None,
+    };
+    let export = assemble_export(&setup)
+        .unwrap()
+        .expect("macOS serves the export route");
     Service::with_export(opened.store.clone(), owner, export)
 }
 

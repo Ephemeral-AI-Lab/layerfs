@@ -24,6 +24,11 @@ pub use super::table::Table;
 #[doc(hidden)]
 pub use crate::operator::list_changes::changes_of;
 
+/// The daemon's production export serving (on macOS, APFSX with the cold-NFS
+/// route), assembled from a setup exactly as startup does.
+#[doc(hidden)]
+pub use super::startup::serving::assemble_export;
+
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod apfs {
