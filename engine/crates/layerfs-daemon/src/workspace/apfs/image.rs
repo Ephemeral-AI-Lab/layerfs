@@ -32,7 +32,6 @@ const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
 const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
-const EBUSY_EXIT: i32 = 16;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -45,7 +44,6 @@ pub(crate) enum DetachOutcome {
 
 struct CmdOut {
     success: bool,
-    code: Option<i32>,
     text: String,
 }
 
@@ -287,14 +285,7 @@ impl ApfsCache {
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.cache_root)?;
-        fs::create_dir_all(self.roots_dir())?;
-        fs::create_dir_all(self.locks_dir())?;
-        let marker = self.cache_root.join(".metadata_never_index");
-        if !marker.exists() {
-            let _ = File::create(&marker);
-        }
-        Ok(())
+        layerfs_os::process::ensure_apfs_cache_dirs(&self.cache_root)
     }
 
     /// Ensures a formatted 4 KiB Case-Sensitive APFS sparse raw template of
@@ -313,54 +304,15 @@ impl ApfsCache {
         lock_name: &str,
         virtual_bytes: u64,
     ) -> Result<PathBuf, String> {
-        self.ensure_dirs()
-            .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join(file_name);
-        if template.is_file() {
-            return Ok(template);
-        }
-        let _lock = lock_file(&self.locks_dir().join(lock_name))
-            .map_err(|e| format!("lock template: {e}"))?;
-        if template.is_file() {
-            return Ok(template);
-        }
-        // The unformatted image is attached while `newfs_apfs` runs, so it
-        // lives in this daemon's own work directory, not beside the template:
-        // a daemon that ends in the middle leaves an attached device only
-        // where its Sandbox's cleanup (or the next daemon's `reclaim_work`)
-        // ejects it. The formatted template is renamed into the cache.
-        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_img = self
-            .work_root
-            .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
-        let _ = fs::remove_file(&tmp_img);
-
-        let build = (|| -> Result<(), String> {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_img)
-                .map_err(|e| format!("create template raw: {e}"))?;
-            file.set_len(virtual_bytes)
-                .map_err(|e| format!("size template raw: {e}"))?;
-            drop(file);
-            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
-                .map_err(|e| format!("di2 attach template raw: {e}"))?;
-            let fmt_res = run_checked(NEWFS_APFS, &["-e", "-v", "LayerFS", &dev], self.helper_wait);
-            let ej_res = self.eject_device(&dev, false);
-            fmt_res?;
-            ej_res?;
-            fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
-            Ok(())
-        })();
-
-        if build.is_err() {
-            let _ = fs::remove_file(&tmp_img);
-        }
-        build?;
-        Ok(template)
+        layerfs_os::process::ensure_apfs_template(
+            &self.cache_root,
+            &self.work_root,
+            file_name,
+            lock_name,
+            virtual_bytes,
+            None,
+            self.helper_wait,
+        )
     }
 
     /// Loads and caches the parsed sparse blocks of 16 GiB `template-16g.raw`.
@@ -397,54 +349,17 @@ impl ApfsCache {
     /// cache, combining 16 KiB sequential write speed (~2x native APFS) with
     /// fast sparse-raw `cp -R` metadata speed and ~130 ms `DiskImages2` attach.
     pub(crate) fn ensure_16k_raw_template(&self) -> Result<PathBuf, String> {
-        self.ensure_dirs()
-            .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join("template-16k.raw");
         let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
-        if template.is_file() {
-            return Ok(template);
-        }
-        let _lock = lock_file(&self.locks_dir().join("template-16k-raw.lock"))
-            .map_err(|e| format!("lock 16k raw template: {e}"))?;
-        if template.is_file() {
-            return Ok(template);
-        }
-        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_img = self
-            .work_root
-            .join(format!("template-16k-{pid}-{seq}.raw"));
-        let _ = fs::remove_file(&tmp_img);
-
-        let build = (|| -> Result<(), String> {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_img)
-                .map_err(|e| format!("create 16k template raw: {e}"))?;
-            file.set_len(LOCAL_VIRTUAL_BYTES)
-                .map_err(|e| format!("size 16k template raw: {e}"))?;
-            drop(file);
-            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
-                .map_err(|e| format!("di2 attach 16k template raw: {e}"))?;
-            let fmt_res = run_checked(
-                NEWFS_APFS,
-                &["-e", "-b", "16384", "-v", "LayerFS", &dev],
-                self.helper_wait,
-            );
-            let ej_res = self.eject_device(&dev, false);
-            fmt_res?;
-            ej_res?;
-            fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
-            Ok(())
-        })();
-
-        if build.is_err() {
-            let _ = fs::remove_file(&tmp_img);
-            return self.ensure_template();
-        }
-        Ok(template)
+        layerfs_os::process::ensure_apfs_template(
+            &self.cache_root,
+            &self.work_root,
+            "template-16k.raw",
+            "template-16k-raw.lock",
+            LOCAL_VIRTUAL_BYTES,
+            Some(16_384),
+            self.helper_wait,
+        )
+        .or_else(|_| self.ensure_template())
     }
 
     /// CoW-clones `src_img` to `ws_img` via `clonefile(2)` and attaches it
@@ -575,39 +490,7 @@ impl ApfsCache {
     /// fallback to `hdiutil detach [-force]` if the raw device was transiently
     /// held open by `diskarbitrationd`.
     pub(crate) fn eject_device(&self, dev_node: &str, force: bool) -> Result<(), String> {
-        match layerfs_os::process::eject_disk(dev_node) {
-            Ok(()) => return Ok(()),
-            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENXIO)) => {
-                return Ok(());
-            }
-            Err(_) => {}
-        }
-        let args: &[&str] = if force {
-            &["detach", "-force", dev_node]
-        } else {
-            &["detach", dev_node]
-        };
-        match run_bounded(HDIUTIL, args, self.helper_wait) {
-            Ok(CmdOut { success: true, .. }) => Ok(()),
-            Ok(CmdOut {
-                success: false,
-                code,
-                text,
-            }) => {
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("no such file")
-                    || lower.contains("not mounted")
-                    || lower.contains("couldn't find")
-                {
-                    Ok(())
-                } else if code == Some(EBUSY_EXIT) {
-                    Err(format!("device busy: {text}"))
-                } else {
-                    Err(text)
-                }
-            }
-            Err(err) => Err(err),
-        }
+        layerfs_os::process::eject_apfs_device(dev_node, force, self.helper_wait)
     }
 
     /// Promotes an unmounted clean Workspace image into `apfs-cache/roots/` via
@@ -868,7 +751,6 @@ fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, Stri
     };
     Ok(CmdOut {
         success: status.success(),
-        code: status.code(),
         text,
     })
 }

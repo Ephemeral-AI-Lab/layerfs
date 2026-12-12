@@ -4,6 +4,8 @@ mod apfs_guards;
 mod apfs_r7_guards;
 #[cfg(target_os = "macos")]
 mod apfs_reuse_guards;
+#[cfg(target_os = "macos")]
+mod apfs_xidgap_guards;
 mod control_root;
 mod databases;
 mod doctor_registry;

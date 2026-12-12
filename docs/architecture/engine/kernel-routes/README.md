@@ -87,9 +87,12 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   parked clean volumes & synthetic APFSX (`pool.rs`, `synth.rs`, `synth_btree.rs`,
   `synth_template.rs`, `lazy_http.rs`, `service.rs`):**
   - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
-    `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
-    already exists and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment`
-    pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
+    `pool.rs`, `image.rs`, `layerfs-os` `process/apfs_template.rs`):** When APFSX
+    is enabled (`LAYERFS_MACOS_ROUTE != nfs`, no `LAYERFS_NFS_*` override, and
+    APFS tools present), `Local::create_environment` ensures
+    `<machine>/apfs-cache/template-16k.raw` exists (building it once under
+    `template-16k-raw.lock` with a temporary image inside `<sandbox>/apfs-pre/`
+    when missing) and then pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
     pool container) and `<sandbox>/apfs-pre/ws-0.raw` (`pre-tiny16k.meta`,
     attached 16 KiB standalone workspace container) in parallel via
     `di2_attach(..., true)` so `DiskImages2` claims `DiskArbitration` ownership up
@@ -167,7 +170,10 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     `SIGTERM` hook wait at most 3 s for running primings.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
-    requires it) via `SEEK_DATA`/`SEEK_HOLE`, open a reusable pool of up to 4
+    requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
+    — `NXSB` copies, checkpoint map, and ephemeral objects listed in it — `16`
+    xids ahead of `template.xid` so kernel APFS skips walking the entire tree
+    as recently changed state on mount), open a reusable pool of up to 4
     read-only SQLite `AuxStoreReader` connections once (`open_aux_pool`), and
     synthesize valid Fletcher-64-sealed multi-level `FSROOT`, `Volume OMAP`, and
     `EXTENTREF` B-trees directly from `BaseView` (`st_ino = 16 + serial`,

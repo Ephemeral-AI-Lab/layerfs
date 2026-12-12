@@ -1,7 +1,10 @@
 //! Parsed blank APFSX template (`template.raw`) and synthesized virtual/local
 //! image backing types shared by `synth.rs` and `lazy_http.rs`.
-use super::{manifest::Manifest, synth_btree::BLK_SIZE};
-use crate::store::{AuxStoreReader, BoundWorkspace};
+use super::{
+    manifest::Manifest,
+    synth_btree::{seal_block, BLK_SIZE},
+};
+use crate::store::{AuxStoreReader, BoundWorkspace, StorePorts};
 use layerfs_content::{
     file::{
         mapping::{PageCache, RangeCursor},
@@ -10,11 +13,13 @@ use layerfs_content::{
     AuthenticatedObjects, ObjectId,
 };
 use layerfs_telemetry::timer::Timing;
+use layerfs_vfs::BaseView;
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     os::unix::fs::FileExt,
     path::Path,
+    time::Duration,
 };
 
 pub(super) const BLOCKS_PER_CHUNK: u64 = 32_768;
@@ -22,6 +27,9 @@ pub(super) const DATA_START_CHUNK: u64 = 16;
 /// Maximum total payload bytes written into a local `synth.raw` during cold mount;
 /// larger trees use zero-materialization lazy HTTP + `.shadow`.
 pub(crate) const LOCAL_SYNTH_MAX_BYTES: u64 = 160 * 1024 * 1024;
+/// XID separation between synthesized B-tree nodes (`template.xid`) and the
+/// latest checkpoint so kernel APFS skips walking the full tree on mount.
+const CKPT_XID_GAP: u64 = 16;
 
 /// Opens a reusable slice of independent read-only Store connections once per
 /// cold synthesis so BFS directory waves and parallel extent writes share
@@ -106,22 +114,28 @@ impl ApfsTemplate {
         }
         let xid = r_u64(b0, 16);
         let nx_next_oid_start = r_u64(b0, 88);
+        let raw_desc_blocks = r_u32(b0, 104);
+        let nx_xp_desc_blocks = u64::from(raw_desc_blocks & 0x7fff_ffff);
+        if raw_desc_blocks & 0x8000_0000 != 0 || nx_xp_desc_blocks == 0 {
+            return Err("template checkpoint descriptor area not contiguous".to_owned());
+        }
         let nx_xp_desc_base = r_u64(b0, 112);
         let nx_xp_desc_index = u64::from(r_u32(b0, 136));
         let nx_xp_desc_len = u64::from(r_u32(b0, 140));
-        if nx_xp_desc_len < 2 {
-            return Err("template checkpoint descriptor len < 2".to_owned());
+        if nx_xp_desc_len < 2 || nx_xp_desc_len > nx_xp_desc_blocks {
+            return Err("template checkpoint descriptor len invalid".to_owned());
         }
         let nx_sm_oid = r_u64(b0, 152);
         let nx_omap_paddr = r_u64(b0, 160);
         let nx_fs_oid = r_u64(b0, 184);
-        let nxsb_cp_paddr = nx_xp_desc_base + nx_xp_desc_index + nx_xp_desc_len - 1;
+        let nxsb_cp_paddr =
+            nx_xp_desc_base + (nx_xp_desc_index + nx_xp_desc_len - 1) % nx_xp_desc_blocks;
         if !blocks.contains_key(&nxsb_cp_paddr) {
             return Err("template missing checkpoint NXSB copy".to_owned());
         }
 
         let cpm = blocks
-            .get(&(nx_xp_desc_base + nx_xp_desc_index))
+            .get(&(nx_xp_desc_base + nx_xp_desc_index % nx_xp_desc_blocks))
             .ok_or("template missing CPM")?;
         let cpm_cnt = r_u32(cpm, 36) as usize;
         let mut sm_paddr = None;
@@ -226,6 +240,16 @@ impl ApfsTemplate {
         }
         let meta_alloc_start = meta_base + highest_bit + 1;
         let meta_kept_used = total_set.saturating_sub(freed_meta_paddrs.len() as u64);
+
+        bump_checkpoint_xid(
+            &mut blocks,
+            xid,
+            xid + CKPT_XID_GAP,
+            nx_xp_desc_base,
+            nx_xp_desc_blocks,
+            nx_xp_desc_index,
+            nx_xp_desc_len,
+        )?;
 
         Ok(Self {
             total_bytes,
@@ -595,4 +619,72 @@ pub(super) fn w_u32(b: &mut [u8], off: usize, v: u32) {
 
 pub(super) fn w_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Synthesizes `base` onto `template-16g.raw` and writes the resulting pre-mount
+/// APFSX image to `dst_raw` without attaching or mounting it. Returns `Ok(false)`
+/// if `base` falls outside the synthetic subset.
+pub fn synthesize_to_raw(
+    apfs_cache: &Path,
+    apfs_work: &Path,
+    dst_raw: &Path,
+    base: &BaseView,
+    ports: &StorePorts,
+) -> Result<bool, String> {
+    let cache = super::image::ApfsCache::new(
+        apfs_cache.to_path_buf(),
+        apfs_work.to_path_buf(),
+        Duration::from_secs(30),
+    );
+    let (tpl_path, template) = cache.load_template()?;
+    match super::synth::synthesize_root(&template, base, &[], ports, LOCAL_SYNTH_MAX_BYTES)? {
+        super::synth::SynthOutcome::Synthesized(img) => {
+            img.write_local_raw(&tpl_path, dst_raw, &[], ports)?;
+            Ok(true)
+        }
+        super::synth::SynthOutcome::Fallback => Ok(false),
+    }
+}
+
+fn bump_checkpoint_xid(
+    blocks: &mut BTreeMap<u64, [u8; BLK_SIZE]>,
+    old_xid: u64,
+    new_xid: u64,
+    desc_base: u64,
+    desc_blocks: u64,
+    desc_index: u64,
+    desc_len: u64,
+) -> Result<(), String> {
+    let mut targets = vec![0u64];
+    for i in 0..desc_len {
+        let p = desc_base + (desc_index + i) % desc_blocks;
+        targets.push(p);
+        let blk = blocks.get(&p).ok_or("template missing checkpoint block")?;
+        if r_u32(blk, 24) & 0xffff == 0xc {
+            let cnt = r_u32(blk, 36) as usize;
+            for e in 0..cnt {
+                let off = 40 + e * 40;
+                if off + 40 > BLK_SIZE {
+                    break;
+                }
+                targets.push(r_u64(blk, off + 32));
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    for p in targets {
+        let blk = blocks
+            .get_mut(&p)
+            .ok_or_else(|| format!("template missing checkpoint object {p}"))?;
+        if r_u64(blk, 16) != old_xid {
+            return Err(format!("checkpoint object {p} xid != {old_xid}"));
+        }
+        w_u64(blk, 16, new_xid);
+        if r_u32(blk, 24) & 0xffff == 1 {
+            w_u64(blk, 96, new_xid + 1);
+        }
+        seal_block(blk);
+    }
+    Ok(())
 }

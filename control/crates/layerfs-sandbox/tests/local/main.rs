@@ -1,3 +1,4 @@
+mod apfs_prestage;
 mod confined;
 mod exec_threads;
 mod native_provider;

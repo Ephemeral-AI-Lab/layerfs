@@ -10,6 +10,8 @@
 //! control layer so the home and the drivers share it without an edge
 //! between them.
 #[cfg(target_os = "macos")]
+mod apfs_template;
+#[cfg(target_os = "macos")]
 mod darwin;
 #[cfg(target_os = "macos")]
 mod darwin_parse;
@@ -21,6 +23,8 @@ mod linux;
 mod retained;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
+#[cfg(target_os = "macos")]
+pub use apfs_template::{eject_apfs_device, ensure_apfs_cache_dirs, ensure_apfs_template};
 #[cfg(target_os = "macos")]
 pub use darwin::{
     boot, clonefile, di2_attach, eject_disk, enable_readahead, mount_apfs_volume, mount_table_fast,

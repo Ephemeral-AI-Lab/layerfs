@@ -33,4 +33,5 @@ pub mod apfs {
     pub use crate::workspace::apfs::plan::{plan_direct_commit, ChangePlan, DirectPlan};
     pub use crate::workspace::apfs::scan::{is_clean_against_manifest, scan_live, LiveScan};
     pub use crate::workspace::apfs::serving::refresh_toggled_entries;
+    pub use crate::workspace::apfs::synth_template::synthesize_to_raw;
 }
