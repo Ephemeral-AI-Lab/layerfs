@@ -90,6 +90,11 @@ A publication does not reach the git remote. Push from a host mount of a
 plumbing Branch forked from the new `main`; `HEAD` there is the git commit
 made in step 7.
 
+An issue or pull request on a LayerFS repository (layerfs, dsh-layerfs,
+layerfs-project) also needs its log tag, evidence and commit trailers:
+follow [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md)
+from step 7 on.
+
 ```bash
 layerfs branch fork --caller <caller> <project> push-<task> main
 mkdir -p <dir>

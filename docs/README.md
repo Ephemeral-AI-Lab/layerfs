@@ -7,6 +7,8 @@
 - [2.0.0 pre-release record](release-notes/2.0.0/README.md): what changed since
   1.1.0, compatibility, checks and what is still open; the
   [GitHub release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2)
+- [Install](install/README.md): build and check LayerFS on macOS, Linux and Windows (WSL2)
+- [Prior art](general/prior-art.md): what LayerFS shares with overlayfs, Btrfs, Git worktrees and others, and where it differs
 - [2.0.0 manual](versioned/2.0.0/README.md): one home, machines and Stores, one call table
 - [The API packages](../api/README.md): the `layerfs` command, `@layerfs/node` and the MCP server
 - [Architecture](architecture/README.md): how 2.0 is built, one page per
@@ -14,6 +16,8 @@
 - [Lessons](lesson/README.md): short rules learned in merged work, by category
 - [Recursive development](../skills/develop-in-layerfs/SKILL.md): building projects inside
   LayerFS (LayerFS itself included), a skill with measured examples
+- [Contributing from LayerFS](../skills/contribute-to-layerfs/SKILL.md): issues and pull requests
+  developed inside LayerFS, with evidence generated from the call log
 - [Use case: Quarry v4](use_case/quarry_v4/README.md): eleven agents build a SQLite-compatible engine inside LayerFS; storage, workflow and speed, measured
 - [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
 

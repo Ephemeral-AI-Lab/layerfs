@@ -23,6 +23,8 @@
   `api`, with cross-layer flows under `docs/architecture/flows/`. A change that
   alters a component's boundary, format, algorithm or named limit updates its
   page in the same commit.
+- `docs/install/` is the install guide for the current source, for people and
+  coding agents; the README's install prompt points at it.
 - `docs/general/` contains maintained project practices and concepts.
 - `docs/lesson/<category>/` contains lessons: one short rule per file, learned
   in merged work or a measured finding (open ones marked open) and indexed by
@@ -33,6 +35,11 @@
   LayerFS, LayerFS itself included: setup, import and export, the per-task
   loop, diagnosis, cleanup and worked examples. Informative, not a product
   contract; `docs/recursive_development/` points at it.
+- `skills/contribute-to-layerfs/` is the skill for filing issues and pull
+  requests from work done inside LayerFS: the log tag, the evidence block
+  its `scripts/evidence.py` writes from the call log, and checking it.
+  It requires `skills/develop-in-layerfs/`. Informative, not a product
+  contract.
 - `docs/plugins/` contains the plugin listing guide, its template and checker;
   the listings themselves are `plugins/<plugin-id>/` at the repository root.
 - `docs/research/` contains informative studies and historical design material.

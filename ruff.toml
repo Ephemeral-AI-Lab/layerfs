@@ -4,6 +4,6 @@
 #   pipx run --spec ruff==0.17.2 ruff format
 #   pipx run --spec ruff==0.17.2 ruff check
 # Docs and evidence are outside `include` and stay as recorded.
-include = ["tools/**/*.py"]
+include = ["tools/**/*.py", "skills/**/*.py"]
 target-version = "py311" # tomllib
 line-length = 120

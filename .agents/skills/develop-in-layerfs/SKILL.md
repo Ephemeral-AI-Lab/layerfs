@@ -224,3 +224,4 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | [Rust example](examples/rust-layerfs.md) | building is the slow part |
 | [TypeScript example](examples/node-typescript.md) | installing dependencies is the slow part |
 | [several agents](examples/multi-agent.md) | a task split between a lead and subagents |
+| [contribute-to-layerfs](../contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository |

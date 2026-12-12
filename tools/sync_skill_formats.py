@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Keep the skill mirrors identical to skills/develop-in-layerfs.
+"""Keep the skill mirrors identical to the skills under skills/.
 
-The skill is authored once, under skills/develop-in-layerfs, and shipped to
-the harnesses that read a folder of skills: .claude/skills/ and
-.agents/skills/. Run this after any change under skills/develop-in-layerfs.
+Each skill is authored once, under skills/<name> (develop-in-layerfs and
+contribute-to-layerfs, which links to it), and shipped to the harnesses that
+read a folder of skills: .claude/skills/ and .agents/skills/. Run this after
+any change under one of them.
 
-    python3 tools/sync_skill_formats.py          # copy the skill to both mirrors
+    python3 tools/sync_skill_formats.py          # copy the skills to both mirrors
     python3 tools/sync_skill_formats.py --check  # exit 1 if a mirror differs
 
 Python 3 standard library only.
@@ -18,11 +19,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE = ROOT / "skills" / "develop-in-layerfs"
-MIRRORS = (
-    ROOT / ".claude" / "skills" / "develop-in-layerfs",
-    ROOT / ".agents" / "skills" / "develop-in-layerfs",
-)
+SKILLS = ("develop-in-layerfs", "contribute-to-layerfs")
+MIRROR_ROOTS = (ROOT / ".claude" / "skills", ROOT / ".agents" / "skills")
 SKIP_DIRS = {"__pycache__"}
 SKIP_NAMES = {".DS_Store"}
 SKIP_SUFFIXES = {".pyc"}
@@ -48,9 +46,9 @@ def mode_of(path):
     return path.stat().st_mode & 0o777
 
 
-def differences(mirror):
+def differences(source, mirror):
     """What keeps mirror from being an exact copy of the source skill."""
-    source_files = files_of(SOURCE)
+    source_files = files_of(source)
     mirror_files = files_of(mirror)
     problems = []
     for rel in sorted(source_files):
@@ -78,23 +76,19 @@ def prune_empty_dirs(root):
             pass
 
 
-def sync(mirror):
+def sync(source, mirror):
     """Make mirror an exact copy of the source skill; answer what changed."""
-    source_files = files_of(SOURCE)
+    source_files = files_of(source)
     mirror_files = files_of(mirror)
     mirror.mkdir(parents=True, exist_ok=True)
     copied = 0
-    for rel, source in source_files.items():
+    for rel, file in source_files.items():
         target = mirror / rel
-        if (
-            target.is_file()
-            and filecmp.cmp(source, target, shallow=False)
-            and mode_of(source) == mode_of(target)
-        ):
+        if target.is_file() and filecmp.cmp(file, target, shallow=False) and mode_of(file) == mode_of(target):
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        shutil.copymode(source, target)
+        shutil.copyfile(file, target)
+        shutil.copymode(file, target)
         copied += 1
     removed = 0
     for rel in sorted(mirror_files):
@@ -107,7 +101,7 @@ def sync(mirror):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="keep the .claude and .agents copies of skills/develop-in-layerfs identical"
+        description="keep the .claude and .agents copies of the skills under skills/ identical"
     )
     parser.add_argument(
         "--check",
@@ -116,25 +110,26 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    if not SOURCE.is_dir():
-        print(f"error: {SOURCE.relative_to(ROOT)} is not a folder", file=sys.stderr)
-        return 2
-
     ok = True
-    for mirror in MIRRORS:
-        name = mirror.relative_to(ROOT).as_posix()
-        if args.check:
-            problems = differences(mirror)
-            if problems:
-                ok = False
-                print(f"{name}: differs from skills/develop-in-layerfs")
-                for problem in problems:
-                    print("  " + problem)
+    for skill in SKILLS:
+        source = ROOT / "skills" / skill
+        if not source.is_dir():
+            print(f"error: {source.relative_to(ROOT)} is not a folder", file=sys.stderr)
+            return 2
+        for mirror in (root / skill for root in MIRROR_ROOTS):
+            name = mirror.relative_to(ROOT).as_posix()
+            if args.check:
+                problems = differences(source, mirror)
+                if problems:
+                    ok = False
+                    print(f"{name}: differs from skills/{skill}")
+                    for problem in problems:
+                        print("  " + problem)
+                else:
+                    print(f"{name}: in sync")
             else:
-                print(f"{name}: in sync")
-        else:
-            copied, removed = sync(mirror)
-            print(f"{name}: {copied} copied, {removed} removed")
+                copied, removed = sync(source, mirror)
+                print(f"{name}: {copied} copied, {removed} removed")
     return 0 if ok else 1
 
 
