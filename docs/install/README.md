@@ -1,0 +1,303 @@
+# Install LayerFS
+
+> **Status:** Current general guide.
+
+This guide installs LayerFS 2.0 from source on macOS, Linux or Windows (inside WSL2).
+It is written for people and for coding agents: follow the steps in order, run each
+command as shown, and stop at the first refusal.
+
+LayerFS 2.0 is out as the pre-release
+[`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2),
+source only: no prebuilt 2.0 `layerfs` command is published yet, so every install
+builds it.
+
+## For coding agents
+
+- Work inside the clone. Change nothing outside it, apart from what a step below
+  installs.
+- Ask the user before every `sudo` command, every system package, and every Docker
+  image you pull.
+- On Windows, run every step inside WSL2, in the Linux home folder (such as
+  `~/layerfs`), never under `/mnt/c`.
+- Finish with steps 5 and 6: show the user what `layerfs home doctor` answers, and
+  ask where to add the skills before copying them.
+
+## What you need
+
+What you build depends on what you will use:
+
+| You want | macOS | Linux and WSL2 |
+| --- | --- | --- |
+| Store, project, Branch and file calls | the `layerfs` command | the `layerfs` command |
+| Host mode (`workspace mount … --host`) | the command and `layerfs-daemon` | the command and the sealed Linux bundle |
+| Sandboxes on `host` | the command and `layerfs-daemon` | the command, the sealed Linux bundle, and root |
+| Sandboxes on `docker`, `apple-container` or `lima` | the command and the sealed Linux bundle | the command and the sealed Linux bundle (`docker` only) |
+
+The sealed Linux bundle is the Linux `layerfs` worker, `layerfs-daemon`,
+`layerfs-sandbox-helper` and the Sandbox image, sealed into the build folder
+(step 3). Only macOS host mode and macOS `host` Sandboxes work without it.
+
+## 1. Prerequisites
+
+### macOS
+
+- Git and the Xcode command-line tools (`xcode-select --install`).
+- Rust 1.85.1 through [rustup](https://rustup.rs):
+
+  ```bash
+  rustup toolchain install 1.85.1
+  ```
+
+- Docker Desktop, if you will seal the Linux bundle (step 3) or run `docker`
+  Sandboxes.
+- Python 3.11 or newer for step 3 (`brew install python`): the system
+  `/usr/bin/python3` (3.9) cannot run `tools/linux_bundle.py`.
+
+### Linux
+
+Debian and Ubuntu package names; use your distribution's equivalents elsewhere.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential pkg-config libssl-dev fuse3 git
+rustup toolchain install 1.85.1
+```
+
+`fuse3` installs the setuid `fusermount3` that host mode needs as a non-root user.
+Step 3 needs Docker Engine and Python 3.11 or newer (`python3 --version`).
+
+### Windows (WSL2)
+
+LayerFS runs inside WSL2 as a Linux host; there is no native Windows build. In an
+elevated PowerShell:
+
+```powershell
+wsl --set-default-version 2
+wsl --install -d Ubuntu-24.04
+```
+
+Open Ubuntu and follow the **Linux** prerequisites there. For Sandboxes, also put
+these lines in `/etc/wsl.conf`, then run `wsl --shutdown` in PowerShell and reopen
+Ubuntu:
+
+```ini
+[boot]
+systemd=true
+```
+
+For Docker, use Docker Engine inside the distribution or Docker Desktop's WSL2
+integration. [Run LayerFS on Windows with WSL2](../general/windows-wsl2.md) has the
+kernel checks, what was tested and the WSL2 troubleshooting table.
+
+## 2. Clone and build
+
+```bash
+git clone https://github.com/Ephemeral-AI-Lab/layerfs.git ~/layerfs
+cd ~/layerfs
+```
+
+On macOS:
+
+```bash
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon
+```
+
+On Linux and WSL2:
+
+```bash
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox \
+  --bin layerfs --bin layerfs-daemon --bin layerfs-sandbox-helper
+```
+
+The build puts `layerfs` (and on macOS `layerfs-daemon` beside it) in
+`target/debug/`. Add `--release` for optimized binaries in `target/release/`; the
+rest of this guide then reads `release` for `debug`.
+
+## 3. Seal the Linux bundle (when you need it)
+
+Skip this step if the [table above](#what-you-need) says you need only the command,
+or the command and `layerfs-daemon`.
+
+The bundle is built in Docker by [`tools/linux_bundle.py`](../../tools/linux_bundle.py),
+with build resources registered by [`tools/worktree.py`](../../tools/worktree.py).
+Registration names three Docker images and never pulls them, so pull them first.
+These public images work (tested on macOS arm64):
+
+```bash
+docker pull rust:1.85.1-bookworm
+docker pull node:24-bookworm
+```
+
+| Image | What it is for |
+| --- | --- |
+| build (`rust:1.85.1-bookworm`) | builds the Linux binaries; any Debian image with Rust 1.85.1 for your machine's architecture, which names the bundle |
+| sandbox (`node:24-bookworm`) | the root Sandbox commands see, saved into the bundle; any Linux image of your architecture |
+| runtime (`node:24-bookworm`) | not used by the bundle, but `register` needs one; any local image |
+
+Register the clone, fetch its dependencies, then build and seal, one command at a
+time, from the clone's folder:
+
+```bash
+python3 tools/worktree.py register --worktree "$PWD" --owner "$USER" \
+  --build-image rust:1.85.1-bookworm --runtime-image node:24-bookworm \
+  --sandbox-image node:24-bookworm
+# prints the path of this clone's resources.json: use it as R below
+python3 tools/worktree.py prepare --resources R --platform linux
+python3 tools/linux_bundle.py daemon --resources R
+python3 tools/linux_bundle.py worker --resources R
+python3 tools/linux_bundle.py helper --resources R
+python3 tools/linux_bundle.py runtime --resources R
+python3 tools/linux_bundle.py seal --resources R --dest "$PWD/target"
+```
+
+`--dest` must be an absolute path. On an Apple silicon Mac, the steps took
+14 s to 45 s each and the bundle is about 1.4 GB.
+
+Each build step stops at its time limit (120 s by default, `--timeout` up to 300).
+If a step stops there, run the same command again: Cargo keeps what it already
+built. `runtime` and `prepare` need the network; the other steps run offline.
+`seal` refuses unless the three build steps built the source the clone has now.
+
+The sealed bundle lands in `target/bundle/linux-<arch>/`, where the `layerfs` in
+`target/debug/` finds it. A bundle sealed from another commit is refused as
+`Unavailable`: after you pull new source, build and seal again.
+
+[Parallel worktrees](../general/parallel-worktrees.md) explains the registration and
+its state folder (`~/.cache/layerfs-worktrees`).
+
+## 4. Put LayerFS on your PATH and name yourself
+
+```bash
+export PATH="$HOME/layerfs/target/debug:$PATH"
+export LAYERFS_CALLER="user_$USER"
+```
+
+Every `layerfs` call names who makes it, with `--caller <name>` or
+`LAYERFS_CALLER`; a call without one is refused. A person is `user_<login>`; an
+agent uses its own name and session id, such as `claude_code_<session id>`. Add
+both lines to your shell's startup file (`~/.zshrc` or `~/.bashrc`) to keep them. Run `layerfs` from this folder, not a copy: it finds `layerfs-daemon` and the
+sealed bundle beside itself.
+
+## 5. Check the install
+
+```bash
+layerfs home init
+layerfs home doctor
+```
+
+`home init` creates the home in `~/.layerfs/home` (set `LAYERFS_ROOT` first to
+use another root folder). `home doctor` checks the home and its machines and
+changes nothing; it exits 0 even when it reports an error (add `--fail-on error`
+to make it fail). What to expect:
+
+| Your install | `home doctor` reports for `machine:docker` |
+| --- | --- |
+| without step 3 | `error machine.bundle: the Linux bundle at <dir> is missing or of another build` (expected when you skip step 3) |
+| with the bundle sealed | `notice machine.provider: … it is stopped`, until you start the machine |
+
+### Use `docker` Sandboxes
+
+The built-in `docker` machine starts when you start it, and a Workspace mounts only
+in a Sandbox on the machine that holds its Store. Make the Store on `docker`:
+
+```bash
+layerfs machine start docker
+layerfs store create work --machine docker
+layerfs sandbox create tests --machine docker
+```
+
+A Store on this computer (`macos-host` or `linux-host`) mounts with `--host` or in a
+Sandbox on this computer; mounting it in a `docker` Sandbox is refused
+(`Unsupported`, naming `store move`). `layerfs machine stop docker` stops the
+machine; its container, data volume and image stay.
+
+## 6. Add the agent skills
+
+Two skills teach a coding agent to use LayerFS. Each is a folder in the clone:
+
+| Skill | For |
+| --- | --- |
+| [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md) | working on any project inside LayerFS: import it once, then per task a Branch, edits, builds and tests in a Sandbox, and delivery to `main` |
+| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs `develop-in-layerfs` |
+
+### Add them
+
+Copy each folder where your agent looks for skills. From your project's folder:
+
+```bash
+# Claude Code, this project only
+mkdir -p .claude/skills
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .claude/skills/
+```
+
+```bash
+# Claude Code, every project
+mkdir -p ~/.claude/skills
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/.claude/skills/
+```
+
+```bash
+# Codex and other agents that read .agents/skills
+mkdir -p .agents/skills
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .agents/skills/
+```
+
+Add `contribute-to-layerfs` only if you will contribute to LayerFS. After a `git pull`
+in the clone, copy again to update.
+
+With Node 22 or newer, the clone's installer can add both skills instead, to
+`.claude/skills/` and `.agents/skills/`, and later tell you when a copy is out of
+date (`list`) or bring it up to date (`update`). It needs nothing from npm:
+
+```bash
+node ~/layerfs/api/skills/bin/layerfs-skills install --project <your project>
+```
+
+### Use them
+
+Claude Code picks a skill up when your request matches it; you can also name it with
+`/develop-in-layerfs`. With Codex and other agents, ask for the skill by name ("use
+the develop-in-layerfs skill"). For example:
+
+| You say | The agent |
+| --- | --- |
+| "Import this repo into LayerFS and set it up." | proposes the machine, Store and how to keep dependencies, asks you, then imports the project once |
+| "In LayerFS, fix the failing parser test and deliver it." | forks a task Branch, edits with `file` calls, builds and tests in a Sandbox, publishes to `main` and keeps the Branch as the record |
+| "Have three agents try different fixes in LayerFS; keep the best." | gives each agent its own Branch and merges the best one ([multi-agent example](../../skills/develop-in-layerfs/examples/multi-agent.md)) |
+| "Use contribute-to-layerfs to fix issue 1234." | does the work inside LayerFS with `develop-in-layerfs` and opens the pull request with its evidence |
+
+The skills expect `layerfs` on your PATH (step 4) and name a caller on every call.
+On macOS their default machine is `docker`, which needs the sealed Linux bundle
+(step 3).
+
+Next: the [quickstart](../versioned/2.0.0/quickstart.md) walks through a Store, a
+project, Branches, a Workspace and a Commit.
+
+## Troubleshooting
+
+| You see | Why | Do |
+| --- | --- | --- |
+| `every call needs a caller: pass --caller <name> or set LAYERFS_CALLER` | No caller was named | Set `LAYERFS_CALLER` ([step 4](#4-put-layerfs-on-your-path-and-name-yourself)) |
+| `machine.bundle: the Linux bundle at <dir> is missing or of another build` | The bundle is not sealed, or was sealed from other source | Seal it ([step 3](#3-seal-the-linux-bundle-when-you-need-it)) |
+| `invalid mount path: … mount path must be absolute` from `seal` | `--dest` was relative | Pass `--dest "$PWD/target"` |
+| `ModuleNotFoundError: No module named 'tomllib'` | Python older than 3.11 | Use Python 3.11 or newer |
+| `machine docker is not running; start it with layerfs machine start docker` | The `docker` machine is stopped | `layerfs machine start docker` |
+| `Store <s> is on machine macos-host; its Workspaces mount in a Sandbox there` | The Store is on this computer, the Sandbox on `docker` | Make the Store on `docker` ([Use `docker` Sandboxes](#use-docker-sandboxes)) |
+| `no sealed Linux bundle at <dir>` | The bundle is not in the build folder | Seal it ([step 3](#3-seal-the-linux-bundle-when-you-need-it)) |
+| `no LayerFS daemon at <dir>/layerfs-daemon` | On macOS, `layerfs-daemon` was not built beside `layerfs` | Build both ([step 2](#2-clone-and-build)) |
+| A bundle refused as `Unavailable` | It was sealed from another commit than this build | Build and seal again from the same source |
+| `Unsupported` for a SQLite Store | The Store is not on a local ext4, xfs or btrfs (Linux) or apfs or hfs (macOS) disk | Keep `LAYERFS_ROOT` on a local disk; in WSL2, not under `/mnt/c` |
+| Host mode refused as a non-root user on Linux | `fusermount3` is missing | Install `fuse3` |
+
+## Remove what the install made
+
+- The clone, and the LayerFS root (`~/.layerfs`, or your `LAYERFS_ROOT`).
+- From step 3: the registration's state in `~/.cache/layerfs-worktrees/<id>` and its
+  two Docker volumes, `lfs-dev-<id>-target` and `lfs-dev-<id>-cargo`
+  ([cleanup](../general/cleanup.md)).
+- From the `docker` machine: `layerfs machine stop docker`, then its container
+  `layerfs-<home id>-docker`, its volume `layerfs-<home id>-docker-data` and the
+  `layerfs-cache/sandbox:<digest>` image.
+
+More: [Limitations](../versioned/2.0.0/limitations.md) and
+[Machines and Stores](../versioned/2.0.0/machines-and-stores.md).
