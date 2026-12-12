@@ -31,15 +31,6 @@
   "engines": {
     "node": ">=22"
   },
-  "os": [
-    "linux"
-  ],
-  "cpu": [
-    "x64"
-  ],
-  "libc": [
-    "glibc"
-  ],
   "scripts": {
     "prepack": "node -e \"require('node:fs').existsSync('bin/layerfs') || (console.error('bin/layerfs is missing: build the native binary before packing'), process.exit(1))\"",
     "test": "node --test test/*.mjs"
