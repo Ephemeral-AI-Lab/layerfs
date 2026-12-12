@@ -201,6 +201,7 @@ In order of commits to this repository.
 | Background | [Prior art](docs/general/prior-art.md) · [What's new in 2.0](docs/release-notes/2.0.0/README.md) |
 | Benchmarks | [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/) · [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark) |
 | Release | [2.0.0 pre-release record](docs/release-notes/2.0.0/README.md) · Previous: [1.1.0 release record](docs/release-notes/1.1.0/README.md); [1.0.0 release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.0.0) and its [plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/1.0/README.md); [0.1.7 release record](docs/release-notes/0.1.7/README.md) and its [manual](docs/versioned/0.1.7/README.md) |
+| Contribute | [Contributing guide](CONTRIBUTING.md) · [Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues/new/choose) · [contribute-to-layerfs skill](skills/contribute-to-layerfs/SKILL.md) |
 
 ## License
 
