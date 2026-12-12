@@ -1,7 +1,7 @@
 {
   "name": "@layerfs/skills",
   "version": "2.0.0-rc.1",
-  "description": "Install the develop-in-layerfs skill into a project for Claude Code or the agents convention: project-level .claude/skills and .agents/skills, with install, list, update and uninstall. Node 22 standard library only; no network at run time.",
+  "description": "Install the LayerFS skills (develop-in-layerfs and contribute-to-layerfs) into a project for Claude Code or the agents convention: project-level .claude/skills and .agents/skills, with install, list, update and uninstall. Node 22 standard library only; no network at run time.",
   "keywords": [
     "layerfs",
     "skills",

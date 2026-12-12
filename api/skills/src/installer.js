@@ -14,10 +14,11 @@ import {
 import path from "node:path";
 import { MANIFEST, differences, hashTree, sameHashes, walkFiles } from "./files.js";
 
-// The only install formats: project-level, never a user-home folder.
+// The only install formats: project-level, never a user-home folder. Each
+// skill is a folder of its own under the format's skills folder.
 export const AGENTS = Object.freeze({
-  claude: ".claude/skills/develop-in-layerfs",
-  agents: ".agents/skills/develop-in-layerfs",
+  claude: ".claude/skills",
+  agents: ".agents/skills",
 });
 
 export function readManifest(dir) {

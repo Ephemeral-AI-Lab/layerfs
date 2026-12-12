@@ -1,4 +1,4 @@
-// The package's own tests: metadata, the build step that carries the skill,
+// The package's own tests: metadata, the build step that carries the skills,
 // and the exact formats it installs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,10 +8,11 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AGENTS } from "../src/installer.js";
+import { SKILL_NAMES } from "../src/skill-source.js";
 
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const repoRoot = path.resolve(packageRoot, "../..");
-const repoSkill = path.join(repoRoot, "skills/develop-in-layerfs");
+const repoSkills = path.join(repoRoot, "skills");
 const manifest = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8"));
 
 function tree(root) {
@@ -35,10 +36,11 @@ function temporaryDir(t) {
 }
 
 test("the two supported formats are project-level only", () => {
-  assert.deepEqual(AGENTS, {
-    claude: ".claude/skills/develop-in-layerfs",
-    agents: ".agents/skills/develop-in-layerfs",
-  });
+  assert.deepEqual(AGENTS, { claude: ".claude/skills", agents: ".agents/skills" });
+});
+
+test("both skills ship, develop-in-layerfs first", () => {
+  assert.deepEqual(SKILL_NAMES, ["develop-in-layerfs", "contribute-to-layerfs"]);
 });
 
 test("the package names itself, its binary and its engine", () => {
@@ -64,27 +66,35 @@ test("the built copy is generated, not committed", () => {
   assert.ok(ignored.includes("skill/"), "skill/ is git-ignored");
 });
 
-test("the build step copies the repository skill", (t) => {
-  const destination = path.join(temporaryDir(t), "skill", "develop-in-layerfs");
-  const result = spawnSync(process.execPath, [path.join(packageRoot, "scripts/build-skill.mjs"), "--to", destination], {
+function build(destination) {
+  return spawnSync(process.execPath, [path.join(packageRoot, "scripts/build-skill.mjs"), "--to", destination], {
     encoding: "utf8",
     timeout: 60_000,
   });
+}
+
+test("the build step copies both repository skills", (t) => {
+  const destination = path.join(temporaryDir(t), "skill");
+  const result = build(destination);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^copied \d+ files from /);
-  assert.deepEqual(tree(destination), tree(repoSkill));
-  assert.equal(
-    readFileSync(path.join(destination, "SKILL.md"), "utf8"),
-    readFileSync(path.join(repoSkill, "SKILL.md"), "utf8"),
-  );
+  assert.equal(result.stdout.match(/^copied \d+ files from /gm).length, SKILL_NAMES.length);
+  assert.deepEqual(readdirSync(destination).sort(), [...SKILL_NAMES].sort());
+  for (const name of SKILL_NAMES) {
+    assert.deepEqual(tree(path.join(destination, name)), tree(path.join(repoSkills, name)), name);
+    assert.equal(
+      readFileSync(path.join(destination, name, "SKILL.md"), "utf8"),
+      readFileSync(path.join(repoSkills, name, "SKILL.md"), "utf8"),
+    );
+  }
 });
 
-test("the build step refuses to overwrite the repository's skill", () => {
-  const result = spawnSync(process.execPath, [path.join(packageRoot, "scripts/build-skill.mjs"), "--to", repoSkill], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /repository's skill folder/);
-  assert.ok(existsSync(path.join(repoSkill, "SKILL.md")));
+test("the build step refuses to overwrite the repository's skills", () => {
+  const named = build(repoSkills);
+  assert.equal(named.status, 1);
+  assert.match(named.stderr, /a folder named skill/);
+  const nested = build(path.join(repoSkills, "develop-in-layerfs", "skill"));
+  assert.equal(nested.status, 1);
+  assert.match(nested.stderr, /overlaps the repository's skill folder/);
+  for (const name of SKILL_NAMES) assert.ok(existsSync(path.join(repoSkills, name, "SKILL.md")), name);
+  assert.ok(!existsSync(path.join(repoSkills, "develop-in-layerfs", "skill")));
 });

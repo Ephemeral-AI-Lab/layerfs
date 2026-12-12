@@ -20,10 +20,14 @@ import { fileURLToPath } from "node:url";
 
 const cli = fileURLToPath(new URL("../bin/layerfs-skills", import.meta.url));
 const packageRoot = path.dirname(path.dirname(cli));
-const repoSkill = path.resolve(packageRoot, "../../skills/develop-in-layerfs");
+const repoSkills = path.resolve(packageRoot, "../../skills");
+const repoSkill = path.join(repoSkills, "develop-in-layerfs");
 const MANIFEST = ".layerfs-skills.json";
+const SKILLS = ["develop-in-layerfs", "contribute-to-layerfs"];
+const FORMATS = [".claude/skills", ".agents/skills"];
 const CLAUDE = ".claude/skills/develop-in-layerfs";
 const AGENTS = ".agents/skills/develop-in-layerfs";
+const CLAUDE_CONTRIBUTE = ".claude/skills/contribute-to-layerfs";
 
 function temporaryProject(t) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "layerfs-skills-"));
@@ -57,19 +61,31 @@ function occurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
-test("install writes the skill for both formats and records the install", (t) => {
+test("install writes both skills for both formats and records each install", (t) => {
   const project = temporaryProject(t);
   const result = run(["install", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
-  for (const relative of [CLAUDE, AGENTS]) {
-    const root = path.join(project, relative);
-    assert.equal(readFileSync(path.join(root, "SKILL.md"), "utf8"), readFileSync(path.join(repoSkill, "SKILL.md"), "utf8"));
-    assert.deepEqual(tree(root).filter((file) => file !== MANIFEST), tree(repoSkill), `${relative} holds the whole skill`);
-    assert.ok(existsSync(path.join(root, MANIFEST)), `${relative} records what it installed`);
+  for (const format of FORMATS) {
+    for (const name of SKILLS) {
+      const relative = `${format}/${name}`;
+      const root = path.join(project, relative);
+      const source = path.join(repoSkills, name);
+      assert.equal(readFileSync(path.join(root, "SKILL.md"), "utf8"), readFileSync(path.join(source, "SKILL.md"), "utf8"));
+      assert.deepEqual(tree(root).filter((file) => file !== MANIFEST), tree(source), `${relative} holds the whole skill`);
+      assert.equal(JSON.parse(readFileSync(path.join(root, MANIFEST), "utf8")).skill, name, `${relative} records its skill`);
+      assert.match(result.stdout, new RegExp(relative.replaceAll(".", "\\.").replaceAll("/", "\\/")));
+    }
   }
-  assert.match(result.stdout, /\.claude\/skills\/develop-in-layerfs/);
-  assert.match(result.stdout, /\.agents\/skills\/develop-in-layerfs/);
   assert.match(result.stdout, /\+ SKILL\.md/);
+});
+
+test("contribute-to-layerfs finds develop-in-layerfs beside it once installed", (t) => {
+  const project = temporaryProject(t);
+  assert.equal(run(["install", "--project", project, "--agent", "claude"]).status, 0);
+  const contribute = path.join(project, CLAUDE_CONTRIBUTE);
+  const links = [...readFileSync(path.join(contribute, "SKILL.md"), "utf8").matchAll(/\]\((\.\.\/develop-in-layerfs\/[^)#]+)/g)];
+  assert.ok(links.length > 0, "SKILL.md links to develop-in-layerfs");
+  for (const [, link] of links) assert.ok(existsSync(path.join(contribute, link)), link);
 });
 
 test("list reports both installs up to date and one not installed", (t) => {
@@ -77,8 +93,8 @@ test("list reports both installs up to date and one not installed", (t) => {
   assert.equal(run(["install", "--project", project, "--agent", "claude"]).status, 0);
   const result = run(["list", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(occurrences(result.stdout, "up to date"), 1);
-  assert.equal(occurrences(result.stdout, "not installed"), 1);
+  assert.equal(occurrences(result.stdout, "up to date"), 2);
+  assert.equal(occurrences(result.stdout, "not installed"), 2);
   assert.match(result.stdout, /agents {2}.*\.agents/);
 });
 
@@ -104,9 +120,8 @@ test("update leaves a project it never installed alone", (t) => {
   const project = temporaryProject(t);
   const result = run(["update", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(occurrences(result.stdout, "not installed"), 2);
-  assert.ok(!existsSync(path.join(project, CLAUDE)));
-  assert.ok(!existsSync(path.join(project, AGENTS)));
+  assert.equal(occurrences(result.stdout, "not installed"), 4);
+  for (const format of FORMATS) assert.ok(!existsSync(path.join(project, format)), format);
 });
 
 test("a folder the user changed is kept, and the differing paths printed", (t) => {
@@ -169,8 +184,10 @@ test("uninstall on a clean install removes it without --force", (t) => {
   const result = run(["uninstall", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(occurrences(result.stdout, "not installed"), 0);
-  assert.ok(!existsSync(path.join(project, CLAUDE)));
-  assert.ok(!existsSync(path.join(project, AGENTS)));
+  assert.equal(occurrences(result.stdout, "removed"), 4);
+  for (const format of FORMATS) {
+    for (const name of SKILLS) assert.ok(!existsSync(path.join(project, format, name)), `${format}/${name}`);
+  }
 });
 
 test("--agent installs one format only", (t) => {
@@ -178,7 +195,8 @@ test("--agent installs one format only", (t) => {
   const result = run(["install", "--project", project, "--agent", "claude"]);
   assert.equal(result.status, 0, result.stderr);
   assert.ok(existsSync(path.join(project, CLAUDE, "SKILL.md")));
-  assert.ok(!existsSync(path.join(project, AGENTS)));
+  assert.ok(existsSync(path.join(project, CLAUDE_CONTRIBUTE, "SKILL.md")));
+  assert.ok(!existsSync(path.join(project, ".agents")));
 });
 
 test("without --project the current git repository is used", (t) => {

@@ -1,20 +1,28 @@
 # @layerfs/skills
 
-Installs the [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md)
-skill into a project, so Claude Code or an agents-convention runner finds it.
+Installs the LayerFS skills into a project, so Claude Code or an
+agents-convention runner finds them:
+
+- [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md): developing
+  a project inside LayerFS;
+- [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md):
+  issues and pull requests with evidence from the call log. It links to
+  `develop-in-layerfs` as its sibling folder, so the two are always installed,
+  updated and removed together.
+
 Node 22 or newer, the standard library only, no network at run time.
 
-> **Status:** Current. LayerFS 2.0. The package is the installer; the skill
-> itself lives in `skills/develop-in-layerfs` and is the repository's copy.
+> **Status:** Current. LayerFS 2.0. The package is the installer; the skills
+> themselves live in `skills/` and are the repository's copies.
 
 ## Install formats
 
-Two project-level formats, and no other:
+Two project-level formats, and no other. Each skill gets its own folder:
 
-| `--agent` | Folder |
+| `--agent` | Folders |
 | --- | --- |
-| `claude` | `.claude/skills/develop-in-layerfs/` |
-| `agents` | `.agents/skills/develop-in-layerfs/` |
+| `claude` | `.claude/skills/develop-in-layerfs/`, `.claude/skills/contribute-to-layerfs/` |
+| `agents` | `.agents/skills/develop-in-layerfs/`, `.agents/skills/contribute-to-layerfs/` |
 
 Both are below the project root. There is no user-home install and no Codex,
 Pi or Cursor target. `--agent` may be repeated; the default is both.
@@ -31,8 +39,8 @@ npx @layerfs/skills uninstall --project ../app
 
 | Command | What it does |
 | --- | --- |
-| `install` | writes the whole skill, and the install record, into each selected folder |
-| `list` | says for each format whether it is missing, up to date, outdated or changed, and prints the differing paths |
+| `install` | writes each whole skill, and its install record, into each selected format |
+| `list` | says for each skill in each format whether it is missing, up to date, outdated or changed, and prints the differing paths |
 | `update` | brings copies the user did not edit up to the version this package ships; it never creates a missing install |
 | `uninstall` | removes the install, its record included |
 
@@ -67,12 +75,13 @@ a user's change is told apart from an older copy of the skill.
 ## The carried skill
 
 `npm pack` runs `scripts/build-skill.mjs`, which copies
-`skills/develop-in-layerfs` from the repository into `skill/develop-in-layerfs`
-before the tarball is written. `skill/` is git-ignored, so the repository keeps
-three copies of the skill, not four. `npm run build:skill` performs the copy
-for a local checkout. The installer looks for the packaged copy first and falls
-back to the repository's `skills/develop-in-layerfs`, so the command also works
-from a checkout that has not been built.
+`skills/develop-in-layerfs` and `skills/contribute-to-layerfs` from the
+repository into `skill/<name>` before the tarball is written. `skill/` is
+git-ignored, so the repository keeps three copies of each skill, not four.
+`npm run build:skill` performs the copy for a local checkout; `--to` names
+another folder called `skill`. The installer looks for the packaged copies
+first and falls back to the repository's `skills/<name>`, so the command also
+works from a checkout that has not been built.
 
 ## Tests
 
@@ -86,8 +95,10 @@ The installer tests build their own temporary project and drive the command:
 node --test api/skills/test/installer.test.mjs
 ```
 
-They cover `install`, `list`, `update`, `uninstall`, the changed-folder
-refusal for all three write commands, `--force`, one-format installs, the
-current-repository default, and bad command lines. The package tests check the
-metadata, the licence, the git-ignored build copy, and that the build step
-copies the repository skill and refuses to overwrite it.
+They cover `install`, `list`, `update`, `uninstall` of both skills, that
+`contribute-to-layerfs` finds `develop-in-layerfs` beside it once installed,
+the changed-folder refusal for all three write commands, `--force`,
+one-format installs, the current-repository default, and bad command lines.
+The package tests check the metadata, the licence, the git-ignored build copy,
+and that the build step copies both repository skills and refuses to
+overwrite them.

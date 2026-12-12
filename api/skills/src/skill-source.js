@@ -1,10 +1,12 @@
-// The skill this package ships: the copy the build step puts in skill/, or the
-// repository's skills/develop-in-layerfs when running from a checkout.
+// The skills this package ships: the copies the build step puts in skill/, or
+// the repository's skills/<name> when running from a checkout.
 import { statSync } from "node:fs";
 import path from "node:path";
 import { readTree, sha256 } from "./files.js";
 
-export const SKILL_NAME = "develop-in-layerfs";
+// Installed together, in this order: contribute-to-layerfs links to
+// develop-in-layerfs as its sibling folder and does not work without it.
+export const SKILL_NAMES = Object.freeze(["develop-in-layerfs", "contribute-to-layerfs"]);
 
 function isFile(target) {
   try {
@@ -21,29 +23,33 @@ export function isSkillDir(dir) {
 // Candidates are tried in order: the packaged copy first, so an installed
 // package never picks up a skill folder that happens to sit above it. The
 // repository copy is the fallback that makes the checkout work without a build.
-export function skillCandidates(packageRoot) {
-  const candidates = [path.join(packageRoot, "skill", SKILL_NAME)];
+export function skillCandidates(packageRoot, name) {
+  const candidates = [path.join(packageRoot, "skill", name)];
   let dir = packageRoot;
   for (;;) {
     const parent = path.dirname(dir);
     if (parent === dir) break;
-    candidates.push(path.join(parent, "skills", SKILL_NAME));
+    candidates.push(path.join(parent, "skills", name));
     dir = parent;
   }
   return candidates;
 }
 
-export function resolveSkill(packageRoot) {
-  const candidates = skillCandidates(packageRoot);
+export function resolveSkill(packageRoot, name) {
+  const candidates = skillCandidates(packageRoot, name);
   const found = candidates.find(isSkillDir);
   if (found === undefined) {
     throw new Error(
-      `the package does not carry the ${SKILL_NAME} skill; run \`npm run build:skill\` in ${packageRoot} ` +
+      `the package does not carry the ${name} skill; run \`npm run build:skill\` in ${packageRoot} ` +
         `(looked in ${candidates.join(", ")})`,
     );
   }
   const files = readTree(found);
   const hashes = new Map();
   for (const [relative, bytes] of files) hashes.set(relative, sha256(bytes));
-  return { name: SKILL_NAME, dir: found, files, hashes };
+  return { name, dir: found, files, hashes };
+}
+
+export function resolveSkills(packageRoot) {
+  return SKILL_NAMES.map((name) => resolveSkill(packageRoot, name));
 }

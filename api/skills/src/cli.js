@@ -1,29 +1,31 @@
-// `layerfs-skills`: install, list, update and uninstall the develop-in-layerfs
-// skill in a project, for Claude Code and the agents convention.
+// `layerfs-skills`: install, list, update and uninstall the LayerFS skills
+// (develop-in-layerfs and contribute-to-layerfs) in a project, for Claude Code
+// and the agents convention.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MANIFEST, glyph } from "./files.js";
 import { AGENTS, install, inspect, uninstall } from "./installer.js";
 import { UsageError, resolveProject } from "./project.js";
-import { resolveSkill } from "./skill-source.js";
+import { resolveSkills } from "./skill-source.js";
 
 const USAGE = `Usage: layerfs-skills <command> [options]
 
-Install the develop-in-layerfs skill into a project, for Claude Code and for
-the agents convention, at project level only.
+Install the LayerFS skills into a project, for Claude Code and for the agents
+convention, at project level only: develop-in-layerfs, and
+contribute-to-layerfs, which needs it. Both are always installed together.
 
 Commands
-  install     write the skill for the selected agents
-  list        show whether the skill is installed, and whether it changed
+  install     write the skills for the selected agents
+  list        show whether each skill is installed, and whether it changed
   update      bring installed copies up to the version this package ships
-  uninstall   remove the installed skill
+  uninstall   remove the installed skills
 
 Options
   --project DIR   the project root (default: the current git repository,
                   or the current folder outside one)
-  --agent NAME    claude  .claude/skills/develop-in-layerfs
-                  agents  .agents/skills/develop-in-layerfs
+  --agent NAME    claude  .claude/skills/<skill>
+                  agents  .agents/skills/<skill>
                   repeatable; default: both
   --force         replace or remove a folder that changed since it was
                   installed
@@ -173,10 +175,10 @@ export async function main(argv) {
   }
   const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
   const meta = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8"));
-  let skill;
+  let skills;
   let project;
   try {
-    skill = resolveSkill(packageRoot);
+    skills = resolveSkills(packageRoot);
     project = resolveProject(parsed.project);
   } catch (error) {
     if (!(error instanceof UsageError)) throw error;
@@ -186,14 +188,16 @@ export async function main(argv) {
   out(`@layerfs/skills ${meta.version}: ${parsed.command} ${project}`);
   let kept = false;
   for (const agent of parsed.agents) {
-    const dir = path.join(project, AGENTS[agent]);
-    if (parsed.command === "list") {
-      printList(agent, dir, inspect(dir, skill.hashes));
-    } else if (parsed.command === "uninstall") {
-      kept = printUninstall(agent, dir, uninstall(dir, skill, { force: parsed.force })) || kept;
-    } else {
-      const create = parsed.command === "install";
-      kept = printInstall(agent, dir, install(dir, skill, meta, { force: parsed.force, create })) || kept;
+    for (const skill of skills) {
+      const dir = path.join(project, AGENTS[agent], skill.name);
+      if (parsed.command === "list") {
+        printList(agent, dir, inspect(dir, skill.hashes));
+      } else if (parsed.command === "uninstall") {
+        kept = printUninstall(agent, dir, uninstall(dir, skill, { force: parsed.force })) || kept;
+      } else {
+        const create = parsed.command === "install";
+        kept = printInstall(agent, dir, install(dir, skill, meta, { force: parsed.force, create })) || kept;
+      }
     }
   }
   return kept ? 1 : 0;

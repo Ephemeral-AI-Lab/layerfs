@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// Copy the repository's skills/develop-in-layerfs into the package, so
-// `npm pack` carries the skill. The copy is generated and git-ignored: no
+// Copy the repository's skills (skills/develop-in-layerfs and
+// skills/contribute-to-layerfs) into the package's skill/ folder, so
+// `npm pack` carries them. The copies are generated and git-ignored: no
 // fourth permanent copy lives in the repository.
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SKILL_NAME = "develop-in-layerfs";
+const SKILL_NAMES = ["develop-in-layerfs", "contribute-to-layerfs"];
+const BUILD_DIR = "skill";
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-function findSource(start) {
+function findSkills(start) {
   let dir = path.resolve(start);
   for (;;) {
-    const candidate = path.join(dir, "skills", SKILL_NAME);
-    if (existsSync(path.join(candidate, "SKILL.md"))) return candidate;
+    const candidate = path.join(dir, "skills");
+    if (SKILL_NAMES.every((name) => existsSync(path.join(candidate, name, "SKILL.md")))) return candidate;
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -31,7 +33,7 @@ function countFiles(root) {
 }
 
 function parse(argv) {
-  let destination = path.join(packageRoot, "skill", SKILL_NAME);
+  let destination = path.join(packageRoot, BUILD_DIR);
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] !== "--to") throw new Error(`unknown option ${argv[index]}`);
     const value = argv[(index += 1)];
@@ -41,30 +43,40 @@ function parse(argv) {
   return destination;
 }
 
-// The build owns one generated folder: the packaged skill, or an explicit --to
-// path. Refuse the destinations where deleting it could reach source.
-function checkDestination(destination, source) {
+function inside(child, parent) {
+  return child === parent || child.startsWith(`${parent}${path.sep}`);
+}
+
+// The build owns one generated folder per skill, under the packaged skill/ or
+// an explicit --to folder of that name. Refuse destinations where deleting one
+// could reach source.
+function checkDestination(destination, skills) {
   const resolved = path.resolve(destination);
+  const source = path.resolve(skills);
   if (resolved === path.parse(resolved).root) throw new Error("refusing to build into the filesystem root");
-  if (path.basename(resolved) !== SKILL_NAME) throw new Error(`the destination must end in ${SKILL_NAME}: ${resolved}`);
-  if (resolved === path.resolve(source)) throw new Error("the destination is the repository's skill folder");
-  if (resolved.startsWith(`${path.resolve(source)}${path.sep}`)) throw new Error("the destination is inside the repository's skill folder");
-  if (path.resolve(source).startsWith(`${resolved}${path.sep}`)) throw new Error("the destination would remove the repository's skill folder");
+  if (path.basename(resolved) !== BUILD_DIR) throw new Error(`the destination must be a folder named ${BUILD_DIR}: ${resolved}`);
   if (resolved === packageRoot) throw new Error("the destination is the package root");
+  if (inside(resolved, source) || inside(source, resolved)) {
+    throw new Error("the destination overlaps the repository's skill folder");
+  }
   return resolved;
 }
 
 function main(argv) {
   const destination = parse(argv);
-  const source = findSource(path.dirname(packageRoot));
-  if (source === null) throw new Error(`the repository skill skills/${SKILL_NAME} was not found above ${packageRoot}`);
-  if (!statSync(source).isDirectory()) throw new Error(`not a directory: ${source}`);
-  const target = checkDestination(destination, source);
-  const total = countFiles(source);
-  rmSync(target, { recursive: true, force: true });
-  mkdirSync(target, { recursive: true });
-  cpSync(source, target, { recursive: true });
-  process.stdout.write(`copied ${total} files from ${source} to ${target}\n`);
+  const skills = findSkills(path.dirname(packageRoot));
+  if (skills === null) throw new Error(`the repository skills ${SKILL_NAMES.join(", ")} were not found above ${packageRoot}`);
+  const target = checkDestination(destination, skills);
+  for (const name of SKILL_NAMES) {
+    const source = path.join(skills, name);
+    if (!statSync(source).isDirectory()) throw new Error(`not a directory: ${source}`);
+    const into = path.join(target, name);
+    const total = countFiles(source);
+    rmSync(into, { recursive: true, force: true });
+    mkdirSync(into, { recursive: true });
+    cpSync(source, into, { recursive: true });
+    process.stdout.write(`copied ${total} files from ${source} to ${into}\n`);
+  }
 }
 
 try {
