@@ -34,7 +34,7 @@ pub use darwin::{
     BulkEntryRef, VolModStamp,
 };
 #[cfg(target_os = "macos")]
-pub use darwin_eject::{detach_disk, eject_disk};
+pub use darwin_eject::{detach_disk, eject_disk, set_da_probe_for_test};
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;

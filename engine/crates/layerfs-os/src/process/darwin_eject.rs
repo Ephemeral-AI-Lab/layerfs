@@ -13,12 +13,39 @@ use std::{
     io::{self, Read},
     path::Path,
     process::{Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 /// How long `diskarbitrationd` may take to see an unmount (a few ms normally).
 const DA_WAIT: Duration = Duration::from_secs(2);
 const HDIUTIL: &str = "/usr/bin/hdiutil";
+
+/// The `diskarbitrationd` record probe [`eject_disk`] waits on: whether any
+/// of the media `names` still has a mounted volume path.
+#[doc(hidden)]
+pub type DaProbe = fn(&[String]) -> io::Result<bool>;
+
+/// The probe in force; `None` means the real [`da_any_mounted`].
+static DA_PROBE: Mutex<Option<DaProbe>> = Mutex::new(None);
+
+/// Replaces the `diskarbitrationd` record probe [`eject_disk`] waits on, for
+/// a test that needs a record it cannot make a real `diskarbitrationd` hold
+/// (production never sets it).
+#[doc(hidden)]
+pub fn set_da_probe_for_test(probe: Option<DaProbe>) {
+    *DA_PROBE.lock().unwrap_or_else(|poison| poison.into_inner()) = probe;
+}
+
+/// Whether `diskarbitrationd` still records a mounted volume path for any of
+/// the media `names`, through the probe in force.
+fn da_mounted(names: &[String]) -> io::Result<bool> {
+    let probe = *DA_PROBE.lock().unwrap_or_else(|poison| poison.into_inner());
+    match probe {
+        Some(probe) => probe(names),
+        None => da_any_mounted(names),
+    }
+}
 
 /// Ejects the attached disk image `dev_node` (`/dev/diskN` or `/dev/rdiskN`)
 /// with `DKIOCEJECT` once no media of it (its APFS container and volumes) is
@@ -36,7 +63,7 @@ pub fn eject_disk(dev_node: &str) -> io::Result<()> {
         return Err(busy());
     }
     let deadline = Instant::now() + DA_WAIT;
-    while da_any_mounted(&media)? {
+    while da_mounted(&media)? {
         if Instant::now() >= deadline || any_mounted(&media)? {
             return Err(busy());
         }
