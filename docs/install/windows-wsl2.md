@@ -177,6 +177,25 @@ default, files imported from `/mnt/c` arrive with mode `0777` unless
 `options = "metadata"` is enabled under `[automount]` in `/etc/wsl.conf` (or
 the repo is cloned inside WSL2's ext4 filesystem first).
 
+A Git checkout made by Git for Windows is imported as Windows wrote it, and
+its defaults (`core.autocrlf=true`, `core.symlinks=false`) do not run on
+Linux. In a Workspace of such an import:
+
+| What | Why | What you see |
+| --- | --- | --- |
+| A script will not start | its lines end in CRLF, so the `#!` line names `/bin/sh` followed by a carriage return | `./run.sh: cannot execute: required file not found` (exit 127) |
+| A symbolic link is a small text file | Git for Windows checks out a link as a file holding the target's name | `./link.sh: line 1: run.sh: command not found`, or a build that reads the name as content |
+| `git status` lists files you did not change | Git inside WSL2 compares the CRLF files with the LF ones in its index | ` M run.sh` |
+
+To develop a Git repository in LayerFS from Windows, clone it inside WSL2
+(`git clone <url> ~/src/<repo>`) and import that folder, as in
+[the steps above](#3-run-as-a-non-root-user-store-files-and-host-mode-fuse).
+To import an existing Windows checkout anyway, check it out again for Linux
+first: `git -C <checkout> config core.autocrlf input`, `git -C <checkout>
+config core.symlinks true` (symbolic links on Windows need Developer Mode),
+then `git -C <checkout> rm --cached -r -q . && git -C <checkout> reset
+--hard`, all with Git for Windows.
+
 ## 4. Root `linux-host` `namespaces` Sandboxes in WSL2
 
 Host mode (`--host`) needs no root and is enough for local development. Full
