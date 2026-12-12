@@ -1,12 +1,14 @@
 //! The macOS host client's default mount and unmount, made in-process.
 //!
 //! [`Mounter::host`] runs `/sbin/mount_nfs` and `/sbin/umount` as helper
-//! processes. When a helper is exactly one of those defaults, the daemon
-//! makes the same call itself instead: `mount(2)` of type `nfs` with the
-//! XDR argument block (`NFS_ARGSVERSION_XDR`) `mount_nfs` builds from the
+//! processes. When a helper is one of those defaults *and* came from
+//! `Mounter::host` rather than from a `LAYERFS_NFS_*` configuration, the
+//! daemon makes the same call itself instead: `mount(2)` of type `nfs` with
+//! the XDR argument block (`NFS_ARGSVERSION_XDR`) `mount_nfs` builds from the
 //! default options, or `unmount(2)`. That saves the helper's process start,
 //! option parsing and exit polling (about 6–15 ms a mount, 7 ms an unmount
-//! on an M2). A configured helper (`LAYERFS_NFS_*`) still runs as a process.
+//! on an M2). A configured helper runs as its process even when its words are
+//! exactly the default's: the configuration decides, not the parsed command.
 //!
 //! One attempt, as the helper's: the call runs on its own thread and is
 //! waited for at most the helper deadline. A call still inside the kernel

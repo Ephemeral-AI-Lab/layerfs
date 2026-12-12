@@ -47,6 +47,9 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
     eject_prestaged_meta(directory);
     super::mount_table::eject_images_under(directory);
     if let Some(home) = linked_home(directory) {
+        // The daemon's own work directory is under this mount home (#846),
+        // so images it left attached are ejected there, not under `directory`.
+        super::mount_table::eject_images_under(&home);
         if let Ok(entries) = std::fs::read_dir(&home) {
             for entry in entries.flatten() {
                 drop(std::fs::remove_dir(entry.path()));

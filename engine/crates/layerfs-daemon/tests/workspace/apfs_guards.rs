@@ -391,7 +391,7 @@ fn f3_open_fd_same_size_overwrite_detected_before_close() {
             mount: helper.clone(),
             unmount: helper.clone(),
             force: helper,
-            flush: None,
+            ..Mounter::host()
         },
     );
     cfg.enable_apfs(
@@ -576,6 +576,56 @@ fn f6_user_fseventsd_no_log_preserved_and_reported() {
         vec![("/.fseventsd", "Added"), ("/.fseventsd/no_log", "Added"),]
     );
     assert_eq!(fs::read(root.join(".fseventsd/no_log")).unwrap(), b"keep\n");
+}
+
+/// `fseventsd` writes `/.fseventsd`, its UUID file and its 16-hex-digit log
+/// segments into every writable APFS volume it watches, shortly after the
+/// mount: a pre-staged device is attached before its first mount, so the
+/// host's disk arbitration knows the volume and no mount flag keeps
+/// `fseventsd` away (it logged its own `create_dls_callback` for such a
+/// volume). That is the volume's own bookkeeping, not Workspace content: a
+/// read-only use of a fresh Workspace must stay clean and unmount normally. A
+/// `/.fseventsd` that holds anything else is the user's and is still reported
+/// (the `f6` guard above).
+#[test]
+fn f2fix_fseventsd_volume_bookkeeping_is_not_a_workspace_change() {
+    let tmp = TempDir::new("f2fix");
+    let root = tmp.path();
+    let live0 = scan_live(root).unwrap();
+    let manifest = Manifest {
+        root_serial: 1,
+        root_mode: live0.root_mode,
+        root_mtime_sec: live0.root_mtime_sec,
+        root_mtime_nsec: live0.root_mtime_nsec,
+        entries: live0.entries,
+    };
+
+    fs::create_dir(root.join(".fseventsd")).unwrap();
+    fs::write(root.join(".fseventsd/fseventsd-uuid"), b"A1B2C3D4\n").unwrap();
+    fs::write(root.join(".fseventsd/000000000004ebbe"), b"log\n").unwrap();
+    let diff = diff_live(root, &manifest).unwrap();
+    let items: Vec<(&str, &str)> = diff
+        .paths
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind))
+        .collect();
+    assert_eq!(items, Vec::new());
+    assert!(is_clean_against_manifest(root, &manifest).unwrap());
+
+    fs::write(root.join(".fseventsd/no_log"), b"keep\n").unwrap();
+    let diff = diff_live(root, &manifest).unwrap();
+    let items: Vec<(&str, &str)> = diff
+        .paths
+        .iter()
+        .map(|c| (c.path.as_str(), c.kind))
+        .collect();
+    assert_eq!(
+        items,
+        vec!["/.fseventsd", "/.fseventsd/no_log"]
+            .into_iter()
+            .map(|path| (path, "Added"))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

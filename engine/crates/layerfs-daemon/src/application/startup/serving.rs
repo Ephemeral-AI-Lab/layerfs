@@ -68,14 +68,17 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     let mut nfs_override = false;
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
+        mounter.configured.mount = true;
         nfs_override = true;
     }
     if let Some(unmount) = helper(NFS_UNMOUNT) {
         mounter.unmount = unmount;
+        mounter.configured.unmount = true;
         nfs_override = true;
     }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
+        mounter.configured.force = true;
         nfs_override = true;
     }
     if let Some(flush) = helper(NFS_FLUSH) {

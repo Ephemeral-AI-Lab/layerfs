@@ -88,11 +88,17 @@ impl Helpers {
     pub fn reaped(&self) -> Vec<(u32, String)> {
         self.retained.exits()
     }
-    pub fn run(self: &Arc<Self>, helper: &Helper, port: u16, directory: &str) -> Ran {
+    pub fn run(self: &Arc<Self>, helper: &Helper, in_process: bool, port: u16, directory: &str) -> Ran {
+        // A helper a configuration set runs as its process, even when its words
+        // are the host default's: only the default itself is made in-process.
         #[cfg(target_os = "macos")]
-        if let Some(ran) = super::direct::run(helper, port, directory, self.helper_wait) {
-            return ran;
+        if in_process {
+            if let Some(ran) = super::direct::run(helper, port, directory, self.helper_wait) {
+                return ran;
+            }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = in_process;
         self.reap();
         let Some(mut command) = helper.command(port, directory) else {
             return Ran::Failed("empty helper command".into());

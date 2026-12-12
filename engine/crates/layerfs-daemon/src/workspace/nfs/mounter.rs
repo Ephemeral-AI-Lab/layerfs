@@ -43,6 +43,18 @@ pub struct Mounter {
     /// of the export directory on macOS (its failure refuses the Commit) or
     /// `sync(2)` elsewhere when absent.
     pub flush: Option<Helper>,
+    /// Helpers a `LAYERFS_NFS_*` configuration set. Such a helper runs as its
+    /// process even when its words are exactly the host default's.
+    pub configured: Configured,
+}
+
+/// Which of [`Mounter`]'s helpers came from a configuration rather than from
+/// [`Mounter::host`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Configured {
+    pub mount: bool,
+    pub unmount: bool,
+    pub force: bool,
 }
 
 impl Mounter {
@@ -73,6 +85,7 @@ impl Mounter {
                 unmount: helper(&["/sbin/umount", "{dir}"]),
                 force: helper(&["/sbin/umount", "-f", "{dir}"]),
                 flush: None,
+                configured: Configured::default(),
             }
         } else {
             Self {
@@ -88,6 +101,7 @@ impl Mounter {
                 unmount: helper(&["umount", "{dir}"]),
                 force: helper(&["umount", "-f", "-l", "{dir}"]),
                 flush: None,
+                configured: Configured::default(),
             }
         }
     }

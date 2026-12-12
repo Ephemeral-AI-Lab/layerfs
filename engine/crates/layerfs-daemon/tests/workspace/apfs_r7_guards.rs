@@ -51,7 +51,7 @@ fn start_apfs_service(
             mount: helper.clone(),
             unmount: helper.clone(),
             force: helper,
-            flush: None,
+            ..Mounter::host()
         },
     );
     cfg.enable_apfs(apfs_cache, apfs_work);
@@ -412,8 +412,9 @@ fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
     f.cleanup();
 }
 
-/// R8 guard: On a `>= 256`-entry synthesized `MNT_ASYNC` mount (`volume_mod_stamp`
-/// pristine gate + deferred `ManifestDelta` patching active), verify:
+/// Behaviour guard (added with R8): on a `>= 256`-entry synthesized
+/// `MNT_ASYNC` mount (the `volume_mod_stamp` pristine gate and deferred
+/// `ManifestDelta` patching active), verify:
 /// 1) An open-fd same-size `pwrite` *before* `close()` is detected by `Unmount`
 ///    (`Dirty`) and accurately captured by `Commit` (never masked by cached
 ///    volume timestamps).
@@ -422,8 +423,14 @@ fn r7fix_n2_empty_and_tiny16k_classification_boundaries() {
 /// 3) A `> 64 MiB` (`65 MiB`) brand-new file commits via pipelined 4 MiB
 ///    readahead + BLAKE3 streaming and reads back byte-for-byte identically on
 ///    a fresh cold mount.
+///
+/// R8's fast paths here are performance only: the pristine gate, the deferred
+/// patch and the pipelined large-file commit produce the trees the sequential
+/// paths produced, so this guard also passes on the commit before R8 with the
+/// test alone transplanted. It holds the behaviour those paths must keep; it
+/// does not witness that they run.
 #[test]
-fn r8_open_fd_pwrite_root_unlink_and_pipelined_large_commit() {
+fn apfs_dirty_detection_open_fd_pwrite_root_unlink_and_large_commit() {
     use std::os::unix::fs::FileExt;
     let f = crate::fixture::Fixture::new("apfs-r8-guards");
     let apfs_cache = f.host.directory.join("apfs-cache");

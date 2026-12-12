@@ -532,6 +532,7 @@ fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
         unmount: helper("unmount"),
         force: helper("force"),
         flush: Some(helper("flush")),
+        ..Mounter::host()
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
         mounts, 501, 20, mounter,

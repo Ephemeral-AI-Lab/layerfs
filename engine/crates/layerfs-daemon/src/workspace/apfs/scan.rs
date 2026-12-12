@@ -26,6 +26,42 @@ use std::{
 
 const PARALLEL_SUBDIR_MIN: usize = 2;
 const MAX_SCAN_THREADS: usize = 8;
+/// The root directory macOS `fseventsd` keeps its own bookkeeping in.
+const FSEVENTSD: &[u8] = b".fseventsd";
+
+/// Whether `name`, one entry of `/.fseventsd`, is the volume's own
+/// `fseventsd` bookkeeping: its UUID file and name-prefixed state
+/// (`fseventsd-uuid`, `fseventsd-journal`) and its log segments, whose names
+/// are 16 lowercase hexadecimal digits.
+fn is_fseventsd_entry(name: &[u8]) -> bool {
+    name.starts_with(b"fseventsd-")
+        || (name.len() == 16
+            && name
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
+}
+
+/// Whether `rel` is the volume's own `fseventsd` bookkeeping rather than tree
+/// content: `fseventsd` creates `/.fseventsd`, its UUID file and its log
+/// segments on a writable APFS volume shortly after it is mounted, whatever
+/// the mount flags, so a mounted Workspace shows them with no user change at
+/// all. The directory is the user's as soon as it holds anything else — the
+/// `F6` guard's `/.fseventsd/no_log` — and then it and its user entries stay
+/// changes like any other.
+fn is_fseventsd_bookkeeping(rel: &[u8], dir_holds_user_entries: bool) -> bool {
+    if rel == FSEVENTSD {
+        return !dir_holds_user_entries;
+    }
+    rel.strip_prefix(b".fseventsd/")
+        .is_some_and(is_fseventsd_entry)
+}
+
+/// Whether `rels` (`/`-separated, no leading slash) hold an entry below
+/// `/.fseventsd` that is not `fseventsd`'s own.
+fn fseventsd_holds_user_entries<'a>(rels: impl Iterator<Item = &'a [u8]>) -> bool {
+    rels.filter_map(|rel| rel.strip_prefix(b".fseventsd/"))
+        .any(|name| !is_fseventsd_entry(name))
+}
 
 pub struct LiveScan {
     pub root_mode: u32,
@@ -116,6 +152,8 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
             for (rel, entry) in restored {
                 entries.insert(rel, entry);
             }
+            let more = fseventsd_holds_user_entries(entries.keys().map(Vec::as_slice));
+            entries.retain(|rel, _| !is_fseventsd_bookkeeping(rel, more));
         })?;
     Ok(LiveScan {
         root_mode,
@@ -146,6 +184,8 @@ pub(crate) fn scan_diff(work_dir: &Path, manifest: &Manifest) -> Result<ScanDiff
                 }
                 upserted.extend(by_rel);
             }
+            let more = fseventsd_holds_user_entries(upserted.iter().map(|(rel, _)| rel.as_slice()));
+            upserted.retain(|(rel, _)| !is_fseventsd_bookkeeping(rel, more));
         },
     )?;
     if seen_in_manifest < manifest.entries.len() {

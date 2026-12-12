@@ -324,10 +324,16 @@ impl ApfsCache {
         if template.is_file() {
             return Ok(template);
         }
+        // The unformatted image is attached while `newfs_apfs` runs, so it
+        // lives in this daemon's own work directory, not beside the template:
+        // a daemon that ends in the middle leaves an attached device only
+        // where its Sandbox's cleanup (or the next daemon's `reclaim_work`)
+        // ejects it. The formatted template is renamed into the cache.
+        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_img = self
-            .cache_root
+            .work_root
             .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
         let _ = fs::remove_file(&tmp_img);
 
@@ -403,10 +409,11 @@ impl ApfsCache {
         if template.is_file() {
             return Ok(template);
         }
+        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_img = self
-            .cache_root
+            .work_root
             .join(format!("template-16k-{pid}-{seq}.raw"));
         let _ = fs::remove_file(&tmp_img);
 

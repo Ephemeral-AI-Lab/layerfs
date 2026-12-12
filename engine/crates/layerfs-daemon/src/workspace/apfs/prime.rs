@@ -16,10 +16,13 @@
 //! dispatch on the export's backend. Priming reads the Store through its
 //! control reader, so it goes on after that Workspace unmounts, and writes
 //! only a file of this daemon's own work directory before the atomic
-//! promotion: it attaches no device, so a priming that fails or that the
-//! daemon's end cuts short leaves no cache entry and nothing attached.
-//! Larger roots, roots outside the synthetic subset and every warm root keep
-//! the APFSX attach.
+//! promotion: a priming that fails or that the daemon's end cuts short leaves
+//! no cache entry. It builds this machine's template through
+//! [`ApfsCache::load_template`] when that cache holds none yet, which attaches
+//! the template image while `newfs_apfs` formats it; that temporary image is
+//! in the daemon's work directory too, which a Sandbox's cleanup or the next
+//! daemon's reclaim ejects and deletes. Larger roots, roots outside the
+//! synthetic subset and every warm root keep the APFSX attach.
 use super::{
     image::ApfsCache,
     service::{classify_flat_root, FlatRootKind},

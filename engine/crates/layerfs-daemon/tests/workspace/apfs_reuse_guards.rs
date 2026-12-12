@@ -56,7 +56,7 @@ fn start_apfs_service(
             mount: helper.clone(),
             unmount: helper.clone(),
             force: helper,
-            flush: None,
+            ..Mounter::host()
         },
     );
     cfg.enable_apfs(apfs_cache, apfs_work);

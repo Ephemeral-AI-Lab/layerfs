@@ -52,7 +52,7 @@ use std::{
 };
 
 pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
-pub use super::mounter::Mounter;
+pub use super::mounter::{Configured, Mounter};
 use super::mounter::{flush_default, refresh, WINDOW};
 
 /// Stale inodes one install refreshes through the mount point at most.
@@ -458,7 +458,12 @@ impl Service {
             }
         };
         let port = server.local_addr().port();
-        match serving.helpers.run(&config.mounter.mount, port, &text) {
+        match serving.helpers.run(
+            &config.mounter.mount,
+            !config.mounter.configured.mount,
+            port,
+            &text,
+        ) {
             Ran::Done => {}
             Ran::Interrupted(detail, _) => {
                 // The mount helper may have reached the kernel before its
@@ -567,9 +572,11 @@ impl Service {
                 }
             }
             Some(helper) => {
+                // A flush helper always runs as its process: only mount and
+                // unmount have an in-process form.
                 match serving
                     .helpers
-                    .run(helper, server.local_addr().port(), &directory)
+                    .run(helper, false, server.local_addr().port(), &directory)
                 {
                     Ran::Done => {}
                     Ran::Busy(detail) | Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
@@ -661,28 +668,29 @@ impl Service {
     fn detach_helper(
         &self,
         exported: &Exported,
-        pick: fn(&Mounter) -> &Helper,
+        pick: fn(&Mounter) -> (&Helper, bool),
     ) -> (Option<Helper>, Ran) {
-        let helper = self
-            .export
-            .as_ref()
-            .map(|s| pick(&s.config.mounter).clone());
+        let picked = self.export.as_ref().map(|s| {
+            let (helper, in_process) = pick(&s.config.mounter);
+            (helper.clone(), in_process)
+        });
         let port = match &exported.backend {
             ExportBackend::Nfs(server) => server.local_addr().port(),
             #[cfg(target_os = "macos")]
             ExportBackend::Apfs(_) => unreachable!("detach_helper called on apfs"),
         };
-        let ran = match &helper {
-            Some(h) => {
-                self.export
-                    .as_ref()
-                    .unwrap()
-                    .helpers
-                    .run(h, port, &exported.ready.directory)
+        let ran = match &picked {
+            Some((helper, in_process)) => {
+                self.export.as_ref().unwrap().helpers.run(
+                    helper,
+                    *in_process,
+                    port,
+                    &exported.ready.directory,
+                )
             }
             None => Ran::Failed("export serving not assembled".into()),
         };
-        (helper, ran)
+        (picked.map(|(helper, _)| helper), ran)
     }
     /// Normal terminal unmount of an export-owning entry, admitted by
     /// [`take`] (caller holds [`CustodyGuard`]). A busy client mount is the reversible answer.
@@ -700,7 +708,9 @@ impl Service {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = discard;
-        let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
+        let (helper, ran) = self.detach_helper(export_guard.exported(), |m| {
+            (&m.unmount, !m.configured.unmount)
+        });
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
@@ -892,7 +902,9 @@ impl Service {
             if matches!(export_guard.exported().backend, ExportBackend::Apfs(_)) {
                 return self.force_apfs(token, workspace, export_guard, facts);
             }
-            let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
+            let (helper, ran) = self.detach_helper(export_guard.exported(), |m| {
+                (&m.force, !m.configured.force)
+            });
             match ran {
                 Ran::Done => {}
                 Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
