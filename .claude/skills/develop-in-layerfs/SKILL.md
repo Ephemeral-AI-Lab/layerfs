@@ -13,12 +13,26 @@ The only interface is the `layerfs` command.
 
 This skill describes the LayerFS source it ships with, at the same
 repository commit. The installed `layerfs` can be another build; an older
-one lacks options the skill names.
+one lacks options the skill names and fixes the work may need.
 
-- **Check once per session:** `layerfs --version --json` answers the
-  installed build as `.commit`. When it differs from the commit of the
-  checkout your copy of the skill comes from (`git -C <checkout> rev-parse
-  HEAD`), expect differences.
+**Before every task, check the installed build against its target**
+([step 0](#a-task-in-tool-calls)):
+
+- **Installed:** `layerfs --version --json` answers `.commit` and `.dirty`.
+- **Target:** the head of the LayerFS Branch the work depends on, as a git
+  commit: upstream `main` unless the task names another Branch. Where it
+  comes from: [update](references/update.md#the-target-commit).
+
+| The installed build | Then |
+| --- | --- |
+| is the target | go on |
+| is behind, and the task needs nothing it lacks | go on; name both commits in your first report |
+| is behind, and the task needs a newer call, option or fix | stop; ask the user to [update](references/update.md) |
+| is ahead of the target, or `dirty` | built from unpublished source: say so, and never report its results as the target's |
+
+The user decides when to update: a `machine start` with the new build
+closes every Sandbox and mount on that machine, other agents' too.
+
 - **`layerfs help <family> <call>` wins** over this skill for the options
   and answers of the build in front of you.
 - **An option refused as unknown** (exit 2, `unknown option`, nothing was
@@ -161,6 +175,12 @@ with `|| exit`, so a refusal stops the call (rule 10). Each block below is
 one tool call.
 
 ```bash
+# 0. once per task: the installed build and its target (Your build)
+layerfs --version --json | jq -r '.commit + (if .dirty then " dirty" else "" end)'
+git ls-remote https://github.com/Ephemeral-AI-Lab/layerfs refs/heads/main
+```
+
+```bash
 # 1. once per task: fork
 layerfs branch fork --caller <caller> <project> <task> main
 ```
@@ -213,6 +233,7 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
   meant to change.
 - `workspace list --by <caller>` is empty.
 - `home doctor` reports no error you caused.
+- Your report names the LayerFS build you worked with (`layerfs --version`).
 
 ## Where the details are
 
@@ -224,6 +245,7 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | [cli](references/cli.md) | every call and option, output and exit codes, sharp edges |
 | [diagnose](references/diagnose.md) | a refusal, a doctor finding, a lost Sandbox, a stale build, a full disk; reading what a run did |
 | [clean up](references/cleanup.md) | the end of a task |
+| [update](references/update.md) | the installed build is behind its target: update from upstream, or build from the Store when you develop LayerFS |
 | [Rust example](examples/rust-layerfs.md) | building is the slow part |
 | [TypeScript example](examples/node-typescript.md) | installing dependencies is the slow part |
 | [several agents](examples/multi-agent.md) | a task split between a lead and subagents |

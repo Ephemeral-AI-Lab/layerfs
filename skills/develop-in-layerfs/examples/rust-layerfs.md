@@ -110,5 +110,12 @@ The runtime you use is older than the code you change.
   in the Sandbox), a scratch Store and a throwaway project, never against
   the Store you work in. Remove `$HOME/<task>` when done: `$HOME` is shared.
 - Stage a new runtime in its own folder; never replace the one other agents
-  use.
+  use. Replacing the installed one is an [update](../references/update.md).
+- On every build against a kept target, pass
+  `--env LAYERFS_BUILD_COMMIT=<the source's git commit, 40 hex> --env
+  LAYERFS_BUILD_DIRTY=false`. Without them the `layerfs-cli` build script
+  watches `.git` and every tracked file; a fresh mount gives them new times,
+  so `layerfs-cli` and every test that runs it recompile (74 s with no
+  change, 2026-12-13). With them it reruns only when the values change. The
+  binary then reports the commit you passed: never install or ship it.
 - Read the repository's `AGENTS.md` first: its checks and rules come first.
