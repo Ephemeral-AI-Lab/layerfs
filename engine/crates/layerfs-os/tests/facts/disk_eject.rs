@@ -3,18 +3,34 @@
 //! the disk is still mounted, the eject and the detach (with or without
 //! `force`) are refused with `EBUSY` and nothing is torn down (the volume
 //! stays mounted, readable and writable), so no fallback `hdiutil detach
-//! -force` pulls a mounted volume away and macOS never shows "Disk Not
-//! Ejected Properly"; once the volume is unmounted the detach succeeds and
-//! the image leaves `hdiutil info`. macOS only (`main.rs`).
+//! -force` pulls a mounted volume away; while `diskarbitrationd` still records
+//! a mounted volume path for the disk (which it does for milliseconds after
+//! `unmount(2)` returns) nothing is ejected either, so a raw `DKIOCEJECT`
+//! cannot land in that window — `eject_disk` waits for the record to clear and
+//! refuses with `EBUSY` at its deadline; once the volume is unmounted and the
+//! record has cleared, the detach succeeds and the image leaves `hdiutil
+//! info`.
+//!
+//! That `diskarbitrationd` window is where "Disk Not Ejected Properly" comes
+//! from, and it is a timing race: measured on this machine, the same direct
+//! `DKIOCEJECT` right after `unmount(2)` produced a dangling volume in only 4
+//! of 15 runs, and a `DADiskCopyDescription` query of its own closes the
+//! window. The window is therefore reproduced here through the
+//! `diskarbitrationd` probe seam (`set_da_probe_for_test`), which holds a
+//! record a real `diskarbitrationd` cannot be made to hold; the real ordering
+//! is covered by the end-to-end runs, not by this test. macOS only
+//! (`main.rs`).
 use layerfs_os::process::{
-    detach_disk, di2_attach, eject_disk, mount_apfs_volume, mount_table_fast, unmount_path,
+    detach_disk, di2_attach, eject_disk, mount_apfs_volume, mount_table_fast,
+    set_da_probe_for_test, unmount_path,
 };
 use nix::libc;
 use std::{
-    fs,
+    fs, io,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +40,29 @@ const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 const IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 /// The `hdiutil detach` limit handed to `detach_disk`.
 const DETACH_LIMIT: Duration = Duration::from_secs(30);
+/// Polls the counting probe [`clearing_record`] recorded.
+static PROBE_POLLS: AtomicUsize = AtomicUsize::new(0);
+
+/// A `diskarbitrationd` record that never clears: the state of a real one
+/// between `unmount(2)` and its own handling of the unmount.
+fn held_record(_names: &[String]) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// A `diskarbitrationd` record that clears on its third poll, as a real one
+/// does once it has handled the unmount.
+fn clearing_record(_names: &[String]) -> io::Result<bool> {
+    Ok(PROBE_POLLS.fetch_add(1, Ordering::SeqCst) < 2)
+}
+
+/// Clears the `diskarbitrationd` probe seam however the test ends.
+struct ProbeSeam;
+
+impl Drop for ProbeSeam {
+    fn drop(&mut self) {
+        set_da_probe_for_test(None);
+    }
+}
 
 /// Runs `program` once under `limit` (killed and reaped past it): its exit
 /// code and combined output.
@@ -161,7 +200,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-fn eject_and_detach_refuse_a_disk_whose_volume_is_still_mounted() {
+fn eject_and_detach_never_take_a_disk_whose_volume_is_mounted_or_still_recorded() {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -265,10 +304,39 @@ fn eject_and_detach_refuse_a_disk_whose_volume_is_still_mounted() {
         intact(&after);
     }
 
-    // Once the volume is unmounted the detach succeeds.
+    // Once the volume is unmounted the detach succeeds — but not before
+    // `diskarbitrationd` has handled the unmount: while it still records a
+    // mounted volume path, nothing is ejected.
     unmount_path(&mount_point, false).expect("unmount the volume");
     assert!(!mounted(&vol), "{vol} still mounted after unmount");
-    detach_disk(&whole, false, DETACH_LIMIT).expect("detach the unmounted disk");
+    let _seam = ProbeSeam;
+    set_da_probe_for_test(Some(held_record));
+    let refused = eject_disk(&whole)
+        .expect_err("eject_disk ejected a disk diskarbitrationd still records as mounted");
+    assert_eq!(
+        refused.raw_os_error(),
+        Some(libc::EBUSY),
+        "eject_disk({whole}) with diskarbitrationd still recording {vol}: {refused}"
+    );
+    assert!(
+        Path::new(&whole).exists(),
+        "{whole} is gone after an eject refused for diskarbitrationd's record"
+    );
+    assert!(
+        attached(&image),
+        "image left hdiutil info after an eject refused for diskarbitrationd's record"
+    );
+
+    // The eject looks at that record again until it clears, and only then
+    // ejects: one look is not enough.
+    PROBE_POLLS.store(0, Ordering::SeqCst);
+    set_da_probe_for_test(Some(clearing_record));
+    detach_disk(&whole, false, DETACH_LIMIT)
+        .expect("detach the disk once its volume is unmounted and the record cleared");
+    assert!(
+        PROBE_POLLS.load(Ordering::SeqCst) > 1,
+        "detach_disk ejected without waiting for diskarbitrationd's record to clear"
+    );
     guard.whole = None;
     assert!(
         wait_until(Duration::from_secs(10), || !attached(&image)),
