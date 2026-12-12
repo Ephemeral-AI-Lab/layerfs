@@ -34,6 +34,10 @@ registry, no network:
 ```bash
 cd api/mcp
 npm install --no-audit --no-fund   # links ../node, installs the SDK
+# on macOS the npm platform check refuses the linked ../node
+# (its os/cpu/libc describe the published Linux-x64 artifact): use
+# npm install --no-audit --no-fund --force
+# (Windows development runs in WSL2, where the manifest passes without --force)
 node src/server.js --help
 ```
 
