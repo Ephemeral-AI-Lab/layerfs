@@ -931,6 +931,136 @@
      "new_work": "`--at` is new: today export takes a Branch and pins its head, with no Commit argument. An id prefix is accepted; a prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. Progress events with only `phase`, `done` and `total` are a reshaping: today's events also carry running counts."
     },
     {
+     "call": "project.checkout",
+     "badge": "new",
+     "today": [],
+     "help": "check a Branch out into an ordinary folder, with no mount, for project sync",
+     "cli": "layerfs project checkout <project> <directory> [--branch B] [--at C]",
+     "positionals": [
+      {
+       "name": "project",
+       "kind": "Project"
+      },
+      {
+       "name": "directory",
+       "kind": "Text"
+      }
+     ],
+     "options": [
+      {
+       "name": "branch",
+       "kind": "Name",
+       "help": "the Branch checked out",
+       "default": "main"
+      },
+      {
+       "name": "at",
+       "kind": "Name",
+       "help": "check out this Commit instead of the Branch's head"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "writes": true,
+     "profile": "full",
+     "short": {
+      "always": [
+       "directory",
+       "branch",
+       "commit"
+      ],
+      "sometimes": [
+       "project",
+       "file_count",
+       "size"
+      ]
+     },
+     "long": [
+      "directory",
+      "project",
+      "branch",
+      "commit",
+      "file_count",
+      "size"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"directory\":\"/work/api\",\"branch\":\"agent\",\"commit\":\"5c77a1d0\"}"
+      ],
+      "long": "{\"directory\":\"/work/api\",\"project\":\"shop/api\",\"branch\":\"agent\",\"commit\":\"5c77a1d0\",\"file_count\":3,\"size\":10}"
+     }
+    },
+    {
+     "call": "project.sync",
+     "badge": "new",
+     "today": [],
+     "help": "commit a checked-out folder's changes back to its Branch, with no mount",
+     "cli": "layerfs project sync <project> <directory> [--branch B] [--base C] [-m msg]",
+     "positionals": [
+      {
+       "name": "project",
+       "kind": "Project"
+      },
+      {
+       "name": "directory",
+       "kind": "Text"
+      }
+     ],
+     "options": [
+      {
+       "name": "branch",
+       "kind": "Name",
+       "help": "the Branch committed to; the recorded one when left out"
+      },
+      {
+       "name": "base",
+       "kind": "Name",
+       "help": "the base Commit; the recorded one when left out"
+      },
+      {
+       "name": "message",
+       "kind": "Text",
+       "help": "the Commit message"
+      }
+     ],
+     "stdin": null,
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "writes": true,
+     "profile": "full",
+     "short": {
+      "always": [
+       "commit"
+      ],
+      "sometimes": [
+       "unchanged",
+       "changes",
+       "branch",
+       "base"
+      ]
+     },
+     "long": [
+      "commit",
+      "unchanged",
+      "changes",
+      "branch",
+      "base"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"commit\":\"5c77a1d0\"}"
+      ],
+      "long": "{\"commit\":\"5c77a1d0\",\"unchanged\":false,\"changes\":2,\"branch\":\"agent\",\"base\":\"5c77a1d0\"}"
+     }
+    },
+    {
      "call": "project.delete",
      "badge": "reshaped",
      "today": [

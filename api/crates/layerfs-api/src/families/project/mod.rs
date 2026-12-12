@@ -1,4 +1,5 @@
 //! The `project` family: one file per call.
+mod checkout;
 mod delete;
 mod doctor;
 mod export;
@@ -7,6 +8,7 @@ mod hide_path;
 mod init;
 mod list;
 mod stats;
+mod sync;
 mod verify;
 
 use crate::dispatch::Calls;
@@ -21,6 +23,8 @@ pub(crate) fn calls() -> Calls {
         doctor::CALL,
         verify::CALL,
         export::CALL,
+        checkout::CALL,
+        sync::CALL,
         delete::CALL,
         hide_path::CALL,
     ]

@@ -77,7 +77,8 @@ pub fn changed(change: &Change<'_>, paths: &mut Vec<(String, bool)>) {
         | Change::Edit { path, .. }
         | Change::Patch { path, .. }
         | Change::Mkdir { path, .. }
-        | Change::Chmod { path, .. } => paths.push((path.clone(), false)),
+        | Change::Chmod { path, .. }
+        | Change::Symlink { path, .. } => paths.push((path.clone(), false)),
         Change::Rm { path, recursive } => paths.push((path.clone(), *recursive)),
         Change::Cp { to, .. } => paths.push((to.clone(), true)),
         Change::Mv { from, to } => {

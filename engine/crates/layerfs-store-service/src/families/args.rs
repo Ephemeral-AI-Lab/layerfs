@@ -262,6 +262,15 @@ pub fn change(change: &SdkValue) -> Arg<Change<'_>> {
             from: p("from")?,
             to: p("to")?,
         },
+        // a symbolic link: `target` as text, or as bytes when it is not UTF-8
+        "symlink" => Change::Symlink {
+            path: p("path")?,
+            target: match change.get("target") {
+                Some(SdkValue::Text(text)) => text.as_bytes(),
+                Some(SdkValue::Bytes(bytes)) => bytes,
+                _ => return Err(invalid("symlink needs a text or bytes `target`")),
+            },
+        },
         _ => return Err(invalid(format!("unknown change op {kind}"))),
     })
 }

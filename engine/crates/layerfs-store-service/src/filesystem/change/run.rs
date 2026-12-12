@@ -103,6 +103,10 @@ pub enum Change<'a> {
     },
     /// Rename the entry.
     Mv { from: String, to: String },
+    /// Create the symbolic link `path` with `target`. An existing entry is
+    /// refused `Exists` unless it is a symbolic link with the same target,
+    /// which changes nothing. Missing parents are created, as a write's are.
+    Symlink { path: String, target: &'a [u8] },
 }
 
 pub struct WriteOptions<'a> {
@@ -594,6 +598,7 @@ fn change(
                 // `NoSuchPath` (see the `NotFound` mapping above); unlike
                 // `edit`/`cp`-from it does not consult the base view.
                 Change::Mv { from, to } => mutation.rename(from, to),
+                Change::Symlink { path, target } => mutation.symlink(path, target),
             })
             .map_err(|e| at_change(e, index, current));
         if result.is_err() {
@@ -638,6 +643,7 @@ fn at_change(mut refusal: SdkRefusal, index: usize, change: Option<&Change<'_>>)
         Some(Change::Rm { path, .. }) => name("rm", path, None),
         Some(Change::Cp { from, to, .. }) => name("cp", from, Some(to)),
         Some(Change::Mv { from, to }) => name("mv", from, Some(to)),
+        Some(Change::Symlink { path, .. }) => name("symlink", path, None),
         None => {}
     }
     let mut fields = match std::mem::take(&mut refusal.detail) {

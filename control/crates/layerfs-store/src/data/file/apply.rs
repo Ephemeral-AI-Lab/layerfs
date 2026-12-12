@@ -10,7 +10,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The fields a change of `file.apply` may have.
-const CHANGE_FIELDS: [&str; 13] = [
+const CHANGE_FIELDS: [&str; 14] = [
     "action",
     "patch",
     "op",
@@ -24,6 +24,7 @@ const CHANGE_FIELDS: [&str; 13] = [
     "replace_all",
     "mode",
     "recursive",
+    "target",
 ];
 
 /// A `mode` that is not text, named by what it was given as, never as
