@@ -146,9 +146,11 @@ what it reviewed, its findings and their disposition, and checks it ran or
 left open. State explicitly when the agent had no findings.
 
 After a push, refresh the report for the new head and cover at least the new
-changes. A maintainer returns a PR with a missing, incomplete or stale report
-to the contributor for revision before starting code review. A current report
-is required to merge, alongside the review record and approvals for the tier.
+changes. A maintainer's fix commits are the exception: the maintainer's review
+record covers them ([Merging](#merging)). A maintainer returns a PR with a
+missing, incomplete or stale report to the contributor for revision before
+starting code review. A current report is required to merge, alongside the
+review record and approvals for the tier.
 
 ## Evidence the author reports
 
@@ -260,6 +262,16 @@ cannot (an atomic format migration).
 PRs are squash-merged. The author writes the squash commit's message,
 including its `Production LOC:` line computed against the base branch's head
 at merge time.
+
+A maintainer fixes what review finds on the PR itself, before it merges: pull
+its head into a LayerFS Branch, make the fix there and run the checks on the
+contributor's change and the fix together, say so in a PR comment, then push
+the fix commit to the PR's branch. The review record names the new head and
+the fix's evidence. The squash commit stays credited to the PR's author and
+the PR shows Merged. A fix that changes the design, that the author disputes,
+or that cannot be pushed to the PR's branch (a fork without maintainer edits)
+lands after the merge in its own PR instead. Never fold a contributor's PR
+into a new commit and close it.
 
 GitHub deletes a merged PR's head branch automatically ("Automatically
 delete head branches" is on). If another open PR uses that branch as its
