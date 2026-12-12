@@ -8,7 +8,7 @@ description: Use when filing an issue or opening a pull request on a LayerFS rep
 Every LayerFS issue and pull request comes from work done inside LayerFS,
 and carries evidence of it that LayerFS wrote, not the author.
 
-**Contents:** [Before you start](#before-you-start) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
+**Contents:** [Before you start](#before-you-start) · [Documentation only](#documentation-only) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
 
 ## Before you start
 
@@ -18,6 +18,17 @@ Branch, `file` edits, builds and tests with `workspace exec`, delivery.
 This skill only adds what a contribution needs around that work and never
 repeats it. Without develop-in-layerfs, stop and install it: never edit a
 host checkout instead.
+
+## Documentation only
+
+A pull request that changes only documentation (Markdown files, repository
+instructions such as `AGENTS.md` and skills, and the pictures they show)
+bypasses the rules below: no issue, no work inside LayerFS, no tag, no
+evidence and no trailers. Edit it in a git checkout and open the pull
+request with `Docs only` as its first line. `evidence.py check` passes it
+without a block once every changed path is documentation; one other file
+and the whole flow applies. Owner-only documents (every `AGENTS.md`,
+`docs/policy/`) still need the owner's approval, as the review policy says.
 
 ## Words
 
@@ -50,8 +61,9 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
 
 ## Rules
 
-1. **Issue first.** Every pull request closes exactly one issue, docs and
-   typo fixes included. One issue has at most one open pull request.
+1. **Issue first.** Every pull request closes exactly one issue, except a
+   [documentation only](#documentation-only) one. One issue has at most one
+   open pull request.
 2. **A feature waits for approval.** A new capability, public call, CLI
    option, backend, platform or dependency is a feature, whatever its title
    says. Open it as an issue and build nothing until a maintainer posts an

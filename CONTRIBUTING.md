@@ -1,0 +1,77 @@
+# Contributing to LayerFS
+
+Every LayerFS issue and pull request comes from work done inside LayerFS,
+and carries evidence of it that LayerFS wrote from its own call log. This
+page is the route; the rules it points to are the authority
+([layerfs-project#382](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/382)).
+
+## Where to start
+
+| You have | Go to |
+| --- | --- |
+| a vulnerability, or a leak of credentials or personal data | the repository's [Security page](https://github.com/Ephemeral-AI-Lab/layerfs/security), never a public issue |
+| a question or an early idea | the Discord in the [README](README.md)'s Community section |
+| a bug, or a feature to propose | an issue, made as [contribute-to-layerfs › issue](skills/contribute-to-layerfs/references/issue.md) describes |
+| a change to make | an issue first, then one pull request, below |
+| a documentation-only change | a pull request straight away: [documentation only](#documentation-only) |
+
+## Set up: develop inside LayerFS
+
+Contributions are developed inside LayerFS with two skills, installed
+together into your checkout for Claude Code (`.claude/skills`) and the
+agents convention (`.agents/skills`):
+
+```bash
+node api/skills/bin/layerfs-skills install
+```
+
+- [develop-in-layerfs](skills/develop-in-layerfs/SKILL.md): the project,
+  the task Branch, `layerfs file` edits, builds and tests with
+  `layerfs workspace exec` in a Sandbox, delivery.
+- [contribute-to-layerfs](skills/contribute-to-layerfs/SKILL.md): the issue,
+  the log tag `gh:<repo>:<number>` on every call, the evidence block, the
+  commit trailers and the pull request.
+
+A person follows the same pages an agent does.
+
+## Issues
+
+- Search open and closed issues first.
+- A bug is reproduced inside LayerFS under the issue's tag; its evidence
+  block lists the environment and every refused or failed call.
+- A feature (a new capability, public call, CLI option, backend, platform
+  or dependency) waits for a maintainer's `Implementation approval` on the
+  issue before any code. A confirmed bug needs no approval.
+- LayerFS will not install or start: say `Cannot run LayerFS` and give the
+  version, install output and system instead of evidence.
+
+## Pull requests
+
+- **One issue, one focused pull request.** It closes exactly one issue;
+  larger work is split into one issue per pull request under a tracking
+  issue.
+- **Evidence.** The body carries the block that
+  `skills/contribute-to-layerfs/scripts/evidence.py make` writes, unedited,
+  and the head commit ends in the `LayerFS-…` trailers it prints. A
+  maintainer runs `evidence.py check --pr <number>`; a pull request that
+  does not pass goes back to its author.
+- **Review.** The [code review policy](docs/policy/code-review.md) sets the
+  `Tier:` line, the evidence for each tier, the contributor agent review
+  report and who approves. Every commit records Production LOC as
+  [`AGENTS.md`](AGENTS.md) describes, and credits no AI tool as an author.
+- **Tests.** Build with `--no-run` first, then run each selection under a
+  wall timeout of at most 120 seconds. Name every final check's command in
+  the Tests section; mark anything omitted `NOT_RUN (<reason>)`.
+- **AI use.** Any tool may help. The person who submits understands the
+  change, can explain it in review, and states material AI use in the body.
+
+## Documentation only
+
+A pull request that changes only documentation (Markdown files,
+repository instructions such as `AGENTS.md` and skills, and the pictures
+they show) bypasses the rules above: no issue, no work inside LayerFS, no
+tag, no evidence and no trailers. Open it from a git checkout with
+`Docs only` as the first line of its body; `evidence.py check` passes it.
+It is also exempt from code review, the agent review report and the review
+record. Changes to owner-only documents (every `AGENTS.md`, `docs/policy/`)
+still need the owner's approval.

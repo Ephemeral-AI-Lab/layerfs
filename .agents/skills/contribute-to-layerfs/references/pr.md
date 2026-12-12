@@ -6,6 +6,9 @@ Bash tool call with `export LAYERFS_LOGS_TAG=gh:<repo>:<n>`. `<dir>` is a
 new empty folder in your scratch folder; `<skills>` is the folder this
 skill is installed in.
 
+A pull request that changes only documentation needs none of this:
+[documentation only](../SKILL.md#documentation-only).
+
 **Contents:** [Before the first change](#before-the-first-change) · [Deliver](#deliver) · [Make the evidence](#make-the-evidence) · [Commit, push and open the pull request](#commit-push-and-open-the-pull-request) · [After review](#after-review) · [When it fails](#when-it-fails)
 
 ## Before the first change

@@ -76,6 +76,9 @@ For a pull request it answers `PASS` only when:
   blob id, and nothing else is;
 - at least one final check ran after the last change.
 
+A pull request with no block whose changed files are all documentation
+(Markdown and pictures) answers `PASS documentation only` instead.
+
 `NOTE` lines are not failures: a final check that exited non-zero needs a
 reason in the Tests section. `FAIL` returns the pull request to its author.
 A pull request fetched locally checks the same way:

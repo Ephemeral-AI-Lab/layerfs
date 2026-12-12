@@ -15,7 +15,8 @@ The evidence comes from the home's call log, read with `layerfs home log
 `make` writes evidence.json, evidence.md (the block to paste into the body)
 and trailers.txt (the lines that end the git commit message). `check`
 confirms that the block is unedited, that the commit trailers name it and
-that the changed files are the ones the evidence hashed. It exits 0 when
+that the changed files are the ones the evidence hashed. A pull request that
+changes only documentation (Markdown and pictures) passes without a block. It exits 0 when
 every check passes, 1 when one fails and 2 on a usage error.
 
 The script's own `layerfs` calls run with LAYERFS_LOGS=0, so they add
@@ -40,6 +41,9 @@ END = "<!-- layerfs-evidence end -->"
 JSON_FENCE = re.compile(r"```json\n(.*?)\n```", re.DOTALL)
 FILE_WRITES = {"write", "edit", "rm", "mkdir", "mv", "cp", "apply"}
 MAX_ROWS = 50
+# A pull request that changes only these needs no evidence: documentation and
+# repository instructions (Markdown) and the pictures they show.
+DOC_SUFFIXES = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -597,6 +601,11 @@ def git_changes(git_dir, base, head):
     return message, changed
 
 
+def docs_only(changed):
+    """Whether every changed path is documentation, so no evidence is needed."""
+    return bool(changed) and all(path.lower().endswith(DOC_SUFFIXES) for path in changed)
+
+
 def check(args):
     if args.issue:
         body = json.loads(gh("issue", "view", str(args.issue), "--repo", args.repo, "--json", "body"))["body"]
@@ -611,6 +620,9 @@ def check(args):
             body = Path(args.body_file).read_text()
             message, changed = git_changes(args.git_dir, args.base, args.head)
         evidence, _ = read_block(body)
+        if evidence is None and not BEGIN.search(body.replace("\r\n", "\n")) and docs_only(changed):
+            print(f"PASS documentation only ({len(changed)} files): no evidence needed")
+            return 0
         problems = check_evidence(body, message, changed)
     for problem in problems:
         print(f"FAIL {problem}")
