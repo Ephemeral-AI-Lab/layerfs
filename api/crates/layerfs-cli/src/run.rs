@@ -72,6 +72,7 @@ pub fn main(words: Vec<String>) -> ExitCode {
                             "no call `{family} {name}`; `layerfs help {family}` lists them{suggestion}"
                         ))
                     }
+                    None if family.starts_with('-') => wrong(options_first(&words)),
                     None => {
                         let names = layerfs_api::families().iter().map(|f| f.name);
                         let suggestion = match closest(family, names, 2) {
@@ -85,6 +86,31 @@ pub fn main(words: Vec<String>) -> ExitCode {
                 },
             }
         }
+    }
+}
+
+/// The refusal of a command line that starts with an option (`layerfs
+/// --caller me machine list`): options go after the call, so it shows the
+/// same words in that order when a family and its call follow.
+fn options_first(words: &[String]) -> String {
+    let first = &words[0];
+    let call_at = (1..words.len().saturating_sub(1)).find(|&at| {
+        let name = format!("{}.{}", words[at], words[at + 1].replace('-', "_"));
+        layerfs_api::find(&name).is_some()
+    });
+    match call_at {
+        Some(at) => {
+            let line: Vec<String> = (words[at..].iter().chain(&words[..at]))
+                .map(|word| crate::view::quote(word))
+                .collect();
+            format!(
+                "no command `{first}`; options go after the call: `layerfs {}`",
+                line.join(" ")
+            )
+        }
+        None => format!(
+            "no command `{first}`; options go after the call: `layerfs <family> <call> [arguments] [options]`"
+        ),
     }
 }
 

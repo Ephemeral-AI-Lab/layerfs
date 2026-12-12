@@ -107,6 +107,34 @@ fn more_globs<'w>(positionals: &mut Vec<&'w str>, on_line: usize) -> Vec<&'w str
     more
 }
 
+/// The refusal of a command line whose `given` positionals are more than
+/// the call's `on_line` arguments. When the last argument is a command line
+/// (`workspace exec`), its words were given unquoted: the refusal shows
+/// them quoted as one.
+fn too_many(call: &Call, on_line: &[&Arg], given: &[&str]) -> Usage {
+    let extra = &given[on_line.len()..];
+    let (many, verb) = match extra.len() {
+        1 => ("one too many", "is"),
+        _ => ("too many", "are"),
+    };
+    let mut message = format!(
+        "{} {} takes {} argument{}; `{}` {verb} {many}",
+        call.family,
+        call.call.replace('_', "-"),
+        on_line.len(),
+        if on_line.len() == 1 { "" } else { "s" },
+        extra.join(" ")
+    );
+    if on_line.last().is_some_and(|arg| arg.name == "command") {
+        let line = given[on_line.len() - 1..].join(" ");
+        message.push_str(&format!(
+            "; quote the command line as one word: {}",
+            crate::view::quote(&line)
+        ));
+    }
+    usage(message)
+}
+
 /// Bytes as text when they are UTF-8, else as bytes.
 fn content(bytes: Vec<u8>) -> SdkValue {
     match String::from_utf8(bytes) {
@@ -269,6 +297,16 @@ fn parse_with(
             }
             _ => {
                 let fail = || {
+                    // an unquoted command line (`workspace exec host:x git
+                    // status --short`) reaches its first option with the
+                    // positionals already too many: that is the mistake
+                    let on_line: Vec<&Arg> = call.args.iter().filter(|a| !piped(a)).collect();
+                    let variadic = call.family == "file" && matches!(call.call, "grep" | "glob");
+                    if !variadic && positionals.len() > on_line.len() {
+                        let mut given = positionals.clone();
+                        given.push(word.as_str());
+                        return too_many(call, &on_line, &given);
+                    }
                     if flag == "--offset" && call.arg("line").is_some() {
                         return usage(format!(
                             "{}: unknown option --offset; did you mean `--line` (1-based)?",
@@ -439,17 +477,7 @@ fn parse_with(
         globs = more_globs(&mut positionals, on_line.len());
     }
     if !variadic_paths && positionals.len() > on_line.len() {
-        let extra: Vec<&str> = positionals[on_line.len()..].to_vec();
-        let (many, verb) = match extra.len() {
-            1 => ("one too many", "is"),
-            _ => ("too many", "are"),
-        };
-        return Err(usage(format!(
-            "{named} takes {} argument{}; `{}` {verb} {many}",
-            on_line.len(),
-            if on_line.len() == 1 { "" } else { "s" },
-            extra.join(" ")
-        )));
+        return Err(too_many(call, &on_line, &positionals));
     }
     let absolute = |path: &str| {
         if path.starts_with('/') {

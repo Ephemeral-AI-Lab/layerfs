@@ -207,7 +207,7 @@ fn again(call: &Call, words: &[String], flags: &[&str]) -> String {
 
 /// `word` as one shell word: as it is when it is plain, else in single
 /// quotes.
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
     match !word.is_empty() && word.chars().all(plain) {
         true => word.to_owned(),
