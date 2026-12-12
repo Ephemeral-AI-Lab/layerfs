@@ -201,15 +201,17 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   flushed into `Arc<Manifest>` on the next dirty/commit scan so single commits
   avoid cloning cached manifests). User-created `/.fseventsd` trees are left
   intact and tracked as normal entries. Both scans drop the volume's own
-  `fseventsd` bookkeeping: an emptied `/.fseventsd` and the entries below it
-  that are `fseventsd`'s own (`fseventsd-uuid`, `fseventsd-journal`, and its
+  `fseventsd` bookkeeping: a `/.fseventsd` **directory** whose entries are all
+  its own **regular files** (`fseventsd-uuid`, `fseventsd-journal`, and its
   16-hex-digit log segments) are written by macOS `fseventsd` into every
   writable APFS volume it watches, shortly after the mount and whatever the
   mount flags are (a pre-staged device is attached before its first mount, so
   the host's disk arbitration knows the volume and the `MNT_UNION` window does
-  not keep `fseventsd` away), so they are the volume's, not the tree's. A
-  `/.fseventsd` that holds anything else is the user's, and it and its entries
-  stay changes like any other. `commit_large.rs` enables `F_RDAHEAD`
+  not keep `fseventsd` away), so they are the volume's, not the tree's. Kind
+  decides as much as the name: a regular file or symbolic link named
+  `/.fseventsd`, a `/.fseventsd` holding anything else (the `F6` guard's
+  `/.fseventsd/no_log`), and a directory or symbolic link below it stay
+  changes like any other entry. `commit_large.rs` enables `F_RDAHEAD`
   and runs parallel multi-core Pass-1 BLAKE3 Merkle-subtree hashing (up to 8
   `pread` workers over aligned 4 MiB subtrees via `blake3::hazmat`) for Guard-F1
   `file_roots` deduplication followed on miss by pipelined Pass-2 streaming

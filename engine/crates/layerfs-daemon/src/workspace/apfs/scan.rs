@@ -41,26 +41,34 @@ fn is_fseventsd_entry(name: &[u8]) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)))
 }
 
-/// Whether `rel` is the volume's own `fseventsd` bookkeeping rather than tree
-/// content: `fseventsd` creates `/.fseventsd`, its UUID file and its log
-/// segments on a writable APFS volume shortly after it is mounted, whatever
-/// the mount flags, so a mounted Workspace shows them with no user change at
-/// all. The directory is the user's as soon as it holds anything else — the
-/// `F6` guard's `/.fseventsd/no_log` — and then it and its user entries stay
-/// changes like any other.
-fn is_fseventsd_bookkeeping(rel: &[u8], dir_holds_user_entries: bool) -> bool {
+/// Whether `(rel, kind)` is the volume's own `fseventsd` bookkeeping rather
+/// than tree content: `fseventsd` creates the directory `/.fseventsd` and, in
+/// it, regular files — its UUID file and its log segments — on a writable APFS
+/// volume shortly after it is mounted, whatever the mount flags, so a mounted
+/// Workspace shows them with no user change at all.
+///
+/// Only a directory named `/.fseventsd` whose listed entries are all its own
+/// regular files is bookkeeping: a regular file or symbolic link with that
+/// name is the user's, as is a directory holding anything else (the `F6`
+/// guard's `/.fseventsd/no_log`) or an entry that is not a regular file below
+/// it, and those stay changes like any other.
+fn is_fseventsd_bookkeeping(rel: &[u8], kind: EntryKind, dir_holds_user_entries: bool) -> bool {
     if rel == FSEVENTSD {
-        return !dir_holds_user_entries;
+        return kind == EntryKind::Dir && !dir_holds_user_entries;
     }
-    rel.strip_prefix(b".fseventsd/")
-        .is_some_and(is_fseventsd_entry)
+    kind == EntryKind::File
+        && rel
+            .strip_prefix(b".fseventsd/")
+            .is_some_and(is_fseventsd_entry)
 }
 
-/// Whether `rels` (`/`-separated, no leading slash) hold an entry below
-/// `/.fseventsd` that is not `fseventsd`'s own.
-fn fseventsd_holds_user_entries<'a>(rels: impl Iterator<Item = &'a [u8]>) -> bool {
-    rels.filter_map(|rel| rel.strip_prefix(b".fseventsd/"))
-        .any(|name| !is_fseventsd_entry(name))
+/// Whether `rels` (`/`-separated, no leading slash, with their kinds) hold an
+/// entry below `/.fseventsd` that is not one of `fseventsd`'s own files.
+fn fseventsd_holds_user_entries<'a>(
+    rels: impl Iterator<Item = (&'a [u8], EntryKind)>,
+) -> bool {
+    rels.filter_map(|(rel, kind)| Some((rel.strip_prefix(b".fseventsd/")?, kind)))
+        .any(|(name, kind)| kind != EntryKind::File || !is_fseventsd_entry(name))
 }
 
 pub struct LiveScan {
@@ -152,8 +160,8 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
             for (rel, entry) in restored {
                 entries.insert(rel, entry);
             }
-            let more = fseventsd_holds_user_entries(entries.keys().map(Vec::as_slice));
-            entries.retain(|rel, _| !is_fseventsd_bookkeeping(rel, more));
+            let more = fseventsd_holds_user_entries(entries.iter().map(|(rel, e)| (rel.as_slice(), e.kind)));
+            entries.retain(|rel, e| !is_fseventsd_bookkeeping(rel, e.kind, more));
         })?;
     Ok(LiveScan {
         root_mode,
@@ -184,8 +192,10 @@ pub(crate) fn scan_diff(work_dir: &Path, manifest: &Manifest) -> Result<ScanDiff
                 }
                 upserted.extend(by_rel);
             }
-            let more = fseventsd_holds_user_entries(upserted.iter().map(|(rel, _)| rel.as_slice()));
-            upserted.retain(|(rel, _)| !is_fseventsd_bookkeeping(rel, more));
+            let more = fseventsd_holds_user_entries(
+                upserted.iter().map(|(rel, e)| (rel.as_slice(), e.kind)),
+            );
+            upserted.retain(|(rel, e)| !is_fseventsd_bookkeeping(rel, e.kind, more));
         },
     )?;
     if seen_in_manifest < manifest.entries.len() {

@@ -586,7 +586,9 @@ fn f6_user_fseventsd_no_log_preserved_and_reported() {
 /// volume). That is the volume's own bookkeeping, not Workspace content: a
 /// read-only use of a fresh Workspace must stay clean and unmount normally. A
 /// `/.fseventsd` that holds anything else is the user's and is still reported
-/// (the `f6` guard above).
+/// (the `f6` guard above). What `fseventsd` makes is a directory of regular
+/// files: a regular file, a symbolic link or a directory entry of the user's
+/// with one of those names is tree content and stays a change.
 #[test]
 fn f2fix_fseventsd_volume_bookkeeping_is_not_a_workspace_change() {
     let tmp = TempDir::new("f2fix");
@@ -626,6 +628,66 @@ fn f2fix_fseventsd_volume_bookkeeping_is_not_a_workspace_change() {
             .map(|path| (path, "Added"))
             .collect::<Vec<_>>()
     );
+
+    // The OS writes a directory of regular files; every other kind or name in
+    // that place is the user's and must be reported, committed and read back.
+    for (what, make, expected) in [
+        (
+            "a regular file",
+            (|root: &Path| fs::write(root.join(".fseventsd"), b"user data\n"))
+                as fn(&Path) -> std::io::Result<()>,
+            vec!["/.fseventsd"],
+        ),
+        (
+            "a symbolic link",
+            |root: &Path| symlink("mine", root.join(".fseventsd")),
+            vec!["/.fseventsd"],
+        ),
+        (
+            "a directory of its own below",
+            |root: &Path| {
+                fs::create_dir(root.join(".fseventsd"))?;
+                fs::create_dir(root.join(".fseventsd/000000000004ebbe"))
+            },
+            vec!["/.fseventsd", "/.fseventsd/000000000004ebbe"],
+        ),
+        (
+            "a symbolic link of its own below",
+            |root: &Path| {
+                fs::create_dir(root.join(".fseventsd"))?;
+                symlink("mine", root.join(".fseventsd/000000000004ebbe"))
+            },
+            vec!["/.fseventsd", "/.fseventsd/000000000004ebbe"],
+        ),
+    ] {
+        let tmp = TempDir::new("f2fix-user-entry");
+        let root = tmp.path();
+        fs::write(root.join("mine"), b"target\n").unwrap();
+        let live0 = scan_live(root).unwrap();
+        let manifest = Manifest {
+            root_serial: 1,
+            root_mode: live0.root_mode,
+            root_mtime_sec: live0.root_mtime_sec,
+            root_mtime_nsec: live0.root_mtime_nsec,
+            entries: live0.entries,
+        };
+        make(root).unwrap();
+        let diff = diff_live(root, &manifest).unwrap();
+        let items: Vec<(&str, &str)> = diff
+            .paths
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            items,
+            expected
+                .into_iter()
+                .map(|path| (path, "Added"))
+                .collect::<Vec<_>>(),
+            "{what} named /.fseventsd is the user's"
+        );
+        assert!(!is_clean_against_manifest(root, &manifest).unwrap());
+    }
 }
 
 #[test]
