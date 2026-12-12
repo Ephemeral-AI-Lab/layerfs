@@ -43,7 +43,7 @@ run, Commit, merge, and publish to `main`.
 ## Compatibility
 
 0.1.7 is an owner-approved exception to the 0.1.x patch-line promise in the
-[release policy](../../general/release-policy.md). It does not preserve the
+[release policy](../../policy/release-policy.md). It does not preserve the
 v0.1.6 surface:
 
 - **Removed.** The v0.1.6 CLI and the public Rust SDK are removed. The public

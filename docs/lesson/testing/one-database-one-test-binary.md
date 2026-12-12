@@ -53,7 +53,7 @@ address and had no source bind. `FixtureDb::restore` builds its database address
 - Failures in tests that the change cannot reach, in a run of many binaries at once.
 - A test that passes alone and fails only in the parallel run.
 - A runner that starts several PostgreSQL binaries at once against one `LAYERFS_TEST_POSTGRES_URL`.
-  cargo-nextest runs binaries in parallel ([test speed-ups](../../general/test-speed.md#4-run-the-selection-cheaply)); CI's nextest lanes set no PostgreSQL URL.
+  cargo-nextest runs binaries in parallel ([test speed-ups](../../develop/test-speed.md#4-run-the-selection-cheaply)); CI's nextest lanes set no PostgreSQL URL.
 
 ## What to do
 

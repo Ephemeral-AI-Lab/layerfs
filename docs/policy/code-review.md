@@ -12,14 +12,14 @@ repeat them:
 
 | Rule | Owner |
 | --- | --- |
-| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](../general/agent-measurement-policy.md), [benchmark rules](../general/benchmark_rules.md) |
+| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
 | One attempted operation, no retries; SQLite Stores Normal only, Durable `NOT_RUN` | root [`AGENTS.md`](../../AGENTS.md) §Active persistence profile and §4; [engine guide](../../engine/AGENTS.md#failure-persistence-and-dependencies) |
 | Tests built with `--no-run` first, then each run under a 120-second wall timeout | root `AGENTS.md` §4 |
 | Production LOC in every commit | root `AGENTS.md` §Production LOC comparison |
 | 999/200-line ceilings, no tests in `src/`, unsafe allowlist | [engine guide](../../engine/AGENTS.md#production-file-size-and-responsibility) |
 | fuser Git source and revision | [engine guide](../../engine/AGENTS.md#fuser-git-source) |
 | When architecture docs must change | [architecture doc update policy](architecture-doc-update.md) |
-| Release waivers | [release policy](../general/release-policy.md) |
+| Release waivers | [release policy](release-policy.md) |
 | There is no CI | root `AGENTS.md` §4 |
 
 The policy applies to PRs into the release branch, `main` (LayerFS 2.0 moved
@@ -59,9 +59,9 @@ The owner approves a PR, at any tier, in the following cases.
 - changes production source under `core/crates/*/src/`, except
   `layerfs-telemetry` outside its `risk:format` file;
 - falls in the `risk:format`, `risk:store`, `risk:delete` or `risk:security` set;
-- changes an owner-only path: every `AGENTS.md`, `docs/policy/**`,
-  `docs/general/{agent-measurement-policy,benchmark_rules,release-policy,documentation-policy}.md`,
-  `.config/nextest.toml`, or a guard
+- changes an owner-only path: every `AGENTS.md`, `docs/policy/**` (the
+  measurement workflow, benchmark rules, release and documentation policies
+  among them), `.config/nextest.toml`, or a guard
   tool (`tools/{check_product_boundary,production_loc,ci_tests}.py`);
 - adds a dependency;
 - changes the fuser source: its `git` or `rev` in
@@ -223,7 +223,7 @@ In the `Review record`, name the paths checked and any added work. The author
 explains why the added work is needed and how it grows.
 
 If any condition fails or is uncertain, measure the affected workload against
-the base under the [measurement workflow](../general/agent-measurement-policy.md).
+the base under the [measurement workflow](agent-measurement-policy.md).
 Report speed, RSS and storage under comparable conditions. Explain what
 triggered measurement, what the evidence says about the cause, and why the
 change is warranted. If a measurement cannot fit the budget, report `NOT_RUN`
@@ -352,7 +352,7 @@ S1 in any layer, a typo is S4 in any layer.
 
 | Priority | Expectation |
 | --- | --- |
-| **P0** | assigned at triage. The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](../general/release-policy.md#release-requirements)). |
+| **P0** | assigned at triage. The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](release-policy.md#release-requirements)). |
 | **P1** | assigned at triage; regression test; fixed for the next release unless the owner waives it under the release policy |
 | **P2** | scheduled at triage; does not block a release |
 | **P3** | backlog; `good first issue` candidates |
@@ -434,7 +434,7 @@ and their new path.
 | `risk:security` | `control/crates/layerfs-home/src/secret/keys.rs`, `control/crates/layerfs-store/src/backup/{bucket/auth.rs,s3_api/sign.rs}`, `control/crates/layerfs-machine/src/table/postgresql_url.rs`, `control/crates/layerfs-sandbox/src/backend/namespaces/**`, `control/crates/layerfs-inspect/src/{worker_server.rs,worker_server/**}`, `control/crates/layerfs-machine/src/route/{hello,client}.rs`, `engine/crates/layerfs-protocol/src/duplex/handshake.rs`, `engine/crates/layerfs-os/src/process/**`, `engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs`, `core/crates/layerfs-storage/src/encoding/codec.rs`; new `unsafe` or FFI anywhere (found by the boundary guard and the risky-lines scan, not by path) |
 | `risk:deps` | `Cargo.lock`, `**/package-lock.json`, `.cargo/**`; and dependency, feature or build-flag hunks in any `Cargo.toml`, `package.json` or `pyproject.toml` |
 | `perf` | `core/crates/layerfs-content/src/file/construction/**`, `core/crates/layerfs-storage/src/{encoding,save,pack}/**`, `engine/crates/layerfs-store-service/src/store/commit*.rs`, `engine/crates/layerfs-persistence/src/backend/*/lane/**`, `engine/crates/layerfs-vfs/src/construction/**`, `engine/crates/layerfs-fuse/src/dispatch/**`, `engine/crates/layerfs-overlay/src/payload/**` |
-| contract docs | `docs/architecture/**/README.md`, `docs/general/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `.agents/skills/**` |
+| contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `.agents/skills/**` |
 
 A path set changes with the code: a PR that adds, moves or removes a file that
 belongs in a set updates this table in the same commit.

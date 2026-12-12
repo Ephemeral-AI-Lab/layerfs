@@ -729,4 +729,4 @@ encoding grammar, or bounds change. Preserve source pins and historical receipts
 A format change is not merely an opportunity to edit constants: it needs the
 applicable compatibility/implementation process and public behavior validation.
 Follow [Core rules](../../core/AGENTS.md) and
-[documentation policy](documentation-policy.md).
+[documentation policy](../policy/documentation-policy.md).

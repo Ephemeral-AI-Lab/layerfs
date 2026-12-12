@@ -30,7 +30,7 @@ See the [0.1.7 manual](../../versioned/0.1.7/README.md). In short:
 ## Compatibility boundary
 
 This is an owner-approved exception to the 0.1.x patch-line promise in the
-[release policy](../../general/release-policy.md):
+[release policy](../../policy/release-policy.md):
 - **Removed.** The v0.1.6 CLI and public Rust SDK are removed. The public surface
   is the JavaScript SDK.
 - **Store format.** Stores use schema 16–18 or 22–24 with `layerfs/commit/v3`

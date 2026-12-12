@@ -24,7 +24,7 @@ its config digest (#527). Docker with the containerd store saves gzip layers, so
 `seal` rewrites `docker save`'s output into that shape, one layer at a time.
 
 The binaries are built in Docker with this worktree's warm, private Linux target
-from its launcher registration (tools/worktree.py, docs/general/parallel-worktrees.md).
+from its launcher registration (tools/worktree.py, docs/develop/parallel-worktrees.md).
 Each step is its own command, ended at its time limit (120 s by default, 300 s at
 most), so no build runs long:
 

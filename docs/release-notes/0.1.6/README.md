@@ -107,7 +107,7 @@ recoverable. No cell was dropped and no number was re-labelled; see the
 - [GitHub release announcement](github-release.md)
 - [Versioned manual](../../versioned/0.1.6/README.md)
 - [Limitations](../../versioned/0.1.6/limitations.md)
-- [Changelog](../../releases/v0.1.6/CHANGELOG.md)
+- [Changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.6/CHANGELOG.md)
 - [#154 final report](../../roadmap/0.1/0.1.6/evidence/issue154/final-report.md)
 - [#152 final report](../../roadmap/0.1/0.1.6/evidence/issue152-final-report.md)
 - [v0.1.6 roadmap and acceptance record](../../roadmap/0.1/0.1.6/README.md)

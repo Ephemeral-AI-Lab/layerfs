@@ -294,7 +294,7 @@ From `AGENTS.md`, "LayerFS mental model", as of `layerfs_v2_0_0` at
 ## Root guide: rebase notes
 
 From the end of `AGENTS.md`; the steps now live in the
-[parallel worktree guide](../../../general/parallel-worktrees.md).
+[parallel worktree guide](../../../develop/parallel-worktrees.md).
 
 After rebasing across #463, update each selected worktree's own target registration and prepare again
 for the root `target/` path; never migrate another worktree's resource record.

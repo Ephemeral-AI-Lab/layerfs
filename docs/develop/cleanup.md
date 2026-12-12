@@ -8,7 +8,7 @@ authorized cleanup. Authorization and the selected scope carry through the pass;
 routine removal of confirmed disposable resources does not need repeated approval.
 
 Follow [repository instructions](../../AGENTS.md), the owning campaign's evidence
-requirements, and the [measurement workflow](agent-measurement-policy.md).
+requirements, and the [measurement workflow](../policy/agent-measurement-policy.md).
 Preserve unrelated work and current execution ownership. Use filesystem and
 runtime metadata to inspect resources; cleanup does not require starting product
 tests, benchmarks, or Store sessions.
@@ -223,7 +223,7 @@ the achieved space and the remaining protected or uncertain resources. A disk
 target guides the search; it does not expand authorization to remove needed
 inputs, unrelated state, or personal data.
 
-Follow the [documentation policy](documentation-policy.md) when maintaining this
+Follow the [documentation policy](../policy/documentation-policy.md) when maintaining this
 guide. A documentation-only commit still needs the exact unchanged production
 LOC comparison required by [repository instructions](../../AGENTS.md).
 

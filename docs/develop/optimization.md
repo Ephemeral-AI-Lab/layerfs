@@ -48,8 +48,8 @@ or unrelated changes do not require an invented benchmark campaign.
 6. Preserve filesystem correctness, authority, capture/publication outcomes and
    resource ownership. Moving work to background or another process does not
    remove it from analysis or accounting.
-7. Follow the existing [measurement workflow](agent-measurement-policy.md) and
-   [benchmark rules](benchmark_rules.md); debugging does not permit resampling,
+7. Follow the existing [measurement workflow](../policy/agent-measurement-policy.md) and
+   [benchmark rules](../policy/benchmark_rules.md); debugging does not permit resampling,
    warm credit, reduced workloads or relaxed budgets.
 
 Known current-source violations remain findings with explicit correction scope.
@@ -410,7 +410,7 @@ The review record must state:
 6. Correctness, coherence, authority, publication/cancellation and custody proof.
 7. Exact commands/evidence, outcomes, remaining findings and unrun work.
 
-Use the [report template](benchmark_agent_report.md) for actual invocations;
+Use the [report template](../policy/benchmark_agent_report.md) for actual invocations;
 this record does not replace a frozen benchmark contract or receipt. A quadratic
 finding, hidden global scan, unsupported plan or unbounded retained structure
 blocks optimization acceptance until corrected; a small timing win cannot waive it.
@@ -431,8 +431,8 @@ The working procedure, formerly the optimization handbook: diagnostic groups, ex
 
 This handbook says how to find out why something is slow and which direction to
 take. The [optimization guide](#part-1-rules) holds the binding rules;
-the [measurement workflow](agent-measurement-policy.md) and
-[benchmark rules](benchmark_rules.md) hold the rules for any timed sample. Where
+the [measurement workflow](../policy/agent-measurement-policy.md) and
+[benchmark rules](../policy/benchmark_rules.md) hold the rules for any timed sample. Where
 this handbook and one of those disagree, they govern.
 
 Numbers quoted here are counts from functional receipts in the
@@ -863,7 +863,7 @@ a retained layer per Commit.
    fixture; the per-file residency check. These are harness code under
    layerfs-benchmark, not product code. Read the
    [core harness guide](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/blob/main/fs-bench-pro/AGENTS.md) and the
-   [report template](benchmark_agent_report.md) before each run.
+   [report template](../policy/benchmark_agent_report.md) before each run.
 2. **Baseline.** Every cell once, labelled exploratory and ineligible.
 3. **Triage.** Split each cell by phase. Rank by gap to passthrough and
    native, weighted by how often a tool call pays it.
@@ -954,12 +954,12 @@ production LOC comparison.
 ### 12. References
 
 - Rules: [optimization guide](#part-1-rules),
-  [measurement workflow](agent-measurement-policy.md),
-  [benchmark rules](benchmark_rules.md).
+  [measurement workflow](../policy/agent-measurement-policy.md),
+  [benchmark rules](../policy/benchmark_rules.md).
 - Design: [FUSE contract](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/fuse.md),
   [FUSE optimization investigation](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/fuse-optimization-investigation.md)
   (research), [engine](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/daemon-sqlite.md),
-  [cache design](sandbox-cache-design.md).
+  [cache design](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/general/sandbox-cache-design.md).
 - Architecture: [owner](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/21-daemon-owner.md),
   [request service](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/75-native-request-service.md),
   [mount session](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/architecture/76-native-mount-session.md),
@@ -988,10 +988,10 @@ This document adds no rule and lifts none, with one exception stated where
 it applies: the owner's direction of 2026-10-09 to rank the opportunities and
 apply them as one batch per iteration. Cache state, setup reuse, budgets,
 sampling and verdicts are governed by the root [AGENTS.md](../../AGENTS.md)
-sections 1 to 3, the [measurement workflow](agent-measurement-policy.md), the
-[benchmark rules](benchmark_rules.md) and the owning family contract; report
+sections 1 to 3, the [measurement workflow](../policy/agent-measurement-policy.md), the
+[benchmark rules](../policy/benchmark_rules.md) and the owning family contract; report
 layout for a registered benchmark family is governed by the
-[report template](benchmark_agent_report.md). The binding
+[report template](../policy/benchmark_agent_report.md). The binding
 performance-engineering rules are in the [optimization guide](#part-1-rules)
 and the fuller procedure, counter groups and scaling checks in the
 [optimization handbook](#part-2-procedure); this document is the short

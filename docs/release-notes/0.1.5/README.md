@@ -73,7 +73,7 @@ Owner acceptance retires optimization scope; it does not relabel results.
 - [GitHub release announcement](github-release.md)
 - [Versioned manual](../../versioned/0.1.5/README.md)
 - [Limitations](../../versioned/0.1.5/limitations.md)
-- [Changelog](../../releases/v0.1.5/CHANGELOG.md)
+- [Changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.5/CHANGELOG.md)
 - [#120 finalization campaign report](../../roadmap/0.1/0.1.5/issue120/final-report.md)
 
 This is a **source-only Developer Preview** with no crash/power-loss durability

@@ -180,7 +180,7 @@ Durable: `NOT_RUN — disabled by owner until explicit reauthorization`.
 
 ## Release requirements
 
-From the [release policy](../../general/release-policy.md#release-requirements).
+From the [release policy](../../policy/release-policy.md#release-requirements).
 Each item not PASS needs a fix and a rerun, or an owner waiver recorded here
 before the tag. A waiver records a gate that was not met; it does not make it
 a pass.

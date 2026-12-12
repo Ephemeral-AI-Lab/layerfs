@@ -9,7 +9,7 @@ or API dependencies, including tests, and no rusqlite dependency.
 
 Build membership is defined by the [root workspace manifest](../Cargo.toml).
 See the [core guide](AGENTS.md), [engine guide](../engine/AGENTS.md),
-[API guide](../api/AGENTS.md), [cluster-one handbook](../docs/general/cluster_one_handbook.md)
+[API guide](../api/AGENTS.md), [cluster-one handbook](../docs/develop/cluster_one_handbook.md)
 and [current operation contracts](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/303/README.md).
 
 The two workstreams remain unchanged. Store ownership, Project Store Init,

@@ -162,7 +162,7 @@ The sealed bundle lands in `target/bundle/linux-<arch>/`, where the `layerfs` in
 `target/debug/` finds it. A bundle sealed from another commit is refused as
 `Unavailable`: after you pull new source, build and seal again.
 
-[Parallel worktrees](../general/parallel-worktrees.md) explains the registration and
+[Parallel worktrees](../develop/parallel-worktrees.md) explains the registration and
 its state folder (`~/.cache/layerfs-worktrees`).
 
 ## 4. Put LayerFS on your PATH and name yourself
@@ -294,7 +294,7 @@ project, Branches, a Workspace and a Commit.
 - The clone, and the LayerFS root (`~/.layerfs`, or your `LAYERFS_ROOT`).
 - From step 3: the registration's state in `~/.cache/layerfs-worktrees/<id>` and its
   two Docker volumes, `lfs-dev-<id>-target` and `lfs-dev-<id>-cargo`
-  ([cleanup](../general/cleanup.md)).
+  ([cleanup](../develop/cleanup.md)).
 - From the `docker` machine: `layerfs machine stop docker`, then its container
   `layerfs-<home id>-docker`, its volume `layerfs-<home id>-docker-data` and the
   `layerfs-cache/sandbox:<digest>` image.

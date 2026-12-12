@@ -4,8 +4,8 @@
 
 LayerFS 0.1.3 delivers a shared live Workspace core, lower Commit and temporary-storage overhead, faster authenticated reads, and improved recovery. Its completed benchmark checkpoint covers **198 performance cases and 226 routine proofs across 17 families**.
 
-- [Numbered changelog and family index](../../releases/v0.1.3/CHANGELOG.md)
-- [Detailed engineering account](../../releases/v0.1.3/engineering.md)
+- [Numbered changelog and family index](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.3/CHANGELOG.md)
+- [Detailed engineering account](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.3/engineering.md)
 - [Full benchmark tables](../../roadmap/0.1/0.1.3/checkpoint-evidence/report.md)
 - [Versioned manual](../../versioned/0.1.3/README.md)
 - [Release contract and upgrade boundary](release-contract.md)

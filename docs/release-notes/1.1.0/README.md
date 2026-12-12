@@ -12,7 +12,7 @@ On 2026-10-24 the owner chose the version **1.1.0, with a waiver**. 1.1.0
 breaks code written for the 1.0.0 JavaScript SDK. The
 [v1.0.0 release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.0.0)
 promised that "an incompatible change to the JavaScript SDK needs a new major
-version", and the [release policy](../../general/release-policy.md#version-meaning)
+version", and the [release policy](../../policy/release-policy.md#version-meaning)
 says 1.0 and later follow ordinary semantic versioning. Under that promise this
 release would be 2.0.0. The owner waived the promise for this release; the
 [waiver](#owner-waiver-of-the-100-major-version-promise) below records what
@@ -179,7 +179,7 @@ Release checks, run once each on the macOS host (aarch64, Darwin 25.4.0,
 
 ## Release requirements
 
-The [release policy](../../general/release-policy.md#release-requirements)
+The [release policy](../../policy/release-policy.md#release-requirements)
 lists what makes a candidate eligible.
 
 | Requirement | Status | Evidence |

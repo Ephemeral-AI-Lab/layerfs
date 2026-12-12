@@ -139,7 +139,7 @@ forked Branch. macOS has no `timeout`; bound a command with
 
 - One sample per case and arm. The calibration probe is an instrument check, not a
   second sample of the call. A slope from two sizes is two cases, not a resample. See
-  the [measurement workflow §3](../../general/agent-measurement-policy.md#3-running-a-measurement).
+  the [measurement workflow §3](../../policy/agent-measurement-policy.md#3-running-a-measurement).
 - Every test command stops at 120 s. #818 projected Init 10k at +10 ms (≈139 s and
   ≈379 s) as local time + trips × 11.43 ms instead of running it; label such numbers
   as projections.

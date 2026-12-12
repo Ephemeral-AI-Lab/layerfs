@@ -16,7 +16,7 @@ packed payload backing created for that mount; the host retains canonical
 construction, the SQLite Store and publication, and learns the workspace's
 mutable state only through Commit-time transfer. There is no pause or quiesce step
 in the Commit path, and canonical construction runs with one construction worker.
-[The changelog](../../releases/v0.1.6/CHANGELOG.md) lists every change; the
+[The changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.6/CHANGELOG.md) lists every change; the
 [manual](../../versioned/0.1.6/README.md) is the versioned product contract.
 
 ## Compatibility boundary

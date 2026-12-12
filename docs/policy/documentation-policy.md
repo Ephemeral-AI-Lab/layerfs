@@ -24,8 +24,16 @@
   alters a component's boundary, format, algorithm or named limit updates its
   page in the same commit.
 - `docs/install/` is the install guide for the current source, for people and
-  coding agents; the README's install prompt points at it.
-- `docs/general/` contains maintained project practices and concepts.
+  coding agents (the README's install prompt points at it), with Windows
+  (WSL2), backups and other setup notes beside it.
+- `docs/policy/` holds the binding rules: code review, architecture doc
+  updates, the measurement workflow, benchmark rules and report template, and
+  the release and documentation policies.
+- `docs/develop/` is how to work on LayerFS itself: the cluster-one and
+  CAS/CDC handbooks, optimization, test speed, parallel worktrees, cleanup
+  and npm publishing.
+- `docs/concepts.md` and `docs/prior-art.md` explain LayerFS's ideas and
+  how it relates to earlier systems.
 - `docs/lesson/<category>/` contains lessons: one short rule per file, learned
   in merged work or a measured finding (open ones marked open) and indexed by
   category and symptom in

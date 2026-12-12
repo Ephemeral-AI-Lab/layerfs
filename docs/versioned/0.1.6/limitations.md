@@ -32,7 +32,7 @@ important data; it is not a backup service or a hostile-code security boundary.
 - **One construction worker is mandatory**, so construction-heavy cases are slower
   than v0.1.5's four-way small-content path: six material regressions
   (dedup/CDC construction, 1.50–1.65×) are recorded and owner-accepted, with the
-  direct diagnostic in [the changelog](../../../docs/releases/v0.1.6/CHANGELOG.md).
+  direct diagnostic in [the changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.6/CHANGELOG.md).
   `init_namespace` keeps its multi-worker initialization exception.
 - **The host-side FUSE write-spool metric is dead on the sandbox route** and is no
   longer a gate; re-wiring it needs a new cross-boundary counter. The container-side

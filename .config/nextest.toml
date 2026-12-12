@@ -1,6 +1,6 @@
 # nextest profiles. Selection lives in tools/ci_tests.py (`filter fast|nightly`);
 # this file only sets how a selected test runs. Every test is its own process,
-# and tests of different binaries run at once (docs/general/test-speed.md).
+# and tests of different binaries run at once (docs/develop/test-speed.md).
 
 [profile.default]
 # Report all failures; never retry one.

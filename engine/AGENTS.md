@@ -50,8 +50,8 @@ is in the [archived guide history](../docs/research/history/agents-guides/README
   planned. Privileged command cancellation and client provenance are outside
   the owner's scope.
 - **Where to start:** cluster-one work with the
-  [handbook](../docs/general/cluster_one_handbook.md) and the
-  [CAS/CDC/delta guide](../docs/general/cas_cdc_deltaencoding_handbook.md);
+  [handbook](../docs/develop/cluster_one_handbook.md) and the
+  [CAS/CDC/delta guide](../docs/develop/cas_cdc_deltaencoding_handbook.md);
   cluster-two work with the engine topics it touches, the
   [flows](../docs/architecture/flows/README.md) and
   [Where each call runs](../docs/architecture/control/README.md#where-each-call-runs).
@@ -169,12 +169,12 @@ lifecycles (names and paths rechecked 2026-11-16):
 ## Optimization and performance debugging
 
 Before changing a performance-sensitive path or diagnosing a performance
-finding, read the [optimization rules](../docs/general/optimization.md#part-1-rules);
+finding, read the [optimization rules](../docs/develop/optimization.md#part-1-rules);
 its FUSE, SQLite and complexity rules are mandatory. Reject quadratic or worse
 scaling; use SQLite-backed mutable indexes and state, not custom duplicate
 trees or graphs; account for request, SQL, I/O, copy, residency and cleanup
 work. A SQLite claim needs both EXPLAIN and correlated runtime database
-profiling. The [optimization procedure](../docs/general/optimization.md#part-2-procedure)
+profiling. The [optimization procedure](../docs/develop/optimization.md#part-2-procedure)
 is the working procedure. A docs-only change needs no campaign.
 
 ## Product source and external verification
@@ -291,7 +291,7 @@ python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-- **With the [worktree launcher](../docs/general/parallel-worktrees.md)**, run
+- **With the [worktree launcher](../docs/develop/parallel-worktrees.md)**, run
   the same checks per package through `tools/worktree.py cargo` (it refuses
   workspace aggregates): tests on Linux where they need a Linux Store or
   mount, Clippy on macOS when the Linux build image has none.
@@ -322,7 +322,7 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   identities; keep the transport's required-profile refusal. A docs build
   proves no binary profile.
 - **Measurements** also follow the
-  [measurement workflow](../docs/general/agent-measurement-policy.md) and the
+  [measurement workflow](../docs/policy/agent-measurement-policy.md) and the
   [owning harness guide](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/blob/main/fs-bench-pro/AGENTS.md);
   frozen identities, cache states and budgets are evidence contracts, not
   product limits.

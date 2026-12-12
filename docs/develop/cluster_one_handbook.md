@@ -869,7 +869,7 @@ Maintainers must update this guide when public APIs, boundaries, formats, or nam
 bounds change, and advance the source pin explicitly. Link new benchmark evidence
 with its actual identity/status rather than editing historical receipts. Follow
 [root agent rules](../../AGENTS.md), [Core rules](../../core/AGENTS.md), and
-[documentation policy](documentation-policy.md).
+[documentation policy](../policy/documentation-policy.md).
 
 ### Restored Monolithic regression checkpoint, 2026-10-06
 

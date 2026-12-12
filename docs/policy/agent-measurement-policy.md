@@ -123,7 +123,7 @@ exploratory performance-only default below; see
    reproducible across rows, never another sample of the same arm. Diagnostics
    are allowed and MUST be labelled as diagnostics and reported alongside the gate
    sample. The one carve-out is the #118 material-regression rule for ordinary
-   regression screens (`docs/general/benchmark_rules.md`), which is a different
+   regression screens (`docs/policy/benchmark_rules.md`), which is a different
    activity — screening a tree for a slowdown by median of prospectively declared
    pairs — and is not a licence to repeat a treatment arm.
 2. Fresh `--output` path per run; receipts are append-only evidence and are never
@@ -169,7 +169,7 @@ exploratory performance-only default below; see
    command and every non-passing line. The issue151 ledger is historical evidence,
    not the default destination for new cluster-one/two campaigns. Report FAIL, INCOMPLETE and
    unrun work as plainly as PASS. **Before every benchmark invocation, read
-   [`docs/general/benchmark_agent_report.md`](benchmark_agent_report.md); after it, use the
+   [`docs/policy/benchmark_agent_report.md`](benchmark_agent_report.md); after it, use the
    applicable table in the round report and retain every registered case and
    its actual verdict.** A template placeholder never substitutes for a receipt.
 7. **Fit the budgets.** Preparation is fast and reusable — prepared inputs are
