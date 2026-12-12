@@ -71,7 +71,7 @@ PostgreSQL is built into every artifact, so no build flag selects it; only TLS
 is optional (`--features tls`), and a call that needs an `https://` remote is
 refused `Unsupported` without it. Each artifact needs the glibc of the host
 that built it (2.39 on the host used). See
-[artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
+[the 2.0.0 artifact qualification](../../release-notes/2.0.0/artifact-qualification.md).
 
 ## 2. Constructors, settings and entry points
 
@@ -519,7 +519,7 @@ Back up and move Stores with the existing guides, not with this page:
 These existed in #521 and have no 2.0 call. The owner decision of 2026-11-05
 (recorded in the [#31](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/31#issuecomment-6657201351) decision record, §0) is to **follow the project baseline**: they
 are **not restored in 2.0** and are listed as known gaps in the
-[interface report](../../general/interface-report-2.0.0.md#known-gaps). A
+[interface report](../../release-notes/2.0.0/interface-report.md#known-gaps). A
 named consumer would reopen each one.
 
 | Old (#521) | What 2.0 has instead | Evidence |
@@ -548,7 +548,7 @@ function), and the folder scope refusals in
 [the calls](calls.md#folder-scope). The install steps of section 1 were
 run on Linux x64 for the earlier version of this
 page (tree pinned in the
-[interface report](../../general/interface-report-2.0.0.md#pinned-identity))
+[interface report](../../release-notes/2.0.0/interface-report.md#pinned-identity))
 and not rerun.
 
 The Sandbox and Workspace rows above (records layout 4, host mode) were

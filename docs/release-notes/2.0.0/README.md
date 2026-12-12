@@ -174,7 +174,7 @@ Durable: `NOT_RUN — disabled by owner until explicit reauthorization`.
 | Evidence | Source | Covers the candidate? |
 | --- | --- | --- |
 | #533 step-19 terminal pass: the twelve cells 12/12 on all seven machine kinds of that time and two Linux rows, on one Mac, debug builds; R2, Windows and Durable NOT_RUN ([record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/TERMINAL-PASS.md)) | `6837bcfce2`, 2026-11-02 | **No.** It predates PostgreSQL attach, GC, the Normal profile, the #838 restructure, host mode and the FUSE changes, and three of its machine kinds are removed |
-| 2.0.0 interface report ([report](../../general/interface-report-2.0.0.md)) and artifact qualification ([report](../../general/artifact-qualification-2.0.0.md)) | merge of #584 and later, early November | **No.** Dated records; some of their gaps are fixed since |
+| 2.0.0 interface report ([report](interface-report.md)) and artifact qualification ([report](artifact-qualification.md)) | merge of #584 and later, early November | **No.** Dated records; some of their gaps are fixed since |
 | Per-PR checks, recorded in each pull request | each PR's head | Partly: each covers its own change at its own base |
 | GitHub Actions lanes | none | **No.** No lane ran on `layerfs_v2_0_0` (CI ran only for `main`, owner 2026-11-16 and 2026-11-24), and CI is off on every branch since 2026-12-02: a lane runs only when started by hand |
 

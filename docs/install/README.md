@@ -86,7 +86,7 @@ systemd=true
 ```
 
 For Docker, use Docker Engine inside the distribution or Docker Desktop's WSL2
-integration. [Run LayerFS on Windows with WSL2](../general/windows-wsl2.md) has the
+integration. [Run LayerFS on Windows with WSL2](windows-wsl2.md) has the
 kernel checks, what was tested and the WSL2 troubleshooting table.
 
 ## 2. Clone and build

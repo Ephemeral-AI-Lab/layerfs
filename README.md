@@ -196,7 +196,7 @@ In order of commits to this repository.
 | | |
 | --- | --- |
 | 2.0 | [Manual](docs/versioned/2.0.0/README.md) · [Quickstart](docs/versioned/2.0.0/quickstart.md) · [All calls](docs/versioned/2.0.0/calls.md) · [Limitations](docs/versioned/2.0.0/limitations.md) · [Migrating from 1.1.0](docs/versioned/2.0.0/migration.md) · [Node, MCP and the command](api/README.md) |
-| Platforms | [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) · [Windows with WSL2](docs/general/windows-wsl2.md) |
+| Platforms | [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) · [Windows with WSL2](docs/install/windows-wsl2.md) |
 | Docs | [layerfs.ai/docs](https://layerfs.ai/docs/) · [Core ideas](https://layerfs.ai/docs/core-ideas/) · [Core concepts](docs/general/concepts.md) · [Architecture](docs/architecture/README.md) · [Documentation index](docs/README.md) |
 | Background | [Prior art](docs/general/prior-art.md) · [What's new in 2.0](docs/release-notes/2.0.0/README.md) |
 | Benchmarks | [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/) · [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark) |

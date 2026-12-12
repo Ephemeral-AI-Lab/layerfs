@@ -23,7 +23,7 @@ note states `NOT_RUN`.
 | Build | `cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox --bin layerfs --bin layerfs-daemon --bin layerfs-sandbox-helper` (debug) |
 | Non-root host mode | **PASS** — `home init`, `store create`, `project init` (from WSL2 ext4 and from `/mnt/c/...`), `branch fork`, `file write`/`edit`/`read`, `commit diff`, `workspace mount --host` (default, `--writeback`, `--path`), `workspace exec`, `workspace status`, `workspace commit`, `workspace unmount`, `branch publish`, and `machine`/`store`/`project` doctors |
 | Root `namespaces` Sandboxes | **PASS** (kernel test suites in an isolated `unshare --net` namespace with `net.ipv4.ip_forward=1`) — `layerfs-sandbox`: `namespaces` (`72/72`, zero `NOT_RUN` skips), `network_kernel` (`2/2`), `network_pool` (`8/8`), `network_resolver` (`7/7`), `kernel_application` (`1/1`), `kernel_commit` (`1/1`), `kernel_mount_routes` (`2/2`) |
-| `docker` machine in WSL2 | **NOT_RUN** — Docker Desktop WSL2 integration was stopped and no sealed Linux bundle was built |
+| `docker` machine in WSL2 | **NOT_RUN** for this guide — Docker Desktop WSL2 integration was stopped and no sealed Linux bundle was built. The 2.0 benchmarks ran on the built-in `docker` machine in x86_64 WSL2 at `main @ c85cef5569` ([layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/), [layerfs-benchmark @ adfa4f402](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/tree/adfa4f402/)) |
 | `@layerfs/node` inside WSL2 | **NOT_RUN** — Node was not installed inside the WSL2 distro |
 | Native Windows host build | **NOT BUILT** — `control/` and `engine/` require Unix (`std::os::unix`) and have no Windows mount driver yet |
 

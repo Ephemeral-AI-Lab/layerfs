@@ -1,4 +1,4 @@
-# Publishing the `layerfs` Node package to npm
+# Publishing the LayerFS packages to npm
 
 > **Status:** Current general guide. Nothing here was published while it was
 > written; publishing, logging in and rollback are the owner's steps.
@@ -234,10 +234,59 @@ before relying on the window.
 - TLS: not in the default build; an `https://` remote is refused
   `Unsupported`. It needs `--features tls` at build time. PostgreSQL Stores
   are always built in.
-- The `layerfs` command: a separate artifact, not in this tarball.
+- The `layerfs` command: a separate package, [below](#the-layerfscli-package).
 - An MCP server: not built.
 - VM machine kinds: the package does not ship the sealed Linux bundle or a
   daemon; those are expected in the host's cache.
 - Linux `native` Sandboxes: namespaces need root; the package installs no
   service.
 - A provenance statement: impossible from a local publish, as above.
+
+## The `@layerfs/cli` package
+
+The `layerfs` command is a separate package, `api/cli` (`name: "@layerfs/cli"`), with the
+same platform limit (**linux / x64 / glibc >= 2.39**), prerelease version and `rc` tag as
+`@layerfs/node`. Its native binary is the release build of `layerfs`.
+
+### What its tarball contains
+
+
+Four files, and nothing else:
+
+```text
+LICENSE
+README.md
+bin/layerfs
+package.json
+```
+
+`bin/layerfs` is a release build for linux/x64, linked only against standard system libraries.
+The package is MIT licensed, requires Node 22 or later, and provides the `layerfs` executable.
+
+### Build the binary and pack
+
+In the release tree, in WSL:
+
+```bash
+node api/scripts/cli-dist.mjs /root/lfs-clidist/out
+cp target/release/layerfs api/cli/bin/layerfs
+chmod 755 api/cli/bin/layerfs
+cp LICENSE api/cli/LICENSE
+(cd api/cli && npm pack --pack-destination /root/lfs-clidist/out)
+```
+
+`prepack` refuses to pack when `bin/layerfs` is missing. The file produced is
+`layerfs-cli-2.0.0-rc.1.tgz`.
+
+### Dry run and publish
+
+```bash
+cd api/cli
+npm publish --dry-run --tag rc --access public
+```
+
+When ready to publish:
+
+```bash
+npm publish --tag rc --access public
+```

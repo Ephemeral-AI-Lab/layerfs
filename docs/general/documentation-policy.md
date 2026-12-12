@@ -34,7 +34,7 @@
 - `skills/develop-in-layerfs/` is the skill for developing projects inside
   LayerFS, LayerFS itself included: setup, import and export, the per-task
   loop, diagnosis, cleanup and worked examples. Informative, not a product
-  contract; `docs/recursive_development/` points at it.
+  contract.
 - `skills/contribute-to-layerfs/` is the skill for filing issues and pull
   requests from work done inside LayerFS: the log tag, the evidence block
   its `scripts/evidence.py` writes from the call log, and checking it.

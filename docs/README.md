@@ -79,18 +79,15 @@
 - [Cluster-two performance acceptance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/PERFORMANCE-ACCEPTANCE-S7-S12-20261007.md): existing numerical gates, required work/resource bounds, prospective registration and retained failures
 - [Historical S7–S9 continuation prompt](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/HANDOFF-S7-S9.md): retained source and stopping-boundary context; use the complete plan for current remaining-work ordering
 - [Core concepts](general/concepts.md)
-- [Run LayerFS on Windows with WSL2](general/windows-wsl2.md): verified WSL2 prerequisites, build, non-root host-mode FUSE, root `namespaces` Sandbox checks, limits and troubleshooting
+- [Run LayerFS on Windows with WSL2](install/windows-wsl2.md): verified WSL2 prerequisites, build, non-root host-mode FUSE, root `namespaces` Sandbox checks, limits and troubleshooting
 - [Back up a Store to MinIO or Cloudflare R2](general/backups-minio-r2.md): tested setup, commands, limits, permissions, troubleshooting and cleanup
 - [Sandbox cache design](general/sandbox-cache-design.md): cluster-two ownership, branch sharing, source structure and remaining qualification
 - [Workspace filesystem view](general/workspace-filesystem-view.md): global Store base, daemon overlay, lazy FUSE read path and ASCII diagrams
 - [SQLite in macOS NFS Workspaces](general/sqlite-on-network-filesystems.md): imported WAL databases, local conversion and cache placement
-- [Workspace queue scheduling](general/workspace-queue-scheduling.md): archived; the shared-database queue and credits removed by #321
-- [Optimization guide](general/optimization-guide.md): binding performance-engineering rules
-- [Optimization handbook](general/optimization-handbook.md): diagnostic groups, existing counters, scaling checks, procedure and the current candidate list
+- [Optimization](general/optimization.md): the binding performance-engineering rules, the working procedure (diagnostic groups, counters, scaling checks, candidate list) and the per-iteration checklist
 - [Benchmark rules](general/benchmark_rules.md)
-- [Benchmark instruction: the optimization iteration and its metrics](general/benchmark_instruction.md)
 - [Release policy](general/release-policy.md)
-- [Publishing the `layerfs` Node package to npm](general/npm-release.md): release build, tarball checks, the first prerelease, verification and rollback
+- [Publishing the LayerFS packages to npm](general/npm-release.md): `@layerfs/node` and `@layerfs/cli`: release build, tarball checks, the first prerelease, verification and rollback
 - [Documentation policy](general/documentation-policy.md)
 - [Code review and triage policy](policy/code-review.md): PR tiers P0–P3, gate risks, evidence, issue priority and labels
 - [Development workspace cleanup](general/cleanup.md): ownership checks, verified recovery, evidence retention, and disk-space reporting

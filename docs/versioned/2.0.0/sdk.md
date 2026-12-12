@@ -134,7 +134,7 @@ lfs = layerfs.client(root="/data/lfs", scope={"project": "shop/web", "folder": "
   for the wheel to install. A macOS arm64 wheel and a Linux x64 glibc wheel
   were built and installed on this branch; the Linux arm64 wheel (O20) is
   `NOT_RUN`. The installed artifacts were qualified in
-  [artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
+  [the 2.0.0 artifact qualification](../../release-notes/2.0.0/artifact-qualification.md).
 
 ```python
 import asyncio

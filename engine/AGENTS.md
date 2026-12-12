@@ -169,12 +169,12 @@ lifecycles (names and paths rechecked 2026-11-16):
 ## Optimization and performance debugging
 
 Before changing a performance-sensitive path or diagnosing a performance
-finding, read the [optimization guide](../docs/general/optimization-guide.md);
+finding, read the [optimization rules](../docs/general/optimization.md#part-1-rules);
 its FUSE, SQLite and complexity rules are mandatory. Reject quadratic or worse
 scaling; use SQLite-backed mutable indexes and state, not custom duplicate
 trees or graphs; account for request, SQL, I/O, copy, residency and cleanup
 work. A SQLite claim needs both EXPLAIN and correlated runtime database
-profiling. The [optimization handbook](../docs/general/optimization-handbook.md)
+profiling. The [optimization procedure](../docs/general/optimization.md#part-2-procedure)
 is the working procedure. A docs-only change needs no campaign.
 
 ## Product source and external verification
