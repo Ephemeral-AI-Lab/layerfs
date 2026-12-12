@@ -68,7 +68,7 @@ Step 3 needs Docker Engine and Python 3.11 or newer (`python3 --version`).
 
 ### Windows (WSL2)
 
-LayerFS runs inside WSL2 as a Linux host; there is no native Windows build. In an
+LayerFS runs inside WSL2 as a Linux host; there is no native Windows build. The npm package manifest requires Linux on x64 with glibc, so a standard x64 Ubuntu distribution works; arm64 or musl distributions still need `npm install --force`. In an
 elevated PowerShell:
 
 ```powershell
