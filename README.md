@@ -251,7 +251,7 @@ checkouts on one machine, Btrfs snapshots or Git worktrees may be all you need.
 
 | | |
 | --- | --- |
-| 2.0 | [Manual](docs/versioned/2.0.0/README.md) · [Quickstart](docs/versioned/2.0.0/quickstart.md) · [All calls](docs/versioned/2.0.0/calls.md) · [Limitations](docs/versioned/2.0.0/limitations.md) · [Migrating from 1.1.0](docs/versioned/2.0.0/migration.md) · [Node, Python and the command](api/README.md) |
+| 2.0 | [Manual](docs/versioned/2.0.0/README.md) · [Quickstart](docs/versioned/2.0.0/quickstart.md) · [All calls](docs/versioned/2.0.0/calls.md) · [Limitations](docs/versioned/2.0.0/limitations.md) · [Migrating from 1.1.0](docs/versioned/2.0.0/migration.md) · [Node, MCP and the command](api/README.md) |
 | Docs | [LayerFS × DSH guide](https://github.com/Ephemeral-AI-Lab/dsh-layerfs#readme) · [layerfs.ai/docs](https://layerfs.ai/docs/) · [Core ideas](https://layerfs.ai/docs/core-ideas/) · [Architecture](docs/architecture/README.md) |
 | Concepts | [Core concepts](docs/general/concepts.md) · [Documentation index](docs/README.md) |
 | Benchmarks | [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/) |
