@@ -208,11 +208,12 @@ pub(crate) const MACHINE_NODE: Form = Form::of(
     ("sandboxes", Part::Rows(&SANDBOX_NODE)),
     ("store_reaches", Part::Rows(&STORE_REACH_NODE)),
 ]);
-/// A bucket.
+/// A bucket; its long form adds the URL it was connected with and its key's
+/// id, never the secret.
 pub(crate) const BUCKET_NODE: Form = Form::of(
     &["bucket", "id", "provider"],
     &[],
-    &["bucket", "id", "provider"],
+    &["bucket", "id", "provider", "url", "access_key"],
 );
 /// The home: its lists alone.
 const TREE: Form = Form::of(

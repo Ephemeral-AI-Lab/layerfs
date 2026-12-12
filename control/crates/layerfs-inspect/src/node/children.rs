@@ -26,6 +26,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_sandbox::status::inventory;
 use layerfs_store::admin::record::store::{StoreKind, StoreRecord, StoreRef};
+use layerfs_store::backup::bucket::record::BucketRecord;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -60,8 +61,8 @@ struct Records {
     stores: Vec<std::result::Result<StoreRecord, String>>,
     sandboxes: Vec<SandboxRecord>,
     unread_sandboxes: Vec<String>,
-    /// Each bucket and its provider (null for a record that cannot be read).
-    buckets: Vec<(String, Option<String>)>,
+    /// Each bucket and its record (none for a record that cannot be read).
+    buckets: Vec<(String, Option<BucketRecord>)>,
 }
 
 /// Reads the home's records once and each Sandbox's Workspace list once,
@@ -209,13 +210,13 @@ impl Records {
         }
         let mut buckets = Vec::new();
         for bucket in paths::names(&home.join("backup")).map_err(failed)? {
-            let provider =
-                match layerfs_home::disk::read_record(&paths::bucket_record(home, &bucket)) {
-                    Ok(None) => continue,
-                    Ok(Some(record)) => record.get_text("provider").map(str::to_owned),
-                    Err(_) => None,
-                };
-            buckets.push((bucket, provider));
+            let record = match layerfs_home::disk::read_record(&paths::bucket_record(home, &bucket))
+            {
+                Ok(None) => continue,
+                Ok(Some(record)) => Some(BucketRecord::from_record(&bucket, record)),
+                Err(_) => None,
+            };
+            buckets.push((bucket, record));
         }
         sandboxes.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(Records {
@@ -311,7 +312,7 @@ impl<'a> Reader<'a> {
             }
             Kind::Bucket => (records.buckets.iter())
                 .find(|(name, _)| *name == id.name)
-                .map(|(name, provider)| self.bucket(name, provider)),
+                .map(|(name, record)| self.bucket(name, record)),
         };
         found.ok_or_else(|| not_found(id))
     }
@@ -353,7 +354,7 @@ impl<'a> Reader<'a> {
                     .nodes
                     .extend(records.stores.iter().map(|s| self.store(records, s)));
                 children.nodes.extend(
-                    (records.buckets.iter()).map(|(name, provider)| self.bucket(name, provider)),
+                    (records.buckets.iter()).map(|(name, record)| self.bucket(name, record)),
                 );
             }
             Kind::Machine => {
@@ -630,9 +631,24 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn bucket(&self, name: &str, provider: &Option<String>) -> Node {
+    /// A bucket: its provider, the URL it was connected with and its key's
+    /// id (never the secret), as `backup connect` answers them; each null
+    /// where the record cannot be read or does not name it (#1171).
+    fn bucket(&self, name: &str, record: &Option<BucketRecord>) -> Node {
+        let field = |key: &str| {
+            (record.as_ref())
+                .and_then(|record| record.to_record().get_text(key))
+                .map(str::to_owned)
+        };
+        let url = (record.as_ref())
+            .filter(|record| record.to_record().get_text("bucket").is_some())
+            .map(BucketRecord::url);
         Node {
-            fields: owned(vec![("provider", SdkValue::opt_text(provider.clone()))]),
+            fields: owned(vec![
+                ("provider", SdkValue::opt_text(field("provider"))),
+                ("url", SdkValue::opt_text(url)),
+                ("access_key", SdkValue::opt_text(field("access_key"))),
+            ]),
             ..Node::new(Id::new(Kind::Bucket, name))
         }
     }

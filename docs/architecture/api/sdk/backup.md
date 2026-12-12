@@ -37,7 +37,9 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
 A bucket is an r2 or S3-endpoint bucket and prefix, recorded by name in
 `backup/<name>/record.json`; each Store keeps one link per bucket in its
 record (its file, heads, last transfer and last attempt, as
-[`store get`](store.md#storeget) shows them). An object is
+[`store get`](store.md#storeget) shows them). The connected buckets, each
+with its provider, URL and key id (never the secret), are read with
+[`home get --with tree --detail`](home.md#homeget). An object is
 `<prefix>/<file>/store.sqlite` (whole, or a manifest) plus its pieces.
 LayerFS never deletes a bucket object. A folder scope refuses every
 `backup` call.

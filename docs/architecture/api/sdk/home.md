@@ -176,7 +176,12 @@ it dials nothing, and is null unless the home is ready.
 | machine | `machine, platform, cpus, memory_bytes, state, op, reason, fix, stores, sandboxes` | `machine`, `platform`; its state and companion unless ready; `cpus`, `memory_bytes`, `stores` and `sandboxes` when set |
 | Store | `store, engine, projects, machines, state, op, blocked_by, reason, fix` | `store`, `engine`; `projects` and `machines` (the attached machines' names) unless empty; its state unless ready |
 | Sandbox | `sandbox, project, image, workspaces, workspaces_not_listed, state, op, blocked_by, reason, fix` | `sandbox`, `project`; `image`, `workspaces` (`[{ workspace, branch }]`) unless empty; `workspaces_not_listed` when true; its state unless ready |
-| bucket | `bucket, provider` | `bucket`, `provider` |
+| bucket | `bucket, provider, url, access_key` | `bucket`, `provider` |
+
+A bucket's `url` is the URL `backup connect` was given (`r2://<account>/<bucket>/<prefix>`,
+with `?jurisdiction=`, or `http(s)://<host>/<bucket>/<prefix>`) and its
+`access_key` is the key's id, both from its record and null where the record
+cannot be read or names none; the key's secret is never answered.
 
 A sqlite Store is under its machine; a PostgreSQL Store lives on no machine
 and is in the top-level `stores`, with `machines` naming the machines
