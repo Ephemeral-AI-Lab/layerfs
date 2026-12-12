@@ -124,13 +124,15 @@ layerfs branch fork --caller <caller> <project> sync-<date> main
 mkdir -p <dir>
 layerfs workspace mount --caller <caller> <project> sync-<date> --host --path <dir> --name sync-<date> || exit
 git -C <dir> pull --ff-only origin main
-layerfs workspace commit --caller <caller> host:sync-<date> -m 'sync from upstream' || exit
+layerfs workspace commit --caller <caller> host:sync-<date> -m "sync from upstream $(git -C <dir> rev-parse HEAD)" || exit
 layerfs workspace unmount --caller <caller> host:sync-<date> --discard
 layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H" || exit
 layerfs branch remove --caller <caller> <project> sync-<date>
 ```
 
 - `--ff-only`: a plain pull can make a merge commit by itself.
+- The message names the upstream commit: the [build check](update.md#the-target-commit)
+  reads it to learn which git commit `main` holds.
 - If the pull changed nothing, the commit answers `unchanged`; skip the
   publish.
 - If both sides gained work, the pull refuses: treat the merge of
