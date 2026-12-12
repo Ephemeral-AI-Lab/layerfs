@@ -102,7 +102,7 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `sandbox create <name> --machine M [--image I] [--workspaces K]` | `K`: Workspaces per daemon (one daemon per Store), default 16 |
 | `sandbox list [--project P]`; `sandbox get <sandbox> [--with stats]` | Sandboxes, their Workspaces, running commands, overlay sizes |
 | `workspace mount <project> <branch> --sandbox S --name N [--writeback]` | answers `workspace` (the `<ws>` handle) and `path` |
-| `workspace mount <project> <branch> --host --path <empty folder> --name N` | a host mount, `host:<name>`; for git and pull requests |
+| `workspace mount <project> <branch> --host --path <empty folder> --name N [--allow-other]` | a host mount, `host:<name>`; for git and pull requests; `--allow-other` lets Windows programs open it on WSL2 (needs `user_allow_other` in `/etc/fuse.conf`) |
 | `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin] [--stream]` | one `bash -c` in the Workspace's root; `--stream` writes output as it comes |
 | `workspace cancel <ws> [--exec E]` | ends every running command of the Workspace, or one |
 | `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained |

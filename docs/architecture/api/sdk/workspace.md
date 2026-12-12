@@ -141,8 +141,8 @@ $ layerfs workspace list
 Mount a project's Branch in a Sandbox, or on this host.
 
 ```text
-CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P]) [--name N] [--writeback] [--force]
-Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback, force })
+CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P] [--allow-other]) [--name N] [--writeback] [--force]
+Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback, allow_other, force })
 ```
 
 | Argument | Kind | Rule |
@@ -154,6 +154,7 @@ Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, na
 | `path` option | text | with `host` only: an existing empty directory the caller owns, where it mounts; the call log keeps only its length |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
+| `allow_other` option | bool | with `host` on Linux only: mount with FUSE `allow_other`, so other identities (WSL's `\\wsl.localhost` server among them) enter it under the files' permissions; default off (below) |
 | `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or, with `host`, runs another build and serves Workspaces (below); default off |
 
 | Answer | Keys |
@@ -225,6 +226,33 @@ Workspaces once it is
 `forget_gone`), and the next host mount from its Store closes it the same
 way and starts another.
 
+**`--allow-other`** (#1207; opt-in, default off, host mode on Linux only).
+A default host mount admits only processes of the caller's own uid (the
+FUSE rule for a mount without `allow_other`), so nothing else enters it,
+root included. On WSL2 that shuts out every Windows program: they reach WSL
+files through `\\wsl.localhost\<distribution>\…`, served by WSL's plan9
+server, which runs as root and only switches its filesystem uid to the
+distribution's default user per request. `--allow-other` adds `allow_other`
+to the `fusermount3` options (`default_permissions` stays), so any process
+enters and the kernel checks each access against the files' owner, group
+and mode with the caller's filesystem identity: the plan9 server, acting as
+the default user, then reads and writes as that user would, and other
+local users get only what the files' mode bits give them. Keep the mount
+in a folder only you can open (mode 0700 on a parent) when other users
+share the machine. `fusermount3` grants `allow_other` to an ordinary user
+only when `/etc/fuse.conf` holds the line `user_allow_other`: the daemon
+reads it before any kernel effect and otherwise refuses the attach
+`Unsupported` (detail `phase: attach:allow-other`, the bind released as for
+writeback), naming the line to add; LayerFS never edits that file.
+`machine doctor` notes the missing line on WSL (`machine.allow_other`, a
+notice). It is refused `InvalidInput` without `--host` and `Unsupported`
+on macOS, each before any effect; a daemon that does not serve the
+`fuse-user` route refuses it `Unsupported` too. The worker frame carries
+`allow_other` only when true, and the daemon client then sends
+`Request::AttachWith { allow_other: true }` (record kind 24, or 25 with a
+target); a default mount sends exactly what it sent before. Nothing records
+it: the mount's options (`/proc/self/mountinfo`) show it.
+
 **This CLI's build** (one-root §3.4). A daemon's Hello names its build:
 its commit stamp (`<40hex>:clean`, `:dirty`, or `unknown`, for words only)
 and the sha256 of the executable it runs, read once at its start. A host
@@ -291,10 +319,10 @@ Workspace.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
-| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
+| `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` or `--allow-other` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
 | `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
-| `Unsupported` | `--host` on Windows or as root, and `--host --writeback` on macOS (NFS), each before any effect; `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
+| `Unsupported` | `--host` on Windows or as root, and `--host --writeback` or `--allow-other` on macOS (NFS), each before any effect; `--allow-other` when `/etc/fuse.conf` lacks `user_allow_other` (the daemon's refusal at `attach:allow-other`, before any kernel effect: add the line, then mount again); `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
 | `Busy` | the Store's daemon in that Sandbox is busy ([daemon liveness](../../control/sandboxes/README.md): no answer in time, or its connection closed before a Hello answered); nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `no_answer`, `detail.unanswered`) | next `workspaces` names the Workspaces it serves; `fix`: the same mount again; the message names `--force`, which ends it and closes them |

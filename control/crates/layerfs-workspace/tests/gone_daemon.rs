@@ -169,6 +169,7 @@ fn a_killed_daemon_s_workspace_name_mounts_again() {
             branch: Some("b1".to_owned()),
             name: Some("w".to_owned()),
             writeback: false,
+            allow_other: false,
             workspaces: None,
             target: None,
             force: false,

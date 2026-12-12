@@ -5,6 +5,9 @@
 //!   provider, 5 s; an error stops the probe, a stopped machine's notice
 //!   is outranked by any later error or warning;
 //! - `machine.daemon` on the host machine ([`install::host_daemon`]);
+//! - `machine.allow_other` on the host machine of WSL2 ([`share`]): a
+//!   notice that Windows programs cannot open its host mounts until
+//!   `/etc/fuse.conf` allows `--allow-other` (#1207);
 //! - `machine.bundle` on a worker machine ([`install::bundle`]);
 //! - `machine.disk` on a running worker machine ([`disk`]): free space on
 //!   its data disk, from its provider or, when the provider does not say,
@@ -19,5 +22,6 @@ pub mod install;
 #[cfg(feature = "machine")]
 pub mod provider;
 mod run;
+pub mod share;
 
 pub use run::{probe, DISK};

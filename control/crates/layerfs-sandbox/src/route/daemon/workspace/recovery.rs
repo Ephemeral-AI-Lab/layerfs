@@ -74,19 +74,22 @@ impl WorkspaceApi<'_> {
     ) -> Result<ReadyMount, Box<OperationFailure>> {
         self.attach_at(token, Some(name.to_owned()))
     }
-    /// The one attach request. Without writeback it is the request a channel
-    /// that never asked for it sends.
+    /// The one attach request. Without writeback, a target or
+    /// `allow_other` it is the request a channel that never asked for them
+    /// sends.
     fn attach_at(
         &mut self,
         token: WorkspaceToken,
         name: Option<String>,
     ) -> Result<ReadyMount, Box<OperationFailure>> {
-        let request = match (self.writeback || self.target.is_some(), name) {
+        let with = self.writeback || self.target.is_some() || self.allow_other;
+        let request = match (with, name) {
             (true, name) => Request::AttachWith {
                 token,
                 writeback: self.writeback,
                 name,
                 target: self.target.clone(),
+                allow_other: self.allow_other,
             },
             (false, Some(name)) => Request::AttachNamed { token, name },
             (false, None) => Request::Attach(token),

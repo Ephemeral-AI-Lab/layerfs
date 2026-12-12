@@ -91,7 +91,7 @@ Front-end problems: none.
 | `sandbox.tree` | sandbox | full | yes | yes | admin |
 | `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, project, by, limit, cursor | yes | yes | yes |
-| `workspace.mount` | project, branch | sandbox, host, path, name, writeback, force | yes | yes | admin |
+| `workspace.mount` | project, branch | sandbox, host, path, name, writeback, allow_other, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes |

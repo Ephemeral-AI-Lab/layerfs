@@ -54,6 +54,10 @@ pub struct SessionConfig {
     /// A kernel that does not offer it fails the handshake with
     /// [`crate::mount::WRITEBACK_ABSENT`]; there is no fallback.
     pub writeback: bool,
+    /// [`crate::mount::Mounting::User`] only: mount with `allow_other`, so
+    /// identities other than the owner's enter under kernel permission
+    /// checks (#1207). A direct mount always has it; this is ignored there.
+    pub allow_other: bool,
 }
 
 /// One mounted connection. Dropping it performs no detach, abort, join or

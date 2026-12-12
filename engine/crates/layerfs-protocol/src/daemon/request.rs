@@ -159,9 +159,18 @@ impl Call {
                 writeback,
                 name,
                 target,
+                allow_other,
             } => {
-                // Without a target the record keeps its original form (22).
-                out.byte(if target.is_some() { 23 } else { 22 })?;
+                // Without a target the record keeps its original form (22);
+                // `allow_other` is its own pair of kinds (24, 25), so a
+                // mount without it is the record it always was (#1207).
+                let kind = match (*allow_other, target.is_some()) {
+                    (false, false) => 22,
+                    (false, true) => 23,
+                    (true, false) => 24,
+                    (true, true) => 25,
+                };
+                out.byte(kind)?;
                 put_token(&mut out, *token)?;
                 out.byte(u8::from(*writeback))?;
                 out.byte(u8::from(name.is_some()))?;
@@ -277,7 +286,7 @@ impl Call {
                 token: token(&mut input)?,
                 name: checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned(),
             },
-            kind @ (22 | 23) => Request::AttachWith {
+            kind @ (22..=25) => Request::AttachWith {
                 token: token(&mut input)?,
                 writeback: boolean(&mut input)?,
                 name: match boolean(&mut input)? {
@@ -285,12 +294,13 @@ impl Call {
                     false => None,
                 },
                 target: match kind {
-                    23 => Some(
+                    23 | 25 => Some(
                         checked_mount_target(&input.text(crate::daemon::MOUNT_DIRECTORY_LIMIT)?)?
                             .to_owned(),
                     ),
                     _ => None,
                 },
+                allow_other: kind >= 24,
             },
             19 => Request::Drain(token(&mut input)?),
             10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
@@ -610,6 +620,13 @@ pub enum Request {
         /// kernel effect. `None` keeps the mount home, and the record its
         /// original form.
         target: Option<String>,
+        /// Mount with `allow_other` on the `fuse-user` route (host mode on
+        /// Linux), so identities other than the owner's enter under kernel
+        /// permission checks (#1207). The daemon refuses it `Unsupported`
+        /// on any other route, or when `/etc/fuse.conf` does not allow it,
+        /// before any mount and with no fallback. Its own record kinds
+        /// (24, 25) keep a mount without it byte for byte as before.
+        allow_other: bool,
     },
     /// Write out every page a writeback Workspace's kernel holds dirty for a
     /// file open for writing, answered when they reached the overlay. A

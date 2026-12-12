@@ -57,6 +57,7 @@ pub fn call(
             branch,
             name,
             writeback,
+            allow_other,
             workspaces,
             target: at,
             force,
@@ -65,7 +66,7 @@ pub fn call(
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, force, workspaces, at.as_deref()),
+            ((writeback, allow_other), force, workspaces, at.as_deref()),
             caller.as_deref(),
         ),
         Call::Commit {

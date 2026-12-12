@@ -77,8 +77,9 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// The daemon finds the Branch by its project's name on its own Store
 /// reader (#64): this process reads no Store, and a missing project or
 /// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
-/// asks the daemon for the kernel's writeback cache; its `Unsupported`
-/// refusal is the call's answer. `force` lets the placement end a daemon
+/// asks the daemon for the kernel's writeback cache, and `allow_other`
+/// (#1207) for a host mount other identities enter; its `Unsupported`
+/// refusal of either is the call's answer. `force` lets the placement end a daemon
 /// that gave no answer in time (one-root §3.4a) or a host daemon of
 /// another build that serves Workspaces, closing them (§3.4). A refusal
 /// after the placement says a
@@ -90,7 +91,12 @@ pub fn mount(
     host: &Host,
     branch: Option<&str>,
     name: Option<&str>,
-    (writeback, force, workspaces, target): (bool, bool, Option<u32>, Option<&str>),
+    ((writeback, allow_other), force, workspaces, target): (
+        (bool, bool),
+        bool,
+        Option<u32>,
+        Option<&str>,
+    ),
     caller: Option<&str>,
 ) -> Outcome {
     let branch = required(branch, "branch")?;
@@ -195,6 +201,7 @@ pub fn mount(
         workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
+            .with_allow_other(allow_other)
             .at_target(target.map(str::to_owned))
             .mount_named(
                 id,
@@ -205,8 +212,8 @@ pub fn mount(
     let mounted = mounted.map_err(|failure| match (&failure.bound, &failure.failure.cause) {
         // the daemon's lookup refusal, nothing bound: the call's answer
         (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => placed(refusal.clone()),
-        // its refusal of a writeback attach (`Unsupported`), after which it
-        // released the bind unless that Workspace has changes
+        // its refusal of a writeback or allow_other attach (`Unsupported`),
+        // after which it released the bind unless that Workspace has changes
         (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
             placed(still_bound(refusal.clone(), sandbox, bound))
         }

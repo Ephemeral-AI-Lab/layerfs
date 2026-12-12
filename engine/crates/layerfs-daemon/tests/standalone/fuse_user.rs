@@ -1,6 +1,7 @@
 //! The `fuse-user` route (host mode on Linux): the real daemon binary runs
 //! as an ordinary user, mounts through the setuid `fusermount3` helper
-//! without `allow_other`, serves commands of its own identity and detaches
+//! without `allow_other` (with it only when asked and `/etc/fuse.conf`
+//! allows it, #1207), serves commands of its own identity and detaches
 //! with `fusermount3 -u`.
 //!
 //! Needs `/dev/fuse` and `fusermount3` on `PATH` (package `fuse3`). Run as
@@ -22,6 +23,7 @@ use layerfs_protocol::{
     },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
+    sdk::SdkValue,
     DaemonStore, KernelRoute,
 };
 use nix::unistd::{chown, Gid, Uid};
@@ -264,6 +266,7 @@ impl Control {
             writeback,
             name: name.map(str::to_owned),
             target: target.map(|path| path.display().to_string()),
+            allow_other: false,
         })
     }
     fn ready(
@@ -433,6 +436,61 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
         control.unmount(token);
     }
     assert!(row(&point).is_none());
+    deadline_ok(started);
+}
+
+/// `allow_other` (#1207) only when asked, and only when `/etc/fuse.conf`
+/// allows it. With `user_allow_other` the mount carries it, is served and
+/// committed as usual, and (as root, the daemon being `nobody`) another
+/// identity enters under permission checks. Without it the Attach is
+/// refused `Unsupported` before any mount, its bind released. Which of the
+/// two runs is this host's setting; both leave the target empty.
+#[test]
+fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
+    let started = Instant::now();
+    let (directory, setup) = prepared("share", user());
+    let target = directory.join("places/shared");
+    owned(&target, 0o755);
+    let daemon = start(directory, &setup, true);
+    let mut control = Control::new(&daemon);
+    let token = control.bind(5);
+    let allowed = layerfs_os::share::allows_other_here().unwrap();
+    let point = fs::canonicalize(&target).unwrap();
+    let shared = control.call(Request::AttachWith {
+        token,
+        writeback: false,
+        name: Some("shared".into()),
+        target: Some(point.display().to_string()),
+        allow_other: true,
+    });
+    match shared {
+        Reply::Ready(ready) if allowed => {
+            assert_eq!(Path::new(&ready.directory), point);
+            let (_, _, options) = row(&point).expect("mounted at the target");
+            assert!(options.contains("allow_other"), "{options}");
+            written(&point, "shared.txt", "seen by others");
+            if Uid::effective().is_root() {
+                // root is not the mount owner (`nobody` is): it enters now
+                let text = fs::read_to_string(point.join("shared.txt")).unwrap();
+                assert_eq!(text, "seen by others");
+            }
+            control.commit(token);
+            control.unmount(token);
+            assert!(row(&point).is_none(), "detached");
+        }
+        Reply::SdkRefused(refusal) if !allowed => {
+            assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+            assert_eq!(
+                refusal.detail.get("phase"),
+                Some(&SdkValue::text("attach:allow-other"))
+            );
+            assert!(refusal.message.contains("user_allow_other"), "{refusal:?}");
+            assert_eq!(refusal.detail.get("released"), Some(&SdkValue::Bool(true)));
+            assert!(row(&point).is_none(), "nothing mounted");
+        }
+        other => panic!("user_allow_other {allowed}: {other:?}"),
+    }
+    assert_eq!(fs::read_dir(&point).unwrap().count(), 0);
     deadline_ok(started);
 }
 

@@ -433,6 +433,7 @@ fn workspace_family() {
             ("path", Kind::Text),
             ("name", Kind::Name),
             ("writeback", Kind::Bool),
+            ("allow_other", Kind::Bool),
             ("force", Kind::Bool)
         ]
     );
