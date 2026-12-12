@@ -285,7 +285,14 @@ impl ApfsCache {
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
-        layerfs_os::process::ensure_apfs_cache_dirs(&self.cache_root)
+        fs::create_dir_all(&self.cache_root)?;
+        fs::create_dir_all(self.roots_dir())?;
+        fs::create_dir_all(self.locks_dir())?;
+        let marker = self.cache_root.join(".metadata_never_index");
+        if !marker.exists() {
+            let _ = File::create(&marker);
+        }
+        Ok(())
     }
 
     /// Ensures a formatted 4 KiB Case-Sensitive APFS sparse raw template of
@@ -304,15 +311,54 @@ impl ApfsCache {
         lock_name: &str,
         virtual_bytes: u64,
     ) -> Result<PathBuf, String> {
-        layerfs_os::process::ensure_apfs_template(
-            &self.cache_root,
-            &self.work_root,
-            file_name,
-            lock_name,
-            virtual_bytes,
-            None,
-            self.helper_wait,
-        )
+        self.ensure_dirs()
+            .map_err(|e| format!("apfs cache dirs: {e}"))?;
+        let template = self.cache_root.join(file_name);
+        if template.is_file() {
+            return Ok(template);
+        }
+        let _lock = lock_file(&self.locks_dir().join(lock_name))
+            .map_err(|e| format!("lock template: {e}"))?;
+        if template.is_file() {
+            return Ok(template);
+        }
+        // The unformatted image is attached while `newfs_apfs` runs, so it
+        // lives in this daemon's own work directory, not beside the template:
+        // a daemon that ends in the middle leaves an attached device only
+        // where its Sandbox's cleanup (or the next daemon's `reclaim_work`)
+        // ejects it. The formatted template is renamed into the cache.
+        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_img = self
+            .work_root
+            .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
+        let _ = fs::remove_file(&tmp_img);
+
+        let build = (|| -> Result<(), String> {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_img)
+                .map_err(|e| format!("create template raw: {e}"))?;
+            file.set_len(virtual_bytes)
+                .map_err(|e| format!("size template raw: {e}"))?;
+            drop(file);
+            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
+                .map_err(|e| format!("di2 attach template raw: {e}"))?;
+            let fmt_res = run_checked(NEWFS_APFS, &["-e", "-v", "LayerFS", &dev], self.helper_wait);
+            let ej_res = self.eject_device(&dev, false);
+            fmt_res?;
+            ej_res?;
+            fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
+            Ok(())
+        })();
+
+        if build.is_err() {
+            let _ = fs::remove_file(&tmp_img);
+        }
+        build?;
+        Ok(template)
     }
 
     /// Loads and caches the parsed sparse blocks of 16 GiB `template-16g.raw`.
@@ -344,22 +390,62 @@ impl ApfsCache {
         Ok((path, tpl))
     }
 
+    /// Whether this machine's cache already holds `template-16k.raw`.
+    pub(super) fn has_16k_raw_template(&self) -> bool {
+        self.cache_root.join("template-16k.raw").is_file()
+    }
+
     /// Ensures the blank formatted Case-Sensitive 16 KiB Apple-Silicon-aligned
     /// APFS sparse raw template (`template-16k.raw`) exists once per machine
     /// cache, combining 16 KiB sequential write speed (~2x native APFS) with
     /// fast sparse-raw `cp -R` metadata speed and ~130 ms `DiskImages2` attach.
     pub(crate) fn ensure_16k_raw_template(&self) -> Result<PathBuf, String> {
+        self.ensure_dirs()
+            .map_err(|e| format!("apfs cache dirs: {e}"))?;
+        let template = self.cache_root.join("template-16k.raw");
         let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
-        layerfs_os::process::ensure_apfs_template(
-            &self.cache_root,
-            &self.work_root,
-            "template-16k.raw",
-            "template-16k-raw.lock",
-            LOCAL_VIRTUAL_BYTES,
-            Some(16_384),
-            self.helper_wait,
-        )
-        .or_else(|_| self.ensure_template())
+        if template.is_file() {
+            return Ok(template);
+        }
+        let _lock = lock_file(&self.locks_dir().join("template-16k-raw.lock"))
+            .map_err(|e| format!("lock 16k raw template: {e}"))?;
+        if template.is_file() {
+            return Ok(template);
+        }
+        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_img = self.work_root.join(format!("template-16k-{pid}-{seq}.raw"));
+        let _ = fs::remove_file(&tmp_img);
+
+        let build = (|| -> Result<(), String> {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp_img)
+                .map_err(|e| format!("create 16k template raw: {e}"))?;
+            file.set_len(LOCAL_VIRTUAL_BYTES)
+                .map_err(|e| format!("size 16k template raw: {e}"))?;
+            drop(file);
+            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
+                .map_err(|e| format!("di2 attach 16k template raw: {e}"))?;
+            let fmt_res = run_checked(
+                NEWFS_APFS,
+                &["-e", "-b", "16384", "-v", "LayerFS", &dev],
+                self.helper_wait,
+            );
+            let ej_res = self.eject_device(&dev, false);
+            fmt_res?;
+            ej_res?;
+            fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
+            Ok(())
+        })();
+
+        if build.is_err() {
+            let _ = fs::remove_file(&tmp_img);
+            return self.ensure_template();
+        }
+        Ok(template)
     }
 
     /// CoW-clones `src_img` to `ws_img` via `clonefile(2)` and attaches it

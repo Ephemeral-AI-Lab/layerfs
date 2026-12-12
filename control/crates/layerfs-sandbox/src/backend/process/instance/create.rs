@@ -233,35 +233,15 @@ fn prepare(paths: &LocalPaths, config: &[u8], mount_home: Option<&Path>) -> io::
 }
 
 #[cfg(target_os = "macos")]
-fn apfs_prestage_enabled(env_vars: &[(String, String)]) -> bool {
-    let env_val = |key: &str| -> Option<String> {
-        env_vars
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-            .or_else(|| std::env::var(key).ok())
-    };
-    if env_val("LAYERFS_MACOS_ROUTE").is_some_and(|v| v.eq_ignore_ascii_case("nfs")) {
-        return false;
-    }
-    for key in [
-        "LAYERFS_NFS_MOUNT",
-        "LAYERFS_NFS_UNMOUNT",
-        "LAYERFS_NFS_FORCE",
-        "LAYERFS_NFS_FLUSH",
-    ] {
-        if env_val(key).is_some_and(|v| !v.trim().is_empty()) {
-            return false;
-        }
-    }
-    Path::new("/sbin/newfs_apfs").is_file()
-        && Path::new("/sbin/mount_apfs").is_file()
-        && Path::new("/usr/bin/hdiutil").is_file()
-}
-
-#[cfg(target_os = "macos")]
 fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
-    if !apfs_prestage_enabled(env_vars) {
+    let route_is_nfs = env_vars
+        .iter()
+        .find(|(k, _)| k == "LAYERFS_MACOS_ROUTE")
+        .map(|(_, v)| v.eq_ignore_ascii_case("nfs"))
+        .unwrap_or_else(|| {
+            std::env::var("LAYERFS_MACOS_ROUTE").is_ok_and(|v| v.eq_ignore_ascii_case("nfs"))
+        });
+    if route_is_nfs {
         return;
     }
     let Some(run_dir) = sandbox_dir
@@ -273,28 +253,14 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
     let Some(machine_dir) = run_dir.parent() else {
         return;
     };
-    let cache_root = machine_dir.join("apfs-cache");
-    let pre_dir = sandbox_dir.join("apfs-pre");
-    let tpl_16k = cache_root.join("template-16k.raw");
-    let _ = fs::remove_file(cache_root.join("template-16k.asif"));
-    if !tpl_16k.is_file() && fs::DirBuilder::new().mode(0o755).create(&pre_dir).is_ok() {
-        let _ = layerfs_os::process::ensure_apfs_template(
-            &cache_root,
-            &pre_dir,
-            "template-16k.raw",
-            "template-16k-raw.lock",
-            16 * 1024 * 1024 * 1024,
-            Some(16_384),
-            Duration::from_secs(30),
-        );
-    }
+    let tpl_16k = machine_dir.join("apfs-cache").join("template-16k.raw");
     let tpl_16k = tpl_16k.is_file().then_some(tpl_16k);
-    let root = recent_cached_root(&cache_root.join("roots"));
+    let root = recent_cached_root(&machine_dir.join("apfs-cache").join("roots"));
     if tpl_16k.is_none() && root.is_none() {
-        let _ = fs::remove_dir(&pre_dir);
         return;
     }
-    if !pre_dir.is_dir() && fs::DirBuilder::new().mode(0o755).create(&pre_dir).is_err() {
+    let pre_dir = sandbox_dir.join("apfs-pre");
+    if fs::DirBuilder::new().mode(0o755).create(&pre_dir).is_err() {
         return;
     }
     std::thread::scope(|scope| {

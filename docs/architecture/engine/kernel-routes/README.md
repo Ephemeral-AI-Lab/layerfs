@@ -87,12 +87,9 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   parked clean volumes & synthetic APFSX (`pool.rs`, `synth.rs`, `synth_btree.rs`,
   `synth_template.rs`, `lazy_http.rs`, `service.rs`):**
   - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
-    `pool.rs`, `image.rs`, `layerfs-os` `process/apfs_template.rs`):** When APFSX
-    is enabled (`LAYERFS_MACOS_ROUTE != nfs`, no `LAYERFS_NFS_*` override, and
-    APFS tools present), `Local::create_environment` ensures
-    `<machine>/apfs-cache/template-16k.raw` exists (building it once under
-    `template-16k-raw.lock` with a temporary image inside `<sandbox>/apfs-pre/`
-    when missing) and then pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
+    `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
+    already exists and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment`
+    pre-stages `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`, attached 16 KiB
     pool container) and `<sandbox>/apfs-pre/ws-0.raw` (`pre-tiny16k.meta`,
     attached 16 KiB standalone workspace container) in parallel via
     `di2_attach(..., true)` so `DiskImages2` claims `DiskArbitration` ownership up
@@ -167,7 +164,13 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     Commit and unmount dispatch on the export's backend). A priming that
     fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache
     entry; a normal close (`close_bound`, before closing Workspaces) and the
-    `SIGTERM` hook wait at most 3 s for running primings.
+    `SIGTERM` hook wait at most 3 s for running primings. An empty or tiny
+    flat root with no parked volume and no cached image takes the same NFSv3
+    path while `<machine>/apfs-cache/template-16k.raw` does not exist yet,
+    and its background thread builds that template (the `newfs_apfs` build
+    above, its temporary image in the daemon's own `apfs/`) instead of the
+    mount or `sandbox create`: later empty and tiny mounts attach a copy, and
+    the next Sandbox created on the machine pre-stages them.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
     requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
@@ -235,10 +238,8 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   stopping `LazyHttpServer` (handing any in-flight worker joins to a background
   reaper after socket shutdown so `Unmount` replies without waiting on pack
   reads); forced unmount uses `MNT_FORCE` and a forced eject (never parking or
-  promoting). Every eject, in the daemon, in `layerfs-sandbox` pre-staging and
-  teardown, and in the shared template build
-  ([`apfs_template.rs`](../../../../engine/crates/layerfs-os/src/process/apfs_template.rs)),
-  goes through `layerfs_os::process::eject_disk` / `detach_disk`
+  promoting). Every eject, in the daemon (template builds included) and in
+  `layerfs-sandbox` pre-staging and teardown, goes through `layerfs_os::process::eject_disk` / `detach_disk`
   ([`darwin_eject.rs`](../../../../engine/crates/layerfs-os/src/process/darwin_eject.rs)):
   `DKIOCEJECT` on `/dev/rdiskN` only once none of the disk's media (its APFS
   container and volumes, from the I/O Registry) is in the kernel mount table
