@@ -2,8 +2,39 @@
 
 > **Status:** Release candidate for LayerFS 2.0.0. Drafts, not yet posted.
 
-Four posts, each in English and Chinese. Post in this order; 2 to 4 can be
-replies to 1 or follow on later days.
+Four posts, each in English and Chinese, published from two accounts: one
+posts English, the other Chinese.
+
+## Posting order
+
+The two accounts alternate, one post at a time. Each language is one thread:
+posts 2 to 4 reply to post 1 in the same language.
+
+1. English account: en 1, with the 2.0 film.
+2. Chinese account: zh 1, quoting en 1, and reposts en 1.
+3. English account: en 2, a reply to en 1.
+4. Chinese account: zh 2, a reply to zh 1.
+5. English account: en 3, with the four English images.
+6. Chinese account: zh 3, with the four Chinese images.
+7. English account: en 4, a reply to en 1.
+8. Chinese account: zh 4, a reply to zh 1.
+
+The English account reposts each Chinese post (zh 2 to zh 4) after it goes out.
+
+```mermaid
+flowchart LR
+  subgraph EN["English account"]
+    en1["1. en 1 + film"] -.- en2["3. en 2"] -.- en3["5. en 3 + images"] -.- en4["7. en 4"]
+  end
+  subgraph ZH["Chinese account"]
+    zh1["2. zh 1, quotes en 1"] -.- zh2["4. zh 2"] -.- zh3["6. zh 3 + images"] -.- zh4["8. zh 4"]
+  end
+  en1 --> zh1 --> en2 --> zh2 --> en3 --> zh3 --> en4 --> zh4
+```
+
+Solid arrows are the posting order; dotted lines join posts in the same thread.
+
+## Posts
 
 | # | Post | English | Chinese |
 | --- | --- | --- | --- |
