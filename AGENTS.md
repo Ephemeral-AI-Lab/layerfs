@@ -356,8 +356,11 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   select and group them: [test speed-ups](docs/develop/test-speed.md).
 - **There is no CI** (owner: off since 2026-10-23, on every branch since
   2026-12-02; the GitHub Actions workflows were removed on 2026-12-05).
-  Nothing runs on a push, a pull request or a schedule, and nothing gates a
-  merge. Verify the changed scope with the
+  Nothing builds or tests on a push, a pull request or a schedule, and
+  nothing gates a merge. The one workflow, `triage` (owner, 2026-12-12),
+  reads issue and pull request bodies and labels and labels and comments
+  ([intake](docs/policy/code-review.md#issue-intake-and-planning)); it never
+  runs contributed code. Verify the changed scope with the
   [product checks](engine/AGENTS.md#checks-and-completion) and report checks
   and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
   test-selection helper and

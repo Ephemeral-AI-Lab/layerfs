@@ -74,7 +74,13 @@ For a pull request it answers `PASS` only when:
 - the head commit's trailers name the same Branch, Commit and evidence;
 - every file the pull request changes is in the evidence with the same git
   blob id, and nothing else is;
-- at least one final check ran after the last change.
+- at least one final check ran after the last change;
+- its `Proposed labels:` line names exactly one priority and one type,
+  all existing labels.
+
+An issue passes on the routes of [the triage check](issue.md#the-triage-check):
+its own issue block, `Cannot run LayerFS`, or a feature request, with a
+correct `Proposed labels:` line.
 
 A pull request with no block whose changed files are all documentation
 (Markdown and pictures) answers `PASS documentation only` instead.
