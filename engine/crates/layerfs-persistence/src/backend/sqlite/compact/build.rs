@@ -599,7 +599,7 @@ WHERE name NOT IN (SELECT name FROM main.sqlite_sequence)",
             }
         }
         let mut last_repack_emit = progress.last_emitted;
-        let repacked = super::repack::apply(
+        let mut repacked = super::repack::apply(
             connection,
             &repack,
             target_tables.contains("pack_unit"),
@@ -623,6 +623,14 @@ WHERE name NOT IN (SELECT name FROM main.sqlite_sequence)",
             pack_totals.0 = pack_totals.0.saturating_add(planned.0);
             pack_totals.1 = pack_totals.1.saturating_add(planned.1);
         }
+        super::pair::after_copy(
+            connection,
+            request,
+            marked.kept,
+            payload == "pack",
+            &mut repacked,
+            &mut pack_totals.0,
+        )?;
         // §7 step 4: `store_totals` is a whole row, so the `init_*` columns
         // keep the source values; only the four derived sums are rewritten.
         // The two pack sums were taken from the fresh file's rows as the load

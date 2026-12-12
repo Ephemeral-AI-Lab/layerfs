@@ -376,10 +376,23 @@ pub(crate) fn verify(
     if counted(scanned.foreign_keys)? != 0 {
         return Err(HistoryError::Integrity("staged Store foreign key"));
     }
-    if staged.objects != mark.objects().len() as u64 {
+    let removed = u64::from(built.repacked.pair_removed.is_some());
+    if let Some(pair) = built.repacked.pair_removed {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM object_location WHERE object_id=?1)",
+                [pair.id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if exists {
+            return Err(HistoryError::Integrity("staged pair base remains"));
+        }
+    }
+    if staged.objects.checked_add(removed) != Some(mark.objects().len() as u64) {
         return Err(HistoryError::Integrity("staged Store object count"));
     }
-    if counted(packs.packs)? != mark.objects().retained_packs().len() {
+    if counted(packs.packs)?.checked_add(removed) != Some(mark.objects().retained_packs().len()) {
         return Err(HistoryError::Integrity("staged Store pack count"));
     }
     super::values::verify(&connection, mark.objects().inode_ordinal_runs())?;
