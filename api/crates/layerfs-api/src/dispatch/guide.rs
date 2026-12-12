@@ -169,6 +169,36 @@ const ARGS: &[(&str, &str, &str)] = &[
         "the Branch exported; main when left out",
     ),
     (
+        "project.checkout",
+        "directory",
+        "an absolute path on this computer: absent, or an empty folder",
+    ),
+    (
+        "project.checkout",
+        "branch",
+        "the Branch checked out; main when left out, but sync commits only to another Branch",
+    ),
+    (
+        "project.checkout",
+        "at",
+        "check out this Commit instead of the Branch's head",
+    ),
+    (
+        "project.sync",
+        "directory",
+        "the checked-out folder, an absolute path on this computer",
+    ),
+    (
+        "project.sync",
+        "branch",
+        "the Branch committed to; the recorded one when left out",
+    ),
+    (
+        "project.sync",
+        "base",
+        "the Commit the folder was checked out at; the recorded one when left out",
+    ),
+    (
         "project.export",
         "at",
         "export this Commit instead of the Branch's head",
@@ -776,6 +806,14 @@ const EXAMPLES: &[(&str, &str)] = &[
     (
         "project.export",
         "layerfs project export shop/web ~/out/web --branch work",
+    ),
+    (
+        "project.checkout",
+        "layerfs project checkout shop/web ~/work/web --branch work",
+    ),
+    (
+        "project.sync",
+        "layerfs project sync shop/web ~/work/web -m \"agent changes\"",
     ),
     ("project.delete", "layerfs project delete shop/old"),
     (

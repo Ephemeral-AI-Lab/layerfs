@@ -67,6 +67,7 @@ fn refused_unread(change: &Arg<Change<'_>>) -> bool {
         }) => overlap(from, to, *overwrite).is_err(),
         Ok(Change::Cp { .. }) => false,
         Ok(Change::Mv { from, to }) => overlap(from, to, false).is_err(),
+        Ok(Change::Symlink { .. }) => false,
         Ok(Change::Write { .. } | Change::Chmod { .. } | Change::Patch { .. }) => false,
         // A listed streamed write is refused before it reads (it has no
         // streamed input); streamed changes are never planned.
@@ -89,6 +90,7 @@ fn paths<'a>(change: &'a Change<'_>) -> [Option<&'a str>; 2] {
             from, to, at: None, ..
         }
         | Change::Mv { from, to } => [Some(from), Some(to)],
+        Change::Symlink { path, .. } => [Some(path), None],
         Change::Cp { to, .. } => [Some(to), None],
     }
 }

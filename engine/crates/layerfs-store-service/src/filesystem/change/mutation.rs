@@ -441,6 +441,41 @@ impl<'a> Mutation<'a> {
         }
     }
 
+    /// Creates the symbolic link `path` with `target`, creating missing
+    /// parents. An existing entry is `Exists`, unless it is a symbolic link
+    /// with the same target, which changes nothing.
+    pub fn symlink(&mut self, path: &str, target: &[u8]) -> Result<()> {
+        let target =
+            layerfs_content::filesystem::SymlinkTarget::new(target.to_vec()).map_err(|_| {
+                args::invalid(format!(
+                    "`{path}`: a symbolic link target is at most 4096 bytes and holds no NUL"
+                ))
+            })?;
+        if let Some(stat) = self.optional(path)? {
+            if stat.kind == InodeKind::Symlink {
+                let current = self
+                    .view
+                    .readlink(self.op.overlay(), stat.serial)
+                    .map_err(read_failure)?;
+                if current.as_bytes() == target.as_bytes() {
+                    return Ok(());
+                }
+            }
+            return Err(args::refuse(
+                "Exists",
+                format!("`{path}` exists; remove it before making the symbolic link"),
+                SdkValue::Null,
+            ));
+        }
+        let (parent, name) = self.write_parent(path)?;
+        self.apply(Operation::Symlink {
+            parent,
+            name,
+            target,
+        })?;
+        Ok(())
+    }
+
     /// Creates the directory `path` with `mode` (default 0o755) and its
     /// missing parents with 0o755; an existing directory keeps its mode.
     pub fn mkdir(&mut self, path: &str, mode: Option<u32>) -> Result<()> {

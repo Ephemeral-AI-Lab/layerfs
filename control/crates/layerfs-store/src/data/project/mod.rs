@@ -2,6 +2,7 @@
 //! discovery records (`record`), and the project calls that check who uses
 //! a project (`with_users`).
 #[doc(hidden)]
+pub mod checkout;
 pub mod delete;
 #[doc(hidden)]
 pub mod export;

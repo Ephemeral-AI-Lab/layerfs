@@ -452,6 +452,8 @@ An export is a read and records no `op`.
   `--limit` and `--cursor`; `stats`'s `[branch]` and `[commit]` became
   `--branch` and `--at`.
 
+`project checkout` and `project sync` check a Branch out into an ordinary folder and commit the folder back, with no kernel mount, for environments where a FUSE mount is not allowed: see [Directory checkouts](directory-checkouts.md).
+
 `project export` ([reference](../../architecture/api/sdk/project.md#projectexport)) exports a committed Branch snapshot. `destination` is an absolute path
 on this computer, even for a worker Store. It must be absent or an empty
 real directory, outside the home, with an existing parent. A nonempty destination

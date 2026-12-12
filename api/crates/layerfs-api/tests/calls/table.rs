@@ -861,6 +861,8 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
         "project.doctor",
         "project.verify",
         "project.export",
+        "project.checkout",
+        "project.sync",
         "project.delete",
         "project.hide_path",
     ];

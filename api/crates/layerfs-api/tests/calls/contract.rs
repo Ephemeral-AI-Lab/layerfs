@@ -180,7 +180,7 @@ fn every_call_is_migrated_or_pending_and_the_table_names_no_other() {
     let spec = read(SPEC);
     let pending = read(PENDING);
     let named: Vec<&str> = rows(&spec).into_iter().map(name).collect();
-    assert_eq!(named.len(), 92);
+    assert_eq!(named.len(), 94);
     let waiting = texts(at(&pending, "calls"));
     for call in &named {
         let migrated = layerfs_api::find(call).is_some_and(|entry| entry.form.is_some());
@@ -652,7 +652,7 @@ fn every_row_s_long_example_shapes_to_its_long_and_short_keys() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 92);
+    assert_eq!(seen, 94);
 }
 
 fn paged(row: &SdkValue) -> bool {
