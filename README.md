@@ -15,8 +15,7 @@
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
   <a href="https://layerfs.ai/docs/"><b>Docs</b></a> ·
-  <a href="https://layerfs.ai/benchmarks/"><b>Benchmarks</b></a> ·
-  <a href="#community"><b>Community</b></a>
+  <a href="https://layerfs.ai/benchmarks/"><b>Benchmarks</b></a>
 </p>
 
 <p align="center">
@@ -168,6 +167,30 @@ Details: [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) ·
 <sub>SQLite Store, one sample per row, pre-release build. Every suite and how it was measured:
 [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/).</sub>
 
+## Maintainers
+
+In order of commits to this repository.
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/yifanxuaaa"><img src="https://github.com/yifanxuaaa.png?size=128" width="64" height="64" alt="yifan"><br><sub><b>yifan</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/jiangkoumo"><img src="https://github.com/jiangkoumo.png?size=128" width="64" height="64" alt="jiangkoumo"><br><sub><b>jiangkoumo</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/mengmengmengqiang"><img src="https://github.com/mengmengmengqiang.png?size=128" width="64" height="64" alt="rain"><br><sub><b>rain</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/Mola-maker"><img src="https://github.com/Mola-maker.png?size=128" width="64" height="64" alt="mola"><br><sub><b>mola</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/scarletkc"><img src="https://github.com/scarletkc.png?size=128" width="64" height="64" alt="kc"><br><sub><b>kc</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/aotenjou"><img src="https://github.com/aotenjou.png?size=128" width="64" height="64" alt="AzrMedit0x"><br><sub><b>AzrMedit0x</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/NanamiKite"><img src="https://github.com/NanamiKite.png?size=128" width="64" height="64" alt="NanamiKite"><br><sub><b>NanamiKite</b></sub></a></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/nanami-0713"><img src="https://github.com/nanami-0713.png?size=128" width="64" height="64" alt="nanami"><br><sub><b>nanami</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/inschrift-spruch-raum"><img src="https://github.com/inschrift-spruch-raum.png?size=128" width="64" height="64" alt="inschrift-spruch-raum"><br><sub><b>inschrift-spruch-raum</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/Raiden-MeixElysia"><img src="https://github.com/Raiden-MeixElysia.png?size=128" width="64" height="64" alt="Raiden-MeixElysia"><br><sub><b>Raiden-MeixElysia</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/runyuan-wang"><img src="https://github.com/runyuan-wang.png?size=128" width="64" height="64" alt="Runyuan"><br><sub><b>Runyuan</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/songguomix"><img src="https://github.com/songguomix.png?size=128" width="64" height="64" alt="Pinecone"><br><sub><b>Pinecone</b></sub></a></td>
+    <td align="center" valign="top" width="14%"><a href="https://github.com/yhcedpn"><img src="https://github.com/yhcedpn.png?size=128" width="64" height="64" alt="yhcedpn"><br><sub><b>yhcedpn</b></sub></a></td>
+  </tr>
+</table>
+
 ## Learn more
 
 | | |
@@ -178,30 +201,6 @@ Details: [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) ·
 | Background | [Prior art](docs/general/prior-art.md) · [What's new in 2.0](docs/release-notes/2.0.0/README.md) |
 | Benchmarks | [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/) · [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark) |
 | Release | [2.0.0 pre-release record](docs/release-notes/2.0.0/README.md) · Previous: [1.1.0 release record](docs/release-notes/1.1.0/README.md); [1.0.0 release](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v1.0.0) and its [plan](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/1.0/README.md); [0.1.7 release record](docs/release-notes/0.1.7/README.md) and its [manual](docs/versioned/0.1.7/README.md) |
-
-## Community
-
-Report product bugs and request features in [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues/new/choose).
-Maintainers file internal implementation, verification and planning work in
-[layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/new/choose).
-See the [issue intake policy](docs/policy/code-review.md#issue-intake-and-planning).
-
-Questions, ideas and show-and-tell are welcome in either place.
-
-<table>
-  <tr>
-    <td align="center" valign="top" width="50%">
-      <b>Discord</b><br><br>
-      <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2.svg?logo=discord&logoColor=white&style=for-the-badge" alt="Join the LayerFS Discord"></a><br><br>
-      <a href="https://discord.gg/8mmAMCDc2">discord.gg/8mmAMCDc2</a>
-    </td>
-    <td align="center" valign="top" width="50%">
-      <b>WeChat · LayerFS的好朋友</b><br><br>
-      <img src="docs/assets/readme/wechat-group.png" alt="QR code for the LayerFS WeChat group" width="220"><br>
-      <sub>Scan in WeChat to join the group.</sub>
-    </td>
-  </tr>
-</table>
 
 ## License
 
