@@ -99,12 +99,12 @@ by reading the source, is [a bug](#a-bug) with evidence. The issue form
 
 ## Labels
 
-Authors cannot set labels; a triager sets them. Suggest them in the body
-as one line, `Proposed labels: <priority>, <type>, <topics>`, with the
+Authors cannot set labels; the triage workflow applies the ones you
+propose. Propose them in the body as one line, `Proposed labels: <priority>, <type>, <topics>`, with the
 names from the [label table](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#labels):
 exactly one priority (`P0` to `P3`), exactly one type, then topics. Every
 name must be a label of the repository, not a retired one (`enhancement`)
-and not one triage sets (`needs-evidence`, `needs-triage`, `cannot-run`,
+and not one triage sets (`needs-evidence`, `cannot-run`,
 `awaiting-approval`).
 
 ## The triage check
@@ -122,7 +122,9 @@ The repository's triage workflow runs the same check on every new or
 edited issue and pull request and labels it: `needs-evidence` with one
 comment saying what fails while it fails, `cannot-run` or
 `awaiting-approval` for those routes (until a maintainer's
-`Implementation approval` comment), the proposed type, and `needs-triage`
-until a triager has set one priority and one type. `P0` on an issue is the
-owner's alone; the workflow removes it when anyone else adds it. An issue
+`Implementation approval` comment), and the proposed labels that exist:
+the priority, the type and the topics, each only while the item has none of
+that kind, so a maintainer's correction stays. `P0` on an issue is the
+owner's alone: a proposed `P0` is not applied, and the workflow removes a
+`P0` that anyone else adds. An issue
 still failing after 7 days is closed as not planned.

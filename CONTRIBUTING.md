@@ -43,7 +43,7 @@ A person follows the same pages an agent does.
   or dependency) waits for a maintainer's `Implementation approval` on the
   issue before any code. A confirmed bug needs no approval.
 - Every issue ends with `Proposed labels: <priority>, <type>, <topics>`
-  (one priority, one type); a triager sets the real labels.
+  (one priority, one type); the triage workflow applies them.
 - A triage workflow checks every issue and pull request with
   `evidence.py check` and labels what fails `needs-evidence`, with a
   comment saying why. An issue still failing after 7 days is closed as not

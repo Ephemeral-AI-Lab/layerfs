@@ -16,10 +16,10 @@ What it does (docs/policy/code-review.md#issue-intake-and-planning):
   what fails, edited in place on every later run.
 - `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
   feature request until a maintainer comments `Implementation approval`.
-- The proposed type label when the item has no type yet; never a priority or
-  topic.
-- `needs-triage` until the item carries exactly one priority and one type and
-  no retired label.
+- The labels on the body's `Proposed labels:` line that exist: the priority
+  when the item has none, the type when it has none, the topics when it has
+  none. A proposed `P0` is never applied to an issue (the owner sets it).
+  Labels a person has set are never replaced.
 
 A closed item is left alone. Exits 0 when it is done, 2 when a call failed.
 Python 3 standard library only.
@@ -93,7 +93,7 @@ def comment_text(kind, problems, p0_removed):
             "",
             (
                 "`P0` was removed: on an issue it means data loss, corruption or a security breach, "
-                "and only the owner sets it. A triager sets the priority."
+                "and only the owner sets it."
             ),
         ]
     if problems:
@@ -114,6 +114,29 @@ def comment_text(kind, problems, p0_removed):
     return "\n".join(lines)
 
 
+def is_topic(name):
+    return name.split("/", 1)[0] in ("core", "engine", "control", "api") and "/" in name
+
+
+def from_proposal(body, existing, labels, is_pr):
+    """The proposed labels to apply: each kind only while the item has none of it."""
+    usable = [
+        name
+        for name in evidence.proposed_labels(body) or []
+        if name in existing and name not in evidence.RETIRED and name not in evidence.TRIAGE
+    ]
+    add = set()
+    priorities = [name for name in usable if name in evidence.PRIORITIES]
+    if len(priorities) == 1 and not labels & set(evidence.PRIORITIES) and (is_pr or priorities[0] != "P0"):
+        add.add(priorities[0])
+    types = [name for name in usable if name in evidence.TYPES]
+    if len(types) == 1 and not labels & set(evidence.TYPES):
+        add.add(types[0])
+    if not any(is_topic(name) for name in labels):
+        add |= {name for name in usable if is_topic(name)}
+    return add
+
+
 def plan(repo, number, item, existing, comments, p0_labeller, owners):
     """The labels to add and remove and the comment to write, from what was read."""
     is_pr = "pull_request" in item
@@ -132,14 +155,7 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("cannot-run")
     if route == "feature" and not is_pr and not approved(comments):
         after.add("awaiting-approval")
-    if not after & set(evidence.TYPES):
-        proposed = [name for name in evidence.proposed_labels(item.get("body") or "") or [] if name in evidence.TYPES]
-        if len(proposed) == 1:
-            after.add(proposed[0])
-    priorities = after & set(evidence.PRIORITIES)
-    types = after & set(evidence.TYPES)
-    if len(priorities) != 1 or len(types) != 1 or after & set(evidence.RETIRED):
-        after.add("needs-triage")
+    after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)
     text = comment_text("pull request" if is_pr else "issue", problems, p0_removed)
     if mine is None and not (problems or p0_removed):

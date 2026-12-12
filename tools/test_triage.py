@@ -52,10 +52,10 @@ class ProposedLabelTests(unittest.TestCase):
         self.assertIsNone(evidence.proposed_labels("### Summary\n\nnothing\n"))
 
     def test_problems_name_each_wrong_label(self):
-        problems = evidence.label_problems(["bug", "api", "enhancement", "needs-triage"], EXISTING)
+        problems = evidence.label_problems(["bug", "api", "enhancement", "needs-evidence"], EXISTING)
         self.assertIn("proposed label `api` is not a label of this repository", problems)
         self.assertIn("proposed label `enhancement` is retired (see the label table)", problems)
-        self.assertIn("proposed label `needs-triage` is set by triage, not proposed", problems)
+        self.assertIn("proposed label `needs-evidence` is set by triage, not proposed", problems)
         self.assertTrue(any("0 priorities" in problem for problem in problems))
         self.assertEqual(evidence.label_problems(["P2", "bug", "api/sdk", "postgresql"], EXISTING), [])
         self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "bug", "docs"], EXISTING)))
@@ -105,17 +105,17 @@ class PlanTests(unittest.TestCase):
         body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, bug\n"
         steps = self.plan(item(body, ["P0", "bug"]), labeller="maintainer")
         self.assertIn("P0", steps["remove"])
-        self.assertIn("needs-triage", steps["add"])
+        self.assertIn("P1", steps["add"])
         self.assertIn("only the owner sets it", steps["comment"])
         kept = self.plan(item(body, ["P0", "bug"]), labeller="owner")
         self.assertNotIn("P0", kept["remove"])
-        self.assertNotIn("needs-triage", kept["add"])
+        self.assertEqual(kept["add"], ["cannot-run"])
         self.assertIsNone(kept["comment"])
 
     def test_failing_issue_gets_label_type_and_one_comment_edited_in_place(self):
         body = "### Summary\n\nbroken\n\nProposed labels: P2, bug\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["bug", "needs-evidence", "needs-triage"])
+        self.assertEqual(steps["add"], ["P2", "bug", "needs-evidence"])
         self.assertTrue(steps["comment"].startswith(triage.MARKER))
         self.assertIsNone(steps["comment_id"])
         again = self.plan(item(body, steps["add"]), comments=[{"id": 9, "body": steps["comment"]}])
@@ -138,10 +138,22 @@ class PlanTests(unittest.TestCase):
         steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[maintainer])
         self.assertEqual(steps["remove"], ["awaiting-approval"])
 
-    def test_priority_and_topics_are_never_copied_from_the_proposal(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, bug, api/sdk\n"
+    def test_proposed_labels_fill_only_empty_kinds(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, bug, api/sdk, postgresql\n"
+        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "bug", "cannot-run"])
+        corrected = self.plan(item(body, ["P1", "setting", "engine/commit", "cannot-run"]))
+        self.assertEqual((corrected["add"], corrected["remove"]), ([], []))
+
+    def test_proposed_p0_is_applied_to_a_pr_but_never_an_issue(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, bug\n"
+        self.assertEqual(self.plan(item(body))["add"], ["bug", "cannot-run"])
+        self.assertTrue(triage.from_proposal("Proposed labels: P0, bug\n", EXISTING, set(), True) >= {"P0"})
+
+    def test_unknown_proposed_names_are_skipped_and_reported(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: bug, api, build\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["bug", "cannot-run", "needs-triage"])
+        self.assertEqual(steps["add"], ["bug", "cannot-run", "needs-evidence"])
+        self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
 
 
 if __name__ == "__main__":
