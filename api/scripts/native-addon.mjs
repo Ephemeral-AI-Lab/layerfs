@@ -27,6 +27,16 @@ if (process.arch === "arm64") {
     if (!existingRustflags.join(" ").includes(flag)) existingRustflags.push(flag);
   }
 }
+if (process.platform === "darwin") {
+  // rust-lang/rust#157750: rustc's post-link strip mis-aligns the LINKEDIT
+  // string pool and dyld on macOS 27 rejects the image. Skip rustc's strip;
+  // the Xcode linker's own output is aligned.
+  // A caller who passes a strip setting in any spelling rustc accepts
+  // (-C strip=…, -Cstrip=…, --codegen strip=…, --codegen=strip=…) keeps
+  // their own: their choice wins over this default.
+  const hasStripFlag = /(?:^|\s)(?:-C\s*strip(?:\s|=)|--codegen[\s=]strip(?:\s|=))/.test(existingRustflags.join(" "));
+  if (!hasStripFlag) existingRustflags.push("-C strip=none");
+}
 const remapFlags = [`--remap-path-prefix ${root}=/`, `--remap-path-prefix ${process.env.HOME || "/root"}=/root-home`];
 for (const flag of remapFlags) {
   if (!existingRustflags.join(" ").includes(flag)) existingRustflags.push(flag);
