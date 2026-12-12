@@ -332,7 +332,7 @@ impl Service {
                     if let Some(lease) = pooled {
                         cache.pool().release_empty(lease, true, cache);
                     } else {
-                        let _ = cache.eject_device(&dev, true);
+                        let _ = cache.eject_device(&dev, false);
                     }
                 }
                 if let Some(ref srv) = lazy_server {
@@ -373,7 +373,7 @@ impl Service {
             if let Some(lease) = pooled_lease {
                 cache.pool().release_empty(lease, true, cache);
             } else {
-                let _ = cache.eject_device(&dev_node, true);
+                let _ = cache.eject_device(&dev_node, false);
                 let _ = fs::remove_file(&ws_img);
             }
             if let Some(ref srv) = lazy_server {

@@ -225,12 +225,23 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 - **Teardown & crash cleanup:** Normal unmount calls `unmount(2)` directly
   (reversibly returning `Busy` on `EBUSY` while keeping any `LazyHttpServer`
   alive), and either returns a pooled slice / parks a verified-clean volume or
-  ejects `/dev/rdiskN` via `DKIOCEJECT`
-  (falling back to `hdiutil detach` only on transient raw-device errors) before
+  ejects the disk before
   stopping `LazyHttpServer` (handing any in-flight worker joins to a background
   reaper after socket shutdown so `Unmount` replies without waiting on pack
-  reads); forced unmount uses `MNT_FORCE` and `DKIOCEJECT` / `hdiutil detach
-  -force` (never parking or promoting). Non-promoted detached workspace images
+  reads); forced unmount uses `MNT_FORCE` and a forced eject (never parking or
+  promoting). Every eject, in the daemon and in `layerfs-sandbox` teardown,
+  goes through `layerfs_os::process::eject_disk` / `detach_disk`
+  ([`darwin_eject.rs`](../../../../engine/crates/layerfs-os/src/process/darwin_eject.rs)):
+  `DKIOCEJECT` on `/dev/rdiskN` only once none of the disk's media (its APFS
+  container and volumes, from the I/O Registry) is in the kernel mount table
+  and `diskarbitrationd` records no volume path for them (waiting up to 2 s;
+  `unmount(2)` returns before `diskarbitrationd` sees the unmount, and an
+  eject inside that window makes it list a dangling volume and show "Disk Not
+  Ejected Properly"). A disk with a mounted volume is refused `EBUSY` and left
+  attached. Only when the eject fails while nothing of the disk is mounted
+  does `hdiutil detach` ask `diskarbitrationd` to eject it; `-force` is kept
+  for explicit forced teardown (forced unmount, startup reclaim of an ended
+  daemon's images, Sandbox stop/delete after `umount -f`). Non-promoted detached workspace images
   (`.raw`, `.asif`, `.shadow`) are queued to an RAII `FileReaper` joined on
   `ApfsCache::drop` after `rmdir(mount_point)` completes synchronously.
   Mount-table checks use non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim

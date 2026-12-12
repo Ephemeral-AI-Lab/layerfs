@@ -18,6 +18,8 @@ use std::{
 const UMOUNT: &str = "/sbin/umount";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const UNMOUNT_WAIT: Duration = Duration::from_secs(60);
+/// Bound on one `hdiutil detach` after a confirmed eject failed.
+const DETACH_WAIT: Duration = Duration::from_secs(60);
 const REAP_WAIT: Duration = Duration::from_secs(5);
 const OUTPUT: usize = 2048;
 
@@ -67,8 +69,9 @@ pub(crate) use layerfs_os::process::mount_table;
 
 /// Forces the mount at `point` off once; a point no longer mounted is done.
 /// If `point` was backed by an attached disk image (ASIF APFSX Workspace), the
-/// backing disk image device is detached too so crashed daemons leak no
-/// `/dev/diskN` nodes.
+/// backing disk image device is detached too
+/// ([`layerfs_os::process::detach_disk`], once diskarbitrationd saw the
+/// unmount) so crashed daemons leak no `/dev/diskN` nodes.
 pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     RETAINED.reap();
     let image_dev = disk_image_for_mount(point);
@@ -149,9 +152,9 @@ pub(crate) fn force_unmount(point: &Path) -> io::Result<()> {
     unmount_output(&mut stderr, &mut output);
     if status.success() || !mount_points()?.iter().any(|p| p == point) {
         if let Some(dev) = image_dev {
-            if layerfs_os::process::eject_disk(&dev).is_err() {
-                let _ = self::output(HDIUTIL, &["detach", "-force", &dev]);
-            }
+            // Sandbox teardown after `umount -f`: a forced detach, yet only
+            // once nothing of the disk is mounted and diskarbitrationd saw it.
+            let _ = layerfs_os::process::detach_disk(&dev, true, DETACH_WAIT);
         }
         return Ok(());
     }
@@ -242,9 +245,8 @@ pub(crate) fn eject_images_under(directory: &Path) {
         }
         if matched {
             if let Some(dev) = whole {
-                if layerfs_os::process::eject_disk(&dev).is_err() {
-                    let _ = output(HDIUTIL, &["detach", "-force", &dev]);
-                }
+                // A stopped daemon's leftovers: forced, never past a mounted volume.
+                let _ = layerfs_os::process::detach_disk(&dev, true, DETACH_WAIT);
             }
         }
     }

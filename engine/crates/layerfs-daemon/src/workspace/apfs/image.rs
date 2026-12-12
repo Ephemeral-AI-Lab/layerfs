@@ -32,7 +32,6 @@ const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
 const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
-const EBUSY_EXIT: i32 = 16;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -45,7 +44,6 @@ pub(crate) enum DetachOutcome {
 
 struct CmdOut {
     success: bool,
-    code: Option<i32>,
     text: String,
 }
 
@@ -280,7 +278,7 @@ impl ApfsCache {
             let _ = fs::create_dir_all(parent);
         }
         if fs::rename(pre_dir.join(raw_name), dst_img).is_err() {
-            let _ = self.eject_device(&whole, true);
+            let _ = self.eject_device(&whole, false);
             return None;
         }
         Some((whole, vol))
@@ -412,9 +410,7 @@ impl ApfsCache {
         fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_img = self
-            .work_root
-            .join(format!("template-16k-{pid}-{seq}.raw"));
+        let tmp_img = self.work_root.join(format!("template-16k-{pid}-{seq}.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
@@ -469,7 +465,7 @@ impl ApfsCache {
         match layerfs_os::process::di2_attach(path_str(ws_img)?, None, true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
-                let _ = self.eject_device(&whole, true);
+                let _ = self.eject_device(&whole, false);
                 let _ = fs::remove_file(ws_img);
                 Err(format!("no APFS volume found for {whole}"))
             }
@@ -494,7 +490,7 @@ impl ApfsCache {
         match layerfs_os::process::di2_attach(url, Some(ws_shadow), true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
-                let _ = self.eject_device(&whole, true);
+                let _ = self.eject_device(&whole, false);
                 let _ = fs::remove_file(ws_shadow);
                 Err(format!("no APFS volume found for {whole}"))
             }
@@ -543,9 +539,9 @@ impl ApfsCache {
         }
     }
 
-    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` via
-    /// `DKIOCEJECT` (falling back to `hdiutil detach` only if the kernel raw
-    /// device reports busy/error after unmount already succeeded).
+    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` through
+    /// [`Self::eject_device`], which waits for `diskarbitrationd` to see the
+    /// unmount before `DKIOCEJECT`.
     /// A busy normal `unmount(2)` leaves the mount and disk untouched.
     pub(crate) fn detach_image(
         &self,
@@ -571,43 +567,14 @@ impl ApfsCache {
         }
     }
 
-    /// Ejects an unmounted virtual disk device via direct `DKIOCEJECT`, with a
-    /// fallback to `hdiutil detach [-force]` if the raw device was transiently
-    /// held open by `diskarbitrationd`.
+    /// Ejects an unmounted virtual disk device through
+    /// [`layerfs_os::process::detach_disk`]: `DKIOCEJECT` once nothing of it
+    /// is mounted and `diskarbitrationd` saw the unmount, else `hdiutil
+    /// detach` while nothing of it is mounted. `force` (`-force`) is only for
+    /// an explicit forced teardown; a mounted volume is never ejected.
     pub(crate) fn eject_device(&self, dev_node: &str, force: bool) -> Result<(), String> {
-        match layerfs_os::process::eject_disk(dev_node) {
-            Ok(()) => return Ok(()),
-            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENXIO)) => {
-                return Ok(());
-            }
-            Err(_) => {}
-        }
-        let args: &[&str] = if force {
-            &["detach", "-force", dev_node]
-        } else {
-            &["detach", dev_node]
-        };
-        match run_bounded(HDIUTIL, args, self.helper_wait) {
-            Ok(CmdOut { success: true, .. }) => Ok(()),
-            Ok(CmdOut {
-                success: false,
-                code,
-                text,
-            }) => {
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("no such file")
-                    || lower.contains("not mounted")
-                    || lower.contains("couldn't find")
-                {
-                    Ok(())
-                } else if code == Some(EBUSY_EXIT) {
-                    Err(format!("device busy: {text}"))
-                } else {
-                    Err(text)
-                }
-            }
-            Err(err) => Err(err),
-        }
+        layerfs_os::process::detach_disk(dev_node, force, self.helper_wait)
+            .map_err(|err| format!("eject {dev_node}: {err}"))
     }
 
     /// Promotes an unmounted clean Workspace image into `apfs-cache/roots/` via
@@ -774,10 +741,10 @@ fn eject_images_under(dir: &Path, limit: Duration) {
             for mp in mounts {
                 let _ = layerfs_os::process::unmount_path(&mp, true);
             }
+            // An earlier daemon's leftovers, its mounts just forced off:
+            // forced teardown, still never past a volume left mounted.
             if let Some(dev) = whole {
-                if layerfs_os::process::eject_disk(&dev).is_err() {
-                    let _ = run_bounded(HDIUTIL, &["detach", "-force", &dev], limit);
-                }
+                let _ = layerfs_os::process::detach_disk(&dev, true, limit);
             }
         }
     }
@@ -868,7 +835,6 @@ fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, Stri
     };
     Ok(CmdOut {
         success: status.success(),
-        code: status.code(),
         text,
     })
 }
