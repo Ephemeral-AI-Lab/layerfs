@@ -31,6 +31,13 @@ const remapFlags = [`--remap-path-prefix ${root}=/`, `--remap-path-prefix ${proc
 for (const flag of remapFlags) {
   if (!existingRustflags.join(" ").includes(flag)) existingRustflags.push(flag);
 }
+// rustc's default strip (llvm-objcopy) misaligns the Mach-O LINKEDIT string
+// pool, which dyld rejects from the macOS 27 SDK's validation
+// (rust-lang/rust#157750, llvm/llvm-project#203680). Keeping symbols in the
+// cdylib is the build-side workaround until the toolchain carries the fix.
+if (process.platform === "darwin" && !existingRustflags.join(" ").includes("-C strip")) {
+  existingRustflags.push("-C strip=none");
+}
 const rustflags = existingRustflags.join(" ");
 const result = spawnSync("cargo", [
   "+1.85.1", "build", "--manifest-path", "Cargo.toml", "--offline", "--locked",
