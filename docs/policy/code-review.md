@@ -261,37 +261,60 @@ PRs are squash-merged. The author writes the squash commit's message,
 including its `Production LOC:` line computed against the base branch's head
 at merge time.
 
-Whoever merges a PR deletes its head branch on GitHub in the same step,
-unless another open PR uses that branch as its base: retarget those PRs
-first, then delete it. Push follow-up work to a new branch, not to a merged
-one. Deleting a GitHub branch does not touch anyone's local branch or
-worktree; each owner removes their own.
+GitHub deletes a merged PR's head branch automatically ("Automatically
+delete head branches" is on). If another open PR uses that branch as its
+base, retarget it before merging. Push follow-up work to a new branch, not
+to a merged one. Deleting a GitHub branch does not touch anyone's local
+branch or worktree: each owner runs `git fetch --prune` and removes their
+own.
 
 ### Removing branches
 
-The release branch `main` and the former 2.0 branch `layerfs_v2_0_0` are
-never deleted. Any
-other branch on GitHub counts as **merged** when one of these holds:
+`main` is the only branch never deleted. GitHub deletes a branch only when
+its PR merges; a PR that is closed instead keeps its branch, so the person
+who closes it deletes it in the same step, as below.
 
-- its tip is an ancestor of a release branch;
-- it is the head of a merged PR and its tip is the commit that PR merged
-  (squash merges leave no ancestry);
-- every one of its commits is patch-equivalent to a commit already in a
-  release branch (`git cherry <release> <branch>` prints no `+` line).
+A branch on GitHub counts as **landed** when one of these holds:
 
-Anyone may delete a merged branch without asking. Delete with the tip you
-checked as a lease, so a branch pushed to since then is refused rather than
-lost:
+- its tip is an ancestor of `main`;
+- every one of its commits is patch-equivalent to a commit on `main`
+  (`git cherry main <branch>` prints no `+` line);
+- it is the head of a PR closed as superseded by a PR that merged, or as
+  landed at a named commit on `main`, and its tip is the one that PR
+  closed with.
+
+**Closing a superseded or landed PR.** Close it with a comment that names
+the replacement PR or the landed commit, and delete its branch at once:
+
+```bash
+gh pr close <n> --delete-branch --comment "Superseded by #<m> (<sha>): a new revision; PRs are not force-pushed."
+```
+
+The comment and the PR's recorded head keep the branch's name and tip, so it
+can be restored.
+
+**Closing a PR for good.** A PR closed without its change landing: its
+author deletes the branch when closing, or says in the closing comment why
+it is kept.
+
+**Inactive branches.** A branch with no open PR and no push for 30 days is
+stale. A sweep lists the stale branches on a tracking issue and mentions
+each one's last committer; after 7 more days with no objection, the sweep
+deletes them.
+
+**Deleting.** Anyone may delete a landed branch, or a stale branch at the
+end of its notice, without asking. Never delete a branch that is the base or
+head of an open PR. Delete with the tip you checked as a lease, so a branch
+pushed to since then is refused rather than lost:
 
 ```bash
 git push origin --force-with-lease=refs/heads/<branch>:<sha> :refs/heads/<branch>
 ```
 
-A branch with any commit outside the release branches is not merged, even
-if its PR was closed or it was pushed to after its PR merged. Keep it, and
-keep any branch that is the base of an open PR; only its owner deletes it.
-Record the name and tip of each branch deleted in a sweep (in the PR or
-issue that did it), so one can be restored from its tip if needed.
+Record the name and tip of each branch a sweep deletes (in the issue, PR or
+commit that did it), so one can be restored from its tip:
+`git fetch origin <sha>` and then
+`git push origin <sha>:refs/heads/<branch>`.
 
 ## Issue intake and planning
 
