@@ -1,7 +1,7 @@
 # Limitations
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Firecracker, Microsandbox and SSH machines were removed in 2.0 (owner,
 2026-11-08); their code is gone. A record of one that a home still holds
@@ -24,15 +24,16 @@ for this manual.
 
 ## Release state
 
-- 2.0.0 is out only as the GitHub pre-release `v2.0.0-rc.2`, source-only;
-  its release requirements were not run
-  ([release record](../../release-notes/2.0.0/README.md)). No package is
+- 2.0.0 is out as the GitHub release `v2.0.0`, source-only; its open
+  release requirements were waived by the owner, not run
+  ([release record](../../release-notes/2.0.0/README.md)). It follows the
+  pre-release `v2.0.0-rc.2` (2026-12-01). No package is
   published from it to npm, PyPI or crates.io; `@layerfs/node@2.0.0-rc.1` on
   npm was built from older source (2026-11-08).
 - The work order's terminal pass (step 19, 2026-11-02, debug builds, one Mac)
   passed the twelve cells on all seven machine kinds of that time and on two
   Linux rows; R2, Windows and Durable were `NOT_RUN`. It predates most of 2.0
-  and does not cover `v2.0.0-rc.2`; Firecracker, Microsandbox and SSH were
+  and does not cover `v2.0.0`; Firecracker, Microsandbox and SSH were
   removed afterwards (2026-11-08). See
   [TERMINAL-PASS.md](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/TERMINAL-PASS.md).
 - The workspace's Cargo version is `2.0.0` (since `085376a7a8`), as is

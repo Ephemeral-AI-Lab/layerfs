@@ -48,7 +48,7 @@ Many Branches: a Workspace mounts in 51.1 ms with 1,000 Branches in the Store. 1
 
 Big reads and writes: fio writes 1 MiB blocks at 421 MiB/s and reads 4 KiB at random at 16,000 IOPS.
 
-LayerFS 2.0 pre-release (main at c85cef5569, release build), SQLite Store, one sample per row. All our results: layerfs.ai/benchmarks
+LayerFS 2.0 (main at c85cef5569, release build), SQLite Store, one sample per row. All our results: layerfs.ai/benchmarks
 ```
 
 ## Sources

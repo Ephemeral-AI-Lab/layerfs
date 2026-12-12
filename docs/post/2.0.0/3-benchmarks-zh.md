@@ -40,5 +40,5 @@ English.
 
 大块读写：fio 以 1 MiB 块写入，速度 421 MiB/s；4 KiB 随机读达到 16,000 IOPS。
 
-LayerFS 2.0 预发布版本（main 分支 c85cef5569，release 构建），SQLite Store，每个用例测一次。全部结果：layerfs.ai/benchmarks
+LayerFS 2.0（main 分支 c85cef5569，release 构建），SQLite Store，每个用例测一次。全部结果：layerfs.ai/benchmarks
 ```

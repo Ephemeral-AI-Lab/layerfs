@@ -16,5 +16,5 @@ Commit, Workspace, Sandbox) stay in English, as the commands and docs name them.
 
 🛟 可靠又精简：SQLite Store 可以备份到 MinIO 或 Cloudflare R2 ☁️，电脑丢了，恢复一下就好。2.0 还会压缩存储 🗜️：保留全部有效历史，回收任何 Branch 都用不到的空间。
 
-⚡ 短暂的 Workspace，📚 持久共享的历史。开源，MIT 许可。🧪 这是预发布版本；把一句提示交给你的编程智能体就能安装 🤖：github.com/Ephemeral-AI-Lab/layerfs
+⚡ 短暂的 Workspace，📚 持久共享的历史。开源，MIT 许可。把一句提示交给你的编程智能体就能安装 🤖：github.com/Ephemeral-AI-Lab/layerfs
 ```

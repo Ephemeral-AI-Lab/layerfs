@@ -1,7 +1,7 @@
 # Quickstart
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Part of the [2.0.0 manual](README.md). It walks through one home, a Store,
 a project, Branch and file calls, a Sandbox with a Workspace, a Workspace

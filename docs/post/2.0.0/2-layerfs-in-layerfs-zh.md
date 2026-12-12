@@ -53,9 +53,9 @@ LayerFS 是为编程智能体设计的文件系统：每个智能体都有自己
 - 压缩整理之后：20.0 MB，而不是 136 MB，占 15%。
 - 仅靠压缩：228 MB，而不是 453 MB，占 50%。
 
-LayerFS 2.0 预发布版本（main 分支 c85cef5569，release 构建），SQLite Store。全部结果：layerfs.ai/benchmarks
+LayerFS 2.0（main 分支 c85cef5569，release 构建），SQLite Store。全部结果：layerfs.ai/benchmarks
 
 试一试
 
-LayerFS 2.0 是预发布版本，开源，MIT 许可。把一句提示交给你的编程智能体就能安装：github.com/Ephemeral-AI-Lab/layerfs
+LayerFS 2.0 已发布，开源，MIT 许可。把一句提示交给你的编程智能体就能安装：github.com/Ephemeral-AI-Lab/layerfs
 ```

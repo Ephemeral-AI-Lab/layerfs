@@ -1,15 +1,16 @@
-# LayerFS v2.0.0-rc.2 — 2.0 pre-release
+# LayerFS v2.0.0 — Ephemeral Workspaces, durable shared history
 
-> **Status:** Released for LayerFS 2.0.0 as the GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2):
-> the body as published on 2026-12-01 16:47 UTC. Everything below the rule is
-> the body; GitHub shows the title above it.
+> **Status:** Released for LayerFS 2.0.0 as the GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0):
+> the body as published on 2026-12-12. Everything below the rule is the body;
+> GitHub shows the title above it. The body of the earlier pre-release
+> `v2.0.0-rc.2` (2026-12-01) is in this file's history.
 
 ---
 
 LayerFS 2.0 runs your agents' Workspaces on your host, in Docker, or in Apple container and Lima VMs; keeps their history in SQLite or PostgreSQL; compacts it; and backs it up to Cloudflare R2 or MinIO, all through one call table in the native `layerfs` command, Node, Python and MCP.
 
-> **This is a pre-release of a new major version, and it breaks 1.1.0 code, homes and Stores.** Nothing is converted: a 1.1.0 home is refused with a fix, and a 1.x Store is refused at open. Not every release gate has run; see [what was verified](#verification).
+> **2.0 is a new major version, and it breaks 1.1.0 code, homes and Stores.** Nothing is converted: a 1.1.0 home is refused with a fix, and a 1.x Store is refused at open. The release gates were waived by the owner, not run; see [verification](#verification).
 
 ## What's new since v1.1.0
 
@@ -26,7 +27,7 @@ LayerFS 2.0 runs your agents' Workspaces on your host, in Docker, or in Apple co
 
 ## Compatibility
 
-- **Code.** `@layerfs/agent`, `@layerfs/backend` and `@layerfs/runtime` are gone; old call names are refused with no alias. The [migration guide](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0-rc.2/docs/versioned/2.0.0/migration.md) maps every package, constructor and call.
+- **Code.** `@layerfs/agent`, `@layerfs/backend` and `@layerfs/runtime` are gone; old call names are refused with no alias. The [migration guide](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/versioned/2.0.0/migration.md) maps every package, constructor and call.
 - **Homes.** A 1.1.0 home is not converted; move it aside and run `layerfs home init`.
 - **Stores.** 1.x Stores are refused; nothing converts them.
 - **Platforms.** macOS and Linux run Sandboxes. Windows runs Store calls through a WSL2 worker and has no Sandbox yet.
@@ -35,9 +36,9 @@ LayerFS 2.0 runs your agents' Workspaces on your host, in Docker, or in Apple co
 
 ## Verification
 
-This is a **pre-release**: the 2.0.0 release gates have not been run on this commit.
+The owner released 2.0.0 with the open release gates **waived, not run** (2026-12-12). A waiver records a gate that was not met; it is not a pass.
 
-- **Tag:** `v2.0.0-rc.2` points at the merge of #869 into `main` (`ae1fa30241`, tree `a59d47e61c81`).
+- **Tag:** `v2.0.0` points at `main` on 2026-12-12, which follows the pre-release `v2.0.0-rc.2` (`ae1fa30241`) with the work merged since.
 - **Not run on this commit:**
   - the full build and test pass, Clippy and the Linux FUSE mount tests
   - the Node, Python and MCP suites
@@ -46,15 +47,22 @@ This is a **pre-release**: the 2.0.0 release gates have not been run on this com
 - **Earlier evidence:**
   - Each merged pull request was checked against its own base.
   - The #533 terminal pass (2026-11-02, debug builds, one Mac) passed the twelve cells on every machine kind of that time. It predates most of 2.0, including PostgreSQL attach, compaction, host mode and the FUSE changes.
-- **Source-only:** no package is published with this tag. `@layerfs/node@2.0.0-rc.1` on npm was built from older source (2026-11-08). The workspace's own version strings read `2.0.0`.
+- **Source-only:** no package is published with this tag; [install](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md) builds it from source. `@layerfs/node@2.0.0-rc.1` on npm was built from older source (2026-11-08). The workspace's own version strings read `2.0.0`.
 
-The [release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0-rc.2/docs/release-notes/2.0.0/README.md#release-requirements) lists each requirement and its status.
+The [release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/release-notes/2.0.0/README.md#release-requirements) lists each requirement, its status and the owner waiver.
 
-This pre-release makes no new performance claim; the results on [layerfs.ai](https://layerfs.ai/benchmarks/) were measured on 1.0.0 source.
+## Results
+
+Measured on `main` at `c85cef5569` before the tag (release build, SQLite Store, one sample per row); every suite and how it was measured is on [layerfs.ai/benchmarks](https://layerfs.ai/benchmarks/).
+
+- **Storage:** 10 projects' `node_modules` in 166 MB vs 4.98 GB, 30.1× smaller than whole-file copies.
+- **Lifecycle:** mount in 51.1 ms at 1,000 Branches; 1,000× the Branches, at most 1.6× the time.
+- **Standard tools:** fio 1M write 421 MiB/s · mdtest create 4,490 ops/s · smallfile create 6,785 files/s.
 
 ## Links
 
-- [2.0.0 manual](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0-rc.2/docs/versioned/2.0.0/README.md) and its [limitations](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0-rc.2/docs/versioned/2.0.0/limitations.md)
-- [Release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0-rc.2/docs/release-notes/2.0.0/README.md), with the checks and open items
+- [2.0.0 manual](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/versioned/2.0.0/README.md) and its [limitations](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/versioned/2.0.0/limitations.md)
+- [Release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/release-notes/2.0.0/README.md), with the checks, the waiver and open items
+- [Install](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md) from source on macOS, Linux and Windows (WSL2)
 - [Docs](https://layerfs.ai/docs/) on layerfs.ai
 - Community: [Discord](https://discord.gg/8mmAMCDc2)

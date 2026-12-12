@@ -53,11 +53,11 @@ Here are some of our results, to give you a sense of how efficiently LayerFS sto
 - After compaction: 20.0 MB instead of 136 MB, 15%.
 - Compression alone: 228 MB instead of 453 MB, 50%.
 
-LayerFS 2.0 pre-release (main at c85cef5569, release build), SQLite Store. All our results: layerfs.ai/benchmarks
+LayerFS 2.0 (main at c85cef5569, release build), SQLite Store. All our results: layerfs.ai/benchmarks
 
 Try it
 
-LayerFS 2.0 is a pre-release, open source under MIT. Install it by handing your coding agent one prompt: github.com/Ephemeral-AI-Lab/layerfs
+LayerFS 2.0 is out, open source under MIT. Install it by handing your coding agent one prompt: github.com/Ephemeral-AI-Lab/layerfs
 ```
 
 ## Sources
@@ -112,8 +112,8 @@ where s.name = 'layerfs';         -- 'layerfs-target' in lab_build
 - The 2.0 release film's "186 Branches, 2,600 commits, two gigabytes" left the
   build Store out; these counts supersede it.
 
-The benchmark figures were measured on a pre-release build (`main` at
-`c85cef5569`, one sample per row; see the benchmarks page's "How we measure").
+The benchmark figures were measured on a release build of `main` at
+`c85cef5569`, before the `v2.0.0` tag (one sample per row; see the benchmarks page's "How we measure").
 Keep PostgreSQL out of this post's benchmark numbers.
 
 The benchmark section shows storage only; the speed results are in [post 3](3-benchmarks-en.md).

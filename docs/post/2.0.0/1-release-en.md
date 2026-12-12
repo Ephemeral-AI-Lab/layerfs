@@ -17,5 +17,5 @@ In 1.0 we shared six ideas for agent filesystems. Some were only promises. 2.0 m
 
 🛟 Durable and lean: SQLite Stores back up to MinIO or Cloudflare R2 ☁️, so a lost laptop is just a restore. And 2.0 compacts 🗜️: it keeps all live history and reclaims the bytes no Branch can reach.
 
-⚡ Ephemeral Workspaces. 📚 Durable shared history. Open source, MIT. 🧪 This is a pre-release; install it by handing your coding agent one prompt 🤖: github.com/Ephemeral-AI-Lab/layerfs
+⚡ Ephemeral Workspaces. 📚 Durable shared history. Open source, MIT. Install it by handing your coding agent one prompt 🤖: github.com/Ephemeral-AI-Lab/layerfs
 ```

@@ -6,8 +6,8 @@ This guide installs LayerFS 2.0 from source on macOS, Linux or Windows (inside W
 It is written for people and for coding agents: follow the steps in order, run each
 command as shown, and stop at the first refusal.
 
-LayerFS 2.0 is out as the pre-release
-[`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2),
+LayerFS 2.0 is out as
+[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0),
 source only: no prebuilt 2.0 `layerfs` command is published yet, so every install
 builds it.
 
