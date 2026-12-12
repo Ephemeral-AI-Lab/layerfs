@@ -211,6 +211,21 @@ Sandbox on this computer; mounting it in a `docker` Sandbox is refused
 (`Unsupported`, naming `store move`). `layerfs machine stop docker` stops the
 machine; its container, data volume and image stay.
 
+On Linux and WSL2, Docker Engine sets the host's `FORWARD` policy to drop, and
+LayerFS never changes another table, so `sandbox create` is refused
+`Unavailable`: `the forward chain FORWARD of table ip filter drops what it does
+not accept`. Admit the Sandboxes' links (`lfs*`) once, as root:
+
+```bash
+sudo iptables -I DOCKER-USER -i lfs+ -j ACCEPT
+sudo iptables -I DOCKER-USER -o lfs+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+LayerFS reads these rules over nf_tables: use the `nf_tables` iptables
+(`iptables --version` says so; Ubuntu's `iptables` package installs it). The
+rules end when the host restarts (in WSL2, `wsl --shutdown`): add them again,
+or from a unit that runs after Docker starts.
+
 ## 6. Add the agent skills
 
 Two skills teach a coding agent to use LayerFS. Each is a folder in the clone:
@@ -288,6 +303,7 @@ project, Branches, a Workspace and a Commit.
 | A bundle refused as `Unavailable` | It was sealed from another commit than this build | Build and seal again from the same source |
 | `Unsupported` for a SQLite Store | The Store is not on a local ext4, xfs or btrfs (Linux) or apfs or hfs (macOS) disk | Keep `LAYERFS_ROOT` on a local disk; in WSL2, not under `/mnt/c` |
 | Host mode refused as a non-root user on Linux | `fusermount3` is missing | Install `fuse3` |
+| `sandbox create` refused `Unavailable`: `the forward chain FORWARD of table ip filter drops what it does not accept` | Docker Engine's `FORWARD` policy drops the Sandboxes' traffic (Linux and WSL2) | Add the two `DOCKER-USER` rules ([Use `docker` Sandboxes](#use-docker-sandboxes)) |
 
 ## Remove what the install made
 
