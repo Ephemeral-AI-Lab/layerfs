@@ -26,6 +26,8 @@
 - `docs/install/` is the install guide for the current source, for people and
   coding agents (the README's install prompt points at it), with Windows
   (WSL2), backups and other setup notes beside it.
+- `docs/post/<release>/` holds announcement posts (such as the X posts for a release),
+  one file per post and language, with the source of every number they quote.
 - `docs/policy/` holds the binding rules: code review, architecture doc
   updates, the measurement workflow, benchmark rules and report template, and
   the release and documentation policies.
