@@ -1,0 +1,175 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: layerfs-cce-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: layerfs-fuse-identity
+  namespace: layerfs-cce-test
+data:
+  passwd: |
+    root:x:0:0:root:/root:/bin/sh
+    orca:x:1000:1000:Orca:/tmp:/bin/bash
+  group: |
+    root:x:0:
+    orca:x:1000:
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: layerfs-fuse-baseline
+  namespace: layerfs-cce-test
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  nodeSelector:
+    kubernetes.io/hostname: 10.151.2.82
+  securityContext:
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+  - name: prepare-emptydirs
+    image: localhost/layerfs-cce-orca@sha256:08a549077c5d94677b5acd5e71e7643e7251da97752b1551f9f7fadccce35da2
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "chmod 0777 /layerfs /source /workspaces /tmp; touch /locks/mtab.fuselock; chmod 0666 /locks/mtab.fuselock"]
+    securityContext:
+      runAsUser: 0
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+    - name: data
+      mountPath: /layerfs
+    - name: source
+      mountPath: /source
+    - name: workspaces
+      mountPath: /workspaces
+    - name: tmp
+      mountPath: /tmp
+    - name: locks
+      mountPath: /locks
+  containers:
+  - name: layerfs
+    image: localhost/layerfs-cce-orca@sha256:08a549077c5d94677b5acd5e71e7643e7251da97752b1551f9f7fadccce35da2
+    imagePullPolicy: IfNotPresent
+    command:
+    - bash
+    - -c
+    - |
+      set -eu
+      export PATH=/opt/layerfs:$PATH
+      export LAYERFS_ROOT=/layerfs/root
+      export HOME=/tmp
+      echo BASELINE_IDENTITY
+      id
+      uname -a
+      stat -c 'fusermount3 mode=%a uid=%u' /usr/bin/fusermount3
+      readlink /etc/mtab
+      stat -c 'mtab lock mode=%a uid=%u' /etc/mtab.fuselock
+      grep -E '^(NoNewPrivs|Cap(Inh|Prm|Eff|Bnd|Amb))' /proc/self/status
+      test "$(id -u)" = 1000
+      test "$(id -g)" = 1000
+      test "$(readlink /etc/mtab)" = /proc/self/mounts
+      test "$(stat -c %a /etc/mtab.fuselock)" = 666
+      test "$(stat -c %a /usr/bin/fusermount3)" = 4755
+      for field in CapInh CapPrm CapEff CapAmb; do
+        test "$(sed -n "s/^${field}:[[:space:]]*//p" /proc/self/status)" = 0000000000000000
+      done
+      test "$(sed -n 's/^CapBnd:[[:space:]]*//p' /proc/self/status)" = 0000000000200000
+      layerfs --version
+      layerfs home init
+      layerfs machine update linux-host --daemon /opt/layerfs/layerfs-daemon
+      mkdir -p /workspaces/agent
+      echo 'baseline project content' > /source/README.md
+      layerfs store create demo
+      layerfs project init demo/app /source
+      layerfs branch fork demo/app agent main
+      echo REAL_MOUNT_BEGIN
+      layerfs workspace mount demo/app agent --host --path /workspaces/agent
+      findmnt /workspaces/agent
+      echo LAYERFS_CCE_FUSE_WRITE_COMMIT_OK > /workspaces/agent/probe.txt
+      test "$(cat /workspaces/agent/probe.txt)" = LAYERFS_CCE_FUSE_WRITE_COMMIT_OK
+      layerfs workspace commit host:agent -m 'CCE baseline FUSE proof'
+      layerfs workspace unmount host:agent
+      if findmnt /workspaces/agent; then exit 1; fi
+      echo FIRST_UNMOUNT_OK
+      layerfs workspace mount demo/app agent --host --path /workspaces/agent
+      findmnt /workspaces/agent
+      test "$(cat /workspaces/agent/probe.txt)" = LAYERFS_CCE_FUSE_WRITE_COMMIT_OK
+      echo REMOUNT_READBACK_OK
+      cat /workspaces/agent/probe.txt
+      layerfs workspace unmount host:agent
+      if findmnt /workspaces/agent; then exit 1; fi
+      echo SECOND_UNMOUNT_OK
+      echo LAYERFS_FUSE_TEST_SUCCESS
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 1000
+      runAsGroup: 1000
+      allowPrivilegeEscalation: true
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+        add: ["SYS_ADMIN"]
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 2
+        memory: 2Gi
+        nextflow.io/fuse: 1
+    volumeMounts:
+    - name: binaries
+      mountPath: /opt/layerfs
+      readOnly: true
+    - name: data
+      mountPath: /layerfs
+    - name: source
+      mountPath: /source
+    - name: workspaces
+      mountPath: /workspaces
+    - name: tmp
+      mountPath: /tmp
+    - name: run
+      mountPath: /run
+    - name: identity
+      mountPath: /etc/passwd
+      subPath: passwd
+      readOnly: true
+    - name: identity
+      mountPath: /etc/group
+      subPath: group
+      readOnly: true
+    - name: locks
+      mountPath: /etc/mtab.fuselock
+      subPath: mtab.fuselock
+      readOnly: false
+  volumes:
+  - name: binaries
+    hostPath:
+      path: /root/layerfs-build/src/target/debug
+      type: Directory
+  - name: data
+    emptyDir: {}
+  - name: source
+    emptyDir: {}
+  - name: workspaces
+    emptyDir: {}
+  - name: tmp
+    emptyDir: {}
+  - name: run
+    emptyDir: {}
+  - name: locks
+    emptyDir: {}
+  - name: identity
+    configMap:
+      name: layerfs-fuse-identity
