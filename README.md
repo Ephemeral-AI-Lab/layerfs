@@ -25,7 +25,7 @@
   <a href="https://discord.gg/8mmAMCDc2"><img src="https://img.shields.io/badge/Discord-join-5865F2.svg?logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
-https://github.com/user-attachments/assets/70c25887-86a1-4d81-bd78-571cf1c09a18
+https://github.com/user-attachments/assets/ea320422-531f-4719-85ad-18a53286c23e
 
 ## Core ideas
 
