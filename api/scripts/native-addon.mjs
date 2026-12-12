@@ -34,7 +34,7 @@ if (process.platform === "darwin") {
   // A caller who passes a strip setting in any spelling rustc accepts
   // (-C strip=…, -Cstrip=…, --codegen strip=…, --codegen=strip=…) keeps
   // their own: their choice wins over this default.
-  const hasStripFlag = /(?:^|\s)(?:-C\s*strip(?:\s|=)|--codegen[\s=]strip(?:\s|=))/.test(existingRustflags.join(" "));
+  const hasStripFlag = /(?:^|\s)(?:-C\s*strip(?:\s|=)|--codegen[\s=]\s*strip(?:\s|=))/.test(existingRustflags.join(" "));
   if (!hasStripFlag) existingRustflags.push("-C strip=none");
 }
 const remapFlags = [`--remap-path-prefix ${root}=/`, `--remap-path-prefix ${process.env.HOME || "/root"}=/root-home`];
