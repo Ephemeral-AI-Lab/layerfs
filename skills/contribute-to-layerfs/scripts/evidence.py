@@ -55,7 +55,7 @@ PRIORITIES = ("P0", "P1", "P2", "P3")
 TYPES = ("bug", "new feature", "optimization", "refactor", "docs", "setting")
 RETIRED = ("enhancement", "document", "documentation")
 # Set only by the triage workflow, never proposed.
-TRIAGE = ("needs-evidence", "needs-triage", "cannot-run", "awaiting-approval")
+TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
 PROPOSED = re.compile(r"^\s*(?:#+\s*)?\**proposed labels\**:?\**\s*(.*)$", re.IGNORECASE)
 CANNOT_RUN = "cannot run layerfs"
 

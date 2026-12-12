@@ -335,10 +335,11 @@ never runs contributed code; it gates nothing.
 | `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
 | `cannot-run` | the issue is a `Cannot run LayerFS` report |
 | `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer |
-| `needs-triage` | the item lacks exactly one priority and one type, or carries a retired label |
 
-It also applies the proposed type when the item has none; it never copies
-a proposed priority or topic. An issue still labelled `needs-evidence`
+It applies the proposed labels that exist: the priority, the type and the
+topics, each only while the item has none of that kind, so a maintainer's
+correction is never replaced (owner, 2026-12-13: no separate triage step).
+A proposed `P0` is never applied to an issue. An issue still labelled `needs-evidence`
 7 days after the comment is closed as not planned by a triager; a pull
 request labelled `needs-evidence` is not reviewed. A maintainer can run it
 by hand (`python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
@@ -413,11 +414,9 @@ never a public issue.
 
 Each PR and issue carries one priority, one or more topics and one type. The
 author proposes them on a `Proposed labels:` line (outside contributors
-cannot set labels); a triager sets and corrects them. The
-[triage check](#issue-intake-and-planning) refuses a proposed name that is
-not a label, applies only the proposed type, and keeps `needs-triage` on
-until one priority and one type are set. `P0` on an issue is the owner's
-alone.
+cannot set labels); the [triage check](#issue-intake-and-planning) refuses
+a proposed name that is not a label and applies the rest, and a maintainer
+corrects them. `P0` on an issue is the owner's alone.
 
 **Priority: exactly one.** On a PR it is the tier; on an issue it is the
 priority from the severity and urgency table. Search separates the two:
