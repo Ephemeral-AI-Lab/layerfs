@@ -53,8 +53,7 @@ impl Drop for RawMountGuard {
         if self.mounted {
             let _ = layerfs_os::process::unmount_path(&self.mount_point, true);
         }
-        let _ =
-            layerfs_os::process::eject_apfs_device(&self.whole_dev, true, Duration::from_secs(10));
+        let _ = layerfs_os::process::detach_disk(&self.whole_dev, true, Duration::from_secs(10));
         let _ = fs::remove_dir(&self.mount_point);
     }
 }

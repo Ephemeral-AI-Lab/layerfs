@@ -1,9 +1,11 @@
 //! In-daemon 16 KiB APFSX multi-volume container pool (for empty/tiny roots)
 //! and clean-volume warm-attached cache (for instant same-daemon re-mounts).
 //!
-//! Every attached backing disk image owned by this module is guaranteed to be
-//! ejected on both normal daemon drop (`ApfsPool::drop`) and `SIGTERM` (via
-//! `layerfs_os::process::register_term_cleanup`), leaking zero `/dev/diskN` nodes.
+//! Every attached backing disk image owned by this module is ejected on both
+//! normal daemon drop (`ApfsPool::drop`) and `SIGTERM` (via
+//! `layerfs_os::process::register_term_cleanup`) through the confirmed
+//! `layerfs_os::process::eject_disk`; a device still backing a mounted volume
+//! is never forced off and stays for launcher teardown.
 
 use super::{
     image::{run_checked_pub, ApfsCache},
@@ -83,21 +85,21 @@ impl PoolInner {
             guard.drain(..).collect()
         };
         for c in containers {
-            eject_best_effort(&c.whole_dev);
+            eject_best_effort(&c.whole_dev, self.helper_wait);
             let _ = fs::remove_file(&c.image_path);
         }
         for p in parked {
-            eject_best_effort(&p.dev_node);
+            eject_best_effort(&p.dev_node, self.helper_wait);
             let _ = fs::remove_file(&p.image_path);
         }
         if let Some(ref pre_dir) = self.pre_dir {
-            reclaim_unclaimed_prestaged(pre_dir, false);
+            reclaim_unclaimed_prestaged(pre_dir, false, self.helper_wait);
         }
     }
 
     /// Fast `SIGTERM` cleanup: ejects only idle resources (unmounted parked
-    /// volumes and pooled containers with `active == 0`) via direct
-    /// `DKIOCEJECT`. Containers still backing mounted Workspaces stay untouched
+    /// volumes and pooled containers with `active == 0`) via the confirmed
+    /// `DKIOCEJECT` (`layerfs_os::process::eject_disk`). Containers still backing mounted Workspaces stay untouched
     /// for launcher teardown, matching live non-pooled Workspaces and avoiding
     /// slow forced detaches during signal exit.
     fn shutdown_idle(&self) {
@@ -130,7 +132,7 @@ impl PoolInner {
             }
         }
         if let Some(ref pre_dir) = self.pre_dir {
-            reclaim_unclaimed_prestaged(pre_dir, true);
+            reclaim_unclaimed_prestaged(pre_dir, true, self.helper_wait);
         }
     }
 }
@@ -350,7 +352,7 @@ impl ApfsPool {
             }
         };
         let Some(container_dev) = container_dev_from_vol(&vol_dev) else {
-            let _ = cache.eject_device(&whole_dev, true);
+            let _ = cache.eject_device(&whole_dev, false);
             let _ = fs::remove_file(&pool_img);
             return Err(format!("unexpected APFS volume device {vol_dev}"));
         };
@@ -368,7 +370,7 @@ impl ApfsPool {
                 .map_err(|_| "apfs pool poisoned".to_owned())?;
             if self.inner.closed.load(Ordering::Acquire) {
                 drop(containers);
-                let _ = cache.eject_device(&whole_dev, true);
+                let _ = cache.eject_device(&whole_dev, false);
                 let _ = fs::remove_file(&pool_img);
                 return Err("apfs pool closed".to_owned());
             }
@@ -492,7 +494,7 @@ impl ApfsPool {
                     }
                 }
                 if let Some((whole, img)) = to_eject {
-                    eject_best_effort(&whole);
+                    eject_best_effort(&whole, inner.helper_wait);
                     let _ = fs::remove_file(&img);
                 }
             });
@@ -537,16 +539,9 @@ fn add_apfs_slice(container_dev: &str, slice: u32, wait: Duration) -> Result<Str
     Ok(vol_dev)
 }
 
-fn eject_best_effort(dev_node: &str) {
-    if layerfs_os::process::eject_disk(dev_node).is_err() {
-        let _ = std::process::Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-force", dev_node])
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+/// Ejects a pool device on normal teardown; one still mounted stays attached.
+fn eject_best_effort(dev_node: &str, wait: Duration) {
+    let _ = layerfs_os::process::detach_disk(dev_node, false, wait);
 }
 
 /// Non-forcing fast eject for unmounted idle pool/parked devices during
@@ -566,7 +561,7 @@ fn eject_idle_only(dev_node: &str) -> bool {
     }
 }
 
-fn reclaim_unclaimed_prestaged(pre_dir: &Path, idle_only: bool) {
+fn reclaim_unclaimed_prestaged(pre_dir: &Path, idle_only: bool, wait: Duration) {
     let pid = std::process::id();
     for (meta_name, raw_name) in [
         ("pre-16k.meta", "pool-1.raw"),
@@ -586,7 +581,7 @@ fn reclaim_unclaimed_prestaged(pre_dir: &Path, idle_only: bool) {
             let ejected = if idle_only {
                 eject_idle_only(&dev)
             } else {
-                eject_best_effort(&dev);
+                eject_best_effort(&dev, wait);
                 true
             };
             if ejected {

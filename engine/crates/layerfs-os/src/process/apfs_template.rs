@@ -1,7 +1,7 @@
-//! Shared macOS APFS sparse-raw template build and device ejection helpers
-//! used by both `layerfs-daemon` and `layerfs-sandbox` pre-staging.
+//! Shared macOS APFS sparse-raw template build used by both `layerfs-daemon`
+//! and `layerfs-sandbox` pre-staging; its temporary device leaves through
+//! [`super::detach_disk`].
 use nix::fcntl::{Flock, FlockArg};
-use nix::libc;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -12,14 +12,11 @@ use std::{
 };
 
 const NEWFS_APFS: &str = "/sbin/newfs_apfs";
-const HDIUTIL: &str = "/usr/bin/hdiutil";
-const EBUSY_EXIT: i32 = 16;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 struct CmdOut {
     success: bool,
-    code: Option<i32>,
     text: String,
 }
 
@@ -87,7 +84,8 @@ pub fn ensure_apfs_template(
         } else {
             run_checked(NEWFS_APFS, &["-e", "-v", "LayerFS", &dev], wait)
         };
-        let ej_res = eject_apfs_device(&dev, false, wait);
+        let ej_res = super::detach_disk(&dev, false, wait)
+            .map_err(|e| format!("eject template device {dev}: {e}"));
         fmt_res?;
         ej_res?;
         fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
@@ -99,44 +97,6 @@ pub fn ensure_apfs_template(
     }
     build?;
     Ok(template)
-}
-
-/// Ejects an unmounted virtual disk device via direct `DKIOCEJECT`, falling
-/// back to `hdiutil detach [-force]` on transient raw-device errors.
-pub fn eject_apfs_device(dev_node: &str, force: bool, limit: Duration) -> Result<(), String> {
-    match super::eject_disk(dev_node) {
-        Ok(()) => return Ok(()),
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENXIO)) => {
-            return Ok(());
-        }
-        Err(_) => {}
-    }
-    let args: &[&str] = if force {
-        &["detach", "-force", dev_node]
-    } else {
-        &["detach", dev_node]
-    };
-    match run_bounded(HDIUTIL, args, limit) {
-        Ok(CmdOut { success: true, .. }) => Ok(()),
-        Ok(CmdOut {
-            success: false,
-            code,
-            text,
-        }) => {
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("no such file")
-                || lower.contains("not mounted")
-                || lower.contains("couldn't find")
-            {
-                Ok(())
-            } else if code == Some(EBUSY_EXIT) {
-                Err(format!("device busy: {text}"))
-            } else {
-                Err(text)
-            }
-        }
-        Err(err) => Err(err),
-    }
 }
 
 fn lock_file(path: &Path) -> io::Result<Flock<File>> {
@@ -199,7 +159,6 @@ fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, Stri
     };
     Ok(CmdOut {
         success: status.success(),
-        code: status.code(),
         text,
     })
 }

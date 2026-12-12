@@ -9,7 +9,7 @@ pub use super::darwin_parse::{
 };
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, parse_vol_stamp, raw_disk_path, run_term_hooks,
+        c_char_lossy, cpath, from_info, invalid, parse_vol_stamp, run_term_hooks,
         visit_bulk_records, ApfsMountArgs, AttrList, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME,
         ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
         ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
@@ -273,12 +273,12 @@ pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {
     }
 }
 
-/// Ejects an unmounted virtual disk image device (`/dev/diskN` or `/dev/rdiskN`)
-/// directly via `DKIOCEJECT` (`_IO('d', 21)`) on its raw character device.
+/// `DKIOCEJECT` (`_IO('d', 21)`) on the raw character device `raw`, reached
+/// only through [`super::darwin_eject::eject_disk`] once nothing backed by
+/// the disk is mounted.
 #[allow(unsafe_code)]
-pub fn eject_disk(dev_node: &str) -> io::Result<()> {
+pub(super) fn dkioc_eject(raw: &str) -> io::Result<()> {
     const DKIOCEJECT: libc::c_ulong = 0x2000_6415;
-    let raw = raw_disk_path(dev_node)?;
     let c_raw = CString::new(raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains interior NUL"))?;
     // SAFETY: `c_raw` is a valid NUL-terminated C string; `open` returns an fd
@@ -543,6 +543,11 @@ struct Di2Symbols {
     cf_str_create: unsafe extern "C" fn(CPtr, *const libc::c_char, u32) -> Ptr,
     cf_str_get: unsafe extern "C" fn(CPtr, *mut libc::c_char, isize, u32) -> u8,
     cf_release: unsafe extern "C" fn(CPtr),
+    cf_dict_has: unsafe extern "C" fn(CPtr, CPtr) -> u8,
+    da_session: unsafe extern "C" fn(CPtr) -> Ptr,
+    da_disk: unsafe extern "C" fn(CPtr, CPtr, *const libc::c_char) -> Ptr,
+    da_describe: unsafe extern "C" fn(CPtr) -> Ptr,
+    da_volume_path: CPtr,
 }
 
 // SAFETY: loaded dynamic library symbols are immutable process-wide addresses.
@@ -551,29 +556,39 @@ unsafe impl Send for Di2Symbols {}
 #[allow(unsafe_code)]
 unsafe impl Sync for Di2Symbols {}
 
+/// `dlopen(path)` of a system library, or what failed.
+#[allow(unsafe_code)]
+fn open_lib(path: &str) -> Result<Ptr, String> {
+    let c = CString::new(path).map_err(|_| path.to_owned())?;
+    // SAFETY: `c` is NUL-terminated; a system library handle is never closed.
+    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+    (!h.is_null())
+        .then_some(h)
+        .ok_or_else(|| format!("dlopen {path}"))
+}
+
+/// `dlsym(handle, name)`, or what failed.
+#[allow(unsafe_code)]
+fn sym(handle: Ptr, name: &str) -> Result<Ptr, String> {
+    let c = CString::new(name).map_err(|_| name.to_owned())?;
+    // SAFETY: `handle` came from `open_lib` and `c` is NUL-terminated.
+    let p = unsafe { libc::dlsym(handle, c.as_ptr()) };
+    (!p.is_null())
+        .then_some(p)
+        .ok_or_else(|| format!("dlsym {name}"))
+}
+
 #[allow(unsafe_code, clippy::missing_transmute_annotations)]
 fn di2_symbols() -> io::Result<&'static Di2Symbols> {
     static SYMS: OnceLock<Result<Di2Symbols, String>> = OnceLock::new();
     SYMS.get_or_init(|| unsafe {
-        let open_lib = |p: &str| -> Result<Ptr, String> {
-            let c = CString::new(p).map_err(|_| p.to_owned())?;
-            let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
-            (!h.is_null())
-                .then_some(h)
-                .ok_or_else(|| format!("dlopen {p}"))
-        };
-        let sym = |h: Ptr, n: &str| -> Result<Ptr, String> {
-            let c = CString::new(n).map_err(|_| n.to_owned())?;
-            let p = libc::dlsym(h, c.as_ptr());
-            (!p.is_null())
-                .then_some(p)
-                .ok_or_else(|| format!("dlsym {n}"))
-        };
         let objc = open_lib("/usr/lib/libobjc.A.dylib")?;
         let _ = open_lib("/System/Library/Frameworks/Foundation.framework/Foundation")?;
         let cf = open_lib("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
         let iok = open_lib("/System/Library/Frameworks/IOKit.framework/IOKit")?;
         let _ = open_lib("/System/Library/PrivateFrameworks/DiskImages2.framework/DiskImages2")?;
+        let da = open_lib("/System/Library/Frameworks/DiskArbitration.framework/DiskArbitration")?;
+        let da_volume_path = *sym(da, "kDADiskDescriptionVolumePathKey")?.cast::<CPtr>();
         Ok(Di2Symbols {
             objc_get_class: std::mem::transmute(sym(objc, "objc_getClass")?),
             sel_register: std::mem::transmute(sym(objc, "sel_registerName")?),
@@ -590,6 +605,11 @@ fn di2_symbols() -> io::Result<&'static Di2Symbols> {
             cf_str_create: std::mem::transmute(sym(cf, "CFStringCreateWithCString")?),
             cf_str_get: std::mem::transmute(sym(cf, "CFStringGetCString")?),
             cf_release: std::mem::transmute(sym(cf, "CFRelease")?),
+            cf_dict_has: std::mem::transmute(sym(cf, "CFDictionaryContainsKey")?),
+            da_session: std::mem::transmute(sym(da, "DASessionCreate")?),
+            da_disk: std::mem::transmute(sym(da, "DADiskCreateFromBSDName")?),
+            da_describe: std::mem::transmute(sym(da, "DADiskCopyDescription")?),
+            da_volume_path,
         })
     })
     .as_ref()
@@ -709,7 +729,7 @@ pub fn di2_attach(
     match iokit_find_apfs_volume(s, &whole_bsd) {
         Some(vol_bsd) => Ok((whole_dev, Some(format!("/dev/{vol_bsd}")))),
         None => {
-            let _ = eject_disk(&whole_dev);
+            let _ = super::darwin_eject::eject_disk(&whole_dev);
             Err(io::Error::other(format!(
                 "IOKit found no APFS volume for {whole_dev}"
             )))
@@ -760,22 +780,7 @@ fn iokit_find_apfs_volume(s: &Di2Symbols, whole_bsd: &str) -> Option<String> {
                     if vol == 0 {
                         break;
                     }
-                    let (mut cur, mut matched) = (vol, false);
-                    (s.io_retain)(cur);
-                    for _ in 0..12 {
-                        if io_bsd_name(s, cur, key).as_deref() == Some(whole_bsd) {
-                            matched = true;
-                            break;
-                        }
-                        let mut parent: u32 = 0;
-                        if (s.io_get_parent)(cur, c"IOService".as_ptr(), &mut parent) != 0 {
-                            break;
-                        }
-                        (s.io_release)(cur);
-                        cur = parent;
-                    }
-                    (s.io_release)(cur);
-                    if matched {
+                    if io_within(s, vol, key, whole_bsd) {
                         found = io_bsd_name(s, vol, key);
                     }
                     (s.io_release)(vol);
@@ -797,6 +802,106 @@ fn iokit_find_apfs_volume(s: &Di2Symbols, whole_bsd: &str) -> Option<String> {
         }
         (s.cf_release)(key);
         found
+    }
+}
+
+/// Whether registry entry `entry` is the media named `whole_bsd` or sits
+/// below it (up to 12 `IOService` parents).
+#[allow(unsafe_code)]
+unsafe fn io_within(s: &Di2Symbols, entry: u32, key: CPtr, whole_bsd: &str) -> bool {
+    let (mut cur, mut matched) = (entry, false);
+    (s.io_retain)(cur);
+    for _ in 0..12 {
+        if io_bsd_name(s, cur, key).as_deref() == Some(whole_bsd) {
+            matched = true;
+            break;
+        }
+        let mut parent: u32 = 0;
+        if (s.io_get_parent)(cur, c"IOService".as_ptr(), &mut parent) != 0 {
+            break;
+        }
+        (s.io_release)(cur);
+        cur = parent;
+    }
+    (s.io_release)(cur);
+    matched
+}
+
+/// BSD names of the media `whole_bsd` and every media below it (its APFS
+/// container and volumes), read once from the I/O Registry.
+#[allow(unsafe_code)]
+pub(super) fn media_within(whole_bsd: &str) -> io::Result<Vec<String>> {
+    let s = di2_symbols()?;
+    let mut names = vec![whole_bsd.to_owned()];
+    // SAFETY: IOKit / CoreFoundation handles are retained and released in
+    // pairs; `IOServiceGetMatchingServices` consumes `matching`.
+    unsafe {
+        let key = (s.cf_str_create)(std::ptr::null(), c"BSD Name".as_ptr(), 0x0800_0100);
+        let matching = (s.io_service_matching)(c"IOMedia".as_ptr());
+        let mut iter: u32 = 0;
+        let listed = !key.is_null()
+            && !matching.is_null()
+            && (s.io_get_matching)(0, matching, &mut iter) == 0;
+        if listed {
+            loop {
+                let media = (s.io_iter_next)(iter);
+                if media == 0 {
+                    break;
+                }
+                if let Some(name) = io_within(s, media, key, whole_bsd)
+                    .then(|| io_bsd_name(s, media, key))
+                    .flatten()
+                    .filter(|name| !names.contains(name))
+                {
+                    names.push(name);
+                }
+                (s.io_release)(media);
+            }
+            (s.io_release)(iter);
+        }
+        if !key.is_null() {
+            (s.cf_release)(key);
+        }
+        if !listed {
+            return Err(io::Error::other("IOKit listed no IOMedia"));
+        }
+    }
+    Ok(names)
+}
+
+/// Whether `diskarbitrationd` still records a mounted volume path
+/// (`kDADiskDescriptionVolumePathKey`) for any of the media `names`.
+#[allow(unsafe_code)]
+pub(super) fn da_any_mounted(names: &[String]) -> io::Result<bool> {
+    let s = di2_symbols()?;
+    // SAFETY: a NULL allocator is the default; every DiskArbitration object
+    // created here is released once before returning.
+    unsafe {
+        let session = (s.da_session)(std::ptr::null());
+        if session.is_null() {
+            return Err(io::Error::other("DASessionCreate failed"));
+        }
+        let mut mounted = false;
+        for name in names {
+            let Ok(c_name) = CString::new(name.as_str()) else {
+                continue;
+            };
+            let disk = (s.da_disk)(std::ptr::null(), session, c_name.as_ptr());
+            if disk.is_null() {
+                continue;
+            }
+            let desc = (s.da_describe)(disk);
+            if !desc.is_null() {
+                mounted |= (s.cf_dict_has)(desc, s.da_volume_path) != 0;
+                (s.cf_release)(desc);
+            }
+            (s.cf_release)(disk);
+            if mounted {
+                break;
+            }
+        }
+        (s.cf_release)(session);
+        Ok(mounted)
     }
 }
 

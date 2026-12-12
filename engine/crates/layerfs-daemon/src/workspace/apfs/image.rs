@@ -278,7 +278,7 @@ impl ApfsCache {
             let _ = fs::create_dir_all(parent);
         }
         if fs::rename(pre_dir.join(raw_name), dst_img).is_err() {
-            let _ = self.eject_device(&whole, true);
+            let _ = self.eject_device(&whole, false);
             return None;
         }
         Some((whole, vol))
@@ -384,7 +384,7 @@ impl ApfsCache {
         match layerfs_os::process::di2_attach(path_str(ws_img)?, None, true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
-                let _ = self.eject_device(&whole, true);
+                let _ = self.eject_device(&whole, false);
                 let _ = fs::remove_file(ws_img);
                 Err(format!("no APFS volume found for {whole}"))
             }
@@ -409,7 +409,7 @@ impl ApfsCache {
         match layerfs_os::process::di2_attach(url, Some(ws_shadow), true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
-                let _ = self.eject_device(&whole, true);
+                let _ = self.eject_device(&whole, false);
                 let _ = fs::remove_file(ws_shadow);
                 Err(format!("no APFS volume found for {whole}"))
             }
@@ -458,9 +458,9 @@ impl ApfsCache {
         }
     }
 
-    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` via
-    /// `DKIOCEJECT` (falling back to `hdiutil detach` only if the kernel raw
-    /// device reports busy/error after unmount already succeeded).
+    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` through
+    /// [`Self::eject_device`], which waits for `diskarbitrationd` to see the
+    /// unmount before `DKIOCEJECT`.
     /// A busy normal `unmount(2)` leaves the mount and disk untouched.
     pub(crate) fn detach_image(
         &self,
@@ -486,11 +486,14 @@ impl ApfsCache {
         }
     }
 
-    /// Ejects an unmounted virtual disk device via direct `DKIOCEJECT`, with a
-    /// fallback to `hdiutil detach [-force]` if the raw device was transiently
-    /// held open by `diskarbitrationd`.
+    /// Ejects an unmounted virtual disk device through
+    /// [`layerfs_os::process::detach_disk`]: `DKIOCEJECT` once nothing of it
+    /// is mounted and `diskarbitrationd` saw the unmount, else `hdiutil
+    /// detach` while nothing of it is mounted. `force` (`-force`) is only for
+    /// an explicit forced teardown; a mounted volume is never ejected.
     pub(crate) fn eject_device(&self, dev_node: &str, force: bool) -> Result<(), String> {
-        layerfs_os::process::eject_apfs_device(dev_node, force, self.helper_wait)
+        layerfs_os::process::detach_disk(dev_node, force, self.helper_wait)
+            .map_err(|err| format!("eject {dev_node}: {err}"))
     }
 
     /// Promotes an unmounted clean Workspace image into `apfs-cache/roots/` via
@@ -657,10 +660,10 @@ fn eject_images_under(dir: &Path, limit: Duration) {
             for mp in mounts {
                 let _ = layerfs_os::process::unmount_path(&mp, true);
             }
+            // An earlier daemon's leftovers, its mounts just forced off:
+            // forced teardown, still never past a volume left mounted.
             if let Some(dev) = whole {
-                if layerfs_os::process::eject_disk(&dev).is_err() {
-                    let _ = run_bounded(HDIUTIL, &["detach", "-force", &dev], limit);
-                }
+                let _ = layerfs_os::process::detach_disk(&dev, true, limit);
             }
         }
     }

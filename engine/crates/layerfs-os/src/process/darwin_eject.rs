@@ -1,0 +1,141 @@
+//! The one way an attached macOS disk image leaves: eject it only once
+//! nothing backed by it is mounted and `diskarbitrationd` has seen the
+//! unmount. `unmount(2)` returns before `diskarbitrationd` handles the
+//! unmount; a raw `DKIOCEJECT` inside that window removes a disk whose
+//! volume it still records as mounted, so it lists the volume as dangling
+//! and `DiskArbitrationAgent` shows "Disk Not Ejected Properly".
+use super::{
+    darwin::{da_any_mounted, dkioc_eject, media_within, mount_table_fast},
+    darwin_parse::raw_disk_path,
+};
+use nix::libc;
+use std::{
+    io::{self, Read},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// How long `diskarbitrationd` may take to see an unmount (a few ms normally).
+const DA_WAIT: Duration = Duration::from_secs(2);
+const HDIUTIL: &str = "/usr/bin/hdiutil";
+
+/// Ejects the attached disk image `dev_node` (`/dev/diskN` or `/dev/rdiskN`)
+/// with `DKIOCEJECT` once no media of it (its APFS container and volumes) is
+/// in the kernel mount table and `diskarbitrationd` records no volume path
+/// for any of them, waiting up to 2 s for `diskarbitrationd`. A mounted
+/// volume, or one `diskarbitrationd` still records after the wait, fails
+/// `EBUSY` and nothing is ejected; a device already gone fails `ENOENT`.
+pub fn eject_disk(dev_node: &str) -> io::Result<()> {
+    let raw = raw_disk_path(dev_node)?;
+    if !Path::new(&raw).exists() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let media = media_within(raw.trim_start_matches("/dev/r"))?;
+    if any_mounted(&media)? {
+        return Err(busy());
+    }
+    let deadline = Instant::now() + DA_WAIT;
+    while da_any_mounted(&media)? {
+        if Instant::now() >= deadline || any_mounted(&media)? {
+            return Err(busy());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    dkioc_eject(&raw)
+}
+
+/// Detaches the attached disk image `dev_node`: [`eject_disk`] first; when it
+/// fails while no media of the disk is mounted (`diskarbitrationd` slower
+/// than 2 s, or the raw device held open), `hdiutil detach` asks
+/// `diskarbitrationd` itself to eject it, under `limit`. `force` adds
+/// `-force` and is only for an explicit forced teardown. A disk with a
+/// mounted volume is never detached: [`eject_disk`]'s `EBUSY` returns. A
+/// device already gone is detached.
+pub fn detach_disk(dev_node: &str, force: bool, limit: Duration) -> io::Result<()> {
+    let refused = match eject_disk(dev_node) {
+        Ok(()) => return Ok(()),
+        Err(error) if gone(&error) => return Ok(()),
+        Err(error) => error,
+    };
+    let raw = raw_disk_path(dev_node)?;
+    if any_mounted(&media_within(raw.trim_start_matches("/dev/r"))?)? {
+        return Err(refused);
+    }
+    let mut args = vec!["detach"];
+    if force {
+        args.push("-force");
+    }
+    args.push(dev_node);
+    let (code, text) = run_within(HDIUTIL, &args, limit)?;
+    let lower = text.to_ascii_lowercase();
+    match code {
+        Some(0) => Ok(()),
+        _ if ["no such file", "not mounted", "couldn't find"]
+            .iter()
+            .any(|gone| lower.contains(gone)) =>
+        {
+            Ok(())
+        }
+        Some(16) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("hdiutil detach {dev_node}: device busy: {}", text.trim()),
+        )),
+        _ => Err(io::Error::other(format!(
+            "hdiutil detach {dev_node}: {}",
+            text.trim()
+        ))),
+    }
+}
+
+fn gone(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENXIO))
+}
+
+fn busy() -> io::Error {
+    io::Error::from_raw_os_error(libc::EBUSY)
+}
+
+/// Whether the kernel mount table mounts any of the media `names`.
+fn any_mounted(names: &[String]) -> io::Result<bool> {
+    Ok(mount_table_fast()?.lines().any(|line| {
+        line.split_once(" on ")
+            .and_then(|(from, _)| from.strip_prefix("/dev/"))
+            .is_some_and(|from| names.iter().any(|name| name == from))
+    }))
+}
+
+/// Runs `program` once and waits up to `limit`: its exit code and what it
+/// printed (stderr, else stdout); past `limit` it is killed and reaped.
+fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<(Option<i32>, String)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} exceeded {}s", limit.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let (mut out, mut err) = (String::new(), String::new());
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut out);
+    }
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut err);
+    }
+    Ok((status.code(), if err.trim().is_empty() { out } else { err }))
+}
