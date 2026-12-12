@@ -424,6 +424,46 @@ fn direct_access_is_unsupported_off_linux() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A new empty folder on a writable 9p filesystem (a WSL2 Windows drive under
+/// `/mnt`), or none where this machine has no such drive.
+#[cfg(target_os = "linux")]
+fn on_a_windows_drive(label: &str) -> Option<PathBuf> {
+    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        let (Some(_), Some(point), Some("9p")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        for parent in [Path::new(point).join("Users/Public"), PathBuf::from(point)] {
+            let directory = parent.join(format!("layerfs-guard-{label}-{}", std::process::id()));
+            if std::fs::create_dir(&directory).is_ok() {
+                return Some(directory);
+            }
+        }
+    }
+    None
+}
+
+/// A Store directory on 9p is refused for its place, before its mode: 9p
+/// shows `0777` whatever `chmod` does, so a `chmod 700` hint cannot help
+/// (#1206).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_directory_on_a_windows_drive_is_refused_for_its_place() {
+    let Some(directory) = on_a_windows_drive("9p") else {
+        eprintln!("NOT_RUN: no writable 9p mount (a WSL2 Windows drive) on this machine");
+        return;
+    };
+    let checked =
+        layerfs_store_service::store::kernel_guard::check(&directory.join("store.sqlite"));
+    std::fs::remove_dir(&directory).unwrap();
+    let refused = checked.expect_err("a 9p directory must be refused");
+    assert!(refused.0.contains("is on a 9p filesystem"), "{refused}");
+    assert!(refused.0.contains("LAYERFS_ROOT"), "{refused}");
+    assert!(!refused.0.contains("chmod"), "{refused}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn direct_access_is_unsupported_on_a_filesystem_outside_the_allowlist() {

@@ -160,7 +160,7 @@ A PostgreSQL Store has no profile; its write setting is `synchronous_commit`.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Platform for SQLite | macOS or Linux; elsewhere `BackendUnavailable` | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
-| Direct opening for Store calls | Linux on ext4, xfs or btrfs, macOS on apfs or hfs (one shared kernel); else `Unsupported`, no fallback | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
+| Direct opening for Store calls | Linux on ext4, xfs or btrfs, macOS on apfs or hfs (one shared kernel); else `Unsupported`, no fallback. A directory on 9p (a WSL2 Windows drive under `/mnt`) is refused for that place before its mode is checked, since 9p shows `0777` whatever `chmod` does | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | Cross-process writers (Linux and macOS) | Directory `flock` on the Store's parent directory; an uncoordinated raw SQLite writer still gets SQLite `Busy` | [`writer_admission.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lane/writer_admission.rs) |
 | PostgreSQL lane wait | `lock_timeout_ms`, default 30,000; then `Busy` | [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs) |
 | Rows per publication or `reserve` | `TRANSACTION_ROW_LIMIT` 8,191 | [`publication.rs`](../../../../engine/crates/layerfs-persistence/src/storage/publication.rs) |

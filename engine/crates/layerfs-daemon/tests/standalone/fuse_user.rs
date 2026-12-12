@@ -436,6 +436,57 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
     deadline_ok(started);
 }
 
+/// A new empty folder on a writable 9p filesystem (a WSL2 Windows drive under
+/// `/mnt`), or none where this machine has no such drive.
+fn on_a_windows_drive(label: &str) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        let (Some(_), Some(point), Some("9p")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        for parent in [Path::new(point).join("Users/Public"), PathBuf::from(point)] {
+            let target = parent.join(format!("layerfs-{label}-{}", std::process::id()));
+            if fs::create_dir(&target).is_ok() {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+/// A target on 9p (a WSL2 Windows drive) is refused `Invalid` at
+/// `attach:target`, before fusermount3 runs, naming its place (#1206).
+#[test]
+fn a_user_daemon_refuses_a_target_on_a_windows_drive() {
+    let Some(target) = on_a_windows_drive("9p") else {
+        eprintln!("NOT_RUN: no writable 9p mount (a WSL2 Windows drive) on this machine");
+        return;
+    };
+    let started = Instant::now();
+    let (directory, setup) = prepared("9p", user());
+    let daemon = start(directory, &setup, true);
+    let mut control = Control::new(&daemon);
+    let token = control.bind(4);
+    let reply = control.attach(token, false, None, Some(&target));
+    let mounted = row(&target);
+    fs::remove_dir(&target).unwrap();
+    match reply {
+        Reply::Refused(refusal) => {
+            assert_eq!(refusal.code, ControlCode::Invalid);
+            assert_eq!(refusal.phase, "attach:target");
+            assert!(
+                refusal.detail.contains("is on a 9p filesystem"),
+                "{refusal:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mounted.is_none());
+    deadline_ok(started);
+}
+
 /// On this route commands must share the daemon's identity: another
 /// command identity refuses startup before anything is served.
 #[test]
