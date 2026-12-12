@@ -3,7 +3,9 @@
 Publishing a task to `main`, pushing it upstream, keeping `main` in step
 with upstream, and exporting a folder. Add `--caller <caller>` to every
 call. git runs only on a host mount, where git and its credentials live;
-`<dir>` is a new empty folder in your scratch folder.
+`<dir>` is a new empty folder in your scratch folder. A host mount needs
+the project's Store on this host, or a PostgreSQL Store attached to it
+([setup](setup.md#1-decide)).
 
 **Contents:** [Deliver to main](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Push upstream and open the pull request](#push-upstream-and-open-the-pull-request) · [Sync main from upstream](#sync-main-from-upstream) · [Export a folder](#export-a-folder)
 

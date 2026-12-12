@@ -86,6 +86,9 @@ The user decides. Propose these with their cost, and record the answers
   `apple-container` or `lima`; on Linux `docker`. This host only for git, a
   pull request or a host-only check.
 - **Store:** SQLite, unless the user asks for PostgreSQL (several machines).
+  Git delivery needs a host mount, which a SQLite Store allows only on this
+  host: settle how the project reaches git before the import
+  ([setup](references/setup.md#1-decide)).
 - **Dependencies:** committed when installing is slow. **Build output:**
   rebuilt per mount, unless building is slow.
 

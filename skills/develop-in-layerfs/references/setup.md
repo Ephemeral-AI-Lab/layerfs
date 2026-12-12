@@ -18,6 +18,18 @@ Propose each answer with its cost, ask the user, and record it
 | Dependencies | committed, when installing is the slow part | installed per mount from a cache in the Sandbox's home | a large Commit whenever the lockfile changes |
 | Build output | rebuilt per mount | kept on a build Branch, when building is the slow part | one writer per build Branch, fixed mount names, pruning |
 
+A project delivered through git needs a host mount
+([this host](#7-this-host)), and a SQLite Store's Workspaces mount only on
+the Store's own machine: a SQLite Store on `docker` builds in an isolated
+Sandbox but cannot be host-mounted for git. Choose one of these with the
+user before the import:
+
+| For git delivery | Cost |
+| --- | --- |
+| SQLite Store on this host (`linux-host`, `macos-host`) | its Sandboxes run on this host too, with no isolation |
+| PostgreSQL Store attached to the Sandbox's machine and to this host | the PostgreSQL cost above |
+| SQLite Store on `docker`; deliver by [exporting](deliver.md#export-a-folder) the task into a git checkout outside LayerFS | a copy per delivery; the sync step does not apply |
+
 Upgrades, Branch removal, compaction and backups are always the user's.
 
 ## 2. In order
@@ -186,6 +198,10 @@ The Sandbox `host` (a mount with `--host --path <empty folder>`) runs
 commands on the user's computer with the user's files and credentials, and
 nothing isolates them. Use it only for git, a pull request, or a check that
 must run on this host's platform.
+
+A host mount is refused for a SQLite Store on another machine (`Store <store>
+is on machine docker; its Workspaces mount in a Sandbox there`, `Unsupported`):
+see the git delivery choice in [Decide](#1-decide).
 
 - macOS host mounts use NFS: `--writeback` is refused, and parallel builds
   inside one fail. Build in the Sandbox.
