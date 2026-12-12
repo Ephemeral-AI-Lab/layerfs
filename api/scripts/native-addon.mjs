@@ -32,8 +32,11 @@ for (const flag of remapFlags) {
   if (!existingRustflags.join(" ").includes(flag)) existingRustflags.push(flag);
 }
 const rustflags = existingRustflags.join(" ");
+// No --offline: a cold machine has no vendored or pre-populated registry,
+// so offline can only fail (cargo errors on the first missing crate). --locked
+// alone pins every dependency to Cargo.lock.
 const result = spawnSync("cargo", [
-  "+1.85.1", "build", "--manifest-path", "Cargo.toml", "--offline", "--locked",
+  "+1.85.1", "build", "--manifest-path", "Cargo.toml", "--locked",
   ...(profile === "release" ? ["--release"] : []), "-p", "layerfs-node",
   ...(features.length ? ["--features", features.join(",")] : []),
 ], { cwd: root, stdio: "inherit", env: { ...process.env, CARGO_TARGET_DIR: target, RUSTFLAGS: rustflags } });
