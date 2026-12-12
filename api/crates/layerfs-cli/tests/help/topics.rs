@@ -103,6 +103,44 @@ fn a_wrong_command_line_names_what_is_wrong_and_shows_the_usage() {
         err.contains("takes 3 arguments; `/b` is one too many"),
         "{err}"
     );
+    // too many positionals are the mistake even when an option follows them
+    let err = wrong(&["file", "stat", "shop/web", "main", "/a", "/b", "--bogus"]);
+    assert!(
+        err.starts_with("layerfs: file stat takes 3 arguments; `/b --bogus` are too many\n"),
+        "{err}"
+    );
+    // an unquoted command line is named quoted, with or without an option
+    // among its words (#1204)
+    let err = wrong(&["workspace", "exec", "host:x", "git", "status"]);
+    assert!(
+        err.starts_with(
+            "layerfs: workspace exec takes 2 arguments; `status` is one too many; \
+             quote the command line as one word: 'git status'\n"
+        ),
+        "{err}"
+    );
+    let err = wrong(&["workspace", "exec", "host:x", "git", "status", "--short"]);
+    assert!(
+        err.starts_with(
+            "layerfs: workspace exec takes 2 arguments; `status --short` are too many; \
+             quote the command line as one word: 'git status --short'\n"
+        ),
+        "{err}"
+    );
+    // an option before the family: the same words, options after the call
+    let err = wrong(&["--caller", "me", "machine", "list"]);
+    assert_eq!(
+        err,
+        "layerfs: no command `--caller`; options go after the call: \
+         `layerfs machine list --caller me`\n"
+    );
+    let err = wrong(&["--json", "nothing"]);
+    assert!(
+        err.starts_with(
+            "layerfs: no command `--json`; options go after the call: `layerfs <family> <call>"
+        ),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(home);
 }
 
