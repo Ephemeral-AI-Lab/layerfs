@@ -20,5 +20,8 @@
     "@layerfs/node": "file:../node",
     "@modelcontextprotocol/sdk": "1.32.2"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "cross-spawn": "7.1.2"
+  }
 }
