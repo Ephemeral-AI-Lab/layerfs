@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Keep the skill mirrors identical to the skills under skills/.
 
-Each skill is authored once, under skills/<name> (develop-in-layerfs and
-contribute-to-layerfs, which links to it), and shipped to the harnesses that
-read a folder of skills: .claude/skills/ and .agents/skills/. Run this after
-any change under one of them.
+Each skill is authored once, under skills/<name> (develop-in-layerfs,
+contribute-to-layerfs, which links to it, and ephemeral-ai-lab-optimization-skill),
+and shipped to the harnesses that read a folder of skills: .claude/skills/ and
+.agents/skills/. Run this after any change under one of them.
 
     python3 tools/sync_skill_formats.py          # copy the skills to both mirrors
     python3 tools/sync_skill_formats.py --check  # exit 1 if a mirror differs
@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SKILLS = ("develop-in-layerfs", "contribute-to-layerfs")
+SKILLS = ("develop-in-layerfs", "contribute-to-layerfs", "ephemeral-ai-lab-optimization-skill")
 MIRROR_ROOTS = (ROOT / ".claude" / "skills", ROOT / ".agents" / "skills")
 SKIP_DIRS = {"__pycache__"}
 SKIP_NAMES = {".DS_Store"}
