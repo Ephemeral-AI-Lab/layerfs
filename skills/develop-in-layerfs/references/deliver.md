@@ -1,19 +1,30 @@
 # Deliver
 
-Publishing a task to `main`, pushing it upstream, keeping `main` in step
-with upstream, and exporting a folder. Add `--caller <caller>` to every
-call. git runs only on a host mount, where git and its credentials live;
-`<dir>` is a new empty folder in your scratch folder. A host mount needs
-the project's Store on this host, or a PostgreSQL Store attached to it
-([setup](setup.md#1-decide)).
+Getting a task onto `main`, keeping `main` in step with upstream, and
+exporting a folder. Add `--caller <caller>` to every call. git runs only on
+a host mount, where git and its credentials live; `<dir>` is a new empty
+folder in your scratch folder. A host mount needs the project's Store on
+this host, or a PostgreSQL Store attached to it ([setup](setup.md#1-decide)).
 
-**Contents:** [Deliver to main](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Push upstream and open the pull request](#push-upstream-and-open-the-pull-request) · [Sync main from upstream](#sync-main-from-upstream) · [Export a folder](#export-a-folder)
+**Contents:** [How main moves](#how-main-moves) · [Deliver](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Open the pull request](#open-the-pull-request) · [Review rounds and newer main](#review-rounds-and-newer-main) · [Sync main from upstream](#sync-main-from-upstream) · [Export a folder](#export-a-folder)
+
+## How main moves
+
+| The project | `main` moves by | A task is delivered by |
+| --- | --- | --- |
+| has no git upstream | `branch publish` of a delivered task | publishing it ([Deliver](#deliver-to-main), step 7) |
+| has a git upstream (GitHub, GitLab, …) | only a [sync from upstream](#sync-main-from-upstream), after upstream merges | a pull request ([Open the pull request](#open-the-pull-request)); never a publish |
+
+With a git upstream the merge happens upstream, by the repository's own
+rule (squash, rebase or a merge commit), and `main` takes it by a sync.
+Nothing else moves `main`, so the sync is always a fast-forward. Never
+publish a task to such a `main`: upstream does not have it, and the next
+sync is refused.
 
 ## Deliver to main
 
 The gate runs on `<task>` with `main` already merged in, so its counts
-are known before the merge message is written, and the publish that
-follows takes seconds, not a gate's length.
+are known before the delivery message is written.
 
 1. **Save `main`'s head.** Everything below is checked against it.
 
@@ -46,77 +57,100 @@ follows takes seconds, not a gate's length.
    the saved head, never `--from main`: once `main` moves, that lists
    other agents' new work as removed or modified, which looks like a
    revert.
-7. **One git commit**, on a host mount of `<task>-pub` (skip when the
-   project has no git upstream). `main` shows the published Commit's
-   message, so this last Commit carries the delivery message:
+7. **Hand it over:**
+   - **No git upstream: publish** at once, by hand after reading the gate
+     (never `gate && publish`), refusing if `main` moved since step 4:
 
-   ```bash
-   mkdir -p <dir>
-   layerfs workspace mount --caller <caller> <project> <task>-pub --host --path <dir> --name <task>-pub || exit
-   git -C <dir> add -A && git -C <dir> commit -m '<the message upstream expects>'
-   layerfs workspace commit --caller <caller> host:<task>-pub -m '<task> on main; gate <passed>/<total>' || exit
-   layerfs workspace unmount --caller <caller> host:<task>-pub
-   ```
+     ```bash
+     layerfs branch publish --caller <caller> <project> <task>-pub --expected "$H"
+     ```
 
-   Make no other Commit on `<task>-pub`: a later one replaces the
-   delivery message on `main`.
-8. **Publish** at once, by hand after reading the gate (never `gate &&
-   publish`), refusing if `main` moved since step 4:
+   - **A git upstream: [open the pull request](#open-the-pull-request)**
+     from `<task>-pub`. Publish nothing.
 
-   ```bash
-   layerfs branch publish --caller <caller> <project> <task>-pub --expected "$H"
-   ```
-
-9. **Push upstream** ([below](#push-upstream-and-open-the-pull-request)).
-   `<task>` stays as the record; `<task>-pub` is plumbing, which you may
-   remove unless the project keeps every Branch.
+`<task>` stays as the record. `<task>-pub` (and a review round's
+`<task>-pub-N`) is plumbing: once published, or once its pull request is
+merged and `main` is synced, you may remove it unless the project keeps
+every Branch.
 
 ## When delivery fails
 
 | What failed | Do |
 | --- | --- |
 | step 2, `Conflict` with `conflicts` | [resolve it on `<task>`](work.md#resolve-a-conflict), then go on from step 2 |
-| step 3, the gate fails or counts short | publish nothing; fix on `<task>` with `file` calls (a short count: the freshness step), then gate again |
-| step 5 or 8, `Conflict` with `commit` (main moved) | leave `<task>-pub` unpublished (never reuse it); set `H` to `main`'s new head and go back to step 2; deliver as `<task>-pub-2`, then `-3`. A name stays taken even after a removal, and the git commit must be remade there |
+| step 3, the gate fails or counts short | deliver nothing; fix on `<task>` with `file` calls (a short count: the freshness step), then gate again |
+| step 5 or 7, `Conflict` with `commit` (main moved) | leave `<task>-pub` unpublished (never reuse it); set `H` to `main`'s new head and go back to step 2; deliver as `<task>-pub-2`, then `-3`. A name stays taken even after a removal |
 | step 5, the diff from `<task>` has rows other than `mtime` | `main` moved between steps 4 and 5: as above |
 | step 6, unexpected paths | remove them on `<task>` (`file rm`), then go back to step 3 |
-| step 7, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
-| step 7, `git commit` needs an identity | ask the user; do not invent a name or email |
-| step 8, exit 3 | `layerfs branch get <project> main`: if its head is `<task>-pub`'s head, it landed |
-| step 9, push rejected as not a fast-forward | upstream gained commits: [sync `main`](#sync-main-from-upstream), deliver again, push again. Never force-push |
-| step 9, push needs credentials | ask the user; never put a token on a command line |
+| step 7, publish exit 3 | `layerfs branch get <project> main`: if its head is `<task>-pub`'s head, it landed |
+| pull request, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
+| pull request, `git commit` needs an identity | ask the user; do not invent a name or email |
+| pull request, push rejected as not a fast-forward | someone else pushed to the pull request's branch: stop and ask. Never force-push |
+| pull request, push needs credentials | ask the user; never put a token on a command line |
 
-## Push upstream and open the pull request
+## Open the pull request
 
-A publication does not reach the git remote. Push from a host mount of a
-plumbing Branch forked from the new `main`; `HEAD` there is the git commit
-made in step 7.
-
-An issue or pull request on a LayerFS repository (layerfs, dsh-layerfs,
-layerfs-project) also needs its log tag, evidence and commit trailers:
-follow [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md)
-from step 7 on.
+`<task>-pub` holds the delivered tree, and its `.git` holds the upstream
+commit `main` was last synced to. One git commit on top of it is the pull
+request:
 
 ```bash
-layerfs branch fork --caller <caller> <project> push-<task> main
 mkdir -p <dir>
-layerfs workspace mount --caller <caller> <project> push-<task> --host --path <dir> --name push-<task> || exit
-git -C <dir> push origin HEAD:refs/heads/<task>
-(cd <dir> && gh pr create --head <task> --base main --title '<title>' --body '<body>')
-layerfs workspace unmount --caller <caller> host:push-<task> --discard
-layerfs branch remove --caller <caller> <project> push-<task>
+layerfs workspace mount --caller <caller> <project> <task>-pub --host --path <dir> --name <task>-pub || exit
+git -C <dir> add -A && git -C <dir> commit -m '<the message upstream expects>' || exit
+git -C <dir> push origin HEAD:refs/heads/<task> || exit
+layerfs workspace commit --caller <caller> host:<task>-pub -m '<task>: pull request commit' || exit
+layerfs workspace unmount --caller <caller> host:<task>-pub
+gh pr create --repo <owner>/<repo> --head <task> --base main --title '<title>' --body-file <scratch>/body.md
 ```
 
-- `--discard`: a push writes git's own refs and logs in the mount, nothing
-  the project tracks.
-- **Landing after review:** the same steps with a new Branch name and
-  `git -C <dir> push origin HEAD:main`, a fast-forward that shows the pull
-  request merged. Never use the remote's squash or rebase merge: the
-  histories split and the next sync is refused. Land in publish order.
+- The `workspace commit` keeps the git commit on `<task>-pub`: the record
+  of what was pushed.
+- **A LayerFS repository** (layerfs, dsh-layerfs, layerfs-project) needs
+  evidence and trailers in this commit: follow
+  [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md#make-the-evidence)
+  from "Make the evidence", before the git commit. A documentation-only
+  change needs neither.
+- Without write access, push to your fork and pass
+  `--head <your login>:<task>`.
+- Upstream merges it, by its own rule. Never push to upstream's `main`
+  yourself. Then [sync `main`](#sync-main-from-upstream).
+
+## Review rounds and newer main
+
+A review change, or upstream asking for a newer `main` (a conflict, or a
+rule that the branch be up to date), is handled the same way: deliver
+again, then join the new tree to the pull request's branch with git so the
+push stays a fast-forward.
+
+1. **The change on `<task>`:** fix it with `file` calls; for a newer
+   `main`, [sync `main`](#sync-main-from-upstream) first.
+2. **Deliver again, to `<task>-pub-2`** (then `-3`; never reuse a `-pub`
+   name): [Deliver to main](#deliver-to-main), steps 1 to 6. It takes the
+   current `main` and gates the result.
+3. **Join it to the pull request and push:**
+
+   ```bash
+   mkdir -p <dir>
+   layerfs workspace mount --caller <caller> <project> <task>-pub-2 --host --path <dir> --name <task>-pub-2 || exit
+   git -C <dir> fetch origin refs/heads/<task> || exit
+   git -C <dir> add -A && git -C <dir> commit -m '<what the round changed>' || exit
+   git -C <dir> merge -s ours --no-edit FETCH_HEAD || exit     # keeps the gated tree; the pull request's head becomes a parent
+   git -C <dir> push origin HEAD:refs/heads/<task> || exit
+   layerfs workspace commit --caller <caller> host:<task>-pub-2 -m '<task>: review round' || exit
+   layerfs workspace unmount --caller <caller> host:<task>-pub-2
+   ```
+
+- `-s ours` records the pull request's head as a parent and keeps exactly
+  the tree you gated; the squash merge flattens both commits.
+- Never merge `<task>` into an older `<task>-pub`: after a sync both sides
+  changed `/.git`, and the merge conflicts there.
 
 ## Sync main from upstream
 
-`main` follows upstream by fast-forward only.
+`main` follows upstream by fast-forward only, and every sync names the
+upstream commit it took. Sync after each upstream merge, and before a
+task forks when upstream has moved.
 
 ```bash
 H=$(layerfs branch get --caller <caller> <project> main --json | jq -r .commit)
@@ -131,12 +165,13 @@ layerfs branch remove --caller <caller> <project> sync-<date>
 ```
 
 - `--ff-only`: a plain pull can make a merge commit by itself.
+- If the pull changed nothing, the commit answers `unchanged`; skip the
+  publish. The last sync Commit already names that upstream commit.
+- If the pull refuses because both sides gained work, something was
+  published to `main` that upstream does not have: stop and tell the user.
+  Never merge it away.
 - The message names the upstream commit: the [build check](update.md#the-target-commit)
   reads it to learn which git commit `main` holds.
-- If the pull changed nothing, the commit answers `unchanged`; skip the
-  publish.
-- If both sides gained work, the pull refuses: treat the merge of
-  `origin/main` as a task of its own, built and tested before publishing.
 
 ## Export a folder
 

@@ -1,6 +1,6 @@
 ---
 name: develop-in-layerfs
-description: Use when a coding agent develops a project inside LayerFS with the `layerfs` command, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch"). Covers choosing the machine and Store, importing a project and setting it up once, then per task forking a Branch, reading and editing with `layerfs file` calls, building and testing with `layerfs workspace exec` in a Sandbox, resolving merge conflicts, delivering to main and upstream, and cleaning up; several agents on one project, expensive dependencies or build output (a Rust workspace: two Stores and one kept build of main), and diagnosing refusals, lost Sandboxes and stale builds.
+description: Use when a coding agent develops a project inside LayerFS with the `layerfs` command, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch"). Covers choosing the machine and Store, importing a project and setting it up once, then per task forking a Branch, reading and editing with `layerfs file` calls, building and testing with `layerfs workspace exec` in a Sandbox, resolving merge conflicts, delivering to main and upstream, and cleaning up; several agents on one project, expensive dependencies or build output, and diagnosing refusals, lost Sandboxes and stale builds.
 ---
 
 # Develop a project inside LayerFS
@@ -22,6 +22,9 @@ one lacks options the skill names and fixes the work may need.
 - **Target:** the head of the LayerFS Branch the work depends on, as a git
   commit: upstream `main` unless the task names another Branch. Where it
   comes from: [update](references/update.md#the-target-commit).
+- **Behind or ahead:** two `git log` ranges in the clone the installed
+  build came from (`<clone>`: `command -v layerfs` runs from its
+  `target/`), as step 0 shows.
 
 | The installed build | Then |
 | --- | --- |
@@ -50,7 +53,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | **machine** | where Stores and Sandboxes live: `docker`, `apple-container`, `lima`, or this host (`macos-host`, `linux-host`) |
 | **Store** | the database of projects and history: SQLite on one machine, or PostgreSQL several machines reach. The only durable copy |
 | **project** | a folder tree with history in a Store, written `<store>/<name>` |
-| **Branch** | a line of Commits. `main` is the published one; it is read-only and moves only by `branch publish` |
+| **Branch** | a line of Commits. `main` is the published one; it is read-only and moves only by `branch publish`, and in a project with a git upstream only a sync from upstream publishes to it ([deliver](references/deliver.md#how-main-moves)) |
 | **Commit** | a saved tree. Every `file` write and every `workspace commit` makes one |
 | **Sandbox** | an isolated place on a machine that runs commands, as an ordinary user. Shared between agents and projects; disposable |
 | **Workspace** | a Branch mounted in a Sandbox, written `<sandbox>:<name>`. Commands run in its tree |
@@ -142,8 +145,10 @@ The user decides. Propose these with their cost, and record the answers
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after
    `main` moves.
-6. **Deliver by merging onto the latest `main` and publishing once,** after
-   reading the [gate](references/work.md#a-gate)'s output. Never `--force`.
+6. **Deliver by merging onto the latest `main`,** after reading the
+   [gate](references/work.md#a-gate)'s output: publish once when the
+   project has no git upstream; open a pull request when it has one, and
+   let `main` take the upstream merge by a sync. Never `--force`.
 7. **The user decides what is removed, compacted or upgraded.**
 8. **Work on the project through `layerfs`, never through copies.** Read,
    create and change the project's files with `file` calls straight on your
@@ -185,9 +190,12 @@ with `|| exit`, so a refusal stops the call (rule 10). Each block below is
 one tool call.
 
 ```bash
-# 0. once per task: the installed build and its target (Your build)
-layerfs --version --json | jq -r '.commit + (if .dirty then " dirty" else "" end)'
-git ls-remote https://github.com/Ephemeral-AI-Lab/layerfs refs/heads/main
+# 0. once per task: the installed build <I> against its target <T> (Your build)
+layerfs --version --json | jq -r '.commit + (if .dirty then " dirty" else "" end)'    # <I>
+git ls-remote https://github.com/Ephemeral-AI-Lab/layerfs refs/heads/main             # <T>; developing LayerFS: the Store's sync Commit (update)
+git -C <clone> fetch -q origin
+git -C <clone> log --oneline <I>..<T>     # what the build lacks: empty means current
+git -C <clone> log --oneline <T>..<I>     # what it has beyond the target: lines mean ahead
 ```
 
 ```bash
@@ -251,7 +259,7 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | --- | --- |
 | [setup](references/setup.md) | first time on a project: decide, machine, Store, Sandbox, import, the `setup` Branch, the record |
 | [work](references/work.md) | each task: edit, run, build, test, take newer `main`, resolve a conflict, resume a task |
-| [deliver](references/deliver.md) | publishing to `main`, pushing upstream and opening the pull request, syncing `main`, exporting |
+| [deliver](references/deliver.md) | delivering a task: publishing to `main`, or a pull request when the project has a git upstream; review rounds; syncing `main`; exporting |
 | [cli](references/cli.md) | every call and option, output and exit codes, sharp edges |
 | [diagnose](references/diagnose.md) | a refusal, a doctor finding, a lost Sandbox, a stale build, a full disk; reading what a run did |
 | [clean up](references/cleanup.md) | the end of a task |

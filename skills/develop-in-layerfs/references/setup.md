@@ -107,7 +107,10 @@ import: each step needs the one before.
    --from main` and ask to publish it: `layerfs branch publish <project>
    setup --expected <main's head>` (read the head with `branch get <project>
    main`). Until it is published, fork every task from `setup`, not `main`,
-   so tasks see `/.lww` and the record.
+   so tasks see `/.lww` and the record. With a git upstream, `setup` is
+   delivered like a task, by pull request
+   ([deliver](deliver.md#how-main-moves)), and `main` takes it by a sync
+   once upstream merges it; fork from `setup` until then.
 
 **Check:** `project get` is `ready`; `sandbox doctor <sandbox>` is `ok`; a
 mount and `workspace exec <ws> true` work; `home doctor` has no errors.

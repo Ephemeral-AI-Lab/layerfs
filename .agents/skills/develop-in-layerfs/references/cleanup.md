@@ -19,7 +19,8 @@ and the record kept. Add `--caller <caller>` to every call.
 5. **Remove only Sandboxes you made** and nobody else uses; say which you
    left running and why.
 6. **Remove your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
-   `check-…`) once their step is done.
+   `check-…`) once their step is done; a pull request's `<task>-pub` once
+   it is merged and `main` is synced.
 7. **Report:** the task Branch and its head Commit, the checks and their
    results, anything still running, anything you could not resolve.
 
