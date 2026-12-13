@@ -5,7 +5,10 @@ description: Use when a coding agent develops a project inside LayerFS with the 
 
 # Develop a project inside LayerFS
 
-The only interface is the `layerfs` command.
+The only interface is the `layerfs` command. The commands here also use
+`jq` (to read `--json` answers), and delivery uses `git` and `gh` on this
+computer: check `command -v layerfs jq git gh` once, and ask the user for
+what is missing.
 
 **Contents:** [Your build](#your-build) · [Words](#words) · [Placeholders](#placeholders) · [Caller](#the-caller) · [Defaults](#defaults) · [Rules](#rules) · [A task in tool calls](#a-task-in-tool-calls) · [Safety](#safety) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
 
@@ -13,12 +16,29 @@ The only interface is the `layerfs` command.
 
 This skill describes the LayerFS source it ships with, at the same
 repository commit. The installed `layerfs` can be another build; an older
-one lacks options the skill names.
+one lacks options the skill names and fixes the work may need.
 
-- **Check once per session:** `layerfs --version --json` answers the
-  installed build as `.commit`. When it differs from the commit of the
-  checkout your copy of the skill comes from (`git -C <checkout> rev-parse
-  HEAD`), expect differences.
+**Before every task, check the installed build against its target**
+([step 0](#a-task-in-tool-calls)):
+
+- **Installed:** `layerfs --version --json` answers `.commit` and `.dirty`.
+- **Target:** the head of the LayerFS Branch the work depends on, as a git
+  commit: upstream `main` unless the task names another Branch. Where it
+  comes from: [update](references/update.md#the-target-commit).
+- **Behind or ahead:** two `git log` ranges in the clone the installed
+  build came from (`<clone>`: `command -v layerfs` runs from its
+  `target/`), as step 0 shows.
+
+| The installed build | Then |
+| --- | --- |
+| is the target | go on |
+| is behind, and the task needs nothing it lacks | go on; name both commits in your first report |
+| is behind, and the task needs a newer call, option or fix | stop; ask the user to [update](references/update.md) |
+| is ahead of the target, or `dirty` | built from unpublished source: say so, and never report its results as the target's |
+
+The user decides when to update: a `machine start` with the new build
+closes every Sandbox and mount on that machine, other agents' too.
+
 - **`layerfs help <family> <call>` wins** over this skill for the options
   and answers of the build in front of you.
 - **An option refused as unknown** (exit 2, `unknown option`, nothing was
@@ -36,7 +56,7 @@ one lacks options the skill names.
 | **machine** | where Stores and Sandboxes live: `docker`, `apple-container`, `lima`, or this host (`macos-host`, `linux-host`) |
 | **Store** | the database of projects and history: SQLite on one machine, or PostgreSQL several machines reach. The only durable copy |
 | **project** | a folder tree with history in a Store, written `<store>/<name>` |
-| **Branch** | a line of Commits. `main` is the published one; it is read-only and moves only by `branch publish` |
+| **Branch** | a line of Commits. `main` is the published one; it is read-only and moves only by `branch publish`, and in a project with a git upstream only a sync from upstream publishes to it ([deliver](references/deliver.md#how-main-moves)) |
 | **Commit** | a saved tree. Every `file` write and every `workspace commit` makes one |
 | **Sandbox** | an isolated place on a machine that runs commands, as an ordinary user. Shared between agents and projects; disposable |
 | **Workspace** | a Branch mounted in a Sandbox, written `<sandbox>:<name>`. Commands run in its tree |
@@ -44,8 +64,9 @@ one lacks options the skill names.
 | **overlay** | a Workspace's uncommitted changes, kept on the Sandbox's disk until unmount |
 | **doctor** | a read-only health check: `home doctor`, `store doctor <store>`, `sandbox doctor <sandbox>` |
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
-| **build Branch** | a Branch of a separate `<name>-target` project that holds build output, kept warm from task to task |
+| **build Branch** | a Branch of the project `<build-store>/<name>` in a separate build Store, named like the source project, that holds build output, kept warm from task to task |
 | **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
+| **export** | a copy of a Branch's committed tree, or of one folder of it, in a folder on this computer (`project export`): what a program or a check that must run here reads. Never edited; made again after each Commit |
 
 ## Placeholders
 
@@ -67,7 +88,9 @@ Pass `--caller <caller>` on every call. A call without a caller is refused
 before it does anything; only `layerfs help` and `layerfs --version` take
 none. `LAYERFS_CALLER` works too, but a Bash tool call is a new shell and an
 export does not reach the next one. If your harness sets a caller, use that
-one.
+one. A `LAYERFS_CALLER` already in your shell may be the user's own
+(`user_<login>`, from their profile): pass `--caller` anyway; it wins over
+the variable.
 
 | Who | `<caller>` |
 | --- | --- |
@@ -83,14 +106,27 @@ The user decides. Propose these with their cost, and record the answers
 ([setup](references/setup.md#1-decide)).
 
 - **Machine:** the one the user names; else on macOS `docker`, then
-  `apple-container` or `lima`; on Linux `docker`. This host only for git, a
-  pull request or a host-only check.
+  `apple-container` or `lima`; on Linux `docker`. This host: a mount only
+  for git and a pull request; what must run here (a host program that loads
+  the build, a check that needs this platform) runs from an export
+  ([work](references/work.md#run-on-this-computer)).
 - **Store:** SQLite, unless the user asks for PostgreSQL (several machines).
   Git delivery needs a host mount, which a SQLite Store allows only on this
   host: settle how the project reaches git before the import
   ([setup](references/setup.md#1-decide)).
 - **Dependencies:** committed when installing is slow. **Build output:**
-  rebuilt per mount, unless building is slow.
+  rebuilt per mount, unless building is slow; then kept in a second Store,
+  one build of `main` that every task mounts warm and discards
+  ([Rust example](examples/rust-layerfs.md)).
+- **Rust (cargo): already decided.** Two Stores, one for the source and one
+  for build output, and one stripped build of `main` with its test
+  executables kept, saved once per new `main`, that every task mounts warm
+  and discards. Propose it as the default; do not measure the alternatives
+  again. On LayerFS's own 23-crate workspace (2026-12-13) a check with no
+  change took 5 s on a fresh mount (466 s with the test executables
+  pruned), and each new `main` stored about 136 MB; time your own first
+  build and record it ([Rust example](examples/rust-layerfs.md),
+  [measurements](experiments/rust-build-shape.md)).
 
 ## Rules
 
@@ -118,8 +154,10 @@ The user decides. Propose these with their cost, and record the answers
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after
    `main` moves.
-6. **Deliver by merging onto the latest `main` and publishing once,** after
-   reading the [gate](references/work.md#a-gate)'s output. Never `--force`.
+6. **Deliver by merging onto the latest `main`,** after reading the
+   [gate](references/work.md#a-gate)'s output: publish once when the
+   project has no git upstream; open a pull request when it has one, and
+   let `main` take the upstream merge by a sync. Never `--force`.
 7. **The user decides what is removed, compacted or upgraded.**
 8. **Work on the project through `layerfs`, never through copies.** Read,
    create and change the project's files with `file` calls straight on your
@@ -129,7 +167,9 @@ The user decides. Propose these with their cost, and record the answers
    file in your scratch folder or with your harness's file tools and push it
    back: the copy is stale as soon as another agent commits. Scratch is for
    notes and copies of logs. Run every check, a syntax check included, with
-   `workspace exec` in a Sandbox, never on this computer. Never edit inside
+   `workspace exec` in a Sandbox. What must run on this computer runs from
+   an export of a Commit, never from a mount or the user's folder
+   ([work](references/work.md#run-on-this-computer)). Never edit inside
    a mount or in the user's folder: a `file` call is a Commit every agent
    sees at once, and an edit in a mount is lost with it.
 9. **Guard every write that creates or replaces a file.** `file write` over
@@ -159,6 +199,15 @@ The user decides. Propose these with their cost, and record the answers
 One Bash tool call can hold several `layerfs` calls; each write in it ends
 with `|| exit`, so a refusal stops the call (rule 10). Each block below is
 one tool call.
+
+```bash
+# 0. once per task: the installed build <I> against its target <T> (Your build)
+layerfs --version --json | jq -r '.commit + (if .dirty then " dirty" else "" end)'    # <I>
+git ls-remote https://github.com/Ephemeral-AI-Lab/layerfs refs/heads/main             # <T>; developing LayerFS: the Store's sync Commit (update)
+git -C <clone> fetch -q origin
+git -C <clone> log --oneline <I>..<T>     # what the build lacks: empty means current
+git -C <clone> log --oneline <T>..<I>     # what it has beyond the target: lines mean ahead
+```
 
 ```bash
 # 1. once per task: fork
@@ -213,18 +262,21 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
   meant to change.
 - `workspace list --by <caller>` is empty.
 - `home doctor` reports no error you caused.
+- Your report names the LayerFS build you worked with (`layerfs --version`).
 
 ## Where the details are
 
 | Page | Read it when |
 | --- | --- |
 | [setup](references/setup.md) | first time on a project: decide, machine, Store, Sandbox, import, the `setup` Branch, the record |
-| [work](references/work.md) | each task: edit, run, build, test, take newer `main`, resolve a conflict, resume a task |
-| [deliver](references/deliver.md) | publishing to `main`, pushing upstream and opening the pull request, syncing `main`, exporting |
+| [work](references/work.md) | each task: edit, run, build, test, run on this computer from an export, take newer `main`, resolve a conflict, resume a task |
+| [deliver](references/deliver.md) | delivering a task: publishing to `main`, or a pull request when the project has a git upstream; review rounds; syncing `main`; exporting |
 | [cli](references/cli.md) | every call and option, output and exit codes, sharp edges |
 | [diagnose](references/diagnose.md) | a refusal, a doctor finding, a lost Sandbox, a stale build, a full disk; reading what a run did |
 | [clean up](references/cleanup.md) | the end of a task |
-| [Rust example](examples/rust-layerfs.md) | building is the slow part |
+| [update](references/update.md) | the installed build is behind its target: update from upstream, or build from the Store when you develop LayerFS |
+| [Rust example](examples/rust-layerfs.md) | a Rust (cargo) project, or any project whose build takes minutes: two Stores and one kept build of `main`, the decided shape |
 | [TypeScript example](examples/node-typescript.md) | installing dependencies is the slow part |
 | [several agents](examples/multi-agent.md) | a task split between a lead and subagents |
+| [experiments](experiments/README.md) | before changing a default: what was measured, why it was chosen, and the lessons that shaped the skill |
 | [contribute-to-layerfs](../contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository |

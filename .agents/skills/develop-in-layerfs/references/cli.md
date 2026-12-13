@@ -71,7 +71,7 @@ is refused.
 | `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
 | `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
 | `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |
-| `project init <project> <folder> [--progress]`; `project export <project> <folder> [--branch B]` | import; export |
+| `project init <project> <folder> [--progress]`; `project export <project> <folder> [--branch B] [--at C] [--path P] [--build-against C]` | import; export: a copy of a committed tree on this computer, into an absent or empty folder (`--path` one folder or file; a file needs an absent destination) ([work](work.md#run-on-this-computer)) |
 | `project get <project>`; `project stats <project> [--branch B]` | state; sizes (of `main` unless `--branch`) |
 
 `--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,
@@ -102,7 +102,7 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `sandbox create <name> --machine M [--image I] [--workspaces K]` | `K`: Workspaces per daemon (one daemon per Store), default 16 |
 | `sandbox list [--project P]`; `sandbox get <sandbox> [--with stats]` | Sandboxes, their Workspaces, running commands, overlay sizes |
 | `workspace mount <project> <branch> --sandbox S --name N [--writeback]` | answers `workspace` (the `<ws>` handle) and `path` |
-| `workspace mount <project> <branch> --host --path <empty folder> --name N` | a host mount, `host:<name>`; for git and pull requests |
+| `workspace mount <project> <branch> --host --path <empty folder> --name N [--allow-other]` | a host mount, `host:<name>`; for git and pull requests; `--allow-other` lets Windows programs open it on WSL2 (needs `user_allow_other` in `/etc/fuse.conf`) |
 | `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin] [--stream]` | one `bash -c` in the Workspace's root; `--stream` writes output as it comes |
 | `workspace cancel <ws> [--exec E]` | ends every running command of the Workspace, or one |
 | `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained |
@@ -140,7 +140,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `branch list` answers one page (`more: … --cursor`) | for one Branch's head use `branch get <project> <branch> --json \| jq -r .commit`, never `branch list \| awk`; check a looked-up id is non-empty before passing it to a guard |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
-| `file grep` takes a regular expression, and has no `-n`, `-i` or `-r` | `--fixed` for literal text, `--ignore-case`, `-A`/`-B`/`-C N` for context; line numbers always print, folders are searched whole; `layerfs help file grep` |
+| `file grep` takes a regular expression and has no `-r` | `--fixed` for literal text, `-i` (`--ignore-case`), `-A`/`-B`/`-C N` for context; line numbers always print (`-n` is accepted and changes nothing), folders are searched whole; `layerfs help file grep` |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
 | A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |

@@ -64,8 +64,9 @@ pub enum Mounting {
     #[default]
     Direct,
     /// The daemon is an ordinary user and its commands share its identity:
-    /// setuid `fusermount3` mounts without `allow_other` and hands the
-    /// device back; detach is `fusermount3 -u`.
+    /// setuid `fusermount3` mounts without `allow_other` (unless the mount
+    /// asks for it, #1207) and hands the device back; detach is
+    /// `fusermount3 -u`.
     User,
 }
 
@@ -100,10 +101,17 @@ pub(crate) fn attach(device: &OwnedFd, target: &Path, uid: u32, gid: u32) -> Res
 /// [`attach`] without `allow_other`, so only the daemon's own identity (the
 /// commands') reaches it; the helper adds `nosuid`, `nodev`, `user_id` and
 /// `group_id`. The source stays `layerfs` and the type `fuse`, so the abort
-/// control binds as for a direct mount.
-pub(crate) fn attach_user(target: &Path) -> Result<OwnedFd, crate::fusermount::Refused> {
+/// control binds as for a direct mount. With `allow_other` (opt-in, #1207)
+/// other identities enter too, under the same kernel permission checks:
+/// WSL's `\\wsl.localhost` server among them, which runs as root. The
+/// helper refuses it unless `/etc/fuse.conf` holds `user_allow_other`.
+pub(crate) fn attach_user(
+    target: &Path,
+    allow_other: bool,
+) -> Result<OwnedFd, crate::fusermount::Refused> {
+    let shared = if allow_other { "allow_other," } else { "" };
     let options = format!(
-        "nosuid,nodev,noatime,default_permissions,fsname={SOURCE},max_read={}",
+        "nosuid,nodev,noatime,{shared}default_permissions,fsname={SOURCE},max_read={}",
         layerfs_overlay::READ_WINDOW
     );
     crate::fusermount::mount(target, &options)

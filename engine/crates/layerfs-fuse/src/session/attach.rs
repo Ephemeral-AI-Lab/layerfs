@@ -77,7 +77,7 @@ impl KernelSession {
             }
             // The helper opens the device, mounts and hands it back. A
             // refusal says whether anything of it may remain.
-            Mounting::User => match mount::attach_user(&config.directory) {
+            Mounting::User => match mount::attach_user(&config.directory, config.allow_other) {
                 Ok(device) => device,
                 Err(refused) if refused.settled => {
                     return Err(unmounted(AttachPhase::Mount, refused.cause, true, &queue))
@@ -122,7 +122,8 @@ impl KernelSession {
         let mut options = Config::default();
         // Kernel permission checks, not a library uid filter, decide access:
         // with `allow_other` (direct) the command identity differs from the
-        // mount owner; without it (user) only the owner's identity enters.
+        // mount owner; without it (user) only the owner's identity enters,
+        // and a user mount that asked for it admits others too (#1207).
         options.acl = SessionACL::All;
         options.n_threads = Some(RECEIVE_LOOPS);
         // The session takes the only descriptor: losing it aborts the connection.

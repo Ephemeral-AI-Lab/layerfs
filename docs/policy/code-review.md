@@ -337,8 +337,10 @@ says (owner, 2026-12-12; blank issues are off).
 
 **Triage check.** The `triage` workflow
 ([.github/workflows/triage.yml](../../.github/workflows/triage.yml),
-[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue
-and pull request, label change, and `Implementation approval` comment. It
+[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue,
+label change and `Implementation approval` comment, and every 15 minutes on
+the open pull requests updated in the last hour (GitHub blocks
+`pull_request_target` on public repositories by default). It
 reads only the body, labels, events and comments through the GitHub API and
 never runs contributed code; it gates nothing.
 
@@ -346,7 +348,7 @@ never runs contributed code; it gates nothing.
 | --- | --- |
 | `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
 | `cannot-run` | the issue is a `Cannot run LayerFS` report |
-| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow) |
 
 It applies the proposed labels that exist: the priority, the type and the
 topics, each only while the item has none of that kind, so a maintainer's
@@ -495,7 +497,7 @@ and their new path.
 | `risk:security` | `control/crates/layerfs-home/src/secret/keys.rs`, `control/crates/layerfs-store/src/backup/{bucket/auth.rs,s3_api/sign.rs}`, `control/crates/layerfs-machine/src/table/postgresql_url.rs`, `control/crates/layerfs-sandbox/src/backend/namespaces/**`, `control/crates/layerfs-inspect/src/{worker_server.rs,worker_server/**}`, `control/crates/layerfs-machine/src/route/{hello,client}.rs`, `engine/crates/layerfs-protocol/src/duplex/handshake.rs`, `engine/crates/layerfs-os/src/process/**`, `engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs`, `core/crates/layerfs-storage/src/encoding/codec.rs`; new `unsafe` or FFI anywhere (found by the boundary guard and the risky-lines scan, not by path) |
 | `risk:deps` | `Cargo.lock`, `**/package-lock.json`, `.cargo/**`; and dependency, feature or build-flag hunks in any `Cargo.toml`, `package.json` or `pyproject.toml` |
 | `perf` | `core/crates/layerfs-content/src/file/construction/**`, `core/crates/layerfs-storage/src/{encoding,save,pack}/**`, `engine/crates/layerfs-store-service/src/store/commit*.rs`, `engine/crates/layerfs-persistence/src/backend/*/lane/**`, `engine/crates/layerfs-vfs/src/construction/**`, `engine/crates/layerfs-fuse/src/dispatch/**`, `engine/crates/layerfs-overlay/src/payload/**` |
-| contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `.agents/skills/**` |
+| contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `skills/**` and its mirrors `.agents/skills/**`, `.claude/skills/**` |
 
 A path set changes with the code: a PR that adds, moves or removes a file that
 belongs in a set updates this table in the same commit.

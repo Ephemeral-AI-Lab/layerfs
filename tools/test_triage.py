@@ -138,6 +138,26 @@ class PlanTests(unittest.TestCase):
         steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[maintainer])
         self.assertEqual(steps["remove"], ["awaiting-approval"])
 
+    def test_an_owner_approves_whatever_its_association(self):
+        # a private member of the organization reads as CONTRIBUTOR to the workflow
+        body = "### Problem\n\nx\n\nProposed labels: P3, new feature\n"
+        owner = {"id": 3, "author_association": "CONTRIBUTOR", "user": {"login": "owner"},
+                 "body": "Implementation approval\n\nApproved as proposed."}
+        steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[owner])
+        self.assertEqual(steps["remove"], ["awaiting-approval"])
+        other = dict(owner, user={"login": "someone"})
+        self.assertIn("awaiting-approval", self.plan(item(body), comments=[other])["add"])
+
+    def test_the_scheduled_run_takes_pull_requests_updated_within_the_window(self):
+        now = triage.datetime(2026, 12, 13, 12, 0, tzinfo=triage.timezone.utc)
+        pulls = [
+            {"number": 1, "updated_at": "2026-12-13T11:59:00Z"},
+            {"number": 2, "updated_at": "2026-12-13T11:00:00Z"},
+            {"number": 3, "updated_at": "2026-12-13T10:59:59Z"},
+        ]
+        self.assertEqual(triage.recent(pulls, 60, now), [1, 2])
+        self.assertEqual(triage.recent([], 60, now), [])
+
     def test_proposed_labels_fill_only_empty_kinds(self):
         body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, bug, api/sdk, postgresql\n"
         self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "bug", "cannot-run"])

@@ -74,11 +74,11 @@ A person follows the same pages an agent does.
 
 ## Documentation only
 
-A pull request that changes only documentation (Markdown files,
-repository instructions such as `AGENTS.md` and skills, and the pictures
-they show) bypasses the rules above: no issue, no work inside LayerFS, no
-tag, no evidence and no trailers. Open it from a git checkout with
-`Docs only` as the first line of its body; `evidence.py check` passes it.
+A pull request that changes only documentation (Markdown files, such as
+`AGENTS.md` and skill pages, and the pictures they show) bypasses the
+rules above: no issue, no work inside LayerFS, no tag, no evidence and no
+trailers. Open it from a git checkout with the `Tier:` line first and
+`Docs only` on the line after it; `evidence.py check` passes it.
 It is also exempt from code review, the agent review report and the review
 record. Changes to owner-only documents (every `AGENTS.md`, `docs/policy/`)
 still need the owner's approval.

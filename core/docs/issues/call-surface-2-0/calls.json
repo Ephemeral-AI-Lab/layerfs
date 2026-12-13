@@ -196,6 +196,7 @@
    "home.disk",
    "machine.provider",
    "machine.daemon",
+   "machine.allow_other",
    "machine.bundle",
    "machine.disk",
    "worker.answer",
@@ -3724,7 +3725,7 @@
       "workspace.mount"
      ],
      "help": "mount a project's Branch in a Sandbox, or on this host",
-     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback] [--force]",
+     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback] [--allow-other] [--force]",
      "positionals": [
       {
        "name": "project",
@@ -3760,6 +3761,11 @@
        "name": "writeback",
        "kind": "Bool",
        "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
+      },
+      {
+       "name": "allow_other",
+       "kind": "Bool",
+       "help": "with --host on Linux only (#1207): mount with FUSE `allow_other`, so identities other than yours enter the mount under the files' owner, group and mode (as Windows programs do through `\\\\wsl.localhost` on WSL2, whose server runs as root and acts as the default user). Needs the line `user_allow_other` in /etc/fuse.conf, which LayerFS never edits. Default: off. Refused InvalidInput without --host, Unsupported on macOS (decided before any effect) and Unsupported when /etc/fuse.conf does not allow it (the daemon's refusal at `attach:allow-other`, before any kernel effect, naming the line)"
       },
       {
        "name": "force",
@@ -3845,6 +3851,11 @@
       {
        "error": "Unsupported",
        "when": "--writeback where the Sandbox serves Workspaces over NFS; decided before any effect",
+       "adds": []
+      },
+      {
+       "error": "Unsupported",
+       "when": "--allow-other on macOS (decided before any effect), or where /etc/fuse.conf does not hold user_allow_other (the daemon refuses the attach at attach:allow-other before any kernel effect, its bind released)",
        "adds": []
       }
      ]

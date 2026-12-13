@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Label and comment on one LayerFS issue or pull request from its body and labels.
 
-The triage workflow (.github/workflows/triage.yml) runs it on every issue and
-pull request event; a maintainer can run it by hand. It never builds or runs
+The triage workflow (.github/workflows/triage.yml) runs it on every issue event
+and, every 15 minutes, on the open pull requests updated in the last hour
+(`--pulls-updated-within 60`): GitHub blocks `pull_request_target` on public
+repositories by default. A maintainer can run it by hand. It never builds or runs
 the contribution: it reads the body, labels, events and comments through the
 GitHub API and judges the body with the contribute-to-layerfs evidence check.
 
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --number 1234 [--dry-run]
+    python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --pulls-updated-within 60 [--dry-run]
 
 What it does (docs/policy/code-review.md#issue-intake-and-planning):
 
@@ -15,7 +18,8 @@ What it does (docs/policy/code-review.md#issue-intake-and-planning):
 - `needs-evidence` while the evidence check fails, with one comment listing
   what fails, edited in place on every later run.
 - `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
-  feature request until a maintainer comments `Implementation approval`.
+  feature request until a maintainer or an owner (LAYERFS_P0_OWNERS)
+  comments `Implementation approval`.
 - The labels on the body's `Proposed labels:` line that exist: the priority
   when the item has none, the type when it has none, the topics when it has
   none. A proposed `P0` is never applied to an issue (the owner sets it).
@@ -32,6 +36,7 @@ import os
 import subprocess
 import sys
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,10 +82,15 @@ def last_labeller(repo, number, name):
     return (added[-1].get("actor") or {}).get("login") if added else None
 
 
-def approved(comments):
-    """Whether a maintainer has answered the feature request."""
+def approved(comments, owners):
+    """Whether a maintainer or an owner has answered the feature request.
+
+    An owner counts by login: a private member of the organization is
+    `CONTRIBUTOR` to the workflow's token, so its association alone would
+    never see the owner's approval.
+    """
     return any(
-        c.get("author_association") in MAINTAINERS
+        (c.get("author_association") in MAINTAINERS or (c.get("user") or {}).get("login") in owners)
         and (c.get("body") or "").lstrip().startswith("Implementation approval")
         for c in comments
     )
@@ -153,7 +163,7 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("needs-evidence")
     if route == "cannot-run":
         after.add("cannot-run")
-    if route == "feature" and not is_pr and not approved(comments):
+    if route == "feature" and not is_pr and not approved(comments, owners):
         after.add("awaiting-approval")
     after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)
@@ -184,29 +194,61 @@ def apply(repo, number, steps):
             gh("-X", "POST", f"repos/{repo}/issues/{number}/comments", data={"body": steps["comment"]})
 
 
+def recent(pulls, minutes, now):
+    """The numbers of the pull requests updated in the last `minutes`."""
+    since = now - timedelta(minutes=minutes)
+    return [
+        pull["number"]
+        for pull in pulls
+        if datetime.fromisoformat(pull["updated_at"].replace("Z", "+00:00")) >= since
+    ]
+
+
+def triage(repo, number, owners, dry_run):
+    """Triage one item; 0 when done, 2 when a call failed."""
+    try:
+        item = gh(f"repos/{repo}/issues/{number}")
+        if item.get("state") != "open":
+            print(f"#{number} is {item.get('state')}: left alone")
+            return 0
+        names = {label["name"] for label in item.get("labels", [])}
+        p0_labeller = last_labeller(repo, number, "P0") if "P0" in names else None
+        comments = every(f"repos/{repo}/issues/{number}/comments?per_page=100")
+        steps = plan(repo, number, item, evidence.repo_labels(repo), comments, p0_labeller, owners)
+        print(json.dumps({"number": number, **{key: value for key, value in steps.items() if key != "comment_id"}}, indent=2))
+        if not dry_run:
+            apply(repo, number, steps)
+    except evidence.Refused as error:
+        print(f"error: #{number}: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="label and comment on one issue or pull request")
+    parser = argparse.ArgumentParser(description="label and comment on issues and pull requests")
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--number", type=int, required=True)
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument("--number", type=int, help="one issue or pull request")
+    which.add_argument(
+        "--pulls-updated-within",
+        type=int,
+        metavar="MINUTES",
+        help="every open pull request updated in the last MINUTES (the scheduled run)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print what would change; change nothing")
     args = parser.parse_args(argv)
     owners = {name.strip() for name in os.environ.get("LAYERFS_P0_OWNERS", "").split(",") if name.strip()}
+    if args.number is not None:
+        return triage(args.repo, args.number, owners, args.dry_run)
     try:
-        item = gh(f"repos/{args.repo}/issues/{args.number}")
-        if item.get("state") != "open":
-            print(f"#{args.number} is {item.get('state')}: left alone")
-            return 0
-        names = {label["name"] for label in item.get("labels", [])}
-        p0_labeller = last_labeller(args.repo, args.number, "P0") if "P0" in names else None
-        comments = every(f"repos/{args.repo}/issues/{args.number}/comments?per_page=100")
-        steps = plan(args.repo, args.number, item, evidence.repo_labels(args.repo), comments, p0_labeller, owners)
-        print(json.dumps({key: value for key, value in steps.items() if key != "comment_id"}, indent=2))
-        if not args.dry_run:
-            apply(args.repo, args.number, steps)
+        pulls = every(f"repos/{args.repo}/pulls?state=open&sort=updated&direction=desc&per_page=100")
     except evidence.Refused as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    return 0
+    numbers = recent(pulls, args.pulls_updated_within, datetime.now(timezone.utc))
+    print(f"{len(numbers)} of {len(pulls)} open pull requests updated in the last {args.pulls_updated_within} min")
+    # every one is tried, so one failing call does not hold back the rest
+    return max([triage(args.repo, number, owners, args.dry_run) for number in numbers], default=0)
 
 
 if __name__ == "__main__":

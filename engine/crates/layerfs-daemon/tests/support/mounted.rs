@@ -156,6 +156,7 @@ impl Harness {
             writeback,
             name: None,
             target: None,
+            allow_other: false,
         })
     }
     /// One Attach at an explicit mount target, attempted once.
@@ -165,6 +166,7 @@ impl Harness {
             writeback: false,
             name: None,
             target: Some(target.display().to_string()),
+            allow_other: false,
         })
     }
     /// A new Workspace mounted with the kernel writeback cache; Ready on return.

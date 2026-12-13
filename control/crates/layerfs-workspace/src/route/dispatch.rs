@@ -40,6 +40,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
             branch,
             name,
             writeback,
+            allow_other,
             workspaces,
             target,
             force,
@@ -48,7 +49,12 @@ pub fn call(host: Host, call: Call) -> Outcome {
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, force, workspaces, target.as_deref()),
+            (
+                (writeback, allow_other),
+                force,
+                workspaces,
+                target.as_deref(),
+            ),
             caller.as_deref(),
         ),
         Call::Commit {
