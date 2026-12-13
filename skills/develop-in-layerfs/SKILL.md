@@ -1,6 +1,6 @@
 ---
 name: develop-in-layerfs
-description: Use when a coding agent develops a project inside LayerFS with the `layerfs` command, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch"). Covers choosing the machine and Store, importing a project and setting it up once, then per task forking a Branch, reading and editing with `layerfs file` calls, building and testing with `layerfs workspace exec` in a Sandbox, resolving merge conflicts, delivering to main and upstream, and cleaning up; several agents on one project, expensive dependencies or build output, and diagnosing refusals, lost Sandboxes and stale builds.
+description: Use when a coding agent develops a project inside LayerFS with the `layerfs` command, or the user asks to work in LayerFS ("work on this in LayerFS", "import this repo", "build it in a Sandbox", "deliver this Branch"). Covers choosing the machine and Store, importing a project and setting it up once, then per task forking a Branch, reading and editing with `layerfs file` calls, building and testing with `layerfs workspace exec` in a Sandbox, resolving merge conflicts, delivering to main and upstream, and cleaning up; several agents on one project, expensive dependencies or build output (a Rust workspace: two Stores and one kept build of main), and diagnosing refusals, lost Sandboxes and stale builds.
 ---
 
 # Develop a project inside LayerFS
@@ -107,6 +107,14 @@ The user decides. Propose these with their cost, and record the answers
   rebuilt per mount, unless building is slow; then kept in a second Store,
   one build of `main` that every task mounts warm and discards
   ([Rust example](examples/rust-layerfs.md)).
+- **Rust (cargo): already decided.** Two Stores, one for the source and one
+  for build output, and one stripped build of `main` with its test
+  executables kept, saved once per new `main`, that every task mounts warm
+  and discards. Propose it as the default; do not measure the alternatives
+  again: a check with no change takes 5 s on a fresh mount (466 s with the
+  test executables pruned), and each new `main` stores about 136 MB
+  ([Rust example](examples/rust-layerfs.md),
+  [measurements](experiments/rust-build-shape.md)).
 
 ## Rules
 
@@ -248,7 +256,7 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | [diagnose](references/diagnose.md) | a refusal, a doctor finding, a lost Sandbox, a stale build, a full disk; reading what a run did |
 | [clean up](references/cleanup.md) | the end of a task |
 | [update](references/update.md) | the installed build is behind its target: update from upstream, or build from the Store when you develop LayerFS |
-| [Rust example](examples/rust-layerfs.md) | building is the slow part |
+| [Rust example](examples/rust-layerfs.md) | a Rust (cargo) project, or any project whose build takes minutes: two Stores and one kept build of `main`, the decided shape |
 | [TypeScript example](examples/node-typescript.md) | installing dependencies is the slow part |
 | [several agents](examples/multi-agent.md) | a task split between a lead and subagents |
 | [experiments](experiments/README.md) | before changing a default: what was measured, why it was chosen, and the lessons that shaped the skill |

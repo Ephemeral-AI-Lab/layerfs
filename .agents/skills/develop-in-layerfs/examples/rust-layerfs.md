@@ -8,6 +8,13 @@ new `main`, that every task mounts warm and discards. Add
 `--caller <caller>` to every call. Why this shape, with the measurements:
 [Rust build shape](../experiments/rust-build-shape.md).
 
+> **This is the decided shape for Rust: two Stores, and one stripped build
+> of `main` with its test executables kept.** Propose it at setup without
+> measuring the alternatives again. Measured on a 23-crate workspace
+> (2026-12-13): a check with no change takes 5 s on a fresh mount (466 s
+> with the test executables pruned, as long as a cold build), and each new
+> `main` stores about 136 MB. The other shapes are under [Options](#options).
+
 **Contents:** [Setup answers](#setup-answers) · [The main build](#the-main-build) · [A task's build](#a-tasks-build) · [Test tiers](#test-tiers) · [Save or discard](#save-or-discard) · [Take newer main](#take-newer-main) · [Options](#options) · [Pitfalls](#pitfalls) · [When the project is LayerFS](#when-the-project-is-layerfs)
 
 ## Setup answers
@@ -165,8 +172,11 @@ The runtime you use is older than the code you change.
 - On every build against a kept target, pass
   `--env LAYERFS_BUILD_COMMIT=<the source's git commit, 40 hex> --env
   LAYERFS_BUILD_DIRTY=false`. Without them the `layerfs-cli` build script
-  watches `.git` and every tracked file; a fresh mount gives them new times,
-  so `layerfs-cli` and every test that runs it recompile (74 s with no
-  change, 2026-12-13). With them it reruns only when the values change. The
-  binary then reports the commit you passed: never install or ship it.
+  watches `.git` and every tracked file by absolute path, and the path
+  includes the mount name: under another name every watched path looks
+  missing, so `layerfs-cli` and every test that runs it recompile (74–98 s
+  with no change, 2026-12-13). The fixed mount names prevent it (5 s); the
+  variables keep it from happening when a name slips, since the script then
+  reruns only when their values change. The binary reports the commit you
+  passed: never install or ship it.
 - Read the repository's `AGENTS.md` first: its checks and rules come first.
