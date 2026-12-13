@@ -593,9 +593,11 @@ established without dialling again. The one exception is a record the daemon
 answered `Retained` at stage `Detach`: its export is still held and one
 forced client unmount finishes it, so `--force` may replace that record with
 a forced attempt. A forced attempt whose detach did not happen, refused
-`busy` (#538) or failed otherwise (#1230), is sent again by the next call;
-the daemon asks for that detach once more only when the helper that
-answered has ended. Every `Retained` refusal's message ends with the
+`busy` (#538) or failed otherwise (#1230), is sent to the daemon again by
+the next call, which asks for that detach once more only when it can: a
+FUSE detach refused `busy`, on a later unmount or force; an NFS client
+unmount, on a later `--force`, when its helper answered with its own exit
+status rather than being killed at its deadline. Every `Retained` refusal's message ends with the
 custody's own words: for an NFS client unmount, what `umount` printed.
 These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,

@@ -1025,14 +1025,24 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
     worker.join().unwrap();
 }
 
-/// A forced client unmount killed at its deadline whose exit was never
-/// observed may still be inside the kernel's unmount: its custody is kept,
-/// and a later force never runs a second helper over it (#1230).
+/// A forced client unmount killed at its deadline may still be inside the
+/// kernel's unmount, itself or through a child it started, whether or not
+/// its own exit was then observed: its custody is kept, and a later force
+/// never runs a second helper over it (#1230).
 #[test]
 fn a_forced_detach_still_running_is_never_asked_again() {
+    killed_force_helper("force-running", 41, Duration::ZERO);
+}
+
+#[test]
+fn a_forced_detach_killed_and_reaped_is_never_asked_again() {
+    killed_force_helper("force-reaped", 42, Duration::from_secs(5));
+}
+
+fn killed_force_helper(label: &'static str, seed: u8, reap_wait: Duration) {
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let base = base("force-running");
+        let base = base(label);
         drop(fs::remove_dir_all(&base));
         fs::create_dir_all(base.join("src")).unwrap();
         fs::create_dir_all(base.join("mounts")).unwrap();
@@ -1064,10 +1074,10 @@ fn a_forced_detach_still_running_is_never_asked_again() {
             },
         );
         config.helper_wait = Duration::from_millis(100);
-        config.reap_wait = Duration::ZERO;
+        config.reap_wait = reap_wait;
         config.mount_table = Some(table.clone());
         let service = rig.service(Arc::new(ExportServing::start(config)));
-        let (token, _) = attached(&service, rig.branch, 41);
+        let (token, _) = attached(&service, rig.branch, seed);
         assert!(matches!(
             service.execute_control(&Request::Unmount(UnmountControl {
                 token,

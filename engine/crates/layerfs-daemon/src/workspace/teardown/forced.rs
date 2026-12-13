@@ -61,10 +61,11 @@ pub(crate) fn guard(
     // (`ExportKept` at `Detach`, export still held, see
     // `ExportKept::forceable`), where the one forced client unmount is the
     // abort; a forced attempt stopped at that same `Detach` with its abort
-    // written and its client unmount answered `Busy` (#538) or failed with
-    // its helper ended (#1230) (`ExportKept::restartable`), whose only
-    // remaining step is that detach again; and a normal unmount stalled at Join, admitted idle with
-    // no Commit custody, whose abort control is still unused. A forced detach
+    // written and its client unmount answered `Busy` (#538) or failed
+    // (#1230) with its own exit status (`ExportKept::restartable`), whose
+    // only remaining step is that detach again; and a normal unmount
+    // stalled at Join, admitted idle with no Commit custody, whose abort
+    // control is still unused. A forced detach
     // the kernel refused is taken out before this guard and asked again
     // (`Kept::retryable`, #538); its abort is never repeated.
     if let Kernel::ExportKept(kept) = &value.kernel {

@@ -687,7 +687,7 @@ impl Service {
         prior: Activity,
     ) -> Result<Success, Failure> {
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
-        let helper_ended = ran.ended();
+        let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
@@ -863,7 +863,7 @@ impl Service {
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
             let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
-            let helper_ended = ran.ended();
+            let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
             match ran {
                 Ran::Done => {}
                 Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)

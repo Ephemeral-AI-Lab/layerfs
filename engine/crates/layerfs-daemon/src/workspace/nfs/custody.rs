@@ -43,9 +43,10 @@ pub(crate) struct ExportKept {
     pub exported: Option<Box<Exported>>,
     pub evidence: Box<dyn fmt::Debug + Send>,
     pub forced: Option<ForcedFacts>,
-    /// Whether the client unmount this custody stopped at ended with an
-    /// answer (an exit status, or a killed helper's reaped exit), so asking
-    /// for it again cannot overlap it (#1230).
+    /// Whether the client unmount this custody stopped at answered with its
+    /// own exit status (busy or failed), so asking for it again cannot
+    /// overlap it (#1230). A helper killed at its deadline never counts, even
+    /// once reaped: on Linux `umount` leaves its `umount.nfs` child running.
     pub helper_ended: bool,
 }
 impl ExportKept {
@@ -66,15 +67,16 @@ impl ExportKept {
             && self.ready.is_some()
     }
     /// Whether one more forced attempt may finish this custody: a forced
-    /// attempt stopped at its one client unmount while the host still listed
-    /// the mount, and that helper has ended. The export and its receipt are
+    /// attempt stopped at its one client unmount, which did not prove the
+    /// mount gone, and that helper answered with its own exit status
+    /// (`helper_ended`). The export and its receipt are
     /// held and the abort is written; only that detach is asked again. A
     /// `Busy` answer qualifies (#538), and so does a failed one (#1230):
     /// whatever stopped `umount -f` (a mount point it could not reach, a
     /// refused unmount) can pass, and nothing else ends this custody before
-    /// the daemon exits. A helper killed at its deadline whose exit was never
-    /// observed does not qualify: it may still be inside the kernel's
-    /// unmount.
+    /// the daemon exits. A helper killed at its deadline does not qualify,
+    /// reaped or not: it, or a child it started, may still be inside the
+    /// kernel's unmount.
     pub(crate) fn restartable(&self) -> bool {
         self.exported.is_some()
             && self.ready.is_some()
@@ -112,6 +114,7 @@ impl fmt::Debug for ExportKept {
             .field("work", &self.work)
             .field("evidence", &evidence)
             .field("forced", &self.forced)
+            .field("helper_ended", &self.helper_ended)
             .finish()
     }
 }
