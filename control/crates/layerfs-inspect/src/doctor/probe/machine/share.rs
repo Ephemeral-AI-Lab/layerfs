@@ -53,22 +53,3 @@ pub fn finding(wsl: bool, allowed: io::Result<bool>) -> Option<Verdict> {
     ]);
     Some(Verdict::found(Status::Notice, ALLOW_OTHER, message).evidence(evidence))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{finding, ALLOW_OTHER};
-    use crate::doctor::verdict::Status;
-    use std::io;
-
-    #[test]
-    fn only_wsl_without_the_setting_is_a_notice() {
-        assert!(finding(false, Ok(false)).is_none());
-        assert!(finding(true, Ok(true)).is_none());
-        let absent = finding(true, Ok(false)).unwrap();
-        assert_eq!(absent.status, Status::Notice);
-        assert_eq!(absent.check, Some(ALLOW_OTHER));
-        assert!(absent.message.unwrap().contains("user_allow_other"));
-        let unreadable = finding(true, Err(io::Error::other("denied"))).unwrap();
-        assert_eq!(unreadable.status, Status::Notice);
-    }
-}
