@@ -140,7 +140,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `branch list` answers one page (`more: … --cursor`) | for one Branch's head use `branch get <project> <branch> --json \| jq -r .commit`, never `branch list \| awk`; check a looked-up id is non-empty before passing it to a guard |
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
-| `file grep` takes a regular expression, and has no `-n`, `-i` or `-r` | `--fixed` for literal text, `--ignore-case`, `-A`/`-B`/`-C N` for context; line numbers always print, folders are searched whole; `layerfs help file grep` |
+| `file grep` takes a regular expression and has no `-r` | `--fixed` for literal text, `-i` (`--ignore-case`), `-A`/`-B`/`-C N` for context; line numbers always print (`-n` is accepted and changes nothing), folders are searched whole; `layerfs help file grep` |
 | `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
 | A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |

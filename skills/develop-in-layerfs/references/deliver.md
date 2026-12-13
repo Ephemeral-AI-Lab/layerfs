@@ -6,7 +6,7 @@ a host mount, where git and its credentials live; `<dir>` is a new empty
 folder in your scratch folder. A host mount needs the project's Store on
 this host, or a PostgreSQL Store attached to it ([setup](setup.md#1-decide)).
 
-**Contents:** [How main moves](#how-main-moves) · [Deliver](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Open the pull request](#open-the-pull-request) · [Review rounds and newer main](#review-rounds-and-newer-main) · [Sync main from upstream](#sync-main-from-upstream) · [Export a folder](#export-a-folder)
+**Contents:** [How main moves](#how-main-moves) · [Deliver](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Open the pull request](#open-the-pull-request) · [Review rounds and newer main](#review-rounds-and-newer-main) · [Sync main from upstream](#sync-main-from-upstream) · [Without a host mount](#without-a-host-mount) · [Export a folder](#export-a-folder)
 
 ## How main moves
 
@@ -172,6 +172,54 @@ layerfs branch remove --caller <caller> <project> sync-<date>
   Never merge it away.
 - The message names the upstream commit: the [build check](update.md#the-target-commit)
   reads it to learn which git commit `main` holds.
+
+## Without a host mount
+
+A SQLite Store on `docker` (or any machine but this host) cannot be
+host-mounted ([setup](setup.md#1-decide)). git then runs in a plain clone
+in your scratch folder, `<git>`, and trees cross by export and by `file`
+calls. Everything else above holds: deliver steps 1 to 6, review rounds,
+and `main` moving only by a sync. `<S>` is the upstream commit `main`
+holds: the last `sync from upstream <sha>` message, else the commit the
+project was imported from.
+
+**Open the pull request** from `<task>-pub`:
+
+```bash
+git clone <upstream url> <git> && git -C <git> switch -c <task> <S> || exit
+layerfs project export --caller <caller> <project> <scratch>/<task>-tree --branch <task>-pub || exit
+rsync -a --delete --exclude /.git <scratch>/<task>-tree/ <git>/     # the imported /.git is stale: never copy it
+git -C <git> add -A && git -C <git> commit -m '<the message upstream expects>' || exit
+git -C <git> push origin HEAD:refs/heads/<task> || exit
+```
+
+then `gh pr create` as above. A review round exports the new
+`<task>-pub-N` the same way into the same `<git>`, commits and pushes: a
+fast-forward. When upstream asks for a newer `main`, sync first, deliver
+again and export that; after the commit, `git -C <git> fetch origin main`
+and `git -C <git> merge -s ours --no-edit origin/main`, so the pull
+request contains `main` and the push stays a fast-forward.
+
+**Sync `main`:** bring upstream's change in as one Commit on a plumbing
+Branch, then publish it as above:
+
+```bash
+git -C <git> fetch origin main
+git -C <git> diff --no-renames --summary --numstat <S> origin/main     # what changed: binary files show -, mode changes show mode
+git -C <git> diff --no-renames <S> origin/main > <scratch>/sync.patch
+layerfs branch fork --caller <caller> <project> sync-<date> main || exit
+layerfs file apply --caller <caller> <project> sync-<date> --patch <scratch>/sync.patch -m "sync from upstream $(git -C <git> rev-parse origin/main)" || exit
+```
+
+- `file apply --patch` takes git's text diff, added and deleted files
+  included (`--no-renames`: a rename is a delete and an add). A binary
+  file (`-` in `--numstat`) goes in with `file write --from <git>/<path>`
+  on `sync-<date>` before the publish; a mode change with a `chmod` op in
+  a JSON `file apply`.
+- Check it: `layerfs project export` `sync-<date>` and `diff -r --exclude
+  .git` it against `git -C <git> worktree add <scratch>/up origin/main`:
+  no differences. Then `branch publish --expected` and remove `sync-<date>`.
+- The Store's `/.git` stays at the import: git state lives in `<git>`.
 
 ## Export a folder
 

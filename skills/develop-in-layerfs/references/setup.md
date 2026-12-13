@@ -18,6 +18,12 @@ when the user asks.
 | **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main`, test executables kept, saved once per new `main`; every task mounts it warm and discards ([Rust](../examples/rust-layerfs.md)) |
 | **Node / TypeScript** | one | `node_modules` committed | rebuilt per mount ([TypeScript](../examples/node-typescript.md)) |
 
+Other languages take the choices below. Python, for example: one Store;
+dependencies installed per mount from the pip or uv cache in the Sandbox's
+`$HOME`, or a `.venv` committed when installing is slow (built in the
+Sandbox and always mounted under one fixed name, since its scripts hold
+absolute paths); nothing to keep for build output.
+
 | Choice | Default | Other option | Cost of the other option |
 | --- | --- | --- | --- |
 | Machine | the one the user names; else `docker` | `apple-container` or `lima` on macOS; this host only for what needs it ([this host](#7-this-host)) | a VM to create and start |
@@ -36,7 +42,7 @@ user before the import:
 | --- | --- |
 | SQLite Store on this host (`linux-host`, `macos-host`) | its Sandboxes run on this host too, with no isolation |
 | PostgreSQL Store attached to the Sandbox's machine and to this host | the PostgreSQL cost above |
-| SQLite Store on `docker`; deliver by [exporting](deliver.md#export-a-folder) the task into a git checkout outside LayerFS | a copy per delivery; the sync step does not apply |
+| SQLite Store on `docker`; deliver and sync through a git clone outside LayerFS ([without a host mount](deliver.md#without-a-host-mount)) | an export per delivery; each sync is a patch applied with `file` calls |
 
 Upgrades, Branch removal, compaction and backups are always the user's.
 
@@ -48,8 +54,10 @@ import: each step needs the one before.
 1. **Home.** `layerfs home get`; if it answers `missing`, `layerfs home init`.
    Keep the default root (`~/.layerfs`).
 2. **Machine.** `layerfs machine list --with live`; `layerfs machine start
-   <machine>` for one that is stopped. If `docker` cannot start, Docker
-   Desktop is not running: ask the user to start it. For another VM:
+   <machine>` for one that is stopped. If `docker` cannot start, the Docker
+   engine is not running (Docker Desktop, OrbStack or Colima on macOS;
+   `dockerd` or Docker Desktop on Linux and WSL2): ask the user to start
+   it. For another VM:
    `layerfs machine create <name> apple-container|lima --cpus 4 --memory 8G
    --disk 60G`, then `machine start <name>`. Read the budgets:
    `layerfs machine stats <machine> --with space` (processors, memory, free
@@ -86,6 +94,7 @@ import: each step needs the one before.
 
    ```bash
    git clone --depth 1 <upstream url> <scratch>/<name>     # or: git clone <the user's folder> <scratch>/<name>
+   git -C <scratch>/<name> remote set-url origin <upstream url>     # after a clone of the user's folder: origin was that folder
    layerfs project init --caller <caller> <project> <scratch>/<name> --progress
    layerfs project get --caller <caller> <project>         # ready
    ```
@@ -160,11 +169,11 @@ home of its own on the Sandbox's disk.
 | Profile | What is kept | Example |
 | --- | --- | --- |
 | **Committed dependencies** | source and installed dependencies, installed in the Sandbox on `setup`; reinstall after any merge that changed the lockfile | [TypeScript](../examples/node-typescript.md) |
-| **Build output kept** | output in a second Store: one build Branch of `main` in a `<name>-target` project, saved once per new `main` by one writer, fixed mount names; task builds mount it and discard | [Rust](../examples/rust-layerfs.md) |
+| **Build output kept** | output in a second Store: one build Branch of `main` in `<build-store>/<name>`, saved once per new `main` by one writer, fixed mount names; task builds mount it and discard | [Rust](../examples/rust-layerfs.md) |
 
 A project for build output: import a folder holding only a README as
-`<build-store>/<name>-target`, then `branch fork <build-store>/<name>-target
-<build> main`. Adding the second Store to a project that has one:
+`<build-store>/<name>`, the source project's name in the build Store, then
+`branch fork <build-store>/<name> <build> main`. Adding the second Store to a project that has one:
 [change the setup later](#8-change-the-setup-later).
 
 ## 5. The `/.lww` file
@@ -238,11 +247,11 @@ Store ([why two](../experiments/rust-build-shape.md#decision)):
    <build-store> <url> --user <role> --password-stdin`, then `store attach
    <build-store> --machine <machine>` for each machine) or a SQLite Store.
 2. `project init` a folder holding only a README as
-   `<build-store>/<name>-target`; `branch fork <build-store>/<name>-target
-   <build> main`.
+   `<build-store>/<name>`; `branch fork <build-store>/<name> <build> main`.
 3. Build the first `main` build into it ([Rust](../examples/rust-layerfs.md#the-main-build)).
    That build is the migration: nothing is copied from the old target.
-4. The old `<store>/<name>-target` stays until the user decides.
+4. The old build project in the source Store (often `<store>/<name>-target`)
+   stays until the user decides.
 
 **Rename a PostgreSQL Store:**
 

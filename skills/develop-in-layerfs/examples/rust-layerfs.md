@@ -3,7 +3,8 @@
 Building is the slow part: a cold build takes many minutes and the test
 target is tens of GB. The source lives in `<project>`. The build output
 lives in a second Store, `<build-store>`, as one build Branch `<build>` of
-the project `<build-store>/<name>-target`: a build of `main`, saved once per
+the project `<build-store>/<name>` (the source project's name: the Store
+tells them apart): a build of `main`, saved once per
 new `main`, that every task mounts warm and discards. Add
 `--caller <caller>` to every call. Why this shape, with the measurements:
 [Rust build shape](../experiments/rust-build-shape.md).
@@ -24,7 +25,7 @@ new `main`, that every task mounts warm and discards. Add
 | Slow part | building |
 | Stores | two: `<store>` for the source, `<build-store>` for build output ([setup](../references/setup.md#1-decide)) |
 | Dependencies | the package cache in the Sandbox's `$HOME` (`cargo fetch --locked`); rebuilt when the Sandbox is recreated; nothing committed |
-| Build output | `<build-store>/<name>-target`, Branch `<build>`: one build of `main`, one writer |
+| Build output | `<build-store>/<name>`, Branch `<build>`: one build of `main`, one writer |
 | Build profile | on every build against `<build-store>`: `--env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_PROFILE_DEV_STRIP=debuginfo --env CARGO_PROFILE_TEST_STRIP=debuginfo` |
 | Staleness | cargo compares file times, absolute paths, flags and features: fixed mount names, the freshness step, and the same commands every time |
 | Machine and image | `docker`, image `rust:1-bookworm`; add `clippy` and `rustfmt` to the Sandbox's home when the image lacks them |
@@ -46,7 +47,7 @@ H=$(layerfs branch get --caller <caller> <project> main --json | jq -r .commit)
 M=<build>-main-${H:0:12}      # a removed Branch name stays taken: one name per main head
 layerfs branch fork --caller <caller> <project> "$M" main --at "$H" || exit
 SRC=$(layerfs workspace mount --caller <caller> <project> "$M" --sandbox <sandbox> --name <build>-src --json --detail | jq -r .commit) || exit
-TGT=$(layerfs workspace mount --caller <caller> <build-store>/<name>-target <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
+TGT=$(layerfs workspace mount --caller <caller> <build-store>/<name> <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
 layerfs commit diff --caller <caller> <project> "$SRC" --from <built> --limit 1000 --json | jq -r '.items[].path | ltrimstr("/")' \
   | layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'xargs -r -d "\n" touch -c --' --stdin
 layerfs workspace exec --caller <caller> <sandbox>:<build>-src '
@@ -90,7 +91,7 @@ build output.
 
 ```bash
 SRC=$(layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <build>-src --json --detail | jq -r .commit) || exit
-TGT=$(layerfs workspace mount --caller <caller> <build-store>/<name>-target <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
+TGT=$(layerfs workspace mount --caller <caller> <build-store>/<name> <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
 layerfs commit diff --caller <caller> <project> "$SRC" --from <built> --limit 1000 --json | jq -r '.items[].path | ltrimstr("/")' \
   | layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'xargs -r -d "\n" touch -c --' --stdin
 layerfs workspace exec --caller <caller> <sandbox>:<build>-src '<a test tier> > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc' --env CARGO_TARGET_DIR="$TGT" <the build profile> --env CARGO_BUILD_JOBS=4
