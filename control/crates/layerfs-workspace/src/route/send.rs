@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// `workspace.mount(project, branch, { sandbox, host, path, name,
-/// writeback })`.
+/// writeback, allow_other })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
     /// The project, `<store>/<project>`.
@@ -39,6 +39,11 @@ pub struct MountRequest {
     /// Mount it with the kernel's writeback cache; the daemon refuses it
     /// `Unsupported` where it cannot serve it.
     pub writeback: bool,
+    /// A host mount with `allow_other` (#1207), so identities other than
+    /// the caller's (WSL's `\\wsl.localhost` server among them) enter under
+    /// kernel permission checks; the daemon refuses it `Unsupported` off
+    /// the `fuse-user` route or when `/etc/fuse.conf` does not allow it.
+    pub allow_other: bool,
     /// End the Store's daemon in that Sandbox, closing its Workspaces, when
     /// it gave no answer in time (busy, one-root §3.4a) or, in a host mount,
     /// runs another build and serves Workspaces (§3.4).
@@ -195,11 +200,13 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     let home = home.to_path_buf();
     let project = request.project.as_str();
     let branch = request.branch.as_deref().unwrap_or("");
-    // every suggested mount keeps the caller's writeback choice
-    let flag = if request.writeback {
-        " --writeback"
-    } else {
-        ""
+    // every suggested mount keeps the caller's writeback and allow_other
+    // choices
+    let flag = match (request.writeback, request.allow_other) {
+        (false, false) => "",
+        (true, false) => " --writeback",
+        (false, true) => " --allow-other",
+        (true, true) => " --writeback --allow-other",
     };
     // a host mount (H-2): its refusals before any effect, then the
     // built-in environment, made on first use
@@ -296,6 +303,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
+        allow_other: request.allow_other,
         workspaces: Some(k),
         target,
         force: request.force,

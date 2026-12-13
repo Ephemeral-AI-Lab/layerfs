@@ -1,7 +1,8 @@
 //! Which attach request a mount sends: `Attach` or `AttachNamed` without
 //! writeback, `AttachWith` with it, the Workspace's name kept either way.
 //! The host route names every mount, so a writeback mount that dropped to
-//! `AttachNamed` would silently lose its writeback.
+//! `AttachNamed` would silently lose its writeback. `allow_other` (#1207)
+//! is `AttachWith` too, never dropped.
 //!
 //! Nothing runs: a stand-in daemon answers Hello and refuses everything
 //! else, recording what it was sent.
@@ -68,6 +69,10 @@ fn serve(stream: TcpStream, seen: &Sent) {
 
 /// The one request a mount of `name` on a channel with `writeback` sends.
 fn sent(writeback: bool, name: Option<&str>) -> Request {
+    sent_with(writeback, false, name)
+}
+/// [`sent`] on a channel that also asks for `allow_other`.
+fn sent_with(writeback: bool, allow_other: bool, name: Option<&str>) -> Request {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let seen: Sent = Arc::default();
@@ -87,7 +92,9 @@ fn sent(writeback: bool, name: Option<&str>) -> Request {
     };
     let controls = Controls::new(dial.open().unwrap(), dial);
     let mut control = controls.lend().unwrap();
-    let mut api = WorkspaceApi::from_control(&mut control).with_writeback(writeback);
+    let mut api = WorkspaceApi::from_control(&mut control)
+        .with_writeback(writeback)
+        .with_allow_other(allow_other);
     let answer = match name {
         Some(name) => api.attach_named(token(), name),
         None => api.attach(token()),
@@ -122,6 +129,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
             writeback: true,
             name: None,
             target: None,
+            allow_other: false,
         }
     );
     assert_eq!(
@@ -131,6 +139,31 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
             writeback: true,
             name: Some("feature-login".into()),
             target: None,
+            allow_other: false,
+        }
+    );
+}
+
+#[test]
+fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
+    assert_eq!(
+        sent_with(false, true, None),
+        Request::AttachWith {
+            token: token(),
+            writeback: false,
+            name: None,
+            target: None,
+            allow_other: true,
+        }
+    );
+    assert_eq!(
+        sent_with(false, true, Some("feature-login")),
+        Request::AttachWith {
+            token: token(),
+            writeback: false,
+            name: Some("feature-login".into()),
+            target: None,
+            allow_other: true,
         }
     );
 }
