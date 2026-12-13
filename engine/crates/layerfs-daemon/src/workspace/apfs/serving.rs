@@ -366,13 +366,11 @@ impl ApfsExport {
                 } else if let (Some((shown, _)), Ok(mut state)) = (res.replaced, self.state.lock())
                 {
                     // The live tree is the constructed root; `apply_installed`
-                    // patches it from there to the installed one.
+                    // patches it from there to the installed one, and only its
+                    // full reset disables the lazy oracle.
                     if let Some(delta) = manifest_delta {
                         state.pending_deltas.push(delta);
                     } else if let Some((full, _)) = next_full {
-                        if let Some(ref oracle) = self.lazy_oracle {
-                            oracle.disable();
-                        }
                         state.pending_deltas.clear();
                         state.manifest = Arc::new(full);
                     }
@@ -438,6 +436,11 @@ impl ApfsExport {
         )
     }
 
+    /// Whether the lazy scan oracle still prunes; `None` without one.
+    pub(crate) fn lazy_oracle_enabled(&self) -> Option<bool> {
+        Some(self.lazy_oracle.as_ref()?.enabled())
+    }
+
     pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
         has_conflict_markers(&self.mount_point, rel_slash_path)
     }
@@ -461,22 +464,26 @@ impl ApfsExport {
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
+        let mut patched = false;
         if state.base_root == shown && state.desynced.is_none() {
             let _ = state.ensure_manifest();
-            let reconciled = reconcile_installed(
+            match reconcile_installed(
                 op.ports(),
                 shown,
                 installed,
                 &self.mount_point,
                 Arc::make_mut(&mut state.manifest),
-            );
-            if let Err(detail) = reconciled {
-                state.desynced = Some(detail.clone());
-                state.clean_commit_root = None;
-                state.pristine_vol_stamp = None;
-                return Err(format!("apfs merged install: {detail}"));
+            ) {
+                Ok(done) => patched = done,
+                Err(detail) => {
+                    state.desynced = Some(detail.clone());
+                    state.clean_commit_root = None;
+                    state.pristine_vol_stamp = None;
+                    return Err(format!("apfs merged install: {detail}"));
+                }
             }
-        } else {
+        }
+        if !patched {
             let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
             if let Some(ref oracle) = self.lazy_oracle {
                 oracle.disable();

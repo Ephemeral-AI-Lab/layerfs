@@ -8,7 +8,7 @@ use super::{
     plan::join_os_path,
 };
 use layerfs_content::{
-    compare::{root_changes, EntryFacts},
+    compare::{root_changes, EntryFacts, TreeTable},
     filesystem::{tree::attribute::AttributeReadWork, FilesystemRootId, SymlinkTarget},
     object::inode_leaf::{InodeKind, InodeValue},
     AuthenticatedObjects, ObjectId,
@@ -26,31 +26,42 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// One changed path: `disk` is what the mount holds there (the Manifest's
+/// serial with its value in the shown root), not `root_changes`' left side,
+/// which for a changed hardlinked inode may name another path's inode.
 struct Change {
     rel: Vec<u8>,
-    left: Option<EntryFacts>,
+    disk: Option<EntryFacts>,
     right: Option<EntryFacts>,
 }
 
 struct FileGroup {
     value: InodeValue,
-    before: Option<InodeValue>,
     paths: Vec<Vec<u8>>,
 }
 
-/// True when the entry `left` describes must leave the disk before `right`
-/// can be written: a kind change, a file rebound to another inode, or a
-/// symlink with another target. A directory is kept and patched in place.
-fn replaces(left: &EntryFacts, right: Option<&EntryFacts>) -> bool {
+/// True when the entry on disk must leave before `right` can be written: a
+/// kind change, a file rebound to another inode, or a symlink with another
+/// target. A directory is kept and patched in place.
+fn replaces(disk: &EntryFacts, right: Option<&EntryFacts>) -> bool {
     let Some(right) = right else { return true };
-    match (left.value.kind, right.value.kind) {
+    match (disk.value.kind, right.value.kind) {
         (InodeKind::Directory, InodeKind::Directory) => false,
-        (InodeKind::RegularFile, InodeKind::RegularFile) => left.serial != right.serial,
+        (InodeKind::RegularFile, InodeKind::RegularFile) => disk.serial != right.serial,
         (InodeKind::Symlink, InodeKind::Symlink) => {
-            left.value.content_root != right.value.content_root
+            disk.value.content_root != right.value.content_root
         }
         _ => true,
     }
+}
+
+fn same_kind(kind: EntryKind, value: &InodeValue) -> bool {
+    matches!(
+        (kind, value.kind),
+        (EntryKind::File, InodeKind::RegularFile)
+            | (EntryKind::Dir, InodeKind::Directory)
+            | (EntryKind::Symlink, InodeKind::Symlink)
+    )
 }
 
 fn parent_of(rel: &[u8]) -> &[u8] {
@@ -122,16 +133,17 @@ fn mode_of(manifest: &Manifest, rel: &[u8]) -> Option<u32> {
 }
 
 /// Patches `work_dir` (which shows `shown`, as `manifest` records) into the
-/// tree of `installed`, and updates `manifest` to match. Store reads happen
-/// before and between filesystem steps; the first failed step is returned
-/// and leaves the tree partly patched.
+/// tree of `installed`, and updates `manifest` to match. Returns `Ok(false)`
+/// with nothing touched when `manifest` does not match `shown` at a changed
+/// path. Store reads happen before and between filesystem steps; the first
+/// failed step is returned and leaves the tree partly patched.
 pub(crate) fn reconcile_installed(
     objects: &dyn AuthenticatedObjects,
     shown: ObjectId,
     installed: ObjectId,
     work_dir: &Path,
     manifest: &mut Manifest,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let found = root_changes(
         objects,
         FilesystemRootId(shown),
@@ -139,20 +151,61 @@ pub(crate) fn reconcile_installed(
         usize::MAX,
     )
     .map_err(|e| format!("installed changes: {e}"))?;
-    if found.truncated {
-        return Err("installed changes truncated".to_owned());
+    let shown_tree = TreeTable::open(objects, FilesystemRootId(shown))
+        .map_err(|e| format!("shown root: {e}"))?;
+    if found.truncated || shown_tree.root_serial() != manifest.root_serial {
+        return Ok(false);
     }
-    let changes: Vec<Change> = found
-        .entries
-        .into_iter()
-        .map(|change| Change {
-            rel: change.path.trim_start_matches('/').as_bytes().to_vec(),
-            left: change.left,
+    let mut changes: Vec<Change> = Vec::with_capacity(found.entries.len());
+    let mut known: Vec<(Option<usize>, EntryKind, u64)> = Vec::new();
+    for change in found.entries {
+        let rel = change.path.trim_start_matches('/').as_bytes().to_vec();
+        let disk = if rel.is_empty() {
+            Some((EntryKind::Dir, manifest.root_serial))
+        } else {
+            manifest.entries.get(&rel).map(|e| (e.kind, e.serial))
+        };
+        if let Some((kind, serial)) = disk {
+            known.push((Some(changes.len()), kind, serial));
+        }
+        changes.push(Change {
+            rel,
+            disk: None,
             right: change.right,
-        })
-        .collect();
+        });
+    }
     if changes.is_empty() {
-        return Ok(());
+        return Ok(true);
+    }
+    // Installed file inodes the mount already holds somewhere: their shown
+    // values decide between an in-place rewrite and a metadata-only update.
+    let wanted: HashSet<u64> = changes
+        .iter()
+        .filter_map(|c| c.right.filter(|r| r.value.kind == InodeKind::RegularFile))
+        .map(|r| r.serial)
+        .collect();
+    let mut present: BTreeSet<u64> = BTreeSet::new();
+    for entry in manifest.entries.values() {
+        if entry.kind == EntryKind::File && wanted.contains(&entry.serial) {
+            present.insert(entry.serial);
+        }
+    }
+    known.extend(present.into_iter().map(|s| (None, EntryKind::File, s)));
+    let serials: Vec<u64> = known.iter().map(|(_, _, serial)| *serial).collect();
+    let values = shown_tree
+        .values(objects, &serials)
+        .map_err(|e| format!("shown values: {e}"))?;
+    let mut shown_files: HashMap<u64, InodeValue> = HashMap::new();
+    for ((index, kind, serial), value) in known.into_iter().zip(values) {
+        let Some(value) = value.filter(|value| same_kind(kind, value)) else {
+            return Ok(false);
+        };
+        match index {
+            Some(index) => changes[index].disk = Some(EntryFacts { serial, value }),
+            None => {
+                shown_files.insert(serial, value);
+            }
+        }
     }
     let mut attr = AttributeReadWork::default();
 
@@ -163,7 +216,7 @@ pub(crate) fn reconcile_installed(
     let is_dir =
         |facts: &Option<EntryFacts>| facts.is_some_and(|f| f.value.kind == InodeKind::Directory);
     for change in &changes {
-        let metadata_only = is_dir(&change.left) && is_dir(&change.right);
+        let metadata_only = is_dir(&change.disk) && is_dir(&change.right);
         if !change.rel.is_empty() && !metadata_only {
             dirs.insert(parent_of(&change.rel).to_vec());
         }
@@ -201,10 +254,10 @@ pub(crate) fn reconcile_installed(
 
     // 2. Remove what the installed root no longer has, deepest first.
     for change in changes.iter().rev() {
-        let Some(left) = change.left.as_ref() else {
+        let Some(disk) = change.disk.as_ref() else {
             continue;
         };
-        if change.rel.is_empty() || !replaces(left, change.right.as_ref()) {
+        if change.rel.is_empty() || !replaces(disk, change.right.as_ref()) {
             continue;
         }
         remove_path(&path_of(work_dir, &change.rel))?;
@@ -220,9 +273,9 @@ pub(crate) fn reconcile_installed(
             continue;
         }
         if change
-            .left
+            .disk
             .as_ref()
-            .is_some_and(|l| !replaces(l, Some(right)))
+            .is_some_and(|d| !replaces(d, Some(right)))
         {
             continue;
         }
@@ -241,21 +294,20 @@ pub(crate) fn reconcile_installed(
         let Some(right) = change.right else { continue };
         match right.value.kind {
             InodeKind::RegularFile => {
-                let group = groups.entry(right.serial).or_insert_with(|| FileGroup {
-                    value: right.value,
-                    before: None,
-                    paths: Vec::new(),
-                });
-                if let Some(left) = change.left.filter(|l| l.serial == right.serial) {
-                    group.before = Some(left.value);
-                }
-                group.paths.push(change.rel.clone());
+                groups
+                    .entry(right.serial)
+                    .or_insert_with(|| FileGroup {
+                        value: right.value,
+                        paths: Vec::new(),
+                    })
+                    .paths
+                    .push(change.rel.clone());
             }
             InodeKind::Symlink => symlinks.push((change, right)),
             InodeKind::Directory => {}
         }
     }
-    reconcile_files(objects, work_dir, manifest, groups, &mut attr)?;
+    reconcile_files(objects, work_dir, manifest, groups, &shown_files, &mut attr)?;
     reconcile_symlinks(objects, work_dir, manifest, &symlinks, &mut attr)?;
 
     // 5. Directory modes and mtimes, deepest first, root last.
@@ -299,7 +351,7 @@ pub(crate) fn reconcile_installed(
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn reconcile_files(
@@ -307,6 +359,7 @@ fn reconcile_files(
     work_dir: &Path,
     manifest: &mut Manifest,
     groups: BTreeMap<u64, FileGroup>,
+    shown_files: &HashMap<u64, InodeValue>,
     attr: &mut AttributeReadWork,
 ) -> Result<(), String> {
     if groups.is_empty() {
@@ -352,7 +405,7 @@ fn reconcile_files(
         let source = match held.get(serial) {
             Some(rel) => {
                 let path = path_of(work_dir, rel);
-                match group.before {
+                match shown_files.get(serial) {
                     Some(before) if before.content_root != group.value.content_root => {
                         chmod(&path, 0o600)?;
                         tasks.push(FileTask {
@@ -365,7 +418,7 @@ fn reconcile_files(
                             mtime_nsec,
                         });
                     }
-                    Some(before) if before != group.value => {
+                    Some(before) if *before != group.value => {
                         chmod(&path, mode)?;
                         set_mtime(&path, mtime_sec, mtime_nsec)?;
                         retimed.push((rel.clone(), *serial));
@@ -461,9 +514,9 @@ fn reconcile_symlinks(
             .as_bytes()
             .to_vec();
         let kept = change
-            .left
+            .disk
             .as_ref()
-            .is_some_and(|left| !replaces(left, Some(right)));
+            .is_some_and(|disk| !replaces(disk, Some(right)));
         if !kept {
             symlink(OsStr::from_bytes(&target), &path)
                 .map_err(|e| format!("symlink {}: {e}", path.display()))?;

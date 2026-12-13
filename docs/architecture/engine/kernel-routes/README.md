@@ -244,9 +244,12 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `root_changes` reports between the shown and installed roots (directories
   kept in place, files rewritten in place or hard-linked by serial, restricted
   directories opened `| 0o700` and restored deepest-first), so every other
-  inode, open descriptor and the oracle survive; only its full-reset fallback,
-  taken when the `Manifest` does not describe the shown root, clears the tree
-  and permanently disables the oracle. A failed patch is reported and marks
+  inode, open descriptor and the oracle survive. What each path holds on disk
+  is the `Manifest`'s inode there with its shown value, never `root_changes`'
+  left side, which names one representative path per changed inode. Only the
+  full-reset fallback, taken before any change when the `Manifest` does not
+  describe the shown root at a changed path, clears the tree and permanently
+  disables the oracle. A failed patch is reported and marks
   the mount out of sync: later Commits are refused until it is mounted again.
   Remaining directories are
   walked via parallel work-stealing `openat(2)` + `getattrlistbulk(2)`

@@ -182,6 +182,11 @@ impl LazyScanOracle {
         self.disabled.store(true, Ordering::Release);
     }
 
+    /// False once [`Self::disable`] ran.
+    pub fn enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Acquire)
+    }
+
     /// Captures a point-in-time snapshot of served blocks before a scan starts.
     pub fn snapshot(&self) -> LazyOracleSnapshot<'_> {
         let disabled = self.disabled.load(Ordering::Acquire);

@@ -2,8 +2,9 @@
 //! other writer changed: untouched files and directories keep their inodes
 //! and open descriptors, and a failed patch is reported, never a success.
 
+use crate::fixture::Fixture;
 use layerfs_daemon::application::internals::apfs::{
-    plan_direct_commit, produce_direct_root, scan_live, DirectPlan, Manifest,
+    lazy_oracle_enabled, plan_direct_commit, produce_direct_root, scan_live, DirectPlan, Manifest,
 };
 use layerfs_daemon::store::{BoundWorkspace, CommitOptions};
 use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter, Service};
@@ -13,6 +14,7 @@ use layerfs_store_service::store::BindRequest;
 use std::collections::BTreeMap;
 use std::fs::{self, File, FileTimes, OpenOptions, Permissions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -210,10 +212,10 @@ impl Drop for MountGuard<'_> {
     }
 }
 
-#[test]
-fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
-    let f = crate::fixture::Fixture::new("apfs-merge");
-    let mounts = f.host.directory.join("mounts");
+/// A daemon serving APFSX from `f`'s Store, as the daemon tests build one
+/// (no cold-NFS routing: a root over 160 MiB attaches Lazy HTTP).
+fn apfs_service(f: &Fixture, mounts: &str) -> Service {
+    let mounts = f.host.directory.join(mounts);
     fs::create_dir_all(&mounts).unwrap();
     let helper = Helper(vec!["/usr/bin/true".into()]);
     let mut cfg = ExportServingConfig::new(
@@ -232,11 +234,17 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
         f.host.directory.join("apfs"),
     );
     let export = Arc::new(ExportServing::start(cfg));
-    let service = Service::with_export(f.installed.opened.store.clone(), &f.owner, export);
-    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+    Service::with_export(f.installed.opened.store.clone(), &f.owner, export)
+}
+
+fn branch_of(f: &Fixture) -> BranchId {
+    BranchId::from_bytes(f.host.project.manifest.branch).unwrap()
+}
+
+fn mount(service: &Service, branch: BranchId, tag: u8) -> (MountGuard<'_>, PathBuf) {
     let Reply::Bound { token, .. } = service
         .execute_control(&Request::Mount {
-            workspace: WorkspaceId::from_authority([81; 32]).unwrap(),
+            workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
             branch,
         })
         .unwrap()
@@ -244,8 +252,8 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
     else {
         panic!("expected Bound reply");
     };
-    let mut guard = MountGuard {
-        service: &service,
+    let guard = MountGuard {
+        service,
         token: Some(token),
         locked: None,
     };
@@ -256,7 +264,32 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
     else {
         panic!("expected Ready reply");
     };
-    let mount = PathBuf::from(&ready.directory);
+    (guard, PathBuf::from(&ready.directory))
+}
+
+/// Another writer's Workspace on `branch`, bound at its current head.
+fn bind(f: &Fixture, branch: BranchId, tag: u8) -> BoundWorkspace {
+    f.installed
+        .opened
+        .store
+        .bind(
+            f.owner.client(),
+            BindRequest {
+                branch,
+                workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace
+}
+
+#[test]
+fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
+    let f = Fixture::new("apfs-merge");
+    let service = apfs_service(&f, "mounts");
+    let branch = branch_of(&f);
+    let (mut guard, mount) = mount(&service, branch, 81);
+    let token = guard.token.unwrap();
     let m = mount.join("m");
     build_initial(&mount);
     fs::create_dir(m.join("bulk")).unwrap();
@@ -270,21 +303,7 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
     );
 
     // Another writer on the same Branch changes every kind of entry.
-    let bind = |tag: u8| {
-        f.installed
-            .opened
-            .store
-            .bind(
-                f.owner.client(),
-                BindRequest {
-                    branch,
-                    workspace: WorkspaceId::from_authority([tag; 32]).unwrap(),
-                },
-            )
-            .unwrap()
-            .workspace
-    };
-    let other = bind(82);
+    let other = bind(&f, branch, 82);
     let (work, scratch) = (f.host.directory.join("w2"), f.host.directory.join("s2"));
     fs::create_dir_all(&scratch).unwrap();
     build_initial(&work);
@@ -369,7 +388,7 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
     );
 
     // A patch step that fails is reported, and later Commits are refused.
-    let third = bind(83);
+    let third = bind(&f, branch, 83);
     let (work3, scratch3) = (f.host.directory.join("w3"), f.host.directory.join("s3"));
     fs::create_dir_all(work3.join("m/keep")).unwrap();
     fs::create_dir_all(&scratch3).unwrap();
@@ -397,5 +416,251 @@ fn merged_install_patches_only_changed_paths_and_reports_a_failed_patch() {
     }
     drop(service);
     fs::set_permissions(work.join("m/locked"), Permissions::from_mode(0o700)).unwrap();
+    f.cleanup();
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+fn build_mixed(root: &Path) {
+    let m = root.join("m");
+    fs::create_dir_all(m.join("keep/deep")).unwrap();
+    fs::write(m.join("keep/stable.txt"), b"stable\n").unwrap();
+    fs::write(m.join("keep/deep/a.txt"), b"a\n").unwrap();
+    // Renamed over a hard-linked target: `source` has no other name,
+    // `source2` keeps `zsource2_alias`.
+    fs::write(m.join("source"), b"source-old\n").unwrap();
+    fs::write(m.join("victim"), b"victim-old\n").unwrap();
+    fs::hard_link(m.join("victim"), m.join("victim_alias")).unwrap();
+    fs::write(m.join("source2"), b"source2-old\n").unwrap();
+    fs::hard_link(m.join("source2"), m.join("zsource2_alias")).unwrap();
+    fs::write(m.join("victim2"), b"victim2-old\n").unwrap();
+    fs::hard_link(m.join("victim2"), m.join("victim2_alias")).unwrap();
+    fs::write(m.join("h1"), b"h-old\n").unwrap();
+    fs::write(m.join("f2d"), b"file\n").unwrap();
+    fs::create_dir(m.join("d2f")).unwrap();
+    fs::write(m.join("d2f/x"), b"x\n").unwrap();
+    symlink("victim_alias", m.join("sym")).unwrap();
+    fs::write(m.join("Case.txt"), b"case\n").unwrap();
+    fs::write(m.join("\u{e9}.txt"), b"unicode\n").unwrap();
+    fs::create_dir(m.join("emptygone")).unwrap();
+    fs::create_dir(m.join("emptystay")).unwrap();
+    fs::write(m.join("perm"), b"perm\n").unwrap();
+    fs::write(m.join("mtime"), b"mtime\n").unwrap();
+    fs::create_dir_all(m.join("locked/sub")).unwrap();
+    fs::write(m.join("locked/sub/file"), b"locked\n").unwrap();
+    fs::set_permissions(m.join("locked/sub"), Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(m.join("locked"), Permissions::from_mode(0o500)).unwrap();
+}
+
+fn other_mixed(root: &Path) {
+    let m = root.join("m");
+    fs::write(m.join("source"), b"source-new\n").unwrap();
+    fs::rename(m.join("source"), m.join("victim")).unwrap();
+    fs::write(m.join("source2"), b"source2-new\n").unwrap();
+    fs::rename(m.join("source2"), m.join("victim2")).unwrap();
+    fs::hard_link(m.join("h1"), m.join("h2")).unwrap();
+    fs::write(m.join("h1"), b"h-new\n").unwrap();
+    fs::remove_file(m.join("f2d")).unwrap();
+    fs::create_dir(m.join("f2d")).unwrap();
+    fs::write(m.join("f2d/inner"), b"inner\n").unwrap();
+    fs::remove_dir_all(m.join("d2f")).unwrap();
+    fs::write(m.join("d2f"), b"file now\n").unwrap();
+    fs::remove_file(m.join("sym")).unwrap();
+    symlink("keep/stable.txt", m.join("sym")).unwrap();
+    fs::rename(m.join("Case.txt"), m.join("case.txt")).unwrap();
+    fs::rename(m.join("\u{e9}.txt"), m.join("e\u{301}.txt")).unwrap();
+    fs::remove_dir(m.join("emptygone")).unwrap();
+    fs::create_dir(m.join("emptynew")).unwrap();
+    fs::set_permissions(m.join("perm"), Permissions::from_mode(0o600)).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(m.join("mtime"))
+        .unwrap()
+        .set_times(
+            FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
+        )
+        .unwrap();
+    fs::set_permissions(m.join("locked"), Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(m.join("locked/sub"), Permissions::from_mode(0o700)).unwrap();
+    fs::remove_dir_all(m.join("locked")).unwrap();
+    fs::create_dir(m.join("lockednew")).unwrap();
+    fs::write(m.join("lockednew/file"), b"new locked\n").unwrap();
+    fs::set_permissions(m.join("lockednew"), Permissions::from_mode(0o500)).unwrap();
+}
+
+#[test]
+fn merged_rename_over_a_hardlinked_target_keeps_the_target_s_other_names() {
+    let f = Fixture::new("apfs-merge-rename");
+    let service = apfs_service(&f, "mounts");
+    let branch = branch_of(&f);
+    let (guard, mount) = mount(&service, branch, 181);
+    let token = guard.token.unwrap();
+    let m = mount.join("m");
+    build_mixed(&mount);
+    let first = commit(&service, token, "first").unwrap();
+    assert!(
+        matches!(first, Reply::Committed(CommitOutcome::Committed { .. })),
+        "{first:?}"
+    );
+
+    let other = bind(&f, branch, 182);
+    let (work, scratch) = (f.host.directory.join("w2"), f.host.directory.join("s2"));
+    fs::create_dir_all(&scratch).unwrap();
+    build_mixed(&work);
+    commit_other(&other, &work, &scratch, other_mixed);
+
+    let kept = [
+        "keep/stable.txt",
+        "victim_alias",
+        "zsource2_alias",
+        "victim2_alias",
+        "h1",
+        "emptystay",
+    ];
+    let before: Vec<u64> = kept.iter().map(|rel| ino(&m.join(rel))).collect();
+    let mut held = File::open(m.join("keep/stable.txt")).unwrap();
+    fs::write(m.join("mine"), b"mine\n").unwrap();
+    let merged = commit(&service, token, "merge").unwrap();
+    assert!(matches!(merged, Reply::MergeCommitted(_)), "{merged:?}");
+
+    // Every name of every inode the rename touched.
+    assert!(!m.join("source").exists());
+    assert_eq!(read(&m.join("victim")), "source-new\n");
+    assert_eq!(read(&m.join("victim_alias")), "victim-old\n");
+    assert_ne!(ino(&m.join("victim")), ino(&m.join("victim_alias")));
+    assert!(!m.join("source2").exists());
+    assert_eq!(read(&m.join("victim2")), "source2-new\n");
+    assert_eq!(read(&m.join("zsource2_alias")), "source2-new\n");
+    assert_eq!(read(&m.join("victim2_alias")), "victim2-old\n");
+    assert_eq!(ino(&m.join("victim2")), ino(&m.join("zsource2_alias")));
+    assert_ne!(ino(&m.join("victim2")), ino(&m.join("victim2_alias")));
+    assert_eq!(fs::metadata(m.join("victim2")).unwrap().nlink(), 2);
+    assert_eq!(fs::metadata(m.join("victim_alias")).unwrap().nlink(), 1);
+
+    assert_eq!(read(&m.join("h1")), "h-new\n");
+    assert_eq!(read(&m.join("h2")), "h-new\n");
+    assert_eq!(ino(&m.join("h1")), ino(&m.join("h2")));
+    assert_eq!(read(&m.join("f2d/inner")), "inner\n");
+    assert_eq!(read(&m.join("d2f")), "file now\n");
+    assert_eq!(
+        fs::read_link(m.join("sym")).unwrap(),
+        Path::new("keep/stable.txt")
+    );
+    let names: Vec<Vec<u8>> = fs::read_dir(&m)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+        .collect();
+    let has = |name: &str| names.iter().any(|n| n == name.as_bytes());
+    assert!(has("case.txt") && !has("Case.txt"));
+    assert!(has("e\u{301}.txt") && !has("\u{e9}.txt"));
+    assert_eq!(read(&m.join("case.txt")), "case\n");
+    assert_eq!(read(&m.join("e\u{301}.txt")), "unicode\n");
+    assert!(!has("emptygone"));
+    assert!(m.join("emptynew").is_dir());
+    assert!(m.join("emptystay").is_dir());
+    assert_eq!(fs::metadata(m.join("perm")).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(m.join("mtime")).unwrap().mtime(),
+        1_600_000_000
+    );
+    assert!(!has("locked"));
+    assert_eq!(read(&m.join("lockednew/file")), "new locked\n");
+    assert_eq!(
+        fs::metadata(m.join("lockednew")).unwrap().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(read(&m.join("mine")), "mine\n");
+
+    let after: Vec<u64> = kept.iter().map(|rel| ino(&m.join(rel))).collect();
+    assert_eq!(before, after, "inodes of {kept:?} changed");
+    let mut text = String::new();
+    held.seek(SeekFrom::Start(0)).unwrap();
+    held.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "stable\n");
+    let again = commit(&service, token, "nothing changed").unwrap();
+    assert!(
+        matches!(again, Reply::Committed(CommitOutcome::UpToDate { .. })),
+        "{again:?}"
+    );
+
+    drop(held);
+    drop(guard);
+    other.close().unwrap();
+    drop(service);
+    fs::set_permissions(work.join("m/lockednew"), Permissions::from_mode(0o700)).unwrap();
+    f.cleanup();
+}
+
+#[test]
+fn merged_install_after_a_local_removal_keeps_the_lazy_oracle() {
+    let f = Fixture::new("apfs-merge-lazy");
+    let branch = branch_of(&f);
+
+    // A root over 160 MiB, so the next mount attaches Lazy HTTP.
+    let seed = apfs_service(&f, "mounts1");
+    let (guard, root) = mount(&seed, branch, 191);
+    let token = guard.token.unwrap();
+    fs::create_dir_all(root.join("big")).unwrap();
+    let chunk = vec![b'B'; 1024 * 1024];
+    for name in ["b0.bin", "b1.bin", "b2.bin"] {
+        let mut out = File::create(root.join("big").join(name)).unwrap();
+        for _ in 0..60 {
+            out.write_all(&chunk).unwrap();
+        }
+    }
+    fs::create_dir_all(root.join("keep/deep")).unwrap();
+    fs::write(root.join("keep/deep/a.txt"), b"a\n").unwrap();
+    fs::write(root.join("gone.txt"), b"gone\n").unwrap();
+    let first = commit(&seed, token, "seed").unwrap();
+    assert!(
+        matches!(first, Reply::Committed(CommitOutcome::Committed { .. })),
+        "{first:?}"
+    );
+    drop(guard);
+    drop(seed);
+    let _ = fs::remove_dir_all(f.host.directory.join("apfs-cache/roots"));
+
+    let service = apfs_service(&f, "mounts2");
+    let (guard, root) = mount(&service, branch, 192);
+    let token = guard.token.unwrap();
+    assert_eq!(
+        lazy_oracle_enabled(&service, token),
+        Some(true),
+        "the mount is not Lazy HTTP"
+    );
+    let kept = ino(&root.join("keep/deep/a.txt"));
+
+    let other = bind(&f, branch, 193);
+    let (work, scratch) = (f.host.directory.join("w2"), f.host.directory.join("s2"));
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    commit_other(&other, &work, &scratch, |w| {
+        fs::write(w.join("other.txt"), b"other\n").unwrap();
+    });
+
+    // A local removal makes the Commit plan a full next Manifest.
+    fs::remove_file(root.join("gone.txt")).unwrap();
+    fs::write(root.join("mine.txt"), b"mine\n").unwrap();
+    let merged = commit(&service, token, "merge").unwrap();
+    assert!(matches!(merged, Reply::MergeCommitted(_)), "{merged:?}");
+    assert_eq!(read(&root.join("other.txt")), "other\n");
+    assert!(!root.join("gone.txt").exists());
+    assert_eq!(
+        ino(&root.join("keep/deep/a.txt")),
+        kept,
+        "the install was not patched"
+    );
+    assert_eq!(
+        lazy_oracle_enabled(&service, token),
+        Some(true),
+        "a patched merged install must keep the lazy oracle"
+    );
+
+    drop(guard);
+    other.close().unwrap();
+    drop(service);
     f.cleanup();
 }
