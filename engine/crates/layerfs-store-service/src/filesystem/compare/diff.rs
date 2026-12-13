@@ -100,10 +100,16 @@ fn facts(entry: Option<EntryFacts>) -> SdkValue {
 }
 
 /// One listed change, or `None` for a directory whose children changed.
-/// A pair that differs only in its modification time (the same inode,
-/// kind, content and mode) is listed as `Mtime`, not `Modified`: a Branch
-/// merge stamps the files it changes with its own time, so two merges of
-/// the same sides differ there alone.
+/// A pair with the same kind, content and mode (a folder's content is not
+/// compared: its children are listed on their own) is listed by what else
+/// differs:
+/// - `Mtime` when only its modification time differs (the same inode): a
+///   Branch merge stamps the files it changes with its own time, so two
+///   merges of the same sides differ there alone;
+/// - `Identity` when its inode differs, with or without its time: a tool
+///   that writes a file elsewhere and renames it over the old one (git, an
+///   editor, `cp` then `mv`) replaces the inode, not the bytes (#1233); a
+///   name hard-linked to another inode with the same bytes and mode too.
 pub(crate) fn change(
     reader: &dyn AuthenticatedObjects,
     change: &PathChange,
@@ -147,7 +153,12 @@ pub(crate) fn change(
             return Ok(None);
         }
         content = !directories && !same_content(reader, &l, &r)?;
-        if !content && !identity && l.value.kind == r.value.kind && fields == [mtime_field()] {
+        let same = !content
+            && l.value.kind == r.value.kind
+            && fields.iter().all(|field| *field == mtime_field());
+        if same && identity {
+            kind = "Identity";
+        } else if same && metadata {
             kind = "Mtime";
         }
         if with_hunks

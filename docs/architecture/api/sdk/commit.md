@@ -164,9 +164,11 @@ is a Branch's fork point, a Commit's parent, the base of a Branch's first
 Commit, and for `main`'s first publication the empty tree (every path
 `added`); `main`, which has no fork, is compared as its head Commit is.
 `--path P` keeps only `P` and what is under it. A row's short form is
-`{ path, change }` (`added`, `removed`, `modified`, or `mtime` when the
+`{ path, change }` (`added`, `removed`, `modified`, `mtime` when the
 same inode keeps its kind, content and mode and only its modification time
-differs); its long form adds
+differs, or `identity` when the same kind, content and mode are in a new
+inode, whatever its time; a folder's content is not compared, as its
+children are listed on their own); its long form adds
 `type`, `content`, `metadata` and `identity` (which of them differ), and
 `metadata_fields`, the saved metadata that differs: `mode`, `mtime` or both
 (empty when `metadata` is false). A file whose bytes were changed and then
@@ -176,7 +178,14 @@ restored keeps the time of the edit, so it reads `change: "mtime"`,
 (layerfs-project#387), and each file two merges of the same sides stamped
 with their own times ([Branch merge
 timestamps](../../core/compare-and-merge/merge.md#branch-merge-timestamps)). A
-folder whose only change is in its children is not listed.
+file saved through a rename (git, an editor, `cp` then `mv`: the bytes go
+to a new file that replaces the old name) has a new inode; with the same
+bytes and mode it reads `change: "identity"`, `content: false`,
+`identity: true`, and `metadata_fields` names its time if that changed too
+(#1233). A checkout that leaves a file as it was is therefore not listed as
+`modified`; neither is a name hard-linked to another inode with the same
+bytes and mode, which reads `identity` too. A folder whose only change is
+in its children is not listed.
 
 `--with patch` adds each changed text file's lines as `hunks` (rows
 `{op, text}`, `op` one of `' '`, `-`, `+`; an added file's lines all `+`, a

@@ -174,7 +174,8 @@ Branch's build Branch. Built after your merge, it is newer than every file
 you changed: a release build once finished in 0 s and compiled nothing. The merge time is the merge's own clock, so
 two merges of the same sides differ only in those times: `commit diff`
 between them lists the paths as `mtime`, not `modified`; a saved `touch`
-reads `mtime` too. A `touch` stays on its Branch: publish and merge give a
+reads `mtime` too, and a file saved through a rename with the same bytes
+(a `git checkout` back, an editor) reads `identity`. A `touch` stays on its Branch: publish and merge give a
 file with the same bytes, and a folder with the same listing, the
 destination's time.
 

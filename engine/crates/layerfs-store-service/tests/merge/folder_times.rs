@@ -26,6 +26,10 @@ fn tree(source: &std::path::Path) -> usize {
     fs::write(source.join("src/b.rs"), "b\n").unwrap();
     fs::write(source.join("tests/t.rs"), "t\n").unwrap();
     fs::write(source.join("README"), "readme\n").unwrap();
+    // the mode `mkdir` gives a new folder, whatever the umask: a replaced
+    // `/src` with the same listing and mode reads `identity` (#1233)
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(source.join("src"), fs::Permissions::from_mode(0o755)).unwrap();
     // two folders, four files
     6
 }
@@ -238,9 +242,10 @@ fn a_folder_replaced_by_one_with_the_same_listing_keeps_main_time_at_publish() {
 
     let published = fixture.call("branch.publish", vec![("branch", text("task"))]);
     assert_eq!(published.get_text("kind"), Some("Added"), "{published:?}");
+    // a new inode with the same listing, and main's time: `identity` (#1233)
     assert_eq!(
         diff(&fixture, &main, "main"),
-        vec![("/src".to_owned(), "modified".to_owned())]
+        vec![("/src".to_owned(), "identity".to_owned())]
     );
     assert_eq!(time(&fixture, "main", "/src"), before);
     assert_eq!(audit_failures(&fixture), Vec::<String>::new());

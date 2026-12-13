@@ -149,7 +149,8 @@ fn added(
 }
 
 /// A change as a row: its path, how it changed (`added`, `removed`,
-/// `modified`, or `mtime` when only the modification time differs) and
+/// `modified`, `mtime` when only the modification time differs, or
+/// `identity` when the same bytes, kind and mode have a new inode) and
 /// what differs; `hunks`
 /// and `hunksOmitted` answer only when the lines were asked for, and
 /// `noText` only when a changed regular file has no lines to compare.

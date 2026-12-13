@@ -273,7 +273,8 @@ def changed_files(caller, project, branch, base, tree):
     files = {}
     for row in rows:
         rel = row["path"].lstrip("/")
-        if row.get("change") == "mtime" or rel == ".git" or rel.startswith(".git/"):
+        # the same bytes: a new time (`mtime`) or a new inode (`identity`, #1233)
+        if row.get("change") in ("mtime", "identity") or rel == ".git" or rel.startswith(".git/"):
             continue
         local = tree / rel
         if local.is_dir() and not local.is_symlink():

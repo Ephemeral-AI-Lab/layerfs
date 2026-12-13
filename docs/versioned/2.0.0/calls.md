@@ -666,10 +666,12 @@ $ layerfs branch remove shop/api merged
   from is a Branch's fork point, a Commit's parent, the base of a Branch's
   first Commit, and for `main`'s first publication the empty tree (every
   path `added`). `--path P` keeps only `P` and what is under it. A row's
-  short form is `{ path, change }` (`added`, `removed`, `modified`, or
+  short form is `{ path, change }` (`added`, `removed`, `modified`,
   `mtime` when only the modification time differs: the same inode, kind,
   content and mode, as a saved `touch` or two merges of the same sides
-  leave);
+  leave; or `identity` when the same kind, content and mode are in a new
+  inode, as a file saved through a rename by git or an editor leaves,
+  #1233);
   its long form adds `type`, `content`, `metadata` and `identity` (which of
   them differ), and `metadata_fields`, the saved metadata that differs
   (`mode`, `mtime`). `--with patch` adds each changed text file's lines as
