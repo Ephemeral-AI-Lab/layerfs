@@ -155,6 +155,13 @@ impl ApfsCache {
             .join(format!("prime-{}.raw", hex_id(root_id))))
     }
 
+    pub(super) fn prime_mount_path(&self, root_id: ObjectId) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.work_root)?;
+        Ok(self
+            .work_root
+            .join(format!("prime-mnt-{}", hex_id(root_id))))
+    }
+
     pub(crate) fn workspace_image_path(&self, namespace: i64, ext: &str) -> PathBuf {
         self.work_root.join(format!("ws-{namespace}.{ext}"))
     }

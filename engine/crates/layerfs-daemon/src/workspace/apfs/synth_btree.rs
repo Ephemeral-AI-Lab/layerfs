@@ -1,6 +1,7 @@
 //! APFS on-disk primitives: Fletcher-64 block sealing, APFSX CRC32C filename
 //! hashing, xfield encoding, and multi-level variable-KV / fixed-KV B-tree
 //! builders (`FSROOT`, `EXTENTREF`, and `Volume OMAP`).
+use unicode_normalization::UnicodeNormalization;
 
 pub(super) const BLK_SIZE: usize = 4096;
 pub(super) const OBJ_TYPE_BTREE: u32 = 0x0000_0002;
@@ -63,41 +64,130 @@ pub(super) fn seal_block(blk: &mut [u8; BLK_SIZE]) {
     seal_block_slice(blk);
 }
 
-/// Returns `Some(s)` when `name` is valid non-empty UTF-8 (<= 255 bytes)
-/// whose codepoints are all guaranteed NFD-invariant with combining class 0.
-pub(super) fn is_nfd_invariant_utf8(name: &[u8]) -> Option<&str> {
+/// Returns `Some(s)` when `name` is a valid non-empty UTF-8 APFSX filename
+/// (`<= 255` bytes, no NUL/`/`, and no Unicode noncharacters).
+pub(super) fn is_apfs_utf8_name(name: &[u8]) -> Option<&str> {
     let s = std::str::from_utf8(name).ok()?;
     if s.is_empty() || s.len() > 255 {
         return None;
     }
+    if s.is_ascii() {
+        return (!s.as_bytes().iter().any(|&b| b == 0 || b == b'/')).then_some(s);
+    }
     for ch in s.chars() {
-        let ok = matches!(
-            ch as u32,
-            0x0001..=0x007F
-                | 0x3000..=0x3029
-                | 0x3030..=0x303F
-                | 0x4E00..=0x9FFF
-                | 0xFF01..=0xFF5E
-        );
-        if !ok {
+        let cp = ch as u32;
+        if cp == 0
+            || cp == b'/' as u32
+            || (0xFDD0..=0xFDEF).contains(&cp)
+            || (cp & 0xFFFE) == 0xFFFE
+        {
             return None;
         }
     }
     Some(s)
 }
 
-/// Computes APFS case-sensitive (`APFSX`) 22-bit filename hash for an
-/// NFD-invariant UTF-8 filename: CRC32C (poly `0x82F63B78`, init `0xFFFFFFFF`,
-/// no final XOR) over UTF-32LE codepoints (without NUL).
+/// Computes APFS case-sensitive normalization-insensitive (`APFSX`) 22-bit
+/// filename hash: CRC32C (poly `0x82F63B78`, init `0xFFFFFFFF`, no final XOR)
+/// over UTF-32LE codepoints of Unicode NFD (without NUL).
 pub(super) fn apfs_utf8_name_hash(name: &str) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for ch in name.chars() {
-        for byte in (ch as u32).to_le_bytes() {
-            let idx = ((crc as u8) ^ byte) as usize;
-            crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+    if name.is_ascii() {
+        for &b in name.as_bytes() {
+            for byte in u32::from(b).to_le_bytes() {
+                let idx = ((crc as u8) ^ byte) as usize;
+                crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+            }
+        }
+    } else {
+        for ch in name.nfd() {
+            for byte in (ch as u32).to_le_bytes() {
+                let idx = ((crc as u8) ^ byte) as usize;
+                crc = (crc >> 8) ^ CRC32C_TABLE[idx];
+            }
         }
     }
     crc & 0x003F_FFFF
+}
+
+/// Sorts `FSROOT` B-tree records in `arena` by APFS on-disk key order.
+pub(super) fn sort_fsroot_arena(arena: &mut KvArena) {
+    let buf = &arena.buf;
+    arena.recs.sort_unstable_by(|a, b| {
+        a.sort_key.cmp(&b.sort_key).then_with(|| {
+            let ka = &buf[a.k_off as usize..a.k_off as usize + a.k_len as usize];
+            let kb = &buf[b.k_off as usize..b.k_off as usize + b.k_len as usize];
+            fsroot_key_tiebreak(a.sort_key & 0xf, ka, kb)
+        })
+    });
+}
+
+fn fsroot_key_tiebreak(rtype: u64, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    match rtype {
+        9 => {
+            let ah = u32::from_le_bytes(a[8..12].try_into().unwrap()) >> 10;
+            let bh = u32::from_le_bytes(b[8..12].try_into().unwrap()) >> 10;
+            ah.cmp(&bh).then_with(|| a[12..].cmp(&b[12..]))
+        }
+        8 | 5 => {
+            let av = u64::from_le_bytes(a[8..16].try_into().unwrap());
+            let bv = u64::from_le_bytes(b[8..16].try_into().unwrap());
+            av.cmp(&bv)
+        }
+        4 => a[10..].cmp(&b[10..]),
+        _ => a[8..].cmp(&b[8..]),
+    }
+}
+
+/// Returns true when any two directory records under the same parent in a
+/// sorted `FSROOT` arena have canonically equivalent (NFD-equal) names.
+pub(super) fn has_canonical_drec_collision(arena: &KvArena) -> bool {
+    let recs = &arena.recs;
+    let mut i = 0;
+    while i < recs.len() {
+        let sk = recs[i].sort_key;
+        if (sk & 0xf) != 9 {
+            i += 1;
+            continue;
+        }
+        let ka = arena.key(recs[i]);
+        let hash = u32::from_le_bytes(ka[8..12].try_into().unwrap()) >> 10;
+        let mut end = i + 1;
+        while end < recs.len() && recs[end].sort_key == sk {
+            let kb = arena.key(recs[end]);
+            if (u32::from_le_bytes(kb[8..12].try_into().unwrap()) >> 10) != hash {
+                break;
+            }
+            end += 1;
+        }
+        if end - i > 1 {
+            for a in i..end {
+                let na = drec_name_str(arena.key(recs[a]));
+                for &rec_b in &recs[(a + 1)..end] {
+                    if names_canonically_equal(na, drec_name_str(arena.key(rec_b))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+fn drec_name_str(key: &[u8]) -> &str {
+    let raw = key.get(12..key.len().saturating_sub(1)).unwrap_or(&[]);
+    std::str::from_utf8(raw).unwrap_or("")
+}
+
+fn names_canonically_equal(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    a.nfd().eq(b.nfd())
 }
 
 /// Appends an APFS `xf_blob_t` directly into `out` (zero intermediate alloc).

@@ -762,6 +762,7 @@ dependencies = [
  "layerfs-telemetry",
  "layerfs-vfs",
  "nix",
+ "unicode-normalization",
 ]
 
 [[package]]

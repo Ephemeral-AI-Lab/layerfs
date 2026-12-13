@@ -14,15 +14,14 @@ use super::{
     materialize::join_rel,
     oracle::{compact_intervals, DirOracleEntry, LazyDirOracleSpec},
     synth_btree::{
-        apfs_utf8_name_hash, build_fixed_omap_btree, build_var_btree_arena, push_xfields_into,
-        seal_block, KvArena, VarBtreeSpec, BLK_SIZE, SUBTYPE_EXTENTREF, SUBTYPE_FSROOT,
+        apfs_utf8_name_hash, build_fixed_omap_btree, build_var_btree_arena,
+        has_canonical_drec_collision, push_xfields_into, seal_block, sort_fsroot_arena, KvArena,
+        VarBtreeSpec, BLK_SIZE, SUBTYPE_EXTENTREF, SUBTYPE_FSROOT,
     },
-    synth_template::{
-        r_u32, r_u64, w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK,
-    },
+    synth_template::{w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK},
     synth_walk::{
         expand_frontier_wave, order_files_for_apfs_readdir, portable_of, resolve_file_lengths,
-        ROOT_BATCH,
+        SynthUnsupported, WaveOutcome, ROOT_BATCH,
     },
 };
 use crate::store::{AuxStoreReader, StorePorts};
@@ -50,7 +49,8 @@ pub(crate) const APFS_INO_OFFSET: u64 = 16;
 /// Result of [`synthesize_root`].
 pub(crate) enum SynthOutcome {
     Synthesized(Box<SynthesizedImage>),
-    Fallback,
+    NeedsLargerTemplate,
+    Unsupported(SynthUnsupported),
 }
 
 struct DirNode {
@@ -96,8 +96,8 @@ struct SymNode {
 }
 
 /// Synthesizes a complete Case-Sensitive APFS (`APFSX`) image directly from
-/// `base` + `template`. Returns `SynthOutcome::Fallback` cleanly when any entry
-/// uses features outside the NFD-invariant UTF-8 / 62 GiB synthetic subset.
+/// `base` + `template`. Returns `NeedsLargerTemplate` when data/bitmap capacity
+/// exceeds `template`, or `Unsupported` for entries outside the synthetic subset.
 pub(crate) fn synthesize_root(
     template: &ApfsTemplate,
     base: &BaseView,
@@ -118,7 +118,7 @@ pub(crate) fn synthesize_root(
     let mut attr_work = AttributeReadWork::default();
     let root_meta = portable_of(objects, root_val, &mut attr_work)?;
     if root_meta.mtime_seconds < 0 {
-        return Ok(SynthOutcome::Fallback);
+        return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
     }
 
     let now_dur = SystemTime::now()
@@ -157,15 +157,16 @@ pub(crate) fn synthesize_root(
     while !frontier.is_empty() {
         let mut next_frontier: Vec<(usize, ObjectId, Vec<u8>)> = Vec::new();
         for wave in frontier.chunks(DIR_FRONTIER_WAVE) {
-            let Some(expanded) = expand_frontier_wave(wave, table, aux_pool, objects)? else {
-                return Ok(SynthOutcome::Fallback);
+            let expanded = match expand_frontier_wave(wave, table, aux_pool, objects)? {
+                WaveOutcome::Entries(entries) => entries,
+                WaveOutcome::Unsupported(reason) => return Ok(SynthOutcome::Unsupported(reason)),
             };
             for (&(dir_idx, _, ref dir_rel), entries) in wave.iter().zip(expanded) {
                 let parent_ino = dirs[dir_idx].apfs_ino;
                 dirs[dir_idx].children = u32::try_from(entries.len()).unwrap_or(u32::MAX);
                 for entry in entries {
                     if entry.serial >= (1u64 << 58) {
-                        return Ok(SynthOutcome::Fallback);
+                        return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
                     }
                     let ino = APFS_INO_OFFSET + entry.serial;
                     next_ino = next_ino.max(ino + 1);
@@ -216,7 +217,9 @@ pub(crate) fn synthesize_root(
                         }
                         InodeKind::Symlink => {
                             if seen_sym_serials.insert(entry.serial, ino).is_some() {
-                                return Ok(SynthOutcome::Fallback);
+                                return Ok(SynthOutcome::Unsupported(
+                                    SynthUnsupported::Materializable,
+                                ));
                             }
                             symlinks.push(SymNode {
                                 serial: entry.serial,
@@ -248,8 +251,13 @@ pub(crate) fn synthesize_root(
             let target =
                 SymlinkTarget::decode(&canonical).map_err(|e| format!("decode symlink: {e}"))?;
             let tb = target.as_bytes().to_vec();
-            if tb.len() > MAX_SYMLINK_BYTES || tb.contains(&0) {
-                return Ok(SynthOutcome::Fallback);
+            if tb.contains(&0) {
+                return Ok(SynthOutcome::Unsupported(
+                    SynthUnsupported::ApfsIncompatible,
+                ));
+            }
+            if tb.len() > MAX_SYMLINK_BYTES {
+                return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
             }
             sym_targets.push(tb);
         }
@@ -379,7 +387,7 @@ pub(crate) fn synthesize_root(
         if size > 0 {
             let mut rem_blks = size.div_ceil(BLK_SIZE as u64);
             if next_data_blk.saturating_add(rem_blks) > max_data_blk {
-                return Ok(SynthOutcome::Fallback);
+                return Ok(SynthOutcome::NeedsLargerTemplate);
             }
             let dstream_id = f.apfs_ino;
             fsr_arena.push_with(
@@ -553,15 +561,11 @@ pub(crate) fn synthesize_root(
     }
 
     // 5. Sort arena records using inline `sort_key` and build B-trees.
-    {
-        let buf = &fsr_arena.buf;
-        fsr_arena.recs.sort_unstable_by(|a, b| {
-            a.sort_key.cmp(&b.sort_key).then_with(|| {
-                let ka = &buf[a.k_off as usize..a.k_off as usize + a.k_len as usize];
-                let kb = &buf[b.k_off as usize..b.k_off as usize + b.k_len as usize];
-                fsroot_key_tiebreak(a.sort_key & 0xf, ka, kb)
-            })
-        });
+    sort_fsroot_arena(&mut fsr_arena);
+    if has_canonical_drec_collision(&fsr_arena) {
+        return Ok(SynthOutcome::Unsupported(
+            SynthUnsupported::ApfsIncompatible,
+        ));
     }
     ext_arena.recs.sort_unstable_by_key(|r| r.sort_key);
 
@@ -591,13 +595,13 @@ pub(crate) fn synthesize_root(
     };
     let fsr = match build_var_btree_arena(&fsr_spec, &fsr_arena, &mut alloc_meta, &mut alloc_void) {
         Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Fallback),
+        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
     };
     let mut vom_pairs: Vec<(u64, u64)> = fsr.nodes.iter().map(|&(pa, oid, _)| (oid, pa)).collect();
     vom_pairs.sort_unstable_by_key(|&(oid, _)| oid);
     let vom = match build_fixed_omap_btree(template.xid, &vom_pairs, &mut alloc_meta) {
         Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Fallback),
+        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
     };
     let ext_spec = VarBtreeSpec {
         xid: template.xid,
@@ -607,7 +611,7 @@ pub(crate) fn synthesize_root(
     };
     let ext = match build_var_btree_arena(&ext_spec, &ext_arena, &mut alloc_meta, &mut alloc_void) {
         Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Fallback),
+        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
     };
 
     // 6. Patch template header/bitmap/CIB/SPACEMAN blocks, then merge into a
@@ -678,10 +682,11 @@ pub(crate) fn synthesize_root(
     let end_chunk = next_data_blk.div_ceil(BLOCKS_PER_CHUNK);
     if end_chunk > DATA_START_CHUNK {
         let need_ip = end_chunk - DATA_START_CHUNK;
-        if next_ip + need_ip > template.sm_ip_block_count
-            || next_ip + need_ip > (BLK_SIZE * 8) as u64
-        {
-            return Ok(SynthOutcome::Fallback);
+        if next_ip + need_ip > (BLK_SIZE * 8) as u64 {
+            return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
+        }
+        if next_ip + need_ip > template.sm_ip_block_count {
+            return Ok(SynthOutcome::NeedsLargerTemplate);
         }
         let mut ip_bm = *patched
             .get(&template.sm_ip_bm_paddr)
@@ -975,17 +980,4 @@ fn push_drec(
             }
         },
     );
-}
-
-fn fsroot_key_tiebreak(rtype: u64, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    match rtype {
-        9 => {
-            let ah_h = r_u32(a, 8) >> 10;
-            let bh_h = r_u32(b, 8) >> 10;
-            ah_h.cmp(&bh_h).then_with(|| a[12..].cmp(&b[12..]))
-        }
-        8 | 5 => r_u64(a, 8).cmp(&r_u64(b, 8)),
-        4 => a[10..].cmp(&b[10..]),
-        _ => a[8..].cmp(&b[8..]),
-    }
 }

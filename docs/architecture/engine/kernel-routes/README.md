@@ -185,11 +185,21 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     APFSX Lazy HTTP with zero upfront synthesis. Short one-shot `Exec`/`Commit`
     calls and tight mount-commit-unmount loops pay zero background contention.
     Priming reads through the Store's control reader
-    (`BoundWorkspace::control_operation`) and attaches no device. A priming
-    that fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache
-    entry; a normal close (`close_bound`, before closing Workspaces) and the
-    `SIGTERM` hook cancel any unstarted debounced prime immediately and wait
-    at most 3 s (`EXIT_WAIT`) for an already-running priming.
+    (`BoundWorkspace::control_operation`) and attaches no device when
+    `synthesize_root` succeeds. Synthesis distinguishes capacity overflow
+    (`SynthOutcome::NeedsLargerTemplate`, which retries once on the 64 GiB
+    template) from feature limits (`SynthOutcome::Unsupported`, which skips
+    the 64 GiB retry): small materializable roots (`<= 160 MiB`, such as
+    negative mtimes) fall back in the background worker to POSIX
+    `materialize_root` onto a temporary cloned template and promote the
+    resulting clean image into `apfs-cache/roots/`, while APFS-incompatible or
+    oversized un-synthesizable roots are recorded in a bounded per-daemon
+    `failed` set (`MAX_FAILED_ROOTS = 64`) so subsequent remounts do not
+    re-walk them. A priming that fails, or that a forced stop's `SIGKILL` cuts
+    short, leaves no cache entry; a normal close (`close_bound`, before closing
+    Workspaces) and the `SIGTERM` hook cancel any unstarted debounced prime
+    immediately and wait at most 3 s (`EXIT_WAIT`) for an already-running
+    priming.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
     requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
@@ -223,9 +233,16 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     workers, and 128 MiB `16 × 8 MiB` single-flight `WindowCache` with proactive
     32 MiB startup prefetch for large files) paired with a local DiskImages2 CoW
     `.shadow` file (never promoted as a standalone base image).
-  - Names outside the NFD-invariant UTF-8 / 62 GiB synthetic subset (such as
-    NFD-decomposing precomposed Unicode or negative mtimes) fall back cleanly
-    to pipelined batched POSIX extraction (`materialize.rs`).
+  - Filename hashing (`apfs_utf8_name_hash` in `synth_btree.rs`) takes an
+    ASCII fast path and applies standard Unicode NFD (`unicode-normalization`)
+    over UTF-32LE codepoints for all valid APFSX UTF-8 names (`<= 255` bytes,
+    excluding NUL, `/`, and Unicode noncharacters), preserving the stored
+    UTF-8 bytes on disk and rejecting directories with canonically equivalent
+    sibling names (`has_canonical_drec_collision`). Entries outside the
+    synthetic subset (such as negative mtimes, hardlinked symlinks, oversized
+    symlink targets, or metadata capacity limits) return
+    `SynthOutcome::Unsupported` without retrying the 64 GiB template and fall
+    back cleanly to pipelined batched POSIX extraction (`materialize.rs`).
 - **Parallel `openat(2)` / `getattrlistbulk(2)` diff, Lazy Block-Access Oracle
   & direct Commit (`oracle.rs`, `scan.rs`, `plan.rs`, `commit.rs`,
   `commit_large.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**

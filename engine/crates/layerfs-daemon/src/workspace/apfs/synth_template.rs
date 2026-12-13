@@ -647,7 +647,8 @@ pub fn synthesize_to_raw(
             img.write_local_raw(&tpl_path, dst_raw, &[], ports)?;
             Ok(true)
         }
-        super::synth::SynthOutcome::Fallback => Ok(false),
+        super::synth::SynthOutcome::NeedsLargerTemplate
+        | super::synth::SynthOutcome::Unsupported(_) => Ok(false),
     }
 }
 

@@ -16,7 +16,8 @@
 //! to [`LOCAL_SYNTH_MAX_BYTES`] into `apfs-cache/roots/` and retain larger
 //! roots in a 1-entry in-memory `PrimedLazy` cache keyed by content identity.
 use super::{
-    image::{content_cache_key, ApfsCache, PrimedLazy},
+    image::{content_cache_key, ApfsCache, DetachOutcome, PrimedLazy},
+    materialize::materialize_root,
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
 };
 use crate::store::BoundWorkspace;
@@ -40,6 +41,12 @@ const PRIME_READERS: usize = 2;
 /// and rapid commit loops suffer zero SQLite/CPU/SSD contention.
 const PRIME_QUIET_WINDOW: Duration = Duration::from_millis(150);
 const MAX_SEEN_ROOTS: usize = 64;
+const MAX_FAILED_ROOTS: usize = 64;
+
+enum PrimeError {
+    Permanent(String),
+    Transient(String),
+}
 
 struct PendingPrime {
     workspace: Arc<BoundWorkspace>,
@@ -52,6 +59,7 @@ struct PrimerState {
     pending: Option<PendingPrime>,
     running: HashSet<ObjectId>,
     seen: HashSet<ObjectId>,
+    failed: VecDeque<ObjectId>,
     closing: bool,
     worker_alive: bool,
 }
@@ -66,6 +74,10 @@ pub(crate) struct Primer {
 }
 
 impl Primer {
+    fn is_closing(&self) -> bool {
+        self.state.lock().map(|s| s.closing).unwrap_or(true)
+    }
+
     /// Cancels any unstarted debounced prime and waits at most `limit` for
     /// an already-running priming to finish cleanly.
     pub(crate) fn wait_idle(&self, limit: Duration) {
@@ -158,7 +170,10 @@ impl ApfsCache {
             let Ok(mut state) = self.primer.state.lock() else {
                 return;
             };
-            if state.closing || state.running.contains(&cache_key) {
+            if state.closing
+                || state.running.contains(&cache_key)
+                || state.failed.contains(&cache_key)
+            {
                 return;
             }
             if state.seen.len() >= MAX_SEEN_ROOTS {
@@ -231,6 +246,7 @@ impl ApfsCache {
                     }
                     let next = state.pending.take().expect("checked above");
                     if state.running.contains(&next.cache_key)
+                        || state.failed.contains(&next.cache_key)
                         || self.has_cached_root(next.cache_key)
                         || self.has_primed_lazy(next.cache_key)
                     {
@@ -241,35 +257,56 @@ impl ApfsCache {
                 }
             };
 
-            if let Err(detail) = self.prime_once(&job.workspace, job.cache_key) {
-                eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
-            }
+            let permanent_fail = match self.prime_once(&job.workspace, job.cache_key) {
+                Ok(()) => false,
+                Err(PrimeError::Permanent(detail)) => {
+                    eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
+                    true
+                }
+                Err(PrimeError::Transient(detail)) => {
+                    eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
+                    false
+                }
+            };
             drop(job.workspace);
             if let Ok(mut state) = self.primer.state.lock() {
                 state.running.remove(&job.cache_key);
+                if permanent_fail && !state.failed.contains(&job.cache_key) {
+                    if state.failed.len() >= MAX_FAILED_ROOTS {
+                        state.failed.pop_front();
+                    }
+                    state.failed.push_back(job.cache_key);
+                }
                 self.primer.cv.notify_all();
             }
         }
     }
 
-    fn prime_once(&self, workspace: &BoundWorkspace, cache_key: ObjectId) -> Result<(), String> {
+    fn prime_once(
+        &self,
+        workspace: &BoundWorkspace,
+        cache_key: ObjectId,
+    ) -> Result<(), PrimeError> {
         // The control reader: this Workspace may unmount while priming reads.
         let operation = workspace
             .control_operation()
-            .map_err(|error| format!("operation: {error:?}"))?;
+            .map_err(|error| PrimeError::Transient(format!("operation: {error:?}")))?;
         let base = operation
             .workspace()
             .base()
-            .map_err(|error| format!("base: {error:?}"))?;
+            .map_err(|error| PrimeError::Transient(format!("base: {error:?}")))?;
         if content_cache_key(&base) != cache_key {
-            return Err("the Workspace base changed".to_owned());
+            return Err(PrimeError::Transient(
+                "the Workspace base changed".to_owned(),
+            ));
         }
         let aux = open_aux_pool(workspace, PRIME_READERS);
-        let use_64g = workspace.base_logical().unwrap_or(0) > 14 * 1024 * 1024 * 1024;
+        let base_logical = workspace.base_logical();
+        let use_64g = base_logical.unwrap_or(0) > 14 * 1024 * 1024 * 1024;
         let (mut template_path, template) = if use_64g {
-            self.load_64g_template()?
+            self.load_64g_template().map_err(PrimeError::Transient)?
         } else {
-            self.load_template()?
+            self.load_template().map_err(PrimeError::Transient)?
         };
         let mut outcome = synthesize_root(
             &template,
@@ -277,14 +314,29 @@ impl ApfsCache {
             &aux,
             operation.ports(),
             LOCAL_SYNTH_MAX_BYTES,
-        )?;
-        if matches!(outcome, SynthOutcome::Fallback) && !use_64g {
-            let (p64, t64) = self.load_64g_template()?;
+        )
+        .map_err(PrimeError::Transient)?;
+        if matches!(outcome, SynthOutcome::NeedsLargerTemplate) && !use_64g {
+            let (p64, t64) = self.load_64g_template().map_err(PrimeError::Transient)?;
             template_path = p64;
-            outcome = synthesize_root(&t64, &base, &aux, operation.ports(), LOCAL_SYNTH_MAX_BYTES)?;
+            outcome = synthesize_root(&t64, &base, &aux, operation.ports(), LOCAL_SYNTH_MAX_BYTES)
+                .map_err(PrimeError::Transient)?;
         }
-        let SynthOutcome::Synthesized(image) = outcome else {
-            return Err("root is outside the synthetic subset".to_owned());
+        let image = match outcome {
+            SynthOutcome::Synthesized(image) => image,
+            SynthOutcome::NeedsLargerTemplate => {
+                return Err(PrimeError::Permanent(
+                    "root exceeds 64 GiB synthetic template capacity".to_owned(),
+                ));
+            }
+            SynthOutcome::Unsupported(reason) => {
+                if reason.can_materialize()
+                    && base_logical.is_some_and(|n| n <= LOCAL_SYNTH_MAX_BYTES)
+                {
+                    return self.materialize_prime(&base, operation.ports(), cache_key);
+                }
+                return Err(PrimeError::Permanent(format!("root is {}", reason.label())));
+            }
         };
         if !image.prefers_local_raw() {
             self.remember_primed_lazy(
@@ -299,12 +351,71 @@ impl ApfsCache {
         }
         let path = self
             .prime_image_path(cache_key)
-            .map_err(|error| format!("work directory: {error}"))?;
+            .map_err(|error| PrimeError::Transient(format!("work directory: {error}")))?;
         if let Err(detail) = image.write_local_raw(&template_path, &path, &aux, operation.ports()) {
             let _ = fs::remove_file(&path);
-            return Err(detail);
+            return Err(PrimeError::Transient(detail));
         }
         self.promote_clean_image(&path, &Arc::new(image.manifest), cache_key);
+        Ok(())
+    }
+
+    fn materialize_prime(
+        &self,
+        base: &layerfs_vfs::BaseView,
+        ports: &crate::store::StorePorts,
+        cache_key: ObjectId,
+    ) -> Result<(), PrimeError> {
+        if self.has_cached_root(cache_key) {
+            return Ok(());
+        }
+        if self.primer.is_closing() {
+            return Err(PrimeError::Transient("daemon closing".to_owned()));
+        }
+        let tpl_path = self.ensure_template().map_err(PrimeError::Transient)?;
+        let img_path = self
+            .prime_image_path(cache_key)
+            .map_err(|e| PrimeError::Transient(format!("work directory: {e}")))?;
+        let mnt_dir = self
+            .prime_mount_path(cache_key)
+            .map_err(|e| PrimeError::Transient(format!("work directory: {e}")))?;
+        let _ = fs::remove_dir(&mnt_dir);
+        fs::create_dir_all(&mnt_dir)
+            .map_err(|e| PrimeError::Transient(format!("prime mount dir: {e}")))?;
+        let (dev_node, vol_dev) = match self.attach_local(&tpl_path, &img_path) {
+            Ok(pair) => pair,
+            Err(detail) => {
+                let _ = fs::remove_dir(&mnt_dir);
+                return Err(PrimeError::Transient(detail));
+            }
+        };
+        if let Err(detail) = self.mount_volume(&vol_dev, &mnt_dir, true) {
+            let _ = self.eject_device(&dev_node, false);
+            let _ = fs::remove_dir(&mnt_dir);
+            let _ = fs::remove_file(&img_path);
+            return Err(PrimeError::Transient(detail));
+        }
+        let mat_res = materialize_root(base, ports, &mnt_dir);
+        let detach = self.detach_image(&mnt_dir, &dev_node, false);
+        if !matches!(detach, DetachOutcome::Detached) {
+            return Err(PrimeError::Transient(format!(
+                "prime materialize detach: {detach:?}"
+            )));
+        }
+        let _ = fs::remove_dir(&mnt_dir);
+        let manifest = match mat_res {
+            Ok(manifest) => manifest,
+            Err(detail) => {
+                let _ = fs::remove_file(&img_path);
+                let msg = format!("materialize fallback: {detail}");
+                return Err(if self.primer.is_closing() {
+                    PrimeError::Transient(msg)
+                } else {
+                    PrimeError::Permanent(msg)
+                });
+            }
+        };
+        self.promote_clean_image(&img_path, &Arc::new(manifest), cache_key);
         Ok(())
     }
 }
