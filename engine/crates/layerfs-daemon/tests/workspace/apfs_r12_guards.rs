@@ -10,15 +10,19 @@ use layerfs_daemon::application::internals::apfs::{
     compact_intervals, enable_cold_nfs, write_blank_apfsx_template, DirOracleEntry,
     LazyBlockTracker, LazyDirOracleSpec,
 };
+use layerfs_daemon::telemetry::Recording;
 use layerfs_daemon::{
     workspace::{ExportServing, ExportServingConfig, Helper, Mounter, Service},
     Owner,
 };
-use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
+use layerfs_history::{
+    BranchId, CommitId, CommitOutcome, ForkRequest, ForkSource, HistoryName, LayerStackId,
+    WorkspaceId,
+};
 use layerfs_os::process::{detach_disk, di2_attach, mount_apfs_volume, unmount_path};
 use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -122,7 +126,7 @@ fn mount_ws(service: &Service, branch: BranchId, tag: u8) -> (MountGuard<'_>, Pa
     (guard, PathBuf::from(&ready.directory))
 }
 
-fn commit_ws(service: &Service, token: WorkspaceToken, msg: &str) {
+fn commit_ws_id(service: &Service, token: WorkspaceToken, msg: &str) -> CommitId {
     let reply = service
         .execute_control(&Request::Commit(CommitControl {
             token,
@@ -132,10 +136,14 @@ fn commit_ws(service: &Service, token: WorkspaceToken, msg: &str) {
         }))
         .unwrap()
         .reply;
-    assert!(
-        matches!(reply, Reply::Committed(CommitOutcome::Committed { .. })),
-        "commit {msg} failed: {reply:?}"
-    );
+    match reply {
+        Reply::Committed(CommitOutcome::Committed { record, .. }) => record.id,
+        other => panic!("commit {msg} failed: {other:?}"),
+    }
+}
+
+fn commit_ws(service: &Service, token: WorkspaceToken, msg: &str) {
+    let _ = commit_ws_id(service, token, msg);
 }
 
 fn unmount_ws(mut guard: MountGuard<'_>, discard: bool) {
@@ -889,5 +897,207 @@ fn r12_large_unseen_root_cold_nfs_then_primed_lazy_apfs() {
     unmount_ws(g_nfs, true);
     drop(svc_prime);
     assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+fn count_manifest_has_wal_scans(rec: Recording) -> usize {
+    rec.finish()
+        .iter()
+        .filter(|r| {
+            r.root()
+                .is_some_and(|n| n.name() == "apfs.manifest_has_wal")
+        })
+        .count()
+}
+
+fn wal_root_names(dir: &Path) -> HashSet<String> {
+    fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+#[test]
+fn r12_subdir_wal_incremental_commits_skip_full_manifest_scan() {
+    let f = crate::fixture::Fixture::new("apfs-r12-wal-inc");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g1, p1) = mount_ws(&svc_seed, branch, 224);
+    fs::create_dir_all(p1.join("sub")).unwrap();
+    fs::write(p1.join("sub/note.txt"), b"plain\n").unwrap();
+    let rec0 = Recording::start();
+    commit_ws(&svc_seed, g1.token.unwrap(), "seed-plain");
+    assert_eq!(count_manifest_has_wal_scans(rec0), 1);
+
+    fs::create_dir_all(p1.join("stab_c30")).unwrap();
+    let sql1 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p1.join("stab_c30/wal.db"))
+        .arg("PRAGMA journal_mode=WAL; CREATE TABLE kv(k INT PRIMARY KEY, v INT); INSERT INTO kv VALUES (1, 7);")
+        .output()
+        .unwrap();
+    assert!(
+        sql1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sql1.stderr)
+    );
+    commit_ws(&svc_seed, g1.token.unwrap(), "add-wal");
+    let rec_inc = Recording::start();
+    for i in 0..10 {
+        fs::write(p1.join("sub/note.txt"), format!("tick-{i}\n")).unwrap();
+        commit_ws(&svc_seed, g1.token.unwrap(), "inc");
+    }
+    assert_eq!(count_manifest_has_wal_scans(rec_inc), 0);
+    unmount_ws(g1, false);
+    drop(svc_seed);
+
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let svc_cold = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work,
+        true,
+    );
+    let (g2, p2) = mount_ws(&svc_cold, branch, 225);
+    assert!(mount_fstype(&p2).contains("(apfs,"));
+    let sql2 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p2.join("stab_c30/wal.db"))
+        .arg("PRAGMA journal_mode=WAL; SELECT count(*), sum(v) FROM kv;")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&sql2.stdout), "wal\n1|7\n");
+    let rec_rm = Recording::start();
+    fs::remove_dir_all(p2.join("stab_c30")).unwrap();
+    commit_ws(&svc_cold, g2.token.unwrap(), "rm-wal");
+    assert_eq!(count_manifest_has_wal_scans(rec_rm), 1);
+    let before = wal_root_names(&apfs_cache.join("wal-roots"));
+    let rec_after = Recording::start();
+    fs::write(p2.join("sub/note.txt"), b"no-wal\n").unwrap();
+    commit_ws(&svc_cold, g2.token.unwrap(), "post-rm");
+    assert_eq!(count_manifest_has_wal_scans(rec_after), 0);
+    assert_eq!(wal_root_names(&apfs_cache.join("wal-roots")), before);
+    unmount_ws(g2, true);
+    drop(svc_cold);
+    f.cleanup();
+}
+
+#[test]
+fn r12_wal_roots_bounded_lru_and_cache_consistency() {
+    let f = crate::fixture::Fixture::new("apfs-r12-wal-lru");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let wal_dir = apfs_cache.join("wal-roots");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+    let stack = LayerStackId::from_bytes(f.host.project.manifest.stack).unwrap();
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts0"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g0, p0) = mount_ws(&svc_seed, branch, 226);
+    fs::create_dir_all(p0.join("stab_c30")).unwrap();
+    fs::create_dir_all(p0.join("sub")).unwrap();
+    fs::write(p0.join("sub/note.txt"), b"v1\n").unwrap();
+    let sql = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p0.join("stab_c30/wal.db"))
+        .arg("PRAGMA journal_mode=WAL; CREATE TABLE kv(k INT PRIMARY KEY); INSERT INTO kv VALUES (1);")
+        .output()
+        .unwrap();
+    assert!(
+        sql.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sql.stderr)
+    );
+    commit_ws(&svc_seed, g0.token.unwrap(), "c1");
+    unmount_ws(g0, true);
+    drop(svc_seed);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+
+    let s1 = wal_root_names(&wal_dir);
+    assert_eq!(s1.len(), 1);
+    let k1 = s1.iter().next().unwrap().clone();
+
+    let svc = start_apfs_service_with_helper(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work,
+        true,
+        true,
+    );
+    let (g1, p1) = mount_ws(&svc, branch, 231);
+    assert!(mount_fstype(&p1).contains("(apfs,"));
+    fs::write(p1.join("sub/note.txt"), b"v2\n").unwrap();
+    let c2 = commit_ws_id(&svc, g1.token.unwrap(), "c2");
+    let s2 = wal_root_names(&wal_dir);
+    let k2 = s2.difference(&s1).next().unwrap().clone();
+    let b_keep = BranchId::from_authority([227; 16]);
+    f.installed
+        .opened
+        .store
+        .history()
+        .fork(&ForkRequest {
+            stack,
+            branch: b_keep,
+            name: HistoryName::new("keep-wal").unwrap(),
+            source: ForkSource::Commit { branch, commit: c2 },
+        })
+        .unwrap();
+    for i in 3..=256 {
+        fs::write(p1.join("sub/note.txt"), format!("v{i}\n")).unwrap();
+        commit_ws(&svc, g1.token.unwrap(), "fill");
+    }
+    assert_eq!(wal_root_names(&wal_dir).len(), 256);
+    unmount_ws(g1, true);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+
+    let (g_keep, p_keep) = mount_ws(&svc, b_keep, 228);
+    assert!(mount_fstype(&p_keep).contains("(apfs,"));
+    unmount_ws(g_keep, true);
+
+    let (g2, p2) = mount_ws(&svc, branch, 229);
+    for i in 257..=258 {
+        fs::write(p2.join("sub/note.txt"), format!("v{i}\n")).unwrap();
+        commit_ws(&svc, g2.token.unwrap(), "overflow");
+    }
+    unmount_ws(g2, true);
+    let final_names = wal_root_names(&wal_dir);
+    assert_eq!(final_names.len(), 256);
+    assert!(
+        !final_names.contains(&k1),
+        "oldest untouched marker k1 must evict"
+    );
+    assert!(
+        final_names.contains(&k2),
+        "recently mounted marker k2 must stay"
+    );
+
+    let _ = fs::remove_dir_all(&wal_dir);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let (g_cleared, p_cleared) = mount_ws(&svc, b_keep, 230);
+    assert!(mount_fstype(&p_cleared).contains("(apfs,"));
+    assert!(wal_root_names(&wal_dir).is_empty());
+    unmount_ws(g_cleared, true);
+    drop(svc);
     f.cleanup();
 }

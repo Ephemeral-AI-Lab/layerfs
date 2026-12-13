@@ -159,7 +159,8 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     the APFSX attach). A `General` root with no parked volume, no cached
     image, no in-memory primed lazy backing, no `wal-roots/` marker (recorded
     on APFS Commit / install whenever the `Manifest` holds a SQLite/WAL regular
-    file at root or in any subdirectory), and no detected SQLite/WAL regular
+    file at root or in any subdirectory, bounded as a 256-entry LRU in both
+    memory and `wal-roots/` on disk), and no detected SQLite/WAL regular
     files (scanned across every continuation page of the top-level root
     directory in `classify_flat_root`, verifying `InodeKind::RegularFile` for
     `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`, and walking subdirectories

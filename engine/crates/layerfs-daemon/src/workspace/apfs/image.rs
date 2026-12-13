@@ -13,7 +13,7 @@ use layerfs_content::ObjectId;
 use nix::fcntl::{Flock, FlockArg};
 use nix::libc;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -35,6 +35,7 @@ const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
 const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
+const MAX_WAL_ROOTS: usize = 256;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -71,7 +72,7 @@ pub(crate) struct ApfsCache {
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
-    wal_roots_mem: Arc<Mutex<HashSet<ObjectId>>>,
+    wal_roots_mem: Arc<Mutex<VecDeque<ObjectId>>>,
     pool: Arc<ApfsPool>,
     pub(super) primer: Arc<Primer>,
 }
@@ -103,7 +104,7 @@ impl ApfsCache {
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
-            wal_roots_mem: Arc::new(Mutex::new(HashSet::new())),
+            wal_roots_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_WAL_ROOTS))),
             pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
             primer: Arc::new(Primer::default()),
         }
@@ -232,40 +233,86 @@ impl ApfsCache {
         }
     }
 
+    fn wal_roots_dir(&self) -> PathBuf {
+        self.cache_root.join("wal-roots")
+    }
+
     fn wal_root_path(&self, root_id: ObjectId) -> PathBuf {
-        self.cache_root.join("wal-roots").join(hex_id(root_id))
+        self.wal_roots_dir().join(hex_id(root_id))
+    }
+
+    fn remember_wal_root_locked(mem: &mut VecDeque<ObjectId>, root_id: ObjectId) {
+        mem.retain(|&id| id != root_id);
+        while mem.len() >= MAX_WAL_ROOTS {
+            mem.pop_front();
+        }
+        mem.push_back(root_id);
+    }
+
+    fn evict_wal_roots_lru_locked(dir: &Path, mem: &mut VecDeque<ObjectId>, keep: ObjectId) {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<(SystemTime, bool, usize, ObjectId, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<ObjectId>().ok())
+            else {
+                continue;
+            };
+            let mtime = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let mem_pos = mem.iter().position(|&kept| kept == id).unwrap_or(0);
+            items.push((mtime, id == keep, mem_pos, id, path));
+        }
+        if items.len() <= MAX_WAL_ROOTS {
+            return;
+        }
+        items.sort_by_key(|&(mtime, is_keep, mem_pos, _, _)| (mtime, is_keep, mem_pos));
+        let drop_n = items.len() - MAX_WAL_ROOTS;
+        for (_, _, _, id, path) in items.into_iter().take(drop_n) {
+            let _ = fs::remove_file(path);
+            mem.retain(|&kept| kept != id);
+        }
     }
 
     pub(crate) fn has_wal_root(&self, root_id: ObjectId) -> bool {
-        if self
-            .wal_roots_mem
-            .lock()
-            .ok()
-            .is_some_and(|g| g.contains(&root_id))
-        {
-            return true;
-        }
-        if self.wal_root_path(root_id).is_file() {
+        let path = self.wal_root_path(root_id);
+        if !path.is_file() {
             if let Ok(mut g) = self.wal_roots_mem.lock() {
-                g.insert(root_id);
+                g.retain(|&id| id != root_id);
             }
-            return true;
+            return false;
         }
-        false
+        touch_lru(&path);
+        if let Ok(mut g) = self.wal_roots_mem.lock() {
+            Self::remember_wal_root_locked(&mut g, root_id);
+        }
+        true
     }
 
     pub(crate) fn mark_wal_root(&self, root_id: ObjectId) {
-        if let Ok(mut g) = self.wal_roots_mem.lock() {
-            g.insert(root_id);
-        }
-        let dir = self.cache_root.join("wal-roots");
-        if fs::create_dir_all(&dir).is_ok() {
-            let _ = OpenOptions::new()
+        let dir = self.wal_roots_dir();
+        let path = self.wal_root_path(root_id);
+        let Ok(mut mem) = self.wal_roots_mem.lock() else {
+            return;
+        };
+        if fs::create_dir_all(&dir).is_ok()
+            && OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(self.wal_root_path(root_id));
+                .open(&path)
+                .is_ok()
+        {
+            touch_lru(&path);
+            Self::evict_wal_roots_lru_locked(&dir, &mut mem, root_id);
         }
+        Self::remember_wal_root_locked(&mut mem, root_id);
     }
 
     /// Returns `(image_path, manifest_path)` if `root_id` is already cached.

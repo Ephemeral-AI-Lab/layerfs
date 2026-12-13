@@ -45,10 +45,13 @@ fn is_wal_file_entry(rel: &[u8], kind: EntryKind) -> bool {
 }
 
 fn manifest_has_wal(manifest: &Manifest) -> bool {
-    manifest
-        .entries
-        .iter()
-        .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind))
+    crate::telemetry::timed::<_, std::convert::Infallible>("apfs.manifest_has_wal", |_| {
+        Ok(manifest
+            .entries
+            .iter()
+            .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind)))
+    })
+    .unwrap_or(false)
 }
 
 impl ApfsState {
@@ -209,6 +212,31 @@ impl ApfsExport {
                 };
                 let temp_dirs = change_plan.temp_dirs.clone();
                 let toggled_files = change_plan.toggled_files.clone();
+                let delta_has_wal = manifest_delta.as_ref().is_some_and(|delta| {
+                    delta
+                        .upserted
+                        .iter()
+                        .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind))
+                });
+                let init_base_has_wal = if temp_dirs.is_empty()
+                    && toggled_files.is_empty()
+                    && manifest_delta.is_some()
+                    && !delta_has_wal
+                {
+                    self.state
+                        .lock()
+                        .ok()
+                        .and_then(|state| {
+                            state
+                                .base_has_wal
+                                .is_none()
+                                .then(|| Arc::clone(&state.manifest))
+                        })
+                        .map(|manifest| manifest_has_wal(&manifest))
+                } else {
+                    None
+                };
+                let next_full_has_wal = next_full.as_ref().map(manifest_has_wal);
                 let scratch_root = self
                     .image_path
                     .parent()
@@ -224,34 +252,18 @@ impl ApfsExport {
                     {
                         let mut committed_has_wal = false;
                         if let Ok(mut state) = self.state.lock() {
-                            if !temp_dirs.is_empty() || !toggled_files.is_empty() {
-                                if let Some(delta) = manifest_delta {
-                                    state.pending_deltas.push(delta);
-                                } else if let Some(full) = next_full {
-                                    if let Some(ref oracle) = self.lazy_oracle {
-                                        oracle.disable();
-                                    }
-                                    state.pending_deltas.clear();
-                                    state.manifest = Arc::new(full);
-                                }
-                                let _ = state.ensure_manifest();
-                                refresh_toggled_entries(
-                                    &self.mount_point,
-                                    &temp_dirs,
-                                    &toggled_files,
-                                    Arc::make_mut(&mut state.manifest),
-                                );
-                                committed_has_wal = manifest_has_wal(&state.manifest);
-                            } else if let Some(delta) = manifest_delta {
-                                let delta_has_wal = delta
-                                    .upserted
-                                    .iter()
-                                    .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind));
-                                state.pending_deltas.push(delta);
-                                committed_has_wal = match state.base_has_wal {
-                                    Some(false) => delta_has_wal,
-                                    _ => {
-                                        manifest_has_wal(&state.manifest)
+                            if let Some(delta) = manifest_delta {
+                                let delta_clears_wal = !delta_has_wal
+                                    && state.base_has_wal == Some(true)
+                                    && delta.upserted.iter().any(|(rel, entry)| {
+                                        entry.kind != EntryKind::File
+                                            && is_wal_file_entry(rel, EntryKind::File)
+                                    });
+                                let prior_has_wal = match state.base_has_wal {
+                                    Some(has) => has,
+                                    None => {
+                                        init_base_has_wal
+                                            .unwrap_or_else(|| manifest_has_wal(&state.manifest))
                                             || state.pending_deltas.iter().any(|d| {
                                                 d.upserted.iter().any(|(rel, entry)| {
                                                     is_wal_file_entry(rel, entry.kind)
@@ -259,13 +271,38 @@ impl ApfsExport {
                                             })
                                     }
                                 };
+                                state.pending_deltas.push(delta);
+                                if !temp_dirs.is_empty() || !toggled_files.is_empty() {
+                                    let _ = state.ensure_manifest();
+                                    refresh_toggled_entries(
+                                        &self.mount_point,
+                                        &temp_dirs,
+                                        &toggled_files,
+                                        Arc::make_mut(&mut state.manifest),
+                                    );
+                                }
+                                committed_has_wal = if delta_clears_wal {
+                                    let man = state.ensure_manifest();
+                                    manifest_has_wal(man)
+                                } else {
+                                    delta_has_wal || prior_has_wal
+                                };
                             } else if let Some(full) = next_full {
                                 if let Some(ref oracle) = self.lazy_oracle {
                                     oracle.disable();
                                 }
                                 state.pending_deltas.clear();
                                 state.manifest = Arc::new(full);
-                                committed_has_wal = manifest_has_wal(&state.manifest);
+                                if !temp_dirs.is_empty() || !toggled_files.is_empty() {
+                                    refresh_toggled_entries(
+                                        &self.mount_point,
+                                        &temp_dirs,
+                                        &toggled_files,
+                                        Arc::make_mut(&mut state.manifest),
+                                    );
+                                }
+                                committed_has_wal = next_full_has_wal
+                                    .unwrap_or_else(|| manifest_has_wal(&state.manifest));
                             }
                             state.base_root = record.root;
                             state.base_has_wal = Some(committed_has_wal);
