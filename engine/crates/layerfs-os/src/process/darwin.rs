@@ -3,13 +3,13 @@
 //! unmount stay with the Sandbox driver (layerfs-project#112 split them from
 //! this file).
 pub use super::darwin_parse::{
-    boot, di2_attach_count, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into,
-    register_term_cleanup, set_mtime_fd, set_mtime_nofollow, unregister_term_cleanup, BulkEntry,
-    BulkEntryKind, BulkEntryRef, VolModStamp,
+    boot, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into, register_term_cleanup, set_mtime_fd,
+    set_mtime_nofollow, unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef,
+    VolModStamp,
 };
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, note_di2_attach, parse_vol_stamp, run_term_hooks,
+        c_char_lossy, cpath, from_info, invalid, parse_vol_stamp, run_term_hooks,
         visit_bulk_records, ApfsMountArgs, AttrList, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME,
         ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
         ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
@@ -626,11 +626,11 @@ pub fn di2_attach(
     shadow: Option<&Path>,
     find_apfs_volume: bool,
 ) -> io::Result<(String, Option<String>)> {
-    note_di2_attach();
     let s = di2_symbols()?;
     let c_target = CString::new(target)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target contains NUL"))?;
     let c_shadow = shadow.map(cpath).transpose()?;
+
     // SAFETY: All Objective-C classes, selectors, and signatures match macOS
     // DiskImages2.framework / Foundation ABI.
     let whole_bsd = unsafe {

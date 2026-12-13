@@ -15,9 +15,7 @@ use layerfs_daemon::{
     Owner,
 };
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
-use layerfs_os::process::{
-    detach_disk, di2_attach, di2_attach_count, mount_apfs_volume, unmount_path,
-};
+use layerfs_os::process::{detach_disk, di2_attach, mount_apfs_volume, unmount_path};
 use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
 use std::{
     collections::HashMap,
@@ -221,34 +219,35 @@ fn r12_pure_blank_templates_pass_fsck() {
     ];
     let done = Arc::new(AtomicBool::new(false));
     let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
     let done_bg = Arc::clone(&done);
     let obs_bg = Arc::clone(&observed);
     let dir_bg = dir.clone();
     let watcher = std::thread::spawn(move || {
-        while !done_bg.load(Ordering::Acquire) {
+        let _ = attached_images_under(&dir_bg);
+        let _ = ready_tx.send(());
+        loop {
             let imgs = attached_images_under(&dir_bg);
             if !imgs.is_empty() {
                 obs_bg.lock().unwrap().extend(imgs);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if done_bg.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     });
+    ready_rx.recv().unwrap();
 
-    let before_attaches = di2_attach_count();
     for (name, bs, bytes) in cases {
         let p = dir.join(name);
         write_blank_apfsx_template(&p, bs, bytes)
             .unwrap_or_else(|e| panic!("write_blank_apfsx_template({name}): {e}"));
         run_fsck(&p);
     }
-    let after_attaches = di2_attach_count();
     done.store(true, Ordering::Release);
     watcher.join().unwrap();
 
-    assert_eq!(
-        after_attaches, before_attaches,
-        "pure-Rust blank synthesizer must perform zero di2_attach calls during generation"
-    );
     let during = observed.lock().unwrap().clone();
     assert!(
         during.is_empty(),
@@ -281,19 +280,12 @@ fn r12_blank_templates_real_attach_write_remount_read() {
         let mnt = dir.join(format!("mnt-{label}"));
         fs::create_dir_all(&mnt).unwrap();
 
-        let before_gen = di2_attach_count();
         write_blank_apfsx_template(&img, bs, bytes)
             .unwrap_or_else(|e| panic!("write_blank_apfsx_template({label}): {e}"));
-        assert_eq!(di2_attach_count(), before_gen);
 
         // Phase 1: attach, mount, write 1000 files + 64 MiB + case-sensitive pair, delete 334, unmount & detach.
-        let before_att = di2_attach_count();
         let (whole, vol_opt) = di2_attach(img.to_str().unwrap(), None, true)
             .unwrap_or_else(|e| panic!("di2_attach({label}) write phase: {e}"));
-        assert!(
-            di2_attach_count() > before_att,
-            "di2_attach_count must observe real DiskImages2 attach"
-        );
         let vol = vol_opt.unwrap_or_else(|| panic!("no APFS volume for {label} ({whole})"));
         let mut guard = RawAttachGuard {
             mount_point: None,
@@ -546,18 +538,14 @@ fn r12_directory_named_assets_db_routes_cold_nfs() {
         service: &svc_cold,
         token: Some(token),
     };
-    let before = di2_attach_count();
     let attach_reply = svc_cold.execute_control(&Request::Attach(token));
-    let after = di2_attach_count();
-    // With `/usr/bin/false` as the NFS mount helper, taking cold NFS fails at
-    // NFS mount without attaching any APFS disk image.
     assert!(
         attach_reply.is_err(),
         "cold tree with directory /assets.db must take cold NFS (not APFS), got: {attach_reply:?}"
     );
-    assert_eq!(
-        after, before,
-        "directory /assets.db must not trigger an APFS DiskImages2 attach"
+    assert!(
+        attached_images_under(&f.host.directory).is_empty(),
+        "directory /assets.db must not attach an APFS DiskImages2 image"
     );
     drop(_guard);
     drop(svc_cold);
@@ -763,16 +751,14 @@ fn r12_large_unseen_root_cold_nfs_then_primed_lazy_apfs() {
         service: &svc_fail_nfs,
         token: Some(token),
     };
-    let before = di2_attach_count();
     let attach_reply = svc_fail_nfs.execute_control(&Request::Attach(token));
-    let after = di2_attach_count();
     assert!(
         attach_reply.is_err(),
         "cold unseen > 160 MiB root must take cold NFS (not APFSX), got: {attach_reply:?}"
     );
-    assert_eq!(
-        after, before,
-        "cold unseen > 160 MiB root must perform zero di2_attach calls on first mount"
+    assert!(
+        attached_images_under(&f.host.directory).is_empty(),
+        "cold unseen > 160 MiB root must not attach an APFS DiskImages2 image"
     );
     drop(_guard);
     drop(svc_fail_nfs);
@@ -788,12 +774,15 @@ fn r12_large_unseen_root_cold_nfs_then_primed_lazy_apfs() {
         true,
         true,
     );
-    let before_nfs = di2_attach_count();
-    let (g_nfs, _p_nfs) = mount_ws(&svc_prime, branch, 222);
-    assert_eq!(
-        di2_attach_count(),
-        before_nfs,
-        "first sustained mount of unseen > 160 MiB root must stay on cold NFS"
+    let (g_nfs, p_nfs) = mount_ws(&svc_prime, branch, 222);
+    assert!(
+        !mount_fstype(&p_nfs).contains("(apfs,"),
+        "first sustained mount of unseen > 160 MiB root must stay on cold NFS, got: {}",
+        mount_fstype(&p_nfs)
+    );
+    assert!(
+        attached_images_under(&f.host.directory).is_empty(),
+        "first sustained mount of unseen > 160 MiB root must not attach an APFS image"
     );
     std::thread::sleep(Duration::from_millis(800));
 

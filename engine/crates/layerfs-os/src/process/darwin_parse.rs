@@ -484,14 +484,3 @@ pub(super) fn raw_disk_path(dev_node: &str) -> io::Result<String> {
         ))
     }
 }
-
-static DI2_ATTACH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(super) fn note_di2_attach() {
-    DI2_ATTACH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Monotonic count of in-process `di2_attach` invocations in this process.
-pub fn di2_attach_count() -> u64 {
-    DI2_ATTACH_CALLS.load(std::sync::atomic::Ordering::Relaxed)
-}
