@@ -437,10 +437,13 @@ pub fn forceable(value: &SdkValue) -> bool {
 /// (`ExportKept::forceable` in the daemon). Any other stage keeps its answer.
 const FORCEABLE_STAGE: &str = "Detach";
 /// Whether a later unmount or force may send the record's Workspace to the
-/// daemon again instead of answering the record (#538): a forced teardown
-/// whose abort was written and whose one detach the kernel refused `EBUSY`
-/// while a process held the mount. The daemon then asks only for that
-/// detach again (`Kept::retryable` there); its own guard stays the gate.
+/// daemon again instead of answering the record: a forced teardown whose
+/// abort was written and whose one detach did not happen, either refused
+/// `EBUSY` while a process held the mount (#538) or failed otherwise, as an
+/// NFS client unmount that could not reach its mount point (#1230). The
+/// daemon then asks only for that detach again, and only when it can
+/// (`Kept::retryable`, `ExportKept::restartable` there: a helper still
+/// running never qualifies); its own guard stays the gate.
 pub fn retryable(value: &SdkValue) -> bool {
     let original = value.get("detail");
     let detail = |key| original.and_then(|detail| detail.get_text(key));
@@ -449,7 +452,7 @@ pub fn retryable(value: &SdkValue) -> bool {
         && value.get_text("code") == Some("Failed")
         && value.get_text("stage") == Some(FORCEABLE_STAGE)
         && detail("abort") == Some("Written")
-        && detail("detach") == Some("Busy")
+        && matches!(detail("detach"), Some("Busy" | "Failed"))
 }
 /// Whether an unmount (`force` when forced) is sent for a Workspace that
 /// has a terminal record `value`, instead of answering that record.

@@ -509,6 +509,7 @@ impl Service {
                     })),
                     evidence: Box::new(()),
                     forced: None,
+                    helper_ended: false,
                 })));
             }
             Ran::Busy(detail) | Ran::Failed(detail) => {
@@ -552,6 +553,7 @@ impl Service {
                 exported: None,
                 evidence: Box::new((failure, mount, released, revoke)),
                 forced: None,
+                helper_ended: false,
             })),
         }
     }
@@ -685,6 +687,7 @@ impl Service {
         prior: Activity,
     ) -> Result<Success, Failure> {
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
+        let helper_ended = ran.ended();
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
@@ -706,6 +709,7 @@ impl Service {
                     format!("client unmount: {detail}"),
                     exported,
                     None,
+                    helper_ended,
                 ));
             }
         }
@@ -760,6 +764,7 @@ impl Service {
                         adopted,
                     },
                     forced,
+                    false,
                 ))
             }
         };
@@ -776,6 +781,7 @@ impl Service {
                     exported: None,
                     evidence: Box::new((failure, mount, released)),
                     forced,
+                    helper_ended: false,
                 },
             ));
         }
@@ -857,6 +863,7 @@ impl Service {
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
             let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
+            let helper_ended = ran.ended();
             match ran {
                 Ran::Done => {}
                 Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
@@ -877,6 +884,7 @@ impl Service {
                         format!("forced client unmount: {detail}"),
                         exported,
                         Some(facts),
+                        helper_ended,
                     ));
                 }
             }

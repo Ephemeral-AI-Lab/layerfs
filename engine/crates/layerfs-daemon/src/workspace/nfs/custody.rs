@@ -43,6 +43,10 @@ pub(crate) struct ExportKept {
     pub exported: Option<Box<Exported>>,
     pub evidence: Box<dyn fmt::Debug + Send>,
     pub forced: Option<ForcedFacts>,
+    /// Whether the client unmount this custody stopped at ended with an
+    /// answer (an exit status, or a killed helper's reaped exit), so asking
+    /// for it again cannot overlap it (#1230).
+    pub helper_ended: bool,
 }
 impl ExportKept {
     /// Whether one forced client unmount may still finish this custody: the
@@ -62,17 +66,26 @@ impl ExportKept {
             && self.ready.is_some()
     }
     /// Whether one more forced attempt may finish this custody: a forced
-    /// attempt stopped at its one client unmount, which the helper reported
-    /// `Busy` while the host still listed the mount. The export and its
-    /// receipt are held and the abort is written; only that detach is asked
-    /// again (#538). Only `Busy` qualifies: a failed or interrupted helper
-    /// proved nothing about the mount.
+    /// attempt stopped at its one client unmount while the host still listed
+    /// the mount, and that helper has ended. The export and its receipt are
+    /// held and the abort is written; only that detach is asked again. A
+    /// `Busy` answer qualifies (#538), and so does a failed one (#1230):
+    /// whatever stopped `umount -f` (a mount point it could not reach, a
+    /// refused unmount) can pass, and nothing else ends this custody before
+    /// the daemon exits. A helper killed at its deadline whose exit was never
+    /// observed does not qualify: it may still be inside the kernel's
+    /// unmount.
     pub(crate) fn restartable(&self) -> bool {
         self.exported.is_some()
             && self.ready.is_some()
             && self.stage == TeardownStage::Detach
+            && self.helper_ended
             && self.forced.as_ref().is_some_and(|facts| {
-                facts.abort == AbortDisposition::Written && facts.detach == DetachDisposition::Busy
+                facts.abort == AbortDisposition::Written
+                    && matches!(
+                        facts.detach,
+                        DetachDisposition::Busy | DetachDisposition::Failed
+                    )
             })
     }
     pub(crate) fn custody(&self, token: WorkspaceToken) -> TeardownCustody {
@@ -147,6 +160,7 @@ impl Service {
             exported: Some(Box::new(exported)),
             evidence: Box::new(()),
             forced,
+            helper_ended: false,
         }));
         let activity = if binding.published.is_some() {
             Activity::LocalFailure
@@ -172,6 +186,7 @@ impl Service {
         detail: String,
         exported: Exported,
         forced: Option<ForcedFacts>,
+        helper_ended: bool,
     ) -> Failure {
         self.settle_kept(
             token,
@@ -183,6 +198,7 @@ impl Service {
                 exported: Some(Box::new(exported)),
                 evidence: Box::new(()),
                 forced,
+                helper_ended,
             },
         )
     }

@@ -592,7 +592,12 @@ records the outcome after, so a repeated unmount answers what the first one
 established without dialling again. The one exception is a record the daemon
 answered `Retained` at stage `Detach`: its export is still held and one
 forced client unmount finishes it, so `--force` may replace that record with
-a forced attempt. These refusals, made before anything was torn down, are
+a forced attempt. A forced attempt whose detach did not happen, refused
+`busy` (#538) or failed otherwise (#1230), is sent again by the next call;
+the daemon asks for that detach once more only when the helper that
+answered has ended. Every `Retained` refusal's message ends with the
+custody's own words: for an NFS client unmount, what `umount` printed.
+These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
 `unmount:drain`, `unmount:writeback`, and a refusal for retained Commit
 custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
