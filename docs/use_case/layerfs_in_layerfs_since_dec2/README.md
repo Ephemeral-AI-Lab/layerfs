@@ -3,6 +3,9 @@
 > **Status:** Research; informative and not a product contract. A dated
 > record of the LayerFS lab from 2026-12-02 to 2026-12-12, measured on
 > 2026-12-12 at 06:09 UTC with read-only queries.
+>
+> **Superseded on 2026-12-13:** the lab was reset; its Stores, build shape
+> and merge model changed. See [the lab after its reset](../layerfs_lab_reset_dec13/README.md).
 
 Since 2026-12-02 the agents working on LayerFS have developed it inside
 LayerFS ([layerfs#887](https://github.com/Ephemeral-AI-Lab/layerfs/issues/887)):
