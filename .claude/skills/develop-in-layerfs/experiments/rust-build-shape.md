@@ -78,7 +78,7 @@ Narrowing or changing the build, on a fresh mount of C:
 | Stripped test executable 40 MB | 82 MB | `strip=debuginfo` keeps symbols; 40 MB was `strip -g` |
 | Growth 5–15 GB per 10 `main` moves | ~136 MB per save | counted compression, not chunk deduplication and same-path deltas |
 | Edit in a low crate 3–5 min with C | 412 s | recompiling the crates above it dominates, not linking |
-| No-change fresh check in seconds | 74–98 s at first | a build script watching `.git` made every fresh mount dirty |
+| No-change fresh check in seconds | 74–98 s at first | the probe mounted the source under another name (`scen-src`, built as `build-b2-src`); the build script watches absolute paths, so all 4,278 looked missing (cargo: `RerunIfChangedOutputPathsChanged`); under the build's own name nothing reran |
 | Pruned test executable costs a relink | a recompile of its crate | a test target's only artifact is its executable |
 
 Mistakes in the method: the first baseline held only some of the commands
@@ -95,7 +95,7 @@ they were measured.
 | Never prune what the next build needs to be warm | [The main build](../examples/rust-layerfs.md#the-main-build): keep test executables, prune old variants and `incremental/` | done (this change) |
 | Debug info is most of a test executable | the stripped profile in [Setup answers](../examples/rust-layerfs.md#setup-answers) | done (this change) |
 | Build the baseline with exactly the commands the checks run | [Test tiers](../examples/rust-layerfs.md#test-tiers) and [Pitfalls](../examples/rust-layerfs.md#pitfalls) | done (this change) |
-| A build script that watches git makes every fresh mount dirty | [When the project is LayerFS](../examples/rust-layerfs.md#when-the-project-is-layerfs) | done (#1214) |
+| A build script that watches absolute paths reruns under another mount name: keep names fixed; the identity variables guard against slips | [When the project is LayerFS](../examples/rust-layerfs.md#when-the-project-is-layerfs) | done (#1214; cause corrected here) |
 | Running every test executable reads each one from the Store once | [Test tiers](../examples/rust-layerfs.md#test-tiers): run one executable directly | done (this change) |
 | Measure the number a decision rests on; mark estimates | [experiments](README.md) template | done (this change) |
 | Moving to this shape removes Sandboxes first (`store disconnect` refuses while a daemon serves the Store) | [setup §8](../references/setup.md#8-change-the-setup-later) | done (this change) |

@@ -10,11 +10,19 @@ changes. Add `--caller <caller>` to every call.
 Propose each answer with its cost, ask the user, and record it
 ([the record](#6-the-record)).
 
+Two kinds of project have a decided answer: propose it, and change it only
+when the user asks.
+
+| Project | Stores | Dependencies | Build output |
+| --- | --- | --- | --- |
+| **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main`, test executables kept, saved once per new `main`; every task mounts it warm and discards ([Rust](../examples/rust-layerfs.md)) |
+| **Node / TypeScript** | one | `node_modules` committed | rebuilt per mount ([TypeScript](../examples/node-typescript.md)) |
+
 | Choice | Default | Other option | Cost of the other option |
 | --- | --- | --- | --- |
 | Machine | the one the user names; else `docker` | `apple-container` or `lima` on macOS; this host only for what needs it ([this host](#7-this-host)) | a VM to create and start |
 | Store | **SQLite**, unless the user asks for PostgreSQL | PostgreSQL: the same Branches mounted from several machines | a server the user runs, a login, a URL every machine reaches |
-| One Store or two | one Store while build output is rebuilt per mount; **two** once it is kept: build output in its own Store, reset or dropped apart from the record, at one more daemon per Sandbox (90–270 MB) ([why](../experiments/rust-build-shape.md#decision)) | one Store with build output as a second project, for a small project whose build is cheap to redo | build history grows inside the record and cannot be dropped apart from it |
+| One Store or two | one Store while build output is rebuilt per mount; **two** once it is kept (Rust: always): build output in its own Store, reset or dropped apart from the record, at one more daemon per Sandbox (90–270 MB) ([why](../experiments/rust-build-shape.md#decision)) | one Store with build output as a second project, for a small project whose build is cheap to redo | build history grows inside the record and cannot be dropped apart from it |
 | Dependencies | committed, when installing is the slow part | installed per mount from a cache in the Sandbox's home | a large Commit whenever the lockfile changes |
 | Build output | rebuilt per mount | kept on a build Branch, when building is the slow part | one writer per build Branch, fixed mount names, pruning |
 
