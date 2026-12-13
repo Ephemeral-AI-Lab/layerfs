@@ -1,6 +1,7 @@
 //! One Agent-style Branch session through the real CLI.
 use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Output;
 
@@ -383,7 +384,10 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
 
     // Two edits far apart are two small hunks, not one block from the
     // first change to the last, and the patch applies back.
-    let long: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    let long = (1..=60).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "line {n}");
+        out
+    });
     ok(file(&home, "write", &["/docs/long"], long.as_bytes()));
     let before = ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]));
     let before = json::parse(&before).unwrap();
@@ -673,7 +677,10 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
     );
 
     // 30 lines replaced: 60 changed lines, 20 echoed, the rest counted
-    let before: String = (1..=30).map(|n| format!("{n}\n")).collect();
+    let before = (1..=30).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "{n}");
+        out
+    });
     ok(file(&home, "write", &["/many"], before.as_bytes()));
     let mut patch = "--- a/many\n+++ b/many\n@@ -1,30 +1,30 @@\n".to_owned();
     patch.extend((1..=30).map(|n| format!("-{n}\n")));
@@ -730,9 +737,10 @@ fn against_main(home: &Path, path: &str) -> Option<layerfs_protocol::sdk::SdkVal
 fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
     let source = tempdir("file-cp-from-src");
     let home = tempdir("file-cp-from-home");
-    let big: String = (0..5000)
-        .map(|n| format!("line {n}: {}\n", "xyz ".repeat(n % 20)))
-        .collect();
+    let big = (0..5000).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "line {n}: {}", "xyz ".repeat(n % 20));
+        out
+    });
     assert!(big.len() > 100_000);
     let binary: Vec<u8> = (0..150_000u32).map(|n| (n * 31 % 256) as u8).collect();
     std::fs::write(source.join("big.txt"), &big).unwrap();

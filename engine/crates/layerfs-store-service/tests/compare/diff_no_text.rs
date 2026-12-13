@@ -7,17 +7,17 @@ use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::filesystem::compare::diff::SCOPED_REPLY_BUDGET;
+use std::fmt::Write as _;
 use support::{items, write, Fixture};
 
 /// Lines of about 40 bytes: 1,400 of them cost about 90 KiB with the
 /// per-line charge, past 48 KiB and within the scoped budget.
 fn text(round: usize) -> String {
-    (0..1400)
-        .map(|line| {
-            let mark = if line == 700 { round } else { 0 };
-            format!("    \"line {line:04}\": \"value {mark}\",\n")
-        })
-        .collect()
+    (0..1400).fold(String::new(), |mut out, line| {
+        let mark = if line == 700 { round } else { 0 };
+        let _ = writeln!(out, "    \"line {line:04}\": \"value {mark}\",");
+        out
+    })
 }
 
 fn diff(fixture: &Fixture, path: Option<&str>) -> SdkValue {
