@@ -119,7 +119,8 @@ and also checks its `Proposed labels:` line:
 | feature | the proposed type is `new feature`; no evidence is needed |
 
 The repository's triage workflow runs the same check on every new or
-edited issue and pull request and labels it: `needs-evidence` with one
+edited issue, and within 15 minutes of a change to an open pull request,
+and labels it: `needs-evidence` with one
 comment saying what fails while it fails, `cannot-run` or
 `awaiting-approval` for those routes (until a maintainer's
 `Implementation approval` comment), and the proposed labels that exist:
