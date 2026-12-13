@@ -36,6 +36,7 @@ FAULT_FEATURES = {
             "layerfs-daemon": (
                 "src/workspace/mod.rs",
                 "src/workspace/fault.rs",
+                "src/workspace/apfs/reconcile.rs",
                 "src/workspace/route/",
                 "src/workspace/fuse/",
                 "src/workspace/nfs/",

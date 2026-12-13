@@ -156,6 +156,11 @@ pub(crate) fn reconcile_installed(
     if found.truncated || shown_tree.root_serial() != manifest.root_serial {
         return Ok(false);
     }
+    #[cfg(feature = "daemon-fault")]
+    if crate::workspace::fault::fires(crate::workspace::fault::FaultPoint::ApfsReconcileUnprovable)
+    {
+        return Ok(false);
+    }
     let mut changes: Vec<Change> = Vec::with_capacity(found.entries.len());
     let mut known: Vec<(Option<usize>, EntryKind, u64)> = Vec::new();
     for change in found.entries {

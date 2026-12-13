@@ -229,6 +229,8 @@ HEAVY = {
 FEATURED = {
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),
+    # macOS only (APFSX), 2026-12-13: 1.13 s with one Lazy HTTP mount.
+    ("layerfs-daemon", "daemon_fault_apfs"): ("daemon-fault", 1.13),
     ("layerfs-daemon", "daemon_fault_fuse"): ("daemon-fault", 0.20),
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),

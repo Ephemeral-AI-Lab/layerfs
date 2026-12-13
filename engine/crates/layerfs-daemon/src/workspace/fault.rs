@@ -1,12 +1,14 @@
 //! Test-only fault switches for daemon control custody and reclaim panic
-//! recovery tests (#214), compiled only when `daemon-fault` is enabled.
+//! recovery tests (#214), and for the APFSX merged-install full-reset
+//! fallback, compiled only when `daemon-fault` is enabled.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use layerfs_store_service::workspace::owner::reclaim::fault::{
     arm as arm_reclaim, FaultGuard as ReclaimFaultGuard, FaultPoint as ReclaimFaultPoint,
 };
 
-/// One-shot panic injection points inside daemon workspace operations.
+/// One-shot injection points inside daemon workspace operations: a panic,
+/// except where a point says otherwise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
 pub enum FaultPoint {
@@ -18,9 +20,14 @@ pub enum FaultPoint {
     AttachMount = 2,
     /// Inside `unmount` / `force_unmount` while `Activity::Closing`.
     TeardownClose = 3,
+    /// Inside APFSX `reconcile_installed`, before any change: not a panic;
+    /// the patch reports it cannot prove the Manifest describes the shown
+    /// root, so the merged install takes the full reset.
+    ApfsReconcileUnprovable = 4,
 }
 
-static ARMED: [AtomicBool; 4] = [
+static ARMED: [AtomicBool; 5] = [
+    AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
@@ -38,7 +45,7 @@ impl Drop for FaultGuard {
     }
 }
 
-/// Arms a one-shot panic at `point`; disarms automatically on drop.
+/// Arms a one-shot fault at `point`; disarms automatically on drop.
 pub fn arm(point: FaultPoint) -> FaultGuard {
     ARMED[point as usize].store(true, Ordering::Release);
     FaultGuard { point }
@@ -46,7 +53,12 @@ pub fn arm(point: FaultPoint) -> FaultGuard {
 
 /// Panics once if `point` is armed.
 pub(crate) fn hit(point: FaultPoint) {
-    if ARMED[point as usize].swap(false, Ordering::AcqRel) {
+    if fires(point) {
         panic!("daemon-fault: {point:?}");
     }
+}
+
+/// True once if `point` is armed, for a point that is not a panic.
+pub(crate) fn fires(point: FaultPoint) -> bool {
+    ARMED[point as usize].swap(false, Ordering::AcqRel)
 }

@@ -1,6 +1,10 @@
 #[cfg(target_os = "macos")]
 mod apfs_guards;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../support/apfs_merge.rs"]
+mod apfs_merge;
+#[cfg(target_os = "macos")]
 mod apfs_merge_reconcile;
 #[cfg(target_os = "macos")]
 mod apfs_r12_guards;
