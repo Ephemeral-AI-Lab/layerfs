@@ -360,20 +360,23 @@ fn a_stop_after_a_part_sends_the_abort_and_answers_stopped() {
     .unwrap_err();
     assert!(matches!(error, RemoteError::Stopped), "{error:?}");
     let lines = log.lock().unwrap().clone();
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.starts_with("DELETE ") && line.contains("uploadId=u1")),
-        "no abort was sent: {lines:?}"
-    );
-    assert!(
-        !lines.iter().any(|line| line.contains("partNumber=2")),
-        "{lines:?}"
-    );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.starts_with("POST ") && line.contains("uploadId=")),
+    // exactly these (#1241): the create, part 1, then one abort; no part 2,
+    // no completion, nothing after the abort
+    let sent: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            let mut words = line.split(' ');
+            let method = words.next().unwrap_or_default();
+            let query = words
+                .next()
+                .and_then(|target| target.split_once('?'))
+                .map_or("", |(_, query)| query);
+            format!("{method} {}", query.split('=').next().unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        ["POST uploads", "PUT partNumber", "DELETE uploadId"],
         "{lines:?}"
     );
 }
