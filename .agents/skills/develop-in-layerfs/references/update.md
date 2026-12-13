@@ -1,10 +1,11 @@
 # Update LayerFS
 
 Run this when the [build check](../SKILL.md#your-build) finds the installed
-`layerfs` behind its target and the user agrees to update. Add
-`--caller <caller>` to every `layerfs` call.
+`layerfs` behind its target and the user agrees to update, or finds it
+lacking a feature the task needs ([C](#c-add-a-feature-at-the-same-commit)).
+Add `--caller <caller>` to every `layerfs` call.
 
-**Contents:** [The target commit](#the-target-commit) · [Before you ask](#before-you-ask) · [From upstream](#a-from-upstream) · [From the Store](#b-from-the-store) · [After the update](#after-the-update)
+**Contents:** [The target commit](#the-target-commit) · [Before you ask](#before-you-ask) · [From upstream](#a-from-upstream) · [From the Store](#b-from-the-store) · [Add a feature at the same commit](#c-add-a-feature-at-the-same-commit) · [After the update](#after-the-update)
 
 ## The target commit
 
@@ -45,8 +46,13 @@ You use LayerFS; your projects are not LayerFS.
 
 ```bash
 git -C <clone> merge --ff-only <target>
-(cd <clone> && cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon)
+(cd <clone> && cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon --features layerfs-cli/tls)
 ```
+
+- `tls` lets the command reach `https://` buckets (Cloudflare R2, MinIO
+  behind TLS); without it they are refused `Unsupported`. It needs nothing
+  new: the TLS library it uses is built anyway for PostgreSQL Stores
+  (Security.framework on macOS, the system OpenSSL on Linux).
 
 - On Linux and WSL2, build the binaries the
   [install guide](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md#2-clone-and-build) lists.
@@ -83,9 +89,45 @@ published) never replaces the installed build: build it in a folder of its
 own and test it against a scratch home
 ([Rust example](../examples/rust-layerfs.md#when-the-project-is-layerfs)).
 
+## C. Add a feature at the same commit
+
+The installed build is the commit you want but lacks a Cargo feature the
+task needs: `layerfs --version --json` does not list it in `.features`, or
+a call is refused with "needs a build with the `<name>` feature" (`tls`:
+an `https://` bucket, such as Cloudflare R2). Rebuild only the `layerfs`
+command, at the installed commit, with the feature. The commit stays the
+same, so the sealed bundle and the machines still match it: no seal, no
+`machine start`, and no Sandbox or mount closes. Ask the user first: it
+replaces the `layerfs` every program on this computer runs.
+
+```bash
+I=$(layerfs --version --json | jq -r .commit)    # the installed commit; stop if .dirty
+git -C <clone> worktree add --detach <scratch>/lfs-feature "$I" || exit
+(cd <scratch>/lfs-feature && CARGO_TARGET_DIR=<clone>/target cargo +1.85.1 build --locked -p layerfs-cli --features tls)
+git -C <clone> worktree remove <scratch>/lfs-feature
+layerfs --version --json    # the same .commit, .dirty false, .features lists tls
+```
+
+- The worktree builds the installed commit even when the clone has moved
+  on since; `CARGO_TARGET_DIR` puts the command where it was
+  (`<clone>/target/debug/layerfs`) and reuses what is already compiled
+  (29 s on macOS for `tls`, 2026-12-13). Keep a copy of the old command
+  first if you may want it back.
+- For up to a minute afterwards, calls that go through this host's worker
+  may be refused `Unavailable` with "host worker hello does not match this
+  home, protocol or executable; wait for its idle exit": the running worker
+  was started by the old command, and it exits after 60 s without calls.
+  Wait and call again; nothing needs restarting.
+- Programs that run the same `layerfs` (an agent harness, a web UI) use the
+  new command at their next call.
+- Only the command on this computer changes. The sealed bundle's worker is
+  built with `--no-default-features` (`tools/linux_bundle.py`), so it has
+  no `tls` either way.
+
 ## After the update
 
-- `layerfs --version --json` answers the target, not `dirty`.
+- `layerfs --version --json` answers the target, not `dirty`, and
+  `.features` lists `tls`.
 - `layerfs machine list --with live`: the machines you use are `ready`;
   `layerfs home doctor`: no new error.
 - Recreate the Sandboxes you need. Name the image by the id
