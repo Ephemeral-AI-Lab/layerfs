@@ -38,8 +38,8 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
-/// Computes APFS Fletcher-64 checksum over bytes `8..4096` and stores it at `0..8`.
-pub(super) fn seal_block(blk: &mut [u8; BLK_SIZE]) {
+/// Computes APFS Fletcher-64 checksum over bytes `8..len` and stores it at `0..8`.
+pub(super) fn seal_block_slice(blk: &mut [u8]) {
     const MOD: u64 = 0xFFFF_FFFF;
     let mut sum1: u64 = 0;
     let mut sum2: u64 = 0;
@@ -56,6 +56,11 @@ pub(super) fn seal_block(blk: &mut [u8; BLK_SIZE]) {
     let check2 = MOD - ((sum1 + check1) % MOD);
     let cksum = (check2 << 32) | check1;
     blk[0..8].copy_from_slice(&cksum.to_le_bytes());
+}
+
+/// Computes APFS Fletcher-64 checksum over bytes `8..4096` and stores it at `0..8`.
+pub(super) fn seal_block(blk: &mut [u8; BLK_SIZE]) {
+    seal_block_slice(blk);
 }
 
 /// Returns `Some(s)` when `name` is valid non-empty UTF-8 (<= 255 bytes)
@@ -95,14 +100,13 @@ pub(super) fn apfs_utf8_name_hash(name: &str) -> u32 {
     crc & 0x003F_FFFF
 }
 
-/// Encodes an APFS `xf_blob_t` (used in `j_inode_val_t` and `j_drec_val_t`)
-/// with 8-byte aligned payload slots.
-pub(super) fn encode_xfields(fields: &[(u8, u8, &[u8])]) -> Vec<u8> {
+/// Appends an APFS `xf_blob_t` directly into `out` (zero intermediate alloc).
+pub(super) fn push_xfields_into(out: &mut Vec<u8>, fields: &[(u8, u8, &[u8])]) {
     let mut used_data = 0usize;
     for (_, _, data) in fields {
         used_data += align8(data.len());
     }
-    let mut out = Vec::with_capacity(4 + fields.len() * 4 + used_data);
+    out.reserve(4 + fields.len() * 4 + used_data);
     out.extend_from_slice(&(fields.len() as u16).to_le_bytes());
     out.extend_from_slice(&(used_data as u16).to_le_bytes());
     for &(x_type, x_flags, data) in fields {
@@ -115,6 +119,13 @@ pub(super) fn encode_xfields(fields: &[(u8, u8, &[u8])]) -> Vec<u8> {
         let pad = align8(data.len()) - data.len();
         out.resize(out.len() + pad, 0);
     }
+}
+
+/// Encodes an APFS `xf_blob_t` (used in `j_inode_val_t` and `j_drec_val_t`)
+/// with 8-byte aligned payload slots.
+pub(super) fn encode_xfields(fields: &[(u8, u8, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_xfields_into(&mut out, fields);
     out
 }
 
@@ -122,11 +133,72 @@ pub(super) const fn align8(n: usize) -> usize {
     (n + 7) & !7
 }
 
+/// Flat byte-arena record entry eliminating per-record `Vec` allocations
+/// during 100k-file `FSROOT` / `EXTENTREF` synthesis.
+#[derive(Clone, Copy)]
+pub(super) struct KvSpan {
+    pub(super) sort_key: u64,
+    pub(super) k_off: u32,
+    pub(super) k_len: u16,
+    pub(super) v_off: u32,
+    pub(super) v_len: u16,
+}
+
+pub(super) struct KvArena {
+    pub(super) buf: Vec<u8>,
+    pub(super) recs: Vec<KvSpan>,
+}
+
+impl KvArena {
+    pub(super) fn with_capacity(rec_cap: usize, byte_cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(byte_cap),
+            recs: Vec::with_capacity(rec_cap),
+        }
+    }
+
+    #[inline]
+    pub(super) fn key(&self, span: KvSpan) -> &[u8] {
+        let s = span.k_off as usize;
+        &self.buf[s..s + span.k_len as usize]
+    }
+
+    #[inline]
+    pub(super) fn val(&self, span: KvSpan) -> &[u8] {
+        let s = span.v_off as usize;
+        &self.buf[s..s + span.v_len as usize]
+    }
+
+    #[inline]
+    pub(super) fn push_with(
+        &mut self,
+        sort_key: u64,
+        write_k: impl FnOnce(&mut Vec<u8>),
+        write_v: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let k_off = self.buf.len();
+        write_k(&mut self.buf);
+        let k_len = self.buf.len() - k_off;
+        let v_off = self.buf.len();
+        write_v(&mut self.buf);
+        let v_len = self.buf.len() - v_off;
+        self.recs.push(KvSpan {
+            sort_key,
+            k_off: k_off as u32,
+            k_len: k_len as u16,
+            v_off: v_off as u32,
+            v_len: v_len as u16,
+        });
+    }
+}
+
 pub(super) struct BuiltBtree {
     pub(super) root_oid: u64,
     pub(super) root_paddr: u64,
     /// `(paddr, oid, sealed_block)` for every node in this B-tree.
     pub(super) nodes: Vec<(u64, u64, [u8; BLK_SIZE])>,
+    /// `(paddr, rec_start, rec_end)` for every leaf node in `arena.recs`.
+    pub(super) leaf_spans: Vec<(u64, usize, usize)>,
 }
 
 /// Parameters for building a variable-KV APFS B-tree (`FSROOT` or `EXTENTREF`).
@@ -137,31 +209,32 @@ pub(super) struct VarBtreeSpec {
     pub(super) is_virtual: bool,
 }
 
-/// Builds a multi-level variable-KV APFS B-tree from already-sorted `(key, val)`
-/// records. `alloc_paddr` allocates physical blocks; `alloc_oid` allocates virtual
-/// OIDs when `spec.is_virtual` is true (ignored for physical trees).
-pub(super) fn build_var_btree(
+/// Builds a multi-level variable-KV APFS B-tree from already-sorted records in
+/// `arena`, parallelizing leaf node encoding and Fletcher-64 sealing when large.
+pub(super) fn build_var_btree_arena(
     spec: &VarBtreeSpec,
-    records: &[(Vec<u8>, Vec<u8>)],
+    arena: &KvArena,
     alloc_paddr: &mut impl FnMut() -> Result<u64, String>,
     alloc_oid: &mut impl FnMut() -> u64,
 ) -> Result<BuiltBtree, String> {
+    let recs = &arena.recs;
     let mut longest_key = 0u32;
     let mut longest_val = 0u32;
-    for (k, v) in records {
-        longest_key = longest_key.max(k.len() as u32);
-        longest_val = longest_val.max(v.len() as u32);
+    for r in recs {
+        longest_key = longest_key.max(u32::from(r.k_len));
+        longest_val = longest_val.max(u32::from(r.v_len));
     }
-    let key_count = records.len() as u64;
+    let key_count = recs.len() as u64;
 
-    if records.is_empty() {
+    if recs.is_empty() {
         let paddr = alloc_paddr()?;
         let oid = if spec.is_virtual { alloc_oid() } else { paddr };
-        let blk = encode_var_node(
+        let blk = encode_var_node_arena(
             spec,
             oid,
             0,
             true,
+            arena,
             &[],
             Some(BtreeFooter {
                 bt_flags: spec.bt_flags,
@@ -177,19 +250,20 @@ pub(super) fn build_var_btree(
             root_oid: oid,
             root_paddr: paddr,
             nodes: vec![(paddr, oid, blk)],
+            leaf_spans: vec![(paddr, 0, 0)],
         });
     }
 
-    // Check whether all records fit in a single root leaf node (`ROOT_END_OFF`).
-    if var_fits(records, ROOT_END_OFF) {
+    if var_fits_arena(recs, ROOT_END_OFF) {
         let paddr = alloc_paddr()?;
         let oid = if spec.is_virtual { alloc_oid() } else { paddr };
-        let blk = encode_var_node(
+        let blk = encode_var_node_arena(
             spec,
             oid,
             0,
             true,
-            records,
+            arena,
+            recs,
             Some(BtreeFooter {
                 bt_flags: spec.bt_flags,
                 key_size: 0,
@@ -204,19 +278,65 @@ pub(super) fn build_var_btree(
             root_oid: oid,
             root_paddr: paddr,
             nodes: vec![(paddr, oid, blk)],
+            leaf_spans: vec![(paddr, 0, recs.len())],
         });
     }
 
-    // Multi-level tree: pack leaves at `BLK_SIZE`, then build parent index levels.
-    let mut nodes: Vec<(u64, u64, [u8; BLK_SIZE])> = Vec::new();
-    let mut level_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    for slice in partition_var(records, BLK_SIZE)? {
+    let leaf_ranges = partition_var_arena(recs, BLK_SIZE)?;
+    let num_leaves = leaf_ranges.len();
+    let mut leaf_meta: Vec<(u64, u64, usize, usize)> = Vec::with_capacity(num_leaves);
+    let mut leaf_spans: Vec<(u64, usize, usize)> = Vec::with_capacity(num_leaves);
+    let mut level_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(num_leaves);
+    for (s, e) in leaf_ranges {
         let paddr = alloc_paddr()?;
         let oid = if spec.is_virtual { alloc_oid() } else { paddr };
-        let blk = encode_var_node(spec, oid, 0, false, slice, None)?;
-        nodes.push((paddr, oid, blk));
-        level_entries.push((slice[0].0.clone(), oid.to_le_bytes().to_vec()));
+        leaf_meta.push((paddr, oid, s, e));
+        leaf_spans.push((paddr, s, e));
+        level_entries.push((arena.key(recs[s]).to_vec(), oid.to_le_bytes().to_vec()));
     }
+
+    let mut nodes: Vec<(u64, u64, [u8; BLK_SIZE])> = if num_leaves >= 64 {
+        let workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(num_leaves / 32)
+            .max(1);
+        if workers <= 1 {
+            encode_leaf_slice(spec, arena, &leaf_meta)?
+        } else {
+            let chunk_sz = num_leaves.div_ceil(workers);
+            std::thread::scope(|scope| -> Result<Vec<(u64, u64, [u8; BLK_SIZE])>, String> {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk in leaf_meta.chunks(chunk_sz) {
+                    let h = std::thread::Builder::new()
+                        .name("layerfs-synth-seal".into())
+                        .spawn_scoped(scope, move || encode_leaf_slice(spec, arena, chunk))
+                        .map_err(|err| format!("spawn btree leaf sealer: {err}"))?;
+                    handles.push(h);
+                }
+                let mut out = Vec::with_capacity(num_leaves + 64);
+                let mut first_err: Option<String> = None;
+                for h in handles {
+                    match h.join() {
+                        Ok(Ok(part)) => out.extend(part),
+                        Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                        Ok(Err(_)) => {}
+                        Err(_) if first_err.is_none() => {
+                            first_err = Some("btree leaf sealer panicked".to_owned())
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if let Some(e) = first_err {
+                    return Err(e);
+                }
+                Ok(out)
+            })?
+        }
+    } else {
+        encode_leaf_slice(spec, arena, &leaf_meta)?
+    };
 
     let mut level: u16 = 1;
     loop {
@@ -245,6 +365,7 @@ pub(super) fn build_var_btree(
                 root_oid: oid,
                 root_paddr: paddr,
                 nodes,
+                leaf_spans,
             });
         }
         let mut next_level: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -258,6 +379,19 @@ pub(super) fn build_var_btree(
         level_entries = next_level;
         level = level.checked_add(1).ok_or("btree depth overflow")?;
     }
+}
+
+fn encode_leaf_slice(
+    spec: &VarBtreeSpec,
+    arena: &KvArena,
+    chunk: &[(u64, u64, usize, usize)],
+) -> Result<Vec<(u64, u64, [u8; BLK_SIZE])>, String> {
+    let mut out = Vec::with_capacity(chunk.len());
+    for &(paddr, oid, s, e) in chunk {
+        let blk = encode_var_node_arena(spec, oid, 0, false, arena, &arena.recs[s..e], None)?;
+        out.push((paddr, oid, blk));
+    }
+    Ok(out)
 }
 
 /// Builds a multi-level fixed-KV APFS Volume OMAP B-tree from sorted
@@ -301,6 +435,7 @@ pub(super) fn build_fixed_omap_btree(
             root_oid: paddr,
             root_paddr: paddr,
             nodes: vec![(paddr, paddr, blk)],
+            leaf_spans: Vec::new(),
         });
     }
 
@@ -344,6 +479,7 @@ pub(super) fn build_fixed_omap_btree(
                 root_oid: paddr,
                 root_paddr: paddr,
                 nodes,
+                leaf_spans: Vec::new(),
             });
         }
         let mut next_level: Vec<([u8; 16], Vec<u8>)> = Vec::new();
@@ -389,6 +525,112 @@ fn var_toc_len(n: usize) -> usize {
 
 const fn align64(n: usize) -> usize {
     (n + 63) & !63
+}
+
+fn var_fits_arena(records: &[KvSpan], end_off: usize) -> bool {
+    let toc = var_toc_len(records.len());
+    let kv: usize = records
+        .iter()
+        .map(|r| usize::from(r.k_len) + usize::from(r.v_len))
+        .sum();
+    NODE_HDR_LEN + toc + kv <= end_off
+}
+
+fn partition_var_arena(records: &[KvSpan], end_off: usize) -> Result<Vec<(usize, usize)>, String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < records.len() {
+        let mut end = start;
+        let mut kv = 0usize;
+        while end < records.len() {
+            let next_n = (end - start) + 1;
+            let next_kv = kv + usize::from(records[end].k_len) + usize::from(records[end].v_len);
+            if NODE_HDR_LEN + var_toc_len(next_n) + next_kv > end_off {
+                break;
+            }
+            kv = next_kv;
+            end += 1;
+        }
+        if end == start {
+            return Err("single APFS B-tree record exceeds node capacity".to_owned());
+        }
+        out.push((start, end));
+        start = end;
+    }
+    Ok(out)
+}
+
+fn encode_var_node_arena(
+    spec: &VarBtreeSpec,
+    oid: u64,
+    level: u16,
+    is_root: bool,
+    arena: &KvArena,
+    records: &[KvSpan],
+    footer: Option<BtreeFooter>,
+) -> Result<[u8; BLK_SIZE], String> {
+    let mut blk = [0u8; BLK_SIZE];
+    let end_off = if is_root { ROOT_END_OFF } else { BLK_SIZE };
+    let storage = if spec.is_virtual {
+        OBJ_VIRTUAL
+    } else {
+        OBJ_PHYSICAL
+    };
+    let otype = storage
+        | if is_root {
+            OBJ_TYPE_BTREE
+        } else {
+            OBJ_TYPE_BTREE_NODE
+        };
+    write_obj_hdr(&mut blk, oid, spec.xid, otype, spec.subtype);
+
+    let mut flags = 0u16;
+    if is_root {
+        flags |= BTNODE_ROOT;
+    }
+    if level == 0 {
+        flags |= BTNODE_LEAF;
+    }
+    let toc_len = var_toc_len(records.len());
+    let key_base = NODE_HDR_LEN + toc_len;
+    let avail = end_off - key_base;
+    let mut k_pos = 0usize;
+    let mut v_pos = 0usize;
+
+    for (i, &span) in records.iter().enumerate() {
+        let k = arena.key(span);
+        let v = arena.val(span);
+        let k_off = k_pos;
+        v_pos += v.len();
+        let v_off = v_pos;
+        if k_pos + k.len() + v_pos > avail {
+            return Err("variable APFS B-tree node overflow".to_owned());
+        }
+        let toc_off = NODE_HDR_LEN + i * 8;
+        blk[toc_off..toc_off + 2].copy_from_slice(&(k_off as u16).to_le_bytes());
+        blk[toc_off + 2..toc_off + 4].copy_from_slice(&(k.len() as u16).to_le_bytes());
+        blk[toc_off + 4..toc_off + 6].copy_from_slice(&(v_off as u16).to_le_bytes());
+        blk[toc_off + 6..toc_off + 8].copy_from_slice(&(v.len() as u16).to_le_bytes());
+        blk[key_base + k_off..key_base + k_off + k.len()].copy_from_slice(k);
+        let val_start = end_off - v_off;
+        blk[val_start..val_start + v.len()].copy_from_slice(v);
+        k_pos += k.len();
+    }
+
+    write_btn_hdr(
+        &mut blk,
+        flags,
+        level,
+        records.len() as u32,
+        toc_len as u16,
+        k_pos as u16,
+        (avail - k_pos - v_pos) as u16,
+    );
+    if let Some(ft) = footer {
+        write_footer(&mut blk, &ft);
+    }
+    seal_block(&mut blk);
+    Ok(blk)
 }
 
 fn var_fits(records: &[(Vec<u8>, Vec<u8>)], end_off: usize) -> bool {

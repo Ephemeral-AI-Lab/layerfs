@@ -1,7 +1,10 @@
 //! Fast parallel work-stealing `openat(2)` + `getattrlistbulk(2)` live tree
 //! scanner and zero-allocation streaming diff against `Manifest` for mounted
 //! macOS APFSX Workspaces.
-use super::manifest::{EntryKind, Manifest, ManifestEntry};
+use super::{
+    manifest::{EntryKind, Manifest, ManifestEntry},
+    oracle::{LazyOracleSnapshot, LazyScanOracle},
+};
 use layerfs_os::process::{
     open_dir_at, open_dir_fd, readlink_at, visit_dir_bulk_fd, BulkEntryKind, BulkEntryRef,
 };
@@ -28,6 +31,8 @@ const PARALLEL_SUBDIR_MIN: usize = 2;
 const MAX_SCAN_THREADS: usize = 8;
 /// The root directory macOS `fseventsd` keeps its own bookkeeping in.
 const FSEVENTSD: &[u8] = b".fseventsd";
+/// The root directory macOS volume management creates for per-volume Trash.
+const TRASHES: &[u8] = b".Trashes";
 
 /// Whether `name`, one entry of `/.fseventsd`, is the volume's own
 /// `fseventsd` bookkeeping: its UUID file and name-prefixed state
@@ -64,11 +69,37 @@ fn is_fseventsd_bookkeeping(rel: &[u8], kind: EntryKind, dir_holds_user_entries:
 
 /// Whether `rels` (`/`-separated, no leading slash, with their kinds) hold an
 /// entry below `/.fseventsd` that is not one of `fseventsd`'s own files.
-fn fseventsd_holds_user_entries<'a>(
-    rels: impl Iterator<Item = (&'a [u8], EntryKind)>,
-) -> bool {
+fn fseventsd_holds_user_entries<'a>(rels: impl Iterator<Item = (&'a [u8], EntryKind)>) -> bool {
     rels.filter_map(|(rel, kind)| Some((rel.strip_prefix(b".fseventsd/")?, kind)))
         .any(|(name, kind)| kind != EntryKind::File || !is_fseventsd_entry(name))
+}
+
+fn is_uid_dir_name(name: &[u8]) -> bool {
+    !name.is_empty() && name.iter().all(u8::is_ascii_digit)
+}
+
+/// Whether `rels` hold anything below `/.Trashes` other than empty numeric
+/// per-UID directories created by macOS volume management.
+fn trashes_holds_user_entries<'a>(rels: impl Iterator<Item = (&'a [u8], EntryKind)>) -> bool {
+    rels.filter_map(|(rel, kind)| Some((rel.strip_prefix(b".Trashes/")?, kind)))
+        .any(|(name, kind)| kind != EntryKind::Dir || !is_uid_dir_name(name))
+}
+
+/// Whether `(rel, kind)` is empty macOS `/.Trashes` volume bookkeeping absent
+/// from the committed base manifest.
+fn is_trashes_bookkeeping(
+    rel: &[u8],
+    kind: EntryKind,
+    dir_holds_user_entries: bool,
+    in_base: bool,
+) -> bool {
+    if in_base || dir_holds_user_entries {
+        return false;
+    }
+    if rel == TRASHES {
+        return kind == EntryKind::Dir;
+    }
+    kind == EntryKind::Dir && rel.strip_prefix(b".Trashes/").is_some_and(is_uid_dir_name)
 }
 
 pub struct LiveScan {
@@ -149,9 +180,21 @@ impl SharedWork {
 /// stay readable and searchable until all descendants finish, then restore
 /// deepest-first on both success and error.
 pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
+    scan_live_with_oracle(work_dir, None, None)
+}
+
+/// [`scan_live`], skipping any directory proven untouched by `oracle` by
+/// copying its descendant entries straight from `manifest` in RAM (zero
+/// syscalls and zero HTTP faults on lazy mounts).
+pub(crate) fn scan_live_with_oracle(
+    work_dir: &Path,
+    manifest: Option<&Manifest>,
+    oracle: Option<&LazyScanOracle>,
+) -> Result<LiveScan, String> {
     let mut entries = BTreeMap::new();
+    let trash_in_base = manifest.is_some_and(|m| m.entries.contains_key(TRASHES));
     let (root_mode, root_mtime_sec, root_mtime_nsec) =
-        run_walk(work_dir, None, |collected, restored| {
+        run_walk(work_dir, None, manifest, oracle, |collected, restored| {
             for chunk in collected {
                 for (rel, entry) in chunk {
                     entries.insert(rel, entry);
@@ -160,8 +203,15 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
             for (rel, entry) in restored {
                 entries.insert(rel, entry);
             }
-            let more = fseventsd_holds_user_entries(entries.iter().map(|(rel, e)| (rel.as_slice(), e.kind)));
-            entries.retain(|rel, e| !is_fseventsd_bookkeeping(rel, e.kind, more));
+            let more = fseventsd_holds_user_entries(
+                entries.iter().map(|(rel, e)| (rel.as_slice(), e.kind)),
+            );
+            let trash_more =
+                trashes_holds_user_entries(entries.iter().map(|(rel, e)| (rel.as_slice(), e.kind)));
+            entries.retain(|rel, e| {
+                !is_fseventsd_bookkeeping(rel, e.kind, more)
+                    && !is_trashes_bookkeeping(rel, e.kind, trash_more, trash_in_base)
+            });
         })?;
     Ok(LiveScan {
         root_mode,
@@ -174,11 +224,23 @@ pub fn scan_live(work_dir: &Path) -> Result<LiveScan, String> {
 /// Streams `work_dir` via `openat(2)` + `getattrlistbulk(2)` and compares each
 /// entry inline against `manifest` with zero allocations for unchanged entries.
 pub(crate) fn scan_diff(work_dir: &Path, manifest: &Manifest) -> Result<ScanDiffOutcome, String> {
+    scan_diff_with_oracle(work_dir, manifest, None)
+}
+
+/// [`scan_diff`], skipping subtrees proven untouched by `oracle` on lazy HTTP
+/// mounts (O(touched dirs) instead of O(total tree)).
+pub(crate) fn scan_diff_with_oracle(
+    work_dir: &Path,
+    manifest: &Manifest,
+    oracle: Option<&LazyScanOracle>,
+) -> Result<ScanDiffOutcome, String> {
     let mut upserted: Vec<(Vec<u8>, ManifestEntry)> = Vec::new();
     let mut seen_in_manifest = 0usize;
     let (root_mode, root_mtime_sec, root_mtime_nsec) = run_walk(
         work_dir,
         Some((manifest, &mut seen_in_manifest)),
+        Some(manifest),
+        oracle,
         |chunks, restored| {
             for chunk in chunks {
                 upserted.extend(chunk);
@@ -195,7 +257,14 @@ pub(crate) fn scan_diff(work_dir: &Path, manifest: &Manifest) -> Result<ScanDiff
             let more = fseventsd_holds_user_entries(
                 upserted.iter().map(|(rel, e)| (rel.as_slice(), e.kind)),
             );
-            upserted.retain(|(rel, e)| !is_fseventsd_bookkeeping(rel, e.kind, more));
+            let trash_more = trashes_holds_user_entries(
+                upserted.iter().map(|(rel, e)| (rel.as_slice(), e.kind)),
+            );
+            let trash_in_base = manifest.entries.contains_key(TRASHES);
+            upserted.retain(|(rel, e)| {
+                !is_fseventsd_bookkeeping(rel, e.kind, more)
+                    && !is_trashes_bookkeeping(rel, e.kind, trash_more, trash_in_base)
+            });
         },
     )?;
     if seen_in_manifest < manifest.entries.len() {
@@ -237,7 +306,10 @@ pub(crate) fn matches_manifest(live: &LiveScan, manifest: &Manifest) -> bool {
 
 struct WorkerCtx<'a> {
     work_dir: &'a Path,
+    root_fd: RawFd,
+    diff_mode: bool,
     manifest: Option<&'a Manifest>,
+    oracle: Option<&'a LazyOracleSnapshot<'a>>,
     shared: Option<&'a SharedWork>,
     buf: Vec<u8>,
     rel_buf: Vec<u8>,
@@ -249,18 +321,43 @@ struct WorkerCtx<'a> {
 impl<'a> WorkerCtx<'a> {
     fn new(
         work_dir: &'a Path,
+        root_fd: RawFd,
+        diff_mode: bool,
         manifest: Option<&'a Manifest>,
+        oracle: Option<&'a LazyOracleSnapshot<'a>>,
         shared: Option<&'a SharedWork>,
     ) -> Self {
         Self {
             work_dir,
+            root_fd,
+            diff_mode,
             manifest,
+            oracle,
             shared,
             buf: vec![0u8; 64 * 1024],
             rel_buf: Vec::with_capacity(256),
             out: Vec::new(),
             restored: Vec::new(),
             seen_in_manifest: 0,
+        }
+    }
+
+    fn copy_untouched_subtree(&mut self, dir_rel: &[u8]) {
+        let Some(manifest) = self.manifest else {
+            return;
+        };
+        let mut lo = Vec::with_capacity(dir_rel.len() + 1);
+        lo.extend_from_slice(dir_rel);
+        lo.push(b'/');
+        let mut hi = Vec::with_capacity(dir_rel.len() + 1);
+        hi.extend_from_slice(dir_rel);
+        hi.push(b'0'); // '/' + 1 == '0' in ASCII
+        let bounds = (
+            std::ops::Bound::Included(lo.as_slice()),
+            std::ops::Bound::Excluded(hi.as_slice()),
+        );
+        for (rel, entry) in manifest.entries.range::<[u8], _>(bounds) {
+            self.out.push((rel.clone(), entry.clone()));
         }
     }
 
@@ -274,20 +371,31 @@ impl<'a> WorkerCtx<'a> {
             let p = join_os_path(self.work_dir, &self.rel_buf);
             return Err(format!("unsupported special file at {}", p.display()));
         }
-        let child_dir = if item.kind == BulkEntryKind::Dir {
-            Some((self.rel_buf.clone(), item.mode))
-        } else {
-            None
-        };
-        // Fast zero-allocation path for unchanged non-symlink manifest entries.
-        if item.kind != BulkEntryKind::Symlink {
+        // Fast zero-allocation path for unchanged non-symlink manifest entries
+        // in diff mode (plus Lazy Block-Access Oracle subtree pruning).
+        if self.diff_mode && item.kind != BulkEntryKind::Symlink {
             if let Some(manifest) = self.manifest {
                 if let Some(prev) = manifest.entries.get(self.rel_buf.as_slice()) {
                     self.seen_in_manifest += 1;
                     if prev.matches_bulk_ref(item) {
+                        let child_dir = if item.kind == BulkEntryKind::Dir {
+                            if let Some(desc_count) = self
+                                .oracle
+                                .and_then(|o| o.untouched_descendant_count(self.rel_buf.as_slice()))
+                            {
+                                self.seen_in_manifest += desc_count;
+                                None
+                            } else {
+                                Some((self.rel_buf.clone(), item.mode))
+                            }
+                        } else {
+                            None
+                        };
                         self.rel_buf.truncate(dir_rel_len);
                         return Ok(child_dir);
                     }
+                    let child_dir = (item.kind == BulkEntryKind::Dir)
+                        .then(|| (self.rel_buf.clone(), item.mode));
                     let entry =
                         ManifestEntry::from_bulk_ref(0, item, None).expect("non-other entry kind");
                     self.out.push((self.rel_buf.clone(), entry));
@@ -296,6 +404,8 @@ impl<'a> WorkerCtx<'a> {
                 }
             }
         }
+        let mut child_dir =
+            (item.kind == BulkEntryKind::Dir).then(|| (self.rel_buf.clone(), item.mode));
         let link_target = if item.kind == BulkEntryKind::Symlink {
             let target = readlink_at(parent_fd, item.name).map_err(|e| {
                 let p = join_os_path(self.work_dir, &self.rel_buf);
@@ -307,8 +417,8 @@ impl<'a> WorkerCtx<'a> {
         };
         let entry =
             ManifestEntry::from_bulk_ref(0, item, link_target).expect("non-other entry kind");
-        match self.manifest {
-            Some(manifest) => {
+        if self.diff_mode {
+            if let Some(manifest) = self.manifest {
                 if let Some(prev) = manifest.entries.get(self.rel_buf.as_slice()) {
                     self.seen_in_manifest += 1;
                     if !prev.matches_live(&entry) {
@@ -318,9 +428,25 @@ impl<'a> WorkerCtx<'a> {
                     self.out.push((self.rel_buf.clone(), entry));
                 }
             }
-            None => {
+        } else if item.kind == BulkEntryKind::Dir {
+            let untouched = self
+                .manifest
+                .and_then(|m| m.entries.get(self.rel_buf.as_slice()))
+                .is_some_and(|prev| prev.matches_live(&entry))
+                && self
+                    .oracle
+                    .and_then(|o| o.untouched_descendant_count(self.rel_buf.as_slice()))
+                    .is_some();
+            if untouched {
+                let rel = self.rel_buf.clone();
+                self.out.push((rel.clone(), entry));
+                self.copy_untouched_subtree(&rel);
+                child_dir = None;
+            } else {
                 self.out.push((self.rel_buf.clone(), entry));
             }
+        } else {
+            self.out.push((self.rel_buf.clone(), entry));
         }
         self.rel_buf.truncate(dir_rel_len);
         Ok(child_dir)
@@ -388,6 +514,9 @@ impl<'a> WorkerCtx<'a> {
     }
 
     fn open_top_dir(&mut self, dir_rel: &[u8], dir_mode: u32) -> Result<OwnedFd, String> {
+        if !dir_rel.contains(&b'/') {
+            return self.open_child_dir(self.root_fd, dir_rel, dir_rel, dir_mode);
+        }
         let dir_path = join_os_path(self.work_dir, dir_rel);
         if dir_mode & 0o500 != 0o500 {
             let saved = elevate_dir(&dir_path)?;
@@ -445,6 +574,8 @@ impl<'a> WorkerCtx<'a> {
 fn run_walk(
     work_dir: &Path,
     mut diff_target: Option<(&Manifest, &mut usize)>,
+    manifest_ref: Option<&Manifest>,
+    oracle: Option<&LazyScanOracle>,
     mut consume: impl FnMut(Vec<Vec<(Vec<u8>, ManifestEntry)>>, Vec<(Vec<u8>, ManifestEntry)>),
 ) -> Result<(u32, i64, u32), String> {
     let mut root_meta = fs::symlink_metadata(work_dir)
@@ -456,6 +587,12 @@ fn run_walk(
     } else {
         None
     };
+
+    // Snapshot the lazy block-access oracle BEFORE any `open_dir_fd` or
+    // `getattrlistbulk` call so our own listing of top-level directory inodes
+    // does not self-invalidate untouched subtrees during this scan.
+    let oracle_snap = oracle.map(LazyScanOracle::snapshot);
+    let oracle_ref = oracle_snap.as_ref();
 
     let root_fd = match open_dir_fd(work_dir) {
         Ok(fd) => fd,
@@ -476,42 +613,142 @@ fn run_walk(
         }
     };
 
-    let manifest_ref = diff_target.as_ref().map(|(m, _)| *m);
-    let mut top_ctx = WorkerCtx::new(work_dir, manifest_ref, None);
-    let mut subdirs: VecDeque<(Vec<u8>, u32)> = VecDeque::new();
-    let mut top_scratch = std::mem::take(&mut top_ctx.buf);
+    let diff_mode = diff_target.is_some();
     let raw_root_fd = root_fd.as_raw_fd();
-    let top_visit = visit_dir_bulk_fd(raw_root_fd, &mut top_scratch, |item| {
-        top_ctx.rel_buf.clear();
-        top_ctx.rel_buf.extend_from_slice(item.name);
-        if let Some(cd) = top_ctx.record_entry(raw_root_fd, 0, item)? {
-            subdirs.push_back(cd);
+    let mut top_ctx = WorkerCtx::new(
+        work_dir,
+        raw_root_fd,
+        diff_mode,
+        manifest_ref,
+        oracle_ref,
+        None,
+    );
+    let mut subdirs: VecDeque<(Vec<u8>, u32)> = VecDeque::new();
+    let top_err: Option<String> = if let (Some(manifest), Some(oracle_snap)) =
+        (manifest_ref, oracle_ref)
+    {
+        // Oracle-first root listing: read directory entries via `getdirentries`
+        // (`d_type`, zero `stat`/`INODE` fetches) and prune untouched top-level
+        // directories BEFORE calling `lstat`, avoiding thousands of HTTP INODE
+        // round-trips on large lazy mounts and keeping them unread for future commits.
+        match fs::read_dir(work_dir) {
+            Ok(iter) => {
+                let mut err_out = None;
+                for item in iter {
+                    let de = match item {
+                        Ok(d) => d,
+                        Err(e) => {
+                            err_out = Some(format!("read_dir {}: {e}", work_dir.display()));
+                            break;
+                        }
+                    };
+                    let fname = de.file_name();
+                    let name_bytes = fname.as_bytes();
+                    if let Ok(ft) = de.file_type() {
+                        if ft.is_dir() {
+                            if let Some(prev) = manifest.entries.get(name_bytes) {
+                                if prev.kind == EntryKind::Dir {
+                                    if let Some(desc_count) =
+                                        oracle_snap.untouched_descendant_count(name_bytes)
+                                    {
+                                        if diff_mode {
+                                            top_ctx.seen_in_manifest += 1 + desc_count;
+                                        } else {
+                                            top_ctx.out.push((name_bytes.to_vec(), prev.clone()));
+                                            top_ctx.copy_untouched_subtree(name_bytes);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let meta = match fs::symlink_metadata(de.path()) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            err_out = Some(format!("lstat {}: {e}", de.path().display()));
+                            break;
+                        }
+                    };
+                    let ftype = meta.mode() & 0o170000;
+                    let kind = match ftype {
+                        0o040000 => BulkEntryKind::Dir,
+                        0o100000 => BulkEntryKind::File,
+                        0o120000 => BulkEntryKind::Symlink,
+                        _ => BulkEntryKind::Other,
+                    };
+                    let b_ref = BulkEntryRef {
+                        name: name_bytes,
+                        kind,
+                        mode: meta.mode() & 0o7777,
+                        size: if kind == BulkEntryKind::Dir {
+                            0
+                        } else {
+                            meta.size()
+                        },
+                        mtime_sec: meta.mtime(),
+                        mtime_nsec: meta.mtime_nsec().clamp(0, 999_999_999) as u32,
+                        ctime_sec: meta.ctime(),
+                        ctime_nsec: meta.ctime_nsec().clamp(0, 999_999_999) as u32,
+                        ino: meta.ino(),
+                    };
+                    top_ctx.rel_buf.clear();
+                    top_ctx.rel_buf.extend_from_slice(name_bytes);
+                    match top_ctx.record_entry(raw_root_fd, 0, b_ref) {
+                        Ok(Some(cd)) => subdirs.push_back(cd),
+                        Ok(None) => {}
+                        Err(e) => {
+                            err_out = Some(e);
+                            break;
+                        }
+                    }
+                }
+                err_out
+            }
+            Err(e) => Some(format!("read_dir {}: {e}", work_dir.display())),
         }
-        Ok::<(), String>(())
-    });
-    top_ctx.buf = top_scratch;
-    drop(root_fd);
-    match top_visit {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            restore_top(work_dir, top_restored);
-            return Err(err);
+    } else {
+        let mut top_scratch = std::mem::take(&mut top_ctx.buf);
+        let top_visit = visit_dir_bulk_fd(raw_root_fd, &mut top_scratch, |item| {
+            top_ctx.rel_buf.clear();
+            top_ctx.rel_buf.extend_from_slice(item.name);
+            if let Some(cd) = top_ctx.record_entry(raw_root_fd, 0, item)? {
+                subdirs.push_back(cd);
+            }
+            Ok::<(), String>(())
+        });
+        top_ctx.buf = top_scratch;
+        match top_visit {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(err) => Some(format!("read_dir_bulk {}: {err}", work_dir.display())),
         }
-        Err(err) => {
-            restore_top(work_dir, top_restored);
-            return Err(format!("read_dir_bulk {}: {err}", work_dir.display()));
-        }
+    };
+    if let Some(err) = top_err {
+        drop(root_fd);
+        restore_top(work_dir, top_restored);
+        return Err(err);
     }
 
     let mut all_restored: Vec<RestoredDir> = Vec::new();
     let mut collected_chunks: Vec<Vec<(Vec<u8>, ManifestEntry)>> = vec![top_ctx.out];
     let mut total_seen = top_ctx.seen_in_manifest;
 
-    let scan_res: Result<(), String> = if subdirs.len() >= PARALLEL_SUBDIR_MIN {
+    let max_threads = if manifest_ref.is_some_and(|m| m.entries.len() < 20_000) {
+        4
+    } else {
+        MAX_SCAN_THREADS
+    };
+    let parallel_min = if manifest_ref.is_some_and(|m| m.entries.len() < 256) {
+        8
+    } else {
+        PARALLEL_SUBDIR_MIN
+    };
+    let scan_res: Result<(), String> = if subdirs.len() >= parallel_min {
         let workers = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(4)
-            .clamp(2, MAX_SCAN_THREADS)
+            .clamp(2, max_threads)
             .min(subdirs.len().max(2));
         let shared = SharedWork::new(subdirs);
         type WorkerOut = (
@@ -526,7 +763,14 @@ fn run_walk(
                 let builder = std::thread::Builder::new().name(format!("layerfs-apfs-scan-{idx}"));
                 let handle = builder
                     .spawn_scoped(s, move || -> WorkerOut {
-                        let mut ctx = WorkerCtx::new(work_dir, manifest_ref, Some(shared_ref));
+                        let mut ctx = WorkerCtx::new(
+                            work_dir,
+                            raw_root_fd,
+                            diff_mode,
+                            manifest_ref,
+                            oracle_ref,
+                            Some(shared_ref),
+                        );
                         let run = (|| -> Result<(), String> {
                             loop {
                                 let item = {
@@ -639,7 +883,14 @@ fn run_walk(
             Err(err) => Err(err),
         }
     } else if !subdirs.is_empty() {
-        let mut ctx = WorkerCtx::new(work_dir, manifest_ref, None);
+        let mut ctx = WorkerCtx::new(
+            work_dir,
+            raw_root_fd,
+            diff_mode,
+            manifest_ref,
+            oracle_ref,
+            None,
+        );
         let mut loop_res = Ok(());
         while let Some((dir_rel, dir_mode)) = subdirs.pop_front() {
             if let Err(err) = ctx
@@ -659,6 +910,7 @@ fn run_walk(
     } else {
         Ok(())
     };
+    drop(root_fd);
 
     all_restored.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
     let mut restored_updates: Vec<(Vec<u8>, ManifestEntry)> = Vec::new();

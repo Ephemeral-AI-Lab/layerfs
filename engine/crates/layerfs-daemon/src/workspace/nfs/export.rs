@@ -52,8 +52,8 @@ use std::{
 };
 
 pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
-pub use super::mounter::{Configured, Mounter};
 use super::mounter::{flush_default, refresh, WINDOW};
+pub use super::mounter::{Configured, Mounter};
 
 /// Stale inodes one install refreshes through the mount point at most.
 pub const REFRESHED: usize = 4096;
@@ -354,7 +354,7 @@ impl Service {
         #[cfg(target_os = "macos")]
         let primed = match serving.config.apfs.as_ref() {
             Some(apfs) => match apfs.cold_nfs_root(workspace) {
-                Some(root) => Some((apfs, root)),
+                Some((key, serial)) => Some((apfs, key, serial)),
                 None => return self.attach_apfs(serving, apfs, (token, name, target), workspace),
             },
             None => None,
@@ -394,10 +394,20 @@ impl Service {
         let operation = workspace
             .operation()
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
-        let root = operation
-            .workspace()
-            .base()
-            .map(|base| base.root().root_inode().serial())
+        #[cfg(target_os = "macos")]
+        let cached_root = primed.map(|(_, _, serial)| serial);
+        #[cfg(not(target_os = "macos"))]
+        let cached_root: Option<u64> = None;
+        let root = cached_root
+            .map_or_else(
+                || {
+                    operation
+                        .workspace()
+                        .base()
+                        .map(|b| b.root().root_inode().serial())
+                },
+                Ok,
+            )
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
         if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
             let failure = match operation.ports().failure() {
@@ -498,8 +508,8 @@ impl Service {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some((apfs, root)) = primed {
-            apfs.prime(workspace.clone(), root);
+        if let Some((apfs, key, _)) = primed {
+            apfs.prime(workspace.clone(), key);
         }
         Ok(Exported {
             backend: ExportBackend::Nfs(Arc::new(server)),
@@ -680,14 +690,12 @@ impl Service {
             ExportBackend::Apfs(_) => unreachable!("detach_helper called on apfs"),
         };
         let ran = match &picked {
-            Some((helper, in_process)) => {
-                self.export.as_ref().unwrap().helpers.run(
-                    helper,
-                    *in_process,
-                    port,
-                    &exported.ready.directory,
-                )
-            }
+            Some((helper, in_process)) => self.export.as_ref().unwrap().helpers.run(
+                helper,
+                *in_process,
+                port,
+                &exported.ready.directory,
+            ),
             None => Ran::Failed("export serving not assembled".into()),
         };
         (picked.map(|(helper, _)| helper), ran)
@@ -902,9 +910,8 @@ impl Service {
             if matches!(export_guard.exported().backend, ExportBackend::Apfs(_)) {
                 return self.force_apfs(token, workspace, export_guard, facts);
             }
-            let (helper, ran) = self.detach_helper(export_guard.exported(), |m| {
-                (&m.force, !m.configured.force)
-            });
+            let (helper, ran) =
+                self.detach_helper(export_guard.exported(), |m| (&m.force, !m.configured.force));
             match ran {
                 Ran::Done => {}
                 Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)

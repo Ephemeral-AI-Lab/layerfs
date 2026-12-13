@@ -317,9 +317,10 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
                 .ok()
         };
         let mut handles = Vec::new();
+        // Stage one unified 16 KiB device (usable by either Empty pool or Tiny16k)
+        // plus at most one recent cached root so concurrent pre-staged images stay <= 2.
         if let Some(tpl) = tpl_16k.as_deref() {
             handles.push(stage(tpl, "pool-1.raw", "pre-16k", ""));
-            handles.push(stage(tpl, "ws-0.raw", "pre-tiny16k", ""));
         }
         if let Some((raw, hex)) = root.as_ref() {
             handles.push(stage(raw, "root.raw", "pre-root", hex));

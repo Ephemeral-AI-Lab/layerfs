@@ -1,332 +1,47 @@
 //! Multithreaded loopback HTTP/1.1 Keep-Alive Range server backing
 //! zero-materialization `DiskImages2` APFSX mounts.
 //!
-//! Serves synthesized APFSX metadata blocks directly from RAM and file data
-//! extents lazily from the LayerFS Store through a bounded 64 MiB (16 × 4 MiB)
-//! single-flight window cache with parallel multi-reader lookahead prefetch.
+//! Features:
+//! - Overlapped startup (`start_pending` + `publish_backing`): answers `HEAD`
+//!   immediately while `synthesize_root` finishes in parallel with
+//!   `diskimagesiod` XPC launch.
+//! - Zero-copy vectored metadata block serving from sorted `meta_blocks` with
+//!   lock-free `LazyBlockTracker` recording for O(touched dirs) commits.
+//! - Batched small-file extent cache + disk-order wave prefetching and 8 MiB
+//!   single-flight large-file windows via [`LazyStoreReader`].
 use super::{
-    synth::{LazyExtent, LazyFileSource, LazyImageBacking},
+    lazy_cache::{LazyStoreReader, PrefetchJob, WorkerIo, SMALL_FILE_MAX, WINDOW_BYTES},
+    oracle::LazyBlockTracker,
+    synth::{LazyFileSource, LazyImageBacking},
     synth_btree::BLK_SIZE,
 };
-use crate::store::{AuxStoreReader, BoundWorkspace};
-use layerfs_content::{
-    file::{
-        mapping::{PageCache, RangeCursor},
-        FileView,
-    },
-    AuthenticatedObjects, ObjectId,
-};
-use layerfs_telemetry::timer::Timing;
+use crate::store::BoundWorkspace;
 use std::{
-    collections::{HashSet, VecDeque},
     io::{self, IoSlice, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
     },
     thread::JoinHandle,
 };
 
-const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_WINDOWS: usize = 16;
-const PREFETCH_AHEAD: u64 = 8;
-const MAX_VIEWS: usize = 16;
 const STREAM_CHUNK: usize = 4 * 1024 * 1024;
+const INITIAL_PREFETCH_WINDOWS: usize = 4;
+const DIRECT_META_MAX_BLKS: usize = 32;
 
-struct WorkerIo {
-    aux: Option<AuxStoreReader>,
-    aux_tried: bool,
-    pages: PageCache,
-}
+type ReadyBacking = (Arc<LazyImageBacking>, Arc<LazyBlockTracker>);
 
-impl WorkerIo {
-    fn new() -> Self {
-        Self {
-            aux: None,
-            aux_tried: false,
-            pages: PageCache::new(),
-        }
-    }
-
-    fn ensure_aux_and_pages(
-        &mut self,
-        workspace: &BoundWorkspace,
-    ) -> (Option<&AuxStoreReader>, &mut PageCache) {
-        if !self.aux_tried {
-            self.aux_tried = true;
-            self.aux = workspace.open_aux_reader().ok().flatten();
-        }
-        (self.aux.as_ref(), &mut self.pages)
-    }
-}
-
-type WindowKey = (ObjectId, u64);
-
-struct WindowCacheState {
-    entries: VecDeque<(WindowKey, Arc<Vec<u8>>)>,
-    in_flight: HashSet<WindowKey>,
-}
-
-struct PrefetchState {
-    queue: VecDeque<(ObjectId, u64, u64)>,
-    stop: bool,
-}
-
-struct LazyStoreReader {
-    workspace: Arc<BoundWorkspace>,
-    views: Mutex<VecDeque<(ObjectId, Arc<FileView>)>>,
-    windows: (Mutex<WindowCacheState>, Condvar),
-    prefetch: (Mutex<PrefetchState>, Condvar),
-}
-
-impl LazyStoreReader {
-    fn new(workspace: Arc<BoundWorkspace>) -> Self {
-        Self {
-            workspace,
-            views: Mutex::new(VecDeque::with_capacity(MAX_VIEWS)),
-            windows: (
-                Mutex::new(WindowCacheState {
-                    entries: VecDeque::with_capacity(MAX_WINDOWS),
-                    in_flight: HashSet::new(),
-                }),
-                Condvar::new(),
-            ),
-            prefetch: (
-                Mutex::new(PrefetchState {
-                    queue: VecDeque::with_capacity(PREFETCH_AHEAD as usize * 2),
-                    stop: false,
-                }),
-                Condvar::new(),
-            ),
-        }
-    }
-
-    fn schedule_prefetch(&self, root: ObjectId, file_size: u64, base_win: u64) {
-        let mut to_add = Vec::with_capacity(PREFETCH_AHEAD as usize);
-        {
-            let guard = self.windows.0.lock().ok();
-            for step in 1..=PREFETCH_AHEAD {
-                let w = base_win + step;
-                if w.saturating_mul(WINDOW_BYTES) >= file_size {
-                    break;
-                }
-                let key = (root, w);
-                if let Some(ref g) = guard {
-                    if g.in_flight.contains(&key) || g.entries.iter().any(|(k, _)| *k == key) {
-                        continue;
-                    }
-                }
-                to_add.push((root, file_size, w));
-            }
-        }
-        if to_add.is_empty() {
-            return;
-        }
-        if let Ok(mut pg) = self.prefetch.0.lock() {
-            if !pg.stop {
-                let cap = PREFETCH_AHEAD as usize;
-                for job in to_add {
-                    if !pg.queue.contains(&job) {
-                        while pg.queue.len() >= cap {
-                            pg.queue.pop_front();
-                        }
-                        pg.queue.push_back(job);
-                    }
-                }
-                self.prefetch.1.notify_all();
-            }
-        }
-    }
-
-    fn stop_prefetch(&self) {
-        if let Ok(mut pg) = self.prefetch.0.lock() {
-            pg.stop = true;
-            pg.queue.clear();
-            self.prefetch.1.notify_all();
-        }
-    }
-
-    fn prefetch_loop(&self) {
-        let (lock, cv) = &self.prefetch;
-        let mut worker = WorkerIo::new();
-        loop {
-            let job = {
-                let Ok(mut guard) = lock.lock() else { return };
-                loop {
-                    if guard.stop {
-                        return;
-                    }
-                    if let Some(j) = guard.queue.pop_front() {
-                        break j;
-                    }
-                    let Ok(g) = cv.wait(guard) else { return };
-                    guard = g;
-                }
-            };
-            let _ = self.read_window_inner(job.0, job.1, job.2, false, &mut worker);
-        }
-    }
-
-    fn get_view(
-        &self,
-        root: ObjectId,
-        objects: &dyn AuthenticatedObjects,
-    ) -> io::Result<Arc<FileView>> {
-        if let Ok(mut guard) = self.views.lock() {
-            if let Some(pos) = guard.iter().position(|(id, _)| *id == root) {
-                let item = guard.remove(pos).unwrap();
-                let view = item.1.clone();
-                guard.push_back(item);
-                return Ok(view);
-            }
-        }
-        let canonical = objects
-            .read_canonical(root)
-            .map_err(|e| io::Error::other(format!("lazy read root: {e}")))?;
-        let view = Arc::new(
-            FileView::from_canonical(root, canonical)
-                .map_err(|e| io::Error::other(format!("lazy classify root: {e}")))?,
-        );
-        if let Ok(mut guard) = self.views.lock() {
-            if !guard.iter().any(|(id, _)| *id == root) {
-                if guard.len() >= MAX_VIEWS {
-                    guard.pop_front();
-                }
-                guard.push_back((root, view.clone()));
-            }
-        }
-        Ok(view)
-    }
-
-    fn read_window(
-        &self,
-        root: ObjectId,
-        file_size: u64,
-        win_idx: u64,
-        worker: &mut WorkerIo,
-    ) -> io::Result<Arc<Vec<u8>>> {
-        self.read_window_inner(root, file_size, win_idx, true, worker)
-    }
-
-    fn read_window_inner(
-        &self,
-        root: ObjectId,
-        file_size: u64,
-        win_idx: u64,
-        allow_prefetch: bool,
-        worker: &mut WorkerIo,
-    ) -> io::Result<Arc<Vec<u8>>> {
-        let key = (root, win_idx);
-        let (lock, cv) = &self.windows;
-        {
-            let mut guard = lock
-                .lock()
-                .map_err(|_| io::Error::other("cache poisoned"))?;
-            loop {
-                if let Some(pos) = guard.entries.iter().position(|(k, _)| *k == key) {
-                    let item = guard.entries.remove(pos).unwrap();
-                    let data = item.1.clone();
-                    guard.entries.push_back(item);
-                    drop(guard);
-                    if allow_prefetch {
-                        self.schedule_prefetch(root, file_size, win_idx);
-                    }
-                    return Ok(data);
-                }
-                if !guard.in_flight.contains(&key) {
-                    guard.in_flight.insert(key);
-                    break;
-                }
-                guard = cv
-                    .wait(guard)
-                    .map_err(|_| io::Error::other("cache poisoned"))?;
-            }
-        }
-        // Trigger lookahead immediately while this miss is being fetched so
-        // peer prefetch workers saturate all cores without waiting on window 0.
-        if allow_prefetch {
-            self.schedule_prefetch(root, file_size, win_idx);
-        }
-
-        let fetched = (|| -> io::Result<Arc<Vec<u8>>> {
-            let start = win_idx * WINDOW_BYTES;
-            let end = (start + WINDOW_BYTES).min(file_size);
-            let mut buf = Vec::with_capacity((end - start) as usize);
-            let op_fallback;
-            let (aux_opt, pages) = worker.ensure_aux_and_pages(&self.workspace);
-            let objects: &dyn AuthenticatedObjects = match aux_opt {
-                Some(aux) => aux,
-                None => {
-                    op_fallback = self
-                        .workspace
-                        .operation()
-                        .map_err(|e| io::Error::other(format!("lazy store operation: {e}")))?;
-                    op_fallback.ports()
-                }
-            };
-            let view = self.get_view(root, objects)?;
-            if let Ok(Some(state)) = view.file_state() {
-                Timing::disabled("apfs.lazy.read", |scope| {
-                    let mut cursor = RangeCursor::new(objects, state, pages, scope)?;
-                    cursor.read_ahead_to(file_size);
-                    cursor.read_segment(start..end, &mut buf, pages)?;
-                    Ok::<(), layerfs_content::ContentError>(())
-                })
-                .0
-                .map_err(|e| io::Error::other(format!("lazy read_segment: {e}")))?;
-            } else {
-                Timing::disabled("apfs.lazy.read", |scope| {
-                    view.read_range(objects, start..end, &mut buf, scope)
-                })
-                .0
-                .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
-            }
-            Ok(Arc::new(buf))
-        })();
-
-        if let Ok(mut guard) = lock.lock() {
-            guard.in_flight.remove(&key);
-            if let Ok(ref data) = fetched {
-                if guard.entries.len() >= MAX_WINDOWS {
-                    guard.entries.pop_front();
-                }
-                guard.entries.push_back((key, data.clone()));
-            }
-            cv.notify_all();
-        }
-        fetched
-    }
-
-    fn copy_file_range(
-        &self,
-        root: ObjectId,
-        file_size: u64,
-        mut file_off: u64,
-        dst: &mut [u8],
-        worker: &mut WorkerIo,
-    ) -> io::Result<()> {
-        let mut written = 0usize;
-        while written < dst.len() {
-            let win_idx = file_off / WINDOW_BYTES;
-            let win_off = (file_off % WINDOW_BYTES) as usize;
-            let win = self.read_window(root, file_size, win_idx, worker)?;
-            let avail = win.len().saturating_sub(win_off);
-            let take = avail.min(dst.len() - written);
-            if take == 0 {
-                dst[written..].fill(0);
-                break;
-            }
-            dst[written..written + take].copy_from_slice(&win[win_off..win_off + take]);
-            written += take;
-            file_off += take as u64;
-        }
-        Ok(())
-    }
+enum BackingGate {
+    Pending,
+    Ready,
+    Failed,
 }
 
 struct SharedState {
-    backing: Arc<LazyImageBacking>,
+    total_bytes: u64,
+    ready_fast: OnceLock<ReadyBacking>,
+    gate: (Mutex<BackingGate>, Condvar),
     reader: LazyStoreReader,
     stop: AtomicBool,
     sockets: Mutex<Vec<TcpStream>>,
@@ -334,18 +49,45 @@ struct SharedState {
 }
 
 enum DirectSlice {
+    Small(Arc<[u8]>, usize, usize),
     One(Arc<Vec<u8>>, usize, usize),
     Two(Arc<Vec<u8>>, usize, Arc<Vec<u8>>, usize),
 }
 
-const INITIAL_PREFETCH_WINDOWS: usize = 4;
-
 impl SharedState {
-    fn seed_initial_prefetch(&self) {
-        let mut jobs: Vec<(ObjectId, u64, u64)> = Vec::with_capacity(INITIAL_PREFETCH_WINDOWS);
-        for ext in &self.backing.extents {
+    fn wait_ready(&self) -> Option<&ReadyBacking> {
+        if let Some(r) = self.ready_fast.get() {
+            return Some(r);
+        }
+        let (lock, cv) = &self.gate;
+        let mut guard = lock.lock().ok()?;
+        loop {
+            match &*guard {
+                BackingGate::Ready => {
+                    drop(guard);
+                    return self.ready_fast.get();
+                }
+                BackingGate::Failed => return None,
+                BackingGate::Pending => {
+                    if self.stop.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    guard = cv.wait(guard).ok()?;
+                }
+            }
+        }
+    }
+
+    fn seed_initial_prefetch(&self, backing: &LazyImageBacking) {
+        let mut jobs: Vec<PrefetchJob> = Vec::with_capacity(INITIAL_PREFETCH_WINDOWS);
+        for ext in &backing.extents {
             if jobs.len() >= INITIAL_PREFETCH_WINDOWS {
                 break;
+            }
+            if ext.file_size <= SMALL_FILE_MAX {
+                // Do not pre-read tiny files on mount: T4/T3/T6 may never read
+                // any payloads; small-file lookahead starts on first data read.
+                continue;
             }
             let LazyFileSource::StoreRoot(root) = ext.source;
             let start_win = ext.file_offset / WINDOW_BYTES;
@@ -355,7 +97,7 @@ impl SharedState {
                 .min(ext.file_size);
             let end_win = end_byte.div_ceil(WINDOW_BYTES);
             for w in start_win..end_win {
-                let job = (root, ext.file_size, w);
+                let job = PrefetchJob::LargeWindow(root, ext.file_size, w);
                 if !jobs.contains(&job) {
                     jobs.push(job);
                     if jobs.len() >= INITIAL_PREFETCH_WINDOWS {
@@ -364,24 +106,54 @@ impl SharedState {
                 }
             }
         }
-        if jobs.is_empty() {
-            return;
+        self.reader.push_prefetch_jobs(jobs);
+    }
+
+    /// Zero-copy fast path when `[start..start+len)` is a block-aligned
+    /// contiguous run of synthesized metadata blocks (almost every `apfs.kext`
+    /// B-tree read). Marks every served block in `tracker` before sending.
+    fn try_write_direct_meta(
+        &self,
+        stream: &mut TcpStream,
+        hdr_bytes: &[u8],
+        backing: &LazyImageBacking,
+        tracker: &LazyBlockTracker,
+        start: u64,
+        len: u64,
+    ) -> Option<io::Result<()>> {
+        let bs = BLK_SIZE as u64;
+        if len == 0 || start % bs != 0 || len % bs != 0 {
+            return None;
         }
-        if let Ok(mut pg) = self.reader.prefetch.0.lock() {
-            if !pg.stop {
-                for job in jobs {
-                    pg.queue.push_back(job);
-                }
-                self.reader.prefetch.1.notify_all();
+        let nblks = (len / bs) as usize;
+        if nblks == 0 || nblks > DIRECT_META_MAX_BLKS {
+            return None;
+        }
+        let start_blk = start / bs;
+        let meta = &backing.meta_blocks;
+        let idx = meta.partition_point(|&(b, _)| b < start_blk);
+        if idx + nblks > meta.len() {
+            return None;
+        }
+        for i in 0..nblks {
+            if meta[idx + i].0 != start_blk + (i as u64) {
+                return None;
             }
         }
+        tracker.mark_range(idx, idx + nblks);
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(nblks + 1);
+        slices.push(hdr_bytes);
+        for item in &meta[idx..idx + nblks] {
+            slices.push(&item.1);
+        }
+        Some(write_all_slices(stream, &slices))
     }
 
     /// Zero-copy fast path when `[start..start+len]` lies entirely inside one
-    /// file extent (not overlapping any metadata block) and spans one or two
-    /// adjacent 4 MiB cache windows.
+    /// file extent (not overlapping any metadata block).
     fn try_direct_slice(
         &self,
+        backing: &LazyImageBacking,
         start: u64,
         len: u64,
         worker: &mut WorkerIo,
@@ -392,16 +164,12 @@ impl SharedState {
         let end = start.checked_add(len)?;
         let start_blk = start / (BLK_SIZE as u64);
         let end_blk = end.div_ceil(BLK_SIZE as u64);
-        if self
-            .backing
-            .meta_blocks
-            .range(start_blk..end_blk)
-            .next()
-            .is_some()
-        {
+        let meta = &backing.meta_blocks;
+        let m_idx = meta.partition_point(|&(b, _)| b < start_blk);
+        if meta.get(m_idx).is_some_and(|&(b, _)| b < end_blk) {
             return None;
         }
-        let extents = &self.backing.extents;
+        let extents = &backing.extents;
         let idx = extents.partition_point(|e| e.start_block + e.num_blocks <= start_blk);
         let ext = extents.get(idx)?;
         let ext_start = ext.start_block * (BLK_SIZE as u64);
@@ -414,6 +182,27 @@ impl SharedState {
         }
         let file_off = ext.file_offset + (start - ext_start);
         let LazyFileSource::StoreRoot(root) = &ext.source;
+        if ext.file_size <= SMALL_FILE_MAX {
+            self.reader.schedule_small_prefetch(backing, idx + 1);
+            if let Err(e) = self
+                .reader
+                .ensure_small_range(backing, idx, idx + 1, worker)
+            {
+                return Some(Err(e));
+            }
+            return match self.reader.get_small(*root, worker) {
+                Ok(bytes) => {
+                    let s = file_off as usize;
+                    let e = s + len as usize;
+                    if e <= bytes.len() {
+                        Some(Ok(DirectSlice::Small(bytes, s, e)))
+                    } else {
+                        None
+                    }
+                }
+                Err(e) => Some(Err(e)),
+            };
+        }
         let w0 = file_off / WINDOW_BYTES;
         let w1 = (file_off + len - 1) / WINDOW_BYTES;
         let win_off = (file_off % WINDOW_BYTES) as usize;
@@ -450,7 +239,14 @@ impl SharedState {
     }
 
     /// Fills `dst` with exact virtual disk bytes starting at byte offset `start`.
-    fn fill_range(&self, start: u64, dst: &mut [u8], worker: &mut WorkerIo) -> io::Result<()> {
+    fn fill_range(
+        &self,
+        backing: &LazyImageBacking,
+        tracker: &LazyBlockTracker,
+        start: u64,
+        dst: &mut [u8],
+        worker: &mut WorkerIo,
+    ) -> io::Result<()> {
         dst.fill(0);
         let len = dst.len() as u64;
         if len == 0 {
@@ -460,8 +256,16 @@ impl SharedState {
         let start_blk = start / (BLK_SIZE as u64);
         let end_blk = end.div_ceil(BLK_SIZE as u64);
 
-        // 1. Copy any overlapping synthesized/template metadata blocks.
-        for (&blk, data) in self.backing.meta_blocks.range(start_blk..end_blk) {
+        // 1. Copy any overlapping synthesized/template metadata blocks and mark
+        //    every touched block in `tracker` before replying.
+        let meta = &backing.meta_blocks;
+        let mut m_idx = meta.partition_point(|&(b, _)| b < start_blk);
+        while m_idx < meta.len() {
+            let (blk, ref data) = meta[m_idx];
+            if blk >= end_blk {
+                break;
+            }
+            tracker.mark_idx(m_idx);
             let blk_start = blk * (BLK_SIZE as u64);
             let blk_end = blk_start + (BLK_SIZE as u64);
             let ov_start = start.max(blk_start);
@@ -472,19 +276,35 @@ impl SharedState {
                 let n = (ov_end - ov_start) as usize;
                 dst[dst_off..dst_off + n].copy_from_slice(&data[src_off..src_off + n]);
             }
+            m_idx += 1;
         }
 
-        // 2. Copy any overlapping file data extents via binary search.
-        let extents = &self.backing.extents;
+        // 2. Batch-fetch any overlapping small files in ONE SQLite call, then
+        //    copy all overlapping file data extents and schedule lookahead.
+        let extents = &backing.extents;
         if extents.is_empty() {
             return Ok(());
         }
-        let mut idx = extents.partition_point(|e| e.start_block + e.num_blocks <= start_blk);
-        while idx < extents.len() {
-            let ext: &LazyExtent = &extents[idx];
+        let first_idx = extents.partition_point(|e| e.start_block + e.num_blocks <= start_blk);
+        let mut end_idx = first_idx;
+        let mut has_small = false;
+        while end_idx < extents.len() {
+            let ext = &extents[end_idx];
             if ext.start_block >= end_blk {
                 break;
             }
+            if ext.file_size <= SMALL_FILE_MAX {
+                has_small = true;
+            }
+            end_idx += 1;
+        }
+        if has_small {
+            self.reader.schedule_small_prefetch(backing, end_idx);
+            self.reader
+                .ensure_small_range(backing, first_idx, end_idx, worker)?;
+        }
+
+        for ext in &extents[first_idx..end_idx] {
             let ext_disk_start = ext.start_block * (BLK_SIZE as u64);
             let valid_bytes = ext
                 .file_size
@@ -506,7 +326,6 @@ impl SharedState {
                     worker,
                 )?;
             }
-            idx += 1;
         }
         Ok(())
     }
@@ -521,9 +340,11 @@ pub(crate) struct LazyHttpServer {
 }
 
 impl LazyHttpServer {
-    /// Starts the loopback HTTP/1.1 server on an ephemeral `127.0.0.1` port.
-    pub(crate) fn start(
-        backing: Arc<LazyImageBacking>,
+    /// Starts the server with known `total_bytes` before `synthesize_root`
+    /// finishes so `HEAD /image.raw` and `diskimagesiod` launch overlap with
+    /// B-tree synthesis. Call [`Self::publish_backing`] or [`Self::fail_pending`].
+    pub(crate) fn start_pending(
+        total_bytes: u64,
         workspace: Arc<BoundWorkspace>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -532,7 +353,9 @@ impl LazyHttpServer {
             .local_addr()
             .map_err(|e| format!("lazy apfs http addr: {e}"))?;
         let state = Arc::new(SharedState {
-            backing,
+            total_bytes,
+            ready_fast: OnceLock::new(),
+            gate: (Mutex::new(BackingGate::Pending), Condvar::new()),
             reader: LazyStoreReader::new(workspace),
             stop: AtomicBool::new(false),
             sockets: Mutex::new(Vec::new()),
@@ -559,7 +382,6 @@ impl LazyHttpServer {
                 }
             }
         }
-        state.seed_initial_prefetch();
         let st = state.clone();
         let handle = match std::thread::Builder::new()
             .name("layerfs-apfs-http-acc".into())
@@ -582,6 +404,40 @@ impl LazyHttpServer {
         })
     }
 
+    /// Publishes the completed `LazyImageBacking`, unblocking any waiting `GET`
+    /// requests and returning the bound [`LazyBlockTracker`].
+    pub(crate) fn publish_backing(&self, backing: Arc<LazyImageBacking>) -> Arc<LazyBlockTracker> {
+        let tracker = Arc::new(LazyBlockTracker::new(backing.meta_blocks.len()));
+        self.state.seed_initial_prefetch(&backing);
+        let _ = self.state.ready_fast.set((backing, tracker.clone()));
+        if let Ok(mut g) = self.state.gate.0.lock() {
+            *g = BackingGate::Ready;
+            self.state.gate.1.notify_all();
+        }
+        tracker
+    }
+
+    /// Signals synthesis failure/fallback so any waiting `GET` fails promptly.
+    pub(crate) fn fail_pending(&self) {
+        if let Ok(mut g) = self.state.gate.0.lock() {
+            if matches!(*g, BackingGate::Pending) {
+                *g = BackingGate::Failed;
+            }
+            self.state.gate.1.notify_all();
+        }
+    }
+
+    /// Starts the server with an already-built `backing` and returns both the
+    /// server and its bound [`LazyBlockTracker`].
+    pub(crate) fn start(
+        backing: Arc<LazyImageBacking>,
+        workspace: Arc<BoundWorkspace>,
+    ) -> Result<(Self, Arc<LazyBlockTracker>), String> {
+        let srv = Self::start_pending(backing.total_bytes, workspace)?;
+        let tracker = srv.publish_backing(backing);
+        Ok((srv, tracker))
+    }
+
     /// URL passed to `DiskImages2` (`http://127.0.0.1:<port>/image.raw`).
     pub(crate) fn url(&self) -> String {
         format!("http://{}/image.raw", self.addr)
@@ -593,8 +449,8 @@ impl LazyHttpServer {
         if self.state.stop.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.fail_pending();
         self.state.reader.stop_prefetch();
-        // Wake blocking `accept()`.
         let _ = TcpStream::connect(self.addr);
         if let Ok(mut guard) = self.accept_thread.lock() {
             if let Some(h) = guard.take() {
@@ -690,7 +546,7 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
     let mut tmp = [0u8; 4096];
     let mut out_buf = Vec::new();
     let mut worker = WorkerIo::new();
-    let total = state.backing.total_bytes;
+    let total = state.total_bytes;
 
     loop {
         let header_end = loop {
@@ -722,62 +578,104 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                 let hlen = 192 - cur.len();
                 stream.write_all(&hdr[..hlen])
             }
-            2 => match range_res {
-                Some(Ok((start, end_incl))) => {
-                    let len = end_incl - start + 1;
-                    let mut hdr = [0u8; 256];
-                    let mut cur = &mut hdr[..];
-                    let _ = write!(
-                        cur,
-                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
+            2 => {
+                let Some((backing, tracker)) = state.wait_ready() else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
-                    let hlen = 256 - cur.len();
-                    let hdr_bytes = &hdr[..hlen];
-                    if let Some(direct) = state.try_direct_slice(start, len, &mut worker) {
-                        match direct {
-                            Ok(DirectSlice::One(win, s, e)) => {
-                                write_all_triple(&mut stream, hdr_bytes, &win[s..e], &[])
-                            }
-                            Ok(DirectSlice::Two(w0, s0, w1, e1)) => {
-                                write_all_triple(&mut stream, hdr_bytes, &w0[s0..], &w1[..e1])
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else if len <= STREAM_CHUNK as u64 {
-                        let hdr_len = hdr_bytes.len();
-                        let total_len = hdr_len + len as usize;
-                        out_buf.resize(total_len, 0);
-                        out_buf[..hdr_len].copy_from_slice(hdr_bytes);
-                        match state.fill_range(
+                    return;
+                };
+                match range_res {
+                    Some(Ok((start, end_incl))) => {
+                        let len = end_incl - start + 1;
+                        let mut hdr = [0u8; 256];
+                        let mut cur = &mut hdr[..];
+                        let _ = write!(
+                            cur,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nContent-Length: {len}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
+                        );
+                        let hlen = 256 - cur.len();
+                        let hdr_bytes = &hdr[..hlen];
+                        if let Some(meta_res) = state.try_write_direct_meta(
+                            &mut stream,
+                            hdr_bytes,
+                            backing,
+                            tracker,
                             start,
-                            &mut out_buf[hdr_len..total_len],
-                            &mut worker,
+                            len,
                         ) {
-                            Ok(()) => stream.write_all(&out_buf[..total_len]),
-                            Err(e) => Err(e),
+                            meta_res
+                        } else if let Some(direct) =
+                            state.try_direct_slice(backing, start, len, &mut worker)
+                        {
+                            match direct {
+                                Ok(DirectSlice::Small(bytes, s, e)) => {
+                                    write_all_slices(&mut stream, &[hdr_bytes, &bytes[s..e]])
+                                }
+                                Ok(DirectSlice::One(win, s, e)) => {
+                                    write_all_slices(&mut stream, &[hdr_bytes, &win[s..e]])
+                                }
+                                Ok(DirectSlice::Two(w0, s0, w1, e1)) => {
+                                    write_all_slices(&mut stream, &[hdr_bytes, &w0[s0..], &w1[..e1]])
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if len <= STREAM_CHUNK as u64 {
+                            let hdr_len = hdr_bytes.len();
+                            let total_len = hdr_len + len as usize;
+                            out_buf.resize(total_len, 0);
+                            out_buf[..hdr_len].copy_from_slice(hdr_bytes);
+                            match state.fill_range(
+                                backing,
+                                tracker,
+                                start,
+                                &mut out_buf[hdr_len..total_len],
+                                &mut worker,
+                            ) {
+                                Ok(()) => stream.write_all(&out_buf[..total_len]),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            if stream.write_all(hdr_bytes).is_err() {
+                                return;
+                            }
+                            stream_range(
+                                &mut stream,
+                                &state,
+                                backing,
+                                tracker,
+                                start,
+                                len,
+                                &mut out_buf,
+                                &mut worker,
+                            )
                         }
-                    } else {
-                        if stream.write_all(hdr_bytes).is_err() {
+                    }
+                    Some(Err(())) => write!(
+                        stream,
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                    ),
+                    None => {
+                        let hdr_res = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
+                        );
+                        if hdr_res.is_err() {
                             return;
                         }
-                        stream_range(&mut stream, &state, start, len, &mut out_buf, &mut worker)
+                        stream_range(
+                            &mut stream,
+                            &state,
+                            backing,
+                            tracker,
+                            0,
+                            total,
+                            &mut out_buf,
+                            &mut worker,
+                        )
                     }
                 }
-                Some(Err(())) => write!(
-                    stream,
-                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
-                ),
-                None => {
-                    let hdr_res = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nConnection: {conn_hdr}\r\n\r\n"
-                    );
-                    if hdr_res.is_err() {
-                        return;
-                    }
-                    stream_range(&mut stream, &state, 0, total, &mut out_buf, &mut worker)
-                }
-            },
+            }
             _ => write!(
                 stream,
                 "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -821,25 +719,25 @@ fn parse_request_headers(raw: &[u8], total: u64) -> ParsedHeaders {
     (method_code, range_res, close_conn)
 }
 
-fn write_all_triple(
-    stream: &mut TcpStream,
-    mut a: &[u8],
-    mut b: &[u8],
-    mut c: &[u8],
-) -> io::Result<()> {
-    while !a.is_empty() || !b.is_empty() || !c.is_empty() {
-        let n = match (!a.is_empty(), !b.is_empty(), !c.is_empty()) {
-            (true, true, true) => {
-                stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b), IoSlice::new(c)])?
+fn write_all_slices(stream: &mut TcpStream, parts: &[&[u8]]) -> io::Result<()> {
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < parts.len() {
+        while idx < parts.len() && off >= parts[idx].len() {
+            idx += 1;
+            off = 0;
+        }
+        if idx >= parts.len() {
+            break;
+        }
+        let mut iov: Vec<IoSlice<'_>> = Vec::with_capacity(parts.len() - idx);
+        iov.push(IoSlice::new(&parts[idx][off..]));
+        for p in &parts[idx + 1..] {
+            if !p.is_empty() {
+                iov.push(IoSlice::new(p));
             }
-            (true, true, false) => stream.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])?,
-            (true, false, true) => stream.write_vectored(&[IoSlice::new(a), IoSlice::new(c)])?,
-            (false, true, true) => stream.write_vectored(&[IoSlice::new(b), IoSlice::new(c)])?,
-            (true, false, false) => stream.write(a)?,
-            (false, true, false) => stream.write(b)?,
-            (false, false, true) => stream.write(c)?,
-            (false, false, false) => break,
-        };
+        }
+        let n = stream.write_vectored(&iov)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -847,21 +745,27 @@ fn write_all_triple(
             ));
         }
         let mut rem = n;
-        let take_a = rem.min(a.len());
-        a = &a[take_a..];
-        rem -= take_a;
-        let take_b = rem.min(b.len());
-        b = &b[take_b..];
-        rem -= take_b;
-        let take_c = rem.min(c.len());
-        c = &c[take_c..];
+        while rem > 0 && idx < parts.len() {
+            let avail = parts[idx].len() - off;
+            if rem < avail {
+                off += rem;
+                rem = 0;
+            } else {
+                rem -= avail;
+                idx += 1;
+                off = 0;
+            }
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_range(
     stream: &mut TcpStream,
     state: &SharedState,
+    backing: &LazyImageBacking,
+    tracker: &LazyBlockTracker,
     mut pos: u64,
     mut rem: u64,
     buf: &mut Vec<u8>,
@@ -872,7 +776,7 @@ fn stream_range(
         if buf.len() != chunk {
             buf.resize(chunk, 0);
         }
-        state.fill_range(pos, buf, worker)?;
+        state.fill_range(backing, tracker, pos, buf, worker)?;
         stream.write_all(buf)?;
         pos += chunk as u64;
         rem -= chunk as u64;

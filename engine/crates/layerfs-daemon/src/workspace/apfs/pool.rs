@@ -8,6 +8,7 @@
 //! is never forced off and stays for launcher teardown.
 
 use super::{
+    ejector::EjectJob,
     image::{run_checked_pub, ApfsCache},
     manifest::Manifest,
 };
@@ -240,8 +241,12 @@ impl ApfsPool {
             out
         };
         for old in evicted {
-            let _ = cache.eject_device(&old.dev_node, false);
-            cache.unlink_async(old.image_path);
+            cache.eject_async(EjectJob {
+                dev_node: old.dev_node,
+                force: false,
+                image_path: old.image_path,
+                lazy_server: None,
+            });
         }
     }
 
@@ -435,13 +440,12 @@ impl ApfsPool {
             self.spawn_precreate(lease.container_id);
         }
         if let Some((whole, img)) = to_eject {
-            let cache_bg = cache.clone();
-            let _ = std::thread::Builder::new()
-                .name("layerfs-apfs-retire".into())
-                .spawn(move || {
-                    let _ = cache_bg.eject_device(&whole, false);
-                    cache_bg.unlink_async(img);
-                });
+            cache.eject_async(EjectJob {
+                dev_node: whole,
+                force: false,
+                image_path: img,
+                lazy_server: None,
+            });
         }
     }
 

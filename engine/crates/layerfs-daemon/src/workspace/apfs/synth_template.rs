@@ -2,6 +2,7 @@
 //! image backing types shared by `synth.rs` and `lazy_http.rs`.
 use super::{
     manifest::Manifest,
+    oracle::LazyDirOracleSpec,
     synth_btree::{seal_block, BLK_SIZE},
 };
 use crate::store::{AuxStoreReader, BoundWorkspace, StorePorts};
@@ -298,7 +299,8 @@ pub(crate) struct LazyExtent {
 /// Complete virtual 64 GiB raw APFSX disk image backing for `LazyHttpServer`.
 pub(crate) struct LazyImageBacking {
     pub(crate) total_bytes: u64,
-    pub(crate) meta_blocks: BTreeMap<u64, [u8; BLK_SIZE]>,
+    /// Sorted ascending by physical block number `paddr`, unique.
+    pub(crate) meta_blocks: Vec<(u64, [u8; BLK_SIZE])>,
     /// Sorted by `start_block`, non-overlapping.
     pub(crate) extents: Vec<LazyExtent>,
 }
@@ -308,6 +310,7 @@ pub(crate) struct SynthesizedImage {
     pub(crate) manifest: Manifest,
     pub(crate) total_data_bytes: u64,
     pub(crate) backing: LazyImageBacking,
+    pub(crate) lazy_oracle: Option<LazyDirOracleSpec>,
 }
 
 impl SynthesizedImage {
@@ -318,10 +321,12 @@ impl SynthesizedImage {
     }
 
     fn write_meta_except_block0(&self, dst_raw: &Path) -> Result<(File, [u8; BLK_SIZE]), String> {
-        let blk0 = *self
+        let blk0 = self
             .backing
             .meta_blocks
-            .get(&0)
+            .first()
+            .filter(|&&(blk, _)| blk == 0)
+            .map(|(_, data)| *data)
             .ok_or_else(|| "synthesized image missing NXSB block 0".to_owned())?;
         let file = OpenOptions::new()
             .read(true)
@@ -342,7 +347,7 @@ impl SynthesizedImage {
             Ok(())
         };
         let mut prev_blk = 0u64;
-        for (&blk, data) in &self.backing.meta_blocks {
+        for &(blk, ref data) in &self.backing.meta_blocks {
             if blk == 0 {
                 continue;
             }

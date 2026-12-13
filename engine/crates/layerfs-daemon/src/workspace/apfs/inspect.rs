@@ -3,8 +3,9 @@
 //! staging file payloads into `overlay.sqlite`.
 use super::{
     manifest::{EntryKind, Manifest},
+    oracle::LazyScanOracle,
     plan::join_os_path,
-    scan::{matches_manifest, scan_diff, scan_live, ScanDiffOutcome},
+    scan::{matches_manifest, scan_diff_with_oracle, scan_live_with_oracle, ScanDiffOutcome},
 };
 use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
 use std::{
@@ -43,7 +44,16 @@ pub struct ApfsDiffSummary {
 
 /// Computes all path-level changes between `manifest` and the live APFSX tree.
 pub fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiffSummary, String> {
-    match scan_diff(work_dir, manifest)? {
+    diff_live_with_oracle(work_dir, manifest, None)
+}
+
+/// [`diff_live`], using `oracle` on lazy HTTP mounts to skip untouched subtrees.
+pub(crate) fn diff_live_with_oracle(
+    work_dir: &Path,
+    manifest: &Manifest,
+    oracle: Option<&LazyScanOracle>,
+) -> Result<ApfsDiffSummary, String> {
+    match scan_diff_with_oracle(work_dir, manifest, oracle)? {
         ScanDiffOutcome::Clean => return Ok(ApfsDiffSummary::empty()),
         ScanDiffOutcome::Delta {
             root_mode,
@@ -97,7 +107,7 @@ pub fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiffSummary
         ScanDiffOutcome::HasRemovals => {}
     }
 
-    let live = scan_live(work_dir)?;
+    let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
     if matches_manifest(&live, manifest) {
         return Ok(ApfsDiffSummary::empty());
     }
@@ -185,9 +195,10 @@ pub(crate) fn build_dirty_report(
     token: WorkspaceToken,
     work_dir: &Path,
     manifest: &Manifest,
+    oracle: Option<&LazyScanOracle>,
     overlay: OverlayDirtyContext<'_>,
 ) -> Result<Option<DirtyReport>, String> {
-    let diff = diff_live(work_dir, manifest)?;
+    let diff = diff_live_with_oracle(work_dir, manifest, oracle)?;
     let total_inodes = overlay.dirty_inodes.saturating_add(diff.dirty_inodes);
     let total_entries = overlay.dirty_entries.saturating_add(diff.dirty_entries);
     if diff.paths.is_empty()

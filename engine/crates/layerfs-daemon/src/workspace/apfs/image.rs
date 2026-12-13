@@ -1,9 +1,11 @@
 //! Case-Sensitive APFS (`APFSX`, DiskImages2) base image cache and in-process
 //! attach / `union -> update` mount / unmount / eject lifecycle for macOS.
 use super::{
+    ejector::{DiskEjector, EjectJob},
     manifest::Manifest,
     pool::{ApfsPool, FileReaper},
     prime::Primer,
+    synth_blank::write_blank_apfsx_template,
     synth_template::ApfsTemplate,
 };
 use layerfs_content::ObjectId;
@@ -56,6 +58,7 @@ pub(crate) struct ApfsCache {
     work_root: PathBuf,
     helper_wait: Duration,
     reaper: Arc<FileReaper>,
+    ejector: Arc<DiskEjector>,
     template_16g_parsed: CachedTemplate,
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
@@ -85,6 +88,7 @@ impl ApfsCache {
             work_root,
             helper_wait,
             reaper: Arc::new(FileReaper::new()),
+            ejector: Arc::new(DiskEjector::new(helper_wait)),
             template_16g_parsed: Arc::new(Mutex::new(None)),
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
@@ -105,6 +109,17 @@ impl ApfsCache {
     /// off the unmount reply path; joined cleanly on `ApfsCache::drop`.
     pub(crate) fn unlink_async(&self, path: PathBuf) {
         self.reaper.unlink(path);
+    }
+
+    /// Queues an already-unmounted backing device for confirmed asynchronous
+    /// `detach_disk`, `LazyHttpServer::stop()`, and backing-file deletion.
+    pub(crate) fn eject_async(&self, job: EjectJob) {
+        self.ejector.enqueue(job);
+    }
+
+    /// Waits for all queued asynchronous ejects to finish cleanly.
+    pub(crate) fn drain_ejects(&self) {
+        self.ejector.drain();
     }
 
     /// True when the macOS APFSX toolchain is present and not disabled via
@@ -234,14 +249,17 @@ impl ApfsCache {
         }
     }
 
-    /// Claims the pre-staged 16 KiB pool image from `<sandbox>/apfs-pre/` if present.
+    /// Claims the unified pre-staged 16 KiB image from `<sandbox>/apfs-pre/`
+    /// for either an `Empty` pool container or a `Tiny16k` Workspace mount.
     pub(crate) fn take_prestaged_16k(&self, dst_pool_img: &Path) -> Option<(String, String)> {
         self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_pool_img)
     }
 
-    /// Claims the pre-staged 16 KiB `ws-*` image for `Tiny16k` mounts if present.
+    /// Claims the unified pre-staged 16 KiB image for `Tiny16k` mounts
+    /// (falling back to any legacy `pre-tiny16k.meta` if present).
     pub(crate) fn take_prestaged_tiny16k(&self, dst_ws_img: &Path) -> Option<(String, String)> {
-        self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img)
+        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_ws_img)
+            .or_else(|| self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img))
     }
 
     /// Claims the cached root image the Sandbox pre-staged (`root.raw`,
@@ -322,34 +340,18 @@ impl ApfsCache {
         if template.is_file() {
             return Ok(template);
         }
-        // The unformatted image is attached while `newfs_apfs` runs, so it
-        // lives in this daemon's own work directory, not beside the template:
-        // a daemon that ends in the middle leaves an attached device only
-        // where its Sandbox's cleanup (or the next daemon's `reclaim_work`)
-        // ejects it. The formatted template is renamed into the cache.
-        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
+        // Synthesize the blank 4 KiB APFSX container purely in Rust (~0.3 ms,
+        // zero DiskImages2 attach / newfs_apfs / eject) into a sibling temp
+        // file and rename atomically into `cache_root`.
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let tmp_img = self
-            .work_root
+            .cache_root
             .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_img)
-                .map_err(|e| format!("create template raw: {e}"))?;
-            file.set_len(virtual_bytes)
-                .map_err(|e| format!("size template raw: {e}"))?;
-            drop(file);
-            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
-                .map_err(|e| format!("di2 attach template raw: {e}"))?;
-            let fmt_res = run_checked(NEWFS_APFS, &["-e", "-v", "LayerFS", &dev], self.helper_wait);
-            let ej_res = self.eject_device(&dev, false);
-            fmt_res?;
-            ej_res?;
+            write_blank_apfsx_template(&tmp_img, 4096, virtual_bytes)?;
             fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
             Ok(())
         })();
@@ -407,31 +409,15 @@ impl ApfsCache {
         if template.is_file() {
             return Ok(template);
         }
-        fs::create_dir_all(&self.work_root).map_err(|e| format!("apfs work dir: {e}"))?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_img = self.work_root.join(format!("template-16k-{pid}-{seq}.raw"));
+        let tmp_img = self
+            .cache_root
+            .join(format!("template-16k-{pid}-{seq}.tmp.raw"));
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_img)
-                .map_err(|e| format!("create 16k template raw: {e}"))?;
-            file.set_len(LOCAL_VIRTUAL_BYTES)
-                .map_err(|e| format!("size 16k template raw: {e}"))?;
-            drop(file);
-            let (dev, _) = layerfs_os::process::di2_attach(path_str(&tmp_img)?, None, false)
-                .map_err(|e| format!("di2 attach 16k template raw: {e}"))?;
-            let fmt_res = run_checked(
-                NEWFS_APFS,
-                &["-e", "-b", "16384", "-v", "LayerFS", &dev],
-                self.helper_wait,
-            );
-            let ej_res = self.eject_device(&dev, false);
-            fmt_res?;
-            ej_res?;
+            write_blank_apfsx_template(&tmp_img, 16_384, LOCAL_VIRTUAL_BYTES)?;
             fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
             Ok(())
         })();
@@ -462,6 +448,7 @@ impl ApfsCache {
     /// Attaches an already-prepared local `.raw` or `.asif` image in-process via
     /// `DiskImages2`. Cleans up `ws_img` on attach failure.
     pub(crate) fn attach_existing(&self, ws_img: &Path) -> Result<(String, String), String> {
+        self.drain_ejects();
         match layerfs_os::process::di2_attach(path_str(ws_img)?, None, true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
@@ -487,6 +474,7 @@ impl ApfsCache {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir apfs work: {e}"))?;
         }
         let _ = fs::remove_file(ws_shadow);
+        self.drain_ejects();
         match layerfs_os::process::di2_attach(url, Some(ws_shadow), true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
@@ -770,6 +758,17 @@ fn touch_lru(path: &Path) {
 fn path_str(path: &Path) -> Result<&str, String> {
     path.to_str()
         .ok_or_else(|| format!("non-utf8 path {}", path.display()))
+}
+
+/// Content-addressed APFSX cache key derived solely from `(inode_table, root_serial)`
+/// so identical committed trees share cached APFSX images and parked volumes even
+/// across distinct Stores with independent `InodeScope`s.
+pub(crate) fn content_cache_key(base: &layerfs_vfs::BaseView) -> ObjectId {
+    let mut stream = ObjectId::stream();
+    stream.update(b"layerfs-apfs-content-v1\0");
+    stream.update(&base.root().inode_table().to_bytes());
+    stream.update(&base.root().root_inode().serial().to_le_bytes());
+    stream.finish()
 }
 
 fn hex_id(id: ObjectId) -> String {

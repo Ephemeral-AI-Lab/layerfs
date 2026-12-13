@@ -1,13 +1,16 @@
 //! Live state and control hooks for a mounted macOS APFSX sparse-raw Workspace.
 use super::{
     commit::produce_direct_root,
+    ejector::EjectJob,
     image::{ApfsCache, DetachOutcome},
     inspect::{
-        build_dirty_report, diff_live, has_conflict_markers, ApfsDiffSummary, OverlayDirtyContext,
+        build_dirty_report, diff_live_with_oracle, has_conflict_markers, ApfsDiffSummary,
+        OverlayDirtyContext,
     },
     lazy_http::LazyHttpServer,
     manifest::{EntryKind, Manifest},
     materialize::reset_to_installed,
+    oracle::LazyScanOracle,
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
     pool::{ParkedVolume, PooledLease},
 };
@@ -60,7 +63,8 @@ pub(crate) struct ApfsExport {
     mount_point: PathBuf,
     image_path: PathBuf,
     cache: Arc<ApfsCache>,
-    lazy_server: Option<LazyHttpServer>,
+    lazy_server: Option<Arc<LazyHttpServer>>,
+    lazy_oracle: Option<Arc<LazyScanOracle>>,
     pooled: Option<PooledLease>,
     allow_park: bool,
     pristine_empty_pool: bool,
@@ -76,7 +80,8 @@ impl ApfsExport {
         mount_point: PathBuf,
         image_path: PathBuf,
         cache: Arc<ApfsCache>,
-        lazy_server: Option<LazyHttpServer>,
+        lazy_server: Option<Arc<LazyHttpServer>>,
+        lazy_oracle: Option<Arc<LazyScanOracle>>,
         pooled: Option<PooledLease>,
         allow_park: bool,
         pristine_empty_pool: bool,
@@ -92,6 +97,7 @@ impl ApfsExport {
             image_path,
             cache,
             lazy_server,
+            lazy_oracle,
             pooled,
             allow_park,
             pristine_empty_pool,
@@ -143,7 +149,12 @@ impl ApfsExport {
             return Ok(DirectPlan::Unchanged);
         }
         let man = state.ensure_manifest();
-        plan_direct_commit_fast(&self.mount_point, man, workspace)
+        plan_direct_commit_fast(
+            &self.mount_point,
+            man,
+            self.lazy_oracle.as_deref(),
+            workspace,
+        )
     }
 
     /// Runs a prepared direct-from-APFSX Commit without staging payloads into
@@ -201,6 +212,9 @@ impl ApfsExport {
                                 if let Some(delta) = manifest_delta {
                                     state.pending_deltas.push(delta);
                                 } else if let Some(full) = next_full {
+                                    if let Some(ref oracle) = self.lazy_oracle {
+                                        oracle.disable();
+                                    }
                                     state.pending_deltas.clear();
                                     state.manifest = Arc::new(full);
                                 }
@@ -214,6 +228,9 @@ impl ApfsExport {
                             } else if let Some(delta) = manifest_delta {
                                 state.pending_deltas.push(delta);
                             } else if let Some(full) = next_full {
+                                if let Some(ref oracle) = self.lazy_oracle {
+                                    oracle.disable();
+                                }
                                 state.pending_deltas.clear();
                                 state.manifest = Arc::new(full);
                             }
@@ -242,7 +259,7 @@ impl ApfsExport {
             return Ok(ApfsDiffSummary::empty());
         }
         let man = state.ensure_manifest();
-        diff_live(&self.mount_point, man)
+        diff_live_with_oracle(&self.mount_point, man, self.lazy_oracle.as_deref())
     }
 
     /// Builds a `DirtyReport` directly from APFSX state without overlay staging.
@@ -266,7 +283,13 @@ impl ApfsExport {
             return Ok(None);
         }
         let man = state.ensure_manifest();
-        build_dirty_report(token, &self.mount_point, man, overlay)
+        build_dirty_report(
+            token,
+            &self.mount_point,
+            man,
+            self.lazy_oracle.as_deref(),
+            overlay,
+        )
     }
 
     pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
@@ -292,6 +315,9 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         let manifest = Arc::new(reset_to_installed(&base, op.ports(), &self.mount_point)?);
+        if let Some(ref oracle) = self.lazy_oracle {
+            oracle.disable();
+        }
         state.pending_deltas.clear();
         state.manifest = manifest;
         state.base_root = installed;
@@ -348,14 +374,23 @@ impl ApfsExport {
         }
     }
 
-    pub(crate) fn detach(&self, force: bool, keep_attached: bool) -> DetachOutcome {
-        let out = if self.pooled.is_some() || (!force && keep_attached) {
+    pub(crate) fn is_pooled(&self) -> bool {
+        self.pooled.is_some()
+    }
+
+    pub(crate) fn detach(
+        &self,
+        force: bool,
+        keep_attached: bool,
+        async_eject: bool,
+    ) -> DetachOutcome {
+        let out = if self.pooled.is_some() || (!force && keep_attached) || async_eject {
             self.cache.unmount_only(&self.mount_point, force)
         } else {
             self.cache
                 .detach_image(&self.mount_point, &self.dev_node, force)
         };
-        if matches!(out, DetachOutcome::Detached) {
+        if matches!(out, DetachOutcome::Detached) && !async_eject {
             if let Some(ref srv) = self.lazy_server {
                 srv.stop();
             }
@@ -365,7 +400,12 @@ impl ApfsExport {
 
     /// Disposes, parks, releases, or promotes the detached image and removes
     /// the mount dir unless it was an explicit adopted `--path` target.
-    pub(crate) fn finish_after_detach(&self, plan: Option<DetachPlan>, adopted: bool) {
+    pub(crate) fn finish_after_detach(
+        &self,
+        plan: Option<DetachPlan>,
+        adopted: bool,
+        async_eject_force: Option<bool>,
+    ) {
         if !adopted {
             let _ = fs::remove_dir(&self.mount_point);
         }
@@ -374,6 +414,15 @@ impl ApfsExport {
             self.cache
                 .pool()
                 .release_empty(lease.clone(), clean_empty, &self.cache);
+            return;
+        }
+        if let Some(force) = async_eject_force {
+            self.cache.eject_async(EjectJob {
+                dev_node: self.dev_node.clone(),
+                force,
+                image_path: self.image_path.clone(),
+                lazy_server: self.lazy_server.clone(),
+            });
             return;
         }
         let Some(plan) = plan else {

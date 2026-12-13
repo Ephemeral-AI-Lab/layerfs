@@ -278,6 +278,7 @@ impl Service {
         #[cfg(target_os = "macos")]
         if let Some(apfs) = self.export.as_ref().and_then(|e| e.config().apfs.clone()) {
             apfs.wait_priming();
+            apfs.drain_ejects();
         }
         let workspaces: Vec<Arc<BoundWorkspace>> = match self.entries.lock() {
             Ok(mut entries) => std::mem::take(&mut *entries)

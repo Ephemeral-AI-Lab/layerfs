@@ -4,7 +4,10 @@
 //! eliminating contention on a Workspace's single `ReadSession` mutex during
 //! parallel read-only work (such as APFSX root synthesis and lazy HTTP backing).
 
-use std::{cell::RefCell, sync::Mutex};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+};
 
 use crate::store::PortError;
 use crate::workspace::bind::reader::StoreReader;
@@ -46,6 +49,19 @@ impl AuxStoreReader {
                 .read_with(cache, ids, budget)
                 .map_err(|err| PortError::Storage(err).object_demand())
         })
+    }
+    /// Reads logical file lengths of `ids` directly through this reader's
+    /// independent read-only Store connection.
+    pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
+        let reader = self
+            .reader
+            .lock()
+            .map_err(|_| Arc::new(PortError::Poisoned))?;
+        reader
+            .storage
+            .reader()
+            .and_then(|r| r.file_lengths(ids))
+            .map_err(|err| Arc::new(PortError::Storage(err)))
     }
 }
 

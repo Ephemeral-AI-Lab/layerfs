@@ -3,7 +3,10 @@
 //! minimal `DirectoryUpdate` + `InodeTask` plan.
 use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
-    scan::{matches_manifest, scan_diff, scan_live, LiveScan, ScanDiffOutcome},
+    oracle::LazyScanOracle,
+    scan::{
+        matches_manifest, scan_diff_with_oracle, scan_live_with_oracle, LiveScan, ScanDiffOutcome,
+    },
 };
 use crate::store::BoundWorkspace;
 use layerfs_content::filesystem::{DirectoryUpdate, PathName};
@@ -108,7 +111,7 @@ pub fn plan_direct_commit(
     manifest: &Manifest,
     workspace: &BoundWorkspace,
 ) -> Result<DirectPlan, String> {
-    let plan = plan_direct_commit_fast(work_dir, manifest, workspace)?;
+    let plan = plan_direct_commit_fast(work_dir, manifest, None, workspace)?;
     match plan {
         DirectPlan::Unchanged => Ok(DirectPlan::Unchanged),
         DirectPlan::Changed(mut cp) => {
@@ -128,9 +131,10 @@ pub fn plan_direct_commit(
 pub(crate) fn plan_direct_commit_fast(
     work_dir: &Path,
     manifest: &Manifest,
+    oracle: Option<&LazyScanOracle>,
     workspace: &BoundWorkspace,
 ) -> Result<DirectPlan, String> {
-    match scan_diff(work_dir, manifest)? {
+    match scan_diff_with_oracle(work_dir, manifest, oracle)? {
         ScanDiffOutcome::Clean => Ok(DirectPlan::Unchanged),
         ScanDiffOutcome::Delta {
             root_mode,
@@ -148,14 +152,14 @@ pub(crate) fn plan_direct_commit_fast(
             )? {
                 return Ok(plan);
             }
-            let live = scan_live(work_dir)?;
+            let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
             if matches_manifest(&live, manifest) {
                 return Ok(DirectPlan::Unchanged);
             }
             build_plan(live, manifest, workspace)
         }
         ScanDiffOutcome::HasRemovals => {
-            let live = scan_live(work_dir)?;
+            let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
             if matches_manifest(&live, manifest) {
                 return Ok(DirectPlan::Unchanged);
             }

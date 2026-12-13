@@ -2,9 +2,9 @@
 //! machine has no `template-16k.raw`; that the first empty-root mount of its
 //! daemon's production serving still attaches APFSX, building the template on
 //! that mount path, so an application database there can use WAL; and that
-//! once the machine has it, the next Sandbox pre-stages `pool-1.raw` /
-//! `ws-0.raw` up front so its first empty-root mount claims the pre-staged
-//! slice.
+//! once the machine has it, the next Sandbox pre-stages one unified
+//! `pool-1.raw` (`pre-16k.meta`) up front so its first Empty or Tiny16k mount
+//! claims the pre-staged slice.
 #![cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/installed_store.rs"]
@@ -167,8 +167,8 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
         "an application database on the first empty-root mount must get WAL"
     );
 
-    // 4. The next Sandbox on the machine pre-stages `pre-16k.meta` &
-    //    `pre-tiny16k.meta` from it.
+    // 4. The next Sandbox on the machine pre-stages one unified `pre-16k.meta`
+    //    (shared by Empty pool and Tiny16k, avoiding duplicate attaches).
     let mut apfs_env = SandboxCleanup {
         sandbox: Some(provider.launch(make_req("sb-apfs", vec![])).unwrap()),
         dir: base.clone(),
@@ -180,8 +180,8 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
         "expected pre-16k.meta to be pre-staged"
     );
     assert!(
-        pre_dir.join("pre-tiny16k.meta").is_file(),
-        "expected pre-tiny16k.meta to be pre-staged"
+        !pre_dir.join("pre-tiny16k.meta").exists(),
+        "expected unified pre-16k.meta without redundant duplicate pre-tiny16k.meta"
     );
 
     // 5. First empty-root mount inside this sandbox must adopt `pre-16k.meta`

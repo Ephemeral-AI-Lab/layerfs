@@ -1,10 +1,11 @@
 //! `Service` attach, direct commit, inspection, unmount and forced teardown
 //! for macOS APFSX sparse-raw Workspaces.
 use super::{
-    image::{ApfsCache, DetachOutcome},
+    image::{content_cache_key, ApfsCache, DetachOutcome},
     lazy_http::LazyHttpServer,
     manifest::Manifest,
     materialize::{join_rel, materialize_root},
+    oracle::LazyScanOracle,
     pool::PooledLease,
     serving::ApfsExport,
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
@@ -90,7 +91,7 @@ impl Service {
             .base()
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
         let root_serial = base.root().root_inode().serial();
-        let root_id = base.identity().0;
+        let root_id = content_cache_key(&base);
 
         enum AttachJob {
             Immediate(AttachedTarget),
@@ -103,7 +104,8 @@ impl Service {
         let mut ws_img = PathBuf::new();
         let mut warm_man_path: Option<PathBuf> = None;
         let mut prebuilt_manifest: Option<Arc<Manifest>> = None;
-        let mut lazy_server: Option<LazyHttpServer> = None;
+        let mut lazy_server: Option<Arc<LazyHttpServer>> = None;
+        let mut lazy_oracle: Option<Arc<LazyScanOracle>> = None;
         let mut is_warm = false;
         let mut is_parked = false;
         let mut is_tiny16k = false;
@@ -131,7 +133,7 @@ impl Service {
                 None => AttachJob::CloneLocal(base_img),
             }
         } else {
-            match classify_flat_root(&base, root_serial, operation.ports()) {
+            match classify_flat_root(&base, root_serial, operation.ports()).0 {
                 FlatRootKind::Empty => AttachJob::PoolEmpty,
                 FlatRootKind::Tiny16k => {
                     is_tiny16k = true;
@@ -150,81 +152,117 @@ impl Service {
                     }
                 }
                 FlatRootKind::General => {
-                    let aux_pool = open_aux_pool(workspace, 4);
-                    let synth_try = cache
-                        .load_template()
-                        .and_then(|(tpl_path, tpl)| {
-                            synthesize_root(
-                                &tpl,
-                                &base,
-                                &aux_pool,
-                                operation.ports(),
-                                LOCAL_SYNTH_MAX_BYTES,
-                            )
-                            .map(|out| (tpl_path, out))
-                        })
-                        .and_then(|pair| match pair {
-                            (_, SynthOutcome::Fallback) => {
-                                cache.load_64g_template().and_then(|(p64, t64)| {
-                                    synthesize_root(
-                                        &t64,
-                                        &base,
-                                        &aux_pool,
-                                        operation.ports(),
-                                        LOCAL_SYNTH_MAX_BYTES,
-                                    )
-                                    .map(|out| (p64, out))
-                                })
-                            }
-                            ok => Ok(ok),
-                        });
-                    match synth_try {
-                        Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
-                            if img.prefers_local_raw() {
-                                ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                img.write_local_raw(
-                                    &tpl_path,
-                                    &ws_img,
+                    let max_aux = std::thread::available_parallelism()
+                        .map(usize::from)
+                        .unwrap_or(4)
+                        .clamp(4, 8);
+                    let aux_pool = open_aux_pool(workspace, max_aux);
+                    let base_logical = workspace.base_logical();
+                    // Overlapped fast path for known lazy roots (> 160 MiB):
+                    // launch `diskimagesiod` + `HEAD /image.raw` concurrently
+                    // with `synthesize_root`, then unblock `GET blk 0` the
+                    // instant synthesis completes.
+                    let overlapped = if let Some(logical) =
+                        base_logical.filter(|&n| n > LOCAL_SYNTH_MAX_BYTES)
+                    {
+                        try_overlapped_lazy_attach(
+                            cache,
+                            workspace,
+                            &base,
+                            &aux_pool,
+                            operation.ports(),
+                            token.namespace,
+                            logical,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some((shadow_path, srv, oracle, manifest, dev, vol)) = overlapped {
+                        ws_img = shadow_path;
+                        lazy_server = Some(srv);
+                        lazy_oracle = oracle;
+                        prebuilt_manifest = Some(manifest);
+                        AttachJob::Immediate((dev, vol, None))
+                    } else {
+                        let synth_try = cache
+                            .load_template()
+                            .and_then(|(tpl_path, tpl)| {
+                                synthesize_root(
+                                    &tpl,
+                                    &base,
                                     &aux_pool,
                                     operation.ports(),
+                                    LOCAL_SYNTH_MAX_BYTES,
                                 )
-                                .map_err(|detail| {
-                                    let _ = fs::remove_file(&ws_img);
+                                .map(|out| (tpl_path, out))
+                            })
+                            .and_then(|pair| match pair {
+                                (_, SynthOutcome::Fallback) => {
+                                    cache.load_64g_template().and_then(|(p64, t64)| {
+                                        synthesize_root(
+                                            &t64,
+                                            &base,
+                                            &aux_pool,
+                                            operation.ports(),
+                                            LOCAL_SYNTH_MAX_BYTES,
+                                        )
+                                        .map(|out| (p64, out))
+                                    })
+                                }
+                                ok => Ok(ok),
+                            });
+                        match synth_try {
+                            Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
+                                if img.prefers_local_raw() {
+                                    ws_img = cache.workspace_image_path(token.namespace, "raw");
+                                    img.write_local_raw(
+                                        &tpl_path,
+                                        &ws_img,
+                                        &aux_pool,
+                                        operation.ports(),
+                                    )
+                                    .map_err(|detail| {
+                                        let _ = fs::remove_file(&ws_img);
+                                        Stop::Unattached(kernel_failure(
+                                            ControlCode::Failed,
+                                            "attach:apfs",
+                                            detail,
+                                        ))
+                                    })?;
+                                    prebuilt_manifest = Some(Arc::new(img.manifest));
+                                    AttachJob::ExistingLocal
+                                } else {
+                                    ws_img = cache.workspace_image_path(token.namespace, "shadow");
+                                    let (server, tracker) = LazyHttpServer::start(
+                                        Arc::new(img.backing),
+                                        workspace.clone(),
+                                    )
+                                    .map_err(|detail| {
+                                        Stop::Unattached(kernel_failure(
+                                            ControlCode::Failed,
+                                            "attach:apfs",
+                                            detail,
+                                        ))
+                                    })?;
+                                    let url = server.url();
+                                    lazy_server = Some(Arc::new(server));
+                                    lazy_oracle =
+                                        img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
+                                    prebuilt_manifest = Some(Arc::new(img.manifest));
+                                    AttachJob::LazyUrl(url)
+                                }
+                            }
+                            Ok((_, SynthOutcome::Fallback)) | Err(_) => {
+                                let tpl_raw = cache.ensure_template().map_err(|detail| {
                                     Stop::Unattached(kernel_failure(
                                         ControlCode::Failed,
                                         "attach:apfs",
                                         detail,
                                     ))
                                 })?;
-                                prebuilt_manifest = Some(Arc::new(img.manifest));
-                                AttachJob::ExistingLocal
-                            } else {
-                                ws_img = cache.workspace_image_path(token.namespace, "shadow");
-                                let server =
-                                    LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
-                                        .map_err(|detail| {
-                                            Stop::Unattached(kernel_failure(
-                                                ControlCode::Failed,
-                                                "attach:apfs",
-                                                detail,
-                                            ))
-                                        })?;
-                                let url = server.url();
-                                lazy_server = Some(server);
-                                prebuilt_manifest = Some(Arc::new(img.manifest));
-                                AttachJob::LazyUrl(url)
+                                ws_img = cache.workspace_image_path(token.namespace, "raw");
+                                AttachJob::CloneLocal(tpl_raw)
                             }
-                        }
-                        Ok((_, SynthOutcome::Fallback)) | Err(_) => {
-                            let tpl_raw = cache.ensure_template().map_err(|detail| {
-                                Stop::Unattached(kernel_failure(
-                                    ControlCode::Failed,
-                                    "attach:apfs",
-                                    detail,
-                                ))
-                            })?;
-                            ws_img = cache.workspace_image_path(token.namespace, "raw");
-                            AttachJob::CloneLocal(tpl_raw)
                         }
                     }
                 }
@@ -456,6 +494,7 @@ impl Service {
             ws_img,
             cache.clone(),
             lazy_server,
+            lazy_oracle,
             pooled_lease,
             allow_park,
             pristine_empty_pool,
@@ -589,7 +628,9 @@ impl Service {
             ExportBackend::Nfs(_) => unreachable!("unmount_apfs called on nfs"),
         };
         let plan = apfs.prepare_detach_plan(discard);
-        match apfs.detach(false, plan.park_root.is_some()) {
+        let async_eject =
+            !apfs.is_pooled() && plan.park_root.is_none() && plan.promote_root.is_none();
+        match apfs.detach(false, plan.park_root.is_some(), async_eject) {
             DetachOutcome::Detached => {}
             DetachOutcome::Busy(detail) => {
                 let exported = export_guard.disarm();
@@ -622,7 +663,7 @@ impl Service {
         }
         let exported = export_guard.disarm();
         let adopted = exported.adopted;
-        apfs.finish_after_detach(Some(plan), adopted);
+        apfs.finish_after_detach(Some(plan), adopted, async_eject.then_some(false));
         self.teardown_apfs_control(token, &workspace, exported, None)?;
         self.close(token, &workspace, None, None, true)
     }
@@ -638,7 +679,8 @@ impl Service {
             ExportBackend::Apfs(apfs) => apfs.clone(),
             ExportBackend::Nfs(_) => unreachable!("force_apfs called on nfs"),
         };
-        match apfs.detach(true, false) {
+        let async_eject = !apfs.is_pooled();
+        match apfs.detach(true, false, async_eject) {
             DetachOutcome::Detached => {}
             other => {
                 let gone = export_guard.exported().tracked
@@ -669,7 +711,7 @@ impl Service {
         facts.detach = DetachDisposition::Detached;
         let exported = export_guard.disarm();
         let adopted = exported.adopted;
-        apfs.finish_after_detach(None, adopted);
+        apfs.finish_after_detach(None, adopted, async_eject.then_some(true));
         let work = self.teardown_apfs_control(token, &workspace, exported, Some(facts.clone()))?;
         let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
         let (cleanup, observation_failure) = match self
@@ -769,31 +811,43 @@ pub(super) enum FlatRootKind {
 /// Classifies `base` into 0-entry empty roots (served from the 16 KiB multi-volume
 /// pool), tiny flat roots (`1..=16` root files `<= 1 MiB`, no subdirectories;
 /// served on 16 KiB sparse `.raw` and promoted/parked when clean), or general trees.
+/// Also returns `has_wal_files` in the same single `list_after_bytes` Store read
+/// so roots containing top-level SQLite/WAL files stay on APFSX instead of cold NFSv3.
 pub(super) fn classify_flat_root(
     base: &layerfs_vfs::BaseView,
     root_serial: u64,
     ports: &crate::store::StorePorts,
-) -> FlatRootKind {
-    let Ok(page) = base.list_after_bytes(root_serial, None, 17, 4096) else {
-        return FlatRootKind::General;
+) -> (FlatRootKind, bool) {
+    let Ok(page) = base.list_after_bytes(root_serial, None, 64, 8192) else {
+        return (FlatRootKind::General, false);
     };
     if page.entries.is_empty() {
-        return FlatRootKind::Empty;
+        return (FlatRootKind::Empty, false);
     }
+    let has_wal = page.entries.iter().any(|(name, _)| {
+        let b = name.as_str().as_bytes();
+        b.ends_with(b"-wal")
+            || b.ends_with(b"-shm")
+            || b.ends_with(b".db")
+            || b.ends_with(b".sqlite")
+            || b.ends_with(b".sqlite3")
+    });
     if page.entries.len() > 16 || page.continuation.is_some() {
-        return FlatRootKind::General;
+        return (FlatRootKind::General, has_wal);
     }
     let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
     let Ok(inodes) = base.values(&serials) else {
-        return FlatRootKind::General;
+        return (FlatRootKind::General, has_wal);
     };
     let mut file_roots = Vec::new();
     for entry in inodes {
         let Some(inode) = entry else {
-            return FlatRootKind::General;
+            return (FlatRootKind::General, has_wal);
         };
         match inode.kind {
-            layerfs_content::inode_leaf::InodeKind::Directory => return FlatRootKind::General,
+            layerfs_content::inode_leaf::InodeKind::Directory => {
+                return (FlatRootKind::General, has_wal);
+            }
             layerfs_content::inode_leaf::InodeKind::RegularFile => {
                 file_roots.push(inode.content_root);
             }
@@ -801,18 +855,96 @@ pub(super) fn classify_flat_root(
         }
     }
     if file_roots.is_empty() {
-        return FlatRootKind::Tiny16k;
+        return (FlatRootKind::Tiny16k, has_wal);
     }
     let Ok(lengths) = ports.file_lengths(&file_roots) else {
-        return FlatRootKind::General;
+        return (FlatRootKind::General, has_wal);
     };
     let total: u64 = lengths
         .into_iter()
         .fold(0u64, |acc, n| acc.saturating_add(n));
     if total <= 1024 * 1024 {
-        FlatRootKind::Tiny16k
+        (FlatRootKind::Tiny16k, has_wal)
     } else {
-        FlatRootKind::General
+        (FlatRootKind::General, has_wal)
+    }
+}
+
+type OverlappedLazy = (
+    PathBuf,
+    Arc<LazyHttpServer>,
+    Option<Arc<LazyScanOracle>>,
+    Arc<Manifest>,
+    String,
+    String,
+);
+
+/// Starts `LazyHttpServer` in `Pending` state and launches `attach_lazy_http`
+/// concurrently with `synthesize_root` for roots known to exceed
+/// `LOCAL_SYNTH_MAX_BYTES`, overlapping `diskimagesiod` XPC launch and `HEAD`
+/// with B-tree synthesis. Returns `None` on fallback or error after full cleanup.
+fn try_overlapped_lazy_attach(
+    cache: &ApfsCache,
+    workspace: &Arc<BoundWorkspace>,
+    base: &layerfs_vfs::BaseView,
+    aux_pool: &[crate::store::AuxStoreReader],
+    ports: &crate::store::StorePorts,
+    namespace: i64,
+    base_logical: u64,
+) -> Option<OverlappedLazy> {
+    const LOCAL_16G_SAFE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
+    let (_, tpl) = if base_logical <= LOCAL_16G_SAFE_BYTES {
+        cache.load_template().ok()?
+    } else {
+        cache.load_64g_template().ok()?
+    };
+    let server = Arc::new(LazyHttpServer::start_pending(tpl.total_bytes, workspace.clone()).ok()?);
+    let url = server.url();
+    let shadow_path = cache.workspace_image_path(namespace, "shadow");
+
+    let (attach_res, synth_out) = std::thread::scope(|scope| {
+        let shadow_ref = &shadow_path;
+        let url_ref = &url;
+        let attach_handle = std::thread::Builder::new()
+            .name("layerfs-apfs-lazy-attach".into())
+            .spawn_scoped(scope, move || cache.attach_lazy_http(url_ref, shadow_ref))
+            .ok();
+        let Some(handle) = attach_handle else {
+            server.fail_pending();
+            return (Err("spawn lazy attach".to_owned()), None);
+        };
+        let synth = match synthesize_root(&tpl, base, aux_pool, ports, LOCAL_SYNTH_MAX_BYTES) {
+            Ok(SynthOutcome::Synthesized(img)) if !img.prefers_local_raw() => {
+                let tracker = server.publish_backing(Arc::new(img.backing));
+                let oracle = img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
+                Some((oracle, Arc::new(img.manifest)))
+            }
+            _ => {
+                server.fail_pending();
+                None
+            }
+        };
+        let attach = handle
+            .join()
+            .unwrap_or_else(|_| Err("lazy attach panicked".to_owned()));
+        (attach, synth)
+    });
+
+    match (attach_res, synth_out) {
+        (Ok((dev, vol)), Some((oracle, manifest))) => {
+            Some((shadow_path, server, oracle, manifest, dev, vol))
+        }
+        (Ok((dev, _)), None) => {
+            let _ = cache.eject_device(&dev, false);
+            server.stop();
+            let _ = fs::remove_file(&shadow_path);
+            None
+        }
+        (Err(_), _) => {
+            server.stop();
+            let _ = fs::remove_file(&shadow_path);
+            None
+        }
     }
 }
 
