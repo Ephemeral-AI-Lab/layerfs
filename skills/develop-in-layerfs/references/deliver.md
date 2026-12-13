@@ -1,12 +1,14 @@
 # Deliver
 
 Getting a task onto `main`, keeping `main` in step with upstream, and
-exporting a folder. Add `--caller <caller>` to every call. git runs only on
-a host mount, where git and its credentials live; `<dir>` is a new empty
-folder in your scratch folder. A host mount needs the project's Store on
-this host, or a PostgreSQL Store attached to it ([setup](setup.md#1-decide)).
+exporting a folder. Add `--caller <caller>` to every call. git and `gh` run
+where the tree and the user's credentials meet
+([where git runs](#where-git-and-gh-run)), most often a host mount; `<dir>`
+is a new empty folder in your scratch folder. A host mount needs the
+project's Store on this host, or a PostgreSQL Store attached to it
+([setup](setup.md#1-decide)).
 
-**Contents:** [How main moves](#how-main-moves) · [Deliver](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Open the pull request](#open-the-pull-request) · [Review rounds and newer main](#review-rounds-and-newer-main) · [Sync main from upstream](#sync-main-from-upstream) · [Without a host mount](#without-a-host-mount) · [Export a folder](#export-a-folder)
+**Contents:** [How main moves](#how-main-moves) · [Deliver](#deliver-to-main) · [When delivery fails](#when-delivery-fails) · [Where git runs](#where-git-and-gh-run) · [Open the pull request](#open-the-pull-request) · [Review rounds and newer main](#review-rounds-and-newer-main) · [Sync main from upstream](#sync-main-from-upstream) · [Without a host mount](#without-a-host-mount) · [Export a folder](#export-a-folder)
 
 ## How main moves
 
@@ -86,7 +88,41 @@ every Branch.
 | pull request, `git commit` says nothing to commit | the task changed nothing upstream tracks; stop and tell the user |
 | pull request, `git commit` needs an identity | ask the user; do not invent a name or email |
 | pull request, push rejected as not a fast-forward | someone else pushed to the pull request's branch: stop and ask. Never force-push |
-| pull request, push needs credentials | ask the user; never put a token on a command line |
+| pull request, push refused for credentials | take the next place in [where git runs](#where-git-and-gh-run); never put credentials anywhere to make a place work; with no place left, ask the user |
+
+## Where git and gh run
+
+A push needs two things in one place: the tree with its `/.git`, and the
+user's credentials for upstream. Run it where both already are. Never put
+credentials anywhere to make a place work: no token on a command line,
+nothing copied into a Sandbox, no `gh auth login` for the user. If no place
+has them, ask the user.
+
+- **The tree:** a mount of `<task>-pub` in that place, a Sandbox or this
+  host (the project carries its `/.git`); where it cannot be mounted, an
+  export into a git clone there ([without a host mount](#without-a-host-mount)).
+  A mount is better: `workspace commit` keeps the pushed git commit on
+  `<task>-pub` as the record.
+- **The credentials:** the user's own login on this computer, or a Sandbox
+  or machine the user set up for pushing.
+- **`gh` needs no tree:** `gh pr create --repo <owner>/<repo> --head <task>`
+  runs wherever `gh` is logged in, which can be another place than the push.
+
+Choose in this order, and say in your report where the push ran:
+
+| Place | Use it when | Check |
+| --- | --- | --- |
+| the place the user named | always first | the dry run below |
+| a Sandbox the user set up for pushing | the dry run succeeds there | `GIT_TERMINAL_PROMPT=0 git push --dry-run origin HEAD:refs/heads/<task>` |
+| a host mount of `<task>-pub` | the Store mounts on this host (SQLite here, or PostgreSQL attached here) | the dry run; `gh auth status` for the pull request |
+| an export into a git clone on this host | the Store cannot mount here (SQLite on `docker`) | the same |
+| none of these | | ask the user |
+
+- `git ls-remote` and `git fetch` prove nothing about writing: a public
+  repository answers them with no credentials at all. Only the dry run (it
+  authenticates and writes nothing) shows the push will work.
+- In a Sandbox, mount with `--sandbox <sandbox>` instead of
+  `--host --path <dir>`, and run each git line below with `workspace exec`.
 
 ## Open the pull request
 
@@ -111,6 +147,11 @@ gh pr create --repo <owner>/<repo> --head <task> --base main --title '<title>' -
   [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md#make-the-evidence)
   from "Make the evidence", before the git commit. A documentation-only
   change needs neither.
+- **A task forked from another task's Branch** ([work](work.md#start))
+  goes up after that one: once its pull request merges and `main` is
+  synced, merge `main` into your task, check that
+  `commit diff <task> --from main` lists only your paths, then deliver.
+  Never open a pull request that carries another task's unmerged work.
 - Without write access, push to your fork and pass
   `--head <your login>:<task>`.
 - Upstream merges it, by its own rule. Never push to upstream's `main`

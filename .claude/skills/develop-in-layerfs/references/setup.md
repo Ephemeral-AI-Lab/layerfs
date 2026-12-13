@@ -32,9 +32,10 @@ absolute paths); nothing to keep for build output.
 | Dependencies | committed, when installing is the slow part | installed per mount from a cache in the Sandbox's home | a large Commit whenever the lockfile changes |
 | Build output | rebuilt per mount | kept on a build Branch, when building is the slow part | one writer per build Branch, fixed mount names, pruning |
 
-A project delivered through git needs a host mount
-([this host](#7-this-host)), and a SQLite Store's Workspaces mount only on
-the Store's own machine: a SQLite Store on `docker` builds in an isolated
+A project delivered through git needs its tree where the user's git
+credentials are ([where git runs](deliver.md#where-git-and-gh-run)), most
+often a host mount ([this host](#7-this-host)), and a SQLite Store's
+Workspaces mount only on the Store's own machine: a SQLite Store on `docker` builds in an isolated
 Sandbox but cannot be host-mounted for git. Choose one of these with the
 user before the import:
 
@@ -228,7 +229,9 @@ Change an answer with a reviewed Commit.
 
 The Sandbox `host` (a mount with `--host --path <empty folder>`) runs
 commands on the user's computer with the user's files and credentials, and
-nothing isolates them. Use it only for git and a pull request. A program
+nothing isolates them. Use it only for git and a pull request, when it is
+where the push works ([where git runs](deliver.md#where-git-and-gh-run)).
+A program
 or a check that must run on this host runs from an export instead
 ([work](work.md#run-on-this-computer)): a copy on local disk, no NFS,
 nothing to unmount.

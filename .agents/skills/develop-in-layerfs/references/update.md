@@ -4,7 +4,7 @@ Run this when the [build check](../SKILL.md#your-build) finds the installed
 `layerfs` behind its target and the user agrees to update. Add
 `--caller <caller>` to every `layerfs` call.
 
-**Contents:** [The target commit](#the-target-commit) · [Before you ask](#before-you-ask) · [From upstream](#a-from-upstream) · [From the Store](#b-from-the-store) · [After the update](#after-the-update)
+**Contents:** [The target commit](#the-target-commit) · [Before you ask](#before-you-ask) · [From upstream](#a-from-upstream) · [From the Store](#b-from-the-store) · [After the update](#after-the-update) · [The skill itself](#the-skill-itself)
 
 ## The target commit
 
@@ -93,3 +93,23 @@ own and test it against a scratch home
   host's Docker.
 - Programs that run the same `layerfs` (an agent harness, a web UI) use the
   new build at their next call.
+
+## The skill itself
+
+An installed copy of this skill is a copy of `skills/develop-in-layerfs` at
+one commit, and it goes stale as the build does: after `main` moves,
+replace it with a fresh copy, and `contribute-to-layerfs` beside it. When
+you develop LayerFS inside LayerFS, export it from LayerFS's own project;
+else copy it from a checkout of upstream `main`.
+
+```bash
+rm -rf <skills>/develop-in-layerfs
+layerfs project export --caller <caller> <project> <skills>/develop-in-layerfs --path /skills/develop-in-layerfs
+```
+
+Install it once, where every harness on this computer reads it:
+`~/.agents/skills/` (DeepSeek Harness reads it, and so do other harnesses
+that read `.agents/skills`), with `~/.claude/skills/<name>` a link to it
+for Claude Code. A copy only in a `.claude/skills` folder reaches Claude
+Code alone: a DeepSeek Harness session answered `skill "develop-in-layerfs"
+is unknown` while Claude Code loaded it.
