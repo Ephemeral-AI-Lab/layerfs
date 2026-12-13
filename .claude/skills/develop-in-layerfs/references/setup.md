@@ -44,6 +44,12 @@ user before the import:
 | PostgreSQL Store attached to the Sandbox's machine and to this host | the PostgreSQL cost above |
 | SQLite Store on `docker`; deliver and sync through a git clone outside LayerFS ([without a host mount](deliver.md#without-a-host-mount)) | an export per delivery; each sync is a patch applied with `file` calls |
 
+A project whose build a program on this host loads (a plugin, an
+extension, a desktop app) also settles, before the first task, the folder
+it is exported to, what this host installs there itself, and which output
+the Branch commits for it ([work](work.md#run-on-this-computer)). An
+export works from any Store, SQLite on `docker` included.
+
 Upgrades, Branch removal, compaction and backups are always the user's.
 
 ## 2. In order
@@ -211,6 +217,7 @@ create `AGENTS.md` with `file write` if there is none), committed on
 - Dependencies: node_modules committed (installed in the Sandbox); reinstall after a lockfile change
 - Build output: rebuilt per mount; staleness by content (no freshness step)
 - Never committed: dist/, coverage/, .cache/
+- Runs on this host (if any): <program> loads an export of lib/ in <run folder>; npm ci there on this host
 - Budgets: 12 CPUs, 12 GiB; 2 builds at once (measured 2026-12-11)
 - Who decides upgrades, removals, compaction: <person>
 ```
@@ -221,8 +228,10 @@ Change an answer with a reviewed Commit.
 
 The Sandbox `host` (a mount with `--host --path <empty folder>`) runs
 commands on the user's computer with the user's files and credentials, and
-nothing isolates them. Use it only for git, a pull request, or a check that
-must run on this host's platform.
+nothing isolates them. Use it only for git and a pull request. A program
+or a check that must run on this host runs from an export instead
+([work](work.md#run-on-this-computer)): a copy on local disk, no NFS,
+nothing to unmount.
 
 A host mount is refused for a SQLite Store on another machine (`Store <store>
 is on machine docker; its Workspaces mount in a Sandbox there`, `Unsupported`):
@@ -232,7 +241,7 @@ see the git delivery choice in [Decide](#1-decide).
   inside one fail. Build in the Sandbox.
 - Linux host mounts need FUSE and are refused as root.
 - Tests that need root or a device cannot run in a Sandbox: export the tree
-  ([deliver](deliver.md#export-a-folder)) to a privileged container.
+  ([work](work.md#run-on-this-computer)) to a privileged container.
 
 ## 8. Change the setup later
 

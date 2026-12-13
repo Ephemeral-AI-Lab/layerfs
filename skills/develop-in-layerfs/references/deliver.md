@@ -231,3 +231,6 @@ layerfs project export --caller <caller> <project> <absolute empty folder> --bra
 
 - The folder is a copy: an edit made in it is not a Commit.
 - The destination must be missing or an empty directory, outside the home.
+- `--path` exports one folder or file, `--at` a named Commit. To run a
+  program or a check on this computer from an export, and to swap a new
+  one in under a running program: [work](work.md#run-on-this-computer).

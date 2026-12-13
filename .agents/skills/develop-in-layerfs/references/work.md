@@ -3,7 +3,7 @@
 Each task, step by step. Add `--caller <caller>` to every call; the short
 examples leave it out. Every option is in [cli](cli.md).
 
-**Contents:** [Start](#start) · [Read and edit](#read-and-edit) · [Run commands](#run-commands) · [Build](#build) · [Freshness](#freshness) · [Test](#test) · [Take newer main](#take-newer-main) · [Resolve a conflict](#resolve-a-conflict) · [Resume a task](#resume-a-task)
+**Contents:** [Start](#start) · [Read and edit](#read-and-edit) · [Run commands](#run-commands) · [Build](#build) · [Freshness](#freshness) · [Test](#test) · [Run on this computer](#run-on-this-computer) · [Take newer main](#take-newer-main) · [Resolve a conflict](#resolve-a-conflict) · [Resume a task](#resume-a-task)
 
 ## Start
 
@@ -98,7 +98,8 @@ exit $rc
 ```
 
 - **Where:** the Sandbox, on `docker` unless the user named another machine.
-  A host mount only for git, a pull request or a host-only check.
+  A host mount only for git and a pull request; what must run on this
+  computer runs from an export ([below](#run-on-this-computer)).
 - **`main` cannot be mounted** ("main is the project's published line, not
   a Branch"). To build or test `main`, fork a check Branch from it
   (`branch fork <project> check-<n>`) and mount that.
@@ -242,6 +243,53 @@ exit $fail'
   fewer tests means stale output: run the freshness step and gate again.
 - **On a failure, publish nothing.** Fix it on `<task>` with `file` calls
   and gate again, or report it if it also fails on `main`.
+
+## Run on this computer
+
+Some runs cannot happen in a Sandbox: a program on this computer that loads
+the build (an app that loads a plugin folder, an editor that loads an
+extension, a desktop app), a check that needs this host's platform (a macOS
+browser, code signing), a tool that exists only here. Run them from an
+export: a copy of a Commit in a folder on this computer, on local disk. A
+host mount is for git and a pull request only (on macOS it is NFS).
+
+1. **Commit what the program reads.** Export reads Commits only: build in
+   the Sandbox and `workspace commit` the output. A project whose output
+   runs here keeps it committed, under `/.lww`; one that never commits
+   output builds and commits on a plumbing Branch `run-<task>` forked from
+   `<task>`, and exports that.
+2. **Export only what it reads** into one fixed folder `<run>` the user
+   agrees on: outside the home, never the user's working folder. `--path`
+   takes one folder or file; export each into its own place.
+3. **Swap, never write over.** The destination must be absent or an empty
+   folder, and a file needs an absent one. For a program that is running,
+   export beside the old copy and rename, so it never reads a half-written
+   folder:
+
+   ```bash
+   layerfs project export --caller <caller> <project> <run>/lib.new --branch <task> --path /lib || exit
+   rm -rf <run>/lib && mv <run>/lib.new <run>/lib
+   rm -f <run>/package.json && layerfs project export --caller <caller> <project> <run>/package.json --branch <task> --path /package.json || exit
+   ```
+
+4. **Dependencies with native code belong to one platform.** A
+   `node_modules`, `.venv` or Cargo target made in the Linux Sandbox does
+   not run on macOS, and the reverse. Install them on this host, in
+   `<run>`, from the exported lockfile, once, and again only when the
+   lockfile changes. Export only what runs anywhere: bundled JavaScript,
+   data, documents.
+5. **Run it from `<run>`, and say so.** A run here is not a `workspace
+   exec`: the report names what ran on this computer and the Commit it
+   read.
+
+- The export is a copy: an edit in `<run>` is not a Commit and is lost at
+  the next export. Change the project with `file` calls.
+- `--at <commit>` exports exactly the Commit you tested, not the head.
+- `--build-against <commit>` gives the files changed since that Commit the
+  current time, for a build tool on this host that compares times with
+  output it kept ([freshness](#freshness)).
+- Measured (2026-12-13, a DeepSeek Harness plugin whose `lib/` the
+  harness on macOS loads): `--path /lib`, 5 files, 5.4 MiB, 0.4 s.
 
 ## Take newer `main`
 
