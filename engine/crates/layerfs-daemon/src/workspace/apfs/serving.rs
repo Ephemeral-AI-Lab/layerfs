@@ -14,6 +14,7 @@ use super::{
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
     pool::{ParkedVolume, PooledLease},
     prime::is_sqlite_or_wal_name,
+    wal_roots::ActiveWalPin,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
@@ -34,6 +35,7 @@ struct ApfsState {
     manifest: Arc<Manifest>,
     pending_deltas: Vec<ManifestDelta>,
     base_root: ObjectId,
+    active_wal_pin: Option<ActiveWalPin>,
     base_has_wal: Option<bool>,
     clean_commit_root: Option<ObjectId>,
     pristine_vol_stamp: Option<VolModStamp>,
@@ -104,6 +106,7 @@ impl ApfsExport {
         pristine_empty_pool: bool,
         pristine_vol_stamp: Option<VolModStamp>,
         base_root: ObjectId,
+        active_wal_pin: ActiveWalPin,
         manifest: Arc<Manifest>,
         promote_on_clean: Option<ObjectId>,
     ) -> Self {
@@ -122,11 +125,24 @@ impl ApfsExport {
                 manifest,
                 pending_deltas: Vec::new(),
                 base_root,
+                active_wal_pin: Some(active_wal_pin),
                 base_has_wal: None,
                 clean_commit_root: promote_on_clean,
                 pristine_vol_stamp,
             }),
             syncs: AtomicU64::new(0),
+        }
+    }
+
+    fn replace_active_wal_pin(&self, new_key: Option<ObjectId>) {
+        let new_pin = new_key.map(|key| ActiveWalPin::new(self.cache.clone(), key));
+        let old_pin = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| std::mem::replace(&mut state.active_wal_pin, new_pin));
+        if let Some(old) = old_pin {
+            old.supersede();
         }
     }
 
@@ -197,7 +213,7 @@ impl ApfsExport {
             DirectPlan::Changed(mut change_plan) => {
                 let manifest_delta = change_plan.manifest_delta.take();
                 let next_full = if manifest_delta.is_none() {
-                    Some(std::mem::replace(
+                    let full = std::mem::replace(
                         &mut change_plan.next_manifest,
                         Manifest {
                             root_serial: 0,
@@ -206,7 +222,9 @@ impl ApfsExport {
                             root_mtime_nsec: 0,
                             entries: BTreeMap::new(),
                         },
-                    ))
+                    );
+                    let has_wal = manifest_has_wal(&full);
+                    Some((full, has_wal))
                 } else {
                     None
                 };
@@ -218,11 +236,7 @@ impl ApfsExport {
                         .iter()
                         .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind))
                 });
-                let init_base_has_wal = if temp_dirs.is_empty()
-                    && toggled_files.is_empty()
-                    && manifest_delta.is_some()
-                    && !delta_has_wal
-                {
+                let init_base_has_wal = if manifest_delta.is_some() && !delta_has_wal {
                     self.state
                         .lock()
                         .ok()
@@ -236,7 +250,6 @@ impl ApfsExport {
                 } else {
                     None
                 };
-                let next_full_has_wal = next_full.as_ref().map(manifest_has_wal);
                 let scratch_root = self
                     .image_path
                     .parent()
@@ -251,26 +264,34 @@ impl ApfsExport {
                         res.history
                     {
                         let mut committed_has_wal = false;
+                        let mut rescan_manifest: Option<Arc<Manifest>> = None;
                         if let Ok(mut state) = self.state.lock() {
                             if let Some(delta) = manifest_delta {
-                                let delta_clears_wal = !delta_has_wal
-                                    && state.base_has_wal == Some(true)
-                                    && delta.upserted.iter().any(|(rel, entry)| {
-                                        entry.kind != EntryKind::File
-                                            && is_wal_file_entry(rel, EntryKind::File)
-                                    });
-                                let prior_has_wal = match state.base_has_wal {
-                                    Some(has) => has,
-                                    None => {
-                                        init_base_has_wal
-                                            .unwrap_or_else(|| manifest_has_wal(&state.manifest))
-                                            || state.pending_deltas.iter().any(|d| {
+                                let mut need_rescan = false;
+                                let prior_has_wal = if delta_has_wal {
+                                    true
+                                } else {
+                                    match (state.base_has_wal, init_base_has_wal) {
+                                        (Some(has), _) => has,
+                                        (None, Some(has)) => {
+                                            has || state.pending_deltas.iter().any(|d| {
                                                 d.upserted.iter().any(|(rel, entry)| {
                                                     is_wal_file_entry(rel, entry.kind)
                                                 })
                                             })
+                                        }
+                                        (None, None) => {
+                                            need_rescan = true;
+                                            false
+                                        }
                                     }
                                 };
+                                let delta_clears_wal = !delta_has_wal
+                                    && prior_has_wal
+                                    && delta.upserted.iter().any(|(rel, entry)| {
+                                        entry.kind != EntryKind::File
+                                            && is_wal_file_entry(rel, EntryKind::File)
+                                    });
                                 state.pending_deltas.push(delta);
                                 if !temp_dirs.is_empty() || !toggled_files.is_empty() {
                                     let _ = state.ensure_manifest();
@@ -281,13 +302,13 @@ impl ApfsExport {
                                         Arc::make_mut(&mut state.manifest),
                                     );
                                 }
-                                committed_has_wal = if delta_clears_wal {
-                                    let man = state.ensure_manifest();
-                                    manifest_has_wal(man)
+                                if delta_clears_wal || need_rescan {
+                                    let _ = state.ensure_manifest();
+                                    rescan_manifest = Some(Arc::clone(&state.manifest));
                                 } else {
-                                    delta_has_wal || prior_has_wal
-                                };
-                            } else if let Some(full) = next_full {
+                                    committed_has_wal = delta_has_wal || prior_has_wal;
+                                }
+                            } else if let Some((full, has_wal)) = next_full {
                                 if let Some(ref oracle) = self.lazy_oracle {
                                     oracle.disable();
                                 }
@@ -301,23 +322,36 @@ impl ApfsExport {
                                         Arc::make_mut(&mut state.manifest),
                                     );
                                 }
-                                committed_has_wal = next_full_has_wal
-                                    .unwrap_or_else(|| manifest_has_wal(&state.manifest));
+                                committed_has_wal = has_wal;
                             }
                             state.base_root = record.root;
-                            state.base_has_wal = Some(committed_has_wal);
+                            if rescan_manifest.is_none() {
+                                state.base_has_wal = Some(committed_has_wal);
+                            }
                             // Any committed live mutation may leave host-only APFS
                             // state (xattrs, ACLs, BSD flags) on root/dirs/files;
                             // never park, recycle, or promote a mutated volume.
                             state.clean_commit_root = None;
                             state.pristine_vol_stamp = None;
                         }
-                        if committed_has_wal {
-                            if let Ok(op) = workspace.operation() {
-                                if let Ok(base) = op.workspace().base() {
-                                    self.cache.mark_wal_root(content_cache_key(&base));
-                                }
+                        if let Some(man) = rescan_manifest {
+                            committed_has_wal = manifest_has_wal(&man);
+                            if let Ok(mut state) = self.state.lock() {
+                                state.base_has_wal = Some(committed_has_wal);
                             }
+                        }
+                        let new_wal_key = committed_has_wal
+                            .then(|| {
+                                workspace
+                                    .operation()
+                                    .ok()
+                                    .and_then(|op| op.workspace().base().ok())
+                                    .map(|base| content_cache_key(&base))
+                            })
+                            .flatten();
+                        self.replace_active_wal_pin(new_wal_key);
+                        if let Some(key) = new_wal_key {
+                            self.cache.mark_wal_root(key);
                         }
                     }
                 }
@@ -404,8 +438,10 @@ impl ApfsExport {
         state.clean_commit_root = None;
         state.pristine_vol_stamp = None;
         drop(state);
-        if has_wal {
-            self.cache.mark_wal_root(content_cache_key(&base));
+        let new_wal_key = has_wal.then(|| content_cache_key(&base));
+        self.replace_active_wal_pin(new_wal_key);
+        if let Some(key) = new_wal_key {
+            self.cache.mark_wal_root(key);
         }
         Ok(())
     }
@@ -490,6 +526,12 @@ impl ApfsExport {
         adopted: bool,
         async_eject_force: Option<bool>,
     ) {
+        let old_pin = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.active_wal_pin.take());
+        drop(old_pin);
         if !adopted {
             let _ = fs::remove_dir(&self.mount_point);
         }

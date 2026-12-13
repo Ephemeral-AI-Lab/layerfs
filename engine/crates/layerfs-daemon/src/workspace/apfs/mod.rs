@@ -27,6 +27,7 @@ pub(crate) mod synth_blank;
 pub(crate) mod synth_btree;
 pub(crate) mod synth_template;
 pub(crate) mod synth_walk;
+pub(crate) mod wal_roots;
 
 pub(crate) use image::ApfsCache;
 pub(crate) use serving::ApfsExport;

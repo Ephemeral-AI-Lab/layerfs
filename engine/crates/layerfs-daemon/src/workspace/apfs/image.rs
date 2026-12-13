@@ -8,6 +8,7 @@ use super::{
     prime::Primer,
     synth_blank::write_blank_apfsx_template,
     synth_template::{ApfsTemplate, LazyImageBacking},
+    wal_roots::WalRoots,
 };
 use layerfs_content::ObjectId;
 use nix::fcntl::{Flock, FlockArg};
@@ -35,7 +36,6 @@ const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
 const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
-const MAX_WAL_ROOTS: usize = 256;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -63,7 +63,7 @@ pub(crate) struct PrimedLazy {
 
 #[derive(Clone)]
 pub(crate) struct ApfsCache {
-    cache_root: PathBuf,
+    pub(super) cache_root: PathBuf,
     work_root: PathBuf,
     helper_wait: Duration,
     reaper: Arc<FileReaper>,
@@ -72,7 +72,7 @@ pub(crate) struct ApfsCache {
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
-    wal_roots_mem: Arc<Mutex<VecDeque<ObjectId>>>,
+    pub(super) wal_roots: Arc<Mutex<WalRoots>>,
     pool: Arc<ApfsPool>,
     pub(super) primer: Arc<Primer>,
 }
@@ -104,7 +104,7 @@ impl ApfsCache {
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
-            wal_roots_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_WAL_ROOTS))),
+            wal_roots: Arc::new(Mutex::new(WalRoots::new())),
             pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
             primer: Arc::new(Primer::default()),
         }
@@ -231,88 +231,6 @@ impl ApfsCache {
         if let Ok(mut g) = self.primed_lazy.lock() {
             *g = Some((root_id, entry));
         }
-    }
-
-    fn wal_roots_dir(&self) -> PathBuf {
-        self.cache_root.join("wal-roots")
-    }
-
-    fn wal_root_path(&self, root_id: ObjectId) -> PathBuf {
-        self.wal_roots_dir().join(hex_id(root_id))
-    }
-
-    fn remember_wal_root_locked(mem: &mut VecDeque<ObjectId>, root_id: ObjectId) {
-        mem.retain(|&id| id != root_id);
-        while mem.len() >= MAX_WAL_ROOTS {
-            mem.pop_front();
-        }
-        mem.push_back(root_id);
-    }
-
-    fn evict_wal_roots_lru_locked(dir: &Path, mem: &mut VecDeque<ObjectId>, keep: ObjectId) {
-        let Ok(rd) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut items: Vec<(SystemTime, bool, usize, ObjectId, PathBuf)> = Vec::new();
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<ObjectId>().ok())
-            else {
-                continue;
-            };
-            let mtime = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let mem_pos = mem.iter().position(|&kept| kept == id).unwrap_or(0);
-            items.push((mtime, id == keep, mem_pos, id, path));
-        }
-        if items.len() <= MAX_WAL_ROOTS {
-            return;
-        }
-        items.sort_by_key(|&(mtime, is_keep, mem_pos, _, _)| (mtime, is_keep, mem_pos));
-        let drop_n = items.len() - MAX_WAL_ROOTS;
-        for (_, _, _, id, path) in items.into_iter().take(drop_n) {
-            let _ = fs::remove_file(path);
-            mem.retain(|&kept| kept != id);
-        }
-    }
-
-    pub(crate) fn has_wal_root(&self, root_id: ObjectId) -> bool {
-        let path = self.wal_root_path(root_id);
-        if !path.is_file() {
-            if let Ok(mut g) = self.wal_roots_mem.lock() {
-                g.retain(|&id| id != root_id);
-            }
-            return false;
-        }
-        touch_lru(&path);
-        if let Ok(mut g) = self.wal_roots_mem.lock() {
-            Self::remember_wal_root_locked(&mut g, root_id);
-        }
-        true
-    }
-
-    pub(crate) fn mark_wal_root(&self, root_id: ObjectId) {
-        let dir = self.wal_roots_dir();
-        let path = self.wal_root_path(root_id);
-        let Ok(mut mem) = self.wal_roots_mem.lock() else {
-            return;
-        };
-        if fs::create_dir_all(&dir).is_ok()
-            && OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .is_ok()
-        {
-            touch_lru(&path);
-            Self::evict_wal_roots_lru_locked(&dir, &mut mem, root_id);
-        }
-        Self::remember_wal_root_locked(&mut mem, root_id);
     }
 
     /// Returns `(image_path, manifest_path)` if `root_id` is already cached.
@@ -864,11 +782,15 @@ fn lock_file(path: &Path) -> io::Result<Flock<File>> {
     Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, errno)| io::Error::from(errno))
 }
 
-fn touch_lru(path: &Path) {
+pub(super) fn touch_lru_checked(path: &Path) -> io::Result<()> {
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
-    let _ = layerfs_os::process::set_mtime_nofollow(path, now.as_secs() as i64, now.subsec_nanos());
+    layerfs_os::process::set_mtime_nofollow(path, now.as_secs() as i64, now.subsec_nanos())
+}
+
+pub(super) fn touch_lru(path: &Path) {
+    let _ = touch_lru_checked(path);
 }
 
 fn path_str(path: &Path) -> Result<&str, String> {
@@ -887,7 +809,7 @@ pub(crate) fn content_cache_key(base: &layerfs_vfs::BaseView) -> ObjectId {
     stream.finish()
 }
 
-fn hex_id(id: ObjectId) -> String {
+pub(super) fn hex_id(id: ObjectId) -> String {
     let mut s = String::with_capacity(64);
     for byte in id.to_bytes() {
         use std::fmt::Write;

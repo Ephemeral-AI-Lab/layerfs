@@ -10,6 +10,7 @@ use super::{
     prime::{classify_flat_root, FlatRootKind},
     serving::ApfsExport,
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
+    wal_roots::ActiveWalPin,
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::{
@@ -93,6 +94,7 @@ impl Service {
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
         let root_serial = base.root().root_inode().serial();
         let root_id = content_cache_key(&base);
+        let active_wal_pin = ActiveWalPin::new(cache.clone(), root_id);
 
         enum AttachJob {
             Immediate(AttachedTarget),
@@ -514,6 +516,7 @@ impl Service {
             pristine_empty_pool,
             pristine_vol_stamp,
             root_id,
+            active_wal_pin,
             manifest,
             promote_on_clean,
         ));
