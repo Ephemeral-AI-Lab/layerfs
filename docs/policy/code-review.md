@@ -346,7 +346,7 @@ never runs contributed code; it gates nothing.
 | --- | --- |
 | `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
 | `cannot-run` | the issue is a `Cannot run LayerFS` report |
-| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow) |
 
 It applies the proposed labels that exist: the priority, the type and the
 topics, each only while the item has none of that kind, so a maintainer's

@@ -138,6 +138,16 @@ class PlanTests(unittest.TestCase):
         steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[maintainer])
         self.assertEqual(steps["remove"], ["awaiting-approval"])
 
+    def test_an_owner_approves_whatever_its_association(self):
+        # a private member of the organization reads as CONTRIBUTOR to the workflow
+        body = "### Problem\n\nx\n\nProposed labels: P3, new feature\n"
+        owner = {"id": 3, "author_association": "CONTRIBUTOR", "user": {"login": "owner"},
+                 "body": "Implementation approval\n\nApproved as proposed."}
+        steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[owner])
+        self.assertEqual(steps["remove"], ["awaiting-approval"])
+        other = dict(owner, user={"login": "someone"})
+        self.assertIn("awaiting-approval", self.plan(item(body), comments=[other])["add"])
+
     def test_proposed_labels_fill_only_empty_kinds(self):
         body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, bug, api/sdk, postgresql\n"
         self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "bug", "cannot-run"])
