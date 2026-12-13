@@ -66,6 +66,11 @@ Piece Branches stay as the record, like task Branches.
 
 With many pieces, each may [deliver](../references/deliver.md) to `main`
 itself instead of the lead merging them (one run had nine publishers).
+With a git upstream, `main` moves only by a sync
+([deliver](../references/deliver.md#how-main-moves)): the lead forks an
+integration Branch from `main`, pieces merge onto it in place of a publish
+(`branch merge <project> <integration> <piece> --expected <its head>`), and
+the lead delivers it by pull request. The rules below hold for it too.
 
 - **Keep a piece's gate short:** format, lint, the tests of the crates it
   changed, and its own checks. The lead runs the full suites on `main`

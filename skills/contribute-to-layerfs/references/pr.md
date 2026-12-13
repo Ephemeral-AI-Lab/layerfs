@@ -18,7 +18,8 @@ A pull request that changes only documentation needs none of this:
 2. **`main` follows upstream:** develop-in-layerfs
    [sync main from upstream](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream).
    Save the head it answers as `U`, the Commit the pull request's GitHub
-   base holds. The evidence hashes the files that differ from `U`, and
+   base holds: with a git upstream nothing but a sync moves `main`
+   ([how main moves](../../develop-in-layerfs/references/deliver.md#how-main-moves)). The evidence hashes the files that differ from `U`, and
    GitHub compares the pull request against the same tree.
 
    ```bash
@@ -39,12 +40,14 @@ was merged in, is the **final checks**: the evidence lists every
 `workspace exec` on a mount of `<task>` after the last change to
 `<task>`. A fix after the gate is a change: gate again.
 
-Stop after step 6. Steps 7 to 9 continue below, with the evidence.
+Stop after step 6. The pull request continues below, with the evidence;
+never publish `<task>-pub` to `main`.
 
 ## Make the evidence
 
-On the host mount of `<task>-pub` that develop-in-layerfs's step 7 uses,
-before its git commit:
+On the host mount of `<task>-pub` that develop-in-layerfs's
+[open the pull request](../../develop-in-layerfs/references/deliver.md#open-the-pull-request)
+uses, before its git commit:
 
 ```bash
 mkdir -p <dir>
@@ -73,9 +76,12 @@ Nothing is posted without their yes.
    git -C <dir> add -A && git -C <dir> commit -F <scratch>/commit.txt
    ```
 
-2. **Finish develop-in-layerfs's steps 7 to 9:** `workspace commit` and
-   unmount `<task>-pub`, publish, then push. Without write access to the
-   repository, push to your fork and name it in the pull request:
+2. **Push, then keep the commit:** push, `workspace commit` and unmount
+   `<task>-pub`, as develop-in-layerfs's
+   [open the pull request](../../develop-in-layerfs/references/deliver.md#open-the-pull-request)
+   does, but open it with step 4 below, not that page's `gh pr create`.
+   Without write access to the repository, push to your fork and name it in
+   the pull request:
 
    ```bash
    git -C <dir> push <your fork's URL> HEAD:refs/heads/gh-<n>-<slug>
@@ -83,7 +89,9 @@ Nothing is posted without their yes.
 
 3. **Write the body** from [templates/pr-body.md](../templates/pr-body.md):
    `Closes #<n>`, the summary, `evidence.md` pasted whole where the template
-   says, and a Tests section that names the command of each final check,
+   says, the `Agent review report` (a fresh agent session reviews the diff
+   against the [review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#contributor-agent-review-report):
+   head commit, model, findings, checks), and a Tests section that names the command of each final check,
    in the table's order. The person approves the whole body.
 4. **Open it:**
 
@@ -97,13 +105,23 @@ Nothing is posted without their yes.
 
 ## After review
 
-Review changes go on `<task>` under the same tag, then the same steps
-again: deliver as `<task>-pub-2` (develop-in-layerfs never reuses a
-`-pub` name), final checks, `make` with the same `--base "$U"`, a new git
-commit with the new trailers, push to the same branch, and
+Review changes go on `<task>` under the same tag. Run the final checks
+again (deliver steps 2 to 4), bring `<task>` into `<task>-pub` as
+develop-in-layerfs's
+[review rounds](../../develop-in-layerfs/references/deliver.md#review-rounds-and-newer-main)
+shows, `make` the evidence again with `--base "$U"` (a new `U` if you
+synced for a newer `main`), make one more git commit with the new
+trailers, push it to the same branch (a fast-forward), and
 `gh pr edit <number> --body-file <scratch>/body.md` with the new block. The
-check reads the head commit, so the old evidence no longer passes once
-the new commit is pushed.
+check reads the head commit, so the old evidence no longer passes once the
+new commit is pushed. Refresh the `Agent review report` for the new head.
+
+## After it merges
+
+A maintainer merges it ([maintainer](maintainer.md)). Then
+[sync `main`](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream):
+the Store's `main` takes the merge, and `<task>-pub` is plumbing you may
+remove. `<task>` stays as the record.
 
 ## When it fails
 

@@ -37,7 +37,7 @@ backtrace is needed, build that one test with debug on in a throwaway mount.
 
 ## The main build
 
-Once after each publish, by one writer. Mount `main`'s head through a
+Once each time `main` moves (a publish, or a sync from upstream), by one writer. Mount `main`'s head through a
 plumbing Branch, under fixed names, and build exactly the commands the
 checks will run:
 
