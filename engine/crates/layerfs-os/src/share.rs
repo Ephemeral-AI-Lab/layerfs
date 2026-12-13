@@ -9,6 +9,14 @@ pub const FUSE_CONF: &str = "/etc/fuse.conf";
 /// The setting in [`FUSE_CONF`] that lets an ordinary user mount with
 /// `allow_other`.
 pub const USER_ALLOW_OTHER: &str = "user_allow_other";
+/// The commands a refusal or notice gives an administrator to add
+/// [`USER_ALLOW_OTHER`] to [`FUSE_CONF`] so that `fusermount3` reads it
+/// (#1227). The first ends the last line with a newline when it has none: a
+/// bare append to a file ending in `user_allow_other` without one would join
+/// the two into a line `fusermount3` refuses. The second appends the line
+/// only when no line is exactly it. Both are safe to run again.
+pub const ADD_USER_ALLOW_OTHER: &str = "sudo sed -i -e '$a\\' /etc/fuse.conf; \
+     grep -qx user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf";
 /// The kernel release, which names `microsoft` on WSL.
 const OS_RELEASE: &str = "/proc/sys/kernel/osrelease";
 

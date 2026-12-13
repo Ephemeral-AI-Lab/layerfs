@@ -28,6 +28,12 @@ pub fn check() -> Option<Verdict> {
     None
 }
 
+/// The commands that add the line, as `layerfs_os::share::ADD_USER_ALLOW_OTHER`
+/// gives them (that module is Linux-only; a test on Linux keeps the two equal):
+/// end the last line with a newline first, then append only when missing (#1227).
+pub const ADD_USER_ALLOW_OTHER: &str = "sudo sed -i -e '$a\\' /etc/fuse.conf; \
+     grep -qx user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf";
+
 /// A notice when this is WSL (`wsl`) and `/etc/fuse.conf`, as `allowed`
 /// read it, does not hold `user_allow_other`; `None` otherwise.
 pub fn finding(wsl: bool, allowed: io::Result<bool>) -> Option<Verdict> {
@@ -43,8 +49,7 @@ pub fn finding(wsl: bool, allowed: io::Result<bool>) -> Option<Verdict> {
     let message = format!(
         "Windows programs cannot open this host's mounts through \\\\wsl.localhost: that needs \
          `workspace mount --host --allow-other`, which needs the line `user_allow_other` in \
-         {FUSE_CONF} (now {setting}); add it with `echo user_allow_other | sudo tee -a {FUSE_CONF}` \
-         if you want that"
+         {FUSE_CONF} (now {setting}); add it with `{ADD_USER_ALLOW_OTHER}` if you want that"
     );
     let evidence = SdkValue::map([
         ("path", SdkValue::text(FUSE_CONF)),
