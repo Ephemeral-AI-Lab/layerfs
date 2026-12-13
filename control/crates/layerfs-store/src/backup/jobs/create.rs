@@ -144,6 +144,19 @@ pub fn create_with(
     let record = StoreRecord::of(&home, store)
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let expected = expected(&record, bucket, &file);
+    // a Store unchanged since its link last moved this file, whose copy the
+    // bucket still holds, is not sent again: one stat, no `op` (#1240)
+    let same = unchanged(
+        &home,
+        &record,
+        (bucket, &file, &object),
+        driver.as_ref(),
+        &home_id,
+        &mut executor.borrow_mut(),
+    )?;
+    if let Some(answer) = same {
+        return Ok(answer);
+    }
     let args = SdkValue::map([
         ("bucket", SdkValue::text(bucket)),
         ("file", SdkValue::text(&file)),
@@ -473,6 +486,75 @@ fn fetch_staged(
             return Ok(());
         }
     }
+}
+
+/// The answer of a create that sends nothing (#1240), or `None` to send as
+/// before: the link of `bucket` names `file` and records its copy's sha256
+/// and heads, no create began sending another copy, the Store's heads are
+/// still the link's (history and the paths its projects hide, the rule a
+/// restore's `replaceable` applies), and the bucket holds that copy,
+/// written by this home. The heads are read first, so a changed Store costs
+/// no request here; a heads read that fails sends as before.
+fn unchanged(
+    home: &Path,
+    record: &StoreRecord,
+    (bucket, file, object): (&str, &str, &str),
+    driver: &dyn Driver,
+    home_id: &str,
+    executor: &mut Executor,
+) -> Result<Option<SdkValue>> {
+    let Some(link) = record.link(bucket).filter(|link| link.file() == Some(file)) else {
+        return Ok(None);
+    };
+    let (Some(sha256), Some(heads)) = (link.sha256(), link.heads()) else {
+        return Ok(None);
+    };
+    // a failed create left `attempt` or `last_op`: the full path runs, and
+    // clears them when it works
+    let failed = record
+        .field(crate::admin::record::store::LAST_OP)
+        .and_then(|last| last.get_text("name"))
+        == Some(intent::BACKUP);
+    if link.sending(file).is_some() || heads.is_empty() || link.failed() || failed {
+        return Ok(None);
+    }
+    match super::list::heads_on(home, record.name(), executor) {
+        Ok(now) if now == heads => {}
+        _ => return Ok(None),
+    }
+    let Some(found) = driver.stat(object).map_err(remote_error)? else {
+        return Ok(None);
+    };
+    let writer = found
+        .metadata
+        .get(EXPORTED_FROM)
+        .map(|from| from.split_once('/').map_or(from.as_str(), |(id, _)| id));
+    let held = found
+        .metadata
+        .get(pieces::SHA256)
+        .and_then(|s| pieces::parse_hex32(s));
+    if writer != Some(home_id) || held != Some(sha256) {
+        return Ok(None);
+    }
+    // a pieces layout's object is its manifest: the file's size is `BYTES`
+    let size = link.bytes().or_else(|| {
+        found
+            .metadata
+            .get(pieces::BYTES)
+            .and_then(|bytes| bytes.parse().ok())
+    });
+    let size = size.unwrap_or(found.bytes);
+    Ok(Some(SdkValue::map([
+        ("file", SdkValue::text(file)),
+        ("size", SdkValue::Int(size as i64)),
+        ("unchanged", SdkValue::Bool(true)),
+        ("outcome", SdkValue::text("unchanged")),
+        ("store", SdkValue::text(record.name())),
+        ("bucket", SdkValue::text(bucket)),
+        ("object", SdkValue::text(object)),
+        ("sha256", hex_text(&sha256)),
+        ("heads_sha256", SdkValue::text(&heads)),
+    ])))
 }
 
 /// The bucket holds what this home expects at `object`, and no other home
