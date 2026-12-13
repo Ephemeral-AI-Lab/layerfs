@@ -81,7 +81,7 @@ export PATH="$HOME/.cargo/bin:$HOME/.npm-global/bin:$PATH"
 node api/scripts/native-addon.mjs
 ```
 
-This runs `cargo +1.85.1 build --release --locked --offline -p layerfs-node`
+This runs `cargo +1.85.1 build --release --locked -p layerfs-node`
 and copies the artifact to `api/node/layerfs.node`. Expect:
 
 ```text

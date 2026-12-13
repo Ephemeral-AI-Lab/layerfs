@@ -204,7 +204,7 @@ filesystem with SQLite locks (`TMPDIR` on ext4, xfs or btrfs). Each test
 command runs under a wall limit of at most 120 s.
 
 ```text
-cargo +1.85.1 build --locked --offline -p layerfs-cli -p layerfs-node
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-node
 node api/scripts/native-addon.mjs --debug          # api/node/layerfs.node
 node api/scripts/coverage-doc.mjs                  # rewrite the matrix
 node api/scripts/coverage-doc.mjs --check          # fail when it is stale

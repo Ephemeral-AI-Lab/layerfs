@@ -60,8 +60,9 @@ the package. A runnable flow is
 ## Builds
 
 Run `npm --prefix api run build:native` on the macOS/Linux host that loads the
-addon. It uses Cargo +1.85.1, `--offline --locked --release`, and the repository
-ARM64 inputs. `-- --debug` selects dev. The artifact is atomically renamed into
+addon. It uses Cargo +1.85.1, `--locked --release`, and the repository
+ARM64 inputs. Dependencies download on a cold Cargo cache; set
+`CARGO_NET_OFFLINE=true` to build without the network once the cache holds them. `-- --debug` selects dev. The artifact is atomically renamed into
 place at `node/layerfs.node`, beside the package's `src`. `CARGO_TARGET_DIR` must
 stay inside this worktree; `LAYERFS_NATIVE_OUTPUT` can select a separate platform
 artifact. The package loads that file, or the one `LAYERFS_NATIVE` names, and
