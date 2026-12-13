@@ -5,7 +5,10 @@ description: Use when a coding agent develops a project inside LayerFS with the 
 
 # Develop a project inside LayerFS
 
-The only interface is the `layerfs` command.
+The only interface is the `layerfs` command. The commands here also use
+`jq` (to read `--json` answers), and delivery uses `git` and `gh` on this
+computer: check `command -v layerfs jq git gh` once, and ask the user for
+what is missing.
 
 **Contents:** [Your build](#your-build) · [Words](#words) · [Placeholders](#placeholders) · [Caller](#the-caller) · [Defaults](#defaults) · [Rules](#rules) · [A task in tool calls](#a-task-in-tool-calls) · [Safety](#safety) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
 
@@ -61,7 +64,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | **overlay** | a Workspace's uncommitted changes, kept on the Sandbox's disk until unmount |
 | **doctor** | a read-only health check: `home doctor`, `store doctor <store>`, `sandbox doctor <sandbox>` |
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
-| **build Branch** | a Branch of a separate `<name>-target` project that holds build output, kept warm from task to task |
+| **build Branch** | a Branch of the project `<build-store>/<name>` in a separate build Store, named like the source project, that holds build output, kept warm from task to task |
 | **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
 
 ## Placeholders
@@ -84,7 +87,9 @@ Pass `--caller <caller>` on every call. A call without a caller is refused
 before it does anything; only `layerfs help` and `layerfs --version` take
 none. `LAYERFS_CALLER` works too, but a Bash tool call is a new shell and an
 export does not reach the next one. If your harness sets a caller, use that
-one.
+one. A `LAYERFS_CALLER` already in your shell may be the user's own
+(`user_<login>`, from their profile): pass `--caller` anyway; it wins over
+the variable.
 
 | Who | `<caller>` |
 | --- | --- |
@@ -114,9 +119,10 @@ The user decides. Propose these with their cost, and record the answers
   for build output, and one stripped build of `main` with its test
   executables kept, saved once per new `main`, that every task mounts warm
   and discards. Propose it as the default; do not measure the alternatives
-  again: a check with no change takes 5 s on a fresh mount (466 s with the
-  test executables pruned), and each new `main` stores about 136 MB
-  ([Rust example](examples/rust-layerfs.md),
+  again. On LayerFS's own 23-crate workspace (2026-12-13) a check with no
+  change took 5 s on a fresh mount (466 s with the test executables
+  pruned), and each new `main` stored about 136 MB; time your own first
+  build and record it ([Rust example](examples/rust-layerfs.md),
   [measurements](experiments/rust-build-shape.md)).
 
 ## Rules
