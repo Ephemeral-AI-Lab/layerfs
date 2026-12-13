@@ -6,6 +6,7 @@
 //! default host mount needs no setting. Off WSL, or with the setting, it
 //! says nothing. Nothing is written.
 use crate::doctor::verdict::{Status, Verdict};
+use layerfs_os::share::ADD_USER_ALLOW_OTHER;
 use layerfs_protocol::sdk::SdkValue;
 use std::io;
 
@@ -43,8 +44,7 @@ pub fn finding(wsl: bool, allowed: io::Result<bool>) -> Option<Verdict> {
     let message = format!(
         "Windows programs cannot open this host's mounts through \\\\wsl.localhost: that needs \
          `workspace mount --host --allow-other`, which needs the line `user_allow_other` in \
-         {FUSE_CONF} (now {setting}); add it with `echo user_allow_other | sudo tee -a {FUSE_CONF}` \
-         if you want that"
+         {FUSE_CONF} (now {setting}); add it with `{ADD_USER_ALLOW_OTHER}` if you want that"
     );
     let evidence = SdkValue::map([
         ("path", SdkValue::text(FUSE_CONF)),

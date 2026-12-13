@@ -323,13 +323,13 @@ impl Service {
 /// `allow_other` for this ordinary user (#1207), naming the line an
 /// administrator adds; `None` when it holds `user_allow_other`.
 fn allow_other_configured() -> Option<String> {
-    use layerfs_os::share::{allows_other_here, FUSE_CONF, USER_ALLOW_OTHER};
+    use layerfs_os::share::{allows_other_here, ADD_USER_ALLOW_OTHER, FUSE_CONF, USER_ALLOW_OTHER};
     match allows_other_here() {
         Ok(true) => None,
         Ok(false) => Some(format!(
             "{FUSE_CONF} does not hold `{USER_ALLOW_OTHER}`, without which fusermount3 refuses \
              allow_other to an ordinary user: an administrator adds that line on its own \
-             (`echo {USER_ALLOW_OTHER} | sudo tee -a {FUSE_CONF}`), then mount again"
+             (`{ADD_USER_ALLOW_OTHER}`), then mount again"
         )),
         Err(error) => Some(format!(
             "{FUSE_CONF} cannot be read ({error}), so whether it allows allow_other is not \

@@ -245,7 +245,7 @@ only when `/etc/fuse.conf` holds the line `user_allow_other`, read as
 `fusermount3` reads it (a line ending in its newline and under 256 bytes;
 `layerfs_os::share`): the daemon reads it before any kernel effect and otherwise refuses the attach
 `Unsupported` (detail `phase: attach:allow-other`, the bind released as for
-writeback), naming the line to add; LayerFS never edits that file.
+writeback), naming the line and the commands that add it (`layerfs_os::share::ADD_USER_ALLOW_OTHER`, #1227: end the last line with a newline, then append the line only when missing, so a file ending without a newline is not joined into one line); LayerFS never edits that file.
 `machine doctor` notes the missing line on WSL (`machine.allow_other`, a
 notice). It is refused `InvalidInput` without `--host` and `Unsupported`
 on macOS, each before any effect; a daemon that does not serve the
