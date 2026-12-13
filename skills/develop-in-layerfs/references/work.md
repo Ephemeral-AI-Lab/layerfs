@@ -183,7 +183,7 @@ the first after a merge.
 
 1. `<built>` is the source Commit the output was last built from (record it
    in the output's Commit message, as the
-   [Rust example](../examples/rust-layerfs.md#build-in-one-tool-call) does).
+   [Rust example](../examples/rust-layerfs.md#the-main-build) does).
 2. In the source mount, `touch` every path
    `commit diff <project> <source commit> --from <built>` lists. Past 1000
    paths, page with `--cursor`, or clean the output.
