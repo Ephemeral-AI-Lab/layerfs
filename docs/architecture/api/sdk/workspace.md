@@ -598,7 +598,9 @@ the next call, which asks for that detach once more only when it can: a
 FUSE detach refused `busy`, on a later unmount or force; an NFS client
 unmount, on a later `--force`, when its helper answered with its own exit
 status rather than being killed at its deadline. Every `Retained` refusal's message ends with the
-custody's own words: for an NFS client unmount, what `umount` printed.
+custody's own words: for an NFS client unmount, what `umount` printed, and
+after a macOS kernel refusal (`Operation not permitted`) where its cause is
+logged ([NFS](../../engine/kernel-routes/nfs.md), #1243).
 These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
 `unmount:drain`, `unmount:writeback`, and a refusal for retained Commit
