@@ -373,6 +373,7 @@ impl Service {
                 exported: None,
                 evidence: Box::new("export teardown panicked"),
                 forced: None,
+                helper_ended: false,
             }));
         }
         if matches!(
