@@ -146,6 +146,53 @@ fn reply_loss_after_send_carries_request_id() {
     paths.remove_endpoints(&guard).unwrap();
 }
 
+/// A hard link to the executable moves its ctime and nothing else: on Linux
+/// a worker started before it still greets its callers as their own build,
+/// so the request goes out (#1210).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hard_link_to_the_executable_keeps_the_build() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let guard = paths.try_hold().unwrap().unwrap();
+    let listener = paths.bind(true, &guard).unwrap();
+    let hello = HostHello::own(&paths).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let ctime = |path: &std::path::Path| {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    };
+    let before = ctime(&executable);
+    // past the filesystem's timestamp granularity, so the link moves it:
+    // past a whole second where its times carry no nanoseconds (1 s
+    // timestamps), else a few clock ticks
+    let coarse = before.1 == 0;
+    std::thread::sleep(Duration::from_millis(if coarse { 1_100 } else { 20 }));
+    let link =
+        executable.with_file_name(format!("host-client-link-{}", hex(&random().unwrap()[..8])));
+    fs::hard_link(&executable, &link).unwrap();
+    let moved = ctime(&executable) != before;
+    fs::remove_file(&link).unwrap();
+    assert!(moved, "the hard link did not move the executable's ctime");
+    let server = std::thread::spawn(move || {
+        let stream = accept(&listener);
+        host_check_peer(&stream).unwrap();
+        let end = Instant::now() + DEADLINE;
+        write_host_frame(&stream, &hello.to_frame(), MAX_HELLO, end).unwrap();
+        read_host_frame(&stream, HOST_MAX_REQUEST, Some(end))
+            .unwrap()
+            .map(|request| request.get_text("op").map(str::to_owned))
+    });
+    let error = paths
+        .call_existing(true, "ping", SdkValue::Null)
+        .unwrap_err();
+    // the request was sent and its answer lost, not refused at the hello
+    assert_eq!(error.code, "Unknown", "{error:?}");
+    assert_eq!(server.join().unwrap(), Some(Some("ping".to_owned())));
+    paths.remove_endpoints(&guard).unwrap();
+}
+
 #[test]
 fn host_rejects_overlength_and_attachment_headers_without_reading_a_body() {
     for (header, code) in [
