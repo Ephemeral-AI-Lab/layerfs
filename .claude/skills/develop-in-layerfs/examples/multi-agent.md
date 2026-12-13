@@ -23,8 +23,12 @@ every call.
 - its Branch and how to fork it:
   `layerfs branch fork --caller <caller>_agent_a <project> <task>-a <task> --at <commit>`;
 - its `--caller`;
-- the Sandbox, its own mount names (`<task>-a`) and its own build Branch,
-  distinct from every other piece's;
+- its Sandbox and mount names: the shared Sandbox with its own mount
+  names (`<task>-a`), distinct from every other piece's; or, when the
+  project keeps build output, its own Sandbox with the build's fixed
+  names (`<build>-src`, `<build>-target`), since the names are what keeps
+  the build warm and one Sandbox holds them once
+  ([Rust example](rust-layerfs.md#a-tasks-build));
 - its own files in the Sandbox's shared `$HOME`: the log
   `$HOME/<task>-a.log`, everything else under `$HOME/<task>-a/`, removed
   when it is done ([work](../references/work.md#run-commands));
@@ -47,7 +51,8 @@ every call.
    the end of one enum, conflicts on nearly every merge. Note the head Commit and write each
    piece's instructions with it.
 2. **Piece:** fork its Branch at that Commit; edit only its files with
-   `file` calls; build and test in the Sandbox under its own mount names;
+   `file` calls; build and test in its Sandbox under the names its
+   instructions give;
    end with nothing mounted; report its head.
 3. **Lead, while the pieces run:** [watch them](#watch-the-pieces), and
    send each [contract change](#change-a-contract) to every piece as it
