@@ -104,7 +104,9 @@ The user decides. Propose these with their cost, and record the answers
   host: settle how the project reaches git before the import
   ([setup](references/setup.md#1-decide)).
 - **Dependencies:** committed when installing is slow. **Build output:**
-  rebuilt per mount, unless building is slow.
+  rebuilt per mount, unless building is slow; then kept in a second Store,
+  one build of `main` that every task mounts warm and discards
+  ([Rust example](examples/rust-layerfs.md)).
 
 ## Rules
 
@@ -249,4 +251,5 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | [Rust example](examples/rust-layerfs.md) | building is the slow part |
 | [TypeScript example](examples/node-typescript.md) | installing dependencies is the slow part |
 | [several agents](examples/multi-agent.md) | a task split between a lead and subagents |
+| [experiments](experiments/README.md) | before changing a default: what was measured, why it was chosen, and the lessons that shaped the skill |
 | [contribute-to-layerfs](../contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository |
