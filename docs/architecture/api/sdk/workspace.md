@@ -335,6 +335,13 @@ Sandbox the command starts from its image's configured environment
 `/layerfs/home` and `/layerfs/tools/bin` at the end of `PATH`; `--env`
 replaces any of them
 ([Backends](../../control/sandboxes/backends.md#backendnamespaces-linux-namespaces-and-the-helper)).
+In a `process` Sandbox (`macos-host`, or Linux host mode), caller variables are
+cleared except `PATH` and `HOME` is the Sandbox's `tmp/`, while `RUSTUP_HOME`,
+`CARGO_HOME`, `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`, `npm_config_userconfig`,
+`npm_config_cache`, `npm_config_store_dir` (defaulting to the platform pnpm
+store under `HOME` when no rc or caller entry sets `store-dir`), and
+`npm_config_cache_dir` are forwarded when present unless overridden by `--env`
+([Backends: macOS host processes](../../control/sandboxes/backends.md#backendprocess-macos-host-processes)).
 `--stdin` gives
 the command this process's stdin, read whole before it starts (Node:
 text or bytes) and fed until EOF or the root process's exit (so stdin over

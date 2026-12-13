@@ -2,10 +2,10 @@
 //! process's own PATH, so this user's tools (`node` in `~/.local/bin`,
 //! Homebrew's `/opt/homebrew/bin`) are found as in the caller's shell; with
 //! no PATH, or an empty one, a container's search path and Homebrew's.
-//! Commands also receive `RUSTUP_HOME`, `CARGO_HOME` and `GIT_CONFIG_GLOBAL`
-//! from the caller's environment or real `HOME` when present, while `HOME`
-//! stays the Sandbox's scratch directory. A small shell script stands in for
-//! the daemon.
+//! Commands also receive `RUSTUP_HOME`, `CARGO_HOME`, `GIT_CONFIG_GLOBAL`,
+//! `SSH_AUTH_SOCK` and npm/pnpm config/cache locations from the caller's
+//! environment or real `HOME` when present, while `HOME` stays the Sandbox's
+//! scratch directory. A small shell script stands in for the daemon.
 #![cfg(target_os = "macos")]
 use layerfs_sandbox::{process::Sandbox, spawn::Local, CommandIdentity, ExecRequest};
 use std::{
@@ -169,6 +169,15 @@ fn a_native_command_receives_existing_user_toolchain_and_git_locations() {
         "CARGO_HOME",
         "GIT_CONFIG_GLOBAL",
         "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_cache",
+        "NPM_CONFIG_CACHE",
+        "npm_config_store_dir",
+        "NPM_CONFIG_STORE_DIR",
+        "npm_config_cache_dir",
+        "NPM_CONFIG_CACHE_DIR",
     ]);
     let (root, daemon) = fixture();
     let base = root.parent().unwrap();
@@ -179,6 +188,15 @@ fn a_native_command_receives_existing_user_toolchain_and_git_locations() {
         "CARGO_HOME",
         "GIT_CONFIG_GLOBAL",
         "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_cache",
+        "NPM_CONFIG_CACHE",
+        "npm_config_store_dir",
+        "NPM_CONFIG_STORE_DIR",
+        "npm_config_cache_dir",
+        "NPM_CONFIG_CACHE_DIR",
     ] {
         std::env::remove_var(name);
     }
@@ -270,6 +288,135 @@ fn a_native_command_receives_existing_user_toolchain_and_git_locations() {
             "{}|/req/rustup|/req/cargo|/req/gitconfig",
             sandbox.tmp().display()
         )
+    );
+
+    sandbox.stop(1).unwrap();
+    sandbox.delete().unwrap();
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn a_native_command_receives_npm_pnpm_and_ssh_agent_locations() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env_names = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "SSH_AUTH_SOCK",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_cache",
+        "NPM_CONFIG_CACHE",
+        "npm_config_store_dir",
+        "NPM_CONFIG_STORE_DIR",
+        "npm_config_cache_dir",
+        "NPM_CONFIG_CACHE_DIR",
+    ];
+    let _saved = SavedEnv::capture(&env_names);
+    for name in &env_names[1..] {
+        std::env::remove_var(name);
+    }
+
+    let (root, daemon) = fixture();
+    let base = root.parent().unwrap();
+    let user_home = base.join("user-home");
+    fs::create_dir_all(&user_home).unwrap();
+    std::env::set_var("HOME", &user_home);
+
+    let mut sandbox = started(&root, &daemon, "layerfs-node-env-1");
+    let scratch_home = format!("HOME={}", sandbox.tmp().display());
+    let probe = "printf '%s|%s|%s|%s|%s|%s' \"$HOME\" \"${npm_config_userconfig:-unset}\" \"${npm_config_cache:-unset}\" \"${npm_config_store_dir:-unset}\" \"${npm_config_cache_dir:-unset}\" \"${SSH_AUTH_SOCK:-unset}\"";
+
+    // absent under HOME: only npm_config_store_dir defaults to ~/Library/pnpm/store
+    // so pnpm never falls back to <workspace>/.pnpm-store; HOME stays scratch tmp
+    let default_store = user_home.join("Library/pnpm/store");
+    assert_eq!(
+        command_script(&sandbox, probe, &[&scratch_home]),
+        format!(
+            "{}|unset|unset|{}|unset|unset",
+            sandbox.tmp().display(),
+            default_store.display()
+        )
+    );
+
+    // ~/.npmrc, ~/.npm, ~/Library/pnpm/store, ~/Library/Caches/pnpm and SSH_AUTH_SOCK present
+    let npmrc = user_home.join(".npmrc");
+    let npm_cache = user_home.join(".npm");
+    let pnpm_cache = user_home.join("Library/Caches/pnpm");
+    fs::write(&npmrc, "registry=https://registry.example/\n").unwrap();
+    fs::create_dir_all(&npm_cache).unwrap();
+    fs::create_dir_all(&default_store).unwrap();
+    fs::create_dir_all(&pnpm_cache).unwrap();
+    std::env::set_var("SSH_AUTH_SOCK", "/tmp/host-ssh-agent.sock");
+    assert_eq!(
+        command_script(&sandbox, probe, &[&scratch_home]),
+        format!(
+            "{}|{}|{}|{}|{}|/tmp/host-ssh-agent.sock",
+            sandbox.tmp().display(),
+            npmrc.display(),
+            npm_cache.display(),
+            default_store.display(),
+            pnpm_cache.display(),
+        )
+    );
+
+    // ~/Library/Preferences/pnpm/rc store-dir is forwarded when ~/.npmrc has none
+    let pnpm_rc = user_home.join("Library/Preferences/pnpm/rc");
+    fs::create_dir_all(pnpm_rc.parent().unwrap()).unwrap();
+    fs::write(&pnpm_rc, "store-dir=~/custom-pnpm-store\n").unwrap();
+    assert_eq!(
+        command_script(&sandbox, probe, &[&scratch_home]),
+        format!(
+            "{}|{}|{}|{}|{}|/tmp/host-ssh-agent.sock",
+            sandbox.tmp().display(),
+            npmrc.display(),
+            npm_cache.display(),
+            user_home.join("custom-pnpm-store").display(),
+            pnpm_cache.display(),
+        )
+    );
+
+    // ~/.npmrc with explicit store-dir leaves npm_config_store_dir unset so .npmrc wins
+    fs::write(&npmrc, "store-dir=/from/npmrc/store\n").unwrap();
+    assert_eq!(
+        command_script(&sandbox, probe, &[&scratch_home]),
+        format!(
+            "{}|{}|{}|unset|{}|/tmp/host-ssh-agent.sock",
+            sandbox.tmp().display(),
+            npmrc.display(),
+            npm_cache.display(),
+            pnpm_cache.display(),
+        )
+    );
+
+    // caller environment variables override HOME defaults (including uppercase NPM_CONFIG_*)
+    std::env::set_var("NPM_CONFIG_USERCONFIG", "/env/npmrc");
+    std::env::set_var("npm_config_cache", "/env/npm-cache");
+    std::env::set_var("NPM_CONFIG_STORE_DIR", "/env/pnpm-store");
+    std::env::set_var("npm_config_cache_dir", "/env/pnpm-cache");
+    std::env::set_var("SSH_AUTH_SOCK", "/env/ssh.sock");
+    assert_eq!(
+        command_script(&sandbox, probe, &[&scratch_home]),
+        format!(
+            "{}|/env/npmrc|/env/npm-cache|/env/pnpm-store|/env/pnpm-cache|/env/ssh.sock",
+            sandbox.tmp().display()
+        )
+    );
+
+    // explicit request environment entries override both (including uppercase NPM_CONFIG_*)
+    let upper_probe = "printf '%s|%s|%s|%s|%s|%s' \"${npm_config_userconfig:-unset}\" \"${NPM_CONFIG_CACHE:-unset}\" \"${npm_config_cache:-unset}\" \"${NPM_CONFIG_STORE_DIR:-unset}\" \"${npm_config_store_dir:-unset}\" \"${SSH_AUTH_SOCK:-unset}\"";
+    assert_eq!(
+        command_script(
+            &sandbox,
+            upper_probe,
+            &[
+                &scratch_home,
+                "npm_config_userconfig=/req/npmrc",
+                "NPM_CONFIG_CACHE=/req/npm-cache",
+                "NPM_CONFIG_STORE_DIR=/req/pnpm-store",
+                "SSH_AUTH_SOCK=/req/ssh.sock",
+            ]
+        ),
+        "/req/npmrc|/req/npm-cache|unset|/req/pnpm-store|unset|/req/ssh.sock"
     );
 
     sandbox.stop(1).unwrap();

@@ -1,10 +1,12 @@
 //! One ordinary command to its end in a local Sandbox: the command identity,
 //! the Workspace directory, a search path (on macOS this process's own), and
-//! (on macOS) the caller's Rust and Git locations (`RUSTUP_HOME`,
-//! `CARGO_HOME`, `GIT_CONFIG_GLOBAL`) when present; nothing else of this
-//! process's environment, no shell of its own and no implicit timeout. Each
-//! command leads a process group of its own, named in the Sandbox until it is
-//! empty, so what it leaves running ends with the Sandbox.
+//! the caller's toolchain, Git, npm/pnpm and SSH agent locations (`RUSTUP_HOME`,
+//! `CARGO_HOME`, `GIT_CONFIG_GLOBAL`, `npm_config_userconfig`,
+//! `npm_config_cache`, `npm_config_store_dir`, `npm_config_cache_dir`,
+//! `SSH_AUTH_SOCK`) when present; nothing else of this process's environment,
+//! no shell of its own and no implicit timeout. Each command leads a process
+//! group of its own, named in the Sandbox until it is empty, so what it leaves
+//! running ends with the Sandbox.
 use super::handle::Sandbox;
 use crate::backend::process::instance::groups;
 use crate::runtime::stop::{ExecSlot, Stop};
@@ -62,7 +64,7 @@ impl Sandbox {
             .args(&request.arguments[1..])
             .env_clear()
             .env("PATH", host_search_path())
-            .envs(user_environment())
+            .envs(user_environment(&request.environment))
             .current_dir(Path::new(&request.directory))
             // std drops supplementary groups (setgroups 0) when it sets a uid as root
             .uid(request.identity.uid)
@@ -170,33 +172,159 @@ fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
     Ok(())
 }
 
-/// The caller's Rust and Git locations, when present, so a command
-/// whose `HOME` is the Sandbox's scratch directory still sees them unless the
-/// caller's environment or the request sets its own.
-fn user_environment() -> Vec<(&'static str, OsString)> {
+/// The caller's toolchain, Git, npm/pnpm and SSH agent locations, when
+/// present, so a command whose `HOME` is the Sandbox's scratch directory still
+/// sees them unless the caller's environment or the request sets its own.
+fn user_environment(request_environment: &[String]) -> Vec<(&'static str, OsString)> {
     use std::path::PathBuf;
     let home = non_empty_env("HOME").map(PathBuf::from);
     let existing = |path: PathBuf| path.exists().then(|| path.into_os_string());
     let mut vars = Vec::new();
+    let mut push = |name: &'static str, value: Option<OsString>| {
+        if !request_sets(request_environment, name) {
+            if let Some(value) = value {
+                vars.push((name, value));
+            }
+        }
+    };
     for (name, subdir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
         let value =
             non_empty_env(name).or_else(|| home.as_ref().and_then(|h| existing(h.join(subdir))));
-        if let Some(value) = value {
-            vars.push((name, value));
-        }
+        push(name, value);
     }
+    let xdg_config = non_empty_env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
     let git_config = non_empty_env("GIT_CONFIG_GLOBAL")
         .or_else(|| home.as_ref().and_then(|h| existing(h.join(".gitconfig"))))
         .or_else(|| {
-            let xdg = non_empty_env("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| h.join(".config")))?;
-            existing(xdg.join("git").join("config"))
+            xdg_config
+                .as_ref()
+                .and_then(|xdg| existing(xdg.join("git/config")))
         });
-    if let Some(value) = git_config {
-        vars.push(("GIT_CONFIG_GLOBAL", value));
-    }
+    push("GIT_CONFIG_GLOBAL", git_config);
+    push("SSH_AUTH_SOCK", non_empty_env("SSH_AUTH_SOCK"));
+
+    let userconfig = npm_env("npm_config_userconfig", "NPM_CONFIG_USERCONFIG")
+        .or_else(|| home.as_ref().and_then(|h| existing(h.join(".npmrc"))));
+    let npmrc_store_dir = userconfig
+        .as_deref()
+        .and_then(|p| rc_store_dir(Path::new(p), home.as_deref()));
+    push("npm_config_userconfig", userconfig);
+
+    let npm_cache = npm_env("npm_config_cache", "NPM_CONFIG_CACHE")
+        .or_else(|| home.as_ref().and_then(|h| existing(h.join(".npm"))));
+    push("npm_config_cache", npm_cache);
+
+    let store_dir = npm_env("npm_config_store_dir", "NPM_CONFIG_STORE_DIR").or_else(|| {
+        match npmrc_store_dir {
+            // Absolute store-dir in userconfig is already read via npm_config_userconfig.
+            Some((_, false)) => None,
+            Some((expanded, true)) => Some(expanded),
+            None => pnpm_store_dir(home.as_deref(), xdg_config.as_deref()),
+        }
+    });
+    push("npm_config_store_dir", store_dir);
+
+    let cache_dir = npm_env("npm_config_cache_dir", "NPM_CONFIG_CACHE_DIR")
+        .or_else(|| home.as_ref().and_then(|h| existing(pnpm_cache_dir(h))));
+    push("npm_config_cache_dir", cache_dir);
     vars
+}
+
+/// Resolves pnpm's host store directory from pnpm's rc files or the platform default
+/// so cross-volume Workspaces do not fall back to `<workspace>/.pnpm-store`.
+fn pnpm_store_dir(home: Option<&Path>, xdg_config: Option<&Path>) -> Option<OsString> {
+    let mut rc_paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(h) = home {
+        rc_paths.push(h.join("Library/Preferences/pnpm/rc"));
+    }
+    if let Some(xdg) = xdg_config {
+        rc_paths.push(xdg.join("pnpm/rc"));
+    }
+    for path in rc_paths {
+        if let Some((dir, _)) = rc_store_dir(&path, home) {
+            return Some(dir);
+        }
+    }
+    let h = home.filter(|h| h.is_dir())?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(h.join("Library/pnpm/store").into_os_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let data = non_empty_env("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| h.join(".local/share"));
+        Some(data.join("pnpm/store").into_os_string())
+    }
+}
+
+fn pnpm_cache_dir(home: &Path) -> std::path::PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library/Caches/pnpm")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        non_empty_env("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache"))
+            .join("pnpm")
+    }
+}
+
+/// Reads `store-dir` from an npm/pnpm ini rc file, expanding a leading `~/`.
+fn rc_store_dir(path: &Path, home: Option<&Path>) -> Option<(OsString, bool)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut found = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !matches!(key.trim(), "store-dir" | "store_dir") {
+            continue;
+        }
+        let value = value.trim();
+        let unquoted = if (value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\''))
+        {
+            &value[1..value.len() - 1]
+        } else {
+            value
+        };
+        if !unquoted.is_empty() {
+            let expanded = match (unquoted.strip_prefix("~/"), home) {
+                (Some(rest), Some(h)) => (h.join(rest).into_os_string(), true),
+                _ => (OsString::from(unquoted), false),
+            };
+            found = Some(expanded);
+        }
+    }
+    found
+}
+
+fn request_sets(environment: &[String], name: &str) -> bool {
+    let fold_case = name.starts_with("npm_config_");
+    environment.iter().any(|entry| {
+        entry.split_once('=').is_some_and(|(key, _)| {
+            if fold_case {
+                key.eq_ignore_ascii_case(name)
+            } else {
+                key == name
+            }
+        })
+    })
+}
+
+fn npm_env(lower: &str, upper: &str) -> Option<OsString> {
+    non_empty_env(lower).or_else(|| non_empty_env(upper))
 }
 
 fn non_empty_env(name: &str) -> Option<OsString> {
