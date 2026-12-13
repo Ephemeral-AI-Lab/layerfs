@@ -30,6 +30,10 @@ fn tree(source: &std::path::Path) -> usize {
     }
     fs::write(source.join("c/deep/x"), b"x\n").unwrap();
     fs::write(source.join("z"), b"z\n").unwrap();
+    // the mode `file.write` gives the new `/a/f4`, whatever the umask: the
+    // same bytes and mode in a new inode read `identity` (#1233)
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(source.join("a/f4"), fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink("f0", source.join("a/link")).unwrap();
     std::os::unix::fs::symlink("f1", source.join("a/still")).unwrap();
     std::os::unix::fs::symlink("..", source.join("a/sub/up")).unwrap();
@@ -189,8 +193,9 @@ fn a_resumed_walk_lists_what_the_whole_walk_lists_after_its_cursor() {
     assert_eq!(flag("/d").0, "added");
     assert_eq!(flag("/a/link").0, "removed");
     assert_eq!(flag("/a/link2").0, "added");
-    // the same bytes in a new inode (written now, so its time differs too)
-    assert_eq!(flag("/a/f4"), modified(false, true, true));
+    // the same bytes in a new inode (written now, so its time differs too):
+    // `identity`, not `modified` (#1233)
+    assert_eq!(flag("/a/f4"), ("identity".to_owned(), false, true, true));
     // equal content with another mode: metadata only
     assert_eq!(flag("/a/f5"), modified(false, false, true));
     assert_eq!(flag("/a/sub"), modified(false, false, true));

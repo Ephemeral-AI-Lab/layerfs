@@ -56,8 +56,9 @@ fn differing(fixture: &Fixture, from: &str, path: &str) -> Vec<String> {
     };
     (items.iter())
         .filter(|item| match item.get_text("change") {
-            // a copy is stamped with its own time: a time-only difference
-            Some("mtime") => false,
+            // a copy is stamped with its own time, and may get a new inode:
+            // the same bytes either way
+            Some("mtime" | "identity") => false,
             Some("modified") => {
                 item.get_text("type") != Some("dir")
                     && item.get("content") != Some(&SdkValue::Bool(false))

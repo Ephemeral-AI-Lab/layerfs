@@ -245,8 +245,8 @@ fn walked(reader: &dyn AuthenticatedObjects, from: ObjectId, to: ObjectId) -> Ve
 }
 
 /// One listed change as `commit.diff` shows it: the path, how it changed and
-/// whether the inode differs. The same inode with the same kind, bytes and
-/// mode differs only in its time: `mtime`.
+/// whether the inode differs. The same kind, bytes and mode is `mtime` in the
+/// same inode (only its time differs) and `identity` in a new one.
 fn shown(
     reader: &dyn AuthenticatedObjects,
     path: &str,
@@ -256,18 +256,25 @@ fn shown(
     let (change, identity) = match (before, after) {
         (None, _) => ("added", false),
         (_, None) => ("removed", false),
-        (Some(x), Some(y)) if x.serial == y.serial && times_only(reader, &x, &y) => {
-            ("mtime", false)
+        (Some(x), Some(y)) if x.serial != y.serial && same_but_time(reader, &x, &y).is_some() => {
+            ("identity", true)
         }
+        (Some(x), Some(y)) if same_but_time(reader, &x, &y) == Some(true) => ("mtime", false),
         (Some(x), Some(y)) => ("modified", x.serial != y.serial),
     };
     format!("{path} {change} {identity}")
 }
 
-/// Whether two entries of one kind differ in their modification time alone.
-fn times_only(reader: &dyn AuthenticatedObjects, x: &EntryFacts, y: &EntryFacts) -> bool {
+/// Whether two entries have the same kind, bytes and mode: `None` when
+/// they differ in one of those, else whether their modification times
+/// differ.
+fn same_but_time(
+    reader: &dyn AuthenticatedObjects,
+    x: &EntryFacts,
+    y: &EntryFacts,
+) -> Option<bool> {
     if x.value.kind != y.value.kind {
-        return false;
+        return None;
     }
     let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
     let mut read = |entry: &EntryFacts| {
@@ -280,9 +287,9 @@ fn times_only(reader: &dyn AuthenticatedObjects, x: &EntryFacts, y: &EntryFacts)
         .unwrap()
     };
     let (a, b) = (read(x), read(y));
-    a.mode == b.mode
-        && (a.mtime_seconds, a.mtime_nanoseconds) != (b.mtime_seconds, b.mtime_nanoseconds)
-        && (x.value.kind == InodeKind::Directory || same_content(reader, x, y).unwrap())
+    let same = a.mode == b.mode
+        && (x.value.kind == InodeKind::Directory || same_content(reader, x, y).unwrap());
+    same.then(|| (a.mtime_seconds, a.mtime_nanoseconds) != (b.mtime_seconds, b.mtime_nanoseconds))
 }
 
 /// The daemon's listing, all pages of `page` items.

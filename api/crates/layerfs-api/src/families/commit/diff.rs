@@ -7,8 +7,11 @@ use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::commit::{diff, CommitDiff};
 
-/// One path that differs; `change` is added, modified, removed, or mtime
-/// when only the modification time differs (same inode, kind, content, mode).
+/// One path that differs; `change` is added, modified, removed, mtime when
+/// only the modification time differs (same inode, kind, content, mode), or
+/// identity when the same kind, content and mode have a new inode (a file
+/// rewritten through a rename, or a folder replaced: its children are listed
+/// on their own; its time may differ too).
 /// `metadata_fields` names which saved metadata differs (`mode`, `mtime`).
 const ROW: Form = Form::of(
     &["path", "change"],
