@@ -175,7 +175,9 @@ $ layerfs sandbox remove tests --progress
   1 MiB and names the file that holds all of it. On macOS, `workspace exec`
   forwards your Rust, Git, npm/pnpm (`~/.npmrc`, `~/.npm`, `~/Library/pnpm/store`,
   `~/Library/Caches/pnpm`) and SSH agent (`SSH_AUTH_SOCK`) locations while
-  keeping `HOME` isolated to the Sandbox's `tmp/`.
+  keeping `HOME` isolated to the Sandbox's `tmp/`; project `.npmrc` and `--env`
+  overrides keep precedence over host defaults, and a relative `store-dir` in
+  user `.npmrc` resolves relative to the project directory.
 - **Using `pnpm` directly in a host terminal (macOS).** Because a mounted
   Workspace is its own volume and hard links to `~/Library/pnpm/store` cannot
   cross volumes, running `pnpm install` directly in your own shell inside a
