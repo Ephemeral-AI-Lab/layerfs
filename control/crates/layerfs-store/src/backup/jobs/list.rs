@@ -271,11 +271,21 @@ pub fn store_heads(home: &Path, record: &StoreRecord) -> Result<String, String> 
         return Err(format!("Store {store} is a PostgreSQL database"));
     }
     let store_ref = record.store_ref().map_err(|refusal| refusal.message)?;
-    let executor = executor::plan(home, store_ref).map_err(|refusal| refusal.message)?;
+    let mut executor = executor::plan(home, store_ref).map_err(|refusal| refusal.message)?;
+    heads_on(home, store, &mut executor)
+}
+
+/// [`store_heads`] of Store `store` through an `executor` already planned
+/// for it, such as `backup.create`'s own (#1240).
+pub(crate) fn heads_on(
+    home: &Path,
+    store: &str,
+    executor: &mut Executor,
+) -> Result<String, String> {
     match executor {
         Executor::Local => remote::heads(&paths::store_file(home, store))
             .map(|heads| layerfs_protocol::sdk::hex(&heads)),
-        Executor::Worker(mut worker) => {
+        Executor::Worker(worker) => {
             let frame = StepFrame::on(store, StoreStep::Heads);
             let answer = worker
                 .read("store.file", frame.encode(), executor::READ)

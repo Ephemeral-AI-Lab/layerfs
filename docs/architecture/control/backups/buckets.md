@@ -207,7 +207,7 @@ it sends:
 | --- | --- | --- |
 | `backup.connect`, `backup.list` | ListObjectsV2, HEAD | `s3:ListBucket`, `s3:GetObject` |
 | `backup.restore` | HEAD, GET | `s3:GetObject` |
-| `backup.create` | HEAD, PUT or multipart create, part, complete; abort on failure | `s3:PutObject`, `s3:AbortMultipartUpload` |
+| `backup.create` | HEAD, PUT or multipart create, part, complete; abort on failure; one HEAD only for a Store unchanged since its copy (#1240) | `s3:PutObject`, `s3:AbortMultipartUpload` |
 | stale-piece removal after a smaller upload | HEAD, DELETE | `s3:DeleteObject` |
 
 A key with read access only connects, lists and restores; its create is

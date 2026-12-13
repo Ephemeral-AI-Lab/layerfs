@@ -6,13 +6,15 @@ use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::backup::bucket::connect::{create_with, BackupCreate};
 
-/// Its answer: the file and its size.
+/// Its answer: the file and its size; `unchanged` when nothing was sent
+/// (#1240).
 const FORM: Form = Form::of(
     &["file", "size"],
-    &[],
+    &["unchanged"],
     &[
         "file",
         "size",
+        "unchanged",
         "outcome",
         "store",
         "bucket",

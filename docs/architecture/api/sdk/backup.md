@@ -193,13 +193,23 @@ Node    await layerfs.backup.create(store, bucket, { file, on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | `file`, `size` |
-| long | `file, size, outcome, store, bucket, object, sha256, heads_sha256` |
+| short | `file`, `size`; when set: `unchanged` |
+| long | `file, size, unchanged, outcome, store, bucket, object, sha256, heads_sha256` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
 Uploads a consistent snapshot of a sqlite Store and links the two, refusing
 to overwrite a copy this home did not last write there
 ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)).
+A Store unchanged since its link last moved that file (its heads, history
+and the paths its projects hide, are the link's, the rule a restore uses
+to replace a Store) is not sent again when the bucket still holds that copy,
+written by this home and with the link's sha256: the create stats the
+object once, records no `op`, sends no progress and answers
+`unchanged: true` with `outcome: "unchanged"` and the link's copy
+(#1240). Anything else, a recorded `sending`, a failed transfer the link records
+(`attempt`) or a failed create's `last_op` included, backs up as below; a failed stat is the call's answer. A
+`store upgrade` moves no head: a create after an upgrade alone answers
+`unchanged`, and a restore brings that copy to the latest format.
 `--file` defaults to the Store's name: `[A-Za-z0-9._-]`, at most 128, no
 leading dot ([`registry.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/registry.rs)).
 It is recorded as the Store's `op` (`backup`), so every client reads the
@@ -220,7 +230,7 @@ leaves that copy known: the next `backup create` replaces it instead of
 refusing `Conflict`. A failure leaves the link as it
 was, apart from a `sending` the create already wrote, and writes what was
 tried to its `attempt`. The long form is `file,
-size, outcome, store, bucket, object, sha256, heads_sha256`.
+size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 
 | Refusal | When |
 | --- | --- |
