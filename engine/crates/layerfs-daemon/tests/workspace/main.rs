@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod apfs_guards;
 #[cfg(target_os = "macos")]
+mod apfs_merge_reconcile;
+#[cfg(target_os = "macos")]
 mod apfs_r12_guards;
 #[cfg(target_os = "macos")]
 mod apfs_r7_guards;

@@ -631,7 +631,7 @@ impl Service {
         };
         #[cfg(target_os = "macos")]
         if let ExportBackend::Apfs(apfs) = backend {
-            apfs.apply_installed(workspace, installed)
+            apfs.apply_installed(workspace, shown, installed)
                 .map_err(|detail| {
                     kernel_failure(ControlCode::Failed, "commit:invalidate", detail)
                 })?;
