@@ -304,6 +304,7 @@ project, Branches, a Workspace and a Commit.
 | `Unsupported` for a SQLite Store | The Store is not on a local ext4, xfs or btrfs (Linux) or apfs or hfs (macOS) disk | Keep `LAYERFS_ROOT` on a local disk; in WSL2, not under `/mnt/c` |
 | Host mode refused as a non-root user on Linux | `fusermount3` is missing | Install `fuse3` |
 | `sandbox create` refused `Unavailable`: `the forward chain FORWARD of table ip filter drops what it does not accept` | Docker Engine's `FORWARD` policy drops the Sandboxes' traffic (Linux and WSL2) | Add the two `DOCKER-USER` rules ([Use `docker` Sandboxes](#use-docker-sandboxes)) |
+| `npm install` in `api/mcp` fails with `EBADPLATFORM` on a macOS or Linux-arm64 source tree | npm checks the linked `api/node` manifest, whose `os`/`cpu`/`libc` describe the published Linux-x64 artifact; the check also applies to `file:` links, so the SDK install is refused before the addon build is even tried. (Windows development runs in WSL2 on x64 with glibc, where the manifest passes — arm64 WSL2 does not — and there is no native-Windows addon build.) | On a macOS or Linux-arm64 host, first build the addon for the host (`npm --prefix api run build:native` from the repository root), then install with `npm install --force` (same for `npm ci`) in `api/mcp`. The platform fields protect the published tarball — they must stay. `--force` bypasses npm's platform, engine and peer-dependency checks for this install; it does not build or select any addon |
 
 ## Remove what the install made
 

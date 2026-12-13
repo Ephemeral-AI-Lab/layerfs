@@ -34,6 +34,10 @@ registry, no network:
 ```bash
 cd api/mcp
 npm install --no-audit --no-fund   # links ../node, installs the SDK
+# off Linux x64 with glibc (macOS, arm64, musl) npm refuses the linked
+# ../node: its os/cpu/libc describe the published Linux-x64 artifact.
+# There, build the addon for this host first (npm --prefix .. run build:native),
+# then install with: npm install --no-audit --no-fund --force
 node src/server.js --help
 ```
 
