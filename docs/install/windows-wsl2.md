@@ -174,9 +174,13 @@ server, which runs as root and so is refused every access. Mount with
 once (it lets every user's FUSE mounts ask for `allow_other`). The line
 must end in a newline: `fusermount3` skips a last line without one, such as
 `printf user_allow_other | sudo tee -a` leaves, and so does LayerFS's check.
+The first command below ends the file's last line with a newline if it has
+none (an append would otherwise join the two lines into one); the second
+adds the line only when it is missing, so both are safe to run again.
 
 ```bash
-echo user_allow_other | sudo tee -a /etc/fuse.conf
+sudo sed -i -e '$a\' /etc/fuse.conf
+grep -qx user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf
 mkdir -p ~/ws && chmod 700 ~/ws && mkdir ~/ws/win
 layerfs branch fork shop/api win main
 layerfs workspace mount shop/api win --host --path ~/ws/win --allow-other
@@ -289,7 +293,7 @@ sudo unshare --net bash -euo pipefail -c '
 | `store create` refuses with `is on a 9p filesystem (WSL2 serves the Windows drives under /mnt with it)` (before #1206: `has mode 0777 ... requires a private directory (mode 0700)`, whose `chmod 700` has no effect there) | `LAYERFS_ROOT` is on `/mnt/c/...` (9p DrvFs), which exposes `0777` whatever `chmod` does and is also rejected by the SQLite Store filesystem guard (`ext4`, `xfs` or `btrfs` only) | Set `LAYERFS_ROOT` to a path on WSL2's Linux ext4 filesystem (e.g. `~/.layerfs` or `/tmp/demo`) |
 | `workspace mount --host --path /mnt/c/...` refuses `InvalidInput` with `mount target ... is on a 9p filesystem` (before #1206: `fusermount3: mounting over filesystem type 0x01021997 is forbidden`) | fusermount3 mounts on no 9p folder, and WSL2's Windows drives are 9p | Mount on an empty folder on WSL2's Linux filesystem (e.g. under `~`), or leave out `--path` |
 | `PermissionDenied` (`Access is denied`) when opening a mounted `--host` Workspace from Windows Explorer or PowerShell via `\\wsl.localhost\<distro>\...` | Host mode mounts FUSE as your Linux user without `allow_other` by default ([`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)); WSL2's `plan9` server runs as `root` (uid `0`, switching only its filesystem uid to your user per request), which the kernel FUSE driver then refuses | Mount with `--allow-other` ([Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs)), or work from inside WSL2 (WSL terminal, `layerfs workspace exec`, or VS Code / editor **Remote - WSL**, which runs as your Linux user) |
-| `--allow-other` refused `Unsupported`: `/etc/fuse.conf does not hold user_allow_other` | `fusermount3` grants `allow_other` to an ordinary user only with that setting | `echo user_allow_other \| sudo tee -a /etc/fuse.conf`, then mount again |
+| `--allow-other` refused `Unsupported`: `/etc/fuse.conf does not hold user_allow_other` | `fusermount3` grants `allow_other` to an ordinary user only with that setting | Add the line as [Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs) shows (it ends the file's last line first), then mount again |
 | `no sealed Linux bundle at <dir>` or `no LayerFS daemon at <dir>/layerfs-daemon` | Building from source puts `layerfs-daemon` in `target/debug/` or `target/release/`, with no sealed bundle beside it | Seal one into the build folder with `python3 tools/linux_bundle.py seal --dest <build folder>` (`target` for a cargo build), which puts it at `bundle/linux-x86_64/` beside the build's `bin/`, the `<dir>` the message names |
 | `home doctor` reports `machine:docker error ... /var/run/docker.sock does not answer` | Docker Desktop is stopped or its WSL2 integration is disabled for this distro | Expected when using only `linux-host` / `--host`. To use the `docker` machine, enable Docker Desktop's WSL2 integration for your distro and provide a sealed Linux bundle |
 | `sandbox create` refuses with `net.ipv4.ip_forward=0` | WSL2 starts with IPv4 forwarding disabled | Run `sudo sysctl -w net.ipv4.ip_forward=1` |
