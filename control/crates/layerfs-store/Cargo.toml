@@ -34,8 +34,10 @@ local_folder = []
 # The shared S3 API client: one-attempt SigV4 over HTTP/1.1, multipart.
 s3_api = []
 # https:// remotes: Cloudflare R2, MinIO behind TLS, checked against the
-# system's roots. Off by default; the sealed Linux build the worker runs
-# turns it on.
+# system's roots. Off by default; the host's `layerfs` is built with it
+# (`--features layerfs-cli/tls`, docs/install). A machine's worker is
+# built without it and needs none: the caller's process sends every bucket
+# request, and a worker only stages and serves bytes (backup/jobs/create.rs).
 tls = ["s3_api", "dep:native-tls"]
 # The MinIO provider over the S3 API.
 minio = ["s3_api"]

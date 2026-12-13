@@ -122,7 +122,8 @@ layerfs --version --json    # the same .commit, .dirty false, .features lists tl
   new command at their next call.
 - Only the command on this computer changes. The sealed bundle's worker is
   built with `--no-default-features` (`tools/linux_bundle.py`), so it has
-  no `tls` either way.
+  no `tls`, and needs none: the calling process sends every bucket request,
+  and a worker only stages and serves bytes.
 
 ## After the update
 
