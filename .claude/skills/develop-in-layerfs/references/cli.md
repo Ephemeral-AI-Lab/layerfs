@@ -71,7 +71,7 @@ is refused.
 | `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
 | `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
 | `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |
-| `project init <project> <folder> [--progress]`; `project export <project> <folder> [--branch B]` | import; export |
+| `project init <project> <folder> [--progress]`; `project export <project> <folder> [--branch B] [--at C] [--path P] [--build-against C]` | import; export: a copy of a committed tree on this computer, into an absent or empty folder (`--path` one folder or file; a file needs an absent destination) ([work](work.md#run-on-this-computer)) |
 | `project get <project>`; `project stats <project> [--branch B]` | state; sizes (of `main` unless `--branch`) |
 
 `--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,

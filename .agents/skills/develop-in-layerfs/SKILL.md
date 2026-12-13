@@ -66,6 +66,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
 | **build Branch** | a Branch of the project `<build-store>/<name>` in a separate build Store, named like the source project, that holds build output, kept warm from task to task |
 | **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
+| **export** | a copy of a Branch's committed tree, or of one folder of it, in a folder on this computer (`project export`): what a program or a check that must run here reads. Never edited; made again after each Commit |
 
 ## Placeholders
 
@@ -105,8 +106,10 @@ The user decides. Propose these with their cost, and record the answers
 ([setup](references/setup.md#1-decide)).
 
 - **Machine:** the one the user names; else on macOS `docker`, then
-  `apple-container` or `lima`; on Linux `docker`. This host only for git, a
-  pull request or a host-only check.
+  `apple-container` or `lima`; on Linux `docker`. This host: a mount only
+  for git and a pull request; what must run here (a host program that loads
+  the build, a check that needs this platform) runs from an export
+  ([work](references/work.md#run-on-this-computer)).
 - **Store:** SQLite, unless the user asks for PostgreSQL (several machines).
   Git delivery needs a host mount, which a SQLite Store allows only on this
   host: settle how the project reaches git before the import
@@ -164,7 +167,9 @@ The user decides. Propose these with their cost, and record the answers
    file in your scratch folder or with your harness's file tools and push it
    back: the copy is stale as soon as another agent commits. Scratch is for
    notes and copies of logs. Run every check, a syntax check included, with
-   `workspace exec` in a Sandbox, never on this computer. Never edit inside
+   `workspace exec` in a Sandbox. What must run on this computer runs from
+   an export of a Commit, never from a mount or the user's folder
+   ([work](references/work.md#run-on-this-computer)). Never edit inside
    a mount or in the user's folder: a `file` call is a Commit every agent
    sees at once, and an edit in a mount is lost with it.
 9. **Guard every write that creates or replaces a file.** `file write` over
@@ -264,7 +269,7 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 | Page | Read it when |
 | --- | --- |
 | [setup](references/setup.md) | first time on a project: decide, machine, Store, Sandbox, import, the `setup` Branch, the record |
-| [work](references/work.md) | each task: edit, run, build, test, take newer `main`, resolve a conflict, resume a task |
+| [work](references/work.md) | each task: edit, run, build, test, run on this computer from an export, take newer `main`, resolve a conflict, resume a task |
 | [deliver](references/deliver.md) | delivering a task: publishing to `main`, or a pull request when the project has a git upstream; review rounds; syncing `main`; exporting |
 | [cli](references/cli.md) | every call and option, output and exit codes, sharp edges |
 | [diagnose](references/diagnose.md) | a refusal, a doctor finding, a lost Sandbox, a stale build, a full disk; reading what a run did |

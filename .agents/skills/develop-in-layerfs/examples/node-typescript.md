@@ -88,3 +88,7 @@ package to theirs ([work](../references/work.md#resolve-a-conflict)).
 - The committed install is Linux's. A project that must also build on macOS
   installs per mount from a cache in the Sandbox's `$HOME` instead, and
   commits no `node_modules`.
+- A program on macOS that loads the build (a plugin, an extension) reads
+  an export of the bundled `lib/`, with its own macOS `npm ci` beside it
+  in the run folder: never the Sandbox's `node_modules`. The export needs
+  `lib/` committed ([work](../references/work.md#run-on-this-computer)).
