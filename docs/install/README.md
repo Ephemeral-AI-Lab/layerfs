@@ -99,15 +99,20 @@ cd ~/layerfs
 On macOS:
 
 ```bash
-cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon --features layerfs-cli/tls
 ```
 
 On Linux and WSL2:
 
 ```bash
 cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox \
-  --bin layerfs --bin layerfs-daemon --bin layerfs-sandbox-helper
+  --bin layerfs --bin layerfs-daemon --bin layerfs-sandbox-helper --features layerfs-cli/tls
 ```
+
+`--features layerfs-cli/tls` lets the command reach `https://` buckets
+(Cloudflare R2, MinIO behind TLS); without it they are refused `Unsupported`.
+It adds no prerequisite: PostgreSQL Stores already build the same TLS library
+(Security.framework on macOS, `libssl-dev` on Linux).
 
 The build puts `layerfs` (and on macOS `layerfs-daemon` beside it) in
 `target/debug/`. Add `--release` for optimized binaries in `target/release/`; the
