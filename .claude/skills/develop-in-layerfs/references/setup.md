@@ -65,7 +65,11 @@ import: each step needs the one before.
 4. **Sandbox, on the same machine.** `layerfs sandbox create <sandbox>
    --machine <machine> --image <image>`, with an image that has the
    project's toolchain ([image and environment](#3-the-sandboxs-image-and-environment)).
-   One Sandbox is shared by every agent on the project.
+   One Sandbox is shared by every agent on the project. When the project
+   keeps build output, the build's fixed mount names fit once per Sandbox:
+   each agent that builds at the same time as another gets its own, from
+   the same image ([Rust example](../examples/rust-layerfs.md#a-tasks-build)).
+   Check `machine stats <machine>` before adding one.
 5. **Checks before import.** One tool call, all reads:
 
    ```bash

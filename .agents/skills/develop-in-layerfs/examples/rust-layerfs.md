@@ -42,24 +42,37 @@ plumbing Branch, under fixed names, and build exactly the commands the
 checks will run:
 
 ```bash
-layerfs branch fork --caller <caller> <project> <build>-main main || exit
-SRC=$(layerfs workspace mount --caller <caller> <project> <build>-main --sandbox <sandbox> --name <build>-src --json --detail | jq -r .commit) || exit
+H=$(layerfs branch get --caller <caller> <project> main --json | jq -r .commit)
+M=<build>-main-${H:0:12}      # a removed Branch name stays taken: one name per main head
+layerfs branch fork --caller <caller> <project> "$M" main --at "$H" || exit
+SRC=$(layerfs workspace mount --caller <caller> <project> "$M" --sandbox <sandbox> --name <build>-src --json --detail | jq -r .commit) || exit
 TGT=$(layerfs workspace mount --caller <caller> <build-store>/<name>-target <build> --sandbox <sandbox> --name <build>-target --writeback --json | jq -r .path) || exit
 layerfs commit diff --caller <caller> <project> "$SRC" --from <built> --limit 1000 --json | jq -r '.items[].path | ltrimstr("/")' \
   | layerfs workspace exec --caller <caller> <sandbox>:<build>-src 'xargs -r -d "\n" touch -c --' --stdin
 layerfs workspace exec --caller <caller> <sandbox>:<build>-src '
   cargo test --locked --workspace --tests --no-run &&
   cargo clippy --locked --keep-going --workspace --all-targets -- -D warnings
-  rm -rf $CARGO_TARGET_DIR/debug/incremental' --env CARGO_TARGET_DIR="$TGT" <the build profile> --env CARGO_BUILD_JOBS=4
+  rc=$?; rm -rf $CARGO_TARGET_DIR/debug/incremental; exit $rc' --env CARGO_TARGET_DIR="$TGT" <the build profile> --env CARGO_BUILD_JOBS=4
+rc=$?
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard
+if [ $rc -ne 0 ]; then     # never save a build you did not see pass
+  layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
+  layerfs branch remove --caller <caller> <project> "$M"
+  exit $rc
+fi
 # prune old variants (below), then:
 layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m "main build, source $SRC" || exit
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
-layerfs branch remove --caller <caller> <project> <build>-main
+layerfs branch remove --caller <caller> <project> "$M"
 ```
 
 - `<built>` is the `source` in `<build>`'s last Commit message; skip the
   freshness step only on a new target.
+- The exit code is the build's, not the cleanup's: a failed build or a
+  failed clippy saves nothing, and `<build>` keeps the last good build.
+- The plumbing Branch is named after `main`'s head because a removed name
+  stays taken until the Store is compacted: a fixed `<build>-main` works
+  once.
 - Clippy's flags are the gate's: a different flag rechecks every crate.
 - **Prune old variants before the commit:** keep the executables
   `cargo test --locked --workspace --tests --no-run --message-format=json`
@@ -88,8 +101,11 @@ exit $rc
 ```
 
 - Same mount names as the main build: the same paths keep cargo's records
-  valid. A second mount of `<build>-target` in the same Sandbox is refused
-  `Exists`; two agents at once each use their own Sandbox.
+  valid. A Workspace's path follows its name alone, the same in every
+  Sandbox, so one Sandbox holds one `<build>-target` at a time: a second
+  mount is refused `Exists`. Two agents that build at the same time each
+  use their own Sandbox, with the same names, and both stay warm
+  ([several agents](multi-agent.md#the-leads-instructions-to-each-piece)).
 - With no change since the main build, the test build compiles nothing
   (5 s on a fresh mount, 2026-12-13).
 
@@ -153,7 +169,8 @@ then work on `<task>-tN` over the main build, with the freshness step
   `cargo test` only.
 - **A change in a low crate is slow with any shape:** recompiling the crates
   above it dominates (412 s for one in a 23-crate workspace).
-- A new mount name or Sandbox gives a new path and a full rebuild.
+- A new mount name gives a new path and a full rebuild. The same name in
+  another Sandbox keeps the path, and the build stays warm.
 - Never build into a target inside a macOS host mount: parallel rustc fails
   there (E0463).
 
