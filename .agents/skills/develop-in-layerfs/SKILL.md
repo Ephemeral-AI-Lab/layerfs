@@ -111,8 +111,10 @@ The user decides. Propose these with their cost, and record the answers
   the build, a check that needs this platform) runs from an export
   ([work](references/work.md#run-on-this-computer)).
 - **Store:** SQLite, unless the user asks for PostgreSQL (several machines).
-  Git delivery needs a host mount, which a SQLite Store allows only on this
-  host: settle how the project reaches git before the import
+  Git delivery needs the tree where the user's git credentials are, most
+  often a host mount ([where git runs](references/deliver.md#where-git-and-gh-run)),
+  which a SQLite Store allows only on this host: settle how the project
+  reaches git before the import
   ([setup](references/setup.md#1-decide)).
 - **Dependencies:** committed when installing is slow. **Build output:**
   rebuilt per mount, unless building is slow; then kept in a second Store,

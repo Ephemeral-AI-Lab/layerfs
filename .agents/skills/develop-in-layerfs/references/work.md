@@ -13,6 +13,11 @@ layerfs branch fork --caller <caller> <project> <task> main
 
 - Fork from `setup` instead while the project's `setup` Branch is not yet
   published ([setup](setup.md#2-in-order), step 9).
+- Fork from another task's Branch only when your change needs work that is
+  not on `main` yet (a program that loads the build already runs it, say),
+  and name that base in your report. Until the base merges,
+  `commit diff <task> --from <base>` is your change, and it is delivered
+  after the base ([deliver](deliver.md#open-the-pull-request)).
 - A fork copies nothing and takes well under a second.
 - Never write to another agent's Branch.
 
