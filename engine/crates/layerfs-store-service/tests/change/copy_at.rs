@@ -5,6 +5,7 @@
 //! hold is `NoSuchPath` naming it.
 use crate::support::Fixture;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::fmt::Write as _;
 use std::fs;
 
 fn t(text: &str) -> SdkValue {
@@ -13,9 +14,10 @@ fn t(text: &str) -> SdkValue {
 
 /// Lines enough to pass the chunking cutoff and several read windows.
 fn big() -> String {
-    (0..6000)
-        .map(|n| format!("line {n}: {}\n", "abcdefghij".repeat(n % 7 + 1)))
-        .collect()
+    (0..6000).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "line {n}: {}", "abcdefghij".repeat(n % 7 + 1));
+        out
+    })
 }
 
 /// Bytes that are no text: a NUL and every byte value, repeated.
