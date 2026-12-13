@@ -15,13 +15,20 @@ use layerfs_daemon::{
     Owner,
 };
 use layerfs_history::{BranchId, CommitOutcome, WorkspaceId};
+use layerfs_os::process::{
+    detach_disk, di2_attach, di2_attach_count, mount_apfs_volume, unmount_path,
+};
 use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl, WorkspaceToken};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
 };
 
 struct MountGuard<'a> {
@@ -50,13 +57,25 @@ fn start_apfs_service(
     apfs_work: PathBuf,
     cold_nfs: bool,
 ) -> Service {
+    start_apfs_service_with_helper(
+        store, owner, mounts, apfs_cache, apfs_work, cold_nfs, !cold_nfs,
+    )
+}
+
+fn start_apfs_service_with_helper(
+    store: &Arc<layerfs_daemon::store::Store>,
+    owner: &Owner,
+    mounts: PathBuf,
+    apfs_cache: PathBuf,
+    apfs_work: PathBuf,
+    cold_nfs: bool,
+    nfs_mount_ok: bool,
+) -> Service {
     fs::create_dir_all(&mounts).unwrap();
-    // Use `/usr/bin/false` for NFS mount when `cold_nfs` is enabled so any
-    // unexpected fallback to NFSv3 fails immediately instead of silently no-oping.
-    let mount_helper = if cold_nfs {
-        Helper(vec!["/usr/bin/false".into()])
-    } else {
+    let mount_helper = if nfs_mount_ok {
         Helper(vec!["/usr/bin/true".into()])
+    } else {
+        Helper(vec!["/usr/bin/false".into()])
     };
     let noop = Helper(vec!["/usr/bin/true".into()]);
     let uid = nix::unistd::getuid().as_raw();
@@ -173,6 +192,22 @@ fn mount_fstype(dir: &Path) -> String {
         .to_owned()
 }
 
+struct RawAttachGuard {
+    mount_point: Option<PathBuf>,
+    whole_dev: Option<String>,
+}
+
+impl Drop for RawAttachGuard {
+    fn drop(&mut self) {
+        if let Some(mnt) = self.mount_point.take() {
+            let _ = unmount_path(&mnt, false);
+        }
+        if let Some(dev) = self.whole_dev.take() {
+            let _ = detach_disk(&dev, false, Duration::from_secs(8));
+        }
+    }
+}
+
 #[test]
 fn r12_pure_blank_templates_pass_fsck() {
     let f = crate::fixture::Fixture::new("apfs-r12-blank");
@@ -184,16 +219,182 @@ fn r12_pure_blank_templates_pass_fsck() {
         ("tpl-16g-4k.raw", 4_096usize, 16u64 * 1024 * 1024 * 1024),
         ("tpl-64g-4k.raw", 4_096usize, 64u64 * 1024 * 1024 * 1024),
     ];
+    let done = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let done_bg = Arc::clone(&done);
+    let obs_bg = Arc::clone(&observed);
+    let dir_bg = dir.clone();
+    let watcher = std::thread::spawn(move || {
+        while !done_bg.load(Ordering::Acquire) {
+            let imgs = attached_images_under(&dir_bg);
+            if !imgs.is_empty() {
+                obs_bg.lock().unwrap().extend(imgs);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let before_attaches = di2_attach_count();
     for (name, bs, bytes) in cases {
         let p = dir.join(name);
         write_blank_apfsx_template(&p, bs, bytes)
             .unwrap_or_else(|e| panic!("write_blank_apfsx_template({name}): {e}"));
-        assert!(
-            attached_images_under(&dir).is_empty(),
-            "pure-Rust blank synthesizer must not attach any DiskImages2 image"
-        );
         run_fsck(&p);
     }
+    let after_attaches = di2_attach_count();
+    done.store(true, Ordering::Release);
+    watcher.join().unwrap();
+
+    assert_eq!(
+        after_attaches, before_attaches,
+        "pure-Rust blank synthesizer must perform zero di2_attach calls during generation"
+    );
+    let during = observed.lock().unwrap().clone();
+    assert!(
+        during.is_empty(),
+        "observed attached DiskImages2 images during blank template generation: {during:?}"
+    );
+    assert!(
+        attached_images_under(&dir).is_empty(),
+        "attached DiskImages2 images remained after blank template generation"
+    );
+    f.cleanup();
+}
+
+#[test]
+fn r12_blank_templates_real_attach_write_remount_read() {
+    let f = crate::fixture::Fixture::new("apfs-r12-vol");
+    let dir = f.host.directory.join("vol-check");
+    fs::create_dir_all(&dir).unwrap();
+
+    let big_block: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 31) & 0xff) as u8)
+        .collect();
+    let cases = [
+        ("16k", 16_384usize, 16u64 * 1024 * 1024 * 1024),
+        ("4k", 4_096usize, 16u64 * 1024 * 1024 * 1024),
+        ("64g", 4_096usize, 64u64 * 1024 * 1024 * 1024),
+    ];
+
+    for (label, bs, bytes) in cases {
+        let img = dir.join(format!("rw-{label}.raw"));
+        let mnt = dir.join(format!("mnt-{label}"));
+        fs::create_dir_all(&mnt).unwrap();
+
+        let before_gen = di2_attach_count();
+        write_blank_apfsx_template(&img, bs, bytes)
+            .unwrap_or_else(|e| panic!("write_blank_apfsx_template({label}): {e}"));
+        assert_eq!(di2_attach_count(), before_gen);
+
+        // Phase 1: attach, mount, write 1000 files + 64 MiB + case-sensitive pair, delete 334, unmount & detach.
+        let before_att = di2_attach_count();
+        let (whole, vol_opt) = di2_attach(img.to_str().unwrap(), None, true)
+            .unwrap_or_else(|e| panic!("di2_attach({label}) write phase: {e}"));
+        assert!(
+            di2_attach_count() > before_att,
+            "di2_attach_count must observe real DiskImages2 attach"
+        );
+        let vol = vol_opt.unwrap_or_else(|| panic!("no APFS volume for {label} ({whole})"));
+        let mut guard = RawAttachGuard {
+            mount_point: None,
+            whole_dev: Some(whole.clone()),
+        };
+        mount_apfs_volume(&vol, &mnt, true, true)
+            .unwrap_or_else(|e| panic!("mount_apfs_volume({label}) write phase: {e}"));
+        guard.mount_point = Some(mnt.clone());
+
+        for d in 0..10usize {
+            let sub = mnt.join(format!("d{d}"));
+            fs::create_dir_all(&sub).unwrap();
+            for i in 0..100usize {
+                let idx = d * 100 + i;
+                fs::write(
+                    sub.join(format!("f{i}")),
+                    format!("payload-{label}-{idx}\n"),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(mnt.join("Case.txt"), b"UPPER\n").unwrap();
+        fs::write(mnt.join("case.txt"), b"lower\n").unwrap();
+        {
+            use std::io::Write;
+            let mut big = fs::File::create(mnt.join("big64m.bin")).unwrap();
+            for _ in 0..64 {
+                big.write_all(&big_block).unwrap();
+            }
+        }
+        for d in 0..10usize {
+            for i in 0..100usize {
+                let idx = d * 100 + i;
+                if idx % 3 == 0 {
+                    fs::remove_file(mnt.join(format!("d{d}/f{i}"))).unwrap();
+                }
+            }
+        }
+        unmount_path(&mnt, false).unwrap_or_else(|e| panic!("unmount({label}) write: {e}"));
+        guard.mount_point = None;
+        detach_disk(&whole, false, Duration::from_secs(8))
+            .unwrap_or_else(|e| panic!("detach({label}) write: {e}"));
+        guard.whole_dev = None;
+
+        // Phase 2: remount and verify persisted files, deletions, case-sensitivity, and 64 MiB payload.
+        let (whole2, vol_opt2) = di2_attach(img.to_str().unwrap(), None, true)
+            .unwrap_or_else(|e| panic!("di2_attach({label}) read phase: {e}"));
+        let vol2 = vol_opt2.unwrap_or_else(|| panic!("no APFS volume on remount {label}"));
+        let mut guard2 = RawAttachGuard {
+            mount_point: None,
+            whole_dev: Some(whole2.clone()),
+        };
+        mount_apfs_volume(&vol2, &mnt, true, true)
+            .unwrap_or_else(|e| panic!("mount_apfs_volume({label}) read phase: {e}"));
+        guard2.mount_point = Some(mnt.clone());
+
+        let mut present = 0usize;
+        let mut removed = 0usize;
+        for d in 0..10usize {
+            for i in 0..100usize {
+                let idx = d * 100 + i;
+                let p = mnt.join(format!("d{d}/f{i}"));
+                if idx % 3 == 0 {
+                    assert!(!p.exists(), "{label}: deleted file {idx} reappeared");
+                    removed += 1;
+                } else {
+                    assert_eq!(
+                        fs::read_to_string(&p).unwrap(),
+                        format!("payload-{label}-{idx}\n")
+                    );
+                    present += 1;
+                }
+            }
+        }
+        assert_eq!((present, removed), (666, 334));
+        assert_eq!(fs::read(mnt.join("Case.txt")).unwrap(), b"UPPER\n");
+        assert_eq!(fs::read(mnt.join("case.txt")).unwrap(), b"lower\n");
+        {
+            use std::io::Read;
+            let mut big = fs::File::open(mnt.join("big64m.bin")).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            for chunk in 0..64 {
+                big.read_exact(&mut buf).unwrap();
+                assert_eq!(
+                    buf, big_block,
+                    "{label}: big64m.bin mismatch at MiB {chunk}"
+                );
+            }
+            assert_eq!(big.read(&mut [0u8; 1]).unwrap(), 0);
+        }
+
+        unmount_path(&mnt, false).unwrap_or_else(|e| panic!("unmount({label}) read: {e}"));
+        guard2.mount_point = None;
+        detach_disk(&whole2, false, Duration::from_secs(8))
+            .unwrap_or_else(|e| panic!("detach({label}) read: {e}"));
+        guard2.whole_dev = None;
+        run_fsck(&img);
+        let _ = fs::remove_file(&img);
+    }
+
+    assert!(attached_images_under(&dir).is_empty());
     f.cleanup();
 }
 
@@ -299,6 +500,140 @@ fn r12_wal_second_mount_stays_on_apfs_and_trashes_bookkeeping() {
 }
 
 #[test]
+fn r12_directory_named_assets_db_routes_cold_nfs() {
+    let f = crate::fixture::Fixture::new("apfs-r12-assets-dir");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g1, p1) = mount_ws(&svc_seed, branch, 214);
+    fs::create_dir_all(p1.join("assets.db")).unwrap();
+    fs::write(p1.join("assets.db/data.txt"), b"dir-not-sqlite\n").unwrap();
+    fs::create_dir_all(p1.join("d0")).unwrap();
+    fs::write(p1.join("d0/f0"), b"hello\n").unwrap();
+    commit_ws(&svc_seed, g1.token.unwrap(), "dir-named-assets-db");
+    unmount_ws(g1, true);
+    drop(svc_seed);
+
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let svc_cold = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        true,
+    );
+    let Reply::Bound { token, .. } = svc_cold
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([215; 32]).unwrap(),
+            branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound reply");
+    };
+    let _guard = MountGuard {
+        service: &svc_cold,
+        token: Some(token),
+    };
+    let before = di2_attach_count();
+    let attach_reply = svc_cold.execute_control(&Request::Attach(token));
+    let after = di2_attach_count();
+    // With `/usr/bin/false` as the NFS mount helper, taking cold NFS fails at
+    // NFS mount without attaching any APFS disk image.
+    assert!(
+        attach_reply.is_err(),
+        "cold tree with directory /assets.db must take cold NFS (not APFS), got: {attach_reply:?}"
+    );
+    assert_eq!(
+        after, before,
+        "directory /assets.db must not trigger an APFS DiskImages2 attach"
+    );
+    drop(_guard);
+    drop(svc_cold);
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
+fn r12_late_wal_past_first_64_root_entries_stays_on_apfs() {
+    let f = crate::fixture::Fixture::new("apfs-r12-late-wal");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g1, p1) = mount_ws(&svc_seed, branch, 216);
+    for i in 1..=80usize {
+        fs::create_dir(p1.join(format!("a{i:02}"))).unwrap();
+    }
+    let sql1 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p1.join("z.db"))
+        .arg("PRAGMA journal_mode=WAL; CREATE TABLE item(value); INSERT INTO item VALUES (7); SELECT value FROM item;")
+        .output()
+        .unwrap();
+    assert!(
+        sql1.status.success(),
+        "seed WAL failed: {}",
+        String::from_utf8_lossy(&sql1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&sql1.stdout), "wal\n7\n");
+    commit_ws(&svc_seed, g1.token.unwrap(), "late-wal");
+    unmount_ws(g1, true);
+    drop(svc_seed);
+
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let svc_cold = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        true,
+    );
+    let (g2, p2) = mount_ws(&svc_cold, branch, 217);
+    assert!(
+        mount_fstype(&p2).contains("(apfs,"),
+        "late top-level z.db past 80 dirs must stay on apfs, got: {}",
+        mount_fstype(&p2)
+    );
+    let sql2 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p2.join("z.db"))
+        .arg("PRAGMA journal_mode=WAL; SELECT value FROM item;")
+        .output()
+        .unwrap();
+    assert!(
+        sql2.status.success(),
+        "remount WAL query failed: {}",
+        String::from_utf8_lossy(&sql2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&sql2.stdout), "wal\n7\n");
+    unmount_ws(g2, true);
+    drop(svc_cold);
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
 fn r12_lazy_oracle_bitset_compaction_and_pruning() {
     // 1. Atomic bitset across multiple 64-bit words.
     let tracker = Arc::new(LazyBlockTracker::new(200));
@@ -369,4 +704,122 @@ fn r12_lazy_oracle_bitset_compaction_and_pruning() {
     assert_eq!(o2.untouched_descendant_count(b"sub"), Some(10));
     o2.disable();
     assert_eq!(o2.untouched_descendant_count(b"sub"), None);
+}
+
+#[test]
+fn r12_large_unseen_root_cold_nfs_then_primed_lazy_apfs() {
+    use std::io::{Read, Write};
+
+    let f = crate::fixture::Fixture::new("apfs-r12-large-cold-nfs");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    // Seed a multi-directory root > LOCAL_SYNTH_MAX_BYTES (180 MiB > 160 MiB).
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g1, p1) = mount_ws(&svc_seed, branch, 220);
+    fs::create_dir_all(p1.join("sub")).unwrap();
+    for (name, byte) in [("big0.bin", b'A'), ("big1.bin", b'B'), ("big2.bin", b'C')] {
+        let chunk = vec![byte; 1024 * 1024];
+        let mut out = fs::File::create(p1.join("sub").join(name)).unwrap();
+        for _ in 0..60 {
+            out.write_all(&chunk).unwrap();
+        }
+    }
+    fs::write(p1.join("sub/note.txt"), b"hello-large\n").unwrap();
+    commit_ws(&svc_seed, g1.token.unwrap(), "seed-180mib");
+    unmount_ws(g1, true);
+    drop(svc_seed);
+
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+
+    // 1. Cold unseen > 160 MiB root must route to cold NFS with zero APFS attach.
+    let svc_fail_nfs = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        true,
+    );
+    let Reply::Bound { token, .. } = svc_fail_nfs
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([221; 32]).unwrap(),
+            branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound reply");
+    };
+    let _guard = MountGuard {
+        service: &svc_fail_nfs,
+        token: Some(token),
+    };
+    let before = di2_attach_count();
+    let attach_reply = svc_fail_nfs.execute_control(&Request::Attach(token));
+    let after = di2_attach_count();
+    assert!(
+        attach_reply.is_err(),
+        "cold unseen > 160 MiB root must take cold NFS (not APFSX), got: {attach_reply:?}"
+    );
+    assert_eq!(
+        after, before,
+        "cold unseen > 160 MiB root must perform zero di2_attach calls on first mount"
+    );
+    drop(_guard);
+    drop(svc_fail_nfs);
+
+    // 2. Sustained cold mount primes PrimedLazy in background; 2nd mount in the
+    //    same daemon attaches APFSX Lazy HTTP and reads payloads cleanly.
+    let svc_prime = start_apfs_service_with_helper(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts3"),
+        apfs_cache,
+        apfs_work,
+        true,
+        true,
+    );
+    let before_nfs = di2_attach_count();
+    let (g_nfs, _p_nfs) = mount_ws(&svc_prime, branch, 222);
+    assert_eq!(
+        di2_attach_count(),
+        before_nfs,
+        "first sustained mount of unseen > 160 MiB root must stay on cold NFS"
+    );
+    std::thread::sleep(Duration::from_millis(800));
+
+    let (g_apfs, p_apfs) = mount_ws(&svc_prime, branch, 223);
+    assert!(
+        mount_fstype(&p_apfs).contains("(apfs,"),
+        "second mount after priming must attach APFSX Lazy HTTP, got: {}",
+        mount_fstype(&p_apfs)
+    );
+    assert_eq!(
+        fs::read(p_apfs.join("sub/note.txt")).unwrap(),
+        b"hello-large\n"
+    );
+    for (name, byte) in [("big0.bin", b'A'), ("big1.bin", b'B'), ("big2.bin", b'C')] {
+        let path = p_apfs.join("sub").join(name);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60 * 1024 * 1024);
+        let mut head = [0u8; 4096];
+        fs::File::open(&path)
+            .unwrap()
+            .read_exact(&mut head)
+            .unwrap();
+        assert!(head.iter().all(|&b| b == byte), "{name} head mismatch");
+    }
+    unmount_ws(g_apfs, true);
+    unmount_ws(g_nfs, true);
+    drop(svc_prime);
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
 }

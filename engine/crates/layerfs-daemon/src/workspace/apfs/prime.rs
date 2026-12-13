@@ -1,23 +1,22 @@
 //! First mount of an unseen tree over NFSv3, then an APFSX image of that
 //! tree for the mounts after it.
 //!
-//! A cold mount of a multi-directory root that no parked volume or cached
-//! image serves pays, before Ready, the whole APFSX synthesis plus one
-//! `DiskImages2` attach and container probe. When the daemon enables it
-//! ([`ApfsCache::enable_cold_nfs`], production startup only), such a root
-//! with at most [`LOCAL_SYNTH_MAX_BYTES`] of regular-file bytes (and no
-//! SQLite WAL database files at root) is mounted over the loopback NFSv3
-//! export instead, whose mount reads nothing ahead.
+//! A cold mount of a multi-directory root that no parked volume, cached
+//! image, or in-memory primed lazy backing serves pays, before Ready, the whole
+//! APFSX synthesis plus one `DiskImages2` attach and container probe. When the
+//! daemon enables it ([`ApfsCache::enable_cold_nfs`], production startup only),
+//! such a root (with no SQLite WAL database regular files at root) is mounted
+//! over the loopback NFSv3 export instead, whose mount reads nothing ahead.
 //!
 //! Background priming uses one low-QoS debounced worker that waits a short
 //! quiet window ([`PRIME_QUIET_WINDOW`]) before reading the Store so short
 //! one-shot `Exec`/`Commit` calls and tight mount-commit-unmount loops pay
 //! zero background CPU/SQLite/SSD contention. Sustained mounts (or a second
-//! mount of the same root in the same daemon) synthesize and promote the
-//! root's APFSX image into `apfs-cache/roots/` keyed by content identity.
+//! mount of the same root in the same daemon) synthesize and promote roots up
+//! to [`LOCAL_SYNTH_MAX_BYTES`] into `apfs-cache/roots/` and retain larger
+//! roots in a 1-entry in-memory `PrimedLazy` cache keyed by content identity.
 use super::{
-    image::{content_cache_key, ApfsCache},
-    service::{classify_flat_root, FlatRootKind},
+    image::{content_cache_key, ApfsCache, PrimedLazy},
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
 };
 use crate::store::BoundWorkspace;
@@ -126,10 +125,10 @@ impl ApfsCache {
     }
 
     /// Returns `Some((cache_key, root_serial))` when `workspace` should mount
-    /// over NFSv3 now and queue background priming: enabled, no parked volume
-    /// and no cached image of its content key, a `General` root without SQLite
-    /// WAL files at root, and at most [`LOCAL_SYNTH_MAX_BYTES`] of recorded
-    /// regular-file bytes. `None` keeps the APFSX attach.
+    /// over NFSv3 now and queue background priming: enabled, no parked volume,
+    /// cached image, or in-memory primed lazy backing for its content key, and
+    /// a `General` root without SQLite WAL regular files at root. `None` keeps
+    /// the APFSX attach.
     pub(crate) fn cold_nfs_root(&self, workspace: &BoundWorkspace) -> Option<(ObjectId, u64)> {
         if !self.primer.enabled.load(Ordering::Acquire) {
             return None;
@@ -137,15 +136,18 @@ impl ApfsCache {
         let operation = workspace.operation().ok()?;
         let base = operation.workspace().base().ok()?;
         let cache_key = content_cache_key(&base);
-        if self.pool().has_parked(cache_key) || self.has_cached_root(cache_key) {
+        if self.pool().has_parked(cache_key)
+            || self.has_cached_root(cache_key)
+            || self.has_primed_lazy(cache_key)
+        {
             return None;
         }
         let serial = base.root().root_inode().serial();
-        let (kind, has_wal) = classify_flat_root(&base, serial, operation.ports());
+        let (kind, has_wal) = classify_flat_root(&base, serial, operation.ports(), true);
         if !matches!(kind, FlatRootKind::General) || has_wal {
             return None;
         }
-        (workspace.base_logical()? <= LOCAL_SYNTH_MAX_BYTES).then_some((cache_key, serial))
+        Some((cache_key, serial))
     }
 
     /// Enqueues debounced background priming of `cache_key` (superseding any
@@ -229,6 +231,7 @@ impl ApfsCache {
                     let next = state.pending.take().expect("checked above");
                     if state.running.contains(&next.cache_key)
                         || self.has_cached_root(next.cache_key)
+                        || self.has_primed_lazy(next.cache_key)
                     {
                         continue;
                     }
@@ -261,19 +264,37 @@ impl ApfsCache {
             return Err("the Workspace base changed".to_owned());
         }
         let aux = open_aux_pool(workspace, PRIME_READERS);
-        let (template_path, template) = self.load_template()?;
-        let SynthOutcome::Synthesized(image) = synthesize_root(
+        let use_64g = workspace.base_logical().unwrap_or(0) > 14 * 1024 * 1024 * 1024;
+        let (mut template_path, template) = if use_64g {
+            self.load_64g_template()?
+        } else {
+            self.load_template()?
+        };
+        let mut outcome = synthesize_root(
             &template,
             &base,
             &aux,
             operation.ports(),
             LOCAL_SYNTH_MAX_BYTES,
-        )?
-        else {
+        )?;
+        if matches!(outcome, SynthOutcome::Fallback) && !use_64g {
+            let (p64, t64) = self.load_64g_template()?;
+            template_path = p64;
+            outcome = synthesize_root(&t64, &base, &aux, operation.ports(), LOCAL_SYNTH_MAX_BYTES)?;
+        }
+        let SynthOutcome::Synthesized(image) = outcome else {
             return Err("root is outside the synthetic subset".to_owned());
         };
         if !image.prefers_local_raw() {
-            return Err("root exceeds the local synthesis bound".to_owned());
+            self.remember_primed_lazy(
+                cache_key,
+                PrimedLazy {
+                    backing: Arc::new(image.backing),
+                    manifest: Arc::new(image.manifest),
+                    lazy_oracle: image.lazy_oracle.map(Arc::new),
+                },
+            );
+            return Ok(());
         }
         let path = self
             .prime_image_path(cache_key)
@@ -285,4 +306,130 @@ impl ApfsCache {
         self.promote_clean_image(&path, &Arc::new(image.manifest), cache_key);
         Ok(())
     }
+}
+
+pub(super) enum FlatRootKind {
+    Empty,
+    Tiny16k,
+    General,
+}
+
+fn is_sqlite_or_wal_name(name: &[u8]) -> bool {
+    name.ends_with(b"-wal")
+        || name.ends_with(b"-shm")
+        || name.ends_with(b".db")
+        || name.ends_with(b".sqlite")
+        || name.ends_with(b".sqlite3")
+}
+
+fn any_regular_file(base: &layerfs_vfs::BaseView, serials: &[u64]) -> bool {
+    for chunk in serials.chunks(256) {
+        let Ok(inodes) = base.values(chunk) else {
+            return false;
+        };
+        if inodes.into_iter().flatten().any(|inode| {
+            matches!(
+                inode.kind,
+                layerfs_content::inode_leaf::InodeKind::RegularFile
+            )
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn classify_flat_root(
+    base: &layerfs_vfs::BaseView,
+    root_serial: u64,
+    ports: &crate::store::StorePorts,
+    check_wal: bool,
+) -> (FlatRootKind, bool) {
+    let limit = if check_wal { 512 } else { 17 };
+    let byte_limit = if check_wal { 65_536 } else { 8192 };
+    let Ok(page) = base.list_after_bytes(root_serial, None, limit, byte_limit) else {
+        return (FlatRootKind::General, false);
+    };
+    if page.entries.is_empty() {
+        return (FlatRootKind::Empty, false);
+    }
+    if page.entries.len() <= 16 && page.continuation.is_none() {
+        let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
+        let Ok(inodes) = base.values(&serials) else {
+            return (FlatRootKind::General, false);
+        };
+        let mut has_wal = false;
+        let mut has_dir = false;
+        let mut file_roots = Vec::new();
+        for ((name, _), entry) in page.entries.iter().zip(inodes) {
+            let Some(inode) = entry else {
+                return (FlatRootKind::General, has_wal);
+            };
+            match inode.kind {
+                layerfs_content::inode_leaf::InodeKind::Directory => has_dir = true,
+                layerfs_content::inode_leaf::InodeKind::RegularFile => {
+                    if check_wal && is_sqlite_or_wal_name(name.as_str().as_bytes()) {
+                        has_wal = true;
+                    }
+                    file_roots.push(inode.content_root);
+                }
+                layerfs_content::inode_leaf::InodeKind::Symlink => {}
+            }
+        }
+        if has_dir {
+            return (FlatRootKind::General, has_wal);
+        }
+        if file_roots.is_empty() {
+            return (FlatRootKind::Tiny16k, has_wal);
+        }
+        let Ok(lengths) = ports.file_lengths(&file_roots) else {
+            return (FlatRootKind::General, has_wal);
+        };
+        let total: u64 = lengths
+            .into_iter()
+            .fold(0u64, |acc, n| acc.saturating_add(n));
+        let kind = if total <= 1024 * 1024 {
+            FlatRootKind::Tiny16k
+        } else {
+            FlatRootKind::General
+        };
+        return (kind, has_wal);
+    }
+    if !check_wal {
+        return (FlatRootKind::General, false);
+    }
+    let mut candidates: Vec<u64> = page
+        .entries
+        .iter()
+        .filter(|(name, _)| is_sqlite_or_wal_name(name.as_str().as_bytes()))
+        .map(|(_, s)| *s)
+        .collect();
+    if candidates.len() >= 64 {
+        if any_regular_file(base, &candidates) {
+            return (FlatRootKind::General, true);
+        }
+        candidates.clear();
+    }
+    let mut after = page.continuation.map(|n| n.as_str().as_bytes().to_vec());
+    while let Some(cursor) = after {
+        let Ok(next) = base.list_after_bytes(root_serial, Some(&cursor), 512, 65_536) else {
+            break;
+        };
+        if next.entries.is_empty() {
+            break;
+        }
+        for (name, serial) in &next.entries {
+            if is_sqlite_or_wal_name(name.as_str().as_bytes()) {
+                candidates.push(*serial);
+            }
+        }
+        if candidates.len() >= 64 {
+            if any_regular_file(base, &candidates) {
+                return (FlatRootKind::General, true);
+            }
+            candidates.clear();
+        }
+        after = next.continuation.map(|n| n.as_str().as_bytes().to_vec());
+    }
+    (FlatRootKind::General, any_regular_file(base, &candidates))
 }

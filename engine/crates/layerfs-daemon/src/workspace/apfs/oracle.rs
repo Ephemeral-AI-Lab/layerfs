@@ -156,9 +156,13 @@ impl LazyDirOracleSpec {
     }
 
     pub fn bind(self, tracker: Arc<LazyBlockTracker>) -> LazyScanOracle {
+        Arc::new(self).bind_arc(tracker)
+    }
+
+    pub fn bind_arc(self: Arc<Self>, tracker: Arc<LazyBlockTracker>) -> LazyScanOracle {
         LazyScanOracle {
             tracker,
-            dirs: self.dirs,
+            spec: self,
             disabled: AtomicBool::new(false),
         }
     }
@@ -167,7 +171,7 @@ impl LazyDirOracleSpec {
 /// Live scan-pruning oracle bound to a running `LazyHttpServer`'s tracker.
 pub struct LazyScanOracle {
     tracker: Arc<LazyBlockTracker>,
-    dirs: HashMap<Vec<u8>, DirOracleEntry>,
+    spec: Arc<LazyDirOracleSpec>,
     disabled: AtomicBool,
 }
 
@@ -200,7 +204,7 @@ impl LazyScanOracle {
         if self.disabled.load(Ordering::Acquire) {
             return None;
         }
-        let entry = self.dirs.get(rel)?;
+        let entry = self.spec.dirs.get(rel)?;
         for &(lo, hi) in &entry.meta_idx_ranges {
             if self.tracker.any_read_in(lo, hi) {
                 return None;
@@ -224,7 +228,7 @@ impl LazyOracleSnapshot<'_> {
         if self.disabled {
             return None;
         }
-        let entry = self.oracle.dirs.get(rel)?;
+        let entry = self.oracle.spec.dirs.get(rel)?;
         let n = self.oracle.tracker.num_blocks;
         for &(lo, hi) in &entry.meta_idx_ranges {
             if LazyBlockTracker::any_read_in_words(&self.words, n, lo, hi) {

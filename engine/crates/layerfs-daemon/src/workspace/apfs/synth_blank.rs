@@ -41,6 +41,11 @@ const SUBTYPE_EXTENTREF: u32 = 15;
 const SUBTYPE_SNAP_META: u32 = 16;
 
 const IP_BM_RING_LEN: u64 = 16;
+const LARGE_4K_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const SM_FLAG_VERSIONED: u32 = 1;
+const SM_DATAZONE_OFF: usize = 0x0158;
+const SM_DATAZONE_STRIDE: usize = 0x88;
+const SM_DATAZONE_ID_OFF: usize = 0x80;
 const SM_ADDR_OFF: usize = 0x0a08;
 const SM_IP_XID_OFF: usize = 0x09d8;
 const SM_IP_IDX_OFF: usize = 0x09e0;
@@ -77,10 +82,13 @@ pub fn write_blank_apfsx_template(
     let uid = nix::unistd::geteuid().as_raw();
     let gid = nix::unistd::getegid().as_raw();
 
-    let (xp_desc_blks, xp_data_blks): (u64, u64) = if block_size == 4096 {
-        (108, 10_256)
-    } else {
+    let is_large_4k = block_size == 4096 && total_bytes > LARGE_4K_THRESHOLD_BYTES;
+    let (xp_desc_blks, xp_data_blks): (u64, u64) = if block_size == 16_384 {
         (28, 8_720)
+    } else if is_large_4k {
+        (280, 27_672)
+    } else {
+        (108, 10_256)
     };
     let xp_desc_base = 1u64;
     let xp_data_base = 1 + xp_desc_blks;
@@ -99,7 +107,7 @@ pub fn write_blank_apfsx_template(
     ip_next += 1;
 
     let (meta_chunk, meta_base, meta_bm_pa) = if block_size == 4096 {
-        let mc = 2u64;
+        let mc = if is_large_4k { 8u64 } else { 2u64 };
         let mbm = ip_base + ip_next;
         ip_next += 1;
         (mc, mc * b_per_c, mbm)
@@ -215,7 +223,11 @@ pub fn write_blank_apfsx_template(
     put_u64(&mut sm, 72, free_cnt);
     put_u64(&mut sm, 80, SM_ADDR_OFF as u64);
     put_u64(&mut sm, 0x80, (SM_ADDR_OFF + cib_addrs.len() * 8) as u64);
-    put_u32(&mut sm, 144, 0); // sm_flags
+    put_u32(
+        &mut sm,
+        144,
+        if is_large_4k { SM_FLAG_VERSIONED } else { 0 },
+    );
     put_u32(&mut sm, 148, 16); // sm_ip_bm_tx_multiplier
     put_u64(&mut sm, 152, ip_bcnt);
     put_u32(&mut sm, 160, 1); // sm_ip_bm_size_in_blocks
@@ -223,7 +235,7 @@ pub fn write_blank_apfsx_template(
     put_u64(&mut sm, 168, ip_bm_base);
     put_u64(&mut sm, 176, ip_base);
     put_u64(&mut sm, 208, OID_FREEQ_IP);
-    put_u64(&mut sm, 224, 1);
+    put_u64(&mut sm, 224, if is_large_4k { 3 } else { 1 });
     put_u64(&mut sm, 248, OID_FREEQ_MAIN);
     put_u64(&mut sm, 264, if block_size == 4096 { 512 } else { 128 });
     put_u16(&mut sm, 320, 1); // sm_ip_bm_free_head
@@ -231,8 +243,14 @@ pub fn write_blank_apfsx_template(
     put_u32(&mut sm, 324, SM_IP_XID_OFF as u32);
     put_u32(&mut sm, 328, SM_IP_IDX_OFF as u32);
     put_u32(&mut sm, 332, SM_IP_FREE_NEXT_OFF as u32);
-    put_u32(&mut sm, 336, 0);
+    put_u32(&mut sm, 336, if is_large_4k { 1 } else { 0 });
     put_u32(&mut sm, 340, SM_IP_XID_OFF as u32);
+    if is_large_4k {
+        for z in 0..4usize {
+            let off = SM_DATAZONE_OFF + z * SM_DATAZONE_STRIDE + SM_DATAZONE_ID_OFF;
+            put_u64(&mut sm, off, (z + 1) as u64);
+        }
+    }
     put_u64(&mut sm, SM_IP_XID_OFF, XID_INIT);
     put_u16(&mut sm, SM_IP_IDX_OFF, 0);
     put_u16(&mut sm, SM_IP_FREE_NEXT_OFF, 0xFFFF);
@@ -309,9 +327,11 @@ pub fn write_blank_apfsx_template(
     seal_block_slice(&mut cpm);
     blocks.push((cpm_pa, cpm));
 
+    let max_fs = (total_bytes / (512 * 1024 * 1024)).clamp(1, 100) as u32;
     let nxsb = build_nxsb(
         block_size,
         bcount,
+        max_fs,
         &c_uuid,
         (xp_desc_blks, xp_data_blks, xp_desc_base, xp_data_base),
         comap_hdr_pa,
@@ -540,6 +560,7 @@ fn build_apsb(
 fn build_nxsb(
     bs: usize,
     bcount: u64,
+    max_fs: u32,
     c_uuid: &[u8; 16],
     (xp_desc_blks, xp_data_blks, xp_desc_base, xp_data_base): (u64, u64, u64, u64),
     comap_hdr_pa: u64,
@@ -566,7 +587,7 @@ fn build_nxsb(
     put_u64(&mut nb, 152, OID_SPACEMAN);
     put_u64(&mut nb, 160, comap_hdr_pa);
     put_u64(&mut nb, 168, OID_REAPER);
-    put_u32(&mut nb, 180, 32); // max_file_systems
+    put_u32(&mut nb, 180, max_fs); // max_file_systems
     put_u64(&mut nb, 184, OID_VOLUME);
     put_u64(&mut nb, 0x3d8, if bs == 4096 { 0x19 } else { 0x18 });
     put_u64(&mut nb, 0x520, 0x0000_0008_0004_0001); // nx_ephemeral_info[0]

@@ -7,6 +7,7 @@ use super::{
     materialize::{join_rel, materialize_root},
     oracle::LazyScanOracle,
     pool::PooledLease,
+    prime::{classify_flat_root, FlatRootKind},
     serving::ApfsExport,
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
 };
@@ -132,8 +133,21 @@ impl Service {
                 Some((whole, vol)) => AttachJob::Immediate((whole, vol, None)),
                 None => AttachJob::CloneLocal(base_img),
             }
+        } else if let Some(primed) = cache.get_primed_lazy(root_id) {
+            ws_img = cache.workspace_image_path(token.namespace, "shadow");
+            let (server, tracker) = LazyHttpServer::start(primed.backing, workspace.clone())
+                .map_err(|detail| {
+                    Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
+                })?;
+            let url = server.url();
+            lazy_server = Some(Arc::new(server));
+            lazy_oracle = primed
+                .lazy_oracle
+                .map(|spec| Arc::new(spec.bind_arc(tracker)));
+            prebuilt_manifest = Some(primed.manifest);
+            AttachJob::LazyUrl(url)
         } else {
-            match classify_flat_root(&base, root_serial, operation.ports()).0 {
+            match classify_flat_root(&base, root_serial, operation.ports(), false).0 {
                 FlatRootKind::Empty => AttachJob::PoolEmpty,
                 FlatRootKind::Tiny16k => {
                     is_tiny16k = true;
@@ -800,74 +814,6 @@ type AttachedTarget = (String, String, Option<PooledLease>);
 enum EitherAttach<'scope> {
     Immediate(AttachedTarget),
     Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
-}
-
-pub(super) enum FlatRootKind {
-    Empty,
-    Tiny16k,
-    General,
-}
-
-/// Classifies `base` into 0-entry empty roots (served from the 16 KiB multi-volume
-/// pool), tiny flat roots (`1..=16` root files `<= 1 MiB`, no subdirectories;
-/// served on 16 KiB sparse `.raw` and promoted/parked when clean), or general trees.
-/// Also returns `has_wal_files` in the same single `list_after_bytes` Store read
-/// so roots containing top-level SQLite/WAL files stay on APFSX instead of cold NFSv3.
-pub(super) fn classify_flat_root(
-    base: &layerfs_vfs::BaseView,
-    root_serial: u64,
-    ports: &crate::store::StorePorts,
-) -> (FlatRootKind, bool) {
-    let Ok(page) = base.list_after_bytes(root_serial, None, 64, 8192) else {
-        return (FlatRootKind::General, false);
-    };
-    if page.entries.is_empty() {
-        return (FlatRootKind::Empty, false);
-    }
-    let has_wal = page.entries.iter().any(|(name, _)| {
-        let b = name.as_str().as_bytes();
-        b.ends_with(b"-wal")
-            || b.ends_with(b"-shm")
-            || b.ends_with(b".db")
-            || b.ends_with(b".sqlite")
-            || b.ends_with(b".sqlite3")
-    });
-    if page.entries.len() > 16 || page.continuation.is_some() {
-        return (FlatRootKind::General, has_wal);
-    }
-    let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
-    let Ok(inodes) = base.values(&serials) else {
-        return (FlatRootKind::General, has_wal);
-    };
-    let mut file_roots = Vec::new();
-    for entry in inodes {
-        let Some(inode) = entry else {
-            return (FlatRootKind::General, has_wal);
-        };
-        match inode.kind {
-            layerfs_content::inode_leaf::InodeKind::Directory => {
-                return (FlatRootKind::General, has_wal);
-            }
-            layerfs_content::inode_leaf::InodeKind::RegularFile => {
-                file_roots.push(inode.content_root);
-            }
-            layerfs_content::inode_leaf::InodeKind::Symlink => {}
-        }
-    }
-    if file_roots.is_empty() {
-        return (FlatRootKind::Tiny16k, has_wal);
-    }
-    let Ok(lengths) = ports.file_lengths(&file_roots) else {
-        return (FlatRootKind::General, has_wal);
-    };
-    let total: u64 = lengths
-        .into_iter()
-        .fold(0u64, |acc, n| acc.saturating_add(n));
-    if total <= 1024 * 1024 {
-        (FlatRootKind::Tiny16k, has_wal)
-    } else {
-        (FlatRootKind::General, has_wal)
-    }
 }
 
 type OverlappedLazy = (

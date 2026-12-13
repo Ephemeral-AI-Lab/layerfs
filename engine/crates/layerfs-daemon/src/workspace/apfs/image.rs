@@ -3,10 +3,11 @@
 use super::{
     ejector::{DiskEjector, EjectJob},
     manifest::Manifest,
+    oracle::LazyDirOracleSpec,
     pool::{ApfsPool, FileReaper},
     prime::Primer,
     synth_blank::write_blank_apfsx_template,
-    synth_template::ApfsTemplate,
+    synth_template::{ApfsTemplate, LazyImageBacking},
 };
 use layerfs_content::ObjectId;
 use nix::fcntl::{Flock, FlockArg};
@@ -53,6 +54,13 @@ type CachedTemplate = Arc<Mutex<Option<(PathBuf, Arc<ApfsTemplate>)>>>;
 type MemManifestEntry = (ObjectId, SystemTime, Arc<Manifest>);
 
 #[derive(Clone)]
+pub(crate) struct PrimedLazy {
+    pub(crate) backing: Arc<LazyImageBacking>,
+    pub(crate) manifest: Arc<Manifest>,
+    pub(crate) lazy_oracle: Option<Arc<LazyDirOracleSpec>>,
+}
+
+#[derive(Clone)]
 pub(crate) struct ApfsCache {
     cache_root: PathBuf,
     work_root: PathBuf,
@@ -62,6 +70,7 @@ pub(crate) struct ApfsCache {
     template_16g_parsed: CachedTemplate,
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
+    primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
     pool: Arc<ApfsPool>,
     pub(super) primer: Arc<Primer>,
 }
@@ -92,6 +101,7 @@ impl ApfsCache {
             template_16g_parsed: Arc::new(Mutex::new(None)),
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
+            primed_lazy: Arc::new(Mutex::new(None)),
             pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
             primer: Arc::new(Primer::default()),
         }
@@ -197,6 +207,27 @@ impl ApfsCache {
     pub(crate) fn has_cached_root(&self, root_id: ObjectId) -> bool {
         let (img, man) = self.root_paths(root_id);
         img.is_file() && man.is_file()
+    }
+
+    pub(crate) fn has_primed_lazy(&self, root_id: ObjectId) -> bool {
+        self.primed_lazy
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|(id, _)| *id == root_id))
+    }
+
+    pub(crate) fn get_primed_lazy(&self, root_id: ObjectId) -> Option<PrimedLazy> {
+        self.primed_lazy.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(id, _)| *id == root_id)
+                .map(|(_, p)| p.clone())
+        })
+    }
+
+    pub(crate) fn remember_primed_lazy(&self, root_id: ObjectId, entry: PrimedLazy) {
+        if let Ok(mut g) = self.primed_lazy.lock() {
+            *g = Some((root_id, entry));
+        }
     }
 
     /// Returns `(image_path, manifest_path)` if `root_id` is already cached.

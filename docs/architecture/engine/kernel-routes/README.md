@@ -157,28 +157,33 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     production startup enables it (`ApfsCache::enable_cold_nfs`; daemons
     built directly from `ExportServingConfig`, as the daemon tests are, keep
     the APFSX attach). A `General` root with no parked volume, no cached
-    image, no top-level SQLite/WAL database files (detected in the same
-    `classify_flat_root` page read: `-wal`, `-shm`, `.db`, `.sqlite`,
-    `.sqlite3`, which stay on APFSX so SQLite WAL shared-memory locking always
-    succeeds), and recorded logical
-    regular-file bytes at most `LOCAL_SYNTH_MAX_BYTES` takes the loopback NFSv3
-    export path of `export_admitted` (reusing the root serial already read),
-    which reads nothing ahead, instead of synthesis plus a `DiskImages2` attach
-    and probe. Once that mount is ready, a single-lane low-QoS debounced
-    background worker (`PRIME_READERS = 2`, `PRIME_QUIET_WINDOW = 150 ms` on
-    first sight in a daemon, `0 ms` if the same content key is seen again in
-    the same daemon) synthesizes the root's image into the daemon's own
-    `apfs/prime-<key>.raw` and promotes it into `apfs-cache/roots/` once the
-    quiet window elapses without a superseding mount or base commit change;
-    short one-shot `Exec`/`Commit` calls and tight mount-commit-unmount loops
-    pay zero background contention, while sustained or repeated mounts promote
-    warm APFSX images for subsequent mounts in any Sandbox of the machine. It
-    reads through the Store's control reader (`BoundWorkspace::control_operation`)
-    and attaches no device. A priming that fails, or that a forced stop's
-    `SIGKILL` cuts short, leaves no cache entry; a normal close (`close_bound`,
-    before closing Workspaces) and the `SIGTERM` hook cancel any unstarted
-    debounced prime immediately and wait at most 3 s (`EXIT_WAIT`) for an
-    already-running priming.
+    image, no in-memory primed lazy backing, and no top-level SQLite/WAL
+    regular files (detected by scanning every continuation page of the
+    top-level root directory in `classify_flat_root` and verifying
+    `InodeKind::RegularFile` for `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`,
+    so databases sorted past the first directory page stay on APFSX for WAL
+    locking while directories or symlinks with those suffixes are not
+    misclassified; subdirectories are not walked on mount) takes the loopback
+    NFSv3 export path of `export_admitted` (reusing the root serial already
+    read), which reads nothing ahead, instead of synthesis plus a
+    `DiskImages2` attach and probe. Once that mount is ready, a single-lane
+    low-QoS debounced background worker (`PRIME_READERS = 2`,
+    `PRIME_QUIET_WINDOW = 150 ms` on first sight in a daemon, `0 ms` if the
+    same content key is seen again in the same daemon) synthesizes the root
+    once the quiet window elapses without a superseding mount or base commit
+    change: roots up to `LOCAL_SYNTH_MAX_BYTES` (`160 MiB`) are written to
+    `apfs/prime-<key>.raw` and promoted into `apfs-cache/roots/`, while larger
+    roots (`> 160 MiB`) are stored in a 1-entry in-memory `PrimedLazy` cache
+    (`Arc<LazyImageBacking>`, `Arc<Manifest>`, `Option<Arc<LazyDirOracleSpec>>`)
+    on `ApfsCache` so a sustained or second mount in the same daemon attaches
+    APFSX Lazy HTTP with zero upfront synthesis. Short one-shot `Exec`/`Commit`
+    calls and tight mount-commit-unmount loops pay zero background contention.
+    Priming reads through the Store's control reader
+    (`BoundWorkspace::control_operation`) and attaches no device. A priming
+    that fails, or that a forced stop's `SIGKILL` cuts short, leaves no cache
+    entry; a normal close (`close_bound`, before closing Workspaces) and the
+    `SIGTERM` hook cancel any unstarted debounced prime immediately and wait
+    at most 3 s (`EXIT_WAIT`) for an already-running priming.
   - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
     `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
     requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
