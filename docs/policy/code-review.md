@@ -337,8 +337,10 @@ says (owner, 2026-12-12; blank issues are off).
 
 **Triage check.** The `triage` workflow
 ([.github/workflows/triage.yml](../../.github/workflows/triage.yml),
-[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue
-and pull request, label change, and `Implementation approval` comment. It
+[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue,
+label change and `Implementation approval` comment, and every 15 minutes on
+the open pull requests updated in the last hour (GitHub blocks
+`pull_request_target` on public repositories by default). It
 reads only the body, labels, events and comments through the GitHub API and
 never runs contributed code; it gates nothing.
 
