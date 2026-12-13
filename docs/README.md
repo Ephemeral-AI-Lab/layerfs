@@ -20,6 +20,7 @@
   developed inside LayerFS, with evidence generated from the call log
 - [Use case: Quarry v4](use_case/quarry_v4/README.md): eleven agents build a SQLite-compatible engine inside LayerFS; storage, workflow and speed, measured
 - [Use case: LayerFS in LayerFS since December 2](use_case/layerfs_in_layerfs_since_dec2/README.md): ten days of developing LayerFS inside itself, with a source Store and a build Store; storage, measured
+- [Use case: the LayerFS lab after its reset](use_case/layerfs_lab_reset_dec13/README.md): one day on two PostgreSQL Stores; the kept Rust build, its cost and compactions, and seven contributor pull requests gated inside LayerFS
 - [Work order](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/README.md) and [decisions](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/DECISIONS.md)
 
 ## LayerFS 1.1.0
