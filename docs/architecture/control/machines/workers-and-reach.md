@@ -455,9 +455,12 @@ queue. It is a plain bounded JSON frame with `ready: true`, `kind: "host"`,
 (a fresh worker incarnation token), and `build`. The build combines the
 running CLI's embedded source identity and the executable's filesystem
 identity: device, inode, size and mtime, and on macOS its ctime. Linux
-holds a running executable against writes, so there a ctime that moved
-(a hard link, `chmod` or `chown`, #1210) changes no code and does not set a
-caller apart from its worker. The client validates the home, protocol and build before sending
+holds a running executable on a local filesystem against writes, so there
+a ctime that moved (a hard link, `chmod` or `chown`, #1210) changes no code
+and does not set a caller apart from its worker. Kernels 6.11 and 6.12
+before the ETXTBSY revert, and network or shared filesystems (NFS, 9p,
+virtiofs, FUSE), lack that hold; size and mtime still tell an ordinary
+rewrite there. The client validates the home, protocol and build before sending
 a request, including when its install path has since been replaced.
 Each request uses the guest envelope's `op` and `args` keys and adds a
 `generation` echo and a `request_id` correlation token. A final answer

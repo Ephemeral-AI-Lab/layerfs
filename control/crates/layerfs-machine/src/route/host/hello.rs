@@ -91,11 +91,15 @@ fn identity(metadata: std::io::Result<fs::Metadata>, source: &str) -> Result<Str
         )
     })?;
     // Another file has another device or inode; a rewrite of this one moves
-    // its size or mtime. On Linux nothing can rewrite the file while a
+    // its size or mtime. On Linux a local file cannot be rewritten while a
     // worker runs it (`execve` holds it against writes: ETXTBSY), so its
     // ctime moves only for metadata (a hard link, a chmod, a chown), which
     // changes no code but would refuse every caller until the worker's idle
-    // exit. macOS has no such hold: a rewrite that keeps size and mtime
+    // exit. Two exceptions lack that hold: kernels 6.11 and 6.12 before the
+    // ETXTBSY revert (3b832035), and a file on a network or shared
+    // filesystem (NFS, 9p, virtiofs, FUSE), which another kernel or its
+    // server can rewrite; there size and mtime still tell an ordinary
+    // rewrite. macOS has no such hold: a rewrite that keeps size and mtime
     // still moves the ctime there.
     #[cfg(target_os = "linux")]
     let changed = String::new();

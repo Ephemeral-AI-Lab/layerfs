@@ -164,8 +164,11 @@ fn a_hard_link_to_the_executable_keeps_the_build() {
         (metadata.ctime(), metadata.ctime_nsec())
     };
     let before = ctime(&executable);
-    // past the filesystem's timestamp granularity, so the link moves it
-    std::thread::sleep(Duration::from_millis(20));
+    // past the filesystem's timestamp granularity, so the link moves it:
+    // past a whole second where its times carry no nanoseconds (1 s
+    // timestamps), else a few clock ticks
+    let coarse = before.1 == 0;
+    std::thread::sleep(Duration::from_millis(if coarse { 1_100 } else { 20 }));
     let link =
         executable.with_file_name(format!("host-client-link-{}", hex(&random().unwrap()[..8])));
     fs::hard_link(&executable, &link).unwrap();
