@@ -119,6 +119,24 @@ impl Service {
         token: WorkspaceToken,
         message: &str,
     ) -> Result<Success, Failure> {
+        self.refuse_attach(token, "attach:writeback", message)
+    }
+    /// Why an `allow_other` Attach (#1207) is refused by a daemon whose
+    /// mounts are not the `fuse-user` route: the direct FUSE route, NFS, and
+    /// every daemon off Linux.
+    pub(crate) const ALLOW_OTHER_OFF_ROUTE: &'static str =
+        "allow_other is a host-mount option of the fuse-user route (host mode on Linux); \
+         this daemon's mounts take no such choice: mount without --allow-other";
+    /// [`Self::refuse_writeback`] for any mount profile an Attach asked for
+    /// and this daemon cannot serve, under its own `phase`
+    /// (`attach:allow-other`, #1207): the same release of the bind before
+    /// it, and the same `Unsupported` answer.
+    pub(crate) fn refuse_attach(
+        &self,
+        token: WorkspaceToken,
+        phase: &str,
+        message: &str,
+    ) -> Result<Success, Failure> {
         let discard = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let binding = bound(&entries, token)?;
@@ -137,7 +155,7 @@ impl Service {
             code: "Unsupported".into(),
             message: message.into(),
             detail: SdkValue::map([
-                ("phase", SdkValue::text("attach:writeback")),
+                ("phase", SdkValue::text(phase)),
                 ("released", SdkValue::Bool(released)),
             ]),
         })))

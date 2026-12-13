@@ -464,6 +464,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "workspace.mount",
+        "allow_other",
+        "with --host on Linux: let other identities enter the mount under its files' permissions, as Windows programs do through \\\\wsl.localhost on WSL2; needs the line user_allow_other in /etc/fuse.conf",
+    ),
+    (
+        "workspace.mount",
         "force",
         "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy naming them",
     ),

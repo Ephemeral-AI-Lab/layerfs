@@ -39,6 +39,7 @@ pub const CHECKS: &[Check] = &[
     check("home.disk", Kind::Home, &[W], "under 2 GiB free at the home"),
     check("machine.provider", Kind::Machine, &[E, N], "the provider is silent, the VM missing or broken (error), or stopped (notice)"),
     check("machine.daemon", Kind::Machine, &[E, W], "the daemon beside this CLI cannot be located (error), is missing or cannot run, or is of another build (warning)"),
+    check("machine.allow_other", Kind::Machine, &[N], "on WSL2, /etc/fuse.conf lacks user_allow_other, so Windows programs cannot open a host mount (--allow-other is refused)"),
     check("machine.bundle", Kind::Machine, &[E], "the sealed bundle for this version is missing"),
     check("machine.disk", Kind::Machine, &[W], "under 2 GiB free on the data disk"),
     check("worker.answer", Kind::Worker, &[E], "the worker does not answer an authenticated hello"),

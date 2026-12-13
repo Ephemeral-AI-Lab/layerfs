@@ -19,6 +19,10 @@ pub struct WorkspaceApi<'a> {
     /// (a host mount's `--path`, [`Request::AttachWith`]'s `target`); none
     /// mounts in the daemon's mount home.
     pub target: Option<String>,
+    /// A mount through this channel asks for `allow_other` (a host mount's
+    /// `--allow-other`, #1207, [`Request::AttachWith`]); the daemon refuses
+    /// it off the `fuse-user` route or without `user_allow_other`.
+    pub allow_other: bool,
 }
 impl<'a> WorkspaceApi<'a> {
     /// Borrows this Sandbox's original authenticated filesystem control owner.
@@ -34,6 +38,7 @@ impl<'a> WorkspaceApi<'a> {
             place: MountPlace::default(),
             writeback: false,
             target: None,
+            allow_other: false,
         }
     }
     /// Gives a mount through this channel the place it belongs to (its
@@ -56,6 +61,13 @@ impl<'a> WorkspaceApi<'a> {
     #[must_use]
     pub fn with_writeback(mut self, writeback: bool) -> Self {
         self.writeback = writeback;
+        self
+    }
+    /// Mounts through this channel ask for `allow_other` when
+    /// `allow_other` ([`Self::allow_other`]).
+    #[must_use]
+    pub fn with_allow_other(mut self, allow_other: bool) -> Self {
+        self.allow_other = allow_other;
         self
     }
     pub fn exchange(&mut self, request: Request) -> Result<Reply, Box<crate::OperationFailure>> {

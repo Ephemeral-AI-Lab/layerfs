@@ -10,6 +10,7 @@ use super::{
 };
 use layerfs_fuse::{
     attributes::Identity,
+    mount::Mounting,
     session::{AttachRemainder, KernelSession, SessionConfig},
     DispatchError,
 };
@@ -34,15 +35,21 @@ impl Service {
     /// completed, every receive loop entered and the registry records it.
     /// `name` names its mount home folder (#846); `None` keeps the
     /// namespace number. `target` replaces the mount home's folder with an
-    /// adopted empty directory ([`MountPoint`]).
+    /// adopted empty directory ([`MountPoint`]). `allow_other` (#1207) is
+    /// refused before any effect where [`Self::allow_other_refusal`] says.
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
-        writeback: bool,
+        (writeback, allow_other): (bool, bool),
         target: Option<&str>,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
+        if allow_other {
+            if let Some(message) = self.allow_other_refusal() {
+                return self.refuse_attach(token, "attach:allow-other", &message);
+            }
+        }
         if let Some(export) = self.export.clone() {
             if writeback {
                 return self.refuse_writeback(
@@ -71,7 +78,12 @@ impl Service {
         #[cfg(feature = "daemon-fault")]
         crate::workspace::fault::hit(crate::workspace::fault::FaultPoint::AttachMount);
         let outcome = match crate::telemetry::phase(timing, "kernel.attach", || {
-            self.attach_admitted(&serving, (token, name, target), &workspace, writeback)
+            self.attach_admitted(
+                &serving,
+                (token, name, target),
+                &workspace,
+                (writeback, allow_other),
+            )
         }) {
             Ok(attached) => {
                 let reply = Reply::Ready(Box::new(attached.ready.clone()));
@@ -120,12 +132,25 @@ impl Service {
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
     }
+    /// Why this daemon cannot mount with `allow_other` (#1207), read before
+    /// any effect: only the `fuse-user` route takes it (a direct mount has
+    /// it already; the NFS route has no FUSE mount), and `fusermount3`
+    /// refuses it unless `/etc/fuse.conf` holds `user_allow_other`. `None`
+    /// when it can. One read of the file; nothing is retried.
+    fn allow_other_refusal(&self) -> Option<String> {
+        let user =
+            (self.kernel.as_ref()).is_some_and(|serving| serving.config.mounting == Mounting::User);
+        if self.export.is_some() || !user {
+            return Some(Self::ALLOW_OTHER_OFF_ROUTE.to_owned());
+        }
+        allow_other_configured()
+    }
     fn attach_admitted(
         &self,
         serving: &KernelServing,
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
-        writeback: bool,
+        (writeback, allow_other): (bool, bool),
     ) -> Result<Attached, Stop> {
         let point =
             MountPoint::select(&serving.config.mounts, &self.targets, (token, name, target))
@@ -210,6 +235,7 @@ impl Service {
                 drain_wait: config.drain_wait,
                 control: config.control.clone(),
                 writeback,
+                allow_other,
             },
             queue,
             Arc::new(crate::Mounted(workspace.clone())),
@@ -290,5 +316,24 @@ impl Service {
                 forced: None,
             })),
         }
+    }
+}
+
+/// Why this host's `/etc/fuse.conf` keeps `fusermount3` from mounting with
+/// `allow_other` for this ordinary user (#1207), naming the line an
+/// administrator adds; `None` when it holds `user_allow_other`.
+fn allow_other_configured() -> Option<String> {
+    use layerfs_os::share::{allows_other_here, FUSE_CONF, USER_ALLOW_OTHER};
+    match allows_other_here() {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "{FUSE_CONF} does not hold `{USER_ALLOW_OTHER}`, without which fusermount3 refuses \
+             allow_other to an ordinary user: an administrator adds that line on its own \
+             (`echo {USER_ALLOW_OTHER} | sudo tee -a {FUSE_CONF}`), then mount again"
+        )),
+        Err(error) => Some(format!(
+            "{FUSE_CONF} cannot be read ({error}), so whether it allows allow_other is not \
+             known: mount without --allow-other, or make it readable"
+        )),
     }
 }

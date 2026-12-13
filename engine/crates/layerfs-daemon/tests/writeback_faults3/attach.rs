@@ -61,6 +61,7 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
         writeback: true,
         name: None,
         target: None,
+        allow_other: false,
     });
     let text = match &refused {
         Ok(done) => format!("{:?}", done.reply),

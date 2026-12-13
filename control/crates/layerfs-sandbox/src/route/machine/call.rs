@@ -165,11 +165,14 @@ pub enum Call {
     /// host mount's `--path`, an existing empty folder the daemon mounts
     /// at (host mode); `force` ends a daemon that gave no answer in time
     /// (one-root §3.4a) or a host daemon of another build that serves
-    /// Workspaces, closing them (§3.4; a frame carries it only when true).
+    /// Workspaces, closing them (§3.4; a frame carries it only when true);
+    /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
+    /// carries it only when true).
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
+        allow_other: bool,
         workspaces: Option<u32>,
         target: Option<String>,
         force: bool,

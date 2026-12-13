@@ -160,6 +160,11 @@ fn host_mount_refusals_come_before_any_effect() {
     );
     let stray = mount(&[("sandbox", t("s1")), ("path", t("/tmp"))]);
     assert_eq!(refused(&home, "workspace.mount", &stray).0, "InvalidInput");
+    // `--allow-other` is a host mount option (#1207)
+    let shared = mount(&[("sandbox", t("s1")), ("allow_other", SdkValue::Bool(true))]);
+    let (code, message) = refused(&home, "workspace.mount", &shared);
+    assert_eq!(code, "InvalidInput", "{message}");
+    assert!(message.contains("--host"), "{message}");
     // `--path` must be an existing empty directory the caller owns
     let full = home.join("full");
     std::fs::create_dir(&full).unwrap();
@@ -178,6 +183,12 @@ fn host_mount_refusals_come_before_any_effect() {
         let args = mount(&[
             ("host", SdkValue::Bool(true)),
             ("writeback", SdkValue::Bool(true)),
+        ]);
+        let (code, message) = refused(&home, "workspace.mount", &args);
+        assert_eq!(code, "Unsupported", "{message}");
+        let args = mount(&[
+            ("host", SdkValue::Bool(true)),
+            ("allow_other", SdkValue::Bool(true)),
         ]);
         let (code, message) = refused(&home, "workspace.mount", &args);
         assert_eq!(code, "Unsupported", "{message}");

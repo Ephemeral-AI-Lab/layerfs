@@ -440,6 +440,7 @@ export interface WorkspaceMountOptions extends CallOptions {
   path?: string;
   name?: string;
   writeback?: boolean;
+  allow_other?: boolean;
   force?: boolean;
 }
 

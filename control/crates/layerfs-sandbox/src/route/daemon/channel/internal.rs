@@ -18,6 +18,7 @@ pub fn workspace(control: &mut Control) -> InternalWorkspaceApi<'_> {
         place: MountPlace::default(),
         writeback: false,
         target: None,
+        allow_other: false,
     })
 }
 impl<'a> Deref for InternalWorkspaceApi<'a> {
@@ -45,6 +46,13 @@ impl InternalWorkspaceApi<'_> {
     #[must_use]
     pub fn with_writeback(mut self, writeback: bool) -> Self {
         self.0.writeback = writeback;
+        self
+    }
+    /// Mounts through this channel ask for `allow_other` when
+    /// `allow_other` ([`WorkspaceApi::with_allow_other`]).
+    #[must_use]
+    pub fn with_allow_other(mut self, allow_other: bool) -> Self {
+        self.0.allow_other = allow_other;
         self
     }
     /// Mounts through this channel attach at `target` when given
