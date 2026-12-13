@@ -22,7 +22,7 @@ use super::{
 use crate::store::BoundWorkspace;
 use layerfs_content::ObjectId;
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -139,6 +139,7 @@ impl ApfsCache {
         if self.pool().has_parked(cache_key)
             || self.has_cached_root(cache_key)
             || self.has_primed_lazy(cache_key)
+            || self.has_wal_root(cache_key)
         {
             return None;
         }
@@ -314,12 +315,85 @@ pub(super) enum FlatRootKind {
     General,
 }
 
-fn is_sqlite_or_wal_name(name: &[u8]) -> bool {
+const SUBDIR_WAL_SCAN_MAX_INODES: u64 = 4096;
+
+pub(super) fn is_sqlite_or_wal_name(name: &[u8]) -> bool {
     name.ends_with(b"-wal")
         || name.ends_with(b"-shm")
         || name.ends_with(b".db")
         || name.ends_with(b".sqlite")
         || name.ends_with(b".sqlite3")
+}
+
+fn inode_table_count(
+    base: &layerfs_vfs::BaseView,
+    ports: &crate::store::StorePorts,
+) -> Option<u64> {
+    use layerfs_content::AuthenticatedObjects;
+    let canonical = ports.read_canonical(base.root().inode_table()).ok()?;
+    let page = layerfs_content::filesystem::tree::inode::decode_inode_page(&canonical).ok()?;
+    Some(page.subtree_count())
+}
+
+fn subdirs_have_wal(
+    base: &layerfs_vfs::BaseView,
+    start_dirs: &[u64],
+    ports: &crate::store::StorePorts,
+    max_inodes: u64,
+) -> bool {
+    let Some(count) = inode_table_count(base, ports) else {
+        return false;
+    };
+    if count > max_inodes {
+        return false;
+    }
+    let mut queue: VecDeque<u64> = start_dirs.iter().copied().collect();
+    let mut seen: HashSet<u64> = start_dirs.iter().copied().collect();
+    let mut visited_entries: u64 = 0;
+    while let Some(dir_serial) = queue.pop_front() {
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let Ok(page) = base.list_after_bytes(dir_serial, after.as_deref(), 512, 65_536) else {
+                return false;
+            };
+            if page.entries.is_empty() {
+                break;
+            }
+            visited_entries = visited_entries.saturating_add(page.entries.len() as u64);
+            if visited_entries > max_inodes.saturating_mul(2) {
+                return false;
+            }
+            let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
+            for (entry_chunk, serial_chunk) in page.entries.chunks(256).zip(serials.chunks(256)) {
+                let Ok(inodes) = base.values(serial_chunk) else {
+                    return false;
+                };
+                for ((name, serial), inode_opt) in entry_chunk.iter().zip(inodes) {
+                    let Some(inode) = inode_opt else {
+                        continue;
+                    };
+                    match inode.kind {
+                        layerfs_content::inode_leaf::InodeKind::Directory => {
+                            if seen.insert(*serial) {
+                                queue.push_back(*serial);
+                            }
+                        }
+                        layerfs_content::inode_leaf::InodeKind::RegularFile => {
+                            if is_sqlite_or_wal_name(name.as_str().as_bytes()) {
+                                return true;
+                            }
+                        }
+                        layerfs_content::inode_leaf::InodeKind::Symlink => {}
+                    }
+                }
+            }
+            after = page.continuation.map(|n| n.as_str().as_bytes().to_vec());
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn any_regular_file(base: &layerfs_vfs::BaseView, serials: &[u64]) -> bool {
@@ -359,14 +433,14 @@ pub(super) fn classify_flat_root(
             return (FlatRootKind::General, false);
         };
         let mut has_wal = false;
-        let mut has_dir = false;
+        let mut dir_serials = Vec::new();
         let mut file_roots = Vec::new();
-        for ((name, _), entry) in page.entries.iter().zip(inodes) {
+        for ((name, serial), entry) in page.entries.iter().zip(inodes) {
             let Some(inode) = entry else {
                 return (FlatRootKind::General, has_wal);
             };
             match inode.kind {
-                layerfs_content::inode_leaf::InodeKind::Directory => has_dir = true,
+                layerfs_content::inode_leaf::InodeKind::Directory => dir_serials.push(*serial),
                 layerfs_content::inode_leaf::InodeKind::RegularFile => {
                     if check_wal && is_sqlite_or_wal_name(name.as_str().as_bytes()) {
                         has_wal = true;
@@ -376,8 +450,11 @@ pub(super) fn classify_flat_root(
                 layerfs_content::inode_leaf::InodeKind::Symlink => {}
             }
         }
-        if has_dir {
-            return (FlatRootKind::General, has_wal);
+        if !dir_serials.is_empty() {
+            let found_wal = has_wal
+                || (check_wal
+                    && subdirs_have_wal(base, &dir_serials, ports, SUBDIR_WAL_SCAN_MAX_INODES));
+            return (FlatRootKind::General, found_wal);
         }
         if file_roots.is_empty() {
             return (FlatRootKind::Tiny16k, has_wal);
@@ -431,5 +508,8 @@ pub(super) fn classify_flat_root(
         }
         after = next.continuation.map(|n| n.as_str().as_bytes().to_vec());
     }
-    (FlatRootKind::General, any_regular_file(base, &candidates))
+    let root_has_wal = any_regular_file(base, &candidates);
+    let has_wal =
+        root_has_wal || subdirs_have_wal(base, &[root_serial], ports, SUBDIR_WAL_SCAN_MAX_INODES);
+    (FlatRootKind::General, has_wal)
 }

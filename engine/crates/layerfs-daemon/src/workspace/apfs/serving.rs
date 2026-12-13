@@ -2,7 +2,7 @@
 use super::{
     commit::produce_direct_root,
     ejector::EjectJob,
-    image::{ApfsCache, DetachOutcome},
+    image::{content_cache_key, ApfsCache, DetachOutcome},
     inspect::{
         build_dirty_report, diff_live_with_oracle, has_conflict_markers, ApfsDiffSummary,
         OverlayDirtyContext,
@@ -13,6 +13,7 @@ use super::{
     oracle::LazyScanOracle,
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
     pool::{ParkedVolume, PooledLease},
+    prime::is_sqlite_or_wal_name,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
@@ -33,8 +34,21 @@ struct ApfsState {
     manifest: Arc<Manifest>,
     pending_deltas: Vec<ManifestDelta>,
     base_root: ObjectId,
+    base_has_wal: Option<bool>,
     clean_commit_root: Option<ObjectId>,
     pristine_vol_stamp: Option<VolModStamp>,
+}
+
+fn is_wal_file_entry(rel: &[u8], kind: EntryKind) -> bool {
+    kind == EntryKind::File
+        && is_sqlite_or_wal_name(rel.rsplit(|&b| b == b'/').next().unwrap_or(rel))
+}
+
+fn manifest_has_wal(manifest: &Manifest) -> bool {
+    manifest
+        .entries
+        .iter()
+        .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind))
 }
 
 impl ApfsState {
@@ -105,6 +119,7 @@ impl ApfsExport {
                 manifest,
                 pending_deltas: Vec::new(),
                 base_root,
+                base_has_wal: None,
                 clean_commit_root: promote_on_clean,
                 pristine_vol_stamp,
             }),
@@ -207,6 +222,7 @@ impl ApfsExport {
                     if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
                         res.history
                     {
+                        let mut committed_has_wal = false;
                         if let Ok(mut state) = self.state.lock() {
                             if !temp_dirs.is_empty() || !toggled_files.is_empty() {
                                 if let Some(delta) = manifest_delta {
@@ -225,21 +241,46 @@ impl ApfsExport {
                                     &toggled_files,
                                     Arc::make_mut(&mut state.manifest),
                                 );
+                                committed_has_wal = manifest_has_wal(&state.manifest);
                             } else if let Some(delta) = manifest_delta {
+                                let delta_has_wal = delta
+                                    .upserted
+                                    .iter()
+                                    .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind));
                                 state.pending_deltas.push(delta);
+                                committed_has_wal = match state.base_has_wal {
+                                    Some(false) => delta_has_wal,
+                                    _ => {
+                                        manifest_has_wal(&state.manifest)
+                                            || state.pending_deltas.iter().any(|d| {
+                                                d.upserted.iter().any(|(rel, entry)| {
+                                                    is_wal_file_entry(rel, entry.kind)
+                                                })
+                                            })
+                                    }
+                                };
                             } else if let Some(full) = next_full {
                                 if let Some(ref oracle) = self.lazy_oracle {
                                     oracle.disable();
                                 }
                                 state.pending_deltas.clear();
                                 state.manifest = Arc::new(full);
+                                committed_has_wal = manifest_has_wal(&state.manifest);
                             }
                             state.base_root = record.root;
+                            state.base_has_wal = Some(committed_has_wal);
                             // Any committed live mutation may leave host-only APFS
                             // state (xattrs, ACLs, BSD flags) on root/dirs/files;
                             // never park, recycle, or promote a mutated volume.
                             state.clean_commit_root = None;
                             state.pristine_vol_stamp = None;
+                        }
+                        if committed_has_wal {
+                            if let Ok(op) = workspace.operation() {
+                                if let Ok(base) = op.workspace().base() {
+                                    self.cache.mark_wal_root(content_cache_key(&base));
+                                }
+                            }
                         }
                     }
                 }
@@ -315,14 +356,20 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         let manifest = Arc::new(reset_to_installed(&base, op.ports(), &self.mount_point)?);
+        let has_wal = manifest_has_wal(&manifest);
         if let Some(ref oracle) = self.lazy_oracle {
             oracle.disable();
         }
         state.pending_deltas.clear();
         state.manifest = manifest;
         state.base_root = installed;
+        state.base_has_wal = Some(has_wal);
         state.clean_commit_root = None;
         state.pristine_vol_stamp = None;
+        drop(state);
+        if has_wal {
+            self.cache.mark_wal_root(content_cache_key(&base));
+        }
         Ok(())
     }
 

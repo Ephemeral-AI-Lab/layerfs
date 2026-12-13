@@ -622,6 +622,85 @@ fn r12_late_wal_past_first_64_root_entries_stays_on_apfs() {
 }
 
 #[test]
+fn r12_subdir_wal_new_commit_first_mount_stays_on_apfs() {
+    let f = crate::fixture::Fixture::new("apfs-r12-subdir-wal");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (g1, p1) = mount_ws(&svc_seed, branch, 218);
+    assert!(
+        mount_fstype(&p1).contains("(apfs,"),
+        "seed mount must be apfs: {}",
+        mount_fstype(&p1)
+    );
+    fs::create_dir_all(p1.join("stab_c30")).unwrap();
+    fs::create_dir_all(p1.join("sub")).unwrap();
+    fs::write(p1.join("sub/note.txt"), b"hello\n").unwrap();
+    let sql1 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p1.join("stab_c30/wal.db"))
+        .arg("PRAGMA journal_mode=WAL; CREATE TABLE kv(k INTEGER PRIMARY KEY, v INTEGER); INSERT INTO kv VALUES (1, 400), (2, 600); SELECT count(*), coalesce(sum(v), 0) FROM kv;")
+        .output()
+        .unwrap();
+    assert!(
+        sql1.status.success(),
+        "seed subdir WAL failed: {}",
+        String::from_utf8_lossy(&sql1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&sql1.stdout), "wal\n2|1000\n");
+    commit_ws(&svc_seed, g1.token.unwrap(), "subdir-wal");
+    unmount_ws(g1, false);
+    drop(svc_seed);
+
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let mounts2 = f.host.directory.join("mounts2");
+    fs::create_dir_all(&mounts2).unwrap();
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let mut cfg = ExportServingConfig::new(mounts2, uid, gid, Mounter::host());
+    cfg.enable_apfs(apfs_cache, apfs_work);
+    enable_cold_nfs(&mut cfg);
+    let svc_cold = Service::with_export(
+        f.installed.opened.store.clone(),
+        &f.owner,
+        Arc::new(ExportServing::start(cfg)),
+    );
+
+    let (g2, p2) = mount_ws(&svc_cold, branch, 219);
+    let sql2 = Command::new("/usr/bin/sqlite3")
+        .arg("-bail")
+        .arg(p2.join("stab_c30/wal.db"))
+        .arg("PRAGMA journal_mode=WAL; SELECT count(*), coalesce(sum(v), 0) FROM kv;")
+        .output()
+        .unwrap();
+    let fstype = mount_fstype(&p2);
+    assert!(
+        sql2.status.success(),
+        "first mount of new commit with subdir WAL failed on {fstype}: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&sql2.stdout),
+        String::from_utf8_lossy(&sql2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&sql2.stdout), "wal\n2|1000\n");
+    assert!(
+        fstype.contains("(apfs,"),
+        "first mount of new commit with subdir WAL must stay on apfs, got: {fstype}"
+    );
+    unmount_ws(g2, true);
+    drop(svc_cold);
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
 fn r12_lazy_oracle_bitset_compaction_and_pruning() {
     // 1. Atomic bitset across multiple 64-bit words.
     let tracker = Arc::new(LazyBlockTracker::new(200));

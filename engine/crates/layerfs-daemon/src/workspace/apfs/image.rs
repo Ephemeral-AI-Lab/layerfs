@@ -13,7 +13,7 @@ use layerfs_content::ObjectId;
 use nix::fcntl::{Flock, FlockArg};
 use nix::libc;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -71,6 +71,7 @@ pub(crate) struct ApfsCache {
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
+    wal_roots_mem: Arc<Mutex<HashSet<ObjectId>>>,
     pool: Arc<ApfsPool>,
     pub(super) primer: Arc<Primer>,
 }
@@ -102,6 +103,7 @@ impl ApfsCache {
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
+            wal_roots_mem: Arc::new(Mutex::new(HashSet::new())),
             pool: Arc::new(ApfsPool::new(helper_wait, pre_dir)),
             primer: Arc::new(Primer::default()),
         }
@@ -227,6 +229,42 @@ impl ApfsCache {
     pub(crate) fn remember_primed_lazy(&self, root_id: ObjectId, entry: PrimedLazy) {
         if let Ok(mut g) = self.primed_lazy.lock() {
             *g = Some((root_id, entry));
+        }
+    }
+
+    fn wal_root_path(&self, root_id: ObjectId) -> PathBuf {
+        self.cache_root.join("wal-roots").join(hex_id(root_id))
+    }
+
+    pub(crate) fn has_wal_root(&self, root_id: ObjectId) -> bool {
+        if self
+            .wal_roots_mem
+            .lock()
+            .ok()
+            .is_some_and(|g| g.contains(&root_id))
+        {
+            return true;
+        }
+        if self.wal_root_path(root_id).is_file() {
+            if let Ok(mut g) = self.wal_roots_mem.lock() {
+                g.insert(root_id);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn mark_wal_root(&self, root_id: ObjectId) {
+        if let Ok(mut g) = self.wal_roots_mem.lock() {
+            g.insert(root_id);
+        }
+        let dir = self.cache_root.join("wal-roots");
+        if fs::create_dir_all(&dir).is_ok() {
+            let _ = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(self.wal_root_path(root_id));
         }
     }
 

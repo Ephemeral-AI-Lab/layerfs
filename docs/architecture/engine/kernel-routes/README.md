@@ -157,13 +157,14 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     production startup enables it (`ApfsCache::enable_cold_nfs`; daemons
     built directly from `ExportServingConfig`, as the daemon tests are, keep
     the APFSX attach). A `General` root with no parked volume, no cached
-    image, no in-memory primed lazy backing, and no top-level SQLite/WAL
-    regular files (detected by scanning every continuation page of the
-    top-level root directory in `classify_flat_root` and verifying
-    `InodeKind::RegularFile` for `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`,
-    so databases sorted past the first directory page stay on APFSX for WAL
-    locking while directories or symlinks with those suffixes are not
-    misclassified; subdirectories are not walked on mount) takes the loopback
+    image, no in-memory primed lazy backing, no `wal-roots/` marker (recorded
+    on APFS Commit / install whenever the `Manifest` holds a SQLite/WAL regular
+    file at root or in any subdirectory), and no detected SQLite/WAL regular
+    files (scanned across every continuation page of the top-level root
+    directory in `classify_flat_root`, verifying `InodeKind::RegularFile` for
+    `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`, and walking subdirectories
+    only when the inode table's `subtree_count() <= 4096` so large unseen
+    repositories avoid full-tree scans on mount) takes the loopback
     NFSv3 export path of `export_admitted` (reusing the root serial already
     read), which reads nothing ahead, instead of synthesis plus a
     `DiskImages2` attach and probe. Once that mount is ready, a single-lane
