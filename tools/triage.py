@@ -15,7 +15,8 @@ What it does (docs/policy/code-review.md#issue-intake-and-planning):
 - `needs-evidence` while the evidence check fails, with one comment listing
   what fails, edited in place on every later run.
 - `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
-  feature request until a maintainer comments `Implementation approval`.
+  feature request until a maintainer or an owner (LAYERFS_P0_OWNERS)
+  comments `Implementation approval`.
 - The labels on the body's `Proposed labels:` line that exist: the priority
   when the item has none, the type when it has none, the topics when it has
   none. A proposed `P0` is never applied to an issue (the owner sets it).
@@ -77,10 +78,15 @@ def last_labeller(repo, number, name):
     return (added[-1].get("actor") or {}).get("login") if added else None
 
 
-def approved(comments):
-    """Whether a maintainer has answered the feature request."""
+def approved(comments, owners):
+    """Whether a maintainer or an owner has answered the feature request.
+
+    An owner counts by login: a private member of the organization is
+    `CONTRIBUTOR` to the workflow's token, so its association alone would
+    never see the owner's approval.
+    """
     return any(
-        c.get("author_association") in MAINTAINERS
+        (c.get("author_association") in MAINTAINERS or (c.get("user") or {}).get("login") in owners)
         and (c.get("body") or "").lstrip().startswith("Implementation approval")
         for c in comments
     )
@@ -153,7 +159,7 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("needs-evidence")
     if route == "cannot-run":
         after.add("cannot-run")
-    if route == "feature" and not is_pr and not approved(comments):
+    if route == "feature" and not is_pr and not approved(comments, owners):
         after.add("awaiting-approval")
     after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)
