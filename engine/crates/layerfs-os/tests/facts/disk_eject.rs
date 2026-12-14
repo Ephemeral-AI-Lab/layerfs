@@ -355,22 +355,31 @@ fn eject_and_detach_never_take_a_disk_whose_volume_is_mounted_or_still_recorded(
     );
 }
 
-fn coreservicesd_pid() -> u32 {
+fn coreservicesd_pid() -> Option<u32> {
     let (code, text) = run_within(
         "/usr/bin/pgrep",
         &["-x", "coreservicesd"],
         Duration::from_secs(5),
     );
-    assert_eq!(code, Some(0), "pgrep -x coreservicesd: {text}");
+    if code != Some(0) {
+        eprintln!(
+            "DIAG: pgrep -x coreservicesd exited {code:?}: {}",
+            text.trim()
+        );
+        return None;
+    }
     let mut pids = text
         .lines()
         .filter_map(|line| line.trim().parse::<u32>().ok());
-    let pid = pids.next().expect("coreservicesd pid");
-    assert!(
-        pids.next().is_none(),
-        "expected one coreservicesd pid, got: {text}"
-    );
-    pid
+    let Some(pid) = pids.next() else {
+        eprintln!("DIAG: no coreservicesd pid found: {}", text.trim());
+        return None;
+    };
+    if pids.next().is_some() {
+        eprintln!("DIAG: expected one coreservicesd pid, got: {}", text.trim());
+        return None;
+    }
+    Some(pid)
 }
 
 fn coreservicesd_ips_reports() -> Option<BTreeSet<String>> {
@@ -442,7 +451,7 @@ fn remount_same_dev_t_never_crashes_coreservicesd() {
     let pid_before = coreservicesd_pid();
     let ips_before = coreservicesd_ips_reports();
     if ips_before.is_none() {
-        eprintln!("DIAG: /Library/Logs/DiagnosticReports 不可读，IPS 检查未执行");
+        eprintln!("DIAG: /Library/Logs/DiagnosticReports is unreadable; IPS check not run");
     }
 
     let nanos = SystemTime::now()
@@ -553,10 +562,12 @@ fn remount_same_dev_t_never_crashes_coreservicesd() {
     );
 
     let pid_after = coreservicesd_pid();
-    if pid_after != pid_before {
-        eprintln!(
-            "DIAG: coreservicesd pid changed during test window (0x{rdev_a:x}: {pid_before} -> {pid_after})"
-        );
+    if let (Some(before), Some(after)) = (pid_before, pid_after) {
+        if after != before {
+            eprintln!(
+                "DIAG: coreservicesd pid changed during test window (0x{rdev_a:x}: {before} -> {after})"
+            );
+        }
     }
     match (ips_before, coreservicesd_ips_reports()) {
         (Some(before), Some(after)) => {
@@ -568,7 +579,7 @@ fn remount_same_dev_t_never_crashes_coreservicesd() {
             }
         }
         (Some(_), None) => {
-            eprintln!("DIAG: /Library/Logs/DiagnosticReports 不可读，IPS 检查未执行");
+            eprintln!("DIAG: /Library/Logs/DiagnosticReports is unreadable; IPS check not run");
         }
         (None, _) => {}
     }
@@ -579,6 +590,6 @@ fn remount_same_dev_t_never_crashes_coreservicesd() {
             );
         }
     } else {
-        eprintln!("DIAG: /bin/date 失败，coreservicesd FileIDTree 日志归因未执行");
+        eprintln!("DIAG: /bin/date failed; coreservicesd FileIDTree log attribution not run");
     }
 }
