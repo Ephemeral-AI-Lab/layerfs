@@ -626,7 +626,7 @@ pub(super) fn w_u64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Synthesizes `base` onto `template-16g.raw` and writes the resulting pre-mount
+/// Synthesizes `base` onto `template.raw` and writes the resulting pre-mount
 /// APFSX image to `dst_raw` without attaching or mounting it. Returns `Ok(false)`
 /// if `base` falls outside the synthetic subset.
 pub fn synthesize_to_raw(
@@ -641,7 +641,7 @@ pub fn synthesize_to_raw(
         apfs_work.to_path_buf(),
         Duration::from_secs(30),
     );
-    let (tpl_path, template) = cache.load_template()?;
+    let (tpl_path, template) = cache.load_64g_template()?;
     match super::synth::synthesize_root(&template, base, &[], ports, LOCAL_SYNTH_MAX_BYTES)? {
         super::synth::SynthOutcome::Synthesized(img) => {
             img.write_local_raw(&tpl_path, dst_raw, &[], ports)?;

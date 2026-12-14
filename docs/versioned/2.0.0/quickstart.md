@@ -185,6 +185,17 @@ $ layerfs sandbox remove tests --progress
   root unless `store-dir` is explicitly configured. Run
   `pnpm config set store-dir ~/Library/pnpm/store` once on your Mac so direct
   host-shell `pnpm` commands do not pollute `workspace status` and `workspace commit`.
+- **Workspace virtual disk limit (macOS).** Each macOS APFSX Workspace mounts
+  an independent sparse virtual disk (`64 GiB` virtual capacity by default;
+  older cached base images may still be `16 GiB`). Sparse virtual capacity
+  only allocates host blocks that are actually written, but if a build (`cargo`,
+  `xcodebuild`, `pnpm`, etc.) hits `No space left on device (os error 28)`
+  while your Mac still has free disk space, run `df -h <workspace_path>` to
+  confirm the virtual volume is full. Clean build artifacts inside the Workspace
+  (`cargo clean`, removing `target/` or `DerivedData`) or point large build
+  caches outside the Workspace (`CARGO_TARGET_DIR`, Xcode `DerivedData`). If
+  `df -h` shows `16Gi` from an older cache, unmount the Workspace and clear
+  `<machine>/apfs-cache/roots/` before remounting.
 - `workspace commit` saves the Workspace's changes to its Branch, merging
   first if the Branch moved since the mount; `--force` publishes over a
   moved head instead. Nothing commits or unmounts for you.

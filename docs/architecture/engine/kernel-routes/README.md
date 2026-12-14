@@ -85,13 +85,13 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `MNT_UPDATE` so cold directory tree lookups immediately run at full non-union
   APFS speed; pooled empty slices, `Tiny16k` volumes, and warm parked volumes
   keep `MNT_UNION` for zero-sleep readiness and fast `unmount(2)` teardown.
-- **16 KiB / 16 GiB sparse-raw templates, pre-staged Sandbox devices, warm
+- **16 KiB / 64 GiB sparse-raw templates, pre-staged Sandbox devices, warm
   parked clean volumes & synthetic APFSX (`synth_blank.rs`, `pool.rs`,
   `synth.rs`, `synth_walk.rs`, `synth_btree.rs`, `synth_template.rs`,
   `lazy_http.rs`, `lazy_cache.rs`, `oracle.rs`, `ejector.rs`, `service.rs`):**
   - **Pure-Rust blank APFSX templates (`synth_blank.rs`, `image.rs`):** Blank
     Case-Sensitive APFS (`APFSX`) sparse raw templates (`template-16k.raw`:
-    16 GiB / 16 KiB blocks; `template-16g.raw`: 16 GiB / 4 KiB blocks;
+    64 GiB / 16 KiB blocks, atomically upgrading older 16 GiB files on disk;
     `template.raw`: 64 GiB / 4 KiB blocks) are synthesized directly in Rust
     with fresh random UUIDs and valid Fletcher-64 checksums in `< 1 ms` and
     published atomically via `rename(2)`, with zero `DiskImages2` attach, zero
@@ -143,7 +143,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     non-pooled mounts.
   - **Empty and tiny flat roots (`0..=16` root entries, total regular-file
     size `<= 1 MiB`, no subdirectories):** Empty roots (`0` entries) are served
-    from a 16 GiB / 16 KiB-block sparse-raw container pool (`template-16k.raw`,
+    from a 64 GiB / 16 KiB-block sparse-raw container pool (`template-16k.raw`,
     adopting `pre-16k.meta` when available, adding fresh APFS slices via
     `newfs_apfs -A -e` synchronously in `acquire_empty` when no pre-created
     slice is ready, pre-provisioning after retired slices once idle, and
@@ -188,10 +188,9 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     calls and tight mount-commit-unmount loops pay zero background contention.
     Priming reads through the Store's control reader
     (`BoundWorkspace::control_operation`) and attaches no device when
-    `synthesize_root` succeeds. Synthesis distinguishes capacity overflow
-    (`SynthOutcome::NeedsLargerTemplate`, which retries once on the 64 GiB
-    template) from feature limits (`SynthOutcome::Unsupported`, which skips
-    the 64 GiB retry): small materializable roots (`<= 160 MiB`, such as
+    `synthesize_root` succeeds. Synthesis treats capacity overflow
+    (`SynthOutcome::NeedsLargerTemplate` above 64 GiB) and feature limits
+    (`SynthOutcome::Unsupported`) without a second template retry: small materializable roots (`<= 160 MiB`, such as
     negative mtimes) fall back in the background worker to POSIX
     `materialize_root` onto a temporary cloned template and promote the
     resulting clean image into `apfs-cache/roots/` (if non-forced detach hits
@@ -205,9 +204,8 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     Workspaces) and the `SIGTERM` hook cancel any unstarted debounced prime
     immediately and wait at most 3 s (`EXIT_WAIT`) for an already-running
     priming.
-  - **Cold non-empty roots** load the cached sparse blocks of 16 GiB single-CIB
-    `template-16g.raw` (falling back to 64 GiB `template.raw` if capacity
-    requires it) via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
+  - **Cold non-empty roots** load the cached sparse blocks of 64 GiB
+    `template.raw` via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
     — `NXSB` copies, checkpoint map, and ephemeral objects listed in it — `16`
     xids ahead of `template.xid` so kernel APFS skips walking the entire tree
     as recently changed state on mount), open a reusable pool of up to 8
@@ -221,7 +219,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     lexicographic order for Git repositories (top-level `.git/`) and DFS APFS
     `readdir` hash order (`order_files_for_apfs_readdir`) for plain directory
     trees so kernel read-ahead streams sequentially over HTTP. Trees `<= 160 MiB`
-    (`LOCAL_SYNTH_MAX_BYTES`) clone `template-16g.raw` into `ws-<ns>.raw`, write
+    (`LOCAL_SYNTH_MAX_BYTES`) clone 64 GiB `template.raw` into `ws-<ns>.raw`, write
     metadata blocks and multi-reader data extents (direct `whole_file_bytes` slice
     copy or `RangeCursor`), and overlap in-process `di2_attach` with
     `prepare_serials` + `kernel_mount`, promoting into

@@ -31,10 +31,8 @@ const NEWFS_APFS: &str = "/sbin/newfs_apfs";
 const MOUNT_APFS: &str = "/sbin/mount_apfs";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
 const ROUTE_ENV: &str = "LAYERFS_MACOS_ROUTE";
-/// Sparse virtual capacity of 64 GiB lazy APFSX images (~4 MiB physical when empty).
+/// Sparse virtual capacity of 64 GiB APFSX images (~1-4 MiB physical when empty).
 const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-/// Sparse virtual capacity of local 16 GiB single-CIB APFSX templates (`~14 ms` probe).
-const LOCAL_VIRTUAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
@@ -68,7 +66,6 @@ pub(crate) struct ApfsCache {
     pub(super) helper_wait: Duration,
     reaper: Arc<FileReaper>,
     ejector: Arc<DiskEjector>,
-    template_16g_parsed: CachedTemplate,
     template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
@@ -100,7 +97,6 @@ impl ApfsCache {
             helper_wait,
             reaper: Arc::new(FileReaper::new()),
             ejector: Arc::new(DiskEjector::new(helper_wait)),
-            template_16g_parsed: Arc::new(Mutex::new(None)),
             template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
@@ -356,11 +352,7 @@ impl ApfsCache {
     }
 
     /// Ensures a formatted 4 KiB Case-Sensitive APFS sparse raw template of
-    /// `virtual_bytes` capacity (`template-16g.raw` or `template.raw`) exists.
-    pub(crate) fn ensure_template(&self) -> Result<PathBuf, String> {
-        self.ensure_4k_template("template-16g.raw", "template-16g.lock", LOCAL_VIRTUAL_BYTES)
-    }
-
+    /// 64 GiB capacity (`template.raw`) exists.
     pub(crate) fn ensure_64g_template(&self) -> Result<PathBuf, String> {
         self.ensure_4k_template("template.raw", "template.lock", VIRTUAL_BYTES)
     }
@@ -405,12 +397,7 @@ impl ApfsCache {
         Ok(template)
     }
 
-    /// Loads and caches the parsed sparse blocks of 16 GiB `template-16g.raw`.
-    pub(crate) fn load_template(&self) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
-        Self::load_cached_tpl(&self.template_16g_parsed, || self.ensure_template())
-    }
-
-    /// Loads and caches the parsed sparse blocks of 64 GiB `template.raw` (large lazy fallback).
+    /// Loads and caches the parsed sparse blocks of 64 GiB `template.raw`.
     pub(crate) fn load_64g_template(&self) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
         Self::load_cached_tpl(&self.template_64g_parsed, || self.ensure_64g_template())
     }
@@ -443,12 +430,15 @@ impl ApfsCache {
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
         let template = self.cache_root.join("template-16k.raw");
         let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
-        if template.is_file() {
+        // Upgrade older 16 GiB 16 KiB templates atomically to 64 GiB.
+        let is_64g =
+            |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= VIRTUAL_BYTES);
+        if is_64g(&template) {
             return Ok(template);
         }
         let _lock = lock_file(&self.locks_dir().join("template-16k-raw.lock"))
             .map_err(|e| format!("lock 16k raw template: {e}"))?;
-        if template.is_file() {
+        if is_64g(&template) {
             return Ok(template);
         }
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
@@ -459,14 +449,14 @@ impl ApfsCache {
         let _ = fs::remove_file(&tmp_img);
 
         let build = (|| -> Result<(), String> {
-            write_blank_apfsx_template(&tmp_img, 16_384, LOCAL_VIRTUAL_BYTES)?;
+            write_blank_apfsx_template(&tmp_img, 16_384, VIRTUAL_BYTES)?;
             fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
             Ok(())
         })();
 
         if build.is_err() {
             let _ = fs::remove_file(&tmp_img);
-            return self.ensure_template();
+            return self.ensure_64g_template();
         }
         Ok(template)
     }

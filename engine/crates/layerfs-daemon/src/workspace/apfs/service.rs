@@ -158,11 +158,7 @@ impl Service {
                         AttachJob::Immediate((whole, vol, None))
                     } else {
                         let tpl_16k = cache.ensure_16k_raw_template().map_err(|detail| {
-                            Stop::Unattached(kernel_failure(
-                                ControlCode::Failed,
-                                "attach:apfs",
-                                detail,
-                            ))
+                            Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
                         })?;
                         AttachJob::CloneLocal(tpl_16k)
                     }
@@ -178,9 +174,7 @@ impl Service {
                     // launch `diskimagesiod` + `HEAD /image.raw` concurrently
                     // with `synthesize_root`, then unblock `GET blk 0` the
                     // instant synthesis completes.
-                    let overlapped = if let Some(logical) =
-                        base_logical.filter(|&n| n > LOCAL_SYNTH_MAX_BYTES)
-                    {
+                    let overlapped = if base_logical.is_some_and(|n| n > LOCAL_SYNTH_MAX_BYTES) {
                         try_overlapped_lazy_attach(
                             cache,
                             workspace,
@@ -188,7 +182,6 @@ impl Service {
                             &aux_pool,
                             operation.ports(),
                             token.namespace,
-                            logical,
                         )
                     } else {
                         None
@@ -200,33 +193,16 @@ impl Service {
                         prebuilt_manifest = Some(manifest);
                         AttachJob::Immediate((dev, vol, None))
                     } else {
-                        let synth_try = cache
-                            .load_template()
-                            .and_then(|(tpl_path, tpl)| {
-                                synthesize_root(
-                                    &tpl,
-                                    &base,
-                                    &aux_pool,
-                                    operation.ports(),
-                                    LOCAL_SYNTH_MAX_BYTES,
-                                )
-                                .map(|out| (tpl_path, out))
-                            })
-                            .and_then(|pair| match pair {
-                                (_, SynthOutcome::NeedsLargerTemplate) => {
-                                    cache.load_64g_template().and_then(|(p64, t64)| {
-                                        synthesize_root(
-                                            &t64,
-                                            &base,
-                                            &aux_pool,
-                                            operation.ports(),
-                                            LOCAL_SYNTH_MAX_BYTES,
-                                        )
-                                        .map(|out| (p64, out))
-                                    })
-                                }
-                                ok => Ok(ok),
-                            });
+                        let synth_try = cache.load_64g_template().and_then(|(tpl_path, tpl)| {
+                            synthesize_root(
+                                &tpl,
+                                &base,
+                                &aux_pool,
+                                operation.ports(),
+                                LOCAL_SYNTH_MAX_BYTES,
+                            )
+                            .map(|out| (tpl_path, out))
+                        });
                         match synth_try {
                             Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
                                 if img.prefers_local_raw() {
@@ -239,11 +215,7 @@ impl Service {
                                     )
                                     .map_err(|detail| {
                                         let _ = fs::remove_file(&ws_img);
-                                        Stop::Unattached(kernel_failure(
-                                            ControlCode::Failed,
-                                            "attach:apfs",
-                                            detail,
-                                        ))
+                                        Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
                                     })?;
                                     prebuilt_manifest = Some(Arc::new(img.manifest));
                                     AttachJob::ExistingLocal
@@ -273,12 +245,8 @@ impl Service {
                                 SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_),
                             ))
                             | Err(_) => {
-                                let tpl_raw = cache.ensure_template().map_err(|detail| {
-                                    Stop::Unattached(kernel_failure(
-                                        ControlCode::Failed,
-                                        "attach:apfs",
-                                        detail,
-                                    ))
+                                let tpl_raw = cache.ensure_64g_template().map_err(|detail| {
+                                    Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
                                 })?;
                                 ws_img = cache.workspace_image_path(token.namespace, "raw");
                                 AttachJob::CloneLocal(tpl_raw)
@@ -417,7 +385,7 @@ impl Service {
                     workspace,
                     mount,
                     None,
-                    kernel_failure(ControlCode::Failed, "attach:mount", detail),
+                    attach_apfs_failure("attach:mount", detail),
                 ));
             }
         };
@@ -466,7 +434,7 @@ impl Service {
                         workspace,
                         mount,
                         None,
-                        kernel_failure(ControlCode::Failed, "attach:apfs", detail),
+                        attach_apfs_failure("attach:apfs", detail),
                     ));
                 }
             },
@@ -843,14 +811,8 @@ fn try_overlapped_lazy_attach(
     aux_pool: &[crate::store::AuxStoreReader],
     ports: &crate::store::StorePorts,
     namespace: i64,
-    base_logical: u64,
 ) -> Option<OverlappedLazy> {
-    const LOCAL_16G_SAFE_BYTES: u64 = 14 * 1024 * 1024 * 1024;
-    let (_, tpl) = if base_logical <= LOCAL_16G_SAFE_BYTES {
-        cache.load_template().ok()?
-    } else {
-        cache.load_64g_template().ok()?
-    };
+    let (_, tpl) = cache.load_64g_template().ok()?;
     let server = Arc::new(LazyHttpServer::start_pending(tpl.total_bytes, workspace.clone()).ok()?);
     let url = server.url();
     let shadow_path = cache.workspace_image_path(namespace, "shadow");
@@ -898,6 +860,21 @@ fn try_overlapped_lazy_attach(
             let _ = fs::remove_file(&shadow_path);
             None
         }
+    }
+}
+
+fn attach_apfs_failure(stage: &'static str, detail: String) -> Failure {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("no space left on device") || lower.contains("os error 28") {
+        kernel_failure(
+            ControlCode::Capacity,
+            stage,
+            format!(
+                "{detail}; workspace APFSX virtual volume (64 GiB default, or 16 GiB on older cached images) or host disk is full — inspect with `df -h`, clean build artifacts (target/ or DerivedData) or direct them outside the workspace, and if `df -h` shows 16Gi clear `<machine>/apfs-cache/roots/` and remount"
+            ),
+        )
+    } else {
+        kernel_failure(ControlCode::Failed, stage, detail)
     }
 }
 

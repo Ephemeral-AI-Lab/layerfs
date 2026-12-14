@@ -112,6 +112,14 @@ Also not built:
   project's folder, as in 1.1.0; only the 2.0 record is under
   `machine/<machine>/sandbox/<name>/`.
 - **Per-call `--text` layouts.** `--text` is one generic readable form.
+- **macOS APFSX Workspace virtual disk capacity (`64 GiB`).** Each macOS APFSX
+  Workspace mounts a sparse virtual volume with a `64 GiB` virtual cap by
+  default (`16 GiB` on older cached base images). If a build inside the
+  Workspace hits `No space left on device (os error 28)` while the host disk
+  still has room, check `df -h <workspace_path>`, clean build artifacts
+  (`target/`, `DerivedData`), redirect large caches outside the Workspace
+  (`CARGO_TARGET_DIR`), or clear `<machine>/apfs-cache/roots/` after unmounting
+  if `df -h` still shows `16Gi`.
 
 ## Not verified
 

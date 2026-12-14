@@ -534,8 +534,17 @@ fn macopt01_prime_negative_mtime_materializes_without_64g_retry() {
     let promoted = wait_for_cached_raw(&apfs_cache.join("roots"), Duration::from_secs(8))
         .expect("background prime must materialize small unsynthesizable root into apfs-cache");
     assert!(
-        !apfs_cache.join("template.raw").exists(),
-        "unsynthesizable root must not wastefully retry with 64 GiB template.raw"
+        !apfs_cache.join("template-16g.raw").exists(),
+        "default 64 GiB template.raw path must not build legacy 16 GiB template-16g.raw"
+    );
+    assert!(
+        apfs_cache.join("template.raw").is_file(),
+        "expected default 64 GiB template.raw to be created"
+    );
+    assert_eq!(
+        fs::metadata(&promoted).unwrap().len(),
+        64 * 1024 * 1024 * 1024,
+        "materialized prime image must have 64 GiB virtual capacity"
     );
     run_fsck(&promoted);
     unmount_ws(g1, true);
@@ -643,25 +652,25 @@ fn macopt01_prime_incompatible_root_skips_64g_and_remount_rewalk() {
     let tpl_16g = apfs_cache.join("template-16g.raw");
     let tpl_64g = apfs_cache.join("template.raw");
 
-    // Mount 1: attempts synthesis once (creates 16G template), must NOT create 64G template.raw.
+    // Mount 1: attempts synthesis once (creates 64G template.raw), must NOT create 16G template-16g.raw.
     let (g1, p1) = mount_ws(&svc, branch, 36);
     assert!(!mount_fstype(&p1).contains("(apfs,"));
     assert!(
-        wait_for_file(&tpl_16g, Duration::from_secs(5)),
-        "expected first prime attempt to load 16G template"
+        wait_for_file(&tpl_64g, Duration::from_secs(5)),
+        "expected first prime attempt to load 64G template.raw"
     );
     std::thread::sleep(Duration::from_millis(250));
     assert!(
-        !tpl_64g.exists(),
-        "APFS-incompatible root must not retry with 64 GiB template.raw"
+        !tpl_16g.exists(),
+        "APFS-incompatible root must not fall back to template-16g.raw"
     );
     assert!(
         cached_raw_files(&apfs_cache.join("roots")).is_empty(),
         "APFS-incompatible root must not promote a broken materialized image"
     );
 
-    // Delete 16G template so any second prime attempt would visibly recreate it on disk.
-    fs::remove_file(&tpl_16g).unwrap();
+    // Delete 64G template so any second prime attempt would visibly recreate it on disk.
+    fs::remove_file(&tpl_64g).unwrap();
     unmount_ws(g1, true);
 
     // Mount 2 of the same root in the same daemon must skip priming immediately (zero re-walk).
@@ -669,12 +678,12 @@ fn macopt01_prime_incompatible_root_skips_64g_and_remount_rewalk() {
     assert!(!mount_fstype(&p2).contains("(apfs,"));
     std::thread::sleep(Duration::from_millis(450));
     assert!(
-        !tpl_16g.exists(),
-        "remount of an incompatible root must not re-walk or reload template-16g.raw"
+        !tpl_64g.exists(),
+        "remount of an incompatible root must not re-walk or reload template.raw"
     );
     assert!(
-        !tpl_64g.exists(),
-        "remount of an incompatible root must not load template.raw"
+        !tpl_16g.exists(),
+        "remount of an incompatible root must not load template-16g.raw"
     );
     unmount_ws(g2, true);
 

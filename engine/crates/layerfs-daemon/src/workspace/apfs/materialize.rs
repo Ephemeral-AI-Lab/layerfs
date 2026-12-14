@@ -317,17 +317,20 @@ pub(super) fn materialize_files(
 
     // Pipeline batched Store root reads -> parallel whole-file writers.
     let whole_res: Result<(), String> = std::thread::scope(|scope| {
+        use std::sync::atomic::{AtomicBool, Ordering};
         let (tx, rx) = mpsc::sync_channel::<Vec<WholeWriteJob>>(CHANNEL_BOUND);
         let rx = Arc::new(Mutex::new(rx));
+        let failed = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(workers);
         for idx in 0..workers {
             let rx_c = rx.clone();
             let col_c = collected.clone();
+            let failed_c = failed.clone();
             let h = std::thread::Builder::new()
                 .name(format!("layerfs-apfs-mat-{idx}"))
                 .spawn_scoped(scope, move || -> Result<(), String> {
                     let mut local = Vec::new();
-                    loop {
+                    while !failed_c.load(Ordering::Acquire) {
                         let batch = {
                             let guard = rx_c
                                 .lock()
@@ -336,10 +339,16 @@ pub(super) fn materialize_files(
                         };
                         let Ok(batch) = batch else { break };
                         for job in batch {
-                            local.push(write_whole_job(job)?);
+                            match write_whole_job(job) {
+                                Ok(entry) => local.push(entry),
+                                Err(e) => {
+                                    failed_c.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
-                    if !local.is_empty() {
+                    if !local.is_empty() && !failed_c.load(Ordering::Acquire) {
                         let mut guard = col_c
                             .lock()
                             .map_err(|_| "materialize entries poisoned".to_owned())?;
@@ -350,11 +359,16 @@ pub(super) fn materialize_files(
                 .map_err(|e| format!("spawn materialize worker: {e}"))?;
             handles.push(h);
         }
+        // Drop producer's `rx` clone so `tx.send` cannot deadlock if workers exit early.
+        drop(rx);
 
         let mut pending: Vec<WholeWriteJob> = Vec::with_capacity(32);
         let mut iter = files.into_iter();
         let mut read_err: Option<String> = None;
         loop {
+            if failed.load(Ordering::Acquire) {
+                break;
+            }
             let wave: Vec<FileTask> = iter.by_ref().take(ROOT_BATCH).collect();
             if wave.is_empty() {
                 break;
@@ -511,15 +525,18 @@ fn materialize_chunked_batch(
             .unwrap_or(4)
             .clamp(2, 4);
         let pipe_res: Result<(), String> = std::thread::scope(|scope| {
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (tx, rx) = mpsc::sync_channel::<Vec<ChunkWriteJob>>(8);
             let rx = Arc::new(Mutex::new(rx));
+            let failed = Arc::new(AtomicBool::new(false));
             let mut handles = Vec::with_capacity(workers);
             for idx in 0..workers {
                 let rx_c = rx.clone();
+                let failed_c = failed.clone();
                 let h = std::thread::Builder::new()
                     .name(format!("layerfs-apfs-pwrite-{idx}"))
                     .spawn_scoped(scope, move || -> Result<(), String> {
-                        loop {
+                        while !failed_c.load(Ordering::Acquire) {
                             let batch = {
                                 let guard = rx_c
                                     .lock()
@@ -528,13 +545,16 @@ fn materialize_chunked_batch(
                             };
                             let Ok(batch) = batch else { break };
                             for job in batch {
-                                write_chunk_extent(
+                                if let Err(e) = write_chunk_extent(
                                     &job.file,
                                     job.offset,
                                     job.chunk_offset,
                                     job.length,
                                     &job.canonical,
-                                )?;
+                                ) {
+                                    failed_c.store(true, Ordering::Release);
+                                    return Err(e);
+                                }
                             }
                         }
                         Ok(())
@@ -542,9 +562,14 @@ fn materialize_chunked_batch(
                     .map_err(|e| format!("spawn pwrite worker: {e}"))?;
                 handles.push(h);
             }
+            // Drop producer's `rx` clone so `tx.send` cannot deadlock if workers exit early.
+            drop(rx);
 
             let mut read_err: Option<String> = None;
             for wave in extents.chunks(CHUNK_BATCH) {
+                if failed.load(Ordering::Acquire) {
+                    break;
+                }
                 let ids: Vec<ObjectId> = wave.iter().map(|e| e.chunk).collect();
                 let canonicals = match objects.read_canonical_batch(&ids) {
                     Ok(c) => c,

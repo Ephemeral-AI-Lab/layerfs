@@ -379,13 +379,8 @@ impl ApfsCache {
         }
         let aux = open_aux_pool(workspace, PRIME_READERS);
         let base_logical = workspace.base_logical();
-        let use_64g = base_logical.unwrap_or(0) > 14 * 1024 * 1024 * 1024;
-        let (mut template_path, template) = if use_64g {
-            self.load_64g_template().map_err(PrimeError::Transient)?
-        } else {
-            self.load_template().map_err(PrimeError::Transient)?
-        };
-        let mut outcome = synthesize_root(
+        let (template_path, template) = self.load_64g_template().map_err(PrimeError::Transient)?;
+        let outcome = synthesize_root(
             &template,
             &base,
             &aux,
@@ -393,12 +388,6 @@ impl ApfsCache {
             LOCAL_SYNTH_MAX_BYTES,
         )
         .map_err(PrimeError::Transient)?;
-        if matches!(outcome, SynthOutcome::NeedsLargerTemplate) && !use_64g {
-            let (p64, t64) = self.load_64g_template().map_err(PrimeError::Transient)?;
-            template_path = p64;
-            outcome = synthesize_root(&t64, &base, &aux, operation.ports(), LOCAL_SYNTH_MAX_BYTES)
-                .map_err(PrimeError::Transient)?;
-        }
         let image = match outcome {
             SynthOutcome::Synthesized(image) => image,
             SynthOutcome::NeedsLargerTemplate => {
@@ -455,7 +444,7 @@ impl ApfsCache {
                 "previous prime mount is still busy".to_owned(),
             ));
         }
-        let tpl_path = self.ensure_template().map_err(PrimeError::Transient)?;
+        let tpl_path = self.ensure_64g_template().map_err(PrimeError::Transient)?;
         let img_path = self
             .prime_image_path(cache_key)
             .map_err(|e| PrimeError::Transient(format!("work directory: {e}")))?;

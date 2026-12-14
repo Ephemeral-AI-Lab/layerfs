@@ -223,6 +223,7 @@ fn r12_pure_blank_templates_pass_fsck() {
     let cases = [
         ("tpl-16g-16k.raw", 16_384usize, 16u64 * 1024 * 1024 * 1024),
         ("tpl-16g-4k.raw", 4_096usize, 16u64 * 1024 * 1024 * 1024),
+        ("tpl-64g-16k.raw", 16_384usize, 64u64 * 1024 * 1024 * 1024),
         ("tpl-64g-4k.raw", 4_096usize, 64u64 * 1024 * 1024 * 1024),
     ];
     let done = Arc::new(AtomicBool::new(false));
@@ -1348,5 +1349,360 @@ fn r12_subdir_first_delta_scans_manifest_outside_state_lock() {
     );
     unmount_ws(g3, true);
     drop(svc);
+    f.cleanup();
+}
+
+#[test]
+fn macopt05_default_virtual_capacity_64g_and_sparse_footprint() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIN_64G_BYTES: u64 = 60 * GIB;
+
+    let f = crate::fixture::Fixture::new("apfs-macopt05-vsize");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    // 1. 64 GiB / 16 KiB blank template must pass `fsck_apfs -n` with sparse footprint.
+    let tpl_64g_16k = f.host.directory.join("tpl-64g-16k.raw");
+    write_blank_apfsx_template(&tpl_64g_16k, 16_384, 64 * GIB).unwrap();
+    run_fsck(&tpl_64g_16k);
+    let tpl_phys = fs::metadata(&tpl_64g_16k).unwrap().blocks() * 512;
+    assert!(
+        tpl_phys <= 4 * 1024 * 1024,
+        "64 GiB / 16 KiB sparse blank template allocated {tpl_phys} bytes"
+    );
+
+    let svc = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+
+    let vol_total_bytes = |mnt: &Path| -> u64 {
+        let st = nix::sys::statvfs::statvfs(mnt).unwrap();
+        u64::from(st.blocks()).saturating_mul(st.fragment_size())
+    };
+    let raw_phys_sum = |dir: &Path| -> u64 {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("raw"))
+            .map(|e| e.metadata().map(|m| m.blocks() * 512).unwrap_or(0))
+            .sum()
+    };
+
+    // 2. Empty root (0 entries -> 16 KiB pool).
+    let (g_seed, p_seed) = mount_ws(&svc, branch, 245);
+    for e in fs::read_dir(&p_seed).unwrap().filter_map(Result::ok) {
+        let path = e.path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    commit_ws(&svc, g_seed.token.unwrap(), "empty");
+    unmount_ws(g_seed, true);
+
+    let t_empty = Instant::now();
+    let (ge, pe) = mount_ws(&svc, branch, 246);
+    let empty_attach_ms = t_empty.elapsed().as_secs_f64() * 1000.0;
+    let empty_bytes = vol_total_bytes(&pe);
+    let empty_phys = raw_phys_sum(&apfs_work);
+    fs::write(pe.join("a.txt"), b"tiny-a\n").unwrap();
+    fs::write(pe.join("b.txt"), b"tiny-b\n").unwrap();
+    commit_ws(&svc, ge.token.unwrap(), "tiny2");
+    unmount_ws(ge, true);
+
+    // 3. Tiny16k root (2 flat files, <= 1 MiB -> template-16k.raw).
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let t_tiny = Instant::now();
+    let (gt, pt) = mount_ws(&svc, branch, 247);
+    let tiny_attach_ms = t_tiny.elapsed().as_secs_f64() * 1000.0;
+    let tiny_bytes = vol_total_bytes(&pt);
+    let tiny_phys = raw_phys_sum(&apfs_work);
+    for d in 0..10usize {
+        let sub = pt.join(format!("d{d}"));
+        fs::create_dir_all(&sub).unwrap();
+        for i in 0..100usize {
+            fs::write(sub.join(format!("f{i:02}.txt")), format!("v-{d}-{i}\n")).unwrap();
+        }
+    }
+    commit_ws(&svc, gt.token.unwrap(), "gen-1k");
+    unmount_ws(gt, true);
+
+    // 4. General 1k-file root cold attach (clear roots + park by starting fresh service).
+    drop(svc);
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let _ = fs::remove_dir_all(&apfs_work);
+    let svc2 = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let t_gen = Instant::now();
+    let (gg, pg) = mount_ws(&svc2, branch, 248);
+    let gen_attach_ms = t_gen.elapsed().as_secs_f64() * 1000.0;
+    let gen_bytes = vol_total_bytes(&pg);
+    let gen_phys = raw_phys_sum(&apfs_work);
+    unmount_ws(gg, true);
+    drop(svc2);
+
+    println!(
+        "MACOPT05_METRICS empty_bytes={empty_bytes} empty_phys={empty_phys} empty_ms={empty_attach_ms:.2} \
+         tiny_bytes={tiny_bytes} tiny_phys={tiny_phys} tiny_ms={tiny_attach_ms:.2} \
+         gen_bytes={gen_bytes} gen_phys={gen_phys} gen_ms={gen_attach_ms:.2}"
+    );
+
+    assert!(
+        empty_bytes >= MIN_64G_BYTES,
+        "Empty workspace virtual size must be ~64 GiB, got {empty_bytes}"
+    );
+    assert!(
+        tiny_bytes >= MIN_64G_BYTES,
+        "Tiny16k workspace virtual size must be ~64 GiB, got {tiny_bytes}"
+    );
+    assert!(
+        gen_bytes >= MIN_64G_BYTES,
+        "General 1k workspace virtual size must be ~64 GiB, got {gen_bytes}"
+    );
+    assert!(
+        empty_phys <= 8 * 1024 * 1024,
+        "Empty sparse image physical bytes too large: {empty_phys}"
+    );
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
+fn macopt05_old_16g_cache_compatibility() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let f = crate::fixture::Fixture::new("apfs-macopt05-oldcache");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    // Prepare a Tiny16k flat branch head (1 file, no subdirs), then wipe
+    // `apfs-cache` and seed legacy 16 GiB templates as older builds left them.
+    let svc_seed = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts-seed"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+    let (gs, ps) = mount_ws(&svc_seed, branch, 249);
+    for e in fs::read_dir(&ps).unwrap().filter_map(Result::ok) {
+        let path = e.path();
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    fs::write(ps.join("tiny.txt"), b"tiny\n").unwrap();
+    commit_ws(&svc_seed, gs.token.unwrap(), "tiny1");
+    unmount_ws(gs, true);
+    drop(svc_seed);
+    let _ = fs::remove_dir_all(&apfs_cache);
+    let _ = fs::remove_dir_all(&apfs_work);
+
+    // Seed legacy 16 GiB templates (`template-16k.raw` and `template-16g.raw`)
+    // as produced by older builds before MACOPT-05.
+    fs::create_dir_all(&apfs_cache).unwrap();
+    let tpl_16k = apfs_cache.join("template-16k.raw");
+    let tpl_16g = apfs_cache.join("template-16g.raw");
+    write_blank_apfsx_template(&tpl_16k, 16_384, 16 * GIB).unwrap();
+    write_blank_apfsx_template(&tpl_16g, 4_096, 16 * GIB).unwrap();
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 16 * GIB);
+
+    let svc = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        false,
+    );
+
+    // 1. Tiny16k mount upgrades legacy 16 GiB `template-16k.raw` to 64 GiB cleanly.
+    let (gt, pt) = mount_ws(&svc, branch, 254);
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 64 * GIB);
+    let st_t = nix::sys::statvfs::statvfs(&pt).unwrap();
+    let tiny_bytes = u64::from(st_t.blocks()).saturating_mul(st_t.fragment_size());
+    assert!(
+        tiny_bytes >= 60 * GIB,
+        "upgraded Tiny16k mount must have ~64 GiB virtual capacity, got {tiny_bytes}"
+    );
+    fs::create_dir_all(pt.join("sub")).unwrap();
+    for i in 0..20 {
+        fs::write(pt.join(format!("sub/f{i}.txt")), format!("v{i}\n")).unwrap();
+    }
+    commit_ws(&svc, gt.token.unwrap(), "general20");
+    unmount_ws(gt, true);
+
+    // 2. General mount ignores legacy `template-16g.raw` and mounts 64 GiB `template.raw`,
+    //    then promotes into `apfs-cache/roots/` and remounts cleanly.
+    let (gg, pg) = mount_ws(&svc, branch, 250);
+    assert!(apfs_cache.join("template.raw").is_file());
+    let st_g = nix::sys::statvfs::statvfs(&pg).unwrap();
+    let gen_bytes = u64::from(st_g.blocks()).saturating_mul(st_g.fragment_size());
+    assert!(
+        gen_bytes >= 60 * GIB,
+        "General mount with legacy template-16g.raw present must be ~64 GiB, got {gen_bytes}"
+    );
+    unmount_ws(gg, false);
+
+    // Remount warms from promoted `apfs-cache/roots/` without error.
+    let (gw, pw) = mount_ws(&svc, branch, 251);
+    assert_eq!(fs::read(pw.join("sub/f0.txt")).unwrap(), b"v0\n");
+    unmount_ws(gw, true);
+    drop(svc);
+    assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
+fn macopt05_attach_enospc_reports_virtual_volume_capacity() {
+    use layerfs_daemon::store::CommitOptions;
+    use layerfs_protocol::daemon::ControlCode;
+    use layerfs_store_service::{filesystem::change::mutation::Mutation, store::BindRequest};
+
+    let f = crate::fixture::Fixture::new("apfs-macopt05-enospc");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    // Commit a negative-mtime root (so APFSX attach falls back to `materialize_root`)
+    // containing 10 * 8 MiB = 80 MiB of distinct-path payloads.
+    let bound = f
+        .installed
+        .opened
+        .store
+        .bind(
+            f.owner.client(),
+            BindRequest {
+                branch,
+                workspace: WorkspaceId::from_authority([252; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+    let mut m = Mutation::new(&bound).unwrap();
+    m.now = layerfs_vfs::Time {
+        seconds: -10,
+        nanoseconds: 0,
+    };
+    let payload = vec![0x5Au8; 8 * 1024 * 1024];
+    for i in 0..10 {
+        m.write(&format!("/sub/blob-{i}.bin"), &payload, None)
+            .unwrap();
+    }
+    m.finish().unwrap();
+    let outcome = bound
+        .commit_captured(&CommitOptions {
+            message: Some("seed-80m".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        outcome.history,
+        Some(CommitOutcome::Committed { .. })
+    ));
+    bound.close().unwrap();
+
+    // Pre-place a valid 64 MiB APFSX `template.raw` so real `materialize_root`
+    // hits genuine kernel ENOSPC before finishing 80 MiB.
+    fs::create_dir_all(&apfs_cache).unwrap();
+    let tiny_tpl = apfs_cache.join("template.raw");
+    let tpl_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tiny_tpl)
+        .unwrap();
+    tpl_file.set_len(64 * 1024 * 1024).unwrap();
+    drop(tpl_file);
+    let attach = Command::new("/usr/bin/hdiutil")
+        .args([
+            "attach",
+            "-imagekey",
+            "diskimage-class=CRawDiskImage",
+            "-nomount",
+        ])
+        .arg(&tiny_tpl)
+        .output()
+        .unwrap();
+    assert!(
+        attach.status.success(),
+        "hdiutil attach failed: {}",
+        String::from_utf8_lossy(&attach.stderr)
+    );
+    let whole_dev = String::from_utf8_lossy(&attach.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap()
+        .to_owned();
+    let fmt_guard = RawAttachGuard {
+        mount_point: None,
+        whole_dev: Some(whole_dev.clone()),
+    };
+    let newfs = Command::new("/sbin/newfs_apfs")
+        .args(["-e", "-v", "LayerFS", &whole_dev])
+        .output()
+        .unwrap();
+    assert!(
+        newfs.status.success(),
+        "newfs_apfs failed: {}",
+        String::from_utf8_lossy(&newfs.stderr)
+    );
+    drop(fmt_guard);
+
+    let svc = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts"),
+        apfs_cache,
+        apfs_work,
+        false,
+    );
+    let Reply::Bound { token, .. } = svc
+        .execute_control(&Request::Mount {
+            workspace: WorkspaceId::from_authority([253; 32]).unwrap(),
+            branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound reply");
+    };
+    let err = svc.execute_control(&Request::Attach(token)).unwrap_err();
+    let (code, detail) = match err {
+        layerfs_daemon::workspace::Failure::Kernel(failed) => (failed.code, failed.detail),
+        other => panic!("expected Failure::Kernel on ENOSPC, got {other:?}"),
+    };
+    assert_eq!(
+        code,
+        ControlCode::Capacity,
+        "expected ControlCode::Capacity on ENOSPC, got {code:?}: {detail}"
+    );
+    assert!(
+        detail.contains("APFSX virtual volume") && detail.contains("df -h"),
+        "expected virtual volume diagnostic and df -h guidance, got: {detail}"
+    );
+    drop(svc);
+    assert!(attached_images_under(&f.host.directory).is_empty());
     f.cleanup();
 }
