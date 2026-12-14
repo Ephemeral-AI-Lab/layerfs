@@ -647,6 +647,7 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// it.
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
     let state = match sandbox(host) {
         Ok(state) => {
             if state
@@ -669,7 +670,16 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
                 host, path, force,
             );
         }
-        Err(refusal) => return Err(refusal),
+        Err(refusal) => {
+            if layerfs_sandbox::record::discovery::workspace_at(&directory, path)?.is_none() {
+                if let Some(answer) =
+                    layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
+                {
+                    return Ok(answer);
+                }
+            }
+            return Err(refusal);
+        }
     };
     // The daemon's ownership of this entry, from a refresh before the first
     // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
@@ -704,7 +714,14 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         Err(error) if error.code == "NotMounted" => {
             match layerfs_sandbox::record::discovery::workspace_token(&state, path)? {
                 Some(token) => token,
-                None => return Err(error),
+                None => {
+                    if let Some(answer) =
+                        layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
+                    {
+                        return Ok(answer);
+                    }
+                    return Err(error);
+                }
             }
         }
         Err(error) => return Err(error),

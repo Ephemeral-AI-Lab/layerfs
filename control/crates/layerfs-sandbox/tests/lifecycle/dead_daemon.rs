@@ -353,6 +353,21 @@ fn unmount_dead_workspace_refuses_without_force_and_cleans_records_and_holder_wi
         .daemon_of("demo")
         .is_some());
 
+    // Repeating on already-cleaned b1 returns the same terminal ForceUnmounted without touching b2.
+    let repeat = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap();
+    assert_eq!(repeat.get_text("kind"), Some("ForceUnmounted"));
+    assert_eq!(holder_count(&home, "demo"), 1);
+    assert!(p2.is_dir() && ws2.is_file());
+
+    // Clearing the receipt (as remounting b1 via save_workspace does) drops the terminal replay.
+    layerfs_sandbox::lifecycle::dead_daemon::clear_cleaned(
+        &folder,
+        Some("b1"),
+        p1.to_str().unwrap(),
+    );
+    let after_clear = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap_err();
+    assert_eq!(after_clear.code, "NotMounted", "{after_clear:?}");
+
     // With --force on last workspace b2: also cleans daemon/demo and drops it from SandboxRecord.
     unmount_dead_workspace(&host, p2.to_str().unwrap(), true).unwrap();
     assert!(!p2.exists() && !ws2.exists());
@@ -489,4 +504,170 @@ fn sandbox_close_without_force_ends_dead_daemon_mount_holders() {
 
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(&home).unwrap();
+}
+
+/// Sets up a Sandbox with a dead daemon record pointing to a foreign run root,
+/// a recorded Workspace mount point folder, and a real Store mount holder.
+fn foreign_run_root_fixture(
+    tag: &str,
+    sandbox: &str,
+    ws_byte: u8,
+) -> (PathBuf, Host, PathBuf, PathBuf) {
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("lfs-foreign-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    init_store(&home, "demo");
+
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, sandbox).unwrap();
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), sandbox).unwrap();
+    let env = paths::run_root(&home).join(&given);
+    std::fs::create_dir_all(env.join("daemon").join("demo")).unwrap();
+    write_record(
+        &paths::sandbox_record(&home, sandbox),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t(sandbox)),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t(sandbox)),
+            ("environment", local(&given, &env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("demo")),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let folder = paths::sandbox_dir(&home, sandbox);
+    let rec_dir = discovery::daemon_dir(&folder, "demo");
+    disk::private_dir(rec_dir.parent().unwrap()).unwrap();
+    disk::private_dir(&rec_dir).unwrap();
+    let foreign = home.join("another-run-root").join("daemon").join("demo");
+    write_record(
+        &rec_dir.join("record.json"),
+        &local(&given, &foreign, Some(ended()))
+            .of_store("demo", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let records = folder.join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    let mounts = folder.join("workspaces");
+    let point = mounts.join("b1");
+    std::fs::create_dir_all(&point).unwrap();
+    // Real macOS process environments link `<env>/workspaces` to `<sandbox>/workspaces`.
+    std::os::unix::fs::symlink(&mounts, env.join("workspaces")).unwrap();
+    let ws_file = named_workspace(&records, ws_byte, "b1", "demo", &point);
+    register_holder(&home, "demo", sandbox, ws_byte);
+    assert_eq!(holder_count(&home, "demo"), 1);
+    (home, host, point, ws_file)
+}
+
+#[test]
+fn reclaim_daemon_foreign_run_root_refusal_keeps_mount_holder_and_mount_point() {
+    let (home, host, point, ws_file) = foreign_run_root_fixture("reclaim-daemon", "fbox1", 0x71);
+    let host = host.select("demo", "app").unwrap();
+    let refusal = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "demo").unwrap_err();
+    let left = holder_count(&home, "demo");
+    let point_exists = point.exists();
+    let ws_exists = ws_file.exists();
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+    assert_eq!(
+        left, 1,
+        "a foreign run-root record must not end the Store holder"
+    );
+    assert!(
+        point_exists,
+        "a foreign run-root record must not remove the mount point"
+    );
+    assert!(
+        ws_exists,
+        "a foreign run-root record must keep the Workspace record"
+    );
+}
+
+#[test]
+fn close_and_unmount_foreign_daemon_run_root_refusal_keeps_holder_and_mount_point() {
+    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
+    let (home, host, point, ws_file) = foreign_run_root_fixture("close-unmount", "fbox2", 0x72);
+    let selected = host.select("demo", "app").unwrap();
+
+    let err_unmount = unmount_dead_workspace(&selected, point.to_str().unwrap(), true).unwrap_err();
+    assert_eq!(err_unmount.code, "InvalidInput", "{err_unmount:?}");
+    assert_eq!(holder_count(&home, "demo"), 1);
+    assert!(point.exists());
+    assert!(ws_file.exists());
+
+    let err_close =
+        layerfs_sandbox::lifecycle::serve::close(&host, false, &[], &NoDrain).unwrap_err();
+    assert_eq!(err_close.code, "InvalidInput", "{err_close:?}");
+    assert_eq!(holder_count(&home, "demo"), 1);
+    assert!(point.exists());
+    assert!(ws_file.exists());
+
+    let err_force_close = layerfs_sandbox::lifecycle::force_remove::close(&host, &[]).unwrap_err();
+    assert_eq!(err_force_close.code, "InvalidInput", "{err_force_close:?}");
+    assert!(
+        !err_force_close
+            .detail
+            .get_bool(layerfs_sandbox::lifecycle::force_remove::RUNTIME_STOPPED),
+        "force_remove::close must validate daemons before stopping the runtime: {err_force_close:?}"
+    );
+    assert_eq!(holder_count(&home, "demo"), 1);
+    assert!(point.exists());
+    assert!(ws_file.exists());
+
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn reclaim_sandbox_foreign_daemon_run_root_refusal_keeps_valid_sibling_and_holder() {
+    let (home, host, point, ws_file) = foreign_run_root_fixture("reclaim-sb", "fbox3", 0x73);
+    // Add a valid sibling daemon `alpha` that sorts before `demo`: reclaiming
+    // must reject before deleting `alpha`'s run folder or ending holders.
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "fbox3").unwrap();
+    let env = paths::run_root(&home).join(&given);
+    let alpha_run = env.join("daemon").join("alpha");
+    std::fs::create_dir_all(&alpha_run).unwrap();
+    let folder = paths::sandbox_dir(&home, "fbox3");
+    let alpha_rec = discovery::daemon_dir(&folder, "alpha");
+    disk::private_dir(&alpha_rec).unwrap();
+    write_record(
+        &alpha_rec.join("record.json"),
+        &local(&given, &alpha_run, Some(ended()))
+            .of_store("alpha", 4)
+            .to_record(),
+    )
+    .unwrap();
+
+    let err =
+        layerfs_sandbox::lifecycle::serve::reclaim(&host, &"ab".repeat(32), true).unwrap_err();
+    let left = holder_count(&home, "demo");
+    let alpha_exists = alpha_run.is_dir();
+    let point_exists = point.exists();
+    let ws_exists = ws_file.exists();
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
+
+    assert_eq!(err.code, "InvalidInput", "{err:?}");
+    assert_eq!(
+        left, 1,
+        "reclaim must not end Store holders on foreign daemon record"
+    );
+    assert!(
+        alpha_exists,
+        "reclaim must validate all daemon records before deleting any sibling daemon"
+    );
+    assert!(point_exists);
+    assert!(ws_exists);
 }

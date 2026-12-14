@@ -26,7 +26,18 @@ pub fn call(host: Host, call: Call) -> Outcome {
         }
     }
     let path = match call.path() {
-        Some(_) => workspace::by_name(&host, call.path())?,
+        Some(_) => match workspace::by_name(&host, call.path()) {
+            Ok(path) => path,
+            Err(error) if matches!(call, Call::Unmount { .. }) && error.code == "NotMounted" => {
+                if let Some(answer) =
+                    layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(&host, call.path())?
+                {
+                    return Ok(answer);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        },
         None => None,
     };
     layerfs_home::log::trace::step("by_name");

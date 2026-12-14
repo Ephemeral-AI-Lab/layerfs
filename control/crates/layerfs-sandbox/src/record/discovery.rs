@@ -579,5 +579,7 @@ pub fn save_workspace(
         token.namespace,
     );
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
-    record.write(&workspace_file(state, token))
+    record.write(&workspace_file(state, token))?;
+    crate::lifecycle::dead_daemon::clear_cleaned(&state.directory, name, &mount.ready.directory);
+    Ok(())
 }

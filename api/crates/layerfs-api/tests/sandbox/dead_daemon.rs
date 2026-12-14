@@ -433,3 +433,88 @@ fn sandbox_remove_without_force_leaves_no_dead_mount_holder() {
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn repeated_forced_cleanup_is_idempotent_and_rejects_unknown_handles() {
+    for (tag, sandbox_name, ws_byte) in [
+        ("repeat-named", "box9", 0x69),
+        ("repeat-host", "host", 0x6a),
+    ] {
+        let (home, ws_point) = fixture(tag, sandbox_name, ws_byte);
+        let handle = format!("{sandbox_name}:b1");
+        let args = [
+            ("workspace", t(&handle)),
+            ("discard", SdkValue::Bool(true)),
+            ("force", SdkValue::Bool(true)),
+        ];
+
+        let first = api_call(&home, "workspace.unmount", &args, false).unwrap();
+        assert_eq!(first.get("ok"), Some(&SdkValue::Bool(true)), "{first:?}");
+        assert!(!ws_point.exists());
+        assert_eq!(holder_count(&home), 0);
+
+        // Second identical cleanup returns the same terminal success without
+        // touching mounts or Store holders.
+        let second = api_call(&home, "workspace.unmount", &args, false).unwrap();
+        assert_eq!(second.get("ok"), Some(&SdkValue::Bool(true)), "{second:?}");
+        let second_detail = api_call(&home, "workspace.unmount", &args, true).unwrap();
+        assert_eq!(
+            second_detail.get_text("outcome"),
+            Some("force_unmounted"),
+            "{second_detail:?}"
+        );
+        assert_eq!(holder_count(&home), 0);
+
+        // Non-unmount calls on the cleaned handle still report NotFound.
+        let status_err = api_call(
+            &home,
+            "workspace.status",
+            &[("workspace", t(&handle))],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(status_err.code, "NotFound", "{status_err:?}");
+
+        // Unknown / never-mounted handles are never treated as already cleaned.
+        let unknown_handle = format!("{sandbox_name}:nope");
+        let unknown_err = api_call(
+            &home,
+            "workspace.unmount",
+            &[
+                ("workspace", t(&unknown_handle)),
+                ("discard", SdkValue::Bool(true)),
+                ("force", SdkValue::Bool(true)),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(unknown_err.code, "NotFound", "{unknown_err:?}");
+        assert_eq!(unknown_err.detail.get_text("code"), Some("NotMounted"));
+
+        #[cfg(feature = "machine")]
+        {
+            let sb_after = api_call(
+                &home,
+                "sandbox.doctor",
+                &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                sb_after.get("ok"),
+                Some(&SdkValue::Bool(true)),
+                "{sb_after:?}"
+            );
+            let store_after =
+                api_call(&home, "store.doctor", &[("store", t("demo"))], false).unwrap();
+            assert_eq!(
+                store_after.get("ok"),
+                Some(&SdkValue::Bool(true)),
+                "{store_after:?}"
+            );
+        }
+
+        layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

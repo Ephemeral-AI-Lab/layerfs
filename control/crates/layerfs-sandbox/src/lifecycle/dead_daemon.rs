@@ -10,6 +10,8 @@ use crate::lifecycle::registry;
 use crate::record::{discovery, reopen, unmount_guard, SandboxRecord, WorkspaceRecord};
 use crate::route::daemon::refusal;
 use crate::route::machine::Host;
+use layerfs_home::disk::{self, read_record, write_record};
+use layerfs_home::names::WorkspaceName;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -20,6 +22,165 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
+
+/// Private folder under `<sandbox>/` holding terminal receipts of Workspaces
+/// cleaned up from a confirmed-dead daemon, so repeating the cleanup command
+/// is idempotent without interfering with `workspace/*.json` or `*.unmount`.
+const CLEANED_DIR: &str = ".dead-cleaned";
+
+fn force_unmounted_answer() -> SdkValue {
+    SdkValue::map([
+        ("kind", SdkValue::text("ForceUnmounted")),
+        ("abort", SdkValue::text("NotNeeded")),
+        ("detach", SdkValue::text("Detached")),
+        ("cleanup", SdkValue::text("Done")),
+    ])
+}
+
+/// Validates that `daemon/<store>/record.json` in `directory` exists, belongs
+/// to this deployment's run root (`reopen::recorded_daemon`), and names a
+/// confirmed-dead daemon process. Must pass before any mount detach, Store
+/// holder release, or record deletion.
+pub(crate) fn validated_dead_daemon(
+    host: &Host,
+    id: &str,
+    directory: &Path,
+    store: &str,
+) -> Result<reopen::RecordedDaemon> {
+    let Some(daemon_value) = discovery::daemon_record(directory, store)? else {
+        return Err(refused(
+            "Unavailable",
+            format!(
+                "Sandbox {id}'s daemon of Store {store} has no record to confirm stopped; nothing was cleaned up"
+            ),
+        ));
+    };
+    let recorded = reopen::recorded_daemon(host, id, &daemon_value)?;
+    if daemon_value.store() != Some(store)
+        || !reopen::recorded_process(&daemon_value).is_ok_and(confirmed_dead)
+    {
+        return Err(refused(
+            "Unavailable",
+            format!(
+                "could not confirm Sandbox {id}'s daemon of Store {store} has stopped; nothing was cleaned up"
+            ),
+        ));
+    }
+    Ok(recorded)
+}
+
+/// Validates every recorded daemon in `directory` against this deployment's
+/// run root before any stop, detach, deletion, or Store holder release runs.
+pub(crate) fn validated_daemons(
+    host: &Host,
+    id: &str,
+    directory: &Path,
+) -> Result<Vec<reopen::RecordedDaemon>> {
+    let mut validated = Vec::new();
+    for store in discovery::daemon_stores(directory)? {
+        let Some(value) = discovery::daemon_record(directory, &store)? else {
+            continue;
+        };
+        validated.push(reopen::recorded_daemon(host, id, &value)?);
+    }
+    Ok(validated)
+}
+
+/// Records the terminal outcome of a completed dead-daemon Workspace cleanup
+/// so repeating `workspace unmount` on the same handle returns the same
+/// terminal success without repeating side effects.
+fn record_cleaned(
+    directory: &Path,
+    wsid: &str,
+    name: Option<&str>,
+    path: &str,
+    store: &str,
+) -> Result<()> {
+    let dir = directory.join(CLEANED_DIR);
+    disk::private_dir(&dir)?;
+    let key = name
+        .filter(|n| WorkspaceName::parse(n).is_ok())
+        .unwrap_or(wsid);
+    write_record(
+        &dir.join(format!("{key}.json")),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("id", SdkValue::text(wsid)),
+            ("name", SdkValue::opt_text(name.map(str::to_owned))),
+            ("path", SdkValue::text(path)),
+            ("store", SdkValue::text(store)),
+            ("outcome", SdkValue::text("ForceUnmounted")),
+        ]),
+    )
+}
+
+/// Clears any dead-daemon cleanup terminal receipt for `name` or `path` when
+/// a new Workspace is mounted under that name or path.
+pub fn clear_cleaned(directory: &Path, name: Option<&str>, path: &str) {
+    let dir = directory.join(CLEANED_DIR);
+    if let Some(name) = name.filter(|n| WorkspaceName::parse(n).is_ok()) {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.json")));
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        if let Ok(Some(value)) = read_record(&file) {
+            if value.get_text("path") == Some(path) {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
+}
+
+/// Returns the recorded terminal `ForceUnmounted` answer if `name_or_path` was
+/// already cleaned up from a confirmed-dead daemon in `host`'s Sandbox;
+/// `Ok(None)` for unknown or never-cleaned handles.
+pub fn cleaned_terminal(host: &Host, name_or_path: Option<&str>) -> Result<Option<SdkValue>> {
+    let Some(target) = name_or_path else {
+        return Ok(None);
+    };
+    let directory = discovery::sandbox_dir(host)?;
+    cleaned_terminal_in(&directory, target)
+}
+
+fn cleaned_terminal_in(directory: &Path, target: &str) -> Result<Option<SdkValue>> {
+    let dir = directory.join(CLEANED_DIR);
+    if !target.starts_with('/') {
+        let Ok(name) = WorkspaceName::parse(target) else {
+            return Ok(None);
+        };
+        let Some(value) = read_record(&dir.join(format!("{}.json", name.as_str())))? else {
+            return Ok(None);
+        };
+        return Ok(
+            (value.get_text("outcome") == Some("ForceUnmounted")).then(force_unmounted_answer)
+        );
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    for entry in entries {
+        let file = entry.map_err(failed)?.path();
+        if file.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        if let Some(value) = read_record(&file)? {
+            if value.get_text("path") == Some(target)
+                && value.get_text("outcome") == Some("ForceUnmounted")
+            {
+                return Ok(Some(force_unmounted_answer()));
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// True only when the kernel proves `process` has ended, its pid was reused, or
 /// this kernel is a different boot. Missing boot identity or inspection errors
@@ -230,13 +391,18 @@ pub fn unmount_dead_workspace(host: &Host, path: &str, force: bool) -> Outcome {
     let id = host.sandbox()?;
     let directory = discovery::sandbox_dir(host)?;
     let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    let found = discovery::workspaces(&directory)?
-        .into_iter()
-        .find(|(_, record)| {
-            record.path() == Some(path)
-                && (host.store.is_empty() || record.store() == Some(host.store.as_str()))
-        });
+    let all = discovery::workspaces(&directory)?;
+    let any_at_path = all.iter().any(|(_, record)| record.path() == Some(path));
+    let found = all.into_iter().find(|(_, record)| {
+        record.path() == Some(path)
+            && (host.store.is_empty() || record.store() == Some(host.store.as_str()))
+    });
     let Some((ws_file, record)) = found else {
+        if !any_at_path {
+            if let Some(answer) = cleaned_terminal_in(&directory, path)? {
+                return Ok(answer);
+            }
+        }
         return Err(refused("NotMounted", format!("{path} is not mounted")));
     };
     let store = record
@@ -244,26 +410,7 @@ pub fn unmount_dead_workspace(host: &Host, path: &str, force: bool) -> Outcome {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| refused("Failed", format!("Workspace {path} records no Store")))?
         .to_owned();
-    let Some(daemon_value) = discovery::daemon_record(&directory, &store)? else {
-        return Err(refused(
-            "Unavailable",
-            format!(
-                "Sandbox {id}'s daemon of Store {store} has no record to confirm stopped; nothing was cleaned up"
-            ),
-        ));
-    };
-    if reopen::unread(&daemon_value).is_some()
-        || daemon_value.store() != Some(store.as_str())
-        || !reopen::recorded_process(&daemon_value).is_ok_and(confirmed_dead)
-    {
-        return Err(refused(
-            "Unavailable",
-            format!(
-                "could not confirm Sandbox {id}'s daemon of Store {store} has stopped; nothing was cleaned up"
-            ),
-        ));
-    }
-    let recorded_daemon = reopen::recorded_daemon(host, id, &daemon_value)?;
+    let recorded_daemon = validated_dead_daemon(host, id, &directory, &store)?;
     let handle = format!("{id}:{}", record.name().unwrap_or(path));
     if !force {
         let refusal = refused(
@@ -290,6 +437,17 @@ pub fn unmount_dead_workspace(host: &Host, path: &str, force: bool) -> Outcome {
         .id()
         .ok_or_else(|| refused("Failed", format!("Workspace {handle} records no id")))?
         .to_owned();
+    let bound = Bound {
+        path: path.to_owned(),
+        bound: Some(recorded_bound(&record).ok_or_else(|| {
+            refused(
+                "Failed",
+                format!(
+                    "Workspace {handle}'s record is missing its id or Branch; nothing was cleaned up"
+                ),
+            )
+        })?),
+    };
     let unreached = &mut crate::exec::settle::unreached;
     crate::exec::settle::settle(&directory, id, Some(&wsid), true, unreached)?;
     let point = PathBuf::from(path);
@@ -320,13 +478,18 @@ pub fn unmount_dead_workspace(host: &Host, path: &str, force: bool) -> Outcome {
             },
         )?;
     }
-    let bound = Bound {
-        path: path.to_owned(),
-        bound: recorded_bound(&record),
-    };
     end_dead_intents(host, &store, &[bound])?;
+    let remaining = discovery::workspaces(&directory)?
+        .into_iter()
+        .any(|(other_file, other)| other_file != ws_file && other.store() == Some(store.as_str()));
+    if !remaining {
+        recorded_daemon.stopped().delete().map_err(refusal::wire)?;
+        registry::forget_daemon(&directory, &store)?;
+        discovery::forget_daemon(&directory, &store)?;
+    }
     {
         let _sandbox = crate::record::lock_in(&directory, id)?;
+        record_cleaned(&directory, &wsid, record.name(), path, &store)?;
         match std::fs::remove_file(&ws_file) {
             Ok(()) => layerfs_home::record::generation::moved_above(&ws_file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -349,25 +512,13 @@ pub fn unmount_dead_workspace(host: &Host, path: &str, force: bool) -> Outcome {
                     crate::exec::output::remove(&crate::backend::select::scratch(&runtime), &wsid);
             }
         }
-    }
-    let remaining = discovery::workspaces(&directory)?
-        .into_iter()
-        .any(|(_, other)| other.store() == Some(store.as_str()));
-    if !remaining {
-        recorded_daemon.stopped().delete().map_err(refusal::wire)?;
-        registry::forget_daemon(&directory, &store)?;
-        discovery::forget_daemon(&directory, &store)?;
-        let _sandbox = crate::record::lock_in(&directory, id)?;
-        if let Some(sandbox) = SandboxRecord::read_in(&directory, id)? {
-            if sandbox.daemon_of(&store).is_some() {
-                sandbox.without_daemon(&store).write_in(&directory)?;
+        if !remaining {
+            if let Some(sandbox) = SandboxRecord::read_in(&directory, id)? {
+                if sandbox.daemon_of(&store).is_some() {
+                    sandbox.without_daemon(&store).write_in(&directory)?;
+                }
             }
         }
     }
-    Ok(SdkValue::map([
-        ("kind", SdkValue::text("ForceUnmounted")),
-        ("abort", SdkValue::text("NotNeeded")),
-        ("detach", SdkValue::text("Detached")),
-        ("cleanup", SdkValue::text("Done")),
-    ]))
+    Ok(force_unmounted_answer())
 }

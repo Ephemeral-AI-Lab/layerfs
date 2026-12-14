@@ -419,6 +419,10 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         });
     }
     let guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    // Validate the environment and every daemon record against this deployment's
+    // run root before cancelling commands, draining mounts, or stopping anything.
+    let _ = crate::record::reopen::recorded(host, &id, &recorded)?;
+    let _ = crate::lifecycle::dead_daemon::validated_daemons(host, &id, &directory)?;
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let unreached = &mut crate::exec::settle::unreached;
     crate::exec::settle::settle(&directory, &id, None, force, unreached)?;
@@ -558,21 +562,17 @@ fn stop_all(
     directory: &Path,
     environment: &DaemonRecord,
 ) -> Result<(), SdkRefusal> {
-    let mut owner = crate::record::reopen::recorded(host, id, environment)?
-        .reopen()
-        .map_err(refusal::wire)?;
+    let owner = crate::record::reopen::recorded(host, id, environment)?;
+    let daemons = crate::lifecycle::dead_daemon::validated_daemons(host, id, directory)?;
+    let mut owner = owner.reopen().map_err(refusal::wire)?;
     owner.stop(STOP_S).map_err(refusal::wire)?;
-    for store in crate::record::discovery::daemon_stores(directory)? {
-        let Some(value) = crate::record::discovery::daemon_record(directory, &store)? else {
-            continue;
-        };
-        let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
-        let mut daemon = match recorded.for_stop()? {
+    for recorded in daemons {
+        let mut daemon = match recorded.clone().for_stop()? {
             Some(mut daemon) => {
                 daemon.stop(STOP_S).map_err(refusal::wire)?;
                 daemon
             }
-            None => crate::record::reopen::recorded_daemon(host, id, &value)?.stopped(),
+            None => recorded.stopped(),
         };
         daemon.delete().map_err(refusal::wire)?;
     }
@@ -725,22 +725,21 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
             format!("Sandbox {id} was started again while it was reclaimed; nothing was removed"),
         ));
     }
+    let env = crate::record::reopen::recorded(host, id, &value)?;
+    let daemons = crate::lifecycle::dead_daemon::validated_daemons(host, id, &directory)?;
     let bound = crate::lifecycle::dead_daemon::recorded_bound_all(&directory)?;
-    for store in crate::record::discovery::daemon_stores(&directory)? {
-        if let Some(daemon) = crate::record::discovery::daemon_record(&directory, &store)? {
-            let recorded = || crate::record::reopen::recorded_daemon(host, id, &daemon);
-            let mut owner = match recorded()?.for_stop()? {
-                Some(mut live) => {
-                    live.stop(STOP_S).map_err(refusal::wire)?;
-                    live
-                }
-                None => recorded()?.stopped(),
-            };
-            owner.delete().map_err(refusal::wire)?;
-        }
+    for recorded in daemons {
+        let mut owner = match recorded.clone().for_stop()? {
+            Some(mut live) => {
+                live.stop(STOP_S).map_err(refusal::wire)?;
+                live
+            }
+            None => recorded.stopped(),
+        };
+        owner.delete().map_err(refusal::wire)?;
     }
     if stopped {
-        if let Some(mut runtime) = crate::record::reopen::recorded(host, id, &value)?.stopped() {
+        if let Some(mut runtime) = env.stopped() {
             runtime.delete().map_err(refusal::wire)?;
         }
     }
@@ -790,14 +789,10 @@ pub(crate) fn clear_inside(
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    if !crate::lifecycle::dead_daemon::daemon_dead(&directory, store) {
-        return Err(refused(
-            "Unavailable",
-            format!(
-                "could not confirm Sandbox {id}'s daemon of Store {store} has stopped; nothing was reclaimed"
-            ),
-        ));
-    }
+    // Validate run-root ownership and confirmed-dead process identity before
+    // detaching mounts, releasing Store mount holders, or deleting anything.
+    let recorded_daemon =
+        crate::lifecycle::dead_daemon::validated_dead_daemon(host, id, &directory, store)?;
     let workspaces: Vec<_> = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
@@ -840,12 +835,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         })?;
     }
     crate::lifecycle::dead_daemon::end_dead_intents(host, store, &bound)?;
-    if let Some(value) = crate::record::discovery::daemon_record(&directory, store)? {
-        crate::record::reopen::recorded_daemon(host, id, &value)?
-            .stopped()
-            .delete()
-            .map_err(refusal::wire)?;
-    }
+    recorded_daemon.stopped().delete().map_err(refusal::wire)?;
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
     // to dial is not replayed as `Retained` by the next mount of the same
