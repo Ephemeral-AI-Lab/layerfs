@@ -21,7 +21,7 @@ use std::{
         Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// What the export shows and allows.
@@ -257,12 +257,49 @@ impl WorkerPool {
     }
 }
 
+struct InflightGuard<'a>(&'a (Mutex<usize>, Condvar));
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cv) = self.0;
+        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 || *count == MAX_INFLIGHT - 1 {
+            cv.notify_all();
+        }
+    }
+}
+
+struct TicketGuard<'a> {
+    tickets: Tickets,
+    shared: &'a Shared,
+}
+impl Drop for TicketGuard<'_> {
+    fn drop(&mut self) {
+        let t_start = Instant::now();
+        let t_len = self.tickets.len();
+        let tickets = std::mem::take(&mut self.tickets);
+        tickets.replied(&self.shared.kernel);
+        self.shared.profile.add_tickets(t_start, t_len);
+    }
+}
+
+struct DrainGuard<'a>(&'a (Mutex<usize>, Condvar));
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        drain_inflight(self.0);
+    }
+}
+
 fn worker_loop(queue: Arc<JobQueue>, phases: Option<Arc<layerfs_vfs::requests::phase::Phases>>) {
     let prev = phases.map(layerfs_vfs::requests::phase::enter);
     while let Some(job) = queue.pop() {
-        let mut tickets = Tickets::default();
+        let _inflight = InflightGuard(&job.inflight);
+        let mut guard = TicketGuard {
+            tickets: Tickets::default(),
+            shared: &job.shared,
+        };
         if !job.shared.stopping.load(Ordering::Acquire) && !job.write_err.load(Ordering::Acquire) {
-            if let Some(reply) = answer(&job.shared, &job.record, &mut tickets) {
+            if let Some(reply) = answer_guarded(&job.shared, &job.record, &mut guard.tickets) {
                 let sent = {
                     let mut stream = job
                         .writer
@@ -271,6 +308,9 @@ fn worker_loop(queue: Arc<JobQueue>, phases: Option<Arc<layerfs_vfs::requests::p
                     let write_start = Instant::now();
                     let sent = rpc::write_record(&mut *stream, &reply);
                     job.shared.profile.add_write(write_start, reply.len());
+                    if sent.is_err() {
+                        let _ = stream.shutdown(Shutdown::Both);
+                    }
                     sent
                 };
                 if sent.is_err() {
@@ -278,16 +318,7 @@ fn worker_loop(queue: Arc<JobQueue>, phases: Option<Arc<layerfs_vfs::requests::p
                 }
             }
         }
-        let t_start = Instant::now();
-        let t_len = tickets.len();
-        tickets.replied(&job.shared.kernel);
-        job.shared.profile.add_tickets(t_start, t_len);
-        let (lock, cv) = &*job.inflight;
-        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        *count = count.saturating_sub(1);
-        if *count == 0 || *count == MAX_INFLIGHT - 1 {
-            cv.notify_all();
-        }
+        drop(guard);
     }
     if let Some(prev) = prev {
         layerfs_vfs::requests::phase::restore(prev);
@@ -295,6 +326,8 @@ fn worker_loop(queue: Arc<JobQueue>, phases: Option<Arc<layerfs_vfs::requests::p
 }
 
 const MAX_INFLIGHT: usize = 32;
+const MAX_CONNECTIONS: usize = 32;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 struct Shared {
     kernel: Kernel,
@@ -462,7 +495,27 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             shared.exited.store(true, Ordering::Release);
             return;
         }
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => {
+                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                if shared.stopping.load(Ordering::Acquire) {
+                    shared.exited.store(true, Ordering::Release);
+                    return;
+                }
+                continue;
+            }
+        };
+        {
+            let mut connections = shared
+                .connections
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            connections.retain(|(_, thread)| !thread.is_finished());
+            if connections.len() >= MAX_CONNECTIONS {
+                continue;
+            }
+        }
         drop(stream.set_nodelay(true));
         let Ok(control) = stream.try_clone() else {
             continue;
@@ -512,6 +565,7 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         .then(|| layerfs_vfs::requests::phase::enter(shared.profile.phases.clone()));
     let writer = stream.try_clone().ok().map(|s| Arc::new(Mutex::new(s)));
     let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let _drain = DrainGuard(&inflight);
     let write_err = Arc::new(AtomicBool::new(false));
     let mut parallel_window: u8 = 0;
     let mut records = rpc::Records::new();
@@ -575,12 +629,11 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
                 break;
             }
         }
-        let mut tickets = Tickets::default();
-        let Some(reply) = answer(&shared, &record, &mut tickets) else {
-            let t_start = Instant::now();
-            let t_len = tickets.len();
-            tickets.replied(&shared.kernel);
-            shared.profile.add_tickets(t_start, t_len);
+        let mut guard = TicketGuard {
+            tickets: Tickets::default(),
+            shared: &shared,
+        };
+        let Some(reply) = answer_guarded(&shared, &record, &mut guard.tickets) else {
             continue;
         };
         // The single reply attempt, then the release of every ticket it
@@ -588,15 +641,12 @@ fn connection(mut stream: TcpStream, shared: Arc<Shared>) {
         let write_start = Instant::now();
         let sent = rpc::write_record(&mut stream, &reply);
         shared.profile.add_write(write_start, reply.len());
-        let t_start = Instant::now();
-        let t_len = tickets.len();
-        tickets.replied(&shared.kernel);
-        shared.profile.add_tickets(t_start, t_len);
+        drop(guard);
         if sent.is_err() {
             break;
         }
     }
-    drain_inflight(&inflight);
+    drop(_drain);
     if let Some(prev) = prev_phases {
         layerfs_vfs::requests::phase::restore(prev);
     }
@@ -612,6 +662,19 @@ fn fresh_verifier() -> [u8; 8] {
     std::collections::hash_map::RandomState::new()
         .hash_one((now, std::process::id()))
         .to_be_bytes()
+}
+/// Runs [`answer`] behind `catch_unwind` so a panicking handler cannot kill a
+/// worker thread, leak `inflight`/publication tickets, or leave the NFS client
+/// waiting for a reply: replies `Accept::SystemErr` for that call's XID.
+fn answer_guarded(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u8>> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        answer(shared, record, tickets)
+    })) {
+        Ok(reply) => reply,
+        Err(_) => {
+            rpc::peek_xid(record).map(|xid| rpc::accepted(xid, Accept::SystemErr).into_bytes())
+        }
+    }
 }
 /// The reply to one record, or none when the record is not a call.
 /// Mutations the call decided go to `tickets`.

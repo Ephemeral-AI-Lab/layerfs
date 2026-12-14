@@ -26,15 +26,19 @@ mod retained;
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
 pub use darwin::{
-    boot, clonefile, di2_attach, enable_readahead, mount_apfs_volume, mount_table_fast,
-    mount_with_data, open_dir_at, open_dir_fd, processes, read_dir_bulk, read_dir_bulk_fd,
-    read_dir_bulk_into, readlink_at, register_term_cleanup, set_mtime_fd, set_mtime_nofollow,
-    sparse_data_extents, stat, sync_volume_wait, unmount_path, unregister_term_cleanup,
-    utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp, BulkEntry, BulkEntryKind,
-    BulkEntryRef, VolModStamp,
+    clonefile, di2_attach, enable_readahead, mount_apfs_volume, mount_entries, mount_with_data,
+    open_dir_at, open_dir_fd, processes, readlink_at, sparse_data_extents, stat, sync_volume_wait,
+    unmount_path, utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp,
 };
 #[cfg(target_os = "macos")]
-pub use darwin_eject::{detach_disk, eject_disk, set_da_probe_for_test};
+pub use darwin_eject::{detach_disk, eject_disk, run_command_bounded, set_da_probe_for_test};
+#[cfg(target_os = "macos")]
+pub use darwin_parse::{
+    boot, mount_presence, mount_table_fast, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into,
+    register_term_cleanup, set_mtime_fd, set_mtime_nofollow, unmount_checked,
+    unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef, MountEntry, MountPresence,
+    VolModStamp,
+};
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;

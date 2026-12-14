@@ -202,3 +202,81 @@ fn volume_mod_stamp_and_sparse_extents_and_di2_symbols_work() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mount_entries_and_presence_distinguish_mounted_covered_and_gone() {
+    let live = process::mount_entries().unwrap();
+    assert!(
+        live.iter().any(|e| e.on == "/" && e.fstype == "apfs"),
+        "expected root apfs mount in {live:?}"
+    );
+    assert!(
+        live.iter().any(|e| e.on == "/dev" && e.fstype == "devfs"),
+        "expected /dev devfs mount in {live:?}"
+    );
+
+    let entry = |id: i32, fstype: &str, on: &str, from: &str| process::MountEntry {
+        fsid: [id, 0],
+        fstype: fstype.to_owned(),
+        on: on.to_owned(),
+        from: from.to_owned(),
+    };
+    let root = entry(1, "apfs", "/", "/dev/disk3s1s1");
+    let ours = entry(2, "apfs", "/mnt/ws", "/dev/disk5s1");
+    let other_same_path = entry(3, "nfs", "/mnt/ws", "127.0.0.1:/");
+    let other_path = entry(4, "apfs", "/mnt/other", "/dev/disk6s1");
+    let is_ours = |e: &process::MountEntry| e.fstype == "apfs" && e.from == "/dev/disk5s1";
+    let p = std::path::Path::new("/mnt/ws");
+
+    assert_eq!(
+        process::mount_presence(
+            &[root.clone(), ours.clone(), other_path.clone()],
+            p,
+            is_ours
+        ),
+        process::MountPresence::Mounted
+    );
+    assert_eq!(
+        process::mount_presence(
+            &[root.clone(), ours.clone(), other_same_path.clone()],
+            p,
+            is_ours
+        ),
+        process::MountPresence::Covered
+    );
+    assert_eq!(
+        process::mount_presence(&[root.clone(), other_same_path.clone()], p, is_ours),
+        process::MountPresence::Gone
+    );
+    assert_eq!(
+        process::mount_presence(
+            &[root.clone(), other_same_path, ours, other_path],
+            p,
+            is_ours
+        ),
+        process::MountPresence::Mounted
+    );
+    // An unrelated mount of the same fstype at another path must report Gone, not Covered.
+    let nfs_elsewhere = entry(5, "nfs", "/mnt/elsewhere", "127.0.0.1:/");
+    assert_eq!(
+        process::mount_presence(&[root, nfs_elsewhere], p, |e| e.fstype == "nfs"),
+        process::MountPresence::Gone
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn run_command_bounded_drains_large_pipe_output_without_deadlock() {
+    // 256 KiB exceeds macOS pipe buffer capacity (16–64 KiB); a waiter that only
+    // reads pipes after child exit deadlocks until `limit` kills the child.
+    let (code, out, err) = process::run_command_bounded(
+        "/bin/sh",
+        &["-c", "head -c 262144 /dev/zero | tr '\\0' 'a'"],
+        std::time::Duration::from_secs(5),
+    )
+    .expect("large stdout should drain concurrently without timing out");
+    assert_eq!(code, Some(0));
+    assert_eq!(out.len(), 262_144);
+    assert!(err.is_empty());
+}

@@ -5,17 +5,25 @@
 //! volume it still records as mounted, so it lists the volume as dangling
 //! and `DiskArbitrationAgent` shows "Disk Not Ejected Properly".
 use super::{
-    darwin::{da_any_mounted, dkioc_eject, media_within, mount_table_fast},
-    darwin_parse::raw_disk_path,
+    darwin::{da_any_mounted, dkioc_eject, media_within},
+    darwin_parse::{mount_table_fast, raw_disk_path},
 };
 use nix::libc;
 use std::{
     io::{self, Read},
     path::Path,
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{mpsc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
+
+/// Maximum bytes kept per stream by [`run_command_bounded`]; excess bytes are
+/// drained and discarded so a verbose child never blocks on a full pipe buffer.
+const MAX_PIPE_CAPTURE: usize = 8 * 1024 * 1024;
+/// Post-exit bound waiting for pipe reader threads (a lingering grandchild may
+/// keep a pipe open after the child exited).
+const PIPE_COLLECT_WAIT: Duration = Duration::from_millis(50);
 
 /// How long `diskarbitrationd` may take to see an unmount (a few ms normally).
 const DA_WAIT: Duration = Duration::from_secs(2);
@@ -132,9 +140,41 @@ fn any_mounted(names: &[String]) -> io::Result<bool> {
     }))
 }
 
-/// Runs `program` once and waits up to `limit`: its exit code and what it
-/// printed (stderr, else stdout); past `limit` it is killed and reaped.
-fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<(Option<i32>, String)> {
+/// Spawns a bounded reader thread that drains `pipe` to EOF while keeping at
+/// most [`MAX_PIPE_CAPTURE`] bytes, preventing pipe-buffer fill deadlocks.
+fn spawn_pipe_drain<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = thread::Builder::new()
+        .name("layerfs-pipe-drain".into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut scratch = [0u8; 8192];
+            loop {
+                match pipe.read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = MAX_PIPE_CAPTURE.saturating_sub(kept.len());
+                        if room > 0 {
+                            kept.extend_from_slice(&scratch[..n.min(room)]);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+    rx
+}
+
+/// Runs `program` once under `limit` while concurrently draining stdout and
+/// stderr so pipe buffers never deadlock the child; past `limit` the child is
+/// killed and reaped. Returns `(exit_code, stdout, stderr)`.
+pub fn run_command_bounded(
+    program: &str,
+    args: &[&str],
+    limit: Duration,
+) -> io::Result<(Option<i32>, String, String)> {
     let mut child = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -142,6 +182,8 @@ fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<(Opti
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let out_rx = child.stdout.take().map(spawn_pipe_drain);
+    let err_rx = child.stderr.take().map(spawn_pipe_drain);
     let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -155,14 +197,20 @@ fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<(Opti
                 format!("{program} exceeded {}s", limit.as_secs()),
             ));
         }
-        std::thread::sleep(Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(2));
     };
-    let (mut out, mut err) = (String::new(), String::new());
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut out);
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut err);
-    }
-    Ok((status.code(), if err.trim().is_empty() { out } else { err }))
+    let out = out_rx
+        .and_then(|rx| rx.recv_timeout(PIPE_COLLECT_WAIT).ok())
+        .unwrap_or_default();
+    let err = err_rx
+        .and_then(|rx| rx.recv_timeout(PIPE_COLLECT_WAIT).ok())
+        .unwrap_or_default();
+    Ok((status.code(), out, err))
+}
+
+/// Runs `program` once and waits up to `limit`: its exit code and what it
+/// printed (stderr, else stdout); past `limit` it is killed and reaped.
+fn run_within(program: &str, args: &[&str], limit: Duration) -> io::Result<(Option<i32>, String)> {
+    let (code, out, err) = run_command_bounded(program, args, limit)?;
+    Ok((code, if err.trim().is_empty() { out } else { err }))
 }

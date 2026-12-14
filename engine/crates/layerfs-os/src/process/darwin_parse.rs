@@ -484,3 +484,113 @@ pub(super) fn raw_disk_path(dev_node: &str) -> io::Result<String> {
         ))
     }
 }
+
+/// One mounted filesystem entry from macOS `getfsstat(2)` (`MNT_NOWAIT`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountEntry {
+    /// Kernel filesystem identifier (`f_fsid.val`).
+    pub fsid: [i32; 2],
+    /// Filesystem type name (`f_fstypename`, e.g. `"apfs"`, `"nfs"`).
+    pub fstype: String,
+    /// Mount point path (`f_mntonname`).
+    pub on: String,
+    /// Mount source (`f_mntfromname`, e.g. `/dev/disk5s1` or `127.0.0.1:/`).
+    pub from: String,
+}
+
+/// What the kernel mount table says of a filesystem expected at a mount point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MountPresence {
+    /// The topmost mount at the path matches the expected identity.
+    Mounted,
+    /// A matching mount is still present at the path, covered by a newer mount.
+    Covered,
+    /// No matching mount is present at the path.
+    Gone,
+}
+
+/// Classifies `mount_point` in `entries` (ordered oldest-to-newest as returned
+/// by `getfsstat(2)`). Never resolves `mount_point` itself (only its parent,
+/// matching `/var` vs `/private/var`), so a wedged mount cannot block it.
+pub fn mount_presence(
+    entries: &[MountEntry],
+    mount_point: &Path,
+    is_it: impl Fn(&MountEntry) -> bool,
+) -> MountPresence {
+    let raw = mount_point.to_string_lossy();
+    let alt = mount_point.parent().and_then(|parent| {
+        let real_parent = parent.canonicalize().ok()?;
+        let name = mount_point.file_name()?;
+        let joined = real_parent.join(name);
+        let text = joined.to_string_lossy().into_owned();
+        (text != raw).then_some(text)
+    });
+    let at_path =
+        |entry: &MountEntry| entry.on == raw || alt.as_deref().is_some_and(|a| entry.on == a);
+    if entries
+        .iter()
+        .rev()
+        .find(|entry| at_path(entry))
+        .is_some_and(&is_it)
+    {
+        MountPresence::Mounted
+    } else if entries.iter().any(|entry| at_path(entry) && is_it(entry)) {
+        MountPresence::Covered
+    } else {
+        MountPresence::Gone
+    }
+}
+
+/// Converts one initialized `libc::statfs` record and its `fsid` into a [`MountEntry`].
+pub(super) fn mount_entry(st: &libc::statfs, fsid: [i32; 2]) -> MountEntry {
+    MountEntry {
+        fsid,
+        fstype: c_char_lossy(&st.f_fstypename),
+        on: c_char_lossy(&st.f_mntonname),
+        from: c_char_lossy(&st.f_mntfromname),
+    }
+}
+
+/// Formats `entries` in `/sbin/mount` line shape (`<from> on <on> (<fs>)\n`).
+pub(super) fn format_mount_table(entries: &[MountEntry]) -> String {
+    let mut out = String::with_capacity(entries.len() * 96);
+    for entry in entries {
+        out.push_str(&entry.from);
+        out.push_str(" on ");
+        out.push_str(&entry.on);
+        out.push_str(" (");
+        out.push_str(&entry.fstype);
+        out.push_str(")\n");
+    }
+    out
+}
+
+/// Non-blocking kernel mount table listing (`getfsstat(..., MNT_NOWAIT)`) in
+/// `/sbin/mount` line format (`<from> on <on> (<fs>)\n`), spawning no process.
+pub fn mount_table_fast() -> io::Result<String> {
+    Ok(format_mount_table(&super::darwin::mount_entries()?))
+}
+
+/// Unmounts `path` via `unmount(2)` only after verifying its identity in the
+/// kernel mount table (`getfsstat(MNT_NOWAIT)`):
+/// - [`MountPresence::Gone`]: returns `Ok(())` without touching a replacement mount.
+/// - [`MountPresence::Covered`]: returns `EBUSY` instead of unmounting the covering mount.
+/// - [`MountPresence::Mounted`]: issues `unmount(2)` (with `MNT_FORCE` when `force`).
+///
+/// If reading the mount table fails, a non-forced unmount still proceeds while a
+/// forced unmount returns that error rather than forcing an unverified mount.
+pub fn unmount_checked(
+    path: &Path,
+    force: bool,
+    is_it: impl Fn(&MountEntry) -> bool,
+) -> io::Result<()> {
+    match super::darwin::mount_entries() {
+        Ok(entries) => match mount_presence(&entries, path, is_it) {
+            MountPresence::Gone => Ok(()),
+            MountPresence::Covered => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+            MountPresence::Mounted => super::darwin::unmount_path(path, force),
+        },
+        Err(_) if !force => super::darwin::unmount_path(path, false),
+        Err(err) => Err(err),
+    }
+}

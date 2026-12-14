@@ -97,7 +97,11 @@ impl Call {
                 libc::MNT_NOATIME | libc::MNT_DONTBROWSE,
                 &mut arguments(port),
             ),
-            Call::Unmount(force) => layerfs_os::process::unmount_path(directory, force),
+            Call::Unmount(force) => {
+                layerfs_os::process::unmount_checked(directory, force, |entry| {
+                    entry.fstype == "nfs"
+                })
+            }
         }
     }
 }

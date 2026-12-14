@@ -17,14 +17,13 @@ use std::{
     collections::VecDeque,
     fmt,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 const NEWFS_APFS: &str = "/sbin/newfs_apfs";
@@ -582,6 +581,24 @@ impl ApfsCache {
     /// virtual disk device (used for pooled container slices and clean parked
     /// volumes).
     pub(crate) fn unmount_only(&self, mount_point: &Path, force: bool) -> DetachOutcome {
+        self.unmount_only_checked(mount_point, None, force)
+    }
+
+    /// Like [`Self::unmount_only`], verifying in `getfsstat(MNT_NOWAIT)` that
+    /// `mount_point` still names an `apfs` mount (and `expected_vol_dev` when
+    /// supplied) before calling `unmount(2)`: a replaced mount returns
+    /// `Detached` and a covered mount returns `Busy`.
+    pub(crate) fn unmount_only_checked(
+        &self,
+        mount_point: &Path,
+        expected_vol_dev: Option<&str>,
+        force: bool,
+    ) -> DetachOutcome {
+        let do_unmount = || {
+            layerfs_os::process::unmount_checked(mount_point, force, |entry| {
+                entry.fstype == "apfs" && expected_vol_dev.is_none_or(|vol| entry.from == vol)
+            })
+        };
         #[cfg(feature = "daemon-fault")]
         let res = if force
             && crate::workspace::fault::fires(
@@ -595,10 +612,10 @@ impl ApfsCache {
         {
             Err(io::Error::from_raw_os_error(libc::EBUSY))
         } else {
-            layerfs_os::process::unmount_path(mount_point, force)
+            do_unmount()
         };
         #[cfg(not(feature = "daemon-fault"))]
-        let res = layerfs_os::process::unmount_path(mount_point, force);
+        let res = do_unmount();
         match res {
             Ok(()) => DetachOutcome::Detached,
             Err(err) => match err.raw_os_error() {
@@ -621,7 +638,18 @@ impl ApfsCache {
         dev_node: &str,
         force: bool,
     ) -> DetachOutcome {
-        match self.unmount_only(mount_point, force) {
+        self.detach_image_checked(mount_point, None, dev_node, force)
+    }
+
+    /// Like [`Self::detach_image`], checking `expected_vol_dev` before unmounting.
+    pub(crate) fn detach_image_checked(
+        &self,
+        mount_point: &Path,
+        expected_vol_dev: Option<&str>,
+        dev_node: &str,
+        force: bool,
+    ) -> DetachOutcome {
+        match self.unmount_only_checked(mount_point, expected_vol_dev, force) {
             DetachOutcome::Detached => {}
             other => return other,
         }
@@ -882,46 +910,13 @@ fn run_checked(bin: &str, args: &[&str], limit: Duration) -> Result<String, Stri
 }
 
 fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, String> {
-    let mut child = Command::new(bin)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn {bin}: {e}"))?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let deadline = Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{bin} timed out after {}s", limit.as_secs()));
-            }
-            Err(e) => return Err(format!("wait {bin}: {e}")),
-        }
-    };
-    let mut out = String::new();
-    let mut err = String::new();
-    if let Some(mut s) = stdout.take() {
-        let _ = s.read_to_string(&mut out);
-    }
-    if let Some(mut s) = stderr.take() {
-        let _ = s.read_to_string(&mut err);
-    }
-    let text = if status.success() || err.trim().is_empty() {
+    let (code, out, err) = layerfs_os::process::run_command_bounded(bin, args, limit)
+        .map_err(|e| format!("{bin}: {e}"))?;
+    let success = code == Some(0);
+    let text = if success || err.trim().is_empty() {
         out
     } else {
         err
     };
-    Ok(CmdOut {
-        success: status.success(),
-        text,
-    })
+    Ok(CmdOut { success, text })
 }

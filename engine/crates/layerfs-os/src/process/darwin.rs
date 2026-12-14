@@ -2,18 +2,13 @@
 //! Each fact is read once; nothing is retried. The mount table and a forced
 //! unmount stay with the Sandbox driver (layerfs-project#112 split them from
 //! this file).
-pub use super::darwin_parse::{
-    boot, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into, register_term_cleanup, set_mtime_fd,
-    set_mtime_nofollow, unregister_term_cleanup, BulkEntry, BulkEntryKind, BulkEntryRef,
-    VolModStamp,
-};
 use super::{
     darwin_parse::{
-        c_char_lossy, cpath, from_info, invalid, parse_vol_stamp, run_term_hooks,
-        visit_bulk_records, ApfsMountArgs, AttrList, ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME,
-        ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
-        ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT, ATTR_VOL_FILECOUNT,
-        ATTR_VOL_INFO,
+        cpath, from_info, invalid, mount_entry, parse_vol_stamp, run_term_hooks,
+        visit_bulk_records, ApfsMountArgs, AttrList, BulkEntryRef, MountEntry, VolModStamp,
+        ATTR_CMN_ACCESSMASK, ATTR_CMN_CHGTIME, ATTR_CMN_FILEID, ATTR_CMN_MODTIME, ATTR_CMN_NAME,
+        ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_DATALENGTH, ATTR_VOL_DIRCOUNT,
+        ATTR_VOL_FILECOUNT, ATTR_VOL_INFO,
     },
     Stat,
 };
@@ -294,38 +289,43 @@ pub(super) fn dkioc_eject(raw: &str) -> io::Result<()> {
     }
 }
 
-/// Non-blocking kernel mount table listing (`getfsstat(..., MNT_NOWAIT)`) in
-/// `/sbin/mount` line format (`<from> on <on> (<fs>)\n`), spawning no process.
+/// Non-blocking structured kernel mount table (`getfsstat(..., MNT_NOWAIT)`),
+/// growing the buffer until all mounts fit so concurrent mounts never truncate.
 #[allow(unsafe_code)]
-pub fn mount_table_fast() -> io::Result<String> {
-    // SAFETY: null buffer queries the current mount count without waiting.
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
+pub fn mount_entries() -> io::Result<Vec<MountEntry>> {
+    let mut spare = 16usize;
+    loop {
+        // SAFETY: null buffer queries the current mount count without waiting.
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cap = (count as usize).saturating_add(spare);
+        let mut entries: Vec<std::mem::MaybeUninit<libc::statfs>> =
+            vec![std::mem::MaybeUninit::zeroed(); cap];
+        let bufsize = i32::try_from(cap.saturating_mul(std::mem::size_of::<libc::statfs>()))
+            .map_err(|_| invalid("getfsstat buffer size"))?;
+        // SAFETY: `entries` holds `bufsize` bytes of `libc::statfs`.
+        let got =
+            unsafe { libc::getfsstat(entries.as_mut_ptr().cast(), bufsize, libc::MNT_NOWAIT) };
+        if got < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let got = got as usize;
+        if got < cap || cap >= (1 << 20) {
+            return Ok(entries[..got.min(cap)]
+                .iter()
+                .map(|slot| {
+                    // SAFETY: `getfsstat` initialized these entries; `fsid_t` is `[i32; 2]`.
+                    let st = unsafe { slot.assume_init_ref() };
+                    mount_entry(st, unsafe {
+                        std::mem::transmute::<libc::fsid_t, [i32; 2]>(st.f_fsid)
+                    })
+                })
+                .collect());
+        }
+        spare = spare.saturating_mul(2);
     }
-    let cap = (count as usize).saturating_add(16);
-    let mut entries: Vec<std::mem::MaybeUninit<libc::statfs>> =
-        vec![std::mem::MaybeUninit::zeroed(); cap];
-    let bufsize = i32::try_from(cap.saturating_mul(std::mem::size_of::<libc::statfs>()))
-        .map_err(|_| invalid("getfsstat buffer size"))?;
-    // SAFETY: `entries` holds `bufsize` bytes of `libc::statfs`.
-    let got = unsafe { libc::getfsstat(entries.as_mut_ptr().cast(), bufsize, libc::MNT_NOWAIT) };
-    if got < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let got = (got as usize).min(cap);
-    let mut out = String::with_capacity(got * 96);
-    for slot in &entries[..got] {
-        // SAFETY: `getfsstat` initialized the first `got` entries.
-        let st = unsafe { slot.assume_init_ref() };
-        out.push_str(&c_char_lossy(&st.f_mntfromname));
-        out.push_str(" on ");
-        out.push_str(&c_char_lossy(&st.f_mntonname));
-        out.push_str(" (");
-        out.push_str(&c_char_lossy(&st.f_fstypename));
-        out.push_str(")\n");
-    }
-    Ok(out)
 }
 
 /// Opens `dir` as a non-followed directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).

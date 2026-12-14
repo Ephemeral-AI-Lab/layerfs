@@ -565,10 +565,15 @@ impl ApfsExport {
         async_eject: bool,
     ) -> DetachOutcome {
         let out = if self.pooled.is_some() || (!force && keep_attached) || async_eject {
-            self.cache.unmount_only(&self.mount_point, force)
-        } else {
             self.cache
-                .detach_image(&self.mount_point, &self.dev_node, force)
+                .unmount_only_checked(&self.mount_point, Some(&self.vol_dev), force)
+        } else {
+            self.cache.detach_image_checked(
+                &self.mount_point,
+                Some(&self.vol_dev),
+                &self.dev_node,
+                force,
+            )
         };
         if matches!(out, DetachOutcome::Detached) && !async_eject {
             if let Some(ref srv) = self.lazy_server {
