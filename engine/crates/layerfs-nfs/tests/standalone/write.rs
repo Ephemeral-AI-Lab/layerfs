@@ -582,7 +582,7 @@ fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up
     let silly_ad = c.touch(&root, b"._silly.txt", 0o644).unwrap();
     c.write(&silly_ad.handle, 0, &big_payload).unwrap();
     // Second 40 KiB write crosses the 64 KiB budget, spilling `._rm.txt`.
-    let rm_spill_file = spill_dir.join(rm_ad.attr.fileid.to_string());
+    let rm_spill_file = spill_dir.join(client::serial(&rm_ad.handle).to_string());
     assert!(
         rm_spill_file.is_file(),
         "oldest companion body spilled to disk"
@@ -619,7 +619,7 @@ fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up
     c.write(&dst_ad.handle, 0, &big_payload).unwrap();
     let src_ad = c.touch(&root, b"._src.txt", 0o644).unwrap();
     c.write(&src_ad.handle, 0, &big_payload).unwrap();
-    let dst_spill_file = spill_dir.join(dst_ad.attr.fileid.to_string());
+    let dst_spill_file = spill_dir.join(client::serial(&dst_ad.handle).to_string());
     assert!(dst_spill_file.is_file());
     c.rename(&root, b"src.txt", &root, b"dst.txt").unwrap();
     assert!(
@@ -656,7 +656,8 @@ fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up
             "resident bytes {} exceeded budget {budget} at {i}",
             server.held().companion_bytes
         );
-        handles.push((made.handle, made.attr.fileid, payload));
+        let serial = client::serial(&made.handle);
+        handles.push((made.handle, serial, payload));
     }
     assert_eq!(server.held().companions, TOTAL_COUNT);
     assert_eq!(server.held().names_refused, 0);
@@ -748,7 +749,8 @@ fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up
         let comp = format!("._orphan-{i}");
         let ad = c2.touch(&root2, comp.as_bytes(), 0o644).unwrap();
         c2.write(&ad.handle, 0, &[b'O'; 512]).unwrap();
-        orphan_handles.push((ad.handle, ad.attr.fileid));
+        let serial = client::serial(&ad.handle);
+        orphan_handles.push((ad.handle, serial));
     }
     assert_eq!(server2.held().companions, small_cap);
 
@@ -1187,7 +1189,8 @@ fn spilled_companions_outnumber_the_open_file_limit() {
             let name = format!("._fd-{i}");
             let made = c.touch(&root, name.as_bytes(), 0o644).unwrap();
             c.write(&made.handle, 0, &payload).unwrap();
-            handles.push((made.handle, made.attr.fileid));
+            let serial = client::serial(&made.handle);
+            handles.push((made.handle, serial));
         }
         assert!(server.held().companion_bytes <= budget);
         let (on_disk, _) = spilled(&spill_dir);
@@ -1198,11 +1201,11 @@ fn spilled_companions_outnumber_the_open_file_limit() {
                 "{fds} descriptors open for {count} companions"
             );
         }
-        for (i, (handle, fileid)) in handles.iter().enumerate() {
+        for (i, (handle, serial)) in handles.iter().enumerate() {
             assert_eq!(c.read_all(handle, 64 * 1024), payload, "companion {i}");
             // The newest body is still resident; every older one is on disk.
             assert_eq!(
-                spill_dir.join(fileid.to_string()).is_file(),
+                spill_dir.join(serial.to_string()).is_file(),
                 i + 1 < count,
                 "companion {i}"
             );

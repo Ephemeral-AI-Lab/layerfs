@@ -42,23 +42,24 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     let (file, file_attr) = client.walk_to(&root, "a/b/file").unwrap();
     let (a, a_attr) = client.lookup(&root, b"a").unwrap();
     let (top, top_attr) = client.lookup(&root, b"top.txt").unwrap();
-    let root_id = client.getattr(&root).unwrap().fileid;
+    // The export names inodes by serial, which a handle carries; the client
+    // shows each as its `fileid` (#1254), which the refresher answers too.
+    let (file_id, a_id, top_id, root_id) = (
+        client::serial(&file),
+        client::serial(&a),
+        client::serial(&top),
+        client::serial(&root),
+    );
     // Paths of the serials the client knows, the root's empty, each with its
     // serial; an unknown serial is left out. Nothing is marked yet.
-    let paths = server.refresh([
-        file_attr.fileid,
-        a_attr.fileid,
-        root_id,
-        u64::MAX - 7,
-        top_attr.fileid,
-    ]);
+    let paths = server.refresh([file_id, a_id, root_id, u64::MAX - 7, top_id]);
     assert_eq!(
         paths,
         vec![
-            (file_attr.fileid, PathBuf::from("a/b/file")),
-            (a_attr.fileid, PathBuf::from("a")),
+            (file_id, PathBuf::from("a/b/file")),
+            (a_id, PathBuf::from("a")),
             (root_id, PathBuf::new()),
-            (top_attr.fileid, PathBuf::from("top.txt")),
+            (top_id, PathBuf::from("top.txt")),
         ]
     );
     let mode = |set: Result<client::Wcc, (u32, client::Wcc)>| {
@@ -70,6 +71,18 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
         ..Set::default()
     };
     let refresher = server.refresher();
+    let root_attr = client.getattr(&root).unwrap();
+    for (serial, attr) in [
+        (file_id, &file_attr),
+        (a_id, &a_attr),
+        (top_id, &top_attr),
+        (root_id, &root_attr),
+    ] {
+        assert_eq!(refresher.fileid(serial), Some(attr.fileid));
+    }
+    assert_eq!(root_attr.fileid, layerfs_vfs::ROOT_INODE);
+    assert_eq!(file_attr.fileid, file_id + 1);
+    assert_eq!(refresher.fileid(0), None);
     // An unmarked inode: a chmod to its own mode is an ordinary SETATTR.
     assert_eq!(
         mode(client.setattr(&top, chmod(0o644), None)),
@@ -77,7 +90,7 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     );
     // The refresh chmod asks the mode the client still shows (0o600, from
     // before an install that made it 0o644): answered, nothing reverts.
-    assert!(refresher.arm(file_attr.fileid, 0o600));
+    assert!(refresher.arm(file_id, 0o600));
     assert_eq!(
         mode(client.setattr(&file, chmod(0o600), None)),
         Ok(Some(0o644))
@@ -91,7 +104,7 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     // A user chmod inside the mark window asks another mode: it is applied,
     // and the refresh chmod that follows (asking the marked mode) is answered
     // without a change, so it never undoes the user's newer mode.
-    assert!(refresher.arm(a_attr.fileid, 0o755));
+    assert!(refresher.arm(a_id, 0o755));
     assert_eq!(
         mode(client.setattr(&a, chmod(0o700), None)),
         Ok(Some(0o700))
@@ -102,7 +115,7 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     );
     assert_eq!(client.getattr(&a).unwrap().mode & 0o7777, 0o700);
     // A SETATTR that is not mode-only is never taken for a refresh.
-    assert!(refresher.arm(top_attr.fileid, 0o640));
+    assert!(refresher.arm(top_id, 0o640));
     let truncate = Set {
         mode: Some(0o640),
         size: Some(0),
@@ -128,7 +141,8 @@ fn a_refresh_chmod_changes_nothing_and_a_user_chmod_still_applies() {
     drop(client);
     let served = server.stop();
     // A stopped export takes no mark: the refresh thread stops.
-    assert!(!refresher.arm(file_attr.fileid, 0o600));
+    assert!(!refresher.arm(file_id, 0o600));
+    assert_eq!(refresher.fileid(file_id), None, "a stopped export");
     let (_, outstanding) = rig.stop(served);
     assert_eq!(outstanding, 0);
     for path in [&source, &work] {

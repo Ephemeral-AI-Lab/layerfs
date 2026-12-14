@@ -58,6 +58,7 @@ pub use operations::kernel::directory::{
     KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
     KernelDirectoryVisit, KernelDirectoryWindow,
 };
+pub use operations::kernel::inode::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use operations::kernel::lookup::{
     Decided, KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome,
     KernelReadValue,

@@ -39,6 +39,8 @@ mod rename_predecessor;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+#[cfg(target_os = "linux")]
+mod routes_agree;
 mod stale_handles;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

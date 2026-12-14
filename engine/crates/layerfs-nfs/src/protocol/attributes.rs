@@ -1,7 +1,7 @@
 //! NFSv3 (RFC 1813) status codes and the projection of Workspace inode facts.
 use crate::protocol::xdr::Writer;
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_vfs::{Refusal, ViewStat};
+use layerfs_vfs::{inode_number, InodeNumberRefusal, Refusal, ViewStat};
 
 /// `nfsstat3` values this server returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,9 +88,20 @@ impl Identity {
             u32::try_from(value.namespace_refs).unwrap_or(u32::MAX)
         }
     }
-    /// Encodes one `fattr3`. The Workspace keeps one timestamp; atime, mtime
-    /// and ctime all show it. `fileid` is the serial itself.
-    pub fn fattr3(self, out: &mut Writer, value: &ViewStat) {
+    /// The `fileid` of `serial`: the inode number the FUSE route shows for
+    /// it too ([`layerfs_vfs::inode_number`]), so one file has one number on
+    /// both routes: the root is 1, any other serial the serial plus one.
+    /// Serial 0 is stale; a serial with no number above it is a server fault
+    /// (NFSv3 has no `EOVERFLOW`).
+    pub fn fileid(self, serial: u64) -> Result<u64, Status> {
+        inode_number(self.root, serial).map_err(|refusal| match refusal {
+            InodeNumberRefusal::Stale => Status::Stale,
+            InodeNumberRefusal::Overflow => Status::ServerFault,
+        })
+    }
+    /// Encodes one `fattr3` of `value` shown as `fileid` ([`Self::fileid`]).
+    /// The Workspace keeps one timestamp; atime, mtime and ctime all show it.
+    pub fn fattr3(self, out: &mut Writer, value: &ViewStat, fileid: u64) {
         let (seconds, nanoseconds) = time(
             value.metadata.mtime_seconds,
             value.metadata.mtime_nanoseconds,
@@ -102,15 +113,23 @@ impl Identity {
         out.u32(self.uid).u32(self.gid);
         out.u64(value.logical_len).u64(used);
         out.u32(0).u32(0); // rdev
-        out.u64(self.fsid).u64(value.serial);
+        out.u64(self.fsid).u64(fileid);
         for _ in 0..3 {
             out.u32(seconds).u32(nanoseconds);
         }
     }
-    /// `post_op_attr` carrying attributes.
+    /// `post_op_attr` carrying attributes; absent for a serial with no
+    /// `fileid`, as RFC 1813 keeps the field optional.
     pub fn post_op(self, out: &mut Writer, value: &ViewStat) {
-        out.bool(true);
-        self.fattr3(out, value);
+        match self.fileid(value.serial) {
+            Ok(fileid) => {
+                out.bool(true);
+                self.fattr3(out, value, fileid);
+            }
+            Err(_) => {
+                out.bool(false);
+            }
+        }
     }
 }
 /// The `ctime` a client sees for `value` (the one stored timestamp), as the

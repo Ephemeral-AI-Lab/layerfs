@@ -150,6 +150,15 @@ impl Refresher {
         shared.kernel.arm_refresh(serial, mode);
         true
     }
+    /// The `fileid` the client shows for `serial`, to tell whether a path
+    /// still names it (see
+    /// [`Identity::fileid`](crate::protocol::attributes::Identity::fileid));
+    /// `None` once the export is gone, or for a serial with none.
+    pub fn fileid(&self, serial: u64) -> Option<u64> {
+        let shared = self.0.upgrade()?;
+        let identity = shared.kernel.identity();
+        identity.fileid(serial).ok()
+    }
 }
 
 struct Shared {

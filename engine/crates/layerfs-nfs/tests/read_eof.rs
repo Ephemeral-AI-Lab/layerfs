@@ -59,7 +59,7 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     let (observed, old_stat_observed) = mpsc::channel();
     let (resume, wait_for_append) = mpsc::channel();
     *watch.pause_getattr.lock().unwrap() = Some(spy::PauseGetattr {
-        serial: stat.fileid,
+        serial: client::serial(&handle),
         observed,
         resume: wait_for_append,
     });
