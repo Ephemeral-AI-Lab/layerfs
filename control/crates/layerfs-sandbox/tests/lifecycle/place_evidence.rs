@@ -206,7 +206,7 @@ fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     };

@@ -76,10 +76,13 @@ function bind(client, spec) {
       }
     }
     // `stream: true` passes the command's output on as it comes: to the
-    // stdout and stderr functions, else to this process's own
+    // stdout and stderr functions, else to this process's own. Passing a
+    // stdout or stderr function asks for live streaming too unless stream: false.
     if (args.stream === true) {
       on.stdout ??= (bytes) => process.stdout.write(bytes);
       on.stderr ??= (bytes) => process.stderr.write(bytes);
+    } else if (name === "workspace.exec" && args.stream === undefined && (on.stdout || on.stderr)) {
+      args.stream = true;
     }
     // The native queue delivers events before the answer. A handler that
     // throws does not stop delivery: its error is reported as a warning.

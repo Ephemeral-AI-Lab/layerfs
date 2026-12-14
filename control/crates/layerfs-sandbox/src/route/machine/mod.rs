@@ -8,6 +8,7 @@ mod frame;
 mod held;
 #[doc(hidden)]
 pub mod send;
+mod stream;
 
 pub use call::{Call, Deploy, Host, Message, Op, Started, StoreUrl, OPS};
 pub use frame::{decode, encode, Sent};

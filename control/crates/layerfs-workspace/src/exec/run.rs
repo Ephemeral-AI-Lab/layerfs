@@ -42,6 +42,8 @@ pub struct Exec<'a> {
     pub tag: Option<&'a str>,
     /// The caller of the call that asked for it, for the command's record.
     pub caller: Option<&'a str>,
+    /// Deliver stdout/stderr chunks live over `host.relay` while running.
+    pub live: bool,
 }
 
 /// One command to its end: exit code, stdout, stderr and its stop
@@ -56,6 +58,7 @@ fn run(
     (directory, place): (&str, Option<&Place>),
     (arguments, env, stdin): (Vec<String>, &[String], Option<&[u8]>),
     slot: ExecSlot<'_>,
+    live: Option<&std::sync::Arc<layerfs_sandbox::exec::live::LiveChannel>>,
 ) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
     let runtime = state.runtime()?;
     let stepped = layerfs_home::log::trace::stepping();
@@ -73,6 +76,7 @@ fn run(
         (arguments, environment, stdin.map(<[u8]>::to_vec)),
         (directory, place),
         slot,
+        live,
     );
     if stepped {
         for (name, took) in layerfs_sandbox::trace::take() {
@@ -188,16 +192,19 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         }
     };
     let mut handle: Option<Stop> = None;
-    let started = host.started.clone();
+    let notify_started = exec.workspace.is_some();
+    let relay = host.relay.clone();
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());
         // a caller that keeps the record records the handle now
-        if let Some(started) = &started {
-            let stop = layerfs_sandbox::record::exec::stop_value(stop);
-            let _ = started.send(SdkValue::map([(
-                "exec_started",
-                SdkValue::map([("stop", stop)]),
-            )]));
+        if notify_started {
+            if let Some(relay) = &relay {
+                let stop = layerfs_sandbox::record::exec::stop_value(stop);
+                relay.send_control(SdkValue::map([(
+                    "exec_started",
+                    SdkValue::map([("stop", stop)]),
+                )]));
+            }
         }
         running
             .as_ref()
@@ -209,12 +216,14 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         spawned: &mut spawned,
     };
     let arguments = vec!["bash".into(), "-c".into(), command.into()];
+    let live = exec.live.then_some(host.relay.as_ref()).flatten();
     layerfs_home::log::trace::step("exec_record");
     let ran = run(
         &state,
         (&start, place.as_ref()),
         (arguments, exec.env, exec.stdin),
         slot,
+        live,
     );
     let output_held = ran.as_ref().is_ok_and(|(exit, _, _)| exit.output_held);
     let live_descendants = handle

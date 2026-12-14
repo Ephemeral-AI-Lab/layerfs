@@ -326,7 +326,7 @@ fn the_worker_s_side_reads_the_capacity_model() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     };

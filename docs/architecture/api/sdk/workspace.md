@@ -419,9 +419,15 @@ replaces any of them
 the command this process's stdin, read whole before it starts (Node:
 text or bytes) and fed until EOF or the root process's exit (so stdin over
 64 KiB never blocks the answer on a lingering descendant); without it the command reads `/dev/null`.
-`--stream` writes the output to this process's stdout and stderr after the
-command ends and prints no result (Node: the `stdout` and
-`stderr` functions). The shell exits with the command's own code (0 when it
+`--stream` writes the command's stdout and stderr chunks to this process's
+stdout and stderr live while the command runs and prints no result (Node:
+`stream: true` or the `stdout` and `stderr` functions). Output still spools
+first behind a 512 KiB bounded live queue so a slow consumer never blocks the
+command; any stream that fills the queue resumes from its sent offset in the
+spool after exit with no duplicates. Live chunks interleave in pipe-read order
+with no cross-stream synchronization, and a worker call that refuses `Unknown`
+may have already emitted partial output before the reply was lost
+([Errors and events](../calls/errors-and-events.md#workspaceexec-output)). The shell exits with the command's own code (0 when it
 has none, 1 for a code outside 0 to 255) and prints the result JSON on
 stdout; a refusal exits 125 with nothing on stdout.
 

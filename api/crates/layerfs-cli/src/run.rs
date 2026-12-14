@@ -240,7 +240,8 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             };
             match event.get_text("stream") {
                 Some("stdout") if stdout_error.is_none() => {
-                    stdout_error = std::io::stdout().lock().write_all(bytes).err();
+                    let mut out = std::io::stdout().lock();
+                    stdout_error = out.write_all(bytes).and_then(|()| out.flush()).err();
                 }
                 Some("stderr") => {
                     let _ = std::io::stderr().lock().write_all(bytes);

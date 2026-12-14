@@ -40,7 +40,7 @@ fn a_daemon_that_made_no_connection_carries_the_caller_s_hint() {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     };

@@ -259,6 +259,37 @@ test("exec output: the stdout and stderr functions, and stream: true without the
     assert.equal(out.join(""), "streamed\n", "before the call settled");
     assert.equal(err.join(""), "oops\n");
 
+    // stdout/stderr functions without stream: true deliver chunks live before exit, with no duplicates
+    const liveOut = [];
+    const liveErr = [];
+    let earlyOutAt = null;
+    let earlyErrAt = null;
+    const begun = Date.now();
+    const liveRan = await lfs.workspace.exec(ws, "echo early; echo err_early >&2; sleep 1; echo late; echo err_late >&2", {
+      stdout: (bytes) => {
+        liveOut.push(Buffer.from(bytes).toString());
+        if (earlyOutAt === null && liveOut.join("").includes("early\n")) {
+          earlyOutAt = Date.now() - begun;
+        }
+      },
+      stderr: (bytes) => {
+        liveErr.push(Buffer.from(bytes).toString());
+        if (earlyErrAt === null && liveErr.join("").includes("err_early\n")) {
+          earlyErrAt = Date.now() - begun;
+        }
+      },
+    });
+    const totalMs = Date.now() - begun;
+    assert.equal(liveRan.exit_code, 0);
+    assert.notEqual(earlyOutAt, null, "early stdout chunk arrived via callback");
+    assert.notEqual(earlyErrAt, null, "early stderr chunk arrived via callback");
+    assert.ok(totalMs - earlyOutAt >= 500, `expected early stdout live before exit (earlyOutAt=${earlyOutAt}ms total=${totalMs}ms)`);
+    assert.ok(totalMs - earlyErrAt >= 500, `expected early stderr live before exit (earlyErrAt=${earlyErrAt}ms total=${totalMs}ms)`);
+    assert.equal(liveOut.join(""), "early\nlate\n", "no duplicate stdout replay after exit");
+    assert.equal(liveErr.join(""), "err_early\nerr_late\n", "no duplicate stderr replay after exit");
+    assert.equal(liveRan.stdout, "early\nlate\n", "final answer keeps full stdout");
+    assert.equal(liveRan.stderr, "err_early\nerr_late\n", "final answer keeps full stderr");
+
     // stream: true and no functions: this process's own stdout and stderr
     const script = `import { client } from ${JSON.stringify(new URL("../../src/index.js", import.meta.url).href)};
       await client().workspace.exec(${JSON.stringify(ws)}, "cat README.md; echo oops >&2", { stream: true });`;

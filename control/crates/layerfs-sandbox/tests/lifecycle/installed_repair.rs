@@ -79,7 +79,7 @@ fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     };

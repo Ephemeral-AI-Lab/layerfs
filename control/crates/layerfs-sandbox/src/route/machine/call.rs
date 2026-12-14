@@ -199,6 +199,7 @@ pub enum Call {
         workspace: Option<String>,
         tag: Option<String>,
         caller: Option<String>,
+        live: bool,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
     /// with none every command running in the Workspace; the Workspace's
@@ -330,10 +331,10 @@ pub struct Host {
     pub postgresql: Option<PgSelection>,
     /// The request's Commit message.
     pub message: Message,
-    /// Where a forwarded command's exec tells, while it runs, that the
-    /// command started (`{ exec_started: { stop } }`): the caller that keeps
-    /// its record records the stop handle then (layerfs-project#113).
-    pub started: Option<std::sync::mpsc::Sender<SdkValue>>,
+    /// Where a live-streaming exec, or a forwarded command whose record its
+    /// caller keeps, sends events while it runs (`{ exec_started: { stop } }`
+    /// and bounded live `{ stream, bytes }` output chunks).
+    pub relay: Option<std::sync::Arc<crate::exec::live::LiveChannel>>,
     /// What a create's daemon adds when it cannot connect to its
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.

@@ -46,6 +46,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         workspace: None,
         tag: None,
         caller: None,
+        live: false,
     };
     assert_eq!(
         print(&encode(&sent(exec, Message::Null)).unwrap()),
@@ -171,6 +172,7 @@ fn a_frame_reads_back_to_its_request() {
             workspace: Some("ab".repeat(32)),
             tag: Some("dsh:s1".to_owned()),
             caller: Some("dsh_root_task".to_owned()),
+            live: true,
         },
         Call::ExecCancel {
             path: Some("w2".to_owned()),

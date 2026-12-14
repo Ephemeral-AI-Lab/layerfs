@@ -41,6 +41,9 @@ pub struct ExecRequest {
     pub env: Vec<String>,
     /// Its whole standard input; `None`: it reads `/dev/null`.
     pub stdin: Option<Vec<u8>>,
+    /// Deliver stdout/stderr chunks as `{ stream, bytes }` events while the
+    /// command runs (gated on `--stream` / Node `stdout`/`stderr` functions).
+    pub live: bool,
     /// The call's log tag, kept in the command's record while it runs
     /// (`sandbox.get` shows it under `running`).
     pub tag: Option<String>,
@@ -113,6 +116,7 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         workspace: (at.workspace.as_ref()).and_then(|w| w.id().map(str::to_owned)),
         tag: request.tag.clone(),
         caller: request.caller.clone(),
+        live: request.live,
     };
     let asked = Asked {
         call,
@@ -157,15 +161,18 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         None => false,
     };
     let out = out.map_err(|refusal| lost(refusal, &request.ws, &id))?;
-    // the command's inline output as events too, for front ends that
-    // stream; a spilled stream was streamed whole by the side that ran it
-    for stream in ["stdout", "stderr"] {
-        match out.get(stream) {
-            Some(SdkValue::Text(text)) if !text.is_empty() => {
-                events.output(stream, text.as_bytes())
+    // without live streaming, emit inline output as events after exit for
+    // front ends that listen; a live-streamed exec already delivered every
+    // byte (live plus any slow-consumer fallback remainder in `drain`)
+    if !out.get_bool("live_streamed") {
+        for stream in ["stdout", "stderr"] {
+            match out.get(stream) {
+                Some(SdkValue::Text(text)) if !text.is_empty() => {
+                    events.output(stream, text.as_bytes())
+                }
+                Some(SdkValue::Bytes(bytes)) if !bytes.is_empty() => events.output(stream, bytes),
+                _ => {}
             }
-            Some(SdkValue::Bytes(bytes)) if !bytes.is_empty() => events.output(stream, bytes),
-            _ => {}
         }
     }
     Ok(answer(&out, cancelled))

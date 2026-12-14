@@ -187,7 +187,7 @@ pub fn host(home: &Path, record: &SandboxRecord, target: &Target, message: Messa
         deploy: None,
         postgresql: None,
         message,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     }

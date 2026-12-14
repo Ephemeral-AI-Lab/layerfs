@@ -31,7 +31,7 @@ pub fn local_host(home: &Path, sandbox: &str) -> Result<Host, SdkRefusal> {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
+        relay: None,
         reach_hint: None,
         others: Vec::new(),
     })

@@ -9,6 +9,7 @@
 //! `crate::backend::dispatch::Sandbox` handle. A Sandbox also names its
 //! platform (#529), recorded beside the runtime; every later call follows
 //! the record, not the caller's deployment.
+use crate::exec::live::LiveChannel;
 use crate::exec::output::{Place, Spool};
 use crate::route::machine::Deploy;
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The image a host-process Sandbox records and reports, and the `runtime` of a
 /// record from the former `local` runtime, which is never used (a record of
@@ -270,8 +272,15 @@ pub fn run(
     (arguments, environment, stdin): (Vec<String>, Vec<String>, Option<Vec<u8>>),
     (directory, place): (&str, Option<&Place>),
     slot: ExecSlot<'_>,
+    live: Option<&Arc<LiveChannel>>,
 ) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
-    let (mut stdout, mut stderr) = (Spool::at(place, "stdout"), Spool::at(place, "stderr"));
+    let (mut stdout, mut stderr) = match live {
+        Some(channel) => (
+            Spool::at(place, "stdout").with_live("stdout", Arc::clone(channel)),
+            Spool::at(place, "stderr").with_live("stderr", Arc::clone(channel)),
+        ),
+        None => (Spool::at(place, "stdout"), Spool::at(place, "stderr")),
+    };
     let request = crate::ExecRequest {
         identity,
         arguments,

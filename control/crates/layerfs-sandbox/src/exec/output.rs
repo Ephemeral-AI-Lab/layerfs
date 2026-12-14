@@ -14,6 +14,7 @@
 //! command's stream only as fast as this sink takes it (an 8 KiB window),
 //! so a slow disk holds the command back. No total is capped: a spilled
 //! stream is bounded by free space.
+use super::live::{LiveChannel, LiveWriter};
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -55,6 +56,7 @@ pub struct Spool {
     file: Option<BufWriter<File>>,
     path: Option<PathBuf>,
     total: u64,
+    live: Option<LiveWriter>,
 }
 
 impl Spool {
@@ -66,12 +68,28 @@ impl Spool {
             file: None,
             path,
             total: 0,
+            live: None,
         }
     }
 
     /// The stream named `stream` of the command `place` names.
     pub fn at(place: Option<&Place>, stream: &str) -> Self {
         Self::new(place.map(|place| place.folder.join(format!("{}.{stream}", place.exec))))
+    }
+
+    /// Attaches a non-blocking live relay for `stream` (`"stdout"` or `"stderr"`).
+    /// Chunks still go into the spool first; if the relay queue fills up, live
+    /// delivery stops for this stream and post-exit drain resumes from
+    /// [`Self::live_sent`].
+    pub fn with_live(mut self, stream: &'static str, channel: Arc<LiveChannel>) -> Self {
+        self.live = Some(LiveWriter::new(stream, channel));
+        self
+    }
+
+    /// Bytes of this stream accepted for live delivery, or `None` when live
+    /// streaming was not requested.
+    pub fn live_sent(&self) -> Option<u64> {
+        self.live.as_ref().map(LiveWriter::sent)
     }
 
     fn spill(&mut self) -> io::Result<()> {
@@ -148,6 +166,9 @@ impl Write for Spool {
             self.kept.drain(..cut);
         }
         self.total += data.len() as u64;
+        if let Some(live) = &mut self.live {
+            live.offer(data);
+        }
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -190,6 +211,7 @@ fn outputs() -> &'static Mutex<HashMap<String, Spooled>> {
 /// drain reads it by (`output`).
 pub fn fields(stdout: Spool, stderr: Spool) -> Result<Vec<(&'static str, SdkValue)>, SdkRefusal> {
     let sizes = [stdout.total, stderr.total];
+    let live_sent = [stdout.live_sent(), stderr.live_sent()];
     let mut spooled = Spooled::default();
     let mut result = Vec::new();
     let names = [
@@ -212,6 +234,12 @@ pub fn fields(stdout: Spool, stderr: Spool) -> Result<Vec<(&'static str, SdkValu
     let size = |n: u64| SdkValue::Int(i64::try_from(n).unwrap_or(i64::MAX));
     result.push(("stdoutBytes", size(sizes[0])));
     result.push(("stderrBytes", size(sizes[1])));
+    if let Some(sent) = live_sent[0] {
+        result.push(("stdoutLiveSent", size(sent)));
+    }
+    if let Some(sent) = live_sent[1] {
+        result.push(("stderrLiveSent", size(sent)));
+    }
     if spooled.streams.is_empty() {
         return Ok(result);
     }

@@ -80,6 +80,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         cwd: args.get_text("cwd").map(str::to_owned),
         env: env(args.get("env"))?,
         stdin,
+        live: args.get_bool("stream"),
         tag: context.tag.clone(),
         caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         scope: args.get_text(IN_PROJECT).map(str::to_owned),

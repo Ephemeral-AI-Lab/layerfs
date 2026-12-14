@@ -140,6 +140,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             workspace,
             tag,
             caller,
+            live,
         } => {
             fields.push(("path", opt(path)));
             fields.extend(directory.as_deref().map(|d| ("directory", text(d))));
@@ -156,6 +157,10 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
             fields.extend(tag.as_deref().map(|t| ("tag", text(t))));
             fields.extend(caller.as_deref().map(|c| ("caller", text(c))));
+            // only when asked: a default exec frame is unchanged
+            if *live {
+                fields.push(("live", SdkValue::Bool(true)));
+            }
         }
         Call::ExecCancel {
             path,
@@ -371,6 +376,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
             workspace: text("workspace"),
             tag: text("tag"),
             caller: text("caller"),
+            live: more.get_bool("live"),
         },
         Op::ExecCancel => Call::ExecCancel {
             path: text("path"),
