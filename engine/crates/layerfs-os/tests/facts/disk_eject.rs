@@ -21,16 +21,22 @@
 //! is covered by the end-to-end runs, not by this test. macOS only
 //! (`main.rs`).
 use layerfs_os::process::{
-    detach_disk, di2_attach, eject_disk, mount_apfs_volume, mount_table_fast,
+    clonefile, detach_disk, di2_attach, eject_disk, mount_apfs_volume, mount_table_fast,
     set_da_probe_for_test, unmount_path,
 };
 use nix::libc;
 use std::{
+    collections::BTreeSet,
+    ffi::CString,
     fs, io,
     io::Read,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -54,6 +60,10 @@ fn held_record(_names: &[String]) -> io::Result<bool> {
 fn clearing_record(_names: &[String]) -> io::Result<bool> {
     Ok(PROBE_POLLS.fetch_add(1, Ordering::SeqCst) < 2)
 }
+
+/// Serializes disk-image mount tests in this binary so `coreservicesd` checks
+/// and `dev_t` reuse do not race across threads.
+static DISK_MOUNT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Clears the `diskarbitrationd` probe seam however the test ends.
 struct ProbeSeam;
@@ -201,6 +211,7 @@ impl Drop for Cleanup {
 
 #[test]
 fn eject_and_detach_never_take_a_disk_whose_volume_is_mounted_or_still_recorded() {
+    let _disk_lock = DISK_MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -342,4 +353,180 @@ fn eject_and_detach_never_take_a_disk_whose_volume_is_mounted_or_still_recorded(
         wait_until(Duration::from_secs(10), || !attached(&image)),
         "image still in hdiutil info after a successful detach"
     );
+}
+
+fn coreservicesd_pid() -> u32 {
+    let (code, text) = run_within(
+        "/usr/bin/pgrep",
+        &["-x", "coreservicesd"],
+        Duration::from_secs(5),
+    );
+    assert_eq!(code, Some(0), "pgrep -x coreservicesd: {text}");
+    let mut pids = text
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok());
+    let pid = pids.next().expect("coreservicesd pid");
+    assert!(
+        pids.next().is_none(),
+        "expected one coreservicesd pid, got: {text}"
+    );
+    pid
+}
+
+fn coreservicesd_ips_reports() -> Option<BTreeSet<String>> {
+    let entries = fs::read_dir("/Library/Logs/DiagnosticReports").ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (name.starts_with("coreservicesd-") && name.ends_with(".ips")).then_some(name)
+            })
+            .collect(),
+    )
+}
+
+#[allow(unsafe_code)]
+fn mount_flags(path: &Path) -> u32 {
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("mount path NUL");
+    // SAFETY: `c_path` is NUL-terminated and `st` is zeroed `libc::statfs`.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        assert_eq!(
+            libc::statfs(c_path.as_ptr(), &mut st),
+            0,
+            "statfs({}) failed",
+            path.display()
+        );
+        st.f_flags
+    }
+}
+
+/// Regression guard: mounting via `mount_apfs_volume` (`union_first = true,
+/// clear_union = true`), unmounting, ejecting, and remounting another image
+/// onto the recycled `dev_t` must not set `MNT_AUTOMOUNTED` or crash
+/// `coreservicesd`.
+#[test]
+fn remount_same_dev_t_never_crashes_coreservicesd() {
+    let _disk_lock = DISK_MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pid_before = coreservicesd_pid();
+    let ips_before = coreservicesd_ips_reports();
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("layerfs-csd-guard-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dir = fs::canonicalize(&dir).unwrap();
+    let m1 = dir.join("m1");
+    let m2 = dir.join("m2");
+    fs::create_dir(&m1).unwrap();
+    fs::create_dir(&m2).unwrap();
+    let mut guard = Cleanup {
+        dir: dir.clone(),
+        mount_point: m1.clone(),
+        whole: None,
+        vol: None,
+    };
+
+    let template = dir.join("template.raw");
+    fs::File::create(&template)
+        .unwrap()
+        .set_len(IMAGE_BYTES)
+        .unwrap();
+    let template_str = template.to_str().unwrap();
+    let (raw_dev, _) = di2_attach(template_str, None, false).expect("attach unformatted template");
+    guard.whole = Some(raw_dev.clone());
+    let (code, text) = run_within(
+        NEWFS_APFS,
+        &["-e", "-v", "CsdGuard", &raw_dev],
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, Some(0), "newfs_apfs {raw_dev}: {text}");
+    eject_disk(&raw_dev).expect("eject formatted template");
+    guard.whole = None;
+    assert!(
+        wait_until(Duration::from_secs(10), || !attached(&template)),
+        "template image still in hdiutil info"
+    );
+
+    let img_a = dir.join("a.raw");
+    let img_b = dir.join("b.raw");
+    clonefile(&template, &img_a).expect("clone a.raw");
+    clonefile(&template, &img_b).expect("clone b.raw");
+
+    // Cycle 1: mount with the General workspace flags (`union_first = true, clear_union = true`),
+    // hold briefly so coreservicesd observes the volume, then unmount and eject.
+    let (whole_a, vol_a) = di2_attach(img_a.to_str().unwrap(), None, true).expect("attach a.raw");
+    guard.whole = Some(whole_a.clone());
+    let vol_a = vol_a.expect("APFS volume for a.raw");
+    assert!(
+        wait_until(Duration::from_secs(5), || Path::new(&vol_a).exists()),
+        "{vol_a} never appeared"
+    );
+    let rdev_a = fs::metadata(&vol_a).expect("stat vol_a").rdev();
+    mount_apfs_volume(&vol_a, &m1, true, true).expect("mount a.raw");
+    guard.vol = Some(vol_a.clone());
+    assert_eq!(
+        mount_flags(&m1) & (libc::MNT_AUTOMOUNTED as u32),
+        0,
+        "MNT_AUTOMOUNTED must not be set on {}",
+        m1.display()
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    unmount_path(&m1, false).expect("unmount a.raw");
+    guard.vol = None;
+    detach_disk(&whole_a, false, DETACH_LIMIT).expect("detach a.raw");
+    guard.whole = None;
+    assert!(
+        wait_until(Duration::from_secs(10), || !attached(&img_a)),
+        "a.raw still in hdiutil info"
+    );
+
+    // Cycle 2: attach and mount b.raw on the recycled `dev_t`.
+    guard.mount_point = m2.clone();
+    let (whole_b, vol_b) = di2_attach(img_b.to_str().unwrap(), None, true).expect("attach b.raw");
+    guard.whole = Some(whole_b.clone());
+    let vol_b = vol_b.expect("APFS volume for b.raw");
+    assert!(
+        wait_until(Duration::from_secs(5), || Path::new(&vol_b).exists()),
+        "{vol_b} never appeared"
+    );
+    let rdev_b = fs::metadata(&vol_b).expect("stat vol_b").rdev();
+    assert_eq!(
+        rdev_a, rdev_b,
+        "expected recycled dev_t for b.raw (a=0x{rdev_a:x}, b=0x{rdev_b:x})"
+    );
+    mount_apfs_volume(&vol_b, &m2, true, true).expect("mount b.raw");
+    guard.vol = Some(vol_b.clone());
+    assert_eq!(
+        mount_flags(&m2) & (libc::MNT_AUTOMOUNTED as u32),
+        0,
+        "MNT_AUTOMOUNTED must not be set on {}",
+        m2.display()
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    unmount_path(&m2, false).expect("unmount b.raw");
+    guard.vol = None;
+    detach_disk(&whole_b, false, DETACH_LIMIT).expect("detach b.raw");
+    guard.whole = None;
+    assert!(
+        wait_until(Duration::from_secs(10), || !attached(&img_b)),
+        "b.raw still in hdiutil info"
+    );
+
+    let pid_after = coreservicesd_pid();
+    assert_eq!(
+        pid_after, pid_before,
+        "coreservicesd restarted across same-dev_t remount (0x{rdev_a:x}: pid {pid_before} -> {pid_after})"
+    );
+    if let (Some(before), Some(after)) = (ips_before, coreservicesd_ips_reports()) {
+        let new_ips: Vec<_> = after.difference(&before).collect();
+        assert!(
+            new_ips.is_empty(),
+            "new coreservicesd crash report(s) after same-dev_t remount: {new_ips:?}"
+        );
+    }
 }
