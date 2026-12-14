@@ -15,4 +15,9 @@ fn only_wsl_without_the_setting_is_a_notice() {
     assert!(absent.message.unwrap().contains(ADD_USER_ALLOW_OTHER));
     let unreadable = finding(true, Err(io::Error::other("denied"))).unwrap();
     assert_eq!(unreadable.status, Status::Notice);
+    // The commands read the file as the caller, so on a file the caller
+    // cannot read they are not offered (#1227 review).
+    let message = unreadable.message.unwrap();
+    assert!(!message.contains(ADD_USER_ALLOW_OTHER), "{message}");
+    assert!(message.contains("make it readable"), "{message}");
 }

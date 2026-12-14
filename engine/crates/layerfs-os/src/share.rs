@@ -19,6 +19,7 @@ pub const USER_ALLOW_OTHER: &str = "user_allow_other";
 /// exactly it. Both only append (`tee -a`, never `sed -i`), so a symbolic
 /// link stays one and a missing file is created; a failed first step fails
 /// the whole, so the second cannot report success over it. Safe to run again.
+/// They read the file as the caller: give them only for a file read here.
 pub const ADD_USER_ALLOW_OTHER: &str = "{ [ -z \"$(tail -c1 /etc/fuse.conf 2>/dev/null)\" ] \
      || echo | sudo tee -a /etc/fuse.conf >/dev/null; } && { grep -qsx user_allow_other \
      /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null; }";
