@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod apfs_commit_prime_guards;
+#[cfg(target_os = "macos")]
 mod apfs_guards;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]

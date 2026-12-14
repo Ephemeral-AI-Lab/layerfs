@@ -526,6 +526,7 @@ fn r12_directory_named_assets_db_routes_cold_nfs() {
     fs::write(p1.join("assets.db/data.txt"), b"dir-not-sqlite\n").unwrap();
     fs::create_dir_all(p1.join("d0")).unwrap();
     fs::write(p1.join("d0/f0"), b"hello\n").unwrap();
+    fs::write(p1.join("d0/payload.bin"), vec![0u8; 33 * 1024 * 1024]).unwrap();
     commit_ws(&svc_seed, g1.token.unwrap(), "dir-named-assets-db");
     unmount_ws(g1, true);
     drop(svc_seed);

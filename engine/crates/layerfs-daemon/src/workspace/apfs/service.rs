@@ -7,7 +7,7 @@ use super::{
     materialize::{join_rel, materialize_root},
     oracle::LazyScanOracle,
     pool::PooledLease,
-    prime::{classify_flat_root, FlatRootKind},
+    prime::{classify_flat_root, ColdNfsRoute, FlatRootKind},
     serving::ApfsExport,
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
     wal_roots::ActiveWalPin,
@@ -39,7 +39,35 @@ use std::{
 
 pub(crate) type ApfsTarget = (Arc<ApfsExport>, Arc<BoundWorkspace>);
 
+pub(in crate::workspace) enum ApfsAttach {
+    Exported(Exported),
+    ColdNfs(Option<(layerfs_content::ObjectId, Option<u64>)>, u64),
+}
+
 impl Service {
+    pub(in crate::workspace) fn try_attach_apfs(
+        &self,
+        serving: &ExportServing,
+        apfs: &Arc<ApfsCache>,
+        target: (WorkspaceToken, Option<&str>, Option<&str>),
+        workspace: &Arc<BoundWorkspace>,
+    ) -> Result<ApfsAttach, Stop> {
+        match apfs.cold_nfs_route(workspace) {
+            ColdNfsRoute::ColdNfsPrime {
+                cache_key,
+                root_serial,
+                base_logical,
+            } => Ok(ApfsAttach::ColdNfs(
+                Some((cache_key, base_logical)),
+                root_serial,
+            )),
+            ColdNfsRoute::IncompatibleNfs { root_serial } => {
+                Ok(ApfsAttach::ColdNfs(None, root_serial))
+            }
+            ColdNfsRoute::Apfs => self.attach_apfs(serving, apfs, target, workspace),
+        }
+    }
+
     /// Attaches a macOS Workspace as a CoW-cloned Case-Sensitive APFS (`APFSX`)
     /// sparse raw volume directly at the selected mount point (default or `--path`).
     ///
@@ -54,7 +82,7 @@ impl Service {
         cache: &Arc<ApfsCache>,
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
-    ) -> Result<Exported, Stop> {
+    ) -> Result<ApfsAttach, Stop> {
         let config = serving.config();
         let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
             .map_err(Stop::Unattached)?;
@@ -239,6 +267,14 @@ impl Service {
                                     prebuilt_manifest = Some(Arc::new(img.manifest));
                                     AttachJob::LazyUrl(url)
                                 }
+                            }
+                            Ok((_, SynthOutcome::Unsupported(reason)))
+                                if !reason.can_materialize() =>
+                            {
+                                cache.mark_prime_failed(root_id);
+                                drop(operation);
+                                let _ = self.hold_target(token, None);
+                                return Ok(ApfsAttach::ColdNfs(None, root_serial));
                             }
                             Ok((
                                 _,
@@ -492,14 +528,14 @@ impl Service {
             manifest,
             promote_on_clean,
         ));
-        Ok(Exported {
+        Ok(ApfsAttach::Exported(Exported {
             backend: ExportBackend::Apfs(apfs),
             mount,
             ready: receipt(token, text.clone(), mount, 0),
             tracked: serving.config().mount_table.is_none()
                 || serving.is_mounted(&text).unwrap_or(false),
             adopted,
-        })
+        }))
     }
 
     /// Removes from the freshly mounted APFSX volume any base paths hidden by

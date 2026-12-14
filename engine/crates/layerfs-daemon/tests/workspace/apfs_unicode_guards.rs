@@ -385,8 +385,9 @@ fn macopt01_unicode_synth_passes_fsck_lookup_case_git_and_wal() {
     let _ = fs::remove_file(&pre_raw);
     drop(svc_seed);
 
-    // 3. Cold-NFS first mount must prime a cached APFSX image that passes `fsck_apfs -n`,
-    //    and second mount must land on APFSX with intact lookup, case-sensitivity, git, and WAL.
+    // 3. Cold first mount of this small Unicode repo lands directly on APFSX,
+    //    clean unmount promotes a cached APFSX image that passes `fsck_apfs -n`,
+    //    and second mount lands on warm APFSX with intact lookup, case-sensitivity, git, and WAL.
     let _ = fs::remove_dir_all(apfs_cache.join("roots"));
     let svc = start_apfs_service(
         &f.installed.opened.store,
@@ -398,13 +399,14 @@ fn macopt01_unicode_synth_passes_fsck_lookup_case_git_and_wal() {
     );
     let (g1, p1) = mount_ws(&svc, branch, 13);
     assert!(
-        !mount_fstype(&p1).contains("(apfs,"),
-        "first cold mount should route to NFS while priming"
+        mount_fstype(&p1).contains("(apfs,"),
+        "first cold mount of small Unicode repo must land directly on APFSX, got: {}",
+        mount_fstype(&p1)
     );
+    unmount_ws(g1, false);
     let promoted = wait_for_cached_raw(&apfs_cache.join("roots"), Duration::from_secs(6))
-        .expect("background prime must promote cached APFSX image for Unicode repo");
+        .expect("clean unmount must promote cached APFSX image for Unicode repo");
     run_fsck(&promoted);
-    unmount_ws(g1, true);
 
     let (g2, p2) = mount_ws(&svc, branch, 14);
     assert!(
@@ -499,6 +501,7 @@ fn macopt01_prime_negative_mtime_materializes_without_64g_retry() {
     let apfs_work = f.host.directory.join("apfs");
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
 
+    let bulk = vec![0u8; 33 * 1024 * 1024];
     commit_store_files(
         &f.installed.opened.store,
         &f.owner,
@@ -507,9 +510,11 @@ fn macopt01_prime_negative_mtime_materializes_without_64g_retry() {
         Some(-10),
         &[
             ("/sub/old.txt", b"pre-1970\n"),
+            ("/sub/bulk.bin", &bulk),
             ("/设计—说明.md", b"with-neg-mtime\n"),
         ],
     );
+    drop(bulk);
 
     let svc = start_apfs_service(
         &f.installed.opened.store,
@@ -699,7 +704,8 @@ fn macopt01_prime_busy_detach_does_not_leak() {
     let apfs_work = f.host.directory.join("apfs");
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
 
-    let mut owned_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(1000);
+    let mut owned_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(1001);
+    owned_files.push(("/marks/bulk.bin".to_owned(), vec![0u8; 33 * 1024 * 1024]));
     for i in 0..1000u32 {
         owned_files.push((
             format!("/marks/f{i:04}—caf\u{00E9}….txt"),
