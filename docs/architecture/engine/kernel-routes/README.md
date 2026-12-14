@@ -97,7 +97,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     published atomically via `rename(2)`, with zero `DiskImages2` attach, zero
     `/sbin/newfs_apfs` subprocesses, and zero `diskarbitrationd` ejects.
   - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
-    `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
+    `pool.rs`, `image.rs`, `service.rs`):** When `<machine>/apfs-cache/template-16k.raw`
     already exists with virtual capacity `>= 64 GiB` (legacy `< 64 GiB`
     templates are skipped so they cannot bypass the daemon's 64 GiB upgrade)
     and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment` pre-stages
@@ -120,7 +120,11 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
     for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
     ejecting any pre-staged 16 KiB image smaller than `64 GiB`;
-    `take_prestaged_root` for that cached root only); any unclaimed slots are
+    `take_prestaged_root` for that cached root only); when a mount does not
+    claim `pre-root.meta` (cached miss, cold/General miss, `Empty`/`Tiny16k`,
+    or `ColdNfs`), `try_attach_apfs` / `attach_apfs` promptly ejects and
+    unlinks `pre-root.meta` / `root.raw` (`discard_prestaged_root`, overlapped
+    in `attach_apfs`'s attach scope), and any remaining unclaimed slots are
     ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
     `layerfs-sandbox` `macos/mounts.rs::detach`.
   - **Content-keyed warm cache, parked clean volumes & `Arc<Manifest>` LRU
@@ -156,8 +160,9 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     `apfs-cache` caches first, and on cold mount adopt `pre-16k.meta` or clone
     `template-16k.raw` into an independent `ws-<ns>.raw` (never pooled).
   - **Cached warm roots** adopt the Sandbox's pre-staged `root.raw` when its
-    content key matches, else clone `<machine>/apfs-cache/roots/<key>.raw` in
-    O(1) via `clonefile(2)` (LRU 16 roots).
+    content key matches (and eject it via `discard_prestaged_root` otherwise),
+    else clone `<machine>/apfs-cache/roots/<key>.raw` in O(1) via
+    `clonefile(2)` (LRU 16 roots).
   - **Cold-NFS threshold and post-commit background priming (`prime.rs`,
     `route/dispatch.rs`, `service.rs`):** production startup enables it
     (`ApfsCache::enable_cold_nfs`; daemons built directly from

@@ -57,11 +57,15 @@ impl Service {
                 cache_key,
                 root_serial,
                 base_logical,
-            } => Ok(ApfsAttach::ColdNfs(
-                Some((cache_key, base_logical)),
-                root_serial,
-            )),
+            } => {
+                apfs.discard_prestaged_root();
+                Ok(ApfsAttach::ColdNfs(
+                    Some((cache_key, base_logical)),
+                    root_serial,
+                ))
+            }
             ColdNfsRoute::IncompatibleNfs { root_serial } => {
+                apfs.discard_prestaged_root();
                 Ok(ApfsAttach::ColdNfs(None, root_serial))
             }
             ColdNfsRoute::Apfs => self.attach_apfs(serving, apfs, target, workspace),
@@ -140,6 +144,7 @@ impl Service {
         let mut is_warm = false;
         let mut is_parked = false;
         let mut is_tiny16k = false;
+        let mut claimed_prestaged_root = false;
 
         let attach_job = if let Some(parked) = cache.pool().take_parked(root_id) {
             ws_img = parked.image_path;
@@ -160,7 +165,10 @@ impl Service {
                 .then(|| cache.take_prestaged_root(root_id, &ws_img))
                 .flatten()
             {
-                Some((whole, vol)) => AttachJob::Immediate((whole, vol, None)),
+                Some((whole, vol)) => {
+                    claimed_prestaged_root = true;
+                    AttachJob::Immediate((whole, vol, None))
+                }
                 None => AttachJob::CloneLocal(base_img),
             }
         } else if let Some(primed) = cache.get_primed_lazy(root_id) {
@@ -271,6 +279,7 @@ impl Service {
                             Ok((_, SynthOutcome::Unsupported(reason)))
                                 if !reason.can_materialize() =>
                             {
+                                cache.discard_prestaged_root();
                                 cache.mark_prime_failed(root_id);
                                 drop(operation);
                                 let _ = self.hold_target(token, None);
@@ -294,9 +303,19 @@ impl Service {
         };
 
         // Overlap in-process `DiskImages2` attach with Manifest load, serial
-        // preparation, and overlay `kernel_mount`.
+        // preparation, overlay `kernel_mount`, and ejection of any unclaimed
+        // pre-staged cached root.
         let (attach_res, prep_res) = std::thread::scope(|scope| {
             let cache_ref = cache.as_ref();
+            let discard_handle =
+                (!claimed_prestaged_root && cache_ref.has_prestaged_root()).then(|| {
+                    std::thread::Builder::new()
+                        .name("layerfs-apfs-discard-root".into())
+                        .spawn_scoped(scope, move || cache_ref.discard_prestaged_root())
+                });
+            if matches!(discard_handle, Some(Err(_))) {
+                cache_ref.discard_prestaged_root();
+            }
             let ws_ref = &ws_img;
             let attach_handle = match attach_job {
                 AttachJob::Immediate(ready) => Ok(EitherAttach::Immediate(ready)),
