@@ -167,7 +167,7 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Mounts `vol_dev` (`/dev/diskNsM`) at `mount_point` directly via `mount(2)`
-/// (`nobrowse,automounted,noatime,noowners,async[,union]`). When
+/// (`nobrowse,noatime,noowners,async[,union]`). When
 /// `union_first && clear_union`, holds the `MNT_UNION` window for 12 ms so
 /// `fseventsd` permanently skips the volume before clearing `MNT_UNION` via
 /// in-process `MNT_UPDATE`.
@@ -182,11 +182,9 @@ pub fn mount_apfs_volume(
     let c_mnt = cpath(&real_mnt)?;
     let c_vol = CString::new(vol_dev)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains NUL"))?;
-    let base_flags = libc::MNT_DONTBROWSE
-        | libc::MNT_AUTOMOUNTED
-        | libc::MNT_NOATIME
-        | libc::MNT_IGNORE_OWNERSHIP
-        | libc::MNT_ASYNC;
+    // Never set MNT_AUTOMOUNTED: coreservicesd retains FileIDTree entries on unmount/eject and aborts on dev_t reuse.
+    let base_flags =
+        libc::MNT_DONTBROWSE | libc::MNT_NOATIME | libc::MNT_IGNORE_OWNERSHIP | libc::MNT_ASYNC;
     let init_flags = if union_first {
         base_flags | libc::MNT_UNION
     } else {
