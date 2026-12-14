@@ -166,7 +166,12 @@ impl ReadSet {
                 .state
                 .lock()
                 .map_err(|_| Arc::new(PortError::Poisoned))?;
-            if state.stopping || state.sessions.contains_key(&Some(workspace)) {
+            // An identity whose reader opening had an unknown outcome never
+            // opens again; its failed mount gave its slot back (#1250).
+            if state.stopping
+                || state.sessions.contains_key(&Some(workspace))
+                || state.opening_failures.contains_key(&workspace)
+            {
                 return Err(Arc::new(PortError::ReadAdmission(
                     ReadAdmissionError::Stopped,
                 )));
@@ -244,16 +249,20 @@ impl ReadSet {
                 Ok(())
             }
             Err(error) => {
-                // Unknown opening never authorizes a new open for this identity.
+                // Unknown opening never authorizes a new open for this
+                // identity: it stays recorded, reported by `failures` and
+                // refused above. The slot goes back either way: a refused
+                // bind never closes its reader, so keeping the slot took one
+                // mount away for the daemon's life (#1250).
                 let unknown = error.is_unknown_outcome();
                 let error = Arc::new(PortError::Storage(error));
                 if unknown {
                     state
                         .opening_failures
                         .insert(workspace, (index, error.clone()));
-                } else {
-                    state.sessions.remove(&Some(workspace));
                 }
+                state.sessions.remove(&Some(workspace));
+                state.pooled.remove(&workspace);
                 Err(error)
             }
         }

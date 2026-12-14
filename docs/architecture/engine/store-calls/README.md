@@ -351,6 +351,12 @@ lane ([`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/stor
 A session whose demand had an unknown outcome keeps that failure, refuses
 later demands and never returns to the idle pool
 ([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)).
+A Workspace reader whose opening failed holds no slot: the refused bind
+frees it, and the failed opening kept no reader or connection, so the
+daemon's connection bound (`IDLE_READERS`) is unchanged. An opening with an unknown outcome
+stays recorded (`ReadServiceWork::opening_failures`, one entry per
+identity for the service's life), and that identity is refused
+`ReadAdmission(Stopped)` from then on (#1250).
 A PostgreSQL Store opens with shared readers; an idle one is checked
 (`StoreReader::usable`) before reuse and dropped, not retried, if it fails.
 
