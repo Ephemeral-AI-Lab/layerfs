@@ -6,6 +6,7 @@
 //! default host mount needs no setting. Off WSL, or with the setting, it
 //! says nothing. Nothing is written.
 use crate::doctor::verdict::{Status, Verdict};
+use layerfs_os::share::{ADD_USER_ALLOW_OTHER, FUSE_CONF, USER_ALLOW_OTHER};
 use layerfs_protocol::sdk::SdkValue;
 use std::io;
 
@@ -31,20 +32,31 @@ pub fn check() -> Option<Verdict> {
 /// A notice when this is WSL (`wsl`) and `/etc/fuse.conf`, as `allowed`
 /// read it, does not hold `user_allow_other`; `None` otherwise.
 pub fn finding(wsl: bool, allowed: io::Result<bool>) -> Option<Verdict> {
-    const FUSE_CONF: &str = "/etc/fuse.conf";
     if !wsl {
         return None;
     }
-    let (setting, read) = match allowed {
+    let (setting, read, fix) = match allowed {
         Ok(true) => return None,
-        Ok(false) => ("absent", None),
-        Err(error) => ("unreadable", Some(error.to_string())),
+        Ok(false) => (
+            "absent",
+            None,
+            format!("add it with `{ADD_USER_ALLOW_OTHER}` if you want that"),
+        ),
+        // The commands read the file as the caller: on a file the caller
+        // cannot read they would append blind and could join the line to an
+        // unended last one (#1227). The daemon refuses such a file anyway.
+        Err(error) => (
+            "unreadable",
+            Some(error.to_string()),
+            "if you want that, first make it readable to this user: the daemon reads it before \
+             such a mount"
+                .to_owned(),
+        ),
     };
     let message = format!(
         "Windows programs cannot open this host's mounts through \\\\wsl.localhost: that needs \
-         `workspace mount --host --allow-other`, which needs the line `user_allow_other` in \
-         {FUSE_CONF} (now {setting}); add it with `echo user_allow_other | sudo tee -a {FUSE_CONF}` \
-         if you want that"
+         `workspace mount --host --allow-other`, which needs the line `{USER_ALLOW_OTHER}` in \
+         {FUSE_CONF} (now {setting}); {fix}"
     );
     let evidence = SdkValue::map([
         ("path", SdkValue::text(FUSE_CONF)),

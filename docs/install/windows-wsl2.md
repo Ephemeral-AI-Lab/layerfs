@@ -174,13 +174,15 @@ server, which runs as root and so is refused every access. Mount with
 once (it lets every user's FUSE mounts ask for `allow_other`). The line
 must end in a newline: `fusermount3` skips a last line without one, such as
 `printf user_allow_other | sudo tee -a` leaves, and so does LayerFS's check.
-The first command below ends the file's last line with a newline if it has
-none (an append would otherwise join the two lines into one); the second
-adds the line only when it is missing, so both are safe to run again.
+The first command below appends a newline when the file's last byte is
+not one (an append would otherwise join the two lines into one); the second
+adds the line only when it is missing. Both only append, so a symbolic link
+stays one, and both are safe to run again. These are the commands the
+`--allow-other` refusal and `machine doctor` give (#1227).
 
 ```bash
-sudo sed -i -e '$a\' /etc/fuse.conf
-grep -qx user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf
+[ -z "$(tail -c1 /etc/fuse.conf 2>/dev/null)" ] || echo | sudo tee -a /etc/fuse.conf >/dev/null
+grep -qsx user_allow_other /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null
 mkdir -p ~/ws && chmod 700 ~/ws && mkdir ~/ws/win
 layerfs branch fork shop/api win main
 layerfs workspace mount shop/api win --host --path ~/ws/win --allow-other

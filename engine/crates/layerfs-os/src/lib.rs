@@ -16,5 +16,4 @@ pub mod network;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process;
 pub mod runtime;
-#[cfg(target_os = "linux")]
 pub mod share;

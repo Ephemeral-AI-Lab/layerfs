@@ -2,6 +2,7 @@
 //! (LayerFS #1207): libfuse's administrator setting and whether this kernel
 //! is WSL's, whose `\\wsl.localhost` server (`plan9`) runs as root and
 //! enters a FUSE mount only through `allow_other`. Both are only read here.
+//! Plain `std`, so it builds on every platform; only Linux reads it.
 use std::{fs, io, path::Path};
 
 /// The file libfuse 3's setuid `fusermount3` reads its settings from.
@@ -9,6 +10,19 @@ pub const FUSE_CONF: &str = "/etc/fuse.conf";
 /// The setting in [`FUSE_CONF`] that lets an ordinary user mount with
 /// `allow_other`.
 pub const USER_ALLOW_OTHER: &str = "user_allow_other";
+/// The commands the daemon's refusal and the doctor's notice give an
+/// administrator to add [`USER_ALLOW_OTHER`] to [`FUSE_CONF`] so that
+/// `fusermount3` reads it (#1227). The first appends a newline when the
+/// last byte is not one: a bare append to a file ending in
+/// `user_allow_other` without one would join the two into a line
+/// `fusermount3` refuses. The second appends the line only when no line is
+/// exactly it. Both only append (`tee -a`, never `sed -i`), so a symbolic
+/// link stays one and a missing file is created; a failed first step fails
+/// the whole, so the second cannot report success over it. Safe to run again.
+/// They read the file as the caller: give them only for a file read here.
+pub const ADD_USER_ALLOW_OTHER: &str = "{ [ -z \"$(tail -c1 /etc/fuse.conf 2>/dev/null)\" ] \
+     || echo | sudo tee -a /etc/fuse.conf >/dev/null; } && { grep -qsx user_allow_other \
+     /etc/fuse.conf || echo user_allow_other | sudo tee -a /etc/fuse.conf >/dev/null; }";
 /// The kernel release, which names `microsoft` on WSL.
 const OS_RELEASE: &str = "/proc/sys/kernel/osrelease";
 
