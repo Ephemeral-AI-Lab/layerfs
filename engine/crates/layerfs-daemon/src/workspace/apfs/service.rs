@@ -8,7 +8,7 @@ use super::{
     oracle::LazyScanOracle,
     pool::PooledLease,
     prime::{classify_flat_root, ColdNfsRoute, FlatRootKind},
-    serving::ApfsExport,
+    serving::{ApfsExport, UnionClearer},
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
     wal_roots::ActiveWalPin,
 };
@@ -450,30 +450,36 @@ impl Service {
 
         let known_manifest = prebuilt_manifest.or(cached_manifest);
         let clear_union = !is_parked && pooled_lease.is_none() && !is_tiny16k;
-        if let Err(detail) = cache.mount_volume(&vol_dev, &directory, clear_union) {
-            if let Some(lease) = pooled_lease {
-                cache.pool().release_empty(lease, true, cache);
-            } else {
-                let _ = cache.eject_device(&dev_node, false);
-                let _ = fs::remove_file(&ws_img);
+        let mounted_union = match cache.mount_volume(&vol_dev, &directory, false) {
+            Ok(mounted_union) => mounted_union,
+            Err(detail) => {
+                if let Some(lease) = pooled_lease {
+                    cache.pool().release_empty(lease, true, cache);
+                } else {
+                    let _ = cache.eject_device(&dev_node, false);
+                    let _ = fs::remove_file(&ws_img);
+                }
+                if let Some(ref srv) = lazy_server {
+                    srv.stop();
+                }
+                remove(&directory);
+                return Err(self.unwind_export(
+                    workspace,
+                    mount,
+                    None,
+                    kernel_failure(ControlCode::Failed, "attach:mount", detail),
+                ));
             }
-            if let Some(ref srv) = lazy_server {
-                srv.stop();
-            }
-            remove(&directory);
-            return Err(self.unwind_export(
-                workspace,
-                mount,
-                None,
-                kernel_failure(ControlCode::Failed, "attach:mount", detail),
-            ));
-        }
+        };
+        let union_clearer =
+            (clear_union && mounted_union).then(|| UnionClearer::spawn(directory.clone()));
 
         let mut manifest = match known_manifest {
             Some(m) => m,
             None => match materialize_root(&base, operation.ports(), &directory) {
                 Ok(m) => Arc::new(m),
                 Err(detail) => {
+                    drop(union_clearer);
                     if let Some(lease) = pooled_lease {
                         let _ = cache.unmount_only(&directory, true);
                         cache.pool().release_empty(lease, false, cache);
@@ -499,6 +505,7 @@ impl Service {
         let had_whiteouts = match self.apply_bind_whiteouts(workspace, &directory, &mut manifest) {
             Ok(had) => had,
             Err(detail) => {
+                drop(union_clearer);
                 if let Some(lease) = pooled_lease {
                     let _ = cache.unmount_only(&directory, true);
                     cache.pool().release_empty(lease, false, cache);
@@ -539,6 +546,7 @@ impl Service {
             lazy_server,
             lazy_oracle,
             pooled_lease,
+            union_clearer,
             allow_park,
             pristine_empty_pool,
             pristine_vol_stamp,

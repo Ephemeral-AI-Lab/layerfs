@@ -28,9 +28,71 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
+
+const UNION_CLEAR_DELAY: Duration = Duration::from_millis(12);
+
+pub(crate) struct UnionClearer {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl UnionClearer {
+    pub(crate) fn spawn(mount_point: PathBuf) -> Self {
+        let real_mnt = fs::canonicalize(&mount_point).unwrap_or(mount_point);
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg = Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("layerfs-apfs-clear-union".into())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let deadline = Instant::now() + UNION_CLEAR_DELAY;
+                while !*cancelled {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, res) = cv
+                        .wait_timeout(cancelled, left)
+                        .unwrap_or_else(|e| e.into_inner());
+                    cancelled = guard;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                if !*cancelled {
+                    let _ = layerfs_os::process::clear_apfs_union_at(&real_mnt);
+                }
+            })
+            .ok();
+        Self {
+            state,
+            handle: Mutex::new(handle),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        let (lock, cv) = &*self.state;
+        {
+            let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *cancelled = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for UnionClearer {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 struct ApfsState {
     manifest: Arc<Manifest>,
@@ -87,6 +149,7 @@ pub(crate) struct ApfsExport {
     lazy_server: Option<Arc<LazyHttpServer>>,
     lazy_oracle: Option<Arc<LazyScanOracle>>,
     pooled: Option<PooledLease>,
+    union_clearer: Option<UnionClearer>,
     allow_park: bool,
     pristine_empty_pool: bool,
     state: Mutex<ApfsState>,
@@ -104,6 +167,7 @@ impl ApfsExport {
         lazy_server: Option<Arc<LazyHttpServer>>,
         lazy_oracle: Option<Arc<LazyScanOracle>>,
         pooled: Option<PooledLease>,
+        union_clearer: Option<UnionClearer>,
         allow_park: bool,
         pristine_empty_pool: bool,
         pristine_vol_stamp: Option<VolModStamp>,
@@ -121,6 +185,7 @@ impl ApfsExport {
             lazy_server,
             lazy_oracle,
             pooled,
+            union_clearer,
             allow_park,
             pristine_empty_pool,
             state: Mutex::new(ApfsState {
@@ -564,6 +629,9 @@ impl ApfsExport {
         keep_attached: bool,
         async_eject: bool,
     ) -> DetachOutcome {
+        if let Some(ref uc) = self.union_clearer {
+            uc.cancel();
+        }
         let out = if self.pooled.is_some() || (!force && keep_attached) || async_eject {
             self.cache.unmount_only(&self.mount_point, force)
         } else {

@@ -26,12 +26,12 @@ mod retained;
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
 pub use darwin::{
-    boot, clonefile, di2_attach, enable_readahead, mount_apfs_volume, mount_table_fast,
-    mount_with_data, open_dir_at, open_dir_fd, processes, read_dir_bulk, read_dir_bulk_fd,
-    read_dir_bulk_into, readlink_at, register_term_cleanup, set_mtime_fd, set_mtime_nofollow,
-    sparse_data_extents, stat, sync_volume_wait, unmount_path, unregister_term_cleanup,
-    utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp, BulkEntry, BulkEntryKind,
-    BulkEntryRef, VolModStamp,
+    boot, clear_apfs_union_at, clonefile, di2_attach, enable_readahead, mount_apfs_volume,
+    mount_table_fast, mount_with_data, open_dir_at, open_dir_fd, processes, read_dir_bulk,
+    read_dir_bulk_fd, read_dir_bulk_into, readlink_at, register_term_cleanup, set_mtime_fd,
+    set_mtime_nofollow, sparse_data_extents, stat, sync_volume_wait, unmount_path,
+    unregister_term_cleanup, utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp,
+    BulkEntry, BulkEntryKind, BulkEntryRef, VolModStamp,
 };
 #[cfg(target_os = "macos")]
 pub use darwin_eject::{detach_disk, eject_disk, set_da_probe_for_test};

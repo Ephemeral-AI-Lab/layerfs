@@ -572,10 +572,11 @@ impl ApfsCache {
         vol_dev: &str,
         mount_point: &Path,
         clear_union: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let empty_dir = fs::read_dir(mount_point).is_ok_and(|mut rd| rd.next().is_none());
         layerfs_os::process::mount_apfs_volume(vol_dev, mount_point, empty_dir, clear_union)
-            .map_err(|e| format!("mount_apfs {vol_dev} -> {}: {e}", mount_point.display()))
+            .map_err(|e| format!("mount_apfs {vol_dev} -> {}: {e}", mount_point.display()))?;
+        Ok(empty_dir)
     }
 
     /// Unmounts `mount_point` via `unmount(2)` without ejecting the backing
