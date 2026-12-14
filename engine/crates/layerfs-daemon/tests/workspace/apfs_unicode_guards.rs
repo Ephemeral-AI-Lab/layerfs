@@ -13,6 +13,7 @@ use layerfs_store_service::{filesystem::change::mutation::Mutation, store::BindR
 use std::{
     fs,
     io::ErrorKind,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
@@ -679,5 +680,113 @@ fn macopt01_prime_incompatible_root_skips_64g_and_remount_rewalk() {
 
     drop(svc);
     assert!(attached_images_under(&f.host.directory).is_empty());
+    f.cleanup();
+}
+
+#[test]
+fn macopt01_prime_busy_detach_does_not_leak() {
+    let f = crate::fixture::Fixture::new("apfs-macopt01-prime-busy");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let apfs_work = f.host.directory.join("apfs");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let mut owned_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(1000);
+    for i in 0..1000u32 {
+        owned_files.push((
+            format!("/marks/f{i:04}—caf\u{00E9}….txt"),
+            format!("{i}\n").into_bytes(),
+        ));
+    }
+    let file_refs: Vec<(&str, &[u8])> = owned_files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    commit_store_files(
+        &f.installed.opened.store,
+        &f.owner,
+        branch,
+        41,
+        Some(-10),
+        &file_refs,
+    );
+
+    let svc = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts"),
+        apfs_cache.clone(),
+        apfs_work.clone(),
+        true,
+    );
+    let (guard, mounted) = mount_ws(&svc, branch, 42);
+    assert!(
+        !mount_fstype(&mounted).contains("(apfs,"),
+        "first cold mount must route to NFS"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (prime_mount, holder) = loop {
+        let found = fs::read_dir(&apfs_work)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|entry| {
+                let path = entry.path();
+                let name = path.file_name()?.to_str()?;
+                if !name.starts_with("prime-mnt-") || !mount_fstype(&path).contains("(apfs,") {
+                    return None;
+                }
+                fs::File::open(&path).ok().map(|file| (path, file))
+            });
+        if let Some(pair) = found {
+            break pair;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for materialize prime mount"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    // Wait until materialize_root applies the root mtime (< 0) right before
+    // detach_image, then give unmount(2) time to return EBUSY while held.
+    let finish_deadline = Instant::now() + Duration::from_secs(10);
+    while fs::symlink_metadata(&prime_mount)
+        .map(|m| m.mtime() >= 0)
+        .unwrap_or(true)
+    {
+        assert!(
+            Instant::now() < finish_deadline,
+            "timed out waiting for materialize_root to finish"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        mount_fstype(&prime_mount).contains("(apfs,"),
+        "prime mount must stay mounted while holder fd is open"
+    );
+    assert!(
+        cached_raw_files(&apfs_cache.join("roots")).is_empty(),
+        "busy prime mount must not promote an image"
+    );
+
+    drop(holder);
+    unmount_ws(guard, true);
+    drop(svc);
+
+    assert!(
+        attached_images_under(&f.host.directory).is_empty(),
+        "busy prime detach leaked an attached image"
+    );
+    assert!(
+        mount_fstype(&prime_mount).is_empty(),
+        "busy prime detach leaked an APFS mount"
+    );
+    assert!(
+        !prime_mount.exists(),
+        "busy prime mount directory remained after service drop"
+    );
     f.cleanup();
 }

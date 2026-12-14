@@ -65,7 +65,7 @@ pub(crate) struct PrimedLazy {
 pub(crate) struct ApfsCache {
     pub(super) cache_root: PathBuf,
     work_root: PathBuf,
-    helper_wait: Duration,
+    pub(super) helper_wait: Duration,
     reaper: Arc<FileReaper>,
     ejector: Arc<DiskEjector>,
     template_16g_parsed: CachedTemplate,
@@ -133,6 +133,7 @@ impl ApfsCache {
     /// Waits for all queued asynchronous ejects to finish cleanly.
     pub(crate) fn drain_ejects(&self) {
         self.ejector.drain();
+        self.primer.reap_retained();
     }
 
     /// True when the macOS APFSX toolchain is present and not disabled via

@@ -194,7 +194,10 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     the 64 GiB retry): small materializable roots (`<= 160 MiB`, such as
     negative mtimes) fall back in the background worker to POSIX
     `materialize_root` onto a temporary cloned template and promote the
-    resulting clean image into `apfs-cache/roots/`, while APFS-incompatible or
+    resulting clean image into `apfs-cache/roots/` (if non-forced detach hits
+    `Busy`/fails, `Primer` retains ownership of the mount, disk device, and
+    temporary image and reaps them non-forced on later prime/drain/drop,
+    `close_bound`, or `SIGTERM`), while APFS-incompatible or
     oversized un-synthesizable roots are recorded in a bounded per-daemon
     `failed` set (`MAX_FAILED_ROOTS = 64`) so subsequent remounts do not
     re-walk them. A priming that fails, or that a forced stop's `SIGKILL` cuts

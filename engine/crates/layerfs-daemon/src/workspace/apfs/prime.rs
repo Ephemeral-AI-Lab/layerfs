@@ -25,6 +25,7 @@ use layerfs_content::ObjectId;
 use std::{
     collections::{HashSet, VecDeque},
     fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, Weak,
@@ -54,12 +55,21 @@ struct PendingPrime {
     ready_at: Instant,
 }
 
+struct RetainedPrime {
+    cache_key: ObjectId,
+    mount_point: PathBuf,
+    dev_node: String,
+    image_path: PathBuf,
+    helper_wait: Duration,
+}
+
 #[derive(Default)]
 struct PrimerState {
     pending: Option<PendingPrime>,
     running: HashSet<ObjectId>,
     seen: HashSet<ObjectId>,
     failed: VecDeque<ObjectId>,
+    retained: Vec<RetainedPrime>,
     closing: bool,
     worker_alive: bool,
 }
@@ -78,25 +88,68 @@ impl Primer {
         self.state.lock().map(|s| s.closing).unwrap_or(true)
     }
 
+    fn retain_mount(&self, item: RetainedPrime) {
+        if let Ok(mut state) = self.state.lock() {
+            state.retained.push(item);
+        }
+    }
+
+    fn has_retained(&self, cache_key: ObjectId) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .retained
+                .iter()
+                .any(|item| item.cache_key == cache_key)
+        })
+    }
+
+    pub(crate) fn reap_retained(&self) {
+        let items = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.retained.is_empty() {
+                return;
+            }
+            std::mem::take(&mut state.retained)
+        };
+        let mut kept = Vec::new();
+        for item in items {
+            if !try_detach_retained(&item) {
+                kept.push(item);
+            }
+        }
+        if !kept.is_empty() {
+            if let Ok(mut state) = self.state.lock() {
+                state.retained.extend(kept);
+            }
+        }
+    }
+
     /// Cancels any unstarted debounced prime and waits at most `limit` for
     /// an already-running priming to finish cleanly.
     pub(crate) fn wait_idle(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.closing = true;
-        state.pending = None;
-        self.cv.notify_all();
-        while !state.running.is_empty() {
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                return;
-            };
-            match self.cv.wait_timeout(state, left) {
-                Ok((guard, _)) => state = guard,
-                Err(_) => return,
+        if let Ok(mut state) = self.state.lock() {
+            state.closing = true;
+            state.pending = None;
+            self.cv.notify_all();
+            while !state.running.is_empty() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    drop(state);
+                    self.reap_retained();
+                    return;
+                };
+                match self.cv.wait_timeout(state, left) {
+                    Ok((guard, _)) => state = guard,
+                    Err(_) => {
+                        self.reap_retained();
+                        return;
+                    }
+                }
             }
         }
+        self.reap_retained();
     }
 
     /// Registers, once, the `SIGTERM` hook that waits for running primings.
@@ -122,7 +175,29 @@ impl Drop for Primer {
         if let Some(id) = self.hook.get_mut().ok().and_then(Option::take) {
             layerfs_os::process::unregister_term_cleanup(id);
         }
+        self.reap_retained();
     }
+}
+
+fn try_detach_retained(item: &RetainedPrime) -> bool {
+    let unmounted = match layerfs_os::process::unmount_path(&item.mount_point, false) {
+        Ok(()) => true,
+        Err(err) => matches!(
+            err.raw_os_error(),
+            Some(nix::libc::EINVAL | nix::libc::ENOENT)
+        ),
+    };
+    if !unmounted {
+        return false;
+    }
+    if layerfs_os::process::detach_disk(&item.dev_node, false, item.helper_wait).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir(&item.mount_point);
+    if !item.image_path.as_os_str().is_empty() {
+        let _ = fs::remove_file(&item.image_path);
+    }
+    true
 }
 
 impl ApfsCache {
@@ -229,6 +304,8 @@ impl ApfsCache {
                         state.pending = None;
                         state.worker_alive = false;
                         self.primer.cv.notify_all();
+                        drop(state);
+                        self.primer.reap_retained();
                         return;
                     }
                     let Some(ready_at) = state.pending.as_ref().map(|p| p.ready_at) else {
@@ -372,6 +449,12 @@ impl ApfsCache {
         if self.primer.is_closing() {
             return Err(PrimeError::Transient("daemon closing".to_owned()));
         }
+        self.primer.reap_retained();
+        if self.primer.has_retained(cache_key) {
+            return Err(PrimeError::Transient(
+                "previous prime mount is still busy".to_owned(),
+            ));
+        }
         let tpl_path = self.ensure_template().map_err(PrimeError::Transient)?;
         let img_path = self
             .prime_image_path(cache_key)
@@ -390,14 +473,30 @@ impl ApfsCache {
             }
         };
         if let Err(detail) = self.mount_volume(&vol_dev, &mnt_dir, true) {
-            let _ = self.eject_device(&dev_node, false);
-            let _ = fs::remove_dir(&mnt_dir);
-            let _ = fs::remove_file(&img_path);
+            if self.eject_device(&dev_node, false).is_ok() {
+                let _ = fs::remove_dir(&mnt_dir);
+                let _ = fs::remove_file(&img_path);
+            } else {
+                self.primer.retain_mount(RetainedPrime {
+                    cache_key,
+                    mount_point: mnt_dir,
+                    dev_node,
+                    image_path: img_path,
+                    helper_wait: self.helper_wait,
+                });
+            }
             return Err(PrimeError::Transient(detail));
         }
         let mat_res = materialize_root(base, ports, &mnt_dir);
         let detach = self.detach_image(&mnt_dir, &dev_node, false);
         if !matches!(detach, DetachOutcome::Detached) {
+            self.primer.retain_mount(RetainedPrime {
+                cache_key,
+                mount_point: mnt_dir,
+                dev_node,
+                image_path: img_path,
+                helper_wait: self.helper_wait,
+            });
             return Err(PrimeError::Transient(format!(
                 "prime materialize detach: {detach:?}"
             )));

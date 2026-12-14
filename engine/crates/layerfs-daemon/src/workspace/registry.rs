@@ -151,10 +151,9 @@ impl Service {
         owner: &Owner,
         export: Arc<super::nfs::export::ExportServing>,
     ) -> Self {
-        Self {
-            export: Some(export),
-            ..Self::new(store, owner)
-        }
+        let mut service = Self::new(store, owner);
+        service.export = Some(export);
+        service
     }
     /// Whether Attach serves NFS rather than FUSE.
     pub fn serves_nfs(&self) -> bool {
@@ -162,10 +161,9 @@ impl Service {
     }
     /// Binds control and kernel serving to the same Store and overlay owner.
     pub fn with_kernel(store: Arc<Store>, owner: &Owner, kernel: Arc<KernelServing>) -> Self {
-        Self {
-            kernel: Some(kernel),
-            ..Self::new(store, owner)
-        }
+        let mut service = Self::new(store, owner);
+        service.kernel = Some(kernel);
+        service
     }
     /// Retains the selected binding for ordinary local projection/operations.
     /// Terminal admission prevents new transfers; stale tokens never redirect.
@@ -301,6 +299,19 @@ impl Service {
         // Their last producer handle returns its kept ordinals (#768).
         self.store.release_producer();
     }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(apfs) = self.export.as_ref().and_then(|e| e.config().apfs.as_ref()) {
+            apfs.wait_priming();
+            apfs.drain_ejects();
+        }
+    }
+}
+
+impl Service {
     #[cfg(target_os = "linux")]
     pub(crate) fn retain_panicked_kernel(
         &self,
