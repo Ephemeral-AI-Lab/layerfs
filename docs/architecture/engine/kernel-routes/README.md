@@ -103,26 +103,15 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment` pre-stages
     one unified 16 KiB device `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`,
     attached via `di2_attach(..., true)`) so `DiskImages2` claims
-    `DiskArbitration` ownership up front while keeping pre-staged attachments
-    `<= 2`. When `<machine>/apfs-cache/roots/` holds a `.raw` root
-    image, the same parallel step also clones and attaches the most recently
-    used one (newest `<root>.manifest` mtime, which every mount of it refreshes)
-    as `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume,
-    content-key hex), so the Sandbox's first mount of that cached root skips the
-    clone-and-attach. That step also mounts the volume once at
-    `apfs-pre/pre-root.mnt` and unmounts it (`first_mount`): the first
-    `mount(2)` of a freshly attached device costs about 30 ms more than a
-    remount, wherever its image came from. Only when both the unmount and the
-    volume stamp taken just after mount and just before unmount agree does the
-    meta stay; a volume that stayed mounted or changed is ejected and not
-    offered. The daemon then mounts the claimed device as it mounts any
-    freshly attached volume (a `MNT_UNION` window, then `MNT_UPDATE`). Initial
-    Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
-    for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
-    ejecting any pre-staged 16 KiB image smaller than `64 GiB`;
-    `take_prestaged_root` for that cached root only); any unclaimed slots are
-    ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
-    `layerfs-sandbox` `macos/mounts.rs::detach`.
+    `DiskArbitration` ownership up front; cached root images under
+    `<machine>/apfs-cache/roots/` are not guessed or pre-attached during
+    Sandbox creation so unused devices do not occupy `diskimagesiod` slots.
+    Initial Workspace mounts atomically claim the matching slot
+    (`take_prestaged_16k` for `Empty` and `take_prestaged_tiny16k` for
+    `Tiny16k`, both rejecting and ejecting any pre-staged 16 KiB image smaller
+    than `64 GiB`; `take_prestaged_root` remains supported if a `pre-root.meta`
+    slot is present); any unclaimed slots are ejected on `ApfsPool::drop`,
+    `SIGTERM` (`shutdown_idle`), and `layerfs-sandbox` `macos/mounts.rs::detach`.
   - **Content-keyed warm cache, parked clean volumes & `Arc<Manifest>` LRU
     (`pool.rs`, `image.rs`):** Cached root images, parked volumes, pre-staged
     roots, and `Arc<Manifest>` entries (16-entry LRU) are keyed by
@@ -155,9 +144,8 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     to `<= 1 MiB`, no subdirectories) check the warm parked volume and
     `apfs-cache` caches first, and on cold mount adopt `pre-16k.meta` or clone
     `template-16k.raw` into an independent `ws-<ns>.raw` (never pooled).
-  - **Cached warm roots** adopt the Sandbox's pre-staged `root.raw` when its
-    content key matches, else clone `<machine>/apfs-cache/roots/<key>.raw` in
-    O(1) via `clonefile(2)` (LRU 16 roots).
+  - **Cached warm roots** clone `<machine>/apfs-cache/roots/<key>.raw` in
+    O(1) via `clonefile(2)` (LRU 16 roots; or adopt `pre-root.meta` if present).
   - **Cold-NFS threshold and post-commit background priming (`prime.rs`,
     `route/dispatch.rs`, `service.rs`):** production startup enables it
     (`ApfsCache::enable_cold_nfs`; daemons built directly from

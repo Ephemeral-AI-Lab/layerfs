@@ -540,6 +540,93 @@ fn mac_legacy_16g_template_not_prestaged_for_empty_or_tiny16k() {
     drop(sb_reject_empty);
 }
 
+#[test]
+fn mac_sandbox_create_does_not_prestage_cached_root() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("layerfs-apfs-no-preroot-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let machine_dir = base.join("machine/macos-host");
+    let run_dir = machine_dir.join("run");
+    let mount_home = base.join("mounts");
+    let apfs_cache = machine_dir.join("apfs-cache");
+    let roots_dir = apfs_cache.join("roots");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&mount_home).unwrap();
+    fs::create_dir_all(&roots_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    write_blank_apfsx_template(&roots_dir.join(format!("{hex}.raw")), 4096, 64 * GIB).unwrap();
+    fs::write(roots_dir.join(format!("{hex}.manifest")), b"stub").unwrap();
+
+    let dummy_bin = base.join("dummy-daemon");
+    fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let provider = Runtime::Process(ProcessProvider::new(&run_dir).unwrap());
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let gid = nix::unistd::Gid::effective().as_raw();
+    let make_req = |name: &str| LaunchRequest {
+        name: name.into(),
+        daemon_executable: dummy_bin.clone(),
+        daemon_config: b"unused".to_vec(),
+        labels: vec![],
+        startup_timeout: Duration::from_secs(2),
+        options: ProviderLaunchOptions::Local {
+            command_identity: CommandIdentity { uid, gid },
+            environment: vec![],
+            mount_home: Some(mount_home.clone()),
+        },
+    };
+
+    // 1. With cached roots present and no template-16k.raw, sandbox create
+    //    must not blindly clone or attach apfs-pre/root.raw.
+    let mut sb_only_roots = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-only-roots")).unwrap()),
+        dir: base.clone(),
+    };
+    let only_roots_pre = run_dir.join("sb-only-roots/apfs-pre");
+    let only_roots_has_preroot =
+        only_roots_pre.join("pre-root.meta").exists() || only_roots_pre.join("root.raw").exists();
+    let mut sb = sb_only_roots.sandbox.take().unwrap();
+    sb.stop(1).unwrap();
+    sb.delete().unwrap();
+    assert!(
+        !only_roots_has_preroot,
+        "sandbox create must not pre-stage guessed cached root (pre-root.meta / root.raw)"
+    );
+
+    // 2. When 64 GiB template-16k.raw also exists, sandbox create still
+    //    pre-stages pre-16k.meta for Empty/Tiny16k, and still skips root.raw.
+    let tpl_16k = apfs_cache.join("template-16k.raw");
+    write_blank_apfsx_template(&tpl_16k, 16_384, 64 * GIB).unwrap();
+    let mut sb_with_tpl = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-with-tpl")).unwrap()),
+        dir: base.clone(),
+    };
+    let with_tpl_pre = run_dir.join("sb-with-tpl/apfs-pre");
+    let has_pre16k = with_tpl_pre.join("pre-16k.meta").is_file();
+    let with_tpl_has_preroot =
+        with_tpl_pre.join("pre-root.meta").exists() || with_tpl_pre.join("root.raw").exists();
+    let mut sb = sb_with_tpl.sandbox.take().unwrap();
+    sb.stop(1).unwrap();
+    sb.delete().unwrap();
+    assert!(
+        has_pre16k,
+        "expected pre-16k.meta to still be pre-staged when 64 GiB template-16k.raw exists"
+    );
+    assert!(
+        !with_tpl_has_preroot,
+        "sandbox create must not pre-stage guessed cached root alongside pre-16k.meta"
+    );
+    drop(sb_only_roots);
+    drop(sb_with_tpl);
+}
+
 /// The export serving a production daemon of `sb_dir` (folder `daemon/s0`,
 /// overlay template `overlay/template.sqlite`) starts with
 /// ([`assemble_export`]), under a control Service.

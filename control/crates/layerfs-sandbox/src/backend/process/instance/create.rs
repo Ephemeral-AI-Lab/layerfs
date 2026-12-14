@@ -257,126 +257,42 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
         return;
     };
     let tpl_16k = machine_dir.join("apfs-cache").join("template-16k.raw");
-    let tpl_16k = fs::metadata(&tpl_16k)
-        .is_ok_and(|m| m.is_file() && m.len() >= APFS_VIRTUAL_BYTES)
-        .then_some(tpl_16k);
-    let root = recent_cached_root(&machine_dir.join("apfs-cache").join("roots"));
-    if tpl_16k.is_none() && root.is_none() {
+    if !fs::metadata(&tpl_16k).is_ok_and(|m| m.is_file() && m.len() >= APFS_VIRTUAL_BYTES) {
         return;
     }
     let pre_dir = sandbox_dir.join("apfs-pre");
     if fs::DirBuilder::new().mode(0o755).create(&pre_dir).is_err() {
         return;
     }
-    std::thread::scope(|scope| {
-        let pre_ref = &pre_dir;
-        // Clones `src` to `raw_name`, attaches it and records `<whole>\t<vol>`
-        // (plus `\t<tag>`) in `<meta_stem>.meta` for the daemon to claim.
-        let stage = |src: &Path, raw_name: &'static str, meta_stem: &'static str, tag: &str| {
-            let src = src.to_path_buf();
-            let tag = tag.to_owned();
-            std::thread::Builder::new()
-                .name(format!("layerfs-apfs-{meta_stem}"))
-                .spawn_scoped(scope, move || {
-                    let raw = pre_ref.join(raw_name);
-                    if layerfs_os::process::clonefile(&src, &raw).is_err() {
-                        return;
-                    }
-                    let Some(s) = raw.to_str() else {
-                        let _ = fs::remove_file(&raw);
-                        return;
-                    };
-                    match layerfs_os::process::di2_attach(s, None, true) {
-                        Ok((whole, Some(vol))) => {
-                            let tmp = pre_ref.join(format!("{meta_stem}.tmp"));
-                            let dst = pre_ref.join(format!("{meta_stem}.meta"));
-                            let line = if tag.is_empty() {
-                                format!("{whole}\t{vol}\n")
-                            } else {
-                                // A volume that stayed mounted or changed must not
-                                // be claimed; the daemon then ejects it.
-                                if first_mount(&pre_ref.join(format!("{meta_stem}.mnt")), &vol) {
-                                    format!("{whole}\t{vol}\t{tag}\n")
-                                } else {
-                                    let _ = layerfs_os::process::eject_disk(&whole);
-                                    let _ = fs::remove_file(&raw);
-                                    return;
-                                }
-                            };
-                            if fs::write(&tmp, line).is_ok() && fs::rename(&tmp, &dst).is_ok() {
-                                return;
-                            }
-                            let _ = fs::remove_file(&tmp);
-                            let _ = layerfs_os::process::eject_disk(&whole);
-                            let _ = fs::remove_file(&raw);
-                        }
-                        Ok((whole, None)) => {
-                            let _ = layerfs_os::process::eject_disk(&whole);
-                            let _ = fs::remove_file(&raw);
-                        }
-                        Err(_) => {
-                            let _ = fs::remove_file(&raw);
-                        }
-                    }
-                })
-                .ok()
-        };
-        let mut handles = Vec::new();
-        // Stage one unified 16 KiB device (usable by either Empty pool or Tiny16k)
-        // plus at most one recent cached root so concurrent pre-staged images stay <= 2.
-        if let Some(tpl) = tpl_16k.as_deref() {
-            handles.push(stage(tpl, "pool-1.raw", "pre-16k", ""));
-        }
-        if let Some((raw, hex)) = root.as_ref() {
-            handles.push(stage(raw, "root.raw", "pre-root", hex));
-        }
-        for handle in handles.into_iter().flatten() {
-            let _ = handle.join();
-        }
-    });
-}
-
-/// Mounts the attached volume `vol` once at `point` (empty, so union-first as
-/// a Workspace mount) and unmounts it, so the daemon's claim skips the
-/// first-mount work APFS does on a freshly attached device (about 30 ms).
-/// `true`: the device may be claimed — mounted and unmounted with the same
-/// volume stamp on both sides, or not mounted at all; `false`: the volume
-/// stayed mounted or changed, so it must not be claimed.
-#[cfg(target_os = "macos")]
-fn first_mount(point: &Path, vol: &str) -> bool {
-    use layerfs_os::process::{mount_apfs_volume, unmount_path, volume_mod_stamp};
-    if fs::DirBuilder::new().mode(0o700).create(point).is_err() {
-        return true;
+    // Stage one unified 16 KiB device (usable by either Empty pool or Tiny16k);
+    // do not guess and pre-attach a cached root image before a mount names it.
+    let raw = pre_dir.join("pool-1.raw");
+    if layerfs_os::process::clonefile(&tpl_16k, &raw).is_err() {
+        return;
     }
-    if mount_apfs_volume(vol, point, true, false).is_err() {
-        let _ = fs::remove_dir(point);
-        return true;
+    let Some(s) = raw.to_str() else {
+        let _ = fs::remove_file(&raw);
+        return;
+    };
+    match layerfs_os::process::di2_attach(s, None, true) {
+        Ok((whole, Some(vol))) => {
+            let tmp = pre_dir.join("pre-16k.tmp");
+            let dst = pre_dir.join("pre-16k.meta");
+            if fs::write(&tmp, format!("{whole}\t{vol}\n")).is_ok()
+                && fs::rename(&tmp, &dst).is_ok()
+            {
+                return;
+            }
+            let _ = fs::remove_file(&tmp);
+            let _ = layerfs_os::process::eject_disk(&whole);
+            let _ = fs::remove_file(&raw);
+        }
+        Ok((whole, None)) => {
+            let _ = layerfs_os::process::eject_disk(&whole);
+            let _ = fs::remove_file(&raw);
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&raw);
+        }
     }
-    let first = volume_mod_stamp(point).ok();
-    let last = volume_mod_stamp(point).ok();
-    let unmounted = unmount_path(point, false).is_ok() || unmount_path(point, true).is_ok();
-    let _ = fs::remove_dir(point);
-    unmounted && first.is_some() && first == last
-}
-
-/// The machine's most recently used cached APFSX root image (`<hex>.raw`
-/// beside its `<hex>.manifest`, whose mtime each mount of it refreshes), if any.
-#[cfg(target_os = "macos")]
-fn recent_cached_root(roots: &Path) -> Option<(std::path::PathBuf, String)> {
-    fs::read_dir(roots)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let hex = path
-                .file_name()?
-                .to_str()?
-                .strip_suffix(".manifest")?
-                .to_owned();
-            let raw = roots.join(format!("{hex}.raw"));
-            let used = entry.metadata().ok()?.modified().ok()?;
-            raw.is_file().then_some((used, raw, hex))
-        })
-        .max_by_key(|(used, _, _)| *used)
-        .map(|(_, raw, hex)| (raw, hex))
 }
