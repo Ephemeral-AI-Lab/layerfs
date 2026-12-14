@@ -71,7 +71,7 @@ one before it.
 | SDK method over one control record, before sending | `TooLarge` | yes: not sent | [`daemon/call.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/call.rs) |
 | Open refused: capacity notice, closed before admission, reset | `Capacity`, `Unknown` or `Unavailable`, each `retryable: true`; nothing attempted | yes | `daemon/pool.rs` |
 | No free connection in 60 s | `Busy`, "nothing was attempted" | yes | `daemon/pool.rs` |
-| A thread the OS refused to start: a fence, the 2 s bound of a capacity read, or an exec's report | `Unavailable`, in words; nothing was sent, or the command did not run | yes: not attempted | [`channel/fence.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/fence.rs), [`status/capacity.rs`](../../../../control/crates/layerfs-sandbox/src/status/capacity.rs), [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
+| A thread the OS refused to start: a fence, the 2 s bound of a capacity read, or an exec's report | `Unavailable`, in words; nothing was sent, or the command did not run | yes: not attempted | [`channel/fence.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/fence.rs), [`status/capacity.rs`](../../../../control/crates/layerfs-sandbox/src/status/capacity.rs), [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) |
 | Daemon not `ControlReady`, or another instance | `StaleSandbox` | yes | `daemon/pool.rs` |
 | Commit conflict | `Conflict` with `head`, `base`, `markers` (refused for markers an earlier merge left; no merge ran), `merged` (a merge ran and is installed in the Workspace, which follows `head`), `markersWritten` (files that merge marked), `conflicts`, `written`; the message names the Workspace's state and both ways on (fix and commit, or unmount `--discard` and remount) | yes: nothing committed | `commit` in [`machine/values.rs`](../../../../control/crates/layerfs-workspace/src/machine/values.rs) |
 | Unmount with uncommitted changes | `Dirty` with `changed`, `pendingMerge` | yes | `unmounted` in `daemon/values.rs` |
@@ -90,11 +90,14 @@ No step is retried, rebound or re-attached on the caller's behalf.
         v
  Sandbox::run_in(request, ExecSlot{workspace, exec, spawned}, sinks)
    spawned(stop) --> Running::spawned: stop handle written to the record
-   stdout/stderr --> Spool (1 MiB inline each, then a file)
+   stdout/stderr --> Tee --> Spool (1 MiB inline each, then a file)
+                         \-> a live exec: each piece offered to its relay's
+                             queue as a { stream, bytes } event, never waiting
         |
         v
  Running::finish: record removed (or kept with detached: true while descendants
-                  run); cancelled if marked and code > 128; events sent
+                  run); cancelled if marked and code > 128; a live exec's rest
+                  sent from the spools; events sent
 ```
 
 | Item | Rule | Source |
@@ -104,7 +107,7 @@ No step is retried, rebound or re-attached on the caller's behalf.
 | Environment | A `namespaces` command starts from its image's configured `Env` (recorded at the Sandbox's create), over the container search path, then LayerFS's `HOME`, then the caller's `env` ([Backends: Command environment](backends.md#backendnamespaces-linux-namespaces-and-the-helper)). For `Process` (`process`), caller variables are cleared except `PATH`; on macOS `RUSTUP_HOME`, `CARGO_HOME` and `GIT_CONFIG_GLOBAL` are passed from the caller's environment or `HOME` (`~/.rustup`, `~/.cargo`, `~/.gitconfig` or XDG `git/config`) when present and not overridden by `request.environment`. Those are the caller's own writable directories, not copies, so `cargo install`, `rustup update` or git writes change the host toolchain. | [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/exec.rs) |
 | Duplicate id | A live record of the id is `Exists`, found by path, with no scan. | `Running::start` |
 | Stop handle | `{ cgroup: { path } }` (namespaces: `<sandbox cgroup>/ws-<workspace>/exec-<exec>`) or `{ group: { pgid, pid, pid_start, pid_boot } }` (process; a descendant that calls `setsid` leaves the process group and escapes cancel); written only once the command runs in it. | `stop_value` in `exec/record.rs`, [Backends](backends.md#runtimecancelrs-stop-handles) |
-| Output | Each stream kept in memory up to 1 MiB (`INLINE`), then spilled to an unlinked file; read back in pages of at most 1 MiB until released. The backend reads the pipe only as fast as the spool takes it (8 KiB windows). After the root process exits, stdout and stderr are drained for at most 200 ms (`POST_EXIT_DRAIN`); if a descendant still holds either open when that limit ends, the pipes are closed (so unredirected writes after that receive `SIGPIPE`/`EPIPE`), later output is not returned, and the answer sets `output_held: true`. Stdin stops feeding as soon as the root exits and never blocks the answer. `truncated` is always false. | [`streams.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/streams.rs), [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`exec/run.rs`](../../../../control/crates/layerfs-workspace/src/exec/run.rs) |
+| Output | Each stream kept in memory up to 1 MiB (`INLINE`), then spilled to an unlinked file; read back in pages of at most 1 MiB until released. The backend reads the pipe only as fast as the spool takes it (8 KiB windows). A live exec (`live` in `Call::Exec`, #1193) wraps each spool in a tee that also offers every piece to its relay's bounded queue (64 events) with `try_send`, never waiting: a full queue puts that stream behind, and once the streams closed the rest of each stream goes from the spool, in order and once, before the answer ([`live.rs`](../../../../control/crates/layerfs-sandbox/src/exec/live.rs)). After the root process exits, stdout and stderr are drained for at most 200 ms (`POST_EXIT_DRAIN`); if a descendant still holds either open when that limit ends, the pipes are closed (so unredirected writes after that receive `SIGPIPE`/`EPIPE`), later output is not returned, and the answer sets `output_held: true`. Stdin stops feeding as soon as the root exits and never blocks the answer. `truncated` is always false. | [`streams.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/streams.rs), [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`exec/run.rs`](../../../../control/crates/layerfs-workspace/src/exec/run.rs) |
 | Exit | The root process's: its code, or 128 + the signal. Descendants are not signalled when the exec answers; they keep running in the Sandbox until they exit or are ended by `workspace.cancel`, `workspace.unmount --force`, or `sandbox.remove` (redirecting stdout/stderr to a file when they keep writing after the pipes close). Descriptors and filesystem drain remain separate facts. | [Backends](backends.md#exit-codes) |
 
 | Cancel case | What happens | Source |
@@ -136,11 +139,14 @@ replays. A cancel at spawn may end the command under SIGTERM (143) or SIGKILL
    Store lease held                 frame Sent{call, message, sandbox,
    host_args -> Host                  store/project records, choice,
    local(Host, Call)                  postgresql} --"sandbox.host"-->
-     |                                in_worker: thin Store record and
+   (a live exec: reporting)           in_worker: thin Store record and
      |                                project record under its root,
      |                                then the same local(Host, Call)
+     |                                (an exec with a caller-kept record
+     |                                or a live one: reporting)
      v                                 v
- drain: spooled exec output sent as {stream, bytes} events, spool released
+ drain: spooled exec output sent as {stream, bytes} events (none for a
+        live exec, which sent its own), spool released
 ```
 
 | Item | Rule | Source |
@@ -150,8 +156,9 @@ replays. A cancel at spawn may end the command under SIGTERM (143) or SIGKILL
 | Frame | Built from the typed `Call` in one field order and read back to the same request; a frame that names no operation, or a non-text message, is refused before any effect. `workspace.mount` carries `writeback: true` and `allow_other: true` only when asked, so a default mount's frame is unchanged and a frame without them mounts without the writeback cache or `allow_other`. | [`machine/frame.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/frame.rs) |
 | Reach | A worker not reached is `Unreached`, nothing sent; nothing starts the machine. `on_machine` turns it into the refusal, which names `layerfs machine start`. | `reach`, `on_machine` in [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
 | PostgreSQL create | A reach check on the side that launches: one session reads the schema's binding (same Store) and finds the project; else `Unavailable` naming the host (never the URL) or `NoSuchProject`. | `reach_check` |
-| Exec with a caller-kept record | The worker runs it on its own thread and relays `{ exec_started: { stop } }` as an event as soon as the command runs, so the caller records the handle or, if a cancel came first, ends it in the worker with zero grace. A thread the OS refuses to start refuses the exec `Unavailable`, and the command does not run. | `reporting` in `route.rs`, [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
-| Spooled output | Over 1 MiB, each stream goes to the caller as `{ stream, bytes }` events in order, then the spool is released; the reply keeps the stream null with its size and `streamed: true`. | `drain` |
+| Exec with a caller-kept record | The worker runs it on its own thread and relays `{ exec_started: { stop } }` as an event as soon as the command runs, so the caller records the handle or, if a cancel came first, ends it in the worker with zero grace. A thread the OS refuses to start refuses the exec `Unavailable`, and the command does not run. | `reporting` in [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs), [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
+| Live exec | An exec whose call carries `live` (the frame's `live: true`, sent only when set) runs the same way on either route, the local one included: its output goes to the caller as `{ stream, bytes }` events while it runs, relayed from a channel of 64 events (`Host::started`, a `SyncSender`; `exec_started` and the end use a blocking send, output `try_send`), waiting pieces of one stream joined into one event of at most 1 MiB. Its result carries the internal `live: true`, which no answer shows, so neither `drain` nor `exec/call.rs` sends its output again. An exec without `live` runs as before: no queue for its output, no thread unless its record is caller-kept, no output event before it ends. | `reporting`, `relayed` in [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs), [`live.rs`](../../../../control/crates/layerfs-sandbox/src/exec/live.rs) |
+| Spooled output | Over 1 MiB, each stream of an exec that is not live goes to the caller as `{ stream, bytes }` events in order, then the spool is released; the reply keeps the stream null with its size and `streamed: true`. | `drain` in [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) |
 | Remove | After the host op `sandbox.close` succeeds (a `sandbox.remove`), a sqlite Store held open on this side is checkpointed and released before the answer. | `closed` |
 
 ## `direct.rs`: the direct route

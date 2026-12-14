@@ -66,7 +66,8 @@ fn env(value: Option<&SdkValue>) -> Result<Vec<String>, SdkRefusal> {
     }
 }
 
-/// Runs `workspace.exec`: its side's answer.
+/// Runs `workspace.exec`: its side's answer. With `stream` (a front end's
+/// output functions set it too) its output comes as events while it runs.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let stdin = match args.get("stdin") {
         None | Some(SdkValue::Null) => None,
@@ -83,6 +84,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         tag: context.tag.clone(),
         caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        live: args.get_bool("stream"),
     };
     let (home, events) = context.parts();
     exec(home, events, &request)

@@ -49,6 +49,10 @@ pub struct ExecRequest {
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
+    /// Whether its output goes to the caller as events while it runs
+    /// (#1193: `stream`, or a front end's output functions); otherwise
+    /// only once it ended.
+    pub live: bool,
 }
 
 /// `workspace.cancel(workspace, { exec })`.
@@ -64,7 +68,9 @@ pub struct CancelRequest {
 }
 
 /// `workspace.exec`: a command in the Workspace, always through the
-/// Sandbox's runtime in its machine; its output comes as events too. The
+/// Sandbox's runtime in its machine; its output comes as events too, while
+/// it runs for a live request (each stream in order, the rest of a stream
+/// its caller fell behind on once it ended), else once it ended. The
 /// answer is `{ exit_code, stdout, stderr, stdout_file, stderr_file,
 /// cancelled, output_held, exec, stop, stdout_bytes, stderr_bytes, duration_ms }`: a
 /// stream past 1 MiB is its last 1 MiB, with the file that holds all of it.
@@ -113,6 +119,7 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         workspace: (at.workspace.as_ref()).and_then(|w| w.id().map(str::to_owned)),
         tag: request.tag.clone(),
         caller: request.caller.clone(),
+        live: request.live,
     };
     let asked = Asked {
         call,
@@ -158,8 +165,10 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
     };
     let out = out.map_err(|refusal| lost(refusal, &request.ws, &id))?;
     // the command's inline output as events too, for front ends that
-    // stream; a spilled stream was streamed whole by the side that ran it
-    for stream in ["stdout", "stderr"] {
+    // stream; a spilled stream was streamed whole by the side that ran it,
+    // and a live exec's side sent all of its output (#1193)
+    let sent = out.get_bool("live");
+    for stream in ["stdout", "stderr"].into_iter().filter(|_| !sent) {
         match out.get(stream) {
             Some(SdkValue::Text(text)) if !text.is_empty() => {
                 events.output(stream, text.as_bytes())

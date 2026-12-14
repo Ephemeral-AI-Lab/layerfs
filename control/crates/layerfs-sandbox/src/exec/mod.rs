@@ -5,6 +5,8 @@
 //! command: exec and cancel live here and in the Sandbox backend.
 pub mod id;
 #[doc(hidden)]
+pub mod live;
+#[doc(hidden)]
 pub mod output;
 pub(crate) mod pending;
 pub mod remote;
