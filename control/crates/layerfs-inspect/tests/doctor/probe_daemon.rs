@@ -571,3 +571,77 @@ fn a_forwarded_daemon_whose_keys_are_not_its_forwards_is_daemon_answer() {
         SdkValue::text("endpoint_not_forwards")
     );
 }
+
+#[test]
+fn confirmed_dead_local_daemon_emits_reclaim_remedy_but_live_or_worker_emits_none() {
+    use layerfs_home::disk::{paths, write_record};
+    use layerfs_inspect::doctor::probe::remote;
+    use layerfs_os::process::LocalProcess;
+    use layerfs_sandbox::record::{DaemonRecord, Local};
+    use std::time::Instant;
+
+    let home = home();
+    fake::recorded(&home, &fake::id(1), "agent");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    fake::keys(&home, &address, vec![51; 32]);
+
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let dead = LocalProcess::observe(child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let daemon_dir = paths::sandbox_dir(&home, "sb").join("daemon").join("s");
+    let write_daemon = |proc: LocalProcess| {
+        let rec = DaemonRecord::local(Local {
+            platform: "mac".to_owned(),
+            name: "layerfs-0123456789abcdef-sb".to_owned(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+            directory: daemon_dir.display().to_string(),
+            port: Some(9),
+            process: Some((proc.pid, proc.start, format!("{:032x}", proc.boot.unwrap()))),
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+        .of_store("s", 4);
+        write_record(&daemon_dir.join("record.json"), &rec.to_record()).unwrap();
+    };
+
+    // Confirmed dead locally: emits proven remedy.
+    write_daemon(dead);
+    let verdict = daemon_probe(&home);
+    assert_eq!(verdict.status, Status::Error, "{verdict:?}");
+    assert_eq!(verdict.check, Some(daemon::ANSWER));
+    assert_eq!(
+        evidence(&verdict, "cause"),
+        SdkValue::text("daemon_stopped")
+    );
+    let remedy = verdict.remedy.expect("proven dead-daemon remedy");
+    assert_eq!(remedy.id, daemon::RECLAIM_WORKSPACES);
+    assert_eq!(remedy.steps.len(), 1);
+    assert_eq!(remedy.steps[0].args.get_text("workspace"), Some("sb:agent"));
+
+    // Worker subtree path must never carry a remedy over the wire.
+    let nodes = remote::subtree(&home, "sb", Instant::now() + remote::WINDOW);
+    assert!(nodes[1].1.remedy.is_none(), "{nodes:?}");
+    let encoded = remote::encode(&nodes);
+    remote::decode("sb", &encoded).unwrap();
+
+    // Live process on the record: never emits dead-daemon remedy.
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    write_daemon(me);
+    let verdict = daemon_probe(&home);
+    finding(&verdict, Status::Error, daemon::ANSWER);
+    assert_eq!(
+        evidence(&verdict, "cause"),
+        SdkValue::text("connection_refused")
+    );
+}

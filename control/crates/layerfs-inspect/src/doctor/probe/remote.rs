@@ -212,7 +212,7 @@ pub fn in_worker(root: &Path, args: SdkValue) -> Outcome {
         .filter(|id| id.parts().is_some_and(|(on, _)| on == name))
         .ok_or_else(|| refused("InvalidInput", "sandbox diagnostic node"))?;
     let run: super::ProbeFn = match id.kind {
-        Kind::Daemon => daemon::local,
+        Kind::Daemon => daemon::in_worker,
         Kind::Workspace => workspace::local,
         _ => return Err(refused("InvalidInput", "sandbox diagnostic node")),
     };
@@ -250,6 +250,7 @@ pub(crate) fn local_daemon(probe: &Probe<'_>) -> Option<Vec<(Node, Verdict)>> {
         None,
         &recorded,
         probe.deadline,
+        true,
     ))
 }
 
@@ -279,7 +280,7 @@ pub fn subtree(home: &Path, name: &str, deadline: Instant) -> Vec<(Node, Verdict
                 std::thread::Builder::new()
                     .name("layerfs-doctor-daemon".into())
                     .spawn_scoped(scope, move || {
-                        daemon_subtree(home, (name, store), gate, recorded, deadline)
+                        daemon_subtree(home, (name, store), gate, recorded, deadline, false)
                     })
                     .ok()
             })
@@ -312,6 +313,7 @@ fn daemon_subtree(
     gate: Option<Blocked>,
     recorded: &Result<Vec<workspace::Recorded>, String>,
     deadline: Instant,
+    emit_remedy: bool,
 ) -> Vec<(Node, Verdict)> {
     let mut node = Node::new(Id::new(Kind::Daemon, format!("{sandbox}/{store}")));
     node.fields = vec![
@@ -325,12 +327,15 @@ fn daemon_subtree(
     let start = Instant::now();
     let (verdict, session) = match start >= deadline {
         true => (Verdict::unchecked(Reason::Timeout, None), None),
-        false => daemon::check(&Probe {
-            home,
-            node: &node,
-            options: &Options::default(),
-            deadline: (start + budget(Kind::Daemon)).min(deadline),
-        }),
+        false => daemon::check_with(
+            &Probe {
+                home,
+                node: &node,
+                options: &Options::default(),
+                deadline: (start + budget(Kind::Daemon)).min(deadline),
+            },
+            emit_remedy,
+        ),
     };
     let gate = (verdict.blocks(Kind::Workspace)).then(|| Blocked {
         by: node.id.clone(),

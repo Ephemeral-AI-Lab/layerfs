@@ -140,6 +140,15 @@ refuses `Conflict` if the holder can no longer be proved dead. Its safety
 is `disruptive` because it ends the admission. `PROOFS` names the privileged
 test that runs the remedy and exercises loss of evidence between steps.
 
+The `daemon.answer.reclaim_workspaces` remedy applies to a local daemon on
+`ConnectionRefused` whose recorded process is confirmed dead
+(`dead_daemon::daemon_dead`) and whose Sandbox records one or more named
+Workspaces for that Store. It emits one `workspace.unmount` step per
+recorded Workspace with `discard: true` and `force: true` (`destructive`,
+stating that uncommitted changes were lost when the daemon stopped). It is
+not emitted inside worker `doctor.sandbox` responses or when process death
+is unconfirmed. `PROOFS` names `daemon_answer_reclaim_workspaces`.
+
 ## Invariants
 
 | Rule | Enforced by |

@@ -122,7 +122,7 @@ pub fn mount(
     };
     // a name in use is refused before the daemon is reached
     let recorded = layerfs_sandbox::record::discovery::workspaces(&directory)?;
-    free(sandbox, &recorded, name.as_ref())?;
+    free(sandbox, &directory, &recorded, name.as_ref())?;
     let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
@@ -130,7 +130,7 @@ pub fn mount(
     };
     let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     // checked again under the guard, where it holds
-    free(sandbox, &workspaces_now, name.as_ref())?;
+    free(sandbox, &directory, &workspaces_now, name.as_ref())?;
     let k = workspaces.unwrap_or(WORKSPACES);
     let (state, _) =
         layerfs_sandbox::route::place::place(host, k).map_err(|refusal| {
@@ -139,6 +139,8 @@ pub fn mount(
                 _ => refusal,
             }
         })?;
+    // placement may have reclaimed a dead daemon's Workspace records
+    let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
         .count();
@@ -267,22 +269,49 @@ pub fn still_bound(
 }
 
 /// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
-/// carries `name` (#536 C3).
+/// carries `name` (#536 C3). When that Workspace's daemon is confirmed dead,
+/// says its uncommitted changes were lost and points to forced unmount.
 fn free(
     sandbox: &str,
+    directory: &std::path::Path,
     records: &[(std::path::PathBuf, WorkspaceRecord)],
     name: Option<&WorkspaceName>,
 ) -> Result<(), SdkRefusal> {
     let Some(name) = name else {
         return Ok(());
     };
-    if (records.iter()).any(|(_, record)| record.name() == Some(name.as_str())) {
-        return Err(layerfs_home::reply::outcome::refused(
+    let Some((_, existing)) =
+        (records.iter()).find(|(_, record)| record.name() == Some(name.as_str()))
+    else {
+        return Ok(());
+    };
+    if let Some(store) = existing
+        .store()
+        .filter(|store| layerfs_sandbox::lifecycle::dead_daemon::daemon_dead(directory, store))
+    {
+        let handle = format!("{sandbox}:{name}");
+        let refusal = layerfs_home::reply::outcome::refused(
             "Exists",
-            format!("Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"),
+            format!(
+                "Sandbox {sandbox} still has a Workspace named {name} from a stopped daemon \
+                 (Store {store}), and any uncommitted changes in `{handle}` were lost: unmount \
+                 `{handle}` with `--discard --force` first, or pick another name"
+            ),
+        );
+        return Err(layerfs_home::reply::outcome::with_fix(
+            refusal,
+            format!(
+                "layerfs workspace unmount {} --discard --force",
+                shell_word(&handle)
+            ),
         ));
     }
-    Ok(())
+    Err(layerfs_home::reply::outcome::refused(
+        "Exists",
+        format!(
+            "Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"
+        ),
+    ))
 }
 
 /// The Workspace `path` names, by its name when it is not absolute (the
@@ -617,8 +646,41 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// record is removed and logged. Its folder (`workspace/<id>/`) goes with
 /// it.
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
-    let state = sandbox(host)?;
     let path = required(path, "path")?;
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    let state = match sandbox(host) {
+        Ok(state) => {
+            if state
+                .daemon
+                .as_ref()
+                .is_some_and(|daemon| daemon.endpoint().is_err_and(|f| f.container_stopped()))
+            {
+                layerfs_sandbox::lifecycle::registry::forget_daemon(
+                    &state.directory,
+                    &state.store,
+                )?;
+                return layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace(
+                    host, path, force,
+                );
+            }
+            state
+        }
+        Err(refusal) if refusal.detail.get_bool("containerGone") => {
+            return layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace(
+                host, path, force,
+            );
+        }
+        Err(refusal) => {
+            if layerfs_sandbox::record::discovery::workspace_at(&directory, path)?.is_none() {
+                if let Some(answer) =
+                    layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
+                {
+                    return Ok(answer);
+                }
+            }
+            return Err(refusal);
+        }
+    };
     // The daemon's ownership of this entry, from a refresh before the first
     // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
     // crashed attempt's record must not be answered from the record alone.
@@ -652,7 +714,14 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         Err(error) if error.code == "NotMounted" => {
             match layerfs_sandbox::record::discovery::workspace_token(&state, path)? {
                 Some(token) => token,
-                None => return Err(error),
+                None => {
+                    if let Some(answer) =
+                        layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
+                    {
+                        return Ok(answer);
+                    }
+                    return Err(error);
+                }
             }
         }
         Err(error) => return Err(error),

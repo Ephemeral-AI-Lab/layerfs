@@ -103,7 +103,19 @@ pub fn call(
             discard,
             force,
         } => {
-            let path = serve::by_name(&host, path.as_deref())?;
+            let path = match serve::by_name(&host, path.as_deref()) {
+                Ok(path) => path,
+                Err(error) if error.code == "NotMounted" => {
+                    if let Some(answer) = layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(
+                        &host,
+                        path.as_deref(),
+                    )? {
+                        return Ok(answer);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             let (discard, force) = (discard.unwrap_or(false), force.unwrap_or(false));
             serve::unmount(&host, path.as_deref(), discard, force)
         }

@@ -75,6 +75,25 @@ fn lease(path: &std::path::Path, exclusive: bool) -> Result<Option<Lease>, SdkRe
         Ok(None)
     }
 }
+/// Whether another unmount caller currently holds `<record_file>.unmount-lock`.
+pub(crate) fn is_leased(record_file: &std::path::Path) -> Result<bool, SdkRefusal> {
+    let path = record_file.with_extension("unmount-lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(failed(error)),
+    };
+    let free = layerfs_home::lock::flock::try_lock(&file, true).map_err(failed)?;
+    if free {
+        layerfs_home::lock::flock::unlock(&file);
+    }
+    Ok(!free)
+}
 /// Explicit unlock matters when a concurrent fork inherited the descriptor.
 pub struct Attempt {
     _lease: Lease,

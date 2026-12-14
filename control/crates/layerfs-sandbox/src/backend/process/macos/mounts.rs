@@ -81,11 +81,19 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
         )
     };
     let wanted = |table: &[PathBuf]| -> Vec<PathBuf> {
-        (points.iter())
+        let mut found: Vec<PathBuf> = (points.iter())
             .flat_map(|point| [Some(point.clone()), real(point)])
             .flatten()
             .filter(|point| table.contains(point))
-            .collect()
+            .collect();
+        found.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        found.dedup();
+        found
     };
     for point in wanted(&super::mount_points()?) {
         super::force_unmount(&point)?;
@@ -95,7 +103,10 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     }
     let home_real = home.canonicalize().ok();
     let in_home = |point: &&PathBuf| {
-        point.starts_with(home) || home_real.as_deref().is_some_and(|r| point.starts_with(r))
+        point.starts_with(home)
+            || home_real.as_deref().is_some_and(|r| {
+                point.starts_with(r) || real(point).is_some_and(|p| p.starts_with(r))
+            })
     };
     for point in points.iter().filter(in_home) {
         drop(std::fs::remove_dir(point));

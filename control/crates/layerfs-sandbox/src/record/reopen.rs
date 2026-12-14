@@ -464,6 +464,7 @@ impl Recorded {
 
 /// What a daemon's record (`daemon/<store>/record.json`) names: its
 /// process in its folder `daemon/<store>` of its environment's directory.
+#[derive(Clone)]
 pub struct RecordedDaemon {
     directory: PathBuf,
     id: ContainerId,
