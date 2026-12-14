@@ -44,6 +44,19 @@ pub mod apfs {
     pub use crate::workspace::apfs::synth_blank::write_blank_apfsx_template;
     pub use crate::workspace::apfs::synth_template::synthesize_to_raw;
 
+    /// Whether the lazy scan oracle of `token`'s mounted APFSX Workspace
+    /// still prunes; `None` without a Lazy HTTP mount.
+    pub fn lazy_oracle_enabled(
+        service: &crate::workspace::Service,
+        token: layerfs_protocol::daemon::WorkspaceToken,
+    ) -> Option<bool> {
+        service
+            .apfs_export(token)
+            .ok()
+            .flatten()?
+            .lazy_oracle_enabled()
+    }
+
     pub fn enable_cold_nfs(config: &mut crate::workspace::ExportServingConfig) {
         if let Some(apfs) = config.apfs.as_ref() {
             apfs.enable_cold_nfs();

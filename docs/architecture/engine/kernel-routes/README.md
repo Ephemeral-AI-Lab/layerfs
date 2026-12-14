@@ -230,7 +230,7 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     to pipelined batched POSIX extraction (`materialize.rs`).
 - **Parallel `openat(2)` / `getattrlistbulk(2)` diff, Lazy Block-Access Oracle
   & direct Commit (`oracle.rs`, `scan.rs`, `plan.rs`, `commit.rs`,
-  `commit_large.rs`, `inspect.rs`, `serving.rs`, `service.rs`):**
+  `commit_large.rs`, `inspect.rs`, `reconcile.rs`, `serving.rs`, `service.rs`):**
   Untouched volumes short-circuit `status`, `dirty`, and `commit` in `~15 µs`
   via `is_pristine_clean` (`volume_mod_stamp`). Modified lazy HTTP mounts pass
   a sound `LazyScanOracle` (`oracle.rs`) bound to `LazyHttpServer`'s lock-free
@@ -241,8 +241,19 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   subsequent commits as well), and any directory whose `FSROOT` leaf blocks
   covering itself and all reachable descendants/hardlinks were never served
   over HTTP is proven untouched and skipped with zero syscalls and zero HTTP
-  block faults (and on `HasRemovals` copied directly from `Manifest::entries` in RAM;
-  `apply_installed` permanently disables the oracle). Remaining directories are
+  block faults (and on `HasRemovals` copied directly from `Manifest::entries` in RAM).
+  A merged install (`apply_installed`, `reconcile.rs`) patches only the paths
+  `root_changes` reports between the shown and installed roots (directories
+  kept in place, files rewritten in place or hard-linked by serial, restricted
+  directories opened `| 0o700` and restored deepest-first), so every other
+  inode, open descriptor and the oracle survive. What each path holds on disk
+  is the `Manifest`'s inode there with its shown value, never `root_changes`'
+  left side, which names one representative path per changed inode. Only the
+  full-reset fallback, taken before any change when the `Manifest` does not
+  describe the shown root at a changed path, clears the tree and permanently
+  disables the oracle. A failed patch is reported and marks
+  the mount out of sync: later Commits are refused until it is mounted again.
+  Remaining directories are
   walked via parallel work-stealing `openat(2)` + `getattrlistbulk(2)`
   (`scan_diff_with_oracle` / `scan_live_with_oracle`, keeping `root_fd` open
   for top-level `openat`, running single-threaded for tiny trees `< 256` entries,

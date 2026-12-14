@@ -175,6 +175,7 @@ class ProductBoundaryTests(unittest.TestCase):
             Path("engine/crates/layerfs-daemon/src/workspace/mod.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/fault.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/apfs/reconcile.rs"),
             Path("engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs"),
         ):
             self.assertFalse(violations(path, daemon_switch), path)
@@ -182,6 +183,7 @@ class ProductBoundaryTests(unittest.TestCase):
         for path in (
             Path("engine/crates/layerfs-daemon/src/application/connection/workers.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/status/doctor.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/apfs/serving.rs"),
             Path("engine/crates/layerfs-store-service/src/families/store/mod.rs"),
             Path("control/crates/layerfs-store/src/admin/fault.rs"),
         ):

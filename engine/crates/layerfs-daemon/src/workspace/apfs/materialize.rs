@@ -43,14 +43,14 @@ struct DirFinish {
     mtime_nsec: u32,
 }
 
-struct FileTask {
-    rel: Vec<u8>,
-    path: PathBuf,
-    serial: u64,
-    content_root: ObjectId,
-    mode: u32,
-    mtime_sec: i64,
-    mtime_nsec: u32,
+pub(super) struct FileTask {
+    pub(super) rel: Vec<u8>,
+    pub(super) path: PathBuf,
+    pub(super) serial: u64,
+    pub(super) content_root: ObjectId,
+    pub(super) mode: u32,
+    pub(super) mtime_sec: i64,
+    pub(super) mtime_nsec: u32,
 }
 
 struct HardlinkTask {
@@ -276,7 +276,7 @@ pub(crate) fn materialize_root(
     })
 }
 
-fn portable_of(
+pub(super) fn portable_of(
     objects: &dyn AuthenticatedObjects,
     value: InodeValue,
     work: &mut AttributeReadWork,
@@ -288,7 +288,7 @@ fn portable_of(
     }
 }
 
-fn materialize_files(
+pub(super) fn materialize_files(
     objects: &dyn AuthenticatedObjects,
     files: Vec<FileTask>,
     entries: &mut BTreeMap<Vec<u8>, ManifestEntry>,
@@ -871,7 +871,7 @@ pub(crate) fn reset_to_installed(
     materialize_root(base, objects, work_dir)
 }
 
-fn clear_dir_contents(dir: &Path) -> Result<(), String> {
+pub(super) fn clear_dir_contents(dir: &Path) -> Result<(), String> {
     let _ = fs::set_permissions(dir, Permissions::from_mode(0o755));
     let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
     for entry in rd {

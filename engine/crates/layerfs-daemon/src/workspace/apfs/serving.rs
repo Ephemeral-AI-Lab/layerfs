@@ -14,6 +14,7 @@ use super::{
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
     pool::{ParkedVolume, PooledLease},
     prime::is_sqlite_or_wal_name,
+    reconcile::reconcile_installed,
     wal_roots::ActiveWalPin,
 };
 use crate::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
@@ -39,6 +40,7 @@ struct ApfsState {
     base_has_wal: Option<bool>,
     clean_commit_root: Option<ObjectId>,
     pristine_vol_stamp: Option<VolModStamp>,
+    desynced: Option<String>,
 }
 
 fn is_wal_file_entry(rel: &[u8], kind: EntryKind) -> bool {
@@ -129,6 +131,7 @@ impl ApfsExport {
                 base_has_wal: None,
                 clean_commit_root: promote_on_clean,
                 pristine_vol_stamp,
+                desynced: None,
             }),
             syncs: AtomicU64::new(0),
         }
@@ -179,6 +182,12 @@ impl ApfsExport {
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        if let Some(reason) = &state.desynced {
+            return Err(format!(
+                "the mounted tree is out of sync with its base after a merged install failed \
+                 ({reason}); unmount and mount the Workspace again"
+            ));
+        }
         if self.is_pristine_clean(&state) {
             return Ok(DirectPlan::Unchanged);
         }
@@ -354,6 +363,29 @@ impl ApfsExport {
                             self.cache.mark_wal_root(key);
                         }
                     }
+                } else if let (Some((shown, _)), Ok(mut state)) = (res.replaced, self.state.lock())
+                {
+                    // The live tree is the constructed root; `apply_installed`
+                    // patches it from there to the installed one, and only its
+                    // full reset disables the lazy oracle.
+                    if let Some(delta) = manifest_delta {
+                        state.pending_deltas.push(delta);
+                    } else if let Some((full, _)) = next_full {
+                        state.pending_deltas.clear();
+                        state.manifest = Arc::new(full);
+                    }
+                    let _ = state.ensure_manifest();
+                    if !temp_dirs.is_empty() || !toggled_files.is_empty() {
+                        refresh_toggled_entries(
+                            &self.mount_point,
+                            &temp_dirs,
+                            &toggled_files,
+                            Arc::make_mut(&mut state.manifest),
+                        );
+                    }
+                    state.base_root = shown;
+                    state.clean_commit_root = None;
+                    state.pristine_vol_stamp = None;
                 }
                 Ok(res)
             }
@@ -404,6 +436,11 @@ impl ApfsExport {
         )
     }
 
+    /// Whether the lazy scan oracle still prunes; `None` without one.
+    pub(crate) fn lazy_oracle_enabled(&self) -> Option<bool> {
+        Some(self.lazy_oracle.as_ref()?.enabled())
+    }
+
     pub(crate) fn has_markers(&self, rel_slash_path: &str) -> bool {
         has_conflict_markers(&self.mount_point, rel_slash_path)
     }
@@ -413,6 +450,7 @@ impl ApfsExport {
     pub(crate) fn apply_installed(
         &self,
         workspace: &BoundWorkspace,
+        shown: ObjectId,
         installed: ObjectId,
     ) -> Result<(), String> {
         let op = workspace
@@ -426,13 +464,35 @@ impl ApfsExport {
             .state
             .lock()
             .map_err(|_| "apfs state lock poisoned".to_owned())?;
-        let manifest = Arc::new(reset_to_installed(&base, op.ports(), &self.mount_point)?);
-        let has_wal = manifest_has_wal(&manifest);
-        if let Some(ref oracle) = self.lazy_oracle {
-            oracle.disable();
+        let mut patched = false;
+        if state.base_root == shown && state.desynced.is_none() {
+            let _ = state.ensure_manifest();
+            match reconcile_installed(
+                op.ports(),
+                shown,
+                installed,
+                &self.mount_point,
+                Arc::make_mut(&mut state.manifest),
+            ) {
+                Ok(done) => patched = done,
+                Err(detail) => {
+                    state.desynced = Some(detail.clone());
+                    state.clean_commit_root = None;
+                    state.pristine_vol_stamp = None;
+                    return Err(format!("apfs merged install: {detail}"));
+                }
+            }
         }
-        state.pending_deltas.clear();
-        state.manifest = manifest;
+        if !patched {
+            let manifest = reset_to_installed(&base, op.ports(), &self.mount_point)?;
+            if let Some(ref oracle) = self.lazy_oracle {
+                oracle.disable();
+            }
+            state.pending_deltas.clear();
+            state.manifest = Arc::new(manifest);
+            state.desynced = None;
+        }
+        let has_wal = manifest_has_wal(&state.manifest);
         state.base_root = installed;
         state.base_has_wal = Some(has_wal);
         state.clean_commit_root = None;
