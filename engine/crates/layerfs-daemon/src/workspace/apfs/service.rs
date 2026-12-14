@@ -213,7 +213,7 @@ impl Service {
                                 .map(|out| (tpl_path, out))
                             })
                             .and_then(|pair| match pair {
-                                (_, SynthOutcome::Fallback) => {
+                                (_, SynthOutcome::NeedsLargerTemplate) => {
                                     cache.load_64g_template().and_then(|(p64, t64)| {
                                         synthesize_root(
                                             &t64,
@@ -268,7 +268,11 @@ impl Service {
                                     AttachJob::LazyUrl(url)
                                 }
                             }
-                            Ok((_, SynthOutcome::Fallback)) | Err(_) => {
+                            Ok((
+                                _,
+                                SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_),
+                            ))
+                            | Err(_) => {
                                 let tpl_raw = cache.ensure_template().map_err(|detail| {
                                     Stop::Unattached(kernel_failure(
                                         ControlCode::Failed,

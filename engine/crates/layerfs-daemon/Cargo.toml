@@ -25,6 +25,9 @@ blake3 = { version = "=1.8.5", default-features = false }
 nix = { version = "=0.31.3", features = ["fs", "user", "process", "resource"] }
 layerfs-os = { path = "../layerfs-os" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "=0.1.25"
+
 [dev-dependencies]
 layerfs-project = { path = "../layerfs-project" }
 

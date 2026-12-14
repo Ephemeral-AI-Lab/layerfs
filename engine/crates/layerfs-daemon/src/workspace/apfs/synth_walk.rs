@@ -1,6 +1,6 @@
 //! Parallel BFS `BaseView` directory walker and parallel `file_lengths`
 //! resolver backing `synth.rs`.
-use super::synth_btree::{apfs_utf8_name_hash, is_nfd_invariant_utf8};
+use super::synth_btree::{apfs_utf8_name_hash, is_apfs_utf8_name};
 use crate::store::{AuxStoreReader, StorePorts};
 use layerfs_content::{
     filesystem::{
@@ -30,6 +30,32 @@ pub(super) struct DiscoveredEntry {
     pub(super) serial: u64,
     pub(super) value: InodeValue,
     pub(super) meta: PortableMetadata,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SynthUnsupported {
+    /// Outside the B-tree synthesizer subset, but representable via `materialize_root`.
+    Materializable,
+    /// Incompatible with Case-Sensitive Normalization-Insensitive APFSX itself.
+    ApfsIncompatible,
+}
+
+impl SynthUnsupported {
+    pub(crate) fn can_materialize(self) -> bool {
+        matches!(self, Self::Materializable)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Materializable => "outside synthetic subset",
+            Self::ApfsIncompatible => "incompatible with APFSX",
+        }
+    }
+}
+
+pub(super) enum WaveOutcome {
+    Entries(Vec<Vec<DiscoveredEntry>>),
+    Unsupported(SynthUnsupported),
 }
 
 pub(super) fn resolve_file_lengths(
@@ -102,7 +128,7 @@ pub(super) fn expand_frontier_wave(
     table: InodeTable,
     aux_pool: &[AuxStoreReader],
     objects: &dyn AuthenticatedObjects,
-) -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+) -> Result<WaveOutcome, String> {
     if aux_pool.len() < 2 || wave.len() < PARALLEL_DIR_MIN {
         let reader: &dyn AuthenticatedObjects = match aux_pool.first() {
             Some(aux) => aux,
@@ -112,48 +138,50 @@ pub(super) fn expand_frontier_wave(
     }
     let workers = aux_pool.len().min(wave.len() / 2).max(2);
     let chunk_sz = wave.len().div_ceil(workers);
-    std::thread::scope(
-        |scope| -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
-            let mut handles = Vec::with_capacity(workers);
-            for (idx, slice) in wave.chunks(chunk_sz).enumerate() {
-                let reader = &aux_pool[idx];
-                let h = std::thread::Builder::new()
-                    .name(format!("layerfs-synth-dir-{idx}"))
-                    .spawn_scoped(scope, move || expand_dir_slice(slice, table, reader))
-                    .map_err(|e| format!("spawn synth dir reader: {e}"))?;
-                handles.push(h);
-            }
-            let mut merged = Vec::with_capacity(wave.len());
-            let mut fallback = false;
-            let mut first_err: Option<String> = None;
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(Some(part))) => merged.extend(part),
-                    Ok(Ok(None)) => fallback = true,
-                    Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
-                    Ok(Err(_)) => {}
-                    Err(_) if first_err.is_none() => {
-                        first_err = Some("synth dir thread panicked".to_owned())
+    std::thread::scope(|scope| -> Result<WaveOutcome, String> {
+        let mut handles = Vec::with_capacity(workers);
+        for (idx, slice) in wave.chunks(chunk_sz).enumerate() {
+            let reader = &aux_pool[idx];
+            let h = std::thread::Builder::new()
+                .name(format!("layerfs-synth-dir-{idx}"))
+                .spawn_scoped(scope, move || expand_dir_slice(slice, table, reader))
+                .map_err(|e| format!("spawn synth dir reader: {e}"))?;
+            handles.push(h);
+        }
+        let mut merged = Vec::with_capacity(wave.len());
+        let mut unsupported: Option<SynthUnsupported> = None;
+        let mut first_err: Option<String> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(WaveOutcome::Entries(part))) => merged.extend(part),
+                Ok(Ok(WaveOutcome::Unsupported(reason))) => {
+                    if unsupported != Some(SynthUnsupported::ApfsIncompatible) {
+                        unsupported = Some(reason);
                     }
-                    Err(_) => {}
                 }
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Ok(Err(_)) => {}
+                Err(_) if first_err.is_none() => {
+                    first_err = Some("synth dir thread panicked".to_owned())
+                }
+                Err(_) => {}
             }
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-            if fallback {
-                return Ok(None);
-            }
-            Ok(Some(merged))
-        },
-    )
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        if let Some(reason) = unsupported {
+            return Ok(WaveOutcome::Unsupported(reason));
+        }
+        Ok(WaveOutcome::Entries(merged))
+    })
 }
 
 fn expand_dir_slice(
     slice: &[(usize, ObjectId, Vec<u8>)],
     table: InodeTable,
     reader: &dyn AuthenticatedObjects,
-) -> Result<Option<Vec<Vec<DiscoveredEntry>>>, String> {
+) -> Result<WaveOutcome, String> {
     let roots: Vec<DirectoryRoot> = slice.iter().map(|&(_, r, _)| DirectoryRoot(r)).collect();
     for chunk in roots.chunks(MAXIMUM_READ_DEMANDS) {
         let _ = root_shapes(reader, chunk).map_err(|e| format!("synth dir roots: {e}"))?;
@@ -178,8 +206,8 @@ fn expand_dir_slice(
             }
             for (name, serial) in page.entries {
                 let nb = name.as_str().as_bytes();
-                if is_nfd_invariant_utf8(nb).is_none() {
-                    return Ok(None);
+                if is_apfs_utf8_name(nb).is_none() {
+                    return Ok(WaveOutcome::Unsupported(SynthUnsupported::ApfsIncompatible));
                 }
                 raw.push((local_i, nb.to_vec(), serial));
                 counts[local_i] += 1;
@@ -201,7 +229,7 @@ fn expand_dir_slice(
             let value = value.ok_or_else(|| format!("missing inode {serial}"))?;
             let meta = portable_of(reader, value, &mut attr_work)?;
             if meta.mtime_seconds < 0 {
-                return Ok(None);
+                return Ok(WaveOutcome::Unsupported(SynthUnsupported::Materializable));
             }
             out[*local_i].push(DiscoveredEntry {
                 name: name.clone(),
@@ -211,7 +239,7 @@ fn expand_dir_slice(
             });
         }
     }
-    Ok(Some(out))
+    Ok(WaveOutcome::Entries(out))
 }
 
 pub(super) fn portable_of(

@@ -65,7 +65,7 @@ pub(crate) struct PrimedLazy {
 pub(crate) struct ApfsCache {
     pub(super) cache_root: PathBuf,
     work_root: PathBuf,
-    helper_wait: Duration,
+    pub(super) helper_wait: Duration,
     reaper: Arc<FileReaper>,
     ejector: Arc<DiskEjector>,
     template_16g_parsed: CachedTemplate,
@@ -133,6 +133,7 @@ impl ApfsCache {
     /// Waits for all queued asynchronous ejects to finish cleanly.
     pub(crate) fn drain_ejects(&self) {
         self.ejector.drain();
+        self.primer.reap_retained();
     }
 
     /// True when the macOS APFSX toolchain is present and not disabled via
@@ -153,6 +154,13 @@ impl ApfsCache {
         Ok(self
             .work_root
             .join(format!("prime-{}.raw", hex_id(root_id))))
+    }
+
+    pub(super) fn prime_mount_path(&self, root_id: ObjectId) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.work_root)?;
+        Ok(self
+            .work_root
+            .join(format!("prime-mnt-{}", hex_id(root_id))))
     }
 
     pub(crate) fn workspace_image_path(&self, namespace: i64, ext: &str) -> PathBuf {
