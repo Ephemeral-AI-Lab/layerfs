@@ -303,8 +303,7 @@ impl ApfsCache {
     }
 
     /// Claims the cached root image the Sandbox pre-staged (`root.raw`,
-    /// `pre-root.meta`: whole disk, volume, root hex) when it is `root_id`'s;
-    /// another root's stays for the daemon's end to eject.
+    /// `pre-root.meta`: whole disk, volume, root hex) when it is `root_id`'s.
     pub(crate) fn take_prestaged_root(
         &self,
         root_id: ObjectId,
@@ -314,6 +313,36 @@ impl ApfsCache {
         let text = fs::read_to_string(pre_dir.join("pre-root.meta")).ok()?;
         (text.split_whitespace().nth(2)? == hex_id(root_id))
             .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_ws_img, 0))?
+    }
+
+    pub(crate) fn has_prestaged_root(&self) -> bool {
+        self.pool
+            .pre_dir()
+            .is_some_and(|pre_dir| pre_dir.join("pre-root.meta").exists())
+    }
+
+    /// Ejects and removes any unclaimed pre-staged cached root image
+    /// (`pre-root.meta` / `root.raw`) so a non-matching mount does not hold
+    /// an unused `diskimagesiod` slot until Sandbox removal.
+    pub(crate) fn discard_prestaged_root(&self) {
+        let Some(pre_dir) = self.pool.pre_dir() else {
+            return;
+        };
+        let src_meta = pre_dir.join("pre-root.meta");
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let claimed = pre_dir.join(format!("discard-{}-{seq}.meta", std::process::id()));
+        if fs::rename(&src_meta, &claimed).is_err() {
+            return;
+        }
+        let whole = fs::read_to_string(&claimed)
+            .ok()
+            .and_then(|s| s.split_whitespace().next().map(str::to_owned));
+        let _ = fs::remove_file(&claimed);
+        if let Some(dev) = whole {
+            if self.eject_device(&dev, false).is_ok() {
+                let _ = fs::remove_file(pre_dir.join("root.raw"));
+            }
+        }
     }
 
     fn take_prestaged_ready(

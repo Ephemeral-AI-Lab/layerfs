@@ -15,7 +15,7 @@ use layerfs_daemon::{
     workspace::Service,
     Owner, OwnerConfig,
 };
-use layerfs_history::{CommitOutcome, WorkspaceId};
+use layerfs_history::{BranchId, CommitOutcome, ForkRequest, ForkSource, HistoryName, WorkspaceId};
 use layerfs_protocol::{
     daemon::{CommitControl, ReadyMount, Reply, Request, UnmountControl, WorkspaceToken},
     duplex,
@@ -541,13 +541,11 @@ fn mac_legacy_16g_template_not_prestaged_for_empty_or_tiny16k() {
 }
 
 #[test]
-fn mac_sandbox_create_does_not_prestage_cached_root() {
-    const GIB: u64 = 1024 * 1024 * 1024;
-
+fn mac_sandbox_prestaged_root_claimed_on_hit_and_ejected_on_miss() {
     let base = std::env::temp_dir()
         .canonicalize()
         .unwrap()
-        .join(format!("layerfs-apfs-no-preroot-{}", std::process::id()));
+        .join(format!("layerfs-apfs-preroot-miss-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let machine_dir = base.join("machine/macos-host");
     let run_dir = machine_dir.join("run");
@@ -556,12 +554,7 @@ fn mac_sandbox_create_does_not_prestage_cached_root() {
     let roots_dir = apfs_cache.join("roots");
     fs::create_dir_all(&run_dir).unwrap();
     fs::create_dir_all(&mount_home).unwrap();
-    fs::create_dir_all(&roots_dir).unwrap();
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    write_blank_apfsx_template(&roots_dir.join(format!("{hex}.raw")), 4096, 64 * GIB).unwrap();
-    fs::write(roots_dir.join(format!("{hex}.manifest")), b"stub").unwrap();
 
     let dummy_bin = base.join("dummy-daemon");
     fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
@@ -582,49 +575,324 @@ fn mac_sandbox_create_does_not_prestage_cached_root() {
             mount_home: Some(mount_home.clone()),
         },
     };
+    let hdiutil_contains = |needle: &std::path::Path| {
+        let out = Command::new("/usr/bin/hdiutil")
+            .arg("info")
+            .output()
+            .unwrap();
+        let needle_s = needle.to_string_lossy();
+        String::from_utf8_lossy(&out.stdout).contains(needle_s.as_ref())
+    };
+    let mount_branch = |service: &Service, id: u8, branch: BranchId| {
+        let Reply::Bound { token, binding } = service
+            .execute_control(&Request::Mount {
+                workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
+                branch,
+            })
+            .unwrap()
+            .reply
+        else {
+            panic!("expected Bound reply");
+        };
+        let Reply::Ready(ready) = service
+            .execute_control(&Request::Attach(token))
+            .unwrap()
+            .reply
+        else {
+            panic!("expected Ready reply");
+        };
+        (token, ready, binding)
+    };
+    let unmount_ws = |service: &Service, token: WorkspaceToken, discard: bool| {
+        let reply = service
+            .execute_control(&Request::Unmount(UnmountControl { token, discard }))
+            .unwrap()
+            .reply;
+        assert!(matches!(reply, Reply::Unmounted(_)));
+    };
 
-    // 1. With cached roots present and no template-16k.raw, sandbox create
-    //    must not blindly clone or attach apfs-pre/root.raw.
-    let mut sb_only_roots = SandboxCleanup {
-        sandbox: Some(provider.launch(make_req("sb-only-roots")).unwrap()),
+    // General repo fixture (has a subdirectory `sub/`).
+    let fixture = installed::Fixture::built("apfs-preroot-miss", |source| {
+        fs::create_dir(source.join("sub")).unwrap();
+        fs::write(source.join("sub/a.txt"), b"b1\n").unwrap();
+        2
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &base.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+
+    // Seed cached b1 and b2, plus uncached General b3.
+    let mut sb_seed = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-seed")).unwrap()),
         dir: base.clone(),
     };
-    let only_roots_pre = run_dir.join("sb-only-roots/apfs-pre");
-    let only_roots_has_preroot =
-        only_roots_pre.join("pre-root.meta").exists() || only_roots_pre.join("root.raw").exists();
-    let mut sb = sb_only_roots.sandbox.take().unwrap();
-    sb.stop(1).unwrap();
-    sb.delete().unwrap();
-    assert!(
-        !only_roots_has_preroot,
-        "sandbox create must not pre-stage guessed cached root (pre-root.meta / root.raw)"
-    );
+    let svc_seed = serve(&opened, &owner, &run_dir.join("sb-seed"));
+    let (tok_1, _ready_1, bind_1) = mount_branch(&svc_seed, 101, fixture.branch);
+    let b1_branch = fixture.branch;
+    let b2_branch = BranchId::from_authority([25; 16]);
+    let b3_branch = BranchId::from_authority([26; 16]);
+    for (branch, name) in [(b2_branch, "b2"), (b3_branch, "b3")] {
+        opened
+            .store
+            .history()
+            .fork(&ForkRequest {
+                stack: bind_1.branch.stack,
+                branch,
+                name: HistoryName::new(name).unwrap(),
+                source: ForkSource::Layer(bind_1.branch.base_layer),
+            })
+            .unwrap();
+    }
+    // Clean unmount of b1 promotes b1 into apfs-cache/roots/.
+    unmount_ws(&svc_seed, tok_1, false);
+    drop(svc_seed);
+    let b1_manifest = fs::read_dir(&roots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("manifest"))
+        .expect("b1 manifest promoted into apfs-cache/roots/");
 
-    // 2. When 64 GiB template-16k.raw also exists, sandbox create still
-    //    pre-stages pre-16k.meta for Empty/Tiny16k, and still skips root.raw.
-    let tpl_16k = apfs_cache.join("template-16k.raw");
-    write_blank_apfsx_template(&tpl_16k, 16_384, 64 * GIB).unwrap();
-    let mut sb_with_tpl = SandboxCleanup {
-        sandbox: Some(provider.launch(make_req("sb-with-tpl")).unwrap()),
+    let mut sb_seed2 = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-seed2")).unwrap()),
         dir: base.clone(),
     };
-    let with_tpl_pre = run_dir.join("sb-with-tpl/apfs-pre");
-    let has_pre16k = with_tpl_pre.join("pre-16k.meta").is_file();
-    let with_tpl_has_preroot =
-        with_tpl_pre.join("pre-root.meta").exists() || with_tpl_pre.join("root.raw").exists();
-    let mut sb = sb_with_tpl.sandbox.take().unwrap();
-    sb.stop(1).unwrap();
-    sb.delete().unwrap();
+    let svc_seed2 = serve(&opened, &owner, &run_dir.join("sb-seed2"));
+    let (tok_2, ready_2, _) = mount_branch(&svc_seed2, 102, b2_branch);
+    fs::write(PathBuf::from(&ready_2.directory).join("sub/b.txt"), b"b2\n").unwrap();
+    let c2 = svc_seed2
+        .execute_control(&Request::Commit(CommitControl {
+            token: tok_2,
+            force: false,
+            message: Some("b2-commit".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(
+        c2,
+        Reply::Committed(CommitOutcome::Committed { .. })
+    ));
+    unmount_ws(&svc_seed2, tok_2, true);
+    // Remount b2 cleanly so b2 is promoted to apfs-cache/roots/.
+    let (tok_2b, _ready_2b, _) = mount_branch(&svc_seed2, 103, b2_branch);
+    unmount_ws(&svc_seed2, tok_2b, false);
+
+    // Commit b3 without promoting it so b3 stays an uncached General root.
+    let (tok_3, ready_3, _) = mount_branch(&svc_seed2, 104, b3_branch);
+    fs::write(PathBuf::from(&ready_3.directory).join("sub/c.txt"), b"b3\n").unwrap();
+    let c3 = svc_seed2
+        .execute_control(&Request::Commit(CommitControl {
+            token: tok_3,
+            force: false,
+            message: Some("b3-commit".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(
+        c3,
+        Reply::Committed(CommitOutcome::Committed { .. })
+    ));
+    unmount_ws(&svc_seed2, tok_3, true);
+    drop(svc_seed2);
+
+    // Wait past the 150ms debounced primer window and keep only the two cached
+    // roots (b1 and b2) so b3 remains cold/uncached.
+    std::thread::sleep(Duration::from_millis(250));
+    let mut manifests: Vec<_> = fs::read_dir(&roots_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("manifest"))
+        .collect();
+    manifests.retain(|p| p != &b1_manifest);
+    assert!(!manifests.is_empty(), "expected b2 manifest promoted");
+    if manifests.len() > 1 {
+        // Keep the oldest non-b1 manifest (b2) and remove any b3 primed entry.
+        manifests.sort_by_key(|p| fs::metadata(p).unwrap().modified().unwrap());
+        for path in manifests.drain(1..) {
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(roots_dir.join(format!("{stem}.raw")));
+        }
+    }
+    let touch_b1 = || {
+        // Make b1 newer than b2 so recent_cached_root deterministically picks b1.
+        let future = std::time::SystemTime::now() + Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&b1_manifest)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    };
+
+    // 1. Hit: pre-staged root matches b1 -> mount claims pre-root.meta / root.raw.
+    touch_b1();
+    let mut sb_hit = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-hit")).unwrap()),
+        dir: base.clone(),
+    };
+    let hit_pre = run_dir.join("sb-hit/apfs-pre");
     assert!(
-        has_pre16k,
-        "expected pre-16k.meta to still be pre-staged when 64 GiB template-16k.raw exists"
+        hit_pre.join("pre-root.meta").is_file(),
+        "sandbox create must pre-stage pre-root.meta for cached root hit path"
+    );
+    let svc_hit = serve(&opened, &owner, &run_dir.join("sb-hit"));
+    let (tok_hit, _ready_hit, _) = mount_branch(&svc_hit, 105, b1_branch);
+    let hit_claimed = !hit_pre.join("pre-root.meta").exists() && !hit_pre.join("root.raw").exists();
+    unmount_ws(&svc_hit, tok_hit, true);
+    drop(svc_hit);
+    assert!(
+        hit_claimed,
+        "hit mount must claim pre-root.meta and root.raw"
+    );
+
+    // 2. Cached-root miss: pre-staged root is b1, mount asks for cached b2 ->
+    //    daemon must eject and remove pre-root.meta / root.raw during mount.
+    touch_b1();
+    let mut sb_cached_miss = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-cached-miss")).unwrap()),
+        dir: base.clone(),
+    };
+    let cm_pre = run_dir.join("sb-cached-miss/apfs-pre");
+    let cm_raw = cm_pre.join("root.raw");
+    assert!(cm_pre.join("pre-root.meta").is_file());
+    assert!(hdiutil_contains(&cm_raw));
+    let svc_cm = serve(&opened, &owner, &run_dir.join("sb-cached-miss"));
+    let (tok_cm, _ready_cm, _) = mount_branch(&svc_cm, 106, b2_branch);
+    let cm_meta_left = cm_pre.join("pre-root.meta").exists();
+    let cm_raw_left = cm_raw.exists();
+    let cm_still_attached = hdiutil_contains(&cm_raw);
+    unmount_ws(&svc_cm, tok_cm, true);
+    drop(svc_cm);
+    assert!(!cm_meta_left, "cached-root miss must remove pre-root.meta");
+    assert!(
+        !cm_raw_left,
+        "cached-root miss must remove apfs-pre/root.raw"
     );
     assert!(
-        !with_tpl_has_preroot,
-        "sandbox create must not pre-stage guessed cached root alongside pre-16k.meta"
+        !cm_still_attached,
+        "cached-root miss must eject apfs-pre/root.raw from hdiutil before mount returns"
     );
-    drop(sb_only_roots);
-    drop(sb_with_tpl);
+
+    // 3. Cold/General miss: pre-staged root is b1, mount asks for uncached b3 ->
+    //    daemon must eject and remove pre-root.meta / root.raw during mount.
+    touch_b1();
+    let mut sb_cold_miss = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-cold-miss")).unwrap()),
+        dir: base.clone(),
+    };
+    let cold_pre = run_dir.join("sb-cold-miss/apfs-pre");
+    let cold_raw = cold_pre.join("root.raw");
+    assert!(cold_pre.join("pre-root.meta").is_file());
+    assert!(hdiutil_contains(&cold_raw));
+    let svc_cold = serve(&opened, &owner, &run_dir.join("sb-cold-miss"));
+    let (tok_cold, _ready_cold, _) = mount_branch(&svc_cold, 107, b3_branch);
+    let cold_meta_left = cold_pre.join("pre-root.meta").exists();
+    let cold_raw_left = cold_raw.exists();
+    let cold_still_attached = hdiutil_contains(&cold_raw);
+    unmount_ws(&svc_cold, tok_cold, true);
+    drop(svc_cold);
+    assert!(
+        !cold_meta_left,
+        "cold/General miss must remove pre-root.meta"
+    );
+    assert!(
+        !cold_raw_left,
+        "cold/General miss must remove apfs-pre/root.raw"
+    );
+    assert!(
+        !cold_still_attached,
+        "cold/General miss must eject apfs-pre/root.raw from hdiutil before mount returns"
+    );
+
+    // 4. Cold-NFS miss (> 4096 inodes): pre-staged root is b1, mount routes to
+    //    ColdNfsPrime -> daemon must eject and remove pre-root.meta / root.raw.
+    let fixture_nfs = installed::Fixture::built("apfs-preroot-coldnfs", |source| {
+        for d in 0..42u32 {
+            let dir = source.join(format!("d{d:02}"));
+            fs::create_dir(&dir).unwrap();
+            for k in 0..100u32 {
+                fs::write(dir.join(format!("f{k:03}.txt")), b"x\n").unwrap();
+            }
+        }
+        42 * 101
+    });
+    let opened_nfs = open_store_observed(
+        fixture_nfs.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    touch_b1();
+    let mut sb_cold_nfs = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-cold-nfs")).unwrap()),
+        dir: base.clone(),
+    };
+    let nfs_pre = run_dir.join("sb-cold-nfs/apfs-pre");
+    let nfs_raw = nfs_pre.join("root.raw");
+    assert!(nfs_pre.join("pre-root.meta").is_file());
+    assert!(hdiutil_contains(&nfs_raw));
+    let svc_nfs = serve(&opened_nfs, &owner, &run_dir.join("sb-cold-nfs"));
+    let (tok_nfs, ready_nfs, _) = mount_branch(&svc_nfs, 108, fixture_nfs.branch);
+    let nfs_fstype = nix::sys::statfs::statfs(PathBuf::from(&ready_nfs.directory).as_path())
+        .map(|st| st.filesystem_type_name().to_owned())
+        .unwrap();
+    let nfs_meta_left = nfs_pre.join("pre-root.meta").exists();
+    let nfs_raw_left = nfs_raw.exists();
+    let nfs_still_attached = hdiutil_contains(&nfs_raw);
+    unmount_ws(&svc_nfs, tok_nfs, true);
+    drop(svc_nfs);
+    drop(opened_nfs);
+    fixture_nfs.cleanup();
+    assert_eq!(
+        nfs_fstype, "nfs",
+        "expected > 4096 inode root to mount over ColdNfs"
+    );
+    assert!(!nfs_meta_left, "ColdNfs miss must remove pre-root.meta");
+    assert!(!nfs_raw_left, "ColdNfs miss must remove apfs-pre/root.raw");
+    assert!(
+        !nfs_still_attached,
+        "ColdNfs miss must eject apfs-pre/root.raw from hdiutil before mount returns"
+    );
+
+    owner.stop().unwrap();
+    drop(opened);
+    fixture.cleanup();
+    for env in [
+        &mut sb_seed,
+        &mut sb_seed2,
+        &mut sb_hit,
+        &mut sb_cached_miss,
+        &mut sb_cold_miss,
+        &mut sb_cold_nfs,
+    ] {
+        let mut sb = env.sandbox.take().unwrap();
+        sb.stop(1).unwrap();
+        sb.delete().unwrap();
+    }
+    drop(sb_seed);
+    drop(sb_seed2);
+    drop(sb_hit);
+    drop(sb_cached_miss);
+    drop(sb_cold_miss);
 }
 
 /// The export serving a production daemon of `sb_dir` (folder `daemon/s0`,
