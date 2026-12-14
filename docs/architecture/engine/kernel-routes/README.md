@@ -98,11 +98,13 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     `/sbin/newfs_apfs` subprocesses, and zero `diskarbitrationd` ejects.
   - **Pre-staged Sandbox block devices (`layerfs-sandbox` `process/instance/create.rs`,
     `pool.rs`, `image.rs`):** When `<machine>/apfs-cache/template-16k.raw`
-    already exists and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment`
-    pre-stages one unified 16 KiB device `<sandbox>/apfs-pre/pool-1.raw`
-    (`pre-16k.meta`, attached via `di2_attach(..., true)`) so `DiskImages2`
-    claims `DiskArbitration` ownership up front while keeping pre-staged
-    attachments `<= 2`. When `<machine>/apfs-cache/roots/` holds a `.raw` root
+    already exists with virtual capacity `>= 64 GiB` (legacy `< 64 GiB`
+    templates are skipped so they cannot bypass the daemon's 64 GiB upgrade)
+    and `LAYERFS_MACOS_ROUTE != nfs`, `Local::create_environment` pre-stages
+    one unified 16 KiB device `<sandbox>/apfs-pre/pool-1.raw` (`pre-16k.meta`,
+    attached via `di2_attach(..., true)`) so `DiskImages2` claims
+    `DiskArbitration` ownership up front while keeping pre-staged attachments
+    `<= 2`. When `<machine>/apfs-cache/roots/` holds a `.raw` root
     image, the same parallel step also clones and attaches the most recently
     used one (newest `<root>.manifest` mtime, which every mount of it refreshes)
     as `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume,
@@ -116,7 +118,8 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     offered. The daemon then mounts the claimed device as it mounts any
     freshly attached volume (a `MNT_UNION` window, then `MNT_UPDATE`). Initial
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
-    for `Empty`, `take_prestaged_tiny16k` for `Tiny16k` sharing `pre-16k.meta`,
+    for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
+    ejecting any pre-staged 16 KiB image smaller than `64 GiB`;
     `take_prestaged_root` for that cached root only); any unclaimed slots are
     ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
     `layerfs-sandbox` `macos/mounts.rs::detach`.

@@ -11,7 +11,9 @@
 mod installed;
 
 use layerfs_daemon::{
-    application::internals::assemble_export, workspace::Service, Owner, OwnerConfig,
+    application::internals::{apfs::write_blank_apfsx_template, assemble_export},
+    workspace::Service,
+    Owner, OwnerConfig,
 };
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::{
@@ -232,6 +234,310 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
     }
     drop(first_env);
     drop(apfs_env);
+}
+
+#[test]
+fn mac_legacy_16g_template_not_prestaged_for_empty_or_tiny16k() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIN_64G_BYTES: u64 = 60 * GIB;
+
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("layerfs-apfs-prestage-16g-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let machine_dir = base.join("machine/macos-host");
+    let run_dir = machine_dir.join("run");
+    let mount_home = base.join("mounts");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&mount_home).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let apfs_cache = machine_dir.join("apfs-cache");
+    fs::create_dir_all(&apfs_cache).unwrap();
+    let tpl_16k = apfs_cache.join("template-16k.raw");
+
+    let dummy_bin = base.join("dummy-daemon");
+    fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let provider = Runtime::Process(ProcessProvider::new(&run_dir).unwrap());
+    let uid = nix::unistd::Uid::effective().as_raw();
+    let gid = nix::unistd::Gid::effective().as_raw();
+    let make_req = |name: &str| LaunchRequest {
+        name: name.into(),
+        daemon_executable: dummy_bin.clone(),
+        daemon_config: b"unused".to_vec(),
+        labels: vec![],
+        startup_timeout: Duration::from_secs(2),
+        options: ProviderLaunchOptions::Local {
+            command_identity: CommandIdentity { uid, gid },
+            environment: vec![],
+            mount_home: Some(mount_home.clone()),
+        },
+    };
+    let vol_total_bytes = |mnt: &std::path::Path| -> u64 {
+        let st = nix::sys::statvfs::statvfs(mnt).unwrap();
+        u64::from(st.blocks()).saturating_mul(st.fragment_size())
+    };
+    let seed_legacy_pre16k = |pre_dir: &std::path::Path| {
+        let legacy_src = base.join("legacy-16k-seed.raw");
+        if !legacy_src.is_file() {
+            write_blank_apfsx_template(&legacy_src, 16_384, 16 * GIB).unwrap();
+        }
+        fs::create_dir_all(pre_dir).unwrap();
+        let pool_raw = pre_dir.join("pool-1.raw");
+        let _ = fs::remove_file(&pool_raw);
+        layerfs_os::process::clonefile(&legacy_src, &pool_raw).unwrap();
+        let (whole, vol_opt) =
+            layerfs_os::process::di2_attach(pool_raw.to_str().unwrap(), None, true).unwrap();
+        let vol = vol_opt.expect("legacy pre-16k slice volume");
+        fs::write(pre_dir.join("pre-16k.meta"), format!("{whole}\t{vol}\n")).unwrap();
+    };
+
+    let fixture = installed::Fixture::built("apfs-prestage-16g", |_| 0);
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &base.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+
+    // 1. Seed a valid legacy 16 GiB `template-16k.raw`. Sandbox create must NOT
+    //    pre-stage it (`pre-16k.meta`), and the Empty mount must upgrade
+    //    `template-16k.raw` to 64 GiB and attach a 64 GiB volume.
+    write_blank_apfsx_template(&tpl_16k, 16_384, 16 * GIB).unwrap();
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 16 * GIB);
+    let mut sb_empty = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-legacy-empty")).unwrap()),
+        dir: base.clone(),
+    };
+    let empty_pre_dir = run_dir.join("sb-legacy-empty/apfs-pre");
+    let empty_prestaged = empty_pre_dir.join("pre-16k.meta").exists();
+    let svc_empty = serve(&opened, &owner, &run_dir.join("sb-legacy-empty"));
+    let (tok_e, ready_e) = mount_empty(&svc_empty, 91, &fixture);
+    let mnt_e = PathBuf::from(&ready_e.directory);
+    let empty_bytes = vol_total_bytes(&mnt_e);
+    fs::write(mnt_e.join("probe.txt"), b"ok\n").unwrap();
+    let c_reply = svc_empty
+        .execute_control(&Request::Commit(CommitControl {
+            token: tok_e,
+            force: false,
+            message: Some("seed-tiny16k".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(
+        c_reply,
+        Reply::Committed(CommitOutcome::Committed { .. })
+    ));
+    let u_reply = svc_empty
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok_e,
+            discard: true,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(u_reply, Reply::Unmounted(_)));
+    drop(svc_empty);
+    assert!(
+        !empty_prestaged,
+        "legacy 16 GiB template-16k.raw must not be pre-staged by Sandbox"
+    );
+    assert!(
+        empty_bytes >= MIN_64G_BYTES,
+        "Empty mount with legacy 16 GiB template must upgrade to 64 GiB, got {empty_bytes}"
+    );
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 64 * GIB);
+
+    // 2. Re-seed legacy 16 GiB `template-16k.raw` and clear `roots/` so the
+    //    next mount takes the cold Tiny16k path (`probe.txt` at branch head).
+    //    Sandbox must skip pre-staging, and Tiny16k must upgrade & mount 64 GiB.
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let _ = fs::remove_file(&tpl_16k);
+    write_blank_apfsx_template(&tpl_16k, 16_384, 16 * GIB).unwrap();
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 16 * GIB);
+    let mut sb_tiny = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-legacy-tiny")).unwrap()),
+        dir: base.clone(),
+    };
+    let tiny_pre_dir = run_dir.join("sb-legacy-tiny/apfs-pre");
+    let tiny_prestaged = tiny_pre_dir.join("pre-16k.meta").exists();
+    let svc_tiny = serve(&opened, &owner, &run_dir.join("sb-legacy-tiny"));
+    let (tok_t, ready_t) = mount_empty(&svc_tiny, 92, &fixture);
+    let mnt_t = PathBuf::from(&ready_t.directory);
+    let tiny_bytes = vol_total_bytes(&mnt_t);
+    let probe = fs::read(mnt_t.join("probe.txt")).unwrap();
+    let u_reply = svc_tiny
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok_t,
+            discard: true,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(u_reply, Reply::Unmounted(_)));
+    drop(svc_tiny);
+    assert_eq!(probe, b"ok\n");
+    assert!(
+        !tiny_prestaged,
+        "legacy 16 GiB template-16k.raw must not be pre-staged for Tiny16k"
+    );
+    assert!(
+        tiny_bytes >= MIN_64G_BYTES,
+        "Tiny16k mount with legacy 16 GiB template must upgrade to 64 GiB, got {tiny_bytes}"
+    );
+    assert_eq!(fs::metadata(&tpl_16k).unwrap().len(), 64 * GIB);
+
+    // 3. Once upgraded to 64 GiB, Sandbox pre-stages `pre-16k.meta` again and
+    //    Tiny16k claims it cleanly with 64 GiB virtual capacity. Also verify
+    //    daemon-side rejection when a `< 64 GiB` `pool-1.raw` IS present in
+    //    `apfs-pre/` for both Tiny16k and Empty mounts.
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let mut sb_tiny64 = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-64g-tiny")).unwrap()),
+        dir: base.clone(),
+    };
+    let tiny64_pre = run_dir.join("sb-64g-tiny/apfs-pre");
+    assert!(
+        tiny64_pre.join("pre-16k.meta").is_file(),
+        "expected upgraded 64 GiB template-16k.raw to be pre-staged"
+    );
+    let svc_tiny64 = serve(&opened, &owner, &run_dir.join("sb-64g-tiny"));
+    let (tok_t64, ready_t64) = mount_empty(&svc_tiny64, 93, &fixture);
+    let mnt_t64 = PathBuf::from(&ready_t64.directory);
+    let tiny64_bytes = vol_total_bytes(&mnt_t64);
+    let tiny64_claimed = !tiny64_pre.join("pre-16k.meta").exists();
+    let u_reply = svc_tiny64
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok_t64,
+            discard: true,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(u_reply, Reply::Unmounted(_)));
+    drop(svc_tiny64);
+    assert!(
+        tiny64_claimed,
+        "expected Tiny16k mount to claim 64 GiB pre-staged pre-16k.meta"
+    );
+    assert!(tiny64_bytes >= MIN_64G_BYTES);
+
+    // Daemon-side rejection on Tiny16k when `< 64 GiB` pre-16k.meta is present.
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let mut sb_reject_tiny = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-reject-tiny")).unwrap()),
+        dir: base.clone(),
+    };
+    let reject_tiny_pre = run_dir.join("sb-reject-tiny/apfs-pre");
+    // Reclaim the valid 64 GiB prestage, replace with a 16 GiB one, and mount Tiny16k.
+    if let Some(whole) = fs::read_to_string(reject_tiny_pre.join("pre-16k.meta"))
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_owned))
+    {
+        let _ = fs::remove_file(reject_tiny_pre.join("pre-16k.meta"));
+        let _ = layerfs_os::process::eject_disk(&whole);
+        let _ = fs::remove_file(reject_tiny_pre.join("pool-1.raw"));
+    }
+    seed_legacy_pre16k(&reject_tiny_pre);
+    let svc_rt = serve(&opened, &owner, &run_dir.join("sb-reject-tiny"));
+    let (tok_rt, ready_rt) = mount_empty(&svc_rt, 94, &fixture);
+    let mnt_rt = PathBuf::from(&ready_rt.directory);
+    let rt_bytes = vol_total_bytes(&mnt_rt);
+    fs::remove_file(mnt_rt.join("probe.txt")).unwrap();
+    let c_reply = svc_rt
+        .execute_control(&Request::Commit(CommitControl {
+            token: tok_rt,
+            force: false,
+            message: Some("back-to-empty".into()),
+            expected: None,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(
+        c_reply,
+        Reply::Committed(CommitOutcome::Committed { .. })
+    ));
+    let u_reply = svc_rt
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok_rt,
+            discard: true,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(u_reply, Reply::Unmounted(_)));
+    drop(svc_rt);
+    assert!(
+        rt_bytes >= MIN_64G_BYTES,
+        "daemon must reject < 64 GiB pre-staged Tiny16k image, got {rt_bytes}"
+    );
+    assert!(!reject_tiny_pre.join("pre-16k.meta").exists());
+    assert!(!reject_tiny_pre.join("pool-1.raw").exists());
+
+    // Daemon-side rejection on Empty when `< 64 GiB` pre-16k.meta is present.
+    let _ = fs::remove_dir_all(apfs_cache.join("roots"));
+    let mut sb_reject_empty = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-reject-empty")).unwrap()),
+        dir: base.clone(),
+    };
+    let reject_empty_pre = run_dir.join("sb-reject-empty/apfs-pre");
+    if let Some(whole) = fs::read_to_string(reject_empty_pre.join("pre-16k.meta"))
+        .ok()
+        .and_then(|s| s.split_whitespace().next().map(str::to_owned))
+    {
+        let _ = fs::remove_file(reject_empty_pre.join("pre-16k.meta"));
+        let _ = layerfs_os::process::eject_disk(&whole);
+        let _ = fs::remove_file(reject_empty_pre.join("pool-1.raw"));
+    }
+    seed_legacy_pre16k(&reject_empty_pre);
+    let svc_re = serve(&opened, &owner, &run_dir.join("sb-reject-empty"));
+    let (tok_re, ready_re) = mount_empty(&svc_re, 95, &fixture);
+    let mnt_re = PathBuf::from(&ready_re.directory);
+    let re_bytes = vol_total_bytes(&mnt_re);
+    let u_reply = svc_re
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: tok_re,
+            discard: true,
+        }))
+        .unwrap()
+        .reply;
+    assert!(matches!(u_reply, Reply::Unmounted(_)));
+    drop(svc_re);
+    assert!(
+        re_bytes >= MIN_64G_BYTES,
+        "daemon must reject < 64 GiB pre-staged Empty image, got {re_bytes}"
+    );
+    assert!(!reject_empty_pre.join("pre-16k.meta").exists());
+    assert!(!reject_empty_pre.join("pool-1.raw").exists());
+
+    owner.stop().unwrap();
+    drop(opened);
+    fixture.cleanup();
+    for env in [
+        &mut sb_empty,
+        &mut sb_tiny,
+        &mut sb_tiny64,
+        &mut sb_reject_tiny,
+        &mut sb_reject_empty,
+    ] {
+        let mut sb = env.sandbox.take().unwrap();
+        sb.stop(1).unwrap();
+        sb.delete().unwrap();
+    }
+    drop(sb_empty);
+    drop(sb_tiny);
+    drop(sb_tiny64);
+    drop(sb_reject_tiny);
+    drop(sb_reject_empty);
 }
 
 /// The export serving a production daemon of `sb_dir` (folder `daemon/s0`,

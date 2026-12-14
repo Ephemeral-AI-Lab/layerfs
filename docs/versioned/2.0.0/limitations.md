@@ -114,12 +114,14 @@ Also not built:
 - **Per-call `--text` layouts.** `--text` is one generic readable form.
 - **macOS APFSX Workspace virtual disk capacity (`64 GiB`).** Each macOS APFSX
   Workspace mounts a sparse virtual volume with a `64 GiB` virtual cap by
-  default (`16 GiB` on older cached base images). If a build inside the
-  Workspace hits `No space left on device (os error 28)` while the host disk
-  still has room, check `df -h <workspace_path>`, clean build artifacts
-  (`target/`, `DerivedData`), redirect large caches outside the Workspace
-  (`CARGO_TARGET_DIR`), or clear `<machine>/apfs-cache/roots/` after unmounting
-  if `df -h` still shows `16Gi`.
+  default (`16 GiB` only on older cached root images under
+  `<machine>/apfs-cache/roots/`; legacy `< 64 GiB` `template-16k.raw` is
+  skipped during pre-staging and auto-upgraded to `64 GiB` on mount). If a
+  build inside the Workspace hits `No space left on device (os error 28)` while
+  the host disk still has room, check `df -h <workspace_path>`, clean build
+  artifacts (`target/`, `DerivedData`), redirect large caches outside the
+  Workspace (`CARGO_TARGET_DIR`), or clear `<machine>/apfs-cache/roots/` after
+  unmounting if `df -h` still shows `16Gi` on a cached root mount.
 
 ## Not verified
 

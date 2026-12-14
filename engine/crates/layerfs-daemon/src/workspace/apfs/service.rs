@@ -870,7 +870,7 @@ fn attach_apfs_failure(stage: &'static str, detail: String) -> Failure {
             ControlCode::Capacity,
             stage,
             format!(
-                "{detail}; workspace APFSX virtual volume (64 GiB default, or 16 GiB on older cached images) or host disk is full — inspect with `df -h`, clean build artifacts (target/ or DerivedData) or direct them outside the workspace, and if `df -h` shows 16Gi clear `<machine>/apfs-cache/roots/` and remount"
+                "{detail}; workspace APFSX virtual volume (64 GiB default, or 16 GiB on older cached root images) or host disk is full — inspect with `df -h`, clean build artifacts (target/ or DerivedData) or direct them outside the workspace, and if `df -h` shows 16Gi on a cached root mount clear `<machine>/apfs-cache/roots/` and remount (legacy 16 GiB template-16k.raw upgrades automatically on Empty/Tiny16k mount)"
             ),
         )
     } else {

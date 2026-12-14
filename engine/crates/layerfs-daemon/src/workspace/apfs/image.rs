@@ -290,14 +290,16 @@ impl ApfsCache {
     /// Claims the unified pre-staged 16 KiB image from `<sandbox>/apfs-pre/`
     /// for either an `Empty` pool container or a `Tiny16k` Workspace mount.
     pub(crate) fn take_prestaged_16k(&self, dst_pool_img: &Path) -> Option<(String, String)> {
-        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_pool_img)
+        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_pool_img, VIRTUAL_BYTES)
     }
 
     /// Claims the unified pre-staged 16 KiB image for `Tiny16k` mounts
     /// (falling back to any legacy `pre-tiny16k.meta` if present).
     pub(crate) fn take_prestaged_tiny16k(&self, dst_ws_img: &Path) -> Option<(String, String)> {
-        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_ws_img)
-            .or_else(|| self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img))
+        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_ws_img, VIRTUAL_BYTES)
+            .or_else(|| {
+                self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img, VIRTUAL_BYTES)
+            })
     }
 
     /// Claims the cached root image the Sandbox pre-staged (`root.raw`,
@@ -311,7 +313,7 @@ impl ApfsCache {
         let pre_dir = self.pool.pre_dir()?;
         let text = fs::read_to_string(pre_dir.join("pre-root.meta")).ok()?;
         (text.split_whitespace().nth(2)? == hex_id(root_id))
-            .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_ws_img))?
+            .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_ws_img, 0))?
     }
 
     fn take_prestaged_ready(
@@ -319,6 +321,7 @@ impl ApfsCache {
         meta_name: &str,
         raw_name: &str,
         dst_img: &Path,
+        min_bytes: u64,
     ) -> Option<(String, String)> {
         let pre_dir = self.pool.pre_dir()?;
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
@@ -330,10 +333,16 @@ impl ApfsCache {
         let mut parts = text.split_whitespace();
         let whole = parts.next()?.to_owned();
         let vol = parts.next()?.to_owned();
+        let src_raw = pre_dir.join(raw_name);
+        if min_bytes > 0 && !fs::metadata(&src_raw).is_ok_and(|m| m.len() >= min_bytes) {
+            let _ = self.eject_device(&whole, false);
+            let _ = fs::remove_file(&src_raw);
+            return None;
+        }
         if let Some(parent) = dst_img.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if fs::rename(pre_dir.join(raw_name), dst_img).is_err() {
+        if fs::rename(&src_raw, dst_img).is_err() {
             let _ = self.eject_device(&whole, false);
             return None;
         }

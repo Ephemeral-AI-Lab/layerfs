@@ -233,6 +233,9 @@ fn prepare(paths: &LocalPaths, config: &[u8], mount_home: Option<&Path>) -> io::
 }
 
 #[cfg(target_os = "macos")]
+const APFS_VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
 fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
     let route_is_nfs = env_vars
         .iter()
@@ -254,7 +257,9 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
         return;
     };
     let tpl_16k = machine_dir.join("apfs-cache").join("template-16k.raw");
-    let tpl_16k = tpl_16k.is_file().then_some(tpl_16k);
+    let tpl_16k = fs::metadata(&tpl_16k)
+        .is_ok_and(|m| m.is_file() && m.len() >= APFS_VIRTUAL_BYTES)
+        .then_some(tpl_16k);
     let root = recent_cached_root(&machine_dir.join("apfs-cache").join("roots"));
     if tpl_16k.is_none() && root.is_none() {
         return;
