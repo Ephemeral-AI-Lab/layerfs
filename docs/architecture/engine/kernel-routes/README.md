@@ -155,50 +155,66 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   - **Cached warm roots** adopt the Sandbox's pre-staged `root.raw` when its
     content key matches, else clone `<machine>/apfs-cache/roots/<key>.raw` in
     O(1) via `clonefile(2)` (LRU 16 roots).
-  - **Unseen multi-directory roots mount over NFSv3 first (`prime.rs`):**
-    production startup enables it (`ApfsCache::enable_cold_nfs`; daemons
-    built directly from `ExportServingConfig`, as the daemon tests are, keep
-    the APFSX attach). A `General` root with no parked volume, no cached
-    image, no in-memory primed lazy backing, no `wal-roots/` marker (recorded
-    on APFS Commit / install whenever the `Manifest` holds a SQLite/WAL regular
-    file at root or in any subdirectory; tracked in `wal_roots.rs` as a
-    256-entry LRU in memory and `wal-roots/` on disk that pins currently
-    mounted APFS Workspace content keys against eviction, evicts only dropped
-    entries per overflow Commit via directory-stamp sync without scanning
-    `wal-roots/` on every Commit, and verifies marker existence on disk in
-    `has_wal_root`), and no detected SQLite/WAL regular
-    files (scanned across every continuation page of the top-level root
-    directory in `classify_flat_root`, verifying `InodeKind::RegularFile` for
-    `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`, and walking subdirectories
-    only when the inode table's `subtree_count() <= 4096` so large unseen
-    repositories avoid full-tree scans on mount) takes the loopback
-    NFSv3 export path of `export_admitted` (reusing the root serial already
-    read), which reads nothing ahead, instead of synthesis plus a
-    `DiskImages2` attach and probe. Once that mount is ready, a single-lane
+  - **Cold-NFS threshold and post-commit background priming (`prime.rs`,
+    `route/dispatch.rs`, `service.rs`):** production startup enables it
+    (`ApfsCache::enable_cold_nfs`; daemons built directly from
+    `ExportServingConfig`, as the daemon tests are, keep the APFSX attach).
+    Unseen small and medium roots (`<= 4096` inodes from `inode_table`'s
+    `subtree_count()` and `<= 32 MiB` recorded `base_logical`) mount directly on
+    APFSX on first mount instead of taking cold NFSv3; if direct synthesis finds
+    an APFS-incompatible root (`SynthUnsupported::ApfsIncompatible`), it records
+    the content key in the bounded per-daemon `failed` set (`MAX_FAILED_ROOTS = 64`)
+    before any disk attach or kernel mount and routes that mount (and later
+    remounts of the same key) directly to NFSv3 without re-walking. Larger
+    unseen `General` roots (`> 4096` inodes or `> 32 MiB`, or when either bound
+    is unavailable) with no parked volume, no cached image, no in-memory primed
+    lazy backing, no `wal-roots/` marker (recorded on APFS Commit / install
+    whenever the `Manifest` holds a SQLite/WAL regular file at root or in any
+    subdirectory; tracked in `wal_roots.rs` as a 256-entry LRU in memory and
+    `wal-roots/` on disk that pins currently mounted APFS Workspace content keys
+    against eviction, evicts only dropped entries per overflow Commit via
+    directory-stamp sync without scanning `wal-roots/` on every Commit, and
+    verifies marker existence on disk in `has_wal_root`), and no detected
+    SQLite/WAL regular files (scanned across every continuation page of the
+    top-level root directory in `classify_flat_root`, verifying
+    `InodeKind::RegularFile` for `-wal`, `-shm`, `.db`, `.sqlite`, `.sqlite3`,
+    and walking subdirectories only when the inode table's `subtree_count() <= 4096`
+    so large unseen repositories avoid full-tree scans on mount) take the
+    loopback NFSv3 export path of `export_admitted` (reusing the root serial
+    already read), which reads nothing ahead, instead of synthesis plus a
+    `DiskImages2` attach and probe. Once that mount is ready — and also after
+    any settled `CommitOutcome::Committed` in `Service::commit_with`
+    (`ApfsCache::prime_after_commit`, keeping the dirty live volume unpromoted
+    so host-only xattrs/ACLs never enter `apfs-cache/roots/`) — a single-lane
     low-QoS debounced background worker (`PRIME_READERS = 2`,
-    `PRIME_QUIET_WINDOW = 150 ms` on first sight in a daemon, `0 ms` if the
-    same content key is seen again in the same daemon) synthesizes the root
-    once the quiet window elapses without a superseding mount or base commit
-    change: roots up to `LOCAL_SYNTH_MAX_BYTES` (`160 MiB`) are written to
+    `PRIME_QUIET_WINDOW = 150 ms` on every post-commit enqueue and on first mount
+    sight in a daemon, `0 ms` if the same content key is mounted again in the
+    same daemon) synthesizes `General` roots cleanly from the committed Store
+    once the quiet window elapses without a superseding mount or commit
+    (`Empty` and `Tiny16k` roots skip priming so they keep their fast 16 KiB
+    routes): roots up to `LOCAL_SYNTH_MAX_BYTES` (`160 MiB`) are written to
     `apfs/prime-<key>.raw` and promoted into `apfs-cache/roots/`, while larger
     roots (`> 160 MiB`) are stored in a 1-entry in-memory `PrimedLazy` cache
     (`Arc<LazyImageBacking>`, `Arc<Manifest>`, `Option<Arc<LazyDirOracleSpec>>`)
-    on `ApfsCache` so a sustained or second mount in the same daemon attaches
-    APFSX Lazy HTTP with zero upfront synthesis. Short one-shot `Exec`/`Commit`
-    calls and tight mount-commit-unmount loops pay zero background contention.
+    on `ApfsCache` so a sustained or subsequent mount in the same daemon
+    attaches APFSX Lazy HTTP with zero upfront synthesis. Short one-shot
+    `Exec`/`Commit` calls and tight commit bursts supersede pending unstarted
+    jobs and pay zero wasted background contention.
     Priming reads through the Store's control reader
     (`BoundWorkspace::control_operation`) and attaches no device when
-    `synthesize_root` succeeds. Synthesis distinguishes capacity overflow
-    (`SynthOutcome::NeedsLargerTemplate`, which retries once on the 64 GiB
-    template) from feature limits (`SynthOutcome::Unsupported`, which skips
-    the 64 GiB retry): small materializable roots (`<= 160 MiB`, such as
+    `synthesize_root` succeeds; `base_logical` is carried on the queued job so
+    priming keeps its size-tier decisions even if the committing Workspace
+    unmounts before the quiet window elapses. Synthesis distinguishes capacity
+    overflow (`SynthOutcome::NeedsLargerTemplate`, which retries once on the
+    64 GiB template) from feature limits (`SynthOutcome::Unsupported`, which
+    skips the 64 GiB retry): small materializable roots (`<= 160 MiB`, such as
     negative mtimes) fall back in the background worker to POSIX
     `materialize_root` onto a temporary cloned template and promote the
     resulting clean image into `apfs-cache/roots/` (if non-forced detach hits
     `Busy`/fails, `Primer` retains ownership of the mount, disk device, and
     temporary image and reaps them non-forced on later prime/drain/drop,
     `close_bound`, or `SIGTERM`), while APFS-incompatible or
-    oversized un-synthesizable roots are recorded in a bounded per-daemon
+    oversized un-synthesizable roots are recorded in the bounded per-daemon
     `failed` set (`MAX_FAILED_ROOTS = 64`) so subsequent remounts do not
     re-walk them. A priming that fails, or that a forced stop's `SIGKILL` cuts
     short, leaves no cache entry; a normal close (`close_bound`, before closing
