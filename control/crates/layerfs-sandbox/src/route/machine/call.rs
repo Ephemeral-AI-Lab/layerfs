@@ -187,7 +187,8 @@ pub enum Call {
     /// `K=V` variables and `stdin` its whole standard input (call surface
     /// 2.0); `tag` is the log tag of the call that asked for it, and
     /// `caller` its caller, both kept in the command's record
-    /// (layerfs-project#178).
+    /// (layerfs-project#178); `live` sends its output to the caller while
+    /// it runs (#1193; a frame carries it only when true).
     Exec {
         path: Option<String>,
         directory: Option<String>,
@@ -199,6 +200,7 @@ pub enum Call {
         workspace: Option<String>,
         tag: Option<String>,
         caller: Option<String>,
+        live: bool,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
     /// with none every command running in the Workspace; the Workspace's
@@ -267,6 +269,12 @@ impl Call {
         }
     }
 
+    /// Whether it is an exec whose output goes to its caller while it runs
+    /// (#1193).
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Exec { live: true, .. })
+    }
+
     /// The call with its Workspace `path` (a name resolved to its path).
     pub fn at(mut self, resolved: Option<String>) -> Self {
         match &mut self {
@@ -330,10 +338,12 @@ pub struct Host {
     pub postgresql: Option<PgSelection>,
     /// The request's Commit message.
     pub message: Message,
-    /// Where a forwarded command's exec tells, while it runs, that the
-    /// command started (`{ exec_started: { stop } }`): the caller that keeps
-    /// its record records the stop handle then (layerfs-project#113).
-    pub started: Option<std::sync::mpsc::Sender<SdkValue>>,
+    /// Where an exec's events go to its caller while it runs, through the
+    /// relay that runs it (`relay`'s `reporting`), bounded: that a forwarded
+    /// command started (`{ exec_started: { stop } }`), so the caller that
+    /// keeps its record records the stop handle then (layerfs-project#113),
+    /// and a live exec's output (#1193, `crate::exec::live`).
+    pub started: Option<std::sync::mpsc::SyncSender<SdkValue>>,
     /// What a create's daemon adds when it cannot connect to its
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.

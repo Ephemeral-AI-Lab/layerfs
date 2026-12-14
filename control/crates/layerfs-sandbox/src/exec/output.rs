@@ -9,11 +9,14 @@
 //! last [`INLINE`] bytes stay in memory: the result carries that tail and
 //! names the file. A spilled stream is also registered here so the side
 //! that ran the command can stream all of it to its caller as output
-//! events (`route::drain`, `--stream` and the front ends' sinks), one page
-//! at a time, before the file is closed. The Sandbox backend reads the
-//! command's stream only as fast as this sink takes it (an 8 KiB window),
-//! so a slow disk holds the command back. No total is capped: a spilled
-//! stream is bounded by free space.
+//! events (`route::machine::relay`'s drain, `--stream` and the front ends'
+//! sinks), one page at a time, before the file is closed. A live exec's
+//! output goes to its caller while it runs instead (`crate::exec::live`),
+//! and what did not go out live is read back from the spool
+//! ([`Spool::replay`]). The Sandbox backend reads the command's stream
+//! only as fast as this sink takes it (an 8 KiB window), so a slow disk
+//! holds the command back. No total is capped: a spilled stream is bounded
+//! by free space.
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -110,6 +113,41 @@ impl Spool {
         let mut file = BufWriter::with_capacity(BUFFER, file);
         file.write_all(&self.kept)?;
         self.file = Some(file);
+        Ok(())
+    }
+
+    /// Passes this stream's bytes from offset `from` to its end to `each`,
+    /// in order and at most `size` (1 or more) at a time, until `each`
+    /// answers false: the kept bytes of a stream that never spilled, else
+    /// read back from its file, which holds every byte.
+    pub fn replay(
+        &mut self,
+        from: u64,
+        size: usize,
+        each: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> io::Result<()> {
+        let size = size.max(1);
+        let Some(file) = &mut self.file else {
+            let start =
+                usize::try_from(from).map_or(self.kept.len(), |from| from.min(self.kept.len()));
+            for piece in self.kept[start..].chunks(size) {
+                if !each(piece) {
+                    break;
+                }
+            }
+            return Ok(());
+        };
+        file.flush()?;
+        let mut page = vec![0u8; size];
+        let mut offset = from;
+        while offset < self.total {
+            let length = size.min(usize::try_from(self.total - offset).unwrap_or(usize::MAX));
+            file.get_ref().read_exact_at(&mut page[..length], offset)?;
+            if !each(&page[..length]) {
+                break;
+            }
+            offset += length as u64;
+        }
         Ok(())
     }
 

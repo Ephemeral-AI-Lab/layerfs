@@ -266,11 +266,22 @@ again.
 
 ## workspace.exec output
 
-Output is answered after the root command ends (with open descendant streams
-drained for at most 200 ms); it is never live.
+A live exec (`stream: true`, the CLI's `--stream`, or a Node `stdout` or
+`stderr` function) sends its output as events while the command runs
+(#1193). Any other exec answers its output after the root command ends
+(with open descendant streams drained for at most 200 ms), and sends it as
+events only then.
 
 ```text
  command --> stdout, stderr  (output.rs, each kept in memory up to 1 MiB)
+                  |
+                  |  live: each 8 KiB piece is offered to a queue of 64
+                  |  events (live.rs, never waiting); a full queue puts
+                  |  that stream behind, and the relay sends the queue on
+                  |  as { stream, bytes } events while the command runs
+                  |  (relay.rs, one stream's waiting pieces joined up to
+                  |  1 MiB); once the streams closed, the rest of each
+                  |  stream follows from the spool, in order
                   |
        stream <= 1 MiB (INLINE)            stream > 1 MiB
        answered whole                      written, kept bytes first, to
@@ -279,11 +290,12 @@ drained for at most 200 ms); it is never live.
                                            answered: its last 1 MiB and
                                            stdout_file | stderr_file
                   |                                 |
-                  |                        drain: the whole file as 1 MiB
-                  |                        pages, stdout then stderr
+                  |                        not live, drain: the whole file
+                  |                        as 1 MiB pages, stdout then stderr
                   v                                 v
-          one { stream, bytes } event per non-empty inline stream, after
-          the pages: stdout / stderr functions, or --stream; else dropped
+          not live: one { stream, bytes } event per non-empty inline
+          stream, after the pages: stdout / stderr functions, or --stream;
+          else dropped
 ```
 
 | Rule | Source |
@@ -291,12 +303,15 @@ drained for at most 200 ms); it is never live.
 | Each stream is kept in memory up to 1 MiB (`INLINE`); a stream that fits is answered whole | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) |
 | A longer stream is written to a file beside the Sandbox's daemon log, `<run folder>/exec/<workspace id>/<exec id>.stdout` (or `.stderr`); the answer carries its last 1 MiB in `stdout`/`stderr` and the file in `stdout_file`/`stderr_file`. `sandbox files` reads the file and the Workspace's unmount deletes it | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) `answer` |
 | `stdout_bytes` and `stderr_bytes` (long form) give each stream's full size | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) `fields` |
-| A spilled stream is also sent to the caller whole, as `{ stream, bytes }` events of at most 1 MiB, stdout then stderr, before the call answers | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) `drain` |
-| A non-empty inline stream is sent as one event after the answer is built; an empty one sends none. There is no chronological interleaving | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
-| Without a function or `--stream`, events are dropped; a spilled stream's file stays until the unmount | [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
+| Live: the side that runs the command writes each piece to the stream's spool, then offers it to a bounded queue (64 events of at most 8 KiB, about 512 KiB per exec) without waiting; a full queue, or a caller gone, puts that stream behind and it sends nothing more live. The pipe loop never waits on the caller, so `POST_EXIT_DRAIN`, `output_held` and the answer are as without `stream` | [`live.rs`](../../../../control/crates/layerfs-sandbox/src/exec/live.rs) |
+| Live: a relay thread on the side that runs the command (`layerfs-exec-report`, on a machine's worker and on this host alike) sends the queue's events on as they come, waiting pieces of one stream joined into one event of at most 1 MiB; through a worker they are frames of the one `sandbox.host` call | [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) `reporting` |
+| Live: once the command's streams closed, the bytes of each stream that did not go out live are sent from its spool (the kept bytes, or the spilled file read from that offset), stdout's then stderr's, waiting on the caller; nothing is sent again after the answer. Each stream arrives in order and every byte once; stdout and stderr are not ordered against each other | [`live.rs`](../../../../control/crates/layerfs-sandbox/src/exec/live.rs) `Tee::finish`, [`exec/run.rs`](../../../../control/crates/layerfs-workspace/src/exec/run.rs) |
+| Not live: a spilled stream is sent to the caller whole, as `{ stream, bytes }` events of at most 1 MiB, stdout then stderr, before the call answers | [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) `drain` |
+| Not live: a non-empty inline stream is sent as one event after the answer is built; an empty one sends none. There is no chronological interleaving | [`exec/call.rs`](../../../../control/crates/layerfs-workspace/src/exec/call.rs) |
+| Without a function or `--stream`, events are dropped; a spilled stream's file stays until the unmount | [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) |
 | No total is capped (a spilled stream is bounded by free space); the Sandbox backend reads the command's output only as fast as this side takes it; there is no timeout while the root runs. After the root exits, stdout and stderr are drained for at most 200 ms (`POST_EXIT_DRAIN`): if a descendant still holds either stream open at that limit, the pipes are closed, `output_held: true` is answered, and later output is not returned | [`streams.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/streams.rs), [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs) |
 | An event's `bytes` is text when valid UTF-8, else `{ base64 }` (Node `Buffer`); pages cut at byte counts, so one stream may mix both | [`value.rs`](../../../../control/crates/layerfs-home/src/json/value.rs) |
-| A spill or drain failure makes the call `Failed` after the command ran, with no exit code in the error | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`send.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/send.rs) |
+| A spill or drain failure makes the call `Failed` after the command ran, with no exit code in the error; a live exec's output may already be written then, as before any refusal (`Unknown` included) | [`output.rs`](../../../../control/crates/layerfs-sandbox/src/exec/output.rs), [`relay.rs`](../../../../control/crates/layerfs-sandbox/src/route/machine/relay.rs) |
 
 `layerfs workspace exec` exits with the command's own code (0 when it has
 none, 1 for a code outside 0 to 255) and prints the result JSON; with
