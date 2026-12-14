@@ -559,6 +559,16 @@ fn an_intent_round_trips_its_place_authority() {
     history.gc_release(&op(30)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+macro_rules! require_pid_namespace {
+    () => {
+        if std::fs::read_link("/proc/self/ns/pid").is_err() {
+            eprintln!("NOT_RUN: /proc/self/ns/pid is unavailable on this host");
+            return;
+        }
+    };
+}
+
 /// A mount whose owner is provably dead (the same boot and PID namespace, a
 /// pid that does not run) no longer blocks a removal: the removal adopts the
 /// row, while a live owner still reports a holder.
@@ -595,6 +605,7 @@ fn dead_mount(stack: LayerStackId, branch: BranchId, tag: u8) -> GcIntent {
 fn refused_sqlite_compaction_releases_only_the_dead_holder() {
     use layerfs_persistence::CompactRequest;
 
+    require_pid_namespace!();
     let temp = Temp::new("admission-compact-dead-owner");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -628,6 +639,7 @@ fn refused_sqlite_compaction_releases_only_the_dead_holder() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-dead-owner");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -661,6 +673,7 @@ fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dead_owner_with_a_current_place_is_still_settled() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-dead-owner-place");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -788,6 +801,7 @@ fn a_cross_namespace_owner_stays_conservatively_live() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_earlier_boot_is_settled_on_a_local_store() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-earlier-boot");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -816,6 +830,7 @@ fn an_earlier_boot_is_settled_on_a_local_store() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-zero-start");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -839,6 +854,7 @@ fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unread_boot_is_not_an_earlier_boot() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-zero-boot");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -867,6 +883,7 @@ fn an_unread_boot_is_not_an_earlier_boot() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_dead_uncertain_owner_stays_unresolved_until_released() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-dead-uncertain");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -910,6 +927,7 @@ fn a_dead_uncertain_owner_stays_unresolved_until_released() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_retried_live_op_replaces_its_dead_predecessors_evidence() {
+    require_pid_namespace!();
     let temp = Temp::new("admission-retry");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
@@ -1349,6 +1367,7 @@ fn cross_variant() {
 #[cfg(target_os = "linux")]
 #[test]
 fn bounded_scan_sqlite() {
+    require_pid_namespace!();
     let temp = Temp::new("sweep-bounded");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
@@ -1420,6 +1439,7 @@ fn debt_samples(metrics: &layerfs_persistence::gc::metrics::CompactMetrics) -> V
 fn debt_metric_sqlite() {
     use layerfs_persistence::gc::metrics::{CompactMetricsCapture, GcDebtReason};
 
+    require_pid_namespace!();
     // (i) Every candidate is released: no sample.
     let temp = Temp::new("sweep-debt-clear");
     let history = catalog(&temp);
@@ -1511,6 +1531,7 @@ fn debt_metric_sqlite() {
 #[cfg(target_os = "linux")]
 #[test]
 fn path_epoch_conflict() {
+    require_pid_namespace!();
     let temp = Temp::new("sweep-path-epoch");
     let path = temp.join("store.sqlite");
     let history = catalog(&temp);
