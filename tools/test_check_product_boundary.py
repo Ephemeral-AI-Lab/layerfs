@@ -458,6 +458,9 @@ class ProductBoundaryTests(unittest.TestCase):
         # layerfs-project#373 review 7: the CLI's handler after a failed signal wait
         exit_on = Path("engine/crates/layerfs-os/src/process/exit_on.rs")
         self.assertFalse(unsafe_violations(exit_on, "fn f() { unsafe { libc::_exit(3) } }"))
+        # layerfs-project#352: freed heap memory given back after a Commit
+        trim = Path("engine/crates/layerfs-os/src/process/trim.rs")
+        self.assertFalse(unsafe_violations(trim, "fn f() { unsafe { libc::malloc_trim(0) }; }"))
         for sibling in ("process/identity.rs", "process/linux.rs", "process/mod.rs", "runtime.rs"):
             with self.subTest(sibling=sibling):
                 path = Path("engine/crates/layerfs-os/src") / sibling

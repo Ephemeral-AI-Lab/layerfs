@@ -71,6 +71,9 @@ pub struct Application {
     pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
+    /// Commits answered and unmounts, after which the daemon process gives
+    /// freed heap memory back once quiet (layerfs-project#352).
+    pub(crate) quiet: Arc<super::trim::Quiet>,
 }
 
 impl Drop for Application {
@@ -285,6 +288,7 @@ impl Application {
             changed: Condvar::new(),
             fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
+            quiet: Arc::default(),
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;

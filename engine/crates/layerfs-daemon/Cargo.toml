@@ -50,6 +50,11 @@ path = "tests/standalone/negotiation_flags.rs"
 name = "fuse_user"
 path = "tests/standalone/fuse_user.rs"
 
+# Reads the whole process's memory: no other test may share its process.
+[[test]]
+name = "idle_memory"
+path = "tests/standalone/idle_memory.rs"
+
 [features]
 # Test-only fault switches for daemon Activity custody and reclaim panic
 # recovery tests (#214). Never a default feature; only forwards
