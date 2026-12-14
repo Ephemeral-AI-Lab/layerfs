@@ -30,7 +30,7 @@ impl Session {
         if turn.nested {
             return Ok(false);
         }
-        // A checkpoint thread's pass (`background.rs`) ends first, so it
+        // A checkpoint thread's pass (`checkpointer.rs`) ends first, so it
         // does not leave this one `Busy`.
         let _pass = self.background.as_ref().map(|b| b.hold());
         let mut state = self.state();

@@ -9,7 +9,7 @@ mod support;
 use layerfs_content::{construct_bytes, read_range};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::internals::checkpointer_failure;
-use layerfs_persistence::internals::fault::{arm, FaultPoint};
+use layerfs_persistence::internals::fault::{arm, arm_error, FaultPoint};
 use layerfs_persistence::upgrade::{
     upgrade_postgresql, upgrade_sqlite, UpgradeOutcome, UpgradeRequest,
 };
@@ -41,6 +41,46 @@ fn random_bytes(len: usize) -> Vec<u8> {
 
 fn file_size(path: &Path) -> u64 {
     std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
+fn sqlite_store(path: &Path) -> SqliteHandles {
+    SqliteHandles::create(
+        PersistenceConfig::sqlite(path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: b"checkpointer-fault".to_vec(),
+            cursor_key: [51; 32],
+            incarnation: 1,
+        },
+    )
+    .expect("create Normal SQLite Store")
+}
+
+fn save_bytes(storage: &Storage, bytes: &[u8]) {
+    let save = storage.begin_save().unwrap();
+    Timing::disabled("construct-checkpoint-fault", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            bytes,
+            &mut save.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap();
+    save.finish().unwrap();
+}
+
+fn wait_checkpointer_failure(handles: &SqliteHandles) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some(failure) = handles.checkpoint_failure() {
+            return failure;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("checkpoint failure was not recorded")
 }
 
 #[test]
@@ -211,4 +251,86 @@ fn sqlite_checkpointer_panic_clears_poison_and_keeps_serving() {
     assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
     drop(storage);
     drop(handles);
+}
+
+#[test]
+fn sqlite_checkpointer_records_each_unexpected_operation_error() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (point, expected, large) in [
+        (FaultPoint::CheckpointPassiveError, "PASSIVE: Unknown", true),
+        (
+            FaultPoint::CheckpointLaneError,
+            "writer lane: Unknown",
+            false,
+        ),
+        (
+            FaultPoint::CheckpointWalError,
+            "WAL metadata: Unknown",
+            false,
+        ),
+        (
+            FaultPoint::CheckpointArmError,
+            "checkpoint_fullfsync=1: Unknown",
+            false,
+        ),
+        (
+            FaultPoint::CheckpointThresholdError,
+            "threshold metadata: Unknown",
+            true,
+        ),
+    ] {
+        let temp = Temp::new("checkpointer-operation-error");
+        let path = temp.join("store.sqlite");
+        let handles = sqlite_store(&path);
+        let storage = Storage::new(handles.storage.clone()).expect("storage");
+        let _guard = arm_error(point);
+        let bytes = random_bytes(if large { 2 << 20 } else { 64 * 1024 });
+        save_bytes(&storage, &bytes);
+        let recorded = wait_checkpointer_failure(&handles);
+        assert!(
+            recorded.contains(expected),
+            "{point:?}: expected {expected:?}, got {recorded:?}"
+        );
+        // The maintenance failure is visible without changing an acknowledged
+        // Commit, and it leaves neither the pass mutex nor writer lane held.
+        assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
+    }
+}
+
+#[test]
+fn sqlite_idle_checkpoint_preserves_truncate_and_restore_errors() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = Temp::new("checkpointer-truncate-restore-error");
+    let path = temp.join("store.sqlite");
+    let handles = sqlite_store(&path);
+    let storage = Storage::new(handles.storage.clone()).expect("storage");
+    let _truncate = arm_error(FaultPoint::CheckpointTruncateError);
+    let _restore = arm_error(FaultPoint::CheckpointRestoreError);
+    save_bytes(&storage, &random_bytes(64 * 1024));
+    let recorded = wait_checkpointer_failure(&handles);
+    assert!(recorded.contains("TRUNCATE: Unknown"), "{recorded}");
+    assert!(
+        recorded.contains("checkpoint_fullfsync=0: Unknown"),
+        "{recorded}"
+    );
+    assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
+}
+
+#[test]
+fn sqlite_idle_checkpoint_restores_fullfsync_while_unwinding() {
+    let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = Temp::new("checkpointer-idle-panic-restore-error");
+    let path = temp.join("store.sqlite");
+    let handles = sqlite_store(&path);
+    let storage = Storage::new(handles.storage.clone()).expect("storage");
+    let _panic = arm(FaultPoint::CheckpointIdle);
+    let _restore = arm_error(FaultPoint::CheckpointRestoreError);
+    save_bytes(&storage, &random_bytes(64 * 1024));
+    let recorded = wait_checkpointer_failure(&handles);
+    assert!(recorded.contains("CheckpointIdle"), "{recorded}");
+    assert!(
+        recorded.contains("checkpoint_fullfsync=0: Unknown"),
+        "restore must run during unwind: {recorded}"
+    );
+    assert!(StoreFile::checkpoint(&*handles.storage).unwrap());
 }

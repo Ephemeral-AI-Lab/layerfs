@@ -13,29 +13,53 @@ pub enum FaultPoint {
     PostgresUpgrade = 1,
     /// Inside SQLite WAL `Checkpointer` pass under its `pass` lock.
     CheckpointPass = 2,
+    /// Inside the idle TRUNCATE's fullfsync guard.
+    CheckpointIdle = 3,
+    /// A routine PASSIVE SQL error.
+    CheckpointPassiveError = 4,
+    /// An automatic idle writer-lane error.
+    CheckpointLaneError = 5,
+    /// A WAL metadata error.
+    CheckpointWalError = 6,
+    /// An idle `checkpoint_fullfsync=1` error.
+    CheckpointArmError = 7,
+    /// An idle TRUNCATE SQL error.
+    CheckpointTruncateError = 8,
+    /// An idle `checkpoint_fullfsync=0` restoration error.
+    CheckpointRestoreError = 9,
+    /// A Store metadata error while selecting the adaptive threshold.
+    CheckpointThresholdError = 10,
 }
 
-static ARMED: [AtomicBool; 3] = [
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+static ARMED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static ERROR_ARMED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
 
 /// Keeps `point` armed until dropped (if not already consumed).
 pub struct FaultGuard {
     point: FaultPoint,
+    error: bool,
 }
 
 impl Drop for FaultGuard {
     fn drop(&mut self) {
-        ARMED[self.point as usize].store(false, Ordering::Release);
+        let armed = if self.error { &ERROR_ARMED } else { &ARMED };
+        armed[self.point as usize].store(false, Ordering::Release);
     }
 }
 
 /// Arms a one-shot panic at `point`; disarms automatically on drop.
 pub fn arm(point: FaultPoint) -> FaultGuard {
     ARMED[point as usize].store(true, Ordering::Release);
-    FaultGuard { point }
+    FaultGuard {
+        point,
+        error: false,
+    }
+}
+
+/// Arms a one-shot `BackendError::Unknown` at `point`.
+pub fn arm_error(point: FaultPoint) -> FaultGuard {
+    ERROR_ARMED[point as usize].store(true, Ordering::Release);
+    FaultGuard { point, error: true }
 }
 
 /// Panics once if `point` is armed.
@@ -43,6 +67,11 @@ pub(crate) fn hit(point: FaultPoint) {
     if ARMED[point as usize].swap(false, Ordering::AcqRel) {
         panic!("store-fault: {point:?}");
     }
+}
+
+/// Returns whether one SQL/OS error should be injected at `point`.
+pub(crate) fn error(point: FaultPoint) -> bool {
+    ERROR_ARMED[point as usize].swap(false, Ordering::AcqRel)
 }
 
 /// A stage boundary of a Store call whose stages run inside this crate

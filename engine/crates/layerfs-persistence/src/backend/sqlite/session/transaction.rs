@@ -428,7 +428,7 @@ impl Session {
             // wake the checkpoint thread as if it had written.
             if committed {
                 if let Some(background) = &self.background {
-                    background.committed(&self.path);
+                    background.committed();
                 }
             }
             result
