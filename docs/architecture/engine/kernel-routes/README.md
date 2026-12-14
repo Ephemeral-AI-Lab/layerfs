@@ -110,9 +110,11 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     as `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume,
     content-key hex), so the Sandbox's first mount of that cached root skips the
     clone-and-attach. The volume is attached, never mounted, at create: a
-    mount and unmount there (`first_mount`, removed 2026-12-14) made the
-    claiming mount only about 2-3 ms faster on an M2 but added about 35 ms to
-    every create that pre-stages a root, claimed or not. The daemon mounts the
+    mount and unmount there (`first_mount`, removed 2026-12-14) took about
+    35 ms of every create that pre-stages a root, claimed or not, and saved a
+    claiming mount about 20-35 ms on an M2 (median of 4 alternating pairs), so
+    a hit's create plus first mount costs about the same either way and a miss
+    no longer pays for it. The daemon mounts the
     claimed device as it mounts any freshly attached volume (a `MNT_UNION`
     window, then `MNT_UPDATE`). Initial
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
