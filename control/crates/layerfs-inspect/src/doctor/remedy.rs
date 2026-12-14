@@ -94,8 +94,14 @@ pub struct Proof {
     pub test: &'static str,
 }
 
-/// Every proven remedy (piece F adds the Ephemeral-AI-Lab/layerfs#748 one).
-pub const PROOFS: &[Proof] = &[Proof {
-    remedy: "store.mount_holders.settle_release",
-    test: "tests/standalone/doctor_remedy_proofs.rs::store_mount_holders_settle_release",
-}];
+/// Every proven remedy.
+pub const PROOFS: &[Proof] = &[
+    Proof {
+        remedy: "store.mount_holders.settle_release",
+        test: "tests/standalone/doctor_remedy_proofs.rs::store_mount_holders_settle_release",
+    },
+    Proof {
+        remedy: "daemon.answer.reclaim_workspaces",
+        test: "tests/standalone/doctor_remedy_proofs.rs::daemon_answer_reclaim_workspaces",
+    },
+];

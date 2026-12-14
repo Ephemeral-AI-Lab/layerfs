@@ -292,7 +292,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         target,
     };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
-        "Exists" => with_fix(
+        "Exists" if refusal.detail.get_text("fix").is_none() => with_fix(
             refusal,
             format!(
                 "layerfs workspace mount {project} {branch} {place} --name {named}-2{flag}",

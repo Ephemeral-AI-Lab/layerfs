@@ -7,6 +7,8 @@ pub mod boot;
 mod connection;
 pub(crate) mod create;
 pub use create::{ensure_host, store_allowed, workspaces_bound, workspaces_k};
+#[doc(hidden)]
+pub mod dead_daemon;
 pub use remove::settle_dead as settle_remove;
 /// The forced close of a `native` Sandbox, from its own records alone.
 pub mod force_remove;

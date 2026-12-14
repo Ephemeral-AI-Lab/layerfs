@@ -144,3 +144,349 @@ fn a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon() {
     assert!(env.join("daemon").join("docs").is_dir());
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// Real SQLite Store `store` with project `app` and forked Branch `work`.
+fn init_store(home: &Path, store: &str) {
+    use layerfs_store::data::branch::{fork, BranchFork};
+    use layerfs_store::data::project::init::sqlite::{add_project, ProjectAdd};
+    layerfs_store::backend::sqlite::create::create(home, store, None).unwrap();
+    let source = home.join(format!("src-{store}"));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("file.txt"), b"ok\n").unwrap();
+    add_project(&ProjectAdd {
+        home: home.to_path_buf(),
+        store: layerfs_home::names::StoreName::parse(store).unwrap(),
+        name: "app".to_owned(),
+        source,
+        timeout_ms: Some(60_000),
+        store_record: None,
+    })
+    .unwrap();
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    fork(
+        home,
+        &mut events,
+        &BranchFork {
+            project: format!("{store}/app"),
+            name: "work".to_owned(),
+            from: Some("main".to_owned()),
+            at: None,
+        },
+    )
+    .unwrap();
+}
+
+/// Registers a real mount intent for Workspace `[n; 32]` on `store/app` Branch `work`.
+fn register_holder(home: &Path, store: &str, sandbox: &str, n: u8) {
+    use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind};
+    let record = layerfs_store::admin::record::store::StoreRecord::read(home, store)
+        .unwrap()
+        .unwrap();
+    let open = layerfs_store::admin::open::args::OpenArgs::of_record(home, store, &record).unwrap();
+    let branch = layerfs_store::data::branch::branch_named(&open, "app", "work").unwrap();
+    layerfs_store::admin::open::service::with_service(&open, |service| {
+        let project_id = layerfs_store_service::lookup::project(&service.store, "app")?.id;
+        let intent = GcIntent::shared(
+            [n; 16],
+            GcIntentKind::Mount,
+            GcScopeKind::Branch,
+            branch.as_slice().to_vec(),
+        )
+        .in_project(project_id.as_slice().to_vec())
+        .named(Some("app"), Some("work"))
+        .placed(
+            Some([n; 32]),
+            Some(sandbox),
+            Some(layerfs_home::names::HOST_MACHINE),
+        );
+        service
+            .store
+            .history()
+            .gc_register(&intent)
+            .map_err(|e| layerfs_home::reply::outcome::refused("Failed", format!("{e:?}")))?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Number of active Mount intents remaining on `store/app` Branch `work`.
+fn holder_count(home: &Path, store: &str) -> usize {
+    let record = layerfs_store::admin::record::store::StoreRecord::read(home, store)
+        .unwrap()
+        .unwrap();
+    let open = layerfs_store::admin::open::args::OpenArgs::of_record(home, store, &record).unwrap();
+    let branch = layerfs_store::data::branch::branch_named(&open, "app", "work").unwrap();
+    layerfs_store::admin::open::service::with_service(&open, |service| {
+        let intents = service
+            .store
+            .history()
+            .gc_intents(layerfs_history::GcScopeKind::Branch, branch.as_slice())
+            .map_err(|e| layerfs_home::reply::outcome::refused("Failed", format!("{e:?}")))?;
+        Ok(intents
+            .into_iter()
+            .filter(|i| i.kind == layerfs_history::GcIntentKind::Mount)
+            .count())
+    })
+    .unwrap()
+}
+
+fn named_workspace(records: &Path, n: u8, name: &str, store: &str, path: &Path) -> PathBuf {
+    let id = format!("{n:02x}").repeat(32);
+    let file = records.join(format!("{id}.json"));
+    WorkspaceRecord::mounted(
+        id,
+        Some(name),
+        ("app", store),
+        ("work", path.to_str().unwrap()),
+        i64::from(n),
+    )
+    .write(&file)
+    .unwrap();
+    file
+}
+
+struct NoDrain;
+impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
+    fn drain(&self, _: &Host, _: &str) {}
+}
+
+#[test]
+fn confirmed_dead_requires_complete_identity_and_never_guesses_alive_processes() {
+    use layerfs_sandbox::lifecycle::dead_daemon::confirmed_dead;
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    assert!(!confirmed_dead(me));
+    assert!(!confirmed_dead(LocalProcess { boot: None, ..me }));
+    assert!(!confirmed_dead(LocalProcess { pid: 0, ..me }));
+    assert!(confirmed_dead(LocalProcess {
+        start: me.start.wrapping_add(1),
+        ..me
+    }));
+    assert!(confirmed_dead(ended()));
+}
+
+#[test]
+fn unmount_dead_workspace_refuses_without_force_and_cleans_records_and_holder_with_force() {
+    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
+    use layerfs_sandbox::record::SandboxRecord;
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("lfs-dead-unmount-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    init_store(&home, "demo");
+
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, "box1").unwrap();
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "box1").unwrap();
+    let env = paths::run_root(&home).join(&given);
+    for store in ["demo", "docs"] {
+        std::fs::create_dir_all(env.join("daemon").join(store)).unwrap();
+    }
+    let started = |store: &str| SdkValue::map([("store", t(store)), ("state", t("started"))]);
+    write_record(
+        &paths::sandbox_record(&home, "box1"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("box1")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("box1")),
+            ("environment", local(&given, &env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![started("demo"), started("docs")]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let folder = paths::sandbox_dir(&home, "box1");
+    for store in ["demo", "docs"] {
+        let daemon = local(&given, &env.join("daemon").join(store), Some(ended()));
+        let rec_dir = discovery::daemon_dir(&folder, store);
+        disk::private_dir(rec_dir.parent().unwrap()).unwrap();
+        disk::private_dir(&rec_dir).unwrap();
+        write_record(
+            &rec_dir.join("record.json"),
+            &daemon.of_store(store, 4).to_record(),
+        )
+        .unwrap();
+    }
+    let mounts = folder.join("workspaces");
+    let records = folder.join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    let p1 = mounts.join("b1");
+    let p2 = mounts.join("b2");
+    let p3 = mounts.join("d1");
+    for p in [&p1, &p2, &p3] {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let ws1 = named_workspace(&records, 0x11, "b1", "demo", &p1);
+    let ws2 = named_workspace(&records, 0x22, "b2", "demo", &p2);
+    let ws3 = named_workspace(&records, 0x33, "d1", "docs", &p3);
+    register_holder(&home, "demo", "box1", 0x11);
+    register_holder(&home, "demo", "box1", 0x22);
+    assert_eq!(holder_count(&home, "demo"), 2);
+
+    let host = host.select("demo", "app").unwrap();
+    // Without --force: refuses Unavailable, states uncommitted changes were lost, touches nothing.
+    let refused = unmount_dead_workspace(&host, p1.to_str().unwrap(), false).unwrap_err();
+    assert_eq!(refused.code, "Unavailable", "{refused:?}");
+    assert!(refused.message.contains("uncommitted"), "{refused:?}");
+    assert_eq!(
+        refused.detail.get_text("fix"),
+        Some("layerfs workspace unmount box1:b1 --discard --force")
+    );
+    assert!(p1.is_dir() && ws1.is_file());
+    assert_eq!(holder_count(&home, "demo"), 2);
+
+    // With --force on b1: clears b1 and its holder, keeps b2 and daemon/demo while b2 stays.
+    let ans = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap();
+    assert_eq!(ans.get_text("kind"), Some("ForceUnmounted"));
+    assert!(!p1.exists() && !ws1.exists());
+    assert_eq!(holder_count(&home, "demo"), 1);
+    assert!(p2.is_dir() && ws2.is_file());
+    assert!(env.join("daemon").join("demo").is_dir());
+    assert!(SandboxRecord::read(&home, "box1")
+        .unwrap()
+        .unwrap()
+        .daemon_of("demo")
+        .is_some());
+
+    // With --force on last workspace b2: also cleans daemon/demo and drops it from SandboxRecord.
+    unmount_dead_workspace(&host, p2.to_str().unwrap(), true).unwrap();
+    assert!(!p2.exists() && !ws2.exists());
+    assert_eq!(holder_count(&home, "demo"), 0);
+    assert!(!env.join("daemon").join("demo").exists());
+    assert_eq!(discovery::daemon_stores(&folder).unwrap(), ["docs"]);
+    let sb = SandboxRecord::read(&home, "box1").unwrap().unwrap();
+    assert!(sb.daemon_of("demo").is_none());
+    assert!(sb.daemon_of("docs").is_some());
+    assert!(p3.is_dir() && ws3.is_file());
+
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn unmount_dead_workspace_refuses_when_daemon_process_is_alive() {
+    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("lfs-live-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, "box2").unwrap();
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "box2").unwrap();
+    let env = paths::run_root(&home).join(&given);
+    std::fs::create_dir_all(env.join("daemon").join("demo")).unwrap();
+    write_record(
+        &paths::sandbox_record(&home, "box2"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("box2")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("box2")),
+            ("environment", local(&given, &env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("demo")),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let folder = paths::sandbox_dir(&home, "box2");
+    let me = LocalProcess::observe(std::process::id()).unwrap();
+    let rec_dir = discovery::daemon_dir(&folder, "demo");
+    disk::private_dir(rec_dir.parent().unwrap()).unwrap();
+    disk::private_dir(&rec_dir).unwrap();
+    write_record(
+        &rec_dir.join("record.json"),
+        &local(&given, &env.join("daemon").join("demo"), Some(me))
+            .of_store("demo", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let mounts = folder.join("workspaces");
+    let records = folder.join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    let p1 = mounts.join("b1");
+    std::fs::create_dir_all(&p1).unwrap();
+    let ws1 = named_workspace(&records, 0x44, "b1", "demo", &p1);
+    let host = Host {
+        store: "demo".to_owned(),
+        ..host
+    };
+    let err = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap_err();
+    assert_eq!(err.code, "Unavailable", "{err:?}");
+    assert!(p1.is_dir() && ws1.is_file());
+    assert!(env.join("daemon").join("demo").is_dir());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn sandbox_close_without_force_ends_dead_daemon_mount_holders() {
+    let home = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("lfs-dead-close-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    disk::private_dir(&home).unwrap();
+    disk::ensure(&home).unwrap();
+    init_store(&home, "demo");
+
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, "box3").unwrap();
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "box3").unwrap();
+    let env = paths::run_root(&home).join(&given);
+    std::fs::create_dir_all(env.join("daemon").join("demo")).unwrap();
+    write_record(
+        &paths::sandbox_record(&home, "box3"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t("box3")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("box3")),
+            ("environment", local(&given, &env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("demo")),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let folder = paths::sandbox_dir(&home, "box3");
+    let rec_dir = discovery::daemon_dir(&folder, "demo");
+    disk::private_dir(rec_dir.parent().unwrap()).unwrap();
+    disk::private_dir(&rec_dir).unwrap();
+    write_record(
+        &rec_dir.join("record.json"),
+        &local(&given, &env.join("daemon").join("demo"), Some(ended()))
+            .of_store("demo", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let mounts = folder.join("workspaces");
+    let records = folder.join("workspace");
+    std::fs::create_dir_all(&records).unwrap();
+    let p1 = mounts.join("b1");
+    std::fs::create_dir_all(&p1).unwrap();
+    named_workspace(&records, 0x55, "b1", "demo", &p1);
+    register_holder(&home, "demo", "box3", 0x55);
+    assert_eq!(holder_count(&home, "demo"), 1);
+
+    let closed = layerfs_sandbox::lifecycle::serve::close(&host, false, &[], &NoDrain).unwrap();
+    assert_eq!(closed.get_text("kind"), Some("Closed"), "{closed:?}");
+    assert_eq!(closed.get("left"), Some(&SdkValue::List(Vec::new())));
+    assert_eq!(holder_count(&home, "demo"), 0);
+
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
+}
