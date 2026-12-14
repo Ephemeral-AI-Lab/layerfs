@@ -51,6 +51,8 @@ layerfs-daemon --config <file> [--new-session]
   3 bind listen address
   4 Application::start  overlay template, instance key, Store, serving
   5 stdout: LAYERFS_DAEMON_LISTEN <addr>
+    idle::watch         only with idle_exit (host mode)
+    trim::watch         only where TRIMS (Linux, glibc)
   6 Application::serve  accept loop; a passing accept failure: log, 50 ms
 ```
 
@@ -98,6 +100,33 @@ ControlReady, registry empty (no bound Workspace, no bind in flight)
 | A bind racing the ending | The decision and every bind admission take the registry's entries lock: a bind admitted first keeps the Service open; a bind after the decision, even through a `Service` a connection cloned earlier, is refused `Busy` at `mount:ending` ("start another") before any overlay file or Store effect | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | The guard | The launcher's environment guard, which it holds exclusively across placement and mount; the daemon reads and writes no launcher record | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
 | The marker | `LAYERFS_DAEMON_IDLE_EXIT` (`layerfs_protocol::provision::daemon_setup::IDLE_EXIT_MARKER`, re-exported as `layerfs_daemon::application::IDLE_EXIT`, so a launcher reads it without depending on the daemon), one stderr line, then exit status 0; a crash writes neither | [`startup/idle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/idle.rs) |
+
+### Giving memory back
+
+glibc keeps freed memory in the arena that held it, and the daemon's
+connection and Commit threads spread a large Commit's buffers over every
+arena ([allocator limits](../../control/sandboxes/backends.md): one per
+processor), so an idle daemon stayed at the peak of its largest Commit
+(layerfs-project#352: 780 MiB idle against 30 MiB fresh). The daemon
+process gives it back once quiet:
+
+```text
+Commit answered (or its answer failed), Unmount, ForceUnmount
+  -> Quiet::note(): a counter moved, the answer is not delayed
+layerfs-trim (one thread, started by the daemon process where TRIMS)
+  -> sleeps on the counter, no timer
+  -> it moved: wait until it stays still for QUIET (2 s),
+     or LONGEST (10 s) passed since it first moved
+  -> layerfs_os::process::trim(): malloc_trim(0), every arena's whole
+     free pages back to the kernel; then sleep on the counter again
+```
+
+| Behaviour | Detail | Source |
+| --- | --- | --- |
+| What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`) |
+| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`startup/trim.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/trim.rs) |
+| Where | Only in the daemon process (`cli::run`), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
+| Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 6 to 18 ms in eight runs after eight 24 MiB Commits, as printed by `tests/standalone/idle_memory.rs` on 14 processors. A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 
 ### Phases and Hello
 

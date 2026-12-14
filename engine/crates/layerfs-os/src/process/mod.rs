@@ -7,7 +7,9 @@
 //! (`exit_on.rs`, the third, layerfs-project#373), and the retained
 //! child custody both the daemon's NFS helpers and the macOS driver's
 //! `umount -f` use after a KILL (`retained.rs`), and the macOS mount table
-//! under a deadline (`mount_table.rs`). It sits below the
+//! under a deadline (`mount_table.rs`), and freed heap memory given back to
+//! the kernel (`trim.rs`, the fourth audited file, layerfs-project#352). It
+//! sits below the
 //! control layer so the home and the drivers share it without an edge
 //! between them.
 #[cfg(target_os = "macos")]
@@ -20,6 +22,7 @@ mod inherit;
 #[cfg(target_os = "linux")]
 mod linux;
 mod retained;
+mod trim;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
@@ -32,3 +35,4 @@ pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
 pub use linux::{boot, processes, stat};
 pub use retained::Retained;
+pub use trim::{trim, TRIMS};

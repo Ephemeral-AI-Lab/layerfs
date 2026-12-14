@@ -7,3 +7,4 @@ mod host;
 mod lifetime;
 mod slot_state;
 mod telemetry_recording;
+mod trim_quiet;
