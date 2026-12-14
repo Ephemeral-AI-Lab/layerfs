@@ -500,6 +500,14 @@ impl Service {
                         original: Box::new(success),
                     });
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(apfs) = self.export.as_ref().and_then(|e| e.config().apfs.as_ref()) {
+                    if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
+                        success.commit.as_ref().and_then(|c| c.history.as_ref())
+                    {
+                        apfs.prime_after_commit(&workspace, record.meta.statistics.logical);
+                    }
+                }
                 Ok(success)
             }
             Err(failed) => match (&failed.error, failed.locally_settled, update) {

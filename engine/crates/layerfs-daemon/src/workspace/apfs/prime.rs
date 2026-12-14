@@ -1,20 +1,16 @@
-//! First mount of an unseen tree over NFSv3, then an APFSX image of that
-//! tree for the mounts after it.
+//! Cold-NFS routing for large unseen roots and debounced background APFSX
+//! priming (`apfs-cache/roots/` and `PrimedLazy`).
 //!
-//! A cold mount of a multi-directory root that no parked volume, cached
-//! image, or in-memory primed lazy backing serves pays, before Ready, the whole
-//! APFSX synthesis plus one `DiskImages2` attach and container probe. When the
-//! daemon enables it ([`ApfsCache::enable_cold_nfs`], production startup only),
-//! such a root (with no SQLite WAL database regular files at root) is mounted
-//! over the loopback NFSv3 export instead, whose mount reads nothing ahead.
+//! When enabled at production startup ([`ApfsCache::enable_cold_nfs`]), unseen
+//! small/medium roots (`<= COLD_NFS_MIN_INODES` and `<= COLD_NFS_MIN_BYTES`)
+//! mount directly on APFSX, while larger DB-free `General` roots mount over
+//! loopback NFSv3 first so mount avoids upfront synthesis and attach. Known
+//! APFS-incompatible roots route straight to NFSv3 without priming.
 //!
-//! Background priming uses one low-QoS debounced worker that waits a short
-//! quiet window ([`PRIME_QUIET_WINDOW`]) before reading the Store so short
-//! one-shot `Exec`/`Commit` calls and tight mount-commit-unmount loops pay
-//! zero background CPU/SQLite/SSD contention. Sustained mounts (or a second
-//! mount of the same root in the same daemon) synthesize and promote roots up
-//! to [`LOCAL_SYNTH_MAX_BYTES`] into `apfs-cache/roots/` and retain larger
-//! roots in a 1-entry in-memory `PrimedLazy` cache keyed by content identity.
+//! One utility-QoS debounced worker (`PRIME_QUIET_WINDOW`) primes both
+//! cold-NFS roots and freshly committed `General` roots cleanly from the Store:
+//! roots up to [`LOCAL_SYNTH_MAX_BYTES`] are promoted into `apfs-cache/roots/`,
+//! and larger roots are kept in the 1-entry in-memory `PrimedLazy` cache.
 use super::{
     image::{content_cache_key, ApfsCache, DetachOutcome, PrimedLazy},
     materialize::materialize_root,
@@ -41,8 +37,24 @@ const PRIME_READERS: usize = 2;
 /// Quiet delay before priming a first-seen root so short one-shot commands
 /// and rapid commit loops suffer zero SQLite/CPU/SSD contention.
 const PRIME_QUIET_WINDOW: Duration = Duration::from_millis(150);
+/// Unseen multi-directory roots at or below both bounds mount directly on
+/// APFSX instead of falling back to cold NFSv3 on first mount.
+const COLD_NFS_MIN_INODES: u64 = 4_096;
+const COLD_NFS_MIN_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SEEN_ROOTS: usize = 64;
 const MAX_FAILED_ROOTS: usize = 64;
+
+pub(crate) enum ColdNfsRoute {
+    Apfs,
+    ColdNfsPrime {
+        cache_key: ObjectId,
+        root_serial: u64,
+        base_logical: Option<u64>,
+    },
+    IncompatibleNfs {
+        root_serial: u64,
+    },
+}
 
 enum PrimeError {
     Permanent(String),
@@ -52,6 +64,7 @@ enum PrimeError {
 struct PendingPrime {
     workspace: Arc<BoundWorkspace>,
     cache_key: ObjectId,
+    base_logical: Option<u64>,
     ready_at: Instant,
 }
 
@@ -201,7 +214,8 @@ fn try_detach_retained(item: &RetainedPrime) -> bool {
 }
 
 impl ApfsCache {
-    /// Mounts unseen multi-directory roots over NFSv3 first ([module docs](self)).
+    /// Enables cold-NFS routing for large unseen DB-free `General` roots and
+    /// background priming for cold-NFS and post-commit roots ([module docs](self)).
     pub(crate) fn enable_cold_nfs(&self) {
         self.primer.enabled.store(true, Ordering::Release);
     }
@@ -211,36 +225,107 @@ impl ApfsCache {
         self.primer.wait_idle(EXIT_WAIT);
     }
 
-    /// Returns `Some((cache_key, root_serial))` when `workspace` should mount
-    /// over NFSv3 now and queue background priming: enabled, no parked volume,
-    /// cached image, or in-memory primed lazy backing for its content key, and
-    /// a `General` root without SQLite WAL regular files at root. `None` keeps
-    /// the APFSX attach.
-    pub(crate) fn cold_nfs_root(&self, workspace: &BoundWorkspace) -> Option<(ObjectId, u64)> {
+    /// Decides whether `workspace` mounts directly on APFSX, mounts over cold
+    /// NFSv3 while queueing background priming (large unseen DB-free `General`
+    /// roots above `COLD_NFS_MIN_BYTES` or `COLD_NFS_MIN_INODES`), or routes
+    /// straight to NFSv3 without priming (already recorded as incompatible).
+    pub(crate) fn cold_nfs_route(&self, workspace: &BoundWorkspace) -> ColdNfsRoute {
         if !self.primer.enabled.load(Ordering::Acquire) {
-            return None;
+            return ColdNfsRoute::Apfs;
         }
-        let operation = workspace.operation().ok()?;
-        let base = operation.workspace().base().ok()?;
+        let Ok(operation) = workspace.operation() else {
+            return ColdNfsRoute::Apfs;
+        };
+        let Ok(base) = operation.workspace().base() else {
+            return ColdNfsRoute::Apfs;
+        };
         let cache_key = content_cache_key(&base);
+        let serial = base.root().root_inode().serial();
+        if self.is_prime_failed(cache_key) {
+            return ColdNfsRoute::IncompatibleNfs {
+                root_serial: serial,
+            };
+        }
         if self.pool().has_parked(cache_key)
             || self.has_cached_root(cache_key)
             || self.has_primed_lazy(cache_key)
             || self.has_wal_root(cache_key)
         {
-            return None;
+            return ColdNfsRoute::Apfs;
         }
-        let serial = base.root().root_inode().serial();
+        let base_logical = workspace.base_logical();
+        let inode_count = inode_table_count(&base, operation.ports());
+        let exceeds_threshold = base_logical.is_none_or(|n| n > COLD_NFS_MIN_BYTES)
+            || inode_count.is_none_or(|n| n > COLD_NFS_MIN_INODES);
+        if !exceeds_threshold {
+            return ColdNfsRoute::Apfs;
+        }
         let (kind, has_wal) = classify_flat_root(&base, serial, operation.ports(), true);
         if !matches!(kind, FlatRootKind::General) || has_wal {
-            return None;
+            return ColdNfsRoute::Apfs;
         }
-        Some((cache_key, serial))
+        ColdNfsRoute::ColdNfsPrime {
+            cache_key,
+            root_serial: serial,
+            base_logical,
+        }
+    }
+
+    pub(crate) fn is_prime_failed(&self, cache_key: ObjectId) -> bool {
+        self.primer
+            .state
+            .lock()
+            .is_ok_and(|state| state.failed.contains(&cache_key))
+    }
+
+    pub(crate) fn mark_prime_failed(&self, cache_key: ObjectId) {
+        if let Ok(mut state) = self.primer.state.lock() {
+            if !state.failed.contains(&cache_key) {
+                if state.failed.len() >= MAX_FAILED_ROOTS {
+                    state.failed.pop_front();
+                }
+                state.failed.push_back(cache_key);
+            }
+        }
+    }
+
+    /// Enqueues debounced background priming of a freshly committed root from
+    /// clean Store content so a remount after commit stays on warm APFSX.
+    pub(crate) fn prime_after_commit(&self, workspace: &Arc<BoundWorkspace>, base_logical: u64) {
+        if !self.primer.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(operation) = workspace.operation() else {
+            return;
+        };
+        let Ok(base) = operation.workspace().base() else {
+            return;
+        };
+        let cache_key = content_cache_key(&base);
+        if self.has_cached_root(cache_key) || self.has_primed_lazy(cache_key) {
+            return;
+        }
+        self.enqueue_prime(workspace.clone(), cache_key, Some(base_logical), true);
     }
 
     /// Enqueues debounced background priming of `cache_key` (superseding any
     /// still-waiting unstarted prime so tight commit loops do zero wasted work).
-    pub(crate) fn prime(&self, workspace: Arc<BoundWorkspace>, cache_key: ObjectId) {
+    pub(crate) fn prime(
+        &self,
+        workspace: Arc<BoundWorkspace>,
+        cache_key: ObjectId,
+        base_logical: Option<u64>,
+    ) {
+        self.enqueue_prime(workspace, cache_key, base_logical, false);
+    }
+
+    fn enqueue_prime(
+        &self,
+        workspace: Arc<BoundWorkspace>,
+        cache_key: ObjectId,
+        base_logical: Option<u64>,
+        always_quiet: bool,
+    ) {
         let should_spawn = {
             let Ok(mut state) = self.primer.state.lock() else {
                 return;
@@ -255,14 +340,15 @@ impl ApfsCache {
                 state.seen.clear();
             }
             let seen_before = !state.seen.insert(cache_key);
-            let delay = if seen_before {
-                Duration::ZERO
-            } else {
+            let delay = if always_quiet || !seen_before {
                 PRIME_QUIET_WINDOW
+            } else {
+                Duration::ZERO
             };
             state.pending = Some(PendingPrime {
                 workspace,
                 cache_key,
+                base_logical,
                 ready_at: Instant::now() + delay,
             });
             self.primer.cv.notify_all();
@@ -334,17 +420,18 @@ impl ApfsCache {
                 }
             };
 
-            let permanent_fail = match self.prime_once(&job.workspace, job.cache_key) {
-                Ok(()) => false,
-                Err(PrimeError::Permanent(detail)) => {
-                    eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
-                    true
-                }
-                Err(PrimeError::Transient(detail)) => {
-                    eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
-                    false
-                }
-            };
+            let permanent_fail =
+                match self.prime_once(&job.workspace, job.cache_key, job.base_logical) {
+                    Ok(()) => false,
+                    Err(PrimeError::Permanent(detail)) => {
+                        eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
+                        true
+                    }
+                    Err(PrimeError::Transient(detail)) => {
+                        eprintln!("LAYERFS_APFS_PRIME skipped: {detail}");
+                        false
+                    }
+                };
             drop(job.workspace);
             if let Ok(mut state) = self.primer.state.lock() {
                 state.running.remove(&job.cache_key);
@@ -363,6 +450,7 @@ impl ApfsCache {
         &self,
         workspace: &BoundWorkspace,
         cache_key: ObjectId,
+        base_logical: Option<u64>,
     ) -> Result<(), PrimeError> {
         // The control reader: this Workspace may unmount while priming reads.
         let operation = workspace
@@ -377,8 +465,15 @@ impl ApfsCache {
                 "the Workspace base changed".to_owned(),
             ));
         }
+        let serial = base.root().root_inode().serial();
+        if !matches!(
+            classify_flat_root(&base, serial, operation.ports(), false).0,
+            FlatRootKind::General
+        ) {
+            return Ok(());
+        }
         let aux = open_aux_pool(workspace, PRIME_READERS);
-        let base_logical = workspace.base_logical();
+        let base_logical = base_logical.or_else(|| workspace.base_logical());
         let use_64g = base_logical.unwrap_or(0) > 14 * 1024 * 1024 * 1024;
         let (mut template_path, template) = if use_64g {
             self.load_64g_template().map_err(PrimeError::Transient)?

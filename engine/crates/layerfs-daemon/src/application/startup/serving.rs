@@ -110,8 +110,8 @@ pub fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<Export
             .and_then(Path::parent)
             .map_or_else(|| own.join("apfs-cache"), |p| p.join("apfs-cache"));
         config.enable_apfs(cache_root, own.join("apfs"));
-        // Unseen multi-directory roots mount over NFSv3 while their APFSX
-        // image is primed in the background (`workspace::apfs::prime`).
+        // Large unseen DB-free roots mount over NFSv3 first and prime in the
+        // background; committed roots also prime cleanly (`workspace::apfs::prime`).
         if let Some(apfs) = config.apfs.as_ref() {
             apfs.enable_cold_nfs();
         }

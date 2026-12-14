@@ -350,14 +350,18 @@ impl Service {
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
     ) -> Result<Exported, Stop> {
-        // An unseen multi-directory root goes over NFSv3 and is primed (`apfs::prime`).
+        // Large unseen multi-directory roots go over NFSv3 and are primed (`apfs::prime`).
         #[cfg(target_os = "macos")]
-        let primed = match serving.config.apfs.as_ref() {
-            Some(apfs) => match apfs.cold_nfs_root(workspace) {
-                Some((key, serial)) => Some((apfs, key, serial)),
-                None => return self.attach_apfs(serving, apfs, (token, name, target), workspace),
-            },
-            None => None,
+        let (primed, cached_root) = match serving.config.apfs.as_ref() {
+            Some(apfs) => {
+                match self.try_attach_apfs(serving, apfs, (token, name, target), workspace)? {
+                    super::super::apfs::service::ApfsAttach::Exported(e) => return Ok(e),
+                    super::super::apfs::service::ApfsAttach::ColdNfs(p, s) => {
+                        (p.map(|(k, l)| (apfs, k, l)), Some(s))
+                    }
+                }
+            }
+            None => (None, None),
         };
         let config = &serving.config;
         let point = MountPoint::select(&config.mounts, &self.targets, (token, name, target))
@@ -394,8 +398,6 @@ impl Service {
         let operation = workspace
             .operation()
             .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
-        #[cfg(target_os = "macos")]
-        let cached_root = primed.map(|(_, _, serial)| serial);
         #[cfg(not(target_os = "macos"))]
         let cached_root: Option<u64> = None;
         let root = cached_root
@@ -508,8 +510,8 @@ impl Service {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some((apfs, key, _)) = primed {
-            apfs.prime(workspace.clone(), key);
+        if let Some((apfs, key, base_logical)) = primed {
+            apfs.prime(workspace.clone(), key, base_logical);
         }
         Ok(Exported {
             backend: ExportBackend::Nfs(Arc::new(server)),
