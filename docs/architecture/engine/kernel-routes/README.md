@@ -74,9 +74,11 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   shared-memory direct I/O instead of `CRawDiskImage` (`diskimages-helper`).
   Each Workspace mounts in-process via `libc::mount("apfs", ...)`
   (`mount_apfs_volume`, zero `/sbin/mount_apfs` subprocess) at the selected mount
-  point (default or explicit `--path`) with `MNT_DONTBROWSE | MNT_AUTOMOUNTED |
-  MNT_NOATIME | MNT_IGNORE_OWNERSHIP | MNT_ASYNC | MNT_UNION` (when the directory
-  is verified empty, causing `fseventsd` and Spotlight to skip the volume with
+  point (default or explicit `--path`) with `MNT_DONTBROWSE | MNT_NOATIME |
+  MNT_IGNORE_OWNERSHIP | MNT_ASYNC | MNT_UNION` (omitting `MNT_AUTOMOUNTED`,
+  which leaves stale `FileIDTree` entries in `coreservicesd` across
+  unmount/eject and aborts on `dev_t` reuse; when the directory is verified
+  empty, `MNT_UNION` causes `fseventsd` and Spotlight to skip the volume with
   zero `.fseventsd` pollution) and — on freshly attached `General` volumes
   (`!is_parked && pooled_lease.is_none() && !is_tiny16k`) — holds a 12 ms
   `MNT_UNION` observation window before clearing `MNT_UNION` via in-process
