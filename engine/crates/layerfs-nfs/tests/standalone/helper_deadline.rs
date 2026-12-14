@@ -173,6 +173,40 @@ fn busy_refusal_keeps_the_os_words_without_the_helpers_advice() {
     assert_eq!(phase, MountPhase::Ready);
 }
 
+/// A plain client unmount the kernel refused (macOS `umount`'s
+/// `unmount(<path>): Operation not permitted`; a System Policy refusal,
+/// #1243) keeps `Retained(Detach)` and what the helper printed, and says
+/// where the refusal's cause is logged. Another failure gets no such words.
+#[test]
+fn a_kernel_refused_unmount_says_where_its_cause_is_logged() {
+    let refused = |label: &str, words: &str| {
+        run_case(
+            label,
+            Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo \"umount: unmount({{dir}}): {words}\" >&2; exit 1"),
+            ]),
+            || {},
+        )
+    };
+    let (reply, phase) = refused("eperm", "Operation not permitted");
+    assert_eq!(phase, MountPhase::Retained);
+    assert!(
+        reply.contains(
+            "): Operation not permitted; a macOS policy that refused it is named in the kernel log"
+        ) && reply.contains("file-unmount")
+            && reply.contains("judges this helper as the app that started the daemon"),
+        "{reply}"
+    );
+    let (reply, phase) = refused("eacces", "Permission denied");
+    assert_eq!(phase, MountPhase::Retained);
+    assert!(
+        reply.contains("): Permission denied") && !reply.contains("System Policy"),
+        "{reply}"
+    );
+}
+
 fn wait_reaped(serving: &ExportServing, pid: u32, limit: Duration) -> String {
     let deadline = Instant::now() + limit;
     loop {

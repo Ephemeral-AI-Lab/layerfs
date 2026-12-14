@@ -176,7 +176,11 @@ impl Helpers {
         match status {
             Ok(status) if status.success() => Ran::Done,
             Ok(status) => {
-                let detail = format!("{status}: {}", without_advice(output.trim()));
+                let detail = format!(
+                    "{status}: {}{}",
+                    without_advice(output.trim()),
+                    refused_cause(&output)
+                );
                 if output.to_ascii_lowercase().contains("busy") {
                     Ran::Busy(detail)
                 } else {
@@ -251,6 +255,28 @@ fn without_advice(output: &str) -> String {
         .map(|line| line.strip_suffix(DISKUTIL_ADVICE).unwrap_or(line))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The end of what macOS `umount` prints when the kernel refuses the
+/// `unmount(2)` call itself: `unmount(<path>): Operation not permitted`.
+const REFUSED: &str = "): Operation not permitted";
+
+/// Where such a refusal's cause is (#1243): a macOS policy that refuses an
+/// unmount writes its name to the kernel log, and its System Policy judges
+/// the helper as the app whose process started this daemon, not as the
+/// caller, so the caller's own `umount` may pass.
+const REFUSED_CAUSE: &str = "; a macOS policy that refused it is named in the kernel log (`log show --last 1h --predicate 'sender == \"Sandbox\" AND eventMessage CONTAINS \"file-unmount\"'`), and a `System Policy` refusal judges this helper as the app that started the daemon";
+
+/// [`REFUSED_CAUSE`] when a line of the helper's answer is macOS `umount`'s
+/// kernel refusal; empty for every other answer.
+fn refused_cause(output: &str) -> &'static str {
+    let refused = (output.lines())
+        .any(|line| line.contains("unmount(") && line.trim_end().ends_with(REFUSED));
+    if refused {
+        REFUSED_CAUSE
+    } else {
+        ""
+    }
 }
 
 fn drain(pipes: &mut [Box<dyn Read>], output: &mut Vec<u8>) {
