@@ -18,10 +18,16 @@ use apfs_merge::{apfs_service, bind, branch_of, commit, commit_other, ino, mount
 use fixture::Fixture;
 use layerfs_daemon::application::internals::apfs::lazy_oracle_enabled;
 use layerfs_daemon::workspace::fault::{arm, FaultPoint};
+use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
 use layerfs_history::CommitOutcome;
-use layerfs_protocol::daemon::Reply;
+use layerfs_protocol::daemon::{
+    Activity, DetachDisposition, MountPhase, Reply, Request, TeardownStage, UnmountControl,
+};
 use std::fs::{self, File};
 use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 #[test]
 fn unprovable_merged_install_takes_the_full_reset_and_later_commits_work() {
@@ -121,5 +127,222 @@ fn unprovable_merged_install_takes_the_full_reset_and_later_commits_work() {
     drop(guard);
     other.close().unwrap();
     drop(service);
+    f.cleanup();
+}
+
+fn mount_fstype(dir: &Path) -> String {
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let out = Command::new("/sbin/mount").output().unwrap();
+    let needle = format!(" on {} (", real.display());
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|line| line.contains(&needle))
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn attached_images_under(root: &Path) -> Vec<String> {
+    let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let out = Command::new("/usr/bin/hdiutil")
+        .arg("info")
+        .output()
+        .unwrap();
+    let raw_needle = root.to_string_lossy();
+    let real_needle = real.to_string_lossy();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| {
+            line.starts_with("image-path")
+                && (line.contains(raw_needle.as_ref()) || line.contains(real_needle.as_ref()))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn wait_until_gone(mut check: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn apfs_config(root: &Path, mounts: &str) -> ExportServingConfig {
+    let mounts = root.join(mounts);
+    fs::create_dir_all(&mounts).unwrap();
+    let helper = Helper(vec!["/usr/bin/true".into()]);
+    let mut cfg = ExportServingConfig::new(
+        mounts,
+        nix::unistd::getuid().as_raw(),
+        nix::unistd::getgid().as_raw(),
+        Mounter {
+            mount: helper.clone(),
+            unmount: helper.clone(),
+            force: helper,
+            ..Mounter::host()
+        },
+    );
+    cfg.enable_apfs(root.join("apfs-cache"), root.join("apfs"));
+    cfg
+}
+
+#[test]
+fn force_unmount_non_ebusy_failure_retains_record_and_recovers() {
+    let f = Fixture::new("apfs-fault-unmount");
+    let branch = branch_of(&f);
+    let service = apfs_service(&f, "mounts");
+    let (mut guard, root) = mount(&service, branch, 221);
+    let token = guard.token.unwrap();
+    let overlay = f.host.directory.join(format!("{}.sqlite", token.namespace));
+
+    assert!(
+        mount_fstype(&root).contains("(apfs,"),
+        "expected APFS mount"
+    );
+    assert!(overlay.is_file(), "expected overlay file");
+    assert!(
+        !attached_images_under(&f.host.directory).is_empty(),
+        "expected attached APFSX disk image"
+    );
+
+    // 1. EBUSY on ForceUnmount keeps Busy retained custody and stays restartable.
+    let busy_err = {
+        let _fault = arm(FaultPoint::ApfsForceUnmountEbusy);
+        service
+            .execute_control(&Request::ForceUnmount {
+                token,
+                relinquish_unknown: false,
+            })
+            .expect_err("EBUSY force unmount must fail Retained")
+    };
+    match &busy_err {
+        Failure::Retained(custody) => {
+            assert_eq!(custody.stage, TeardownStage::Detach);
+            assert!(!custody.detached);
+            assert_eq!(
+                custody.forced.as_ref().map(|facts| facts.detach),
+                Some(DetachDisposition::Busy)
+            );
+        }
+        other => panic!("expected Retained(Busy), got {other:?}"),
+    }
+    assert!(overlay.is_file());
+    assert!(mount_fstype(&root).contains("(apfs,"));
+
+    // 2. Non-EBUSY (EPERM) on ForceUnmount must NOT report Detached/Unmounted:
+    //    it must retain custody with DetachDisposition::Failed and keep records/mount intact.
+    let perm_err = {
+        let _fault = arm(FaultPoint::ApfsForceUnmountEperm);
+        service
+            .execute_control(&Request::ForceUnmount {
+                token,
+                relinquish_unknown: false,
+            })
+            .expect_err("EPERM force unmount must fail Retained, not Detached")
+    };
+    match &perm_err {
+        Failure::Retained(custody) => {
+            assert_eq!(custody.stage, TeardownStage::Detach);
+            assert!(!custody.detached);
+            assert_eq!(
+                custody.forced.as_ref().map(|facts| facts.detach),
+                Some(DetachDisposition::Failed)
+            );
+            assert!(
+                custody.detail.contains("Operation not permitted"),
+                "expected EPERM detail, got: {}",
+                custody.detail
+            );
+        }
+        other => panic!("expected Retained(Failed), got {other:?}"),
+    }
+
+    // Status, retained export, overlay file, mount point and attached disk are all preserved.
+    let Reply::Status(state) = service
+        .execute_control(&Request::Status(token))
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Status reply");
+    };
+    assert_eq!(state.activity, Activity::Uncertain);
+    let kernel = state.kernel.expect("expected retained kernel status");
+    assert_eq!(kernel.phase, MountPhase::Retained);
+    assert!(!kernel.detached);
+    assert!(service.retained_export(token).unwrap().is_some());
+    assert!(
+        overlay.is_file(),
+        "overlay must stay on failed force unmount"
+    );
+    assert!(
+        mount_fstype(&root).contains("(apfs,"),
+        "mount point must still be mounted"
+    );
+    assert!(
+        !attached_images_under(&f.host.directory).is_empty(),
+        "disk image must still be attached"
+    );
+
+    // Subsequent Unmount / ForceUnmount keep the Failed custody untouched.
+    let repeat_err = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .expect_err("subsequent Unmount must keep Retained custody");
+    assert!(matches!(
+        &repeat_err,
+        Failure::Retained(custody)
+            if custody.stage == TeardownStage::Detach
+                && !custody.detached
+                && custody.forced.as_ref().map(|facts| facts.detach) == Some(DetachDisposition::Failed)
+    ));
+
+    // 3. Recovery: drop daemon service, unmount cleanly, and run ExportServing::reclaim().
+    guard.token = None;
+    drop(guard);
+    drop(service);
+    layerfs_os::process::unmount_path(&root, false).unwrap();
+    let _ = ExportServing::start(apfs_config(&f.host.directory, "mounts")).reclaim();
+    assert!(mount_fstype(&root).is_empty(), "mount leaked after reclaim");
+    assert!(
+        attached_images_under(&f.host.directory).is_empty(),
+        "disk image leaked after reclaim"
+    );
+    assert!(!f.host.directory.join("apfs").exists());
+
+    // 4. Success path: normal ForceUnmount with no fault tears down cleanly.
+    std::thread::sleep(Duration::from_secs(15));
+    let service2 = apfs_service(&f, "mounts2");
+    let (mut guard2, root2) = mount(&service2, branch, 222);
+    let token2 = guard2.token.unwrap();
+    let overlay2 = f
+        .host
+        .directory
+        .join(format!("{}.sqlite", token2.namespace));
+    fs::write(root2.join("dirty.txt"), b"temp\n").unwrap();
+
+    let ok = service2
+        .execute_control(&Request::ForceUnmount {
+            token: token2,
+            relinquish_unknown: true,
+        })
+        .expect("normal ForceUnmount must succeed");
+    guard2.token = None;
+    let Reply::ForceUnmounted(done) = ok.reply else {
+        panic!("expected ForceUnmounted, got {:?}", ok.reply);
+    };
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    assert!(
+        !overlay2.is_file(),
+        "successful ForceUnmount must delete overlay"
+    );
+    drop(guard2);
+    drop(service2);
+    wait_until_gone(
+        || mount_fstype(&root2).is_empty() && attached_images_under(&f.host.directory).is_empty(),
+        "normal ForceUnmount eject",
+    );
+    let _ = fs::remove_dir_all(&root2);
     f.cleanup();
 }
