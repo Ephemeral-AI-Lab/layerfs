@@ -402,3 +402,32 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
         std::fs::remove_dir_all(home).unwrap();
     }
 }
+
+/// A `Busy` unmount at `unmount:kernel` attaches the mount `path` in `next`
+/// so the caller can name `lsof +D <path>`, and leaves the Workspace usable.
+#[test]
+fn a_busy_kernel_unmount_attaches_mount_path_and_leaves_workspace_usable() {
+    let (home, sent) = mounted(ControlCode::Busy, "unmount:kernel");
+    let refused = unmount(&home, false).expect_err("busy");
+    assert_eq!(refused.code, "Busy");
+    assert_eq!(refused.detail.get_text("phase"), Some("unmount:kernel"));
+    assert_eq!(
+        refused
+            .detail
+            .get("next")
+            .and_then(|next| next.get_text("path")),
+        Some(MOUNT),
+        "{refused:?}"
+    );
+    let discarded = unmount(&home, true);
+    assert!(
+        discarded.is_ok(),
+        "the discarding unmount reaches the daemon: {discarded:?}"
+    );
+    assert_eq!(*sent.lock().unwrap(), ["unmount", "discard"]);
+    SANDBOXES
+        .lock()
+        .unwrap()
+        .retain(|(directory, _), _| !directory.starts_with(&home));
+    std::fs::remove_dir_all(home).unwrap();
+}

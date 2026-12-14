@@ -6,7 +6,7 @@
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{refused, with_fix, Outcome, NEXT};
 use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::family::sandbox_of;
@@ -526,35 +526,71 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> S
 }
 
 /// A Workspace a process holds, with its `fix`; `ws` is already a shell
-/// word. Over NFS (macOS) one forced client unmount ends the Workspace and
-/// leaves the holder running; it drops uncommitted changes with no `Dirty`
-/// check, also ones the holder writes after this refusal, so the fix always
-/// names `--discard --force`, after the Commit that keeps the changes when
-/// the call did not discard. Over FUSE the kernel refuses the forced detach
-/// while the holder lives, and without an abort control the forced attempt
-/// keeps the Workspace retained, so the fix names no `--force`: commit to
-/// keep the changes, stop the holder, then unmount.
+/// word. Tell the user that a process holds the mount directory (naming any
+/// processes already detected), how to inspect with `lsof +D <path>`, and to
+/// exit or close it and retry. Over NFS (macOS) `--discard --force` is a last
+/// resort that ends the Workspace immediately, leaves the holding process
+/// running, and drops all uncommitted changes, including any written after
+/// this refusal. Over FUSE the kernel refuses the forced detach while the
+/// holder lives, and without an abort control the forced attempt keeps the
+/// Workspace retained, so the fix names no `--force`.
 fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
     let commit = format!("layerfs workspace commit {ws}");
+    let next = refusal.detail.get(NEXT);
+    let path = next.and_then(|map| map.get_text("path"));
+    let holders: Vec<&str> = match next.and_then(|map| map.get("holders")) {
+        Some(SdkValue::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                SdkValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let place = path.unwrap_or("the mount folder");
+    let check_path = path.map(shell_word).unwrap_or_else(|| "<path>".to_owned());
+    let inspect = format!("lsof +D {check_path}");
+    let held_by = match holders.is_empty() {
+        true => String::new(),
+        false => format!("; held by: {}", holders.join(", ")),
+    };
+    let retry = match discard {
+        true => format!("layerfs workspace unmount {ws} --discard"),
+        false => format!("layerfs workspace unmount {ws}"),
+    };
     if nfs {
-        refusal.message.push_str(
-            "; a forced unmount ends the Workspace, leaves the holding process running \
-             and drops every uncommitted change, including any written after this refusal",
-        );
         let force = format!("layerfs workspace unmount {ws} --discard --force");
-        return match discard {
-            true => with_fix(refusal, force),
-            false => with_fix(refusal, format!("{commit} && {force}")),
+        refusal.message.push_str(&format!(
+            "; a process is holding {place} (an open file, editor, or a shell in that folder{held_by}); \
+             inspect with `{inspect}`, exit or close it, then retry `{retry}`; \
+             as a last resort, `{force}` ends the Workspace immediately, leaves the holding process running, \
+             and drops all uncommitted changes, including any written after this refusal"
+        ));
+        let fix = match discard {
+            true => format!(
+                "{retry} # after exiting processes holding {check_path} (check: {inspect}); \
+                 last resort (drops all uncommitted changes): {force}"
+            ),
+            false => format!(
+                "{retry} # after exiting processes holding {check_path} (check: {inspect}; \
+                 commit first to keep changes: {commit}); \
+                 last resort (drops all uncommitted changes): {force}"
+            ),
         };
+        return with_fix(refusal, fix);
     }
-    refusal.message.push_str(
-        "; stop the process that holds the mount (an open file, a shell in its folder), \
-         then unmount again: a forced unmount cannot end the Workspace while it runs",
-    );
+    refusal.message.push_str(&format!(
+        "; a process is holding {place} (an open file, editor, or a shell in that folder{held_by}); \
+         inspect with `{inspect}`, exit or close it, then unmount again: \
+         a forced unmount cannot end the Workspace while it runs"
+    ));
     let fix = match discard {
-        true => format!("layerfs workspace unmount {ws} --discard # once that process has stopped"),
+        true => format!(
+            "{retry} # once processes holding {check_path} have stopped (check: {inspect})"
+        ),
         false => format!(
-            "{commit} # keeps the changes; once that process has stopped: layerfs workspace unmount {ws}"
+            "{commit} # keeps the changes; once processes holding {check_path} have stopped (check: {inspect}): {retry}"
         ),
     };
     with_fix(refusal, fix)
