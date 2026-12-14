@@ -471,3 +471,81 @@ fn apfs_general_mount_clears_union_off_critical_path_preserving_stamp() {
     owner3.stop().unwrap();
     f.cleanup();
 }
+
+#[test]
+fn apfs_general_busy_unmount_does_not_strand_union() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let mount_flags = |path: &Path| -> u32 {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut st: nix::libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { nix::libc::statfs(c_path.as_ptr(), &mut st) }, 0);
+        st.f_flags
+    };
+    let union_bit = nix::libc::MNT_UNION as u32;
+    let f = crate::fixture::Fixture::new("apfs-busy-union-probe");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc1 = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        f.host.directory.join("apfs1"),
+    );
+    let (g0, p0) = mount_ws(&svc1, branch, 96);
+    fs::create_dir_all(p0.join("d")).unwrap();
+    fs::write(p0.join("d/inner.txt"), b"inner\n").unwrap();
+    commit_ws(&svc1, g0.token.unwrap(), "seed");
+    unmount_ws(g0, false);
+    let (g1, _p1) = mount_ws(&svc1, branch, 97);
+    unmount_ws(g1, false);
+    drop(svc1);
+
+    let owner2 = Owner::start(
+        &f.host.directory.join("overlay2.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc2 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner2,
+        f.host.directory.join("mounts2"),
+        apfs_cache,
+        f.host.directory.join("apfs2"),
+    );
+    let (g2, p2) = mount_ws(&svc2, branch, 98);
+    let flags_before = mount_flags(&p2);
+    let mut holder = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&p2)
+        .spawn()
+        .unwrap();
+    let refused = svc2.execute_control(&Request::Unmount(UnmountControl {
+        token: g2.token.unwrap(),
+        discard: true,
+    }));
+    match refused {
+        Err(layerfs_daemon::workspace::Failure::Kernel(failure)) => {
+            assert_eq!(failure.code, layerfs_protocol::daemon::ControlCode::Busy);
+        }
+        other => panic!("expected a real EBUSY from the held mount: {other:?}"),
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let flags_after = mount_flags(&p2);
+    println!("BUSY_UNION flags_before={flags_before:#x} flags_after={flags_after:#x}");
+    assert_eq!(
+        flags_after & union_bit,
+        0,
+        "a Busy unmount must not cancel the only pending MNT_UNION clear"
+    );
+    unmount_ws(g2, true);
+    drop(svc2);
+    owner2.stop().unwrap();
+    f.cleanup();
+}

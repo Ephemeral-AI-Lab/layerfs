@@ -84,8 +84,10 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   `mount(2)` succeeds while a cancellable per-export `UnionClearer` thread
   holds the 12 ms `MNT_UNION` observation window off the mount critical path
   and clears `MNT_UNION` via in-process `MNT_UPDATE` (`clear_apfs_union_at`,
-  preserving `volume_mod_stamp` and always cancelled and joined before
-  `unmount(2)` or error unwind) so cold directory tree lookups run at full
+  preserving `volume_mod_stamp`, always paused and joined before `unmount(2)` or
+  error unwind, resumed if `unmount(2)` leaves the mount live via `Busy` or
+  non-detached `Failed`, and completed synchronously on thread-spawn failure)
+  so cold directory tree lookups run at full
   non-union APFS speed; pooled empty slices, `Tiny16k` volumes, and warm parked
   volumes keep `MNT_UNION` for fast `unmount(2)` teardown.
 - **16 KiB / 64 GiB sparse-raw templates, pre-staged Sandbox devices, warm

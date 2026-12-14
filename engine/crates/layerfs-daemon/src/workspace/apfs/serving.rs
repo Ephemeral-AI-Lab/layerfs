@@ -36,61 +36,119 @@ use std::{
 
 const UNION_CLEAR_DELAY: Duration = Duration::from_millis(12);
 
+struct ClearState {
+    paused: bool,
+    done: bool,
+}
+
 pub(crate) struct UnionClearer {
-    state: Arc<(Mutex<bool>, Condvar)>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    real_mnt: PathBuf,
+    deadline: Instant,
+    shared: Arc<(Mutex<ClearState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn clear_after_deadline(real_mnt: &Path, deadline: Instant, shared: &(Mutex<ClearState>, Condvar)) {
+    let (lock, cv) = shared;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.paused && !state.done {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            state.done = true;
+            let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
+            return;
+        };
+        let (guard, res) = cv
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        if res.timed_out() && !state.paused && !state.done {
+            state.done = true;
+            let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
+            return;
+        }
+    }
+}
+
+fn start_union_worker(
+    real_mnt: PathBuf,
+    deadline: Instant,
+    shared: Arc<(Mutex<ClearState>, Condvar)>,
+) -> Option<JoinHandle<()>> {
+    let bg_mnt = real_mnt.clone();
+    let bg_shared = Arc::clone(&shared);
+    match std::thread::Builder::new()
+        .name("layerfs-apfs-clear-union".into())
+        .spawn(move || clear_after_deadline(&bg_mnt, deadline, &bg_shared))
+    {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            clear_after_deadline(&real_mnt, deadline, &shared);
+            None
+        }
+    }
 }
 
 impl UnionClearer {
     pub(crate) fn spawn(mount_point: PathBuf) -> Self {
         let real_mnt = fs::canonicalize(&mount_point).unwrap_or(mount_point);
-        let state = Arc::new((Mutex::new(false), Condvar::new()));
-        let bg = Arc::clone(&state);
-        let handle = std::thread::Builder::new()
-            .name("layerfs-apfs-clear-union".into())
-            .spawn(move || {
-                let (lock, cv) = &*bg;
-                let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let deadline = Instant::now() + UNION_CLEAR_DELAY;
-                while !*cancelled {
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
-                    };
-                    let (guard, res) = cv
-                        .wait_timeout(cancelled, left)
-                        .unwrap_or_else(|e| e.into_inner());
-                    cancelled = guard;
-                    if res.timed_out() {
-                        break;
-                    }
-                }
-                if !*cancelled {
-                    let _ = layerfs_os::process::clear_apfs_union_at(&real_mnt);
-                }
-            })
-            .ok();
+        let deadline = Instant::now() + UNION_CLEAR_DELAY;
+        let shared = Arc::new((
+            Mutex::new(ClearState {
+                paused: false,
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker = start_union_worker(real_mnt.clone(), deadline, Arc::clone(&shared));
         Self {
-            state,
-            handle: Mutex::new(handle),
+            real_mnt,
+            deadline,
+            shared,
+            worker: Mutex::new(worker),
         }
     }
 
-    pub(crate) fn cancel(&self) {
-        let (lock, cv) = &*self.state;
+    pub(crate) fn pause(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cv) = &*self.shared;
         {
-            let mut cancelled = lock.lock().unwrap_or_else(|e| e.into_inner());
-            *cancelled = true;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.paused = true;
             cv.notify_all();
         }
-        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        let (lock, _) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.done {
+                return;
+            }
+            state.paused = false;
+        }
+        if Instant::now() >= self.deadline {
+            clear_after_deadline(&self.real_mnt, self.deadline, &self.shared);
+            return;
+        }
+        *worker = start_union_worker(
+            self.real_mnt.clone(),
+            self.deadline,
+            Arc::clone(&self.shared),
+        );
     }
 }
 
 impl Drop for UnionClearer {
     fn drop(&mut self) {
-        self.cancel();
+        self.pause();
     }
 }
 
@@ -623,6 +681,12 @@ impl ApfsExport {
         self.pooled.is_some()
     }
 
+    pub(crate) fn resume_union_clear(&self) {
+        if let Some(ref uc) = self.union_clearer {
+            uc.resume();
+        }
+    }
+
     pub(crate) fn detach(
         &self,
         force: bool,
@@ -630,7 +694,7 @@ impl ApfsExport {
         async_eject: bool,
     ) -> DetachOutcome {
         if let Some(ref uc) = self.union_clearer {
-            uc.cancel();
+            uc.pause();
         }
         let out = if self.pooled.is_some() || (!force && keep_attached) || async_eject {
             self.cache.unmount_only(&self.mount_point, force)

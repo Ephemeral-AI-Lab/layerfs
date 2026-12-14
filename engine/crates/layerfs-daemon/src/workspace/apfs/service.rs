@@ -685,6 +685,7 @@ impl Service {
         match apfs.detach(false, plan.park_root.is_some(), async_eject) {
             DetachOutcome::Detached => {}
             DetachOutcome::Busy(detail) => {
+                apfs.resume_union_clear();
                 let exported = export_guard.disarm();
                 self.settle(token, Kernel::Exported(Box::new(exported)), prior);
                 return Err(kernel_failure(
@@ -702,6 +703,7 @@ impl Service {
                         )
                     });
                 if !gone {
+                    apfs.resume_union_clear();
                     let exported = export_guard.disarm();
                     return Err(self.keep_export(
                         token,
@@ -743,6 +745,7 @@ impl Service {
                         )
                     });
                 if !gone {
+                    apfs.resume_union_clear();
                     let (detach, detail) = match other {
                         DetachOutcome::Busy(detail) => (DetachDisposition::Busy, detail),
                         DetachOutcome::Failed(detail) => (DetachDisposition::Failed, detail),
