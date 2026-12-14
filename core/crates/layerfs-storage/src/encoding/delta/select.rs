@@ -581,7 +581,7 @@ pub(crate) fn select_after_trial(
     // The ring's proposal and the payload's signature when the similarity ring
     // proposed the candidate: such an object that wins as PREFIX may join the
     // ring itself (#88).
-    let mut from_ring: Option<(ObjectId, [u64; 8])> = None;
+    let mut from_ring: Option<(ObjectId, [u64; 8], Option<bool>)> = None;
     let candidate = match role {
         // The caller already knows the correspondence, so exactly the first
         // supplied candidate is considered - but only after the same eligibility
@@ -620,11 +620,11 @@ pub(crate) fn select_after_trial(
             None => {
                 let sig = prehashed.unwrap_or_else(|| signature(raw));
                 input.candidates.ensure_loaded(input.connection)?;
-                let found = input.candidates.propose(id, &sig);
+                let found = input.candidates.propose_with_status(id, &sig);
                 match found {
-                    Some(id) => match probe(input, id, role)? {
+                    Some((id, before_save)) => match probe(input, id, role)? {
                         true => {
-                            from_ring = Some((id, sig));
+                            from_ring = Some((id, sig, before_save));
                             Some(id)
                         }
                         false => None,
@@ -734,7 +734,7 @@ pub(crate) fn select_after_trial(
         );
         input.counters.note_depth(role, depth);
         input.counters.prefix_selected = input.counters.prefix_selected.saturating_add(1);
-        if let (Some((proposal, sig)), PackLane::WholeFile) = (from_ring, lane) {
+        if let (Some((proposal, sig, before_save)), PackLane::WholeFile) = (from_ring, lane) {
             // A PREFIX winner the ring proposed a base for joins the ring when
             // that proposal came from an earlier Save, so the next version at a
             // new path finds this one rather than the first (#88). Proposals of
@@ -744,7 +744,9 @@ pub(crate) fn select_after_trial(
             // Save admits is never proposed back to it (`Candidates::propose`).
             // An object whose declared base was used never enters the ring.
             input.candidates.ensure_loaded(input.connection)?;
-            if input.candidates.admitted_before_save(proposal) {
+            let before_save =
+                before_save.unwrap_or_else(|| input.candidates.admitted_before_save(proposal));
+            if before_save {
                 input.candidates.admit(id, sig, proposal);
             }
         }

@@ -34,6 +34,18 @@ fn version(len: usize, version: usize) -> Vec<u8> {
     raw
 }
 
+fn seeded_file(seed: u64) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ seed;
+    (0..1024)
+        .map(|_| {
+            state ^= state.wrapping_shl(7);
+            state ^= state.wrapping_shr(9);
+            state ^= state.wrapping_shl(8);
+            state as u8
+        })
+        .collect()
+}
+
 fn object(raw: &[u8], base: Option<ObjectId>) -> FinalizedObject {
     let object =
         FinalizedObject::new(ObjectRole::WholeFile, support::assembled_small_object(raw)).unwrap();
@@ -293,4 +305,35 @@ fn a_winner_admitted_in_a_save_is_never_proposed_back_to_that_save() {
     let mut all = first.to_vec();
     all.extend(second);
     assert_reads_back(&metadata, &all);
+}
+
+#[test]
+fn a_remapped_proposal_evicted_in_the_same_save_does_not_admit_the_winner() {
+    const RING_SLOTS: usize = 8_192;
+
+    let metadata = store();
+    let first = object(&version(1024, 0), None);
+    save_each(&metadata, std::slice::from_ref(&first));
+
+    let second = object(&version(1024, 1), None);
+    let third = object(&version(1024, 2), None);
+    let storage = Storage::new(metadata.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(second.clone()).unwrap();
+    for seed in 0..RING_SLOTS - 1 {
+        save.accept(object(&seeded_file(seed as u64), None))
+            .unwrap();
+    }
+    save.accept(third.clone()).unwrap();
+    let outcome = save.finish().unwrap();
+
+    assert!(outcome.prefix_records >= 2, "{outcome:?}");
+    let ids = ring_ids(&metadata);
+    assert!(!ids.contains(&first.id()), "the original was evicted");
+    assert!(ids.contains(&second.id()), "its newer delta remains");
+    assert!(
+        !ids.contains(&third.id()),
+        "a winner whose remapped proposal was evicted stays out of the ring"
+    );
+    assert_reads_back(&metadata, &[first, second, third]);
 }
