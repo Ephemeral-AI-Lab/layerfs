@@ -1,20 +1,16 @@
-//! First mount of an unseen tree over NFSv3, then an APFSX image of that
-//! tree for the mounts after it.
+//! Cold-NFS routing for large unseen roots and debounced background APFSX
+//! priming (`apfs-cache/roots/` and `PrimedLazy`).
 //!
-//! A cold mount of a multi-directory root that no parked volume, cached
-//! image, or in-memory primed lazy backing serves pays, before Ready, the whole
-//! APFSX synthesis plus one `DiskImages2` attach and container probe. When the
-//! daemon enables it ([`ApfsCache::enable_cold_nfs`], production startup only),
-//! such a root (with no SQLite WAL database regular files at root) is mounted
-//! over the loopback NFSv3 export instead, whose mount reads nothing ahead.
+//! When enabled at production startup ([`ApfsCache::enable_cold_nfs`]), unseen
+//! small/medium roots (`<= COLD_NFS_MIN_INODES` and `<= COLD_NFS_MIN_BYTES`)
+//! mount directly on APFSX, while larger DB-free `General` roots mount over
+//! loopback NFSv3 first so mount avoids upfront synthesis and attach. Known
+//! APFS-incompatible roots route straight to NFSv3 without priming.
 //!
-//! Background priming uses one low-QoS debounced worker that waits a short
-//! quiet window ([`PRIME_QUIET_WINDOW`]) before reading the Store so short
-//! one-shot `Exec`/`Commit` calls and tight mount-commit-unmount loops pay
-//! zero background CPU/SQLite/SSD contention. Sustained mounts (or a second
-//! mount of the same root in the same daemon) synthesize and promote roots up
-//! to [`LOCAL_SYNTH_MAX_BYTES`] into `apfs-cache/roots/` and retain larger
-//! roots in a 1-entry in-memory `PrimedLazy` cache keyed by content identity.
+//! One utility-QoS debounced worker (`PRIME_QUIET_WINDOW`) primes both
+//! cold-NFS roots and freshly committed `General` roots cleanly from the Store:
+//! roots up to [`LOCAL_SYNTH_MAX_BYTES`] are promoted into `apfs-cache/roots/`,
+//! and larger roots are kept in the 1-entry in-memory `PrimedLazy` cache.
 use super::{
     image::{content_cache_key, ApfsCache, DetachOutcome, PrimedLazy},
     materialize::materialize_root,
@@ -218,7 +214,8 @@ fn try_detach_retained(item: &RetainedPrime) -> bool {
 }
 
 impl ApfsCache {
-    /// Mounts unseen multi-directory roots over NFSv3 first ([module docs](self)).
+    /// Enables cold-NFS routing for large unseen DB-free `General` roots and
+    /// background priming for cold-NFS and post-commit roots ([module docs](self)).
     pub(crate) fn enable_cold_nfs(&self) {
         self.primer.enabled.store(true, Ordering::Release);
     }
