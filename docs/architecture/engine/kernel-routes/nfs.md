@@ -95,8 +95,12 @@ does, and the bytes already received stay buffered.
 
 The same serial always encodes to the same bytes for one mount. The tag key is
 drawn once per export; it makes guessing costly and does not authenticate.
-`fileid` in every `fattr3` is the serial
-([`attributes.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/attributes.rs)).
+`fileid` in every `fattr3`, READDIR entry, `.` and `..` is the inode number
+the FUSE route shows for the same serial: 1 for the mount's root, the serial
+plus one for any other ([`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs),
+[`attributes.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/attributes.rs)).
+A git index written through a host mount therefore matches a Sandbox's FUSE
+mount (#1254). Handles still carry the serial.
 
 | Synthetic-kernel bound | Value | On reaching it | Source |
 | --- | --- | --- | --- |
@@ -362,7 +366,7 @@ themselves and the main file names of the inodes that hold one - carrying the
 directory serial, the name, the main inode the export's name index gave the
 name, which part of the companion index answered it (`route=name` for the
 companion's own name key, `route=inode` for the main inode, `route=none` when
-neither did), the companion serial a reply carries as its fileid, and the
+neither did), the companion serial (a reply's fileid is that serial plus one), and the
 status the client is answered. A CREATE that finds the companion already held
 says whether it would truncate it (`existing-truncate`), a SETATTR of a `._`
 file is traced by handle, `BIND` shows a main name the kernel table

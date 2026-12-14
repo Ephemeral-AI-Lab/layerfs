@@ -755,8 +755,8 @@ fn open_named(
     .map_err(|error| format!("cannot open it to write it out: {error}"))?;
     let stat = fstat(&file).map_err(|error| format!("cannot read its attributes: {error}"))?;
     // The kernel inode of a serial other than the root is the serial plus
-    // one (`layerfs_fuse::attributes::Identity::inode`); a file open for
-    // writing is never the root directory. The device is the mount's own.
+    // one (`layerfs_vfs::inode_number`, on both kernel routes); a file open
+    // for writing is never the root directory. The device is the mount's own.
     if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG
         || Some(stat.st_ino) != serial.checked_add(1)
         || stat.st_dev != device

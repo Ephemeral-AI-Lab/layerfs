@@ -65,11 +65,12 @@ pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
 
 /// One mode-preserving chmod of each path below `root`, through the host's
 /// NFS client, in order and at most once each. A symbolic link (chmod would
-/// follow it), a path that is gone and a path that now names another inode
-/// than its serial are skipped. Each chmod asks the mode the client shows
-/// and is marked with exactly that mode first, so the export answers it
-/// without a change; a client chmod to another mode is still applied, and
-/// stays (see `layerfs_nfs::kernel::refresh`). Stops when the export is gone.
+/// follow it), a path that is gone and a path whose inode number is not its
+/// serial's `fileid` (it names another inode) are skipped. Each chmod asks
+/// the mode the client shows and is marked with exactly that mode first, so
+/// the export answers it without a change; a client chmod to another mode is
+/// still applied, and stays (see `layerfs_nfs::kernel::refresh`). Stops when
+/// the export is gone.
 fn refresh(root: &std::path::Path, refresher: &layerfs_nfs::Refresher, paths: &[(u64, PathBuf)]) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for (serial, path) in paths {
@@ -77,7 +78,7 @@ fn refresh(root: &std::path::Path, refresher: &layerfs_nfs::Refresher, paths: &[
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if metadata.file_type().is_symlink() || metadata.ino() != *serial {
+        if metadata.file_type().is_symlink() || Some(metadata.ino()) != refresher.fileid(*serial) {
             continue;
         }
         let mode = metadata.mode() & 0o7777;

@@ -378,7 +378,7 @@ fn readdirplus_reports_inode_edits_under_inherited_names() {
         .kernel_directory_visit(
             resident,
             rig.mount,
-            client.getattr(&src).unwrap().fileid,
+            client::serial(&src),
             descriptor,
             layerfs_vfs::KernelDirectoryRead {
                 offset: 2,
@@ -403,7 +403,7 @@ fn readdirplus_reports_inode_edits_under_inherited_names() {
             .into_iter()
             .map(|name| layerfs_overlay::KernelDirectoryAttributeCandidate {
                 name: name.to_vec(),
-                serial: current.fileid,
+                serial: client::serial(&file),
                 inherited_binding: true,
             })
             .collect()

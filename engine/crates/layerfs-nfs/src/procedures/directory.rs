@@ -111,24 +111,26 @@ impl Entries {
     /// Appends one listed name when it fits the budget, with the facts this
     /// reply says about it and, when this request publishes its offset, the
     /// handle of its serial. Answers where its cookie goes, written once the
-    /// reply's names have their cookies; `None` when it does not fit.
+    /// reply's names have their cookies; `None` when it does not fit, and
+    /// the failure when its serial has no `fileid`.
     fn push_entry(
         &mut self,
         kernel: &Kernel,
         handles: bool,
         entry: &KernelDirectoryEntry,
-    ) -> Option<usize> {
+    ) -> Result<Option<usize>, Status> {
+        let fileid = self.identity.fileid(entry.serial)?;
         // A handle needs the entry's facts: a name whose facts this reply
         // could not say anything about is listed without either.
         let facts = entry.stat.as_ref();
         let hand_out = handles && facts.is_some();
         let size = self.size(&entry.name, facts.is_some(), hand_out);
         if self.used + size > self.budget {
-            return None;
+            return Ok(None);
         }
         self.used += size;
         self.count += 1;
-        self.out.bool(true).u64(entry.serial).opaque(&entry.name);
+        self.out.bool(true).u64(fileid).opaque(&entry.name);
         let cookie = self.out.len();
         self.out.u64(0);
         if self.plus {
@@ -144,7 +146,7 @@ impl Entries {
                 self.out.bool(false);
             }
         }
-        Some(cookie)
+        Ok(Some(cookie))
     }
 }
 
@@ -194,7 +196,8 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         if name == ".." && serial != request.serial {
             kernel.saw_directory(request.serial, serial);
         }
-        if !entries.push_dot(serial, name.as_bytes(), cookie) {
+        let fileid = entries.identity.fileid(serial)?;
+        if !entries.push_dot(fileid, name.as_bytes(), cookie) {
             return finish(entries, None, handle, false);
         }
     }
@@ -229,7 +232,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             let mut handed: Vec<(ViewStat, Vec<u8>)> = Vec::new();
             let mut listed_directories = Vec::new();
             for (entry, cookie) in batch.entries().take(prefix) {
-                let Some(position) = entries.push_entry(kernel, handed_out, entry) else {
+                let Some(position) = entries.push_entry(kernel, handed_out, entry)? else {
                     break;
                 };
                 if let Some(stat) = entry.stat.as_ref().filter(|_| handed_out) {
