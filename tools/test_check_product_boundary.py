@@ -175,6 +175,7 @@ class ProductBoundaryTests(unittest.TestCase):
             Path("engine/crates/layerfs-daemon/src/workspace/mod.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/fault.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs"),
+            Path("engine/crates/layerfs-daemon/src/workspace/apfs/image.rs"),
             Path("engine/crates/layerfs-daemon/src/workspace/apfs/reconcile.rs"),
             Path("engine/crates/layerfs-store-service/src/workspace/owner/reclaim/drainer.rs"),
         ):

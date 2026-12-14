@@ -24,9 +24,17 @@ pub enum FaultPoint {
     /// the patch reports it cannot prove the Manifest describes the shown
     /// root, so the merged install takes the full reset.
     ApfsReconcileUnprovable = 4,
+    /// Inside APFSX `unmount_only` with `force=true`: returns `EPERM` instead
+    /// of calling `unmount(2)`.
+    ApfsForceUnmountEperm = 5,
+    /// Inside APFSX `unmount_only` with `force=true`: returns `EBUSY` instead
+    /// of calling `unmount(2)`.
+    ApfsForceUnmountEbusy = 6,
 }
 
-static ARMED: [AtomicBool; 5] = [
+static ARMED: [AtomicBool; 7] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),

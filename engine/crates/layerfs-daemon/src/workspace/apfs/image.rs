@@ -554,17 +554,31 @@ impl ApfsCache {
     /// virtual disk device (used for pooled container slices and clean parked
     /// volumes).
     pub(crate) fn unmount_only(&self, mount_point: &Path, force: bool) -> DetachOutcome {
-        match layerfs_os::process::unmount_path(mount_point, force) {
+        #[cfg(feature = "daemon-fault")]
+        let res = if force
+            && crate::workspace::fault::fires(
+                crate::workspace::fault::FaultPoint::ApfsForceUnmountEperm,
+            ) {
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        } else if force
+            && crate::workspace::fault::fires(
+                crate::workspace::fault::FaultPoint::ApfsForceUnmountEbusy,
+            )
+        {
+            Err(io::Error::from_raw_os_error(libc::EBUSY))
+        } else {
+            layerfs_os::process::unmount_path(mount_point, force)
+        };
+        #[cfg(not(feature = "daemon-fault"))]
+        let res = layerfs_os::process::unmount_path(mount_point, force);
+        match res {
             Ok(()) => DetachOutcome::Detached,
             Err(err) => match err.raw_os_error() {
                 Some(libc::EINVAL) | Some(libc::ENOENT) => DetachOutcome::Detached,
                 Some(libc::EBUSY) => {
                     DetachOutcome::Busy(format!("unmount({}): {err}", mount_point.display()))
                 }
-                _ if !force => {
-                    DetachOutcome::Failed(format!("unmount({}): {err}", mount_point.display()))
-                }
-                _ => DetachOutcome::Detached,
+                _ => DetachOutcome::Failed(format!("unmount({}): {err}", mount_point.display())),
             },
         }
     }
