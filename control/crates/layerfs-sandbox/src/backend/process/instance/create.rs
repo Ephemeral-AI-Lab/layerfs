@@ -293,15 +293,7 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
                             let line = if tag.is_empty() {
                                 format!("{whole}\t{vol}\n")
                             } else {
-                                // A volume that stayed mounted or changed must not
-                                // be claimed; the daemon then ejects it.
-                                if first_mount(&pre_ref.join(format!("{meta_stem}.mnt")), &vol) {
-                                    format!("{whole}\t{vol}\t{tag}\n")
-                                } else {
-                                    let _ = layerfs_os::process::eject_disk(&whole);
-                                    let _ = fs::remove_file(&raw);
-                                    return;
-                                }
+                                format!("{whole}\t{vol}\t{tag}\n")
                             };
                             if fs::write(&tmp, line).is_ok() && fs::rename(&tmp, &dst).is_ok() {
                                 return;
@@ -334,29 +326,6 @@ fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
             let _ = handle.join();
         }
     });
-}
-
-/// Mounts the attached volume `vol` once at `point` (empty, so union-first as
-/// a Workspace mount) and unmounts it, so the daemon's claim skips the
-/// first-mount work APFS does on a freshly attached device (about 30 ms).
-/// `true`: the device may be claimed — mounted and unmounted with the same
-/// volume stamp on both sides, or not mounted at all; `false`: the volume
-/// stayed mounted or changed, so it must not be claimed.
-#[cfg(target_os = "macos")]
-fn first_mount(point: &Path, vol: &str) -> bool {
-    use layerfs_os::process::{mount_apfs_volume, unmount_path, volume_mod_stamp};
-    if fs::DirBuilder::new().mode(0o700).create(point).is_err() {
-        return true;
-    }
-    if mount_apfs_volume(vol, point, true, false).is_err() {
-        let _ = fs::remove_dir(point);
-        return true;
-    }
-    let first = volume_mod_stamp(point).ok();
-    let last = volume_mod_stamp(point).ok();
-    let unmounted = unmount_path(point, false).is_ok() || unmount_path(point, true).is_ok();
-    let _ = fs::remove_dir(point);
-    unmounted && first.is_some() && first == last
 }
 
 /// The machine's most recently used cached APFSX root image (`<hex>.raw`

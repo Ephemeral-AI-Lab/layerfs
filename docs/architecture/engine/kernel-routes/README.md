@@ -109,14 +109,12 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     used one (newest `<root>.manifest` mtime, which every mount of it refreshes)
     as `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume,
     content-key hex), so the Sandbox's first mount of that cached root skips the
-    clone-and-attach. That step also mounts the volume once at
-    `apfs-pre/pre-root.mnt` and unmounts it (`first_mount`): the first
-    `mount(2)` of a freshly attached device costs about 30 ms more than a
-    remount, wherever its image came from. Only when both the unmount and the
-    volume stamp taken just after mount and just before unmount agree does the
-    meta stay; a volume that stayed mounted or changed is ejected and not
-    offered. The daemon then mounts the claimed device as it mounts any
-    freshly attached volume (a `MNT_UNION` window, then `MNT_UPDATE`). Initial
+    clone-and-attach. The volume is attached, never mounted, at create: a
+    mount and unmount there (`first_mount`, removed 2026-12-14) made the
+    claiming mount only about 2-3 ms faster on an M2 but added about 35 ms to
+    every create that pre-stages a root, claimed or not. The daemon mounts the
+    claimed device as it mounts any freshly attached volume (a `MNT_UNION`
+    window, then `MNT_UPDATE`). Initial
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
     for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
     ejecting any pre-staged 16 KiB image smaller than `64 GiB`;
