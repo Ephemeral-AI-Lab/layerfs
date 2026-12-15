@@ -1,6 +1,7 @@
-//! #86: the idle checkpoint of a live shared session. One attempt of
-//! `wal_checkpoint(TRUNCATE)` empties the write-ahead log while the Store
-//! stays open; one that cannot complete now is left, never retried.
+//! #86: the idle checkpoint of a live shared session. An automatic idle
+//! PASSIVE copies before the writer lane; one attempt of
+//! `wal_checkpoint(TRUNCATE)` then empties the write-ahead log while the Store
+//! stays open. One that cannot complete now is left, never retried.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 

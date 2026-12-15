@@ -1,14 +1,16 @@
 //! A Normal Store's WAL checkpoints, off the commit path (owner
 //! approval, 2026-11-07). The writing connection runs with
 //! `wal_autocheckpoint=0`, so a COMMIT only appends its frames to the log and
-//! notifies this session's checkpoint thread. The thread copies the log into
+//! notifies this session's checkpoint thread. The thread reads `log` and
+//! `checkpointed` with `PRAGMA wal_checkpoint(NOOP)`, then copies the log into
 //! the Store file with `PRAGMA wal_checkpoint(PASSIVE)` on its own connection
-//! once the log passes an adaptive threshold between 512 KiB and 4 MiB. A
-//! passive checkpoint never takes the WAL write lock and never waits, so no
-//! writer, reader or other process meets `Busy` from it.
+//! once the uncopied bytes pass an adaptive threshold between 512 KiB and
+//! 4 MiB. A passive checkpoint never takes the WAL write lock and never waits,
+//! so no writer, reader or other process meets `Busy` from it.
 //!
-//! After 250 ms without a committed write, the thread takes the writer lane
-//! without waiting and makes one `PRAGMA wal_checkpoint(TRUNCATE)` attempt.
+//! After 250 ms without a committed write, the thread makes a PASSIVE attempt
+//! without the writer lane, then takes that lane without waiting for one
+//! `PRAGMA wal_checkpoint(TRUNCATE)` attempt.
 //! A held lane or reader leaves the frames valid and the log as it is; a later
 //! committed write starts a new maintenance cycle, not a replay of the failed
 //! checkpoint. The session stays open throughout.
@@ -81,25 +83,74 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
         .to_owned()
 }
 
+#[derive(Clone, Copy)]
+struct CheckpointOutcome {
+    busy: i64,
+    log: i64,
+    checkpointed: i64,
+}
+
+impl CheckpointOutcome {
+    /// Bytes not yet copied into the main file. Expected contention supplies
+    /// no usable counts and therefore no threshold decision.
+    fn uncopied_bytes(self, page_size: u64) -> Result<Option<u64>, String> {
+        if self.busy != 0 {
+            return Ok(None);
+        }
+        if self.log < 0 || self.checkpointed < 0 {
+            return Err(format!(
+                "invalid frames: log={}, checkpointed={}",
+                self.log, self.checkpointed
+            ));
+        }
+        // NOOP deliberately holds no checkpoint lock. Another process can
+        // checkpoint or restart the WAL between SQLite's cached mxFrame and
+        // shared nBackfill reads; skip this cycle rather than record a false
+        // maintenance failure. The next committed write supplies a new probe.
+        if self.checkpointed > self.log {
+            return Ok(None);
+        }
+        Ok(Some((self.log - self.checkpointed) as u64 * page_size))
+    }
+}
+
 /// A checkpoint result row reports expected reader/writer contention in its
 /// `busy` column. SQL `Busy` is the same definite no-progress outcome; every
 /// other error and a malformed result is an unexpected maintenance failure.
 fn checkpoint_result(
     operation: &str,
     result: Result<Vec<Record>, BackendError>,
-) -> Result<(), String> {
-    let busy = match result {
-        Ok(rows) => rows
-            .first()
-            .ok_or(BackendError::Integrity)
-            .and_then(|row| row.get::<i64>(0))
-            .map_err(|error| format!("{operation} result: {error:?}"))?,
-        Err(BackendError::Busy) => return Ok(()),
+) -> Result<CheckpointOutcome, String> {
+    let outcome = match result {
+        Ok(rows) => {
+            let row = rows
+                .first()
+                .ok_or(BackendError::Integrity)
+                .map_err(|error| format!("{operation} result: {error:?}"))?;
+            CheckpointOutcome {
+                busy: row
+                    .get::<i64>(0)
+                    .map_err(|error| format!("{operation} result: {error:?}"))?,
+                log: row
+                    .get::<i64>(1)
+                    .map_err(|error| format!("{operation} result: {error:?}"))?,
+                checkpointed: row
+                    .get::<i64>(2)
+                    .map_err(|error| format!("{operation} result: {error:?}"))?,
+            }
+        }
+        Err(BackendError::Busy) => {
+            return Ok(CheckpointOutcome {
+                busy: 1,
+                log: 0,
+                checkpointed: 0,
+            });
+        }
         Err(error) => return Err(format!("{operation}: {error:?}")),
     };
-    match busy {
-        0 | 1 => Ok(()),
-        _ => Err(format!("{operation} result: invalid busy={busy}")),
+    match outcome.busy {
+        0 | 1 => Ok(outcome),
+        _ => Err(format!("{operation} result: invalid busy={}", outcome.busy)),
     }
 }
 
@@ -110,6 +161,9 @@ struct FullfsyncRestore<'a> {
     connection: &'a Connection,
     work: &'a RefCell<super::connection::SqlWork>,
     error: &'a RefCell<Option<String>>,
+    // Field drop follows this guard's Drop, so the lane is released only
+    // after the restoration attempt, including unwind and restoration error.
+    writer: Option<Writer>,
 }
 
 impl Drop for FullfsyncRestore<'_> {
@@ -167,9 +221,10 @@ impl Checkpointer {
     /// a routine pass syncs the Store file with plain `fsync`, which on macOS
     /// does not flush the drive's cache (owner, 2026-11-23: F_FULLFSYNC on
     /// every pass pushed write-heavy suites past the 120 s test ceiling).
-    /// An automatic idle TRUNCATE temporarily sets `checkpoint_fullfsync=1`
-    /// and restores 0 before releasing the pass guard, matching the explicit
-    /// idle TRUNCATE and last close on the session's own connection. The
+    /// Automatic idle PASSIVE and TRUNCATE passes temporarily set
+    /// `checkpoint_fullfsync=1` and restore 0 before releasing any acquired
+    /// writer lane and the pass guard, matching the explicit idle TRUNCATE and
+    /// last close on the session's own connection. The
     /// remaining macOS window is in `docs/architecture/engine/store/sqlite.md`.
     /// Returns the initial read-back value.
     pub(crate) fn start(path: &Path, synchronous: i64) -> Result<(Self, i64), BackendError> {
@@ -215,6 +270,14 @@ impl Checkpointer {
         if mode != "wal" {
             return Err(BackendError::Integrity);
         }
+        let page_size = query::run(&connection, "PRAGMA page_size", vec![], &work)?
+            .first()
+            .ok_or(BackendError::Integrity)?
+            .get::<i64>(0)?;
+        if page_size <= 0 {
+            return Err(BackendError::Integrity);
+        }
+        let page_size = page_size as u64;
         let path = path.to_path_buf();
         let pass = Arc::new(Mutex::new(()));
         let quiet = Arc::new(AtomicBool::new(false));
@@ -234,14 +297,29 @@ impl Checkpointer {
                         MAX_LOG_BYTES
                     }
                 };
-                let mut routine = || {
+                let routine = |threshold: &mut u64| {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Result<(), String> {
                             let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
-                            let bytes =
-                                injected!(super::checkpoint::wal_bytes(&path), CheckpointWalError)
-                                    .map_err(|error| format!("WAL metadata: {error:?}"))?;
-                            if bytes <= threshold {
+                            // NOOP reports the frame counts without copying,
+                            // waiting or syncing. WAL length includes frames
+                            // already copied and is not the work remaining.
+                            let probe = checkpoint_result(
+                                "NOOP",
+                                query::run(
+                                    &connection,
+                                    "PRAGMA wal_checkpoint(NOOP)",
+                                    vec![],
+                                    &work,
+                                ),
+                            )?;
+                            let Some(uncopied) = probe
+                                .uncopied_bytes(page_size)
+                                .map_err(|error| format!("NOOP result: {error}"))?
+                            else {
+                                return Ok(());
+                            };
+                            if uncopied <= *threshold {
                                 return Ok(());
                             }
                             #[cfg(feature = "store-fault")]
@@ -262,9 +340,8 @@ impl Checkpointer {
                             )?;
                             // Frames left by expected contention stay valid
                             // for the next committed write's maintenance cycle.
-                            threshold =
-                                injected!(log_threshold(&path), CheckpointThresholdError)
-                                    .map_err(|error| format!("threshold metadata: {error:?}"))?;
+                            *threshold = injected!(log_threshold(&path), CheckpointThresholdError)
+                                .map_err(|error| format!("threshold metadata: {error:?}"))?;
                             Ok(())
                         },
                     ));
@@ -273,7 +350,7 @@ impl Checkpointer {
                     }
                     record_unwind_failure(&failed, "PASSIVE", outcome, None);
                 };
-                let idle = || {
+                let idle = |threshold: &mut u64| {
                     let restore_error = RefCell::new(None);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Result<(), String> {
@@ -287,19 +364,15 @@ impl Checkpointer {
                             if bytes == 0 {
                                 return Ok(());
                             }
-                            // TRUNCATE takes SQLite's WAL write lock. Only a
-                            // held lane is expected; acquisition errors are recorded.
-                            let _writer =
-                                match injected!(Writer::try_acquire(&path), CheckpointLaneError) {
-                                    Ok(Some(writer)) => writer,
-                                    Ok(None) => return Ok(()),
-                                    Err(error) => return Err(format!("writer lane: {error:?}")),
-                                };
-                            let _restore = FullfsyncRestore {
+                            let mut restore = FullfsyncRestore {
                                 connection: &connection,
                                 work: &work,
                                 error: &restore_error,
+                                writer: None,
                             };
+                            // The idle PASSIVE also uses F_FULLFSYNC on macOS:
+                            // it may copy frames that a sub-threshold routine
+                            // notification deliberately left in the log.
                             injected!(
                                 query::run(
                                     &connection,
@@ -310,6 +383,33 @@ impl Checkpointer {
                                 CheckpointArmError
                             )
                             .map_err(|error| format!("checkpoint_fullfsync=1: {error:?}"))?;
+                            // Copy before taking the directory lane, leaving
+                            // TRUNCATE with no frame copy or file sync to do.
+                            let passive = checkpoint_result(
+                                "PASSIVE",
+                                injected!(
+                                    query::run(
+                                        &connection,
+                                        "PRAGMA wal_checkpoint(PASSIVE)",
+                                        vec![],
+                                        &work,
+                                    ),
+                                    CheckpointPassiveError
+                                ),
+                            )?;
+                            *threshold = injected!(log_threshold(&path), CheckpointThresholdError)
+                                .map_err(|error| format!("threshold metadata: {error:?}"))?;
+                            if passive.busy != 0 {
+                                return Ok(());
+                            }
+                            // TRUNCATE takes SQLite's WAL write lock. Only a
+                            // held lane is expected; acquisition errors are recorded.
+                            restore.writer =
+                                match injected!(Writer::try_acquire(&path), CheckpointLaneError) {
+                                    Ok(Some(writer)) => Some(writer),
+                                    Ok(None) => return Ok(()),
+                                    Err(error) => return Err(format!("writer lane: {error:?}")),
+                                };
                             #[cfg(feature = "store-fault")]
                             crate::backend::fault::hit(
                                 crate::backend::fault::FaultPoint::CheckpointIdle,
@@ -326,6 +426,8 @@ impl Checkpointer {
                                     CheckpointTruncateError
                                 ),
                             )?;
+                            *threshold = injected!(log_threshold(&path), CheckpointThresholdError)
+                                .map_err(|error| format!("threshold metadata: {error:?}"))?;
                             Ok(())
                         },
                     ));
@@ -343,12 +445,12 @@ impl Checkpointer {
                     if woken.recv().is_err() {
                         break;
                     }
-                    routine();
+                    routine(&mut threshold);
                     loop {
                         match woken.recv_timeout(IDLE_QUIET) {
-                            Ok(()) => routine(),
+                            Ok(()) => routine(&mut threshold),
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                idle();
+                                idle(&mut threshold);
                                 break;
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break 'session,

@@ -3,8 +3,8 @@
 //! (`wal_autocheckpoint=0`). The thread copies a log over its adaptive
 //! threshold while the session stays open and truncates it after a quiet
 //! period, without an explicit idle checkpoint, seal or close. Routine passes
-//! sync with plain fsync; automatic and explicit idle TRUNCATE checkpoints use
-//! `checkpoint_fullfsync=1`.
+//! sync with plain fsync; automatic idle PASSIVE and TRUNCATE checkpoints and
+//! explicit idle TRUNCATE checkpoints use `checkpoint_fullfsync=1`.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::support;
 
@@ -111,6 +111,15 @@ fn reader_in_the_log(path: &Path) -> rusqlite::Connection {
     reader
 }
 
+fn checkpoint_counts(path: &Path) -> (i64, i64, i64) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+}
+
 /// The Store profile: the session and its checkpoint thread run at
 /// `synchronous=1` (NORMAL), and the log is still copied off the commit path.
 #[test]
@@ -191,15 +200,23 @@ fn a_small_store_uses_a_sub_four_mib_passive_threshold() {
     };
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let reader = reader_in_the_log(&path);
-    let initial = size(&path);
     let bytes = random(2 << 20);
     let root = save(&storage, &bytes);
+    // File length is not a copy counter: checkpointing can overwrite pages
+    // already present in the main file. Observe SQLite's frame counts instead.
+    // Keep the heartbeat alive through this assertion so the idle PASSIVE
+    // cannot satisfy it: only the routine pass can copy these frames.
+    let mut observed = (0, 0, 0);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            observed = checkpoint_counts(&path);
+            let (busy, log, checkpointed) = observed;
+            busy == 0 && log > 0 && checkpointed > 0 && checkpointed <= log
+        }),
+        "NOOP must observe busy=0 and PASSIVE frame copying: {observed:?}"
+    );
     stop_tx.send(()).unwrap();
     heartbeat.join().unwrap();
-    assert!(
-        wait_until(Duration::from_secs(5), || size(&path) > initial),
-        "a small Store is copied before four MiB of WAL accumulates"
-    );
     assert!(size(&wal_path(&path)) > 0, "the reader prevents TRUNCATE");
     assert_eq!(read(&storage, root, bytes.len()), bytes);
     drop(reader);
