@@ -304,3 +304,26 @@ fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
     }
     assert!(handles.checkpoint_failure().is_none());
 }
+
+/// A read commits nothing to the log, so reads polled faster than the quiet
+/// period must not keep postponing the automatic idle TRUNCATE. Each read is
+/// a short transaction on the same session; one that overlaps the TRUNCATE
+/// attempt would leave the log, so the reads stay small and 50 ms apart.
+#[test]
+fn polling_reads_do_not_postpone_the_quiet_truncate() {
+    let temp = Temp::new("background-checkpoint-reads");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let bytes = random(4 << 10);
+    let root = save(&storage, &bytes);
+    let wal = wal_path(&path);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while size(&wal) != 0 && Instant::now() < deadline {
+        // A fresh Storage has no cached pack, so each read reaches the session.
+        let fresh = Storage::new(handles.storage.clone()).unwrap();
+        assert!(read(&fresh, root, bytes.len()) == bytes);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(size(&wal), 0, "polling reads kept the log");
+}

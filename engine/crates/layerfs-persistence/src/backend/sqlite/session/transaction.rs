@@ -425,7 +425,9 @@ impl Session {
             };
             s.finish_writer(background).map_err(E::from)?;
             s.work.borrow_mut().transaction_ns += start.elapsed().as_nanos() as u64;
-            wrote.set(committed);
+            // A read-only COMMIT appends nothing; waking for it would keep
+            // postponing the quiet-period TRUNCATE.
+            wrote.set(committed && writable);
             result
         });
         if let Some(payload) = panicked {

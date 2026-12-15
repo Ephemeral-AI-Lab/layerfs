@@ -200,7 +200,7 @@ wait for (#776 S4).
 
 ```text
  COMMIT (wal_autocheckpoint=0) appends frames; releases the lane
-   end the turn, then notify the checkpoint thread (notifications coalesce)
+   end the turn; a write then notifies the checkpoint thread (coalesced)
    this session's turn, one non-blocking try; held or awaited? skip this cycle
    writer lane (Linux and macOS), one non-blocking try; held? skip this cycle
    wal_checkpoint(NOOP): read log and checkpointed; copy, wait and sync nothing
