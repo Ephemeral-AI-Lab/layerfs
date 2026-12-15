@@ -1,7 +1,7 @@
 # The calls
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Part of the [2.0.0 manual](README.md). The source is the one call table,
 one file per call under its family in
@@ -126,6 +126,16 @@ does not.
 | --- | --- | --- | --- |
 | the long form | `--detail` | `{ detail: true }` | `detail=True` |
 | sections | `--with platforms,tree` | `{ with: ["platforms", "tree"] }` | `with_=["platforms", "tree"]` |
+| the caller | `--caller agent-a` | `{ caller: "agent-a" }` | `caller="agent-a"` |
+
+**Caller.** Every call names who makes it (#1104): `--caller <name>`, else
+the environment variable `LAYERFS_CALLER` (`export LAYERFS_CALLER=agent-a`
+once per agent). A call without one is refused `InvalidInput` before any
+effect; so is a caller that is empty, longer than 255 bytes or holds a
+control character. Every Commit a call makes records its caller, and
+`commit get` and `commit list` answer it (`caller`, null for a Commit made
+before #1104 and for a publication of main). The caller is a label the
+caller gives: it is never checked against anything and grants nothing.
 
 - A short key is one of two sorts: always there (`home`, `state`), or there
   only when it is news (`reason`, `fix`, a `state` that is not `ready`).
@@ -146,7 +156,7 @@ does not.
   Pass it back as `cursor`. It carries the filters of the call that made it:
   a filter given again must be the same, and a cursor given to another call
   is refused `InvalidInput`. A page ends at `limit` items, or early past
-  64 KiB, with a cursor.
+  64 KiB (`home log`: 1 MiB of stored lines), with a cursor.
 - **State.** A thing's `state` is one of `ready`, `busy`, `stopped`,
   `blocked`, `broken` and `unknown`, each with its companion and no other:
   `busy` has `op { name, phase, started_at }`, `blocked` has
@@ -244,10 +254,9 @@ The tree's shape (written from the contract, not run):
   (`"0700"`); `bundle` and `daemon` are
   `{ path, source, present, commit, dirty, matches }` for the Linux bundle
   and the host machine's daemon this build would use (`matches` is null when either
-  side cannot tell); the bundle's `source` is `env:LAYERFS_BUNDLE`,
-  `runtime` (an installed runtime's own, `<runtime>/bundle/linux-<arch>/`
-  beside `<runtime>/bin/layerfs`, chosen after `LAYERFS_BUNDLE` and before
-  the cache) or `cache`; `cache` is `{ path }`. It reads `layerfs.json`, the
+  side cannot tell); the bundle's `source` is `runtime` (the build's own,
+  `bundle/linux-<arch>/` beside the `bin/` the `layerfs` sits in) or
+  `env:LAYERFS_BUILD` (the build folder an internal setting names, read only by a program that sits in no build folder); there is no cache place. It reads `layerfs.json`, the
   folder's mode, `bundle.json`, the host machine's record and the daemon
   file, and changes nothing. The answer has no `warnings` list any more:
   what is wrong with a bundle, a daemon or the folder's mode is the home
@@ -320,6 +329,15 @@ The tree's shape (written from the contract, not run):
   gone, with no alias. A row's `at`, `ms`, `lines`, `has_more`
   and `next` became `logged_at`, `duration_ms`, `items` and `next_cursor`.
   The home's layout and settings are in [the home](home.md).
+- `home log` filters by Store (`--store S`: calls that named the Store or
+  one of its projects, removed ones included), by write class (`--writes`:
+  calls made to change state, refused ones too), and leaves
+  calls out (`--not-by callers` and `--not-tag T`, both repeatable;
+  `--untagged` keeps only untagged calls). A page holds `--limit` lines and
+  ends early, with a `next_cursor`, only past 1 MiB of stored lines (it was
+  64 KiB). Each call's write class is `form.writes` in
+  `layerfs help --json` and Node's `table`
+  ([home.log](../../architecture/api/sdk/home.md#homelog)).
 
 ```console
 $ layerfs home log --limit 5
@@ -452,6 +470,11 @@ includes binary files, empty directories, `.git`, ignored files, symlinks,
 permission bits and nanosecond `mtime` where the host supports them. Host
 name/case collisions are `Conflict`, rather than silent overwrites.
 
+`--path P` exports only one folder, file or symlink of the pinned tree, with
+the same fidelity: a folder becomes the destination folder, a file or
+symlink becomes the destination itself (which must then be absent). A
+missing path is `NotFound`; a hidden one is refused like a read of it.
+
 For an existing build target, add `--build-against <id>` with the Commit
 or Layer that fed that target. Use `build_against` in Node options and MCP
 tool input. The export gives changed files fresh mtimes, keeps the
@@ -483,8 +506,11 @@ Short: `{ file_count, size }` (`size` the bytes written); long adds
 `dir_count, symlink_count, commit` (the exported node, its full id) and
 `root`. Progress on stderr is JSON Lines of `{phase, done, total}`:
 `prepare`, `export` and `finalize`, `done` the bytes written so far and
-`total` null; `finalize` is the last event and comes only once the folder
-is in place. Events arrive at most every 200 ms.
+`total` the pinned Commit's recorded logical bytes (null until `finalize`
+from a worker that sends none, an older build), an estimate until
+`finalize`, which sends `done == total` (below, the hidden `/x.txt` is not
+written); `finalize` is the last event and comes only once the folder is in
+place. Events arrive at most every 200 ms.
 
 Run for this manual (macOS `macos-host`, a debug build of `61960e3f5f`, a scratch
 home; ids shortened to 8 characters and `…`):
@@ -506,10 +532,10 @@ $ layerfs project stats shop/api
 $ layerfs project hide-path shop/api /x.txt
 {"ok":true}
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":19}
+{"phase":"export","done":0,"total":19}
+{"phase":"export","done":14,"total":19}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 $ layerfs project doctor shop/api
 {"ok":true}
@@ -553,7 +579,8 @@ publication answers as a Commit. Every id in an answer is the full id.
   when the destination gains no new or changed file contents, keeping the
   incoming node's metadata. A divergent merge or a content-changing advance
   writes one merge Commit. New and
-  content-changed files take the merge time. When `branch` already holds
+  content-changed files take the merge time; a file with the same bytes and
+  a folder with the same listing keep the destination's time. When `branch` already holds
   `from`, a merge in place answers `unchanged`. `--into NEW` writes the result to a new
   Branch and leaves `branch` as it is (1.1.0's form). `--expected C`
   refuses `Conflict` unless `branch`'s head is `C`, its `commit` being the
@@ -569,7 +596,9 @@ publication answers as a Commit. Every id in an answer is the full id.
   ("merged", "fast_forward" or "unchanged"), branch, parent, second_parent,
   merge_base, root, units, units_count`.
 - **`publish`** publishes the Branch's head, or with `--at` one Commit of
-  its history (a Commit `main` already holds answers `unchanged`).
+  its history (a Commit `main` already holds answers `unchanged`, as does
+  one whose only changes are times: a file with the same bytes and a folder
+  with the same listing keep `main`'s time).
   `--expected C` refuses `Conflict` unless `main`'s head is `C`; without it
   the call is refused `Conflict` when `main` gained a publication since the
   Branch forked (merge `main` in and publish again), and `--force` publishes
@@ -617,8 +646,8 @@ $ layerfs branch remove shop/api merged
 - **`list`** starts at the Branch's head, or at `--at` (`NotFound` when it
   is not in the Branch's history). A row's short form is `{ commit }`, with
   `message`, `message_truncated` (the message is cut at 128 characters in a
-  list; `get` answers it whole) and `source_branch` (a publication's Branch)
-  when they are set. The long form adds `branch, parent, second_parent,
+  list; `get` answers it whole), `caller` (who made the Commit, #1104) and
+  `source_branch` (a publication's Branch) when they are set. The long form adds `branch, parent, second_parent,
   base, root, via, created_at, merged_from, source_commit, size,
   new_canonical_bytes, new_stored_bytes, new_metadata_bytes`. `via` is how
   the Commit was made: `workspace`, `file` or `merge`, and on `main`
@@ -628,7 +657,7 @@ $ layerfs branch remove shop/api merged
   Branch moves on, and is `NotFound` once that Commit is gone.
 - **`get`** reads one Commit of the project, in one Store call, without
   naming its Branch; `--branch B` refuses `NotFound` unless the Commit is in
-  `B`'s history. Short: `{ branch, parent, message }`, each when it is set.
+  `B`'s history. Short: `{ branch, parent, message, caller }`, each when it is set.
   The long form has the list row's keys (no `message_truncated`) and
   `displaced`, `overwritten` (the paths a merge took from the side with the
   later write, the first 20), `overwritten_count` (only when that list was
@@ -637,7 +666,12 @@ $ layerfs branch remove shop/api merged
   from is a Branch's fork point, a Commit's parent, the base of a Branch's
   first Commit, and for `main`'s first publication the empty tree (every
   path `added`). `--path P` keeps only `P` and what is under it. A row's
-  short form is `{ path, change }` (`added`, `removed`, `modified`, …);
+  short form is `{ path, change }` (`added`, `removed`, `modified`,
+  `mtime` when only the modification time differs: the same inode, kind,
+  content and mode, as a saved `touch` or two merges of the same sides
+  leave; or `identity` when the same kind, content and mode are in a new
+  inode, as a file saved through a rename by git or an editor leaves,
+  #1233);
   its long form adds `type`, `content`, `metadata` and `identity` (which of
   them differ), and `metadata_fields`, the saved metadata that differs
   (`mode`, `mtime`). `--with patch` adds each changed text file's lines as
@@ -950,9 +984,8 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
 - **State from records.** A Sandbox's `state` is derived from its record
   and its machine's record, with no probe, in this order: `busy` with `op
   { name, phase, started_at }` while a `create` or `remove` runs;
-  `broken` `unresolved` once one lost its answer and its process ended (or
-  a machine stop's outcome was not known); `broken` `missing` with no
-  runtime id, or a runtime a confirmed machine stop ended; `blocked` with
+  `broken` `unresolved` once one lost its answer and its process ended;
+  `broken` `missing` with no runtime id; `blocked` with
   `blocked_by { machine, reason }` while its machine is not ready;
   `broken` `unsupported` for the retired docker backend; `broken` `lost` or
   `not_answering` when a `get` recorded it; else `ready`. Every broken
@@ -963,8 +996,9 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   (or `lost`, or `not_answering`), asks each of its daemons once, on the
   route its other calls take: for its Workspaces once per project its
   Workspace records name, and a daemon with no Workspace records here for
-  its capacity model, so every daemon is asked; a host daemon that ended
-  itself idle is not. A read waits at most 2 s for a daemon to admit it,
+  its capacity model, so every daemon is asked; a host daemon that does
+  not answer on its recorded endpoint (one look) is shown `ended` and not
+  asked again. A read waits at most 2 s for a daemon to admit it,
   not the 60 s an operation waits. A list is `ready` while one daemon
   answers, the others' refusals kept in their `daemons` rows; when none
   answers, the first refusal decides: a machine that says the Sandbox does
@@ -993,8 +1027,10 @@ alias: `sandbox.close` (now `remove`) and `logs.sandbox` (now `log`); the
   null for a `process` one). `daemons` is one row per daemon its record
   names: `store`, its K as recorded when it started (`workspaces`),
   `started` (false while a mount starts it), how many Workspaces it
-  `mounted` when it answered, `ended` for a host daemon that ended itself
-  idle, and the `message` of one that did not answer.
+  `mounted` when it answered, `ended` for a gone host daemon (it ended
+  itself idle, crashed or was killed; one-root §3.4a, [the
+  rule](machines-and-stores.md)), and the `message` of one that did not
+  answer.
   ```text
   $ layerfs sandbox get s1
   {"state":"ready","workspaces":[{"workspace":"s1:w","branch":"dev","running":["exec-9c0f6f0d2a1b4e77"]}]}
@@ -1201,8 +1237,9 @@ $ layerfs sandbox doctor tests
 
 (The `workspaces` list of `get --detail` is shortened to `[…]`; the
 create's answer was not printed in that run.) The host machine's daemon
-was this build's (`layerfs machine update macos-host --daemon
-target/debug/layerfs-daemon` on each scratch home).
+was this build's (`target/debug/layerfs-daemon`, recorded on each scratch
+home with `machine update --daemon`, which is gone since: the host daemon
+is now the one beside the `layerfs` run).
 
 ### `workspace` (9)
 
@@ -1214,7 +1251,7 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 | Call | Positionals | Options | Does |
 | --- | --- | --- | --- |
 | `list` | — | `sandbox`, `limit` (100), `cursor` | every mounted Workspace, or one Sandbox's (agent profile) |
-| `mount` | `project`, `branch` | `sandbox`, `host`, `path`, `name`, `writeback` | mounts a Branch of a project in a Sandbox, or on this host |
+| `mount` | `project`, `branch` | `sandbox`, `host`, `path`, `name`, `writeback`, `force` | mounts a Branch of a project in a Sandbox, or on this host |
 | `exec` | `workspace`, `command` | `cwd`, `env` (repeat), `stdin`, `stream`, `stdout`, `stderr`, `on_progress` | runs one bash command in a Workspace |
 | `cancel` | `workspace` | `exec` | ends the commands running in a Workspace, or one of them |
 | `commit` | `workspace` | `message` (`-m`), `expected`, `force` | commits a Workspace's changes to its Branch |
@@ -1255,12 +1292,23 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   machine's `--workspaces` (`machine update <host machine> --workspaces
   K`) sets its daemons' K. **Idle grace period:** a host daemon with no
   mounted Workspace for 60 s ends itself and writes
-  `LAYERFS_DAEMON_IDLE_EXIT` to its log; `sandbox get host` then shows it
-  `ended`, it holds its Store and its machine no longer (once its Store
-  is free, `store remove` and the like, the host environment forgets it),
-  and the next host mount from its Store starts another. A host daemon that died without
-  ending itself is lost as in a Sandbox: the next start of its Store clears
-  the mount points its Workspace records name; a `--path` folder stays.
+  `LAYERFS_DAEMON_IDLE_EXIT` to its log. **Gone or busy** (one-root
+  §3.4a, [the rule](machines-and-stores.md)): a gone daemon (ended idle,
+  crashed, killed) shows `ended` in `sandbox get host`, it holds its Store
+  and its machine no longer whatever Workspace records it left, and its
+  Workspaces are closed (records removed, overlays discarded, uncommitted
+  changes lost) by the next mount from its Store, which clears the mount
+  points they name (a `--path` folder stays) and starts another, or, once
+  its Store is free, by `store remove` and the like. A busy one (no
+  answer in time) refuses the mount `Busy`, naming it and its Workspaces,
+  with the same mount as the `fix`; `--force` ends it and closes them.
+  **Build rule**
+  (one-root §3.4): a host daemon's Hello names its build; a host mount
+  uses a daemon of this CLI's build (the `layerfs-daemon` beside it: the
+  same file, or the same clean commit), ends one of another build that
+  serves no Workspace and starts this build's, and refuses `Busy` while one
+  of another build serves Workspaces, naming them (`next.workspaces`):
+  unmount them, or mount with `--force`, which ends it and closes them.
 - `mount` answers `{workspace, path}` (long: `outcome: mounted`, `branch`,
   `commit` the Commit it stands on (on a fresh fork, the Layer it was
   forked at, as `branch get` names it), `base_layer`, `root`, `id` the 64-hex
@@ -1327,10 +1375,8 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
   `created_at`, `merged_from`, `displaced`. A change to a modification
-  time alone (`touch`) is shown in the mount until unmount but not saved:
-  with nothing else to commit the answer is `unchanged: true`
-  (STORAGE_BATCH_SPEC §4.8; layerfs-project#280); a Commit that also
-  changes the bytes or mode saves the time with them.
+  time alone (`touch`) is saved like any other change
+  (layerfs-project#387).
   `--expected C` refuses `Conflict` unless the Branch's head is `C`, a
   Commit id or a prefix of 8 or more of its characters resolved as
   `commit get` resolves it (a prefix several Commits start with is
@@ -1360,9 +1406,10 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   write the Workspace refused) does not fail the status: its message is the
   long form's `drain`. A machine that is not ready refuses it `Unavailable` with
   `fix: layerfs machine start <machine>` (any call routed to a machine whose
-  worker is not running carries that fix; a worker of another build carries
-  `layerfs machine stop <m> && layerfs machine start <m>`); it starts no
-  machine.
+  worker is not running carries that fix; a worker of another build is
+  refused with no fix: "`<m>` runs build `<old>`, this CLI build `<new>`;
+  `layerfs machine start <m>` with the CLI you mean to use replaces the
+  worker and closes `<m>`'s Sandboxes"); it starts no machine.
 - `changes` lists what `status` would, page by page: `items` of
   `{path, change}` (and `type: "dir"`), and `next_cursor` until every
   overlay row was read. A page reads at most `limit` rows (1 to 1000,
@@ -1537,7 +1584,8 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   `image` (the docker machine loading the bundle's image), `boot`, `worker`;
   `stop` `check`, `stop`; `create` `bundle`, `boot`, `worker`; `remove`
   `check`, `delete`. Another call on the machine meanwhile is `Busy`, naming
-  the op. A `start` of a running machine or a `stop` of a stopped one
+  the op. A `start` of a machine whose worker answers and is this CLI's
+  build, or a `stop` of a stopped one with no Sandbox recorded on it,
   answers `{"unchanged":true}`. A start or stop whose provider reply was lost
   leaves the machine `broken`/`unresolved` with `fix: layerfs machine get
   <m> --with live`, which settles it by observing; an uncertain create or
@@ -1546,24 +1594,26 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   starts a worker refuse `Unavailable`, before anything starts, a Linux
   bundle whose `bundle.json` `source.head` is not the commit this build was
   compiled from (a build that names no commit cannot tell and uses it): a
-  worker started from it would not answer this build's calls. Its `fix`
-  reaches this build's own bundle when another place the CLI looks holds
-  one: `unset LAYERFS_BUNDLE` when `LAYERFS_BUNDLE` named the refused
-  bundle and the runtime's (else the cache's) is this build's; `export
-  LAYERFS_BUNDLE=<folder>` when only a later place holds it (the runtime's
-  bundle refused, the cache's this build's). With none there is no `fix`,
-  and the message says so: rebuild it.
-- **An outdated worker.** `start` refuses a worker of another build and
-  leaves the machine `broken`/`outdated`, with `fix: layerfs machine stop
-  <m> && layerfs machine start <m>`, or `layerfs machine stop <m> --force &&
-  layerfs machine start <m>` when Sandboxes are recorded on it (`message`
-  names how many).
-- **`stop`** is refused `InUse` while Sandboxes are recorded on the machine
-  (`detail.related` lists them); `--force` stops them first and answers
-  `stopped_sandboxes`, `unknown_workspaces` and their counts. It runs under
-  the machine's `start.lock` and removes `worker.json`: a later call that
-  needs the machine is `Unavailable` until `machine start`, the only call
-  that starts one.
+  worker started from it would not answer this build's calls. There is
+  no `fix`: the CLI looks in one place only, and the message says to put
+  this build's bundle there or use the `layerfs` of the build it was
+  sealed from.
+- **`start` replaces any worker not of this CLI's build** (one root, one
+  build, 2026-12-09): a stopped machine, a worker that does not answer or
+  one of another build is started from the bundle beside this CLI. The old
+  worker is stopped and confirmed gone, every Sandbox on the machine is
+  closed (on the worker and in the home), and the answer is `outcome:
+  "started"` with `closed` and, for a Sandbox skipped or not closed,
+  `left`. It is never refused for Sandboxes or Workspaces; leftovers of
+  earlier builds are skipped and reported, never removed.
+- **`stop`** closes every Sandbox on the machine (through its worker when
+  that answers and is this CLI's build, then by their records), and answers
+  `closed` and `left`; it is never refused for Sandboxes. `--force`, for a
+  worker that does not answer, stops the machine without asking it and
+  answers `closed`, `unknown_workspaces` and its count. It runs under the
+  machine's `start.lock` and removes `worker.json`: a later call that needs
+  the machine is `Unavailable` until `machine start`, the only call that
+  starts one.
 - **`create`** answers `{"ok":true}`; long `ok, outcome, machine, platform,
   backend, cpus, memory_bytes, disk_bytes, image, os_image, created_at`.
   **`update`** answers `{"ok":true}`; long `ok, outcome, machine, platform,
@@ -1892,8 +1942,8 @@ attached to the Store and dial with both.
   same phases; the call starts no machine. Refusals: `Unavailable` when the
   machine is stopped, records no worker or does not answer (`fix: layerfs
   machine start <m>`), or its worker is of another build (`fix: layerfs
-  machine stop <m> && layerfs machine start <m>`, `--force` on the stop when
-  Sandboxes are on it); `Busy` with `op` while a machine operation holds
+  machine start <m>`, which replaces it and closes its Sandboxes); `Busy`
+  with `op` while a machine operation holds
   the machine or a compaction runs (here or in the worker); `Unknown` when
   the reply is lost and `Unresolved` when an earlier run left its outcome
   unknown (both `fix: layerfs store compact <store>`); `InUse` while
@@ -2223,8 +2273,14 @@ layerfs machine tree <machine> [--full]            # list, no probes; also sandb
   (planned, Ephemeral-AI-Lab/layerfs#897); leftover network links and
   Docker volume labels are in `machine get --with live` (`network`,
   `volumes`); a SQLite Store's operator-audit rows in `store get --with
-  live` (`gc_audit`). Leftovers of interrupted operations are in no
-  doctor's answer: LayerFS removes them itself (see [`home`](#home-6)).
+  live` (`gc_audit`).
+- **Leftovers of interrupted operations.** LayerFS removes them itself at
+  fixed points of later calls (see [`home`](#home-6)); `store doctor`
+  reports what is still there as the warning `store.leftovers` (an ended
+  operation whose process is gone, with its phase, and each leftover with
+  its kind, machine and size) and deletes nothing: `layerfs store compact
+  <store>` cleans them, as a move, upgrade, backup or restore of the Store
+  does first. No other doctor reports them.
 - `--text` prints one line per node that is not `ok`, with its fix, then
   the counts.
 - **Exit.** 0 once the report is made, whatever it finds; with `--fail-on

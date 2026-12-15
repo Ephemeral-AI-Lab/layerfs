@@ -6,7 +6,9 @@
 use crate::client;
 use crate::rig;
 use client::Client;
-use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
+use layerfs_daemon::workspace::{
+    Configured, ExportServing, ExportServingConfig, Failure, Helper, Mounter,
+};
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{CommitControl, ControlCode, Reply, Request, UnmountControl};
 use std::{
@@ -58,6 +60,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
         unmount: noop.clone(),
         force: noop,
         flush: None,
+        configured: Configured::default(),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
         mounts.clone(),
@@ -97,6 +100,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     assert!(Path::new(&ready.directory).is_dir());
     match service
         .execute_control(&Request::Commit(CommitControl {
+            caller: None,
             token,
             force: false,
             message: Some("first".into()),
@@ -116,6 +120,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     fs::remove_dir_all(&ready.directory).unwrap();
     assert!(!Path::new(&ready.directory).exists());
     match service.execute_control(&Request::Commit(CommitControl {
+        caller: None,
         token,
         force: false,
         message: Some("second".into()),

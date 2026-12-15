@@ -36,4 +36,5 @@ mod merge_report;
 mod postgres_unreachable;
 mod producer_profile;
 mod reader_lifecycle;
+mod reader_slot;
 mod shared_cache_pressure;

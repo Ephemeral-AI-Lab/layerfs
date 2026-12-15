@@ -178,7 +178,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertEqual(bundle.jobs(self.worktree), 6)
 
     def test_seal_refuses_missing_or_stale_steps(self):
-        dest = self.root / "cache"
+        dest = self.root / "build"
         bundle.build(self.record, "daemon", "debug", 120)
         with self.assertRaisesRegex(Refused, "worker, helper"):
             bundle.seal(self.record, "debug", None, dest, 120)
@@ -190,11 +190,11 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertFalse(dest.exists() and any(dest.rglob("*")), "nothing placed")
 
     def test_seal_places_the_bundle_and_replaces_an_old_one(self):
-        dest = self.root / "cache"
+        dest = self.root / "build"
         for step in ("daemon", "worker", "helper"):
             bundle.build(self.record, step, "debug", 120)
         self.fetched()
-        old = dest / "9.8.7/linux-aarch64"
+        old = dest / "bundle/linux-aarch64"
         old.mkdir(parents=True)
         (old / "stale").write_text("x")
         final = bundle.seal(self.record, "debug", None, dest, 120)
@@ -260,7 +260,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertEqual(save[0][-1], "sha256:s")
 
     def test_seal_refuses_a_runtime_layer_missing_a_library(self):
-        dest = self.root / "cache"
+        dest = self.root / "build"
         for step in ("daemon", "worker", "helper"):
             bundle.build(self.record, step, "debug", 120)
         with self.assertRaisesRegex(Refused, "linux_bundle.py runtime"):
@@ -273,10 +273,10 @@ class LinuxBundleTests(unittest.TestCase):
         self.ldd = LDD + "\tlibmissing.so.1 => not found\n"
         with self.assertRaisesRegex(Refused, "libmissing"):
             bundle.seal(self.record, "debug", None, dest, 120)
-        self.assertEqual(list((dest / "9.8.7").iterdir()), [], "nothing placed")
+        self.assertEqual(list((dest / "bundle").iterdir()), [], "nothing placed")
 
     def test_a_runtime_file_without_a_package_or_an_old_fetch_is_refused(self):
-        dest = self.root / "cache"
+        dest = self.root / "build"
         for step in ("daemon", "worker", "helper"):
             bundle.build(self.record, step, "debug", 120)
         self.fetched()
@@ -305,7 +305,7 @@ class LinuxBundleTests(unittest.TestCase):
             self.assertRaisesRegex(Refused, "libextra.so.1 has no Debian package"),
         ):
             bundle.seal(self.record, "debug", None, dest, 120)
-        self.assertEqual(list((dest / "9.8.7").iterdir()), [], "nothing placed")
+        self.assertEqual(list((dest / "bundle").iterdir()), [], "nothing placed")
 
     def test_the_source_field_names_the_source_package_and_version(self):
         self.assertEqual(bundle.source_of("", "busybox-static", "1:1.35-4"), ("busybox-static", "1:1.35-4"))
@@ -315,8 +315,8 @@ class LinuxBundleTests(unittest.TestCase):
             bundle.source_of("a b c", "p", "1")
 
     def test_sources_downloads_each_named_source_once_and_checks_it(self):
-        dest = self.root / "cache"
-        sealed = dest / "9.8.7/linux-aarch64"
+        dest = self.root / "build"
+        sealed = dest / "bundle/linux-aarch64"
         sealed.mkdir(parents=True)
         (sealed / "bundle.json").write_text(json.dumps({"sandbox_runtime": {"sources": {"busybox": "1:1.35-4"}}}))
         blobs = {"busybox_1.35-4.dsc": b"dsc", "busybox_1.35.orig.tar.bz2": b"orig"}
@@ -346,7 +346,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.served = lambda data: data
         with patch.object(bundle.urllib.request, "urlopen", urlopen):
             out = bundle.fetch_sources(self.record, dest, 120)
-            self.assertEqual(out, dest / "9.8.7/sources")
+            self.assertEqual(out, dest / "bundle/sources")
             for name, data in blobs.items():
                 self.assertEqual((out / "busybox_1.35-4" / name).read_bytes(), data)
             listing = json.loads((out / "sources.json").read_text())
@@ -368,7 +368,7 @@ class LinuxBundleTests(unittest.TestCase):
 
     def test_sources_needs_a_sealed_bundle(self):
         with self.assertRaisesRegex(Refused, "seal the bundle first"):
-            bundle.fetch_sources(self.record, self.root / "cache", 120)
+            bundle.fetch_sources(self.record, self.root / "build", 120)
 
     def test_the_interpreter_tells_a_static_executable(self):
         static, dynamic, text = self.root / "static", self.root / "dynamic", self.root / "text"
@@ -381,7 +381,7 @@ class LinuxBundleTests(unittest.TestCase):
             bundle.interpreter(text)
 
     def test_a_failed_seal_leaves_no_partial_folder(self):
-        dest = self.root / "cache"
+        dest = self.root / "build"
         for step in ("daemon", "worker", "helper"):
             bundle.build(self.record, step, "debug", 120)
 
@@ -392,7 +392,7 @@ class LinuxBundleTests(unittest.TestCase):
 
         with patch.object(bundle, "execute", failing), self.assertRaises(Refused):
             bundle.seal(self.record, "debug", None, dest, 120)
-        self.assertEqual(list((dest / "9.8.7").iterdir()), [])
+        self.assertEqual(list((dest / "bundle").iterdir()), [])
 
     def test_image_archive_is_identical_across_seals(self):
         saved = self.root / "saved.tar"
@@ -419,6 +419,14 @@ class LinuxBundleTests(unittest.TestCase):
             self.assertEqual(bundle.main(["daemon", "--resources", "r", "--timeout", "301"]), 2)
             self.assertEqual(bundle.main(["daemon", "--resources", "r", "--timeout", "0"]), 2)
         self.assertEqual(self.commands, [])
+
+    def test_seal_and_sources_need_the_build_folder(self):
+        # no default place (no cache): the bundle goes beside the build's CLI
+        with patch.object(bundle, "load", lambda path: self.record):
+            for step in ("seal", "sources"):
+                self.assertEqual(bundle.main([step, "--resources", "r"]), 2)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(bundle.bundle_root(self.root / "target"), self.root / "target/bundle")
 
 
 if __name__ == "__main__":

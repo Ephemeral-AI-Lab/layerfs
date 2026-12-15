@@ -24,6 +24,7 @@ fn tmp() {
 
 fn options() -> CommitOptions {
     CommitOptions {
+        caller: None,
         force: false,
         message: Some("lane rules".into()),
         expected: None,

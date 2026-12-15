@@ -1,8 +1,10 @@
 mod by_serial;
+mod folder_times;
 mod forms_fixture;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod merged_twice;
 mod metadata_only;
 mod mixed_forms;
 mod paths;

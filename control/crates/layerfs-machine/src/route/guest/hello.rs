@@ -1,8 +1,9 @@
 //! The worker's answer to the caller's secret (#536 §9 `worker.hello`):
 //! `{ ready: true, protocol, bundle }`, the protocol it speaks and the hash
 //! of the sealed bundle it runs from. The caller compares both with its own
-//! before it sends anything: a worker of another build is refused, and its
-//! machine is stopped and started again to run this build's worker.
+//! before it sends anything: a worker of another build is refused, and a
+//! `machine start` with this CLI replaces it with one started from the
+//! bundle beside this CLI, closing the machine's Sandboxes ([`other_build`]).
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -32,6 +33,16 @@ impl Hello {
         Self {
             protocol: Some(PROTOCOL),
             bundle: dir.and_then(|dir| sealed_hash(dir).ok().flatten()),
+        }
+    }
+
+    /// The worker this build expects: [`PROTOCOL`] and the bundle it
+    /// deploys (none when it has none). A machine recorded `outdated`
+    /// keeps it, since the verdict holds only for the build that made it.
+    pub fn this_build() -> Self {
+        Self {
+            protocol: Some(PROTOCOL),
+            bundle: deployed(),
         }
     }
 
@@ -136,10 +147,67 @@ pub fn is_mismatch(refusal: &SdkRefusal) -> bool {
     refusal.detail.get("expected").is_some() && refusal.detail.get("worker").is_some()
 }
 
-/// The calls that replace machine `machine`'s worker with this build's:
-/// a start installs the bundle this build deploys (#535 D11: by hand).
+/// The call that replaces machine `machine`'s worker (#535 D11: by hand):
+/// a start with this CLI, which starts its worker from the bundle beside
+/// this CLI and closes the Sandboxes on the machine (one root, one build,
+/// 2026-12-09).
 pub fn replace_with(machine: &str) -> String {
-    format!("`layerfs machine stop {machine}`, then `layerfs machine start {machine}`")
+    format!(
+        "`layerfs machine start {}` with the CLI you mean to use replaces the worker and closes {machine}'s Sandboxes",
+        layerfs_home::reply::outcome::shell_word(machine)
+    )
+}
+
+/// The build a worker's hello names, as a refusal shows it: its bundle's
+/// hash (its first 12 characters), or its protocol when it runs from no
+/// sealed bundle.
+fn build_word(worker: &SdkValue) -> String {
+    match (worker.get_text("bundle"), worker.get_int("protocol")) {
+        (Some(bundle), _) => bundle.chars().take(12).collect(),
+        (None, Some(protocol)) => format!("protocol {protocol}"),
+        (None, None) => "protocol none".to_owned(),
+    }
+}
+
+/// What this CLI would start, as a refusal shows it beside the worker's
+/// build: "this CLI build NEW" (the hash of the bundle it deploys, its
+/// first 12 characters, read from beside it: [`Hello::expected`] leaves
+/// the bundle out for a worker that names none), or that it has no sealed
+/// bundle to start one from.
+fn this_cli_word() -> String {
+    match deployed() {
+        Some(bundle) => format!(
+            "this CLI build {}",
+            bundle.chars().take(12).collect::<String>()
+        ),
+        None => "this CLI has no sealed Linux bundle".to_owned(),
+    }
+}
+
+/// A call other than `machine start` that reached machine `machine`'s
+/// worker of another build (a [`Hello::mismatch`]): `Unavailable`, "M runs
+/// build OLD, this CLI build NEW; `layerfs machine start M` with the CLI
+/// you mean to use replaces the worker and closes M's Sandboxes", both
+/// builds named so a reader can tell which CLI that is (dsh-layerfs#92);
+/// no `fix`, the mismatch's `detail` kept. Any other refusal is returned
+/// as it is.
+pub fn other_build(machine: &str, refusal: SdkRefusal) -> SdkRefusal {
+    if !is_mismatch(&refusal) {
+        return refusal;
+    }
+    let old = build_word(refusal.detail.get("worker").unwrap_or(&SdkValue::Null));
+    let new = this_cli_word();
+    let message = format!(
+        "{machine} runs build {old}, {new}; {}",
+        replace_with(machine)
+    );
+    // no runnable `fix` (review F5): a stray older CLI would otherwise be
+    // handed a line that puts its build back and closes every Sandbox there
+    SdkRefusal {
+        code: "Unavailable".to_owned(),
+        message,
+        ..refusal
+    }
 }
 
 /// The hash `bundle.json` in `dir` names, if there is one.
@@ -148,8 +216,9 @@ pub fn sealed_hash(dir: &Path) -> Result<Option<String>, SdkRefusal> {
     Ok(manifest.and_then(|m| m.get_text("hash").map(str::to_owned)))
 }
 
-/// The hash of the bundle this build deploys to a machine, if it is there.
+/// The hash of the bundle this build deploys to a machine, if it is there:
+/// the one beside this CLI (`setup::bundle`).
 fn deployed() -> Option<String> {
-    let dir = crate::setup::bundle::bundle_dir("linux").ok()?;
+    let (dir, _) = crate::setup::bundle::bundle_place().ok()?;
     sealed_hash(&dir).ok().flatten()
 }

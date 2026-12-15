@@ -1,6 +1,7 @@
 //! The `fuse-user` route (host mode on Linux): the real daemon binary runs
 //! as an ordinary user, mounts through the setuid `fusermount3` helper
-//! without `allow_other`, serves commands of its own identity and detaches
+//! without `allow_other` (with it only when asked and `/etc/fuse.conf`
+//! allows it, #1207), serves commands of its own identity and detaches
 //! with `fusermount3 -u`.
 //!
 //! Needs `/dev/fuse` and `fusermount3` on `PATH` (package `fuse3`). Run as
@@ -22,6 +23,7 @@ use layerfs_protocol::{
     },
     duplex::{self, Connection},
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
+    sdk::SdkValue,
     DaemonStore, KernelRoute,
 };
 use nix::unistd::{chown, Gid, Uid};
@@ -264,6 +266,7 @@ impl Control {
             writeback,
             name: name.map(str::to_owned),
             target: target.map(|path| path.display().to_string()),
+            allow_other: false,
         })
     }
     fn ready(
@@ -279,6 +282,7 @@ impl Control {
     }
     fn commit(&mut self, token: WorkspaceToken) {
         match self.call(Request::Commit(CommitControl {
+            caller: None,
             token,
             force: false,
             message: Some("host mode".into()),
@@ -432,6 +436,112 @@ fn a_user_daemon_refuses_a_full_target_and_forces_when_it_can() {
         control.unmount(token);
     }
     assert!(row(&point).is_none());
+    deadline_ok(started);
+}
+
+/// A new empty folder on a writable 9p filesystem (a WSL2 Windows drive under
+/// `/mnt`), or none where this machine has no such drive.
+fn on_a_windows_drive(label: &str) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    for line in mounts.lines() {
+        let mut fields = line.split(' ');
+        let (Some(_), Some(point), Some("9p")) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        for parent in [Path::new(point).join("Users/Public"), PathBuf::from(point)] {
+            let target = parent.join(format!("layerfs-{label}-{}", std::process::id()));
+            if fs::create_dir(&target).is_ok() {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+/// A target on 9p (a WSL2 Windows drive) is refused `Invalid` at
+/// `attach:target`, before fusermount3 runs, naming its place (#1206).
+#[test]
+fn a_user_daemon_refuses_a_target_on_a_windows_drive() {
+    let Some(target) = on_a_windows_drive("9p") else {
+        eprintln!("NOT_RUN: no writable 9p mount (a WSL2 Windows drive) on this machine");
+        return;
+    };
+    let started = Instant::now();
+    let (directory, setup) = prepared("9p", user());
+    let daemon = start(directory, &setup, true);
+    let mut control = Control::new(&daemon);
+    let token = control.bind(4);
+    let reply = control.attach(token, false, None, Some(&target));
+    let mounted = row(&target);
+    fs::remove_dir(&target).unwrap();
+    match reply {
+        Reply::Refused(refusal) => {
+            assert_eq!(refusal.code, ControlCode::Invalid);
+            assert_eq!(refusal.phase, "attach:target");
+            assert!(
+                refusal.detail.contains("is on a 9p filesystem"),
+                "{refusal:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(mounted.is_none());
+    deadline_ok(started);
+}
+
+/// `allow_other` (#1207) only when asked, and only when `/etc/fuse.conf`
+/// allows it. With `user_allow_other` the mount carries it, is served and
+/// committed as usual, and (as root, the daemon being `nobody`) another
+/// identity enters under permission checks. Without it the Attach is
+/// refused `Unsupported` before any mount, its bind released. Which of the
+/// two runs is this host's setting; both leave the target empty.
+#[test]
+fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
+    let started = Instant::now();
+    let (directory, setup) = prepared("share", user());
+    let target = directory.join("places/shared");
+    owned(&target, 0o755);
+    let daemon = start(directory, &setup, true);
+    let mut control = Control::new(&daemon);
+    let token = control.bind(5);
+    let allowed = layerfs_os::share::allows_other_here().unwrap();
+    let point = fs::canonicalize(&target).unwrap();
+    let shared = control.call(Request::AttachWith {
+        token,
+        writeback: false,
+        name: Some("shared".into()),
+        target: Some(point.display().to_string()),
+        allow_other: true,
+    });
+    match shared {
+        Reply::Ready(ready) if allowed => {
+            assert_eq!(Path::new(&ready.directory), point);
+            let (_, _, options) = row(&point).expect("mounted at the target");
+            assert!(options.contains("allow_other"), "{options}");
+            written(&point, "shared.txt", "seen by others");
+            if Uid::effective().is_root() {
+                // root is not the mount owner (`nobody` is): it enters now
+                let text = fs::read_to_string(point.join("shared.txt")).unwrap();
+                assert_eq!(text, "seen by others");
+            }
+            control.commit(token);
+            control.unmount(token);
+            assert!(row(&point).is_none(), "detached");
+        }
+        Reply::SdkRefused(refusal) if !allowed => {
+            assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+            assert_eq!(
+                refusal.detail.get("phase"),
+                Some(&SdkValue::text("attach:allow-other"))
+            );
+            assert!(refusal.message.contains("user_allow_other"), "{refusal:?}");
+            assert_eq!(refusal.detail.get("released"), Some(&SdkValue::Bool(true)));
+            assert!(row(&point).is_none(), "nothing mounted");
+        }
+        other => panic!("user_allow_other {allowed}: {other:?}"),
+    }
+    assert_eq!(fs::read_dir(&point).unwrap().count(), 0);
     deadline_ok(started);
 }
 

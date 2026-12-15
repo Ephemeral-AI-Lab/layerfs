@@ -229,8 +229,9 @@ impl std::fmt::Display for ProjectRef {
 }
 
 /// A Workspace as the `workspace` calls name it: `<sandbox>:<path>` (its
-/// absolute path in that Sandbox) or `<sandbox>:<name>` (the name its
-/// mount gave it, #536 C3).
+/// absolute path in that Sandbox), `<sandbox>:<name>` (the name its
+/// mount gave it, #536 C3) or `<sandbox>:<id>` (its record's id, for a
+/// record without a name).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceRef {
     /// The Sandbox it is mounted in.
@@ -244,7 +245,7 @@ pub struct WorkspaceRef {
 pub enum WorkspaceAt {
     /// Its absolute path.
     Path(String),
-    /// Its name.
+    /// Its name, or its record's id ([`is_workspace_id`]).
     Name(WorkspaceName),
 }
 
@@ -259,8 +260,8 @@ impl WorkspaceAt {
 }
 
 impl WorkspaceRef {
-    /// `text` as `<sandbox>:<path>` or `<sandbox>:<name>` (the name
-    /// checked); the Sandbox's name is checked where the Sandbox is looked
+    /// `text` as `<sandbox>:<path>`, `<sandbox>:<name>` (the name checked)
+    /// or `<sandbox>:<id>` ([`is_workspace_id`]); the Sandbox's name is checked where the Sandbox is looked
     /// up, as before.
     pub fn parse(text: &str) -> Result<Self, SdkRefusal> {
         let wrong = || {
@@ -275,6 +276,7 @@ impl WorkspaceRef {
             .ok_or_else(wrong)?;
         let at = match rest.starts_with('/') {
             true => WorkspaceAt::Path(rest.to_owned()),
+            false if is_workspace_id(rest) => WorkspaceAt::Name(WorkspaceName::listed(rest.into())),
             false => WorkspaceAt::Name(WorkspaceName::parse(rest)?),
         };
         Ok(Self {
@@ -282,6 +284,13 @@ impl WorkspaceRef {
             at,
         })
     }
+}
+
+/// Whether `text` is a Workspace record's id, 64 lowercase hex digits: the
+/// handle `<sandbox>:<id>` names a record by its id, the only handle of one
+/// mounted without a name. No name is that long, so the two never meet.
+pub fn is_workspace_id(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl std::fmt::Display for WorkspaceRef {

@@ -39,10 +39,11 @@ fn tempdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A complete Linux bundle of this build in `dir`, all stand-ins: what
-/// `home.bundle` reads, so the doctor needs none installed.
-fn bundle_in(dir: &Path) -> PathBuf {
-    let bundle = dir.join("bundle");
+/// A complete Linux bundle of this build in build folder `dir`
+/// (`bundle/linux-<arch>/`), all stand-ins: what `home.bundle` reads, so
+/// the doctor needs none installed.
+fn bundle_in(dir: &Path) {
+    let bundle = (dir.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
     std::fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         let program = bundle.join(name);
@@ -57,26 +58,23 @@ fn bundle_in(dir: &Path) -> PathBuf {
         "0".repeat(64)
     );
     std::fs::write(bundle.join("bundle.json"), manifest).unwrap();
-    bundle
 }
 
-/// A home with its native daemon recorded as an executable file.
+/// A home whose host daemon is an executable file, `bin/layerfs-daemon` of
+/// the build folder `LAYERFS_BUILD` names, beside that build's complete
+/// bundle (no record names a daemon; the caller holds the environment's
+/// turn).
 fn initialized(tag: &str) -> PathBuf {
     let home = tempdir(tag);
     crate::root::made(&home);
     short(&home, "home.init", &[]);
-    let daemon = home.join("layerfs-daemon");
+    let build = tempdir(&format!("{tag}-build"));
+    let daemon = build.join("bin/layerfs-daemon");
+    std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
     std::fs::write(&daemon, "#!/bin/sh\n").unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = paths::machine_record(&home, layerfs_home::names::HOST_MACHINE);
-    let native = read_record(&path).unwrap().unwrap_or_else(|| {
-        SdkValue::map([
-            ("name", t(layerfs_home::names::HOST_MACHINE)),
-            ("platform", t("host")),
-        ])
-    });
-    let native = with_field(native, "daemon", t(&daemon.display().to_string()));
-    write_entity(&path, &native).unwrap();
+    bundle_in(&build);
+    std::env::set_var("LAYERFS_BUILD", &build);
     home
 }
 
@@ -177,7 +175,6 @@ fn home_and_machine_doctors_answer_their_nodes() {
     dirs.extend(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
-    std::env::set_var("LAYERFS_BUNDLE", bundle_in(&tools));
     let host = layerfs_home::names::HOST_MACHINE;
 
     // a clean home: docker never started (no container) is stopped, a

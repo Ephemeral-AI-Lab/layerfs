@@ -2,7 +2,7 @@
 use fuser::{Errno, FileAttr, FileType, INodeNo};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_vfs::requests::Declined;
-use layerfs_vfs::{Refusal, ViewStat};
+use layerfs_vfs::{inode_number, inode_serial, InodeNumberRefusal, Refusal, ViewStat};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug)]
@@ -12,26 +12,14 @@ pub struct Identity {
     pub gid: u32,
 }
 impl Identity {
-    /// Kernel inode 1 is reserved for the canonical root. Other serials use a
-    /// reversible offset, even when a committed root's serial is not itself 1.
+    /// The kernel inode of `serial`: the number both kernel routes show for
+    /// it ([`layerfs_vfs::inode_number`]), so NFS's `fileid` is the same.
     pub fn inode(self, serial: u64) -> Result<INodeNo, Errno> {
-        if serial == 0 {
-            return Err(Errno::ESTALE);
-        }
-        if serial == self.root {
-            Ok(INodeNo(1))
-        } else {
-            serial.checked_add(1).map(INodeNo).ok_or(Errno::EOVERFLOW)
-        }
+        inode_number(self.root, serial).map(INodeNo).map_err(errno)
     }
+    /// The serial a kernel inode shows ([`layerfs_vfs::inode_serial`]).
     pub fn serial(self, inode: INodeNo) -> Result<u64, Errno> {
-        if inode.0 == 1 {
-            return Ok(self.root);
-        }
-        match inode.0.checked_sub(1) {
-            Some(serial) if serial != 0 && serial != self.root => Ok(serial),
-            _ => Err(Errno::ESTALE),
-        }
+        inode_serial(self.root, inode.0).map_err(errno)
     }
     pub fn attributes(self, value: &ViewStat) -> Result<FileAttr, Errno> {
         let time = timestamp(
@@ -78,6 +66,12 @@ impl Identity {
             blksize: 4096,
             flags: 0,
         })
+    }
+}
+fn errno(value: InodeNumberRefusal) -> Errno {
+    match value {
+        InodeNumberRefusal::Stale => Errno::ESTALE,
+        InodeNumberRefusal::Overflow => Errno::EOVERFLOW,
     }
 }
 fn timestamp(seconds: i64, nanos: u32) -> Result<SystemTime, Errno> {

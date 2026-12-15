@@ -30,7 +30,11 @@ pub(crate) const CALL: Call = call(
     "branch",
     "publish",
     &[a("project", Project), a("branch", Name)],
-    &[opt("at", Name), opt("expected", Name), opt("force", Bool)],
+    &[
+        opt("at", Name).commit_id(),
+        opt("expected", Name).commit_id(),
+        opt("force", Bool),
+    ],
     "a Branch's head or Commit as main's next head, refusing a stale base",
     run,
 )

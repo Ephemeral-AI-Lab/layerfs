@@ -30,9 +30,21 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
+
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
 
 #[test]
 fn a_vm_a_failed_create_kept_starts_on_its_recorded_port() {
@@ -58,8 +70,10 @@ exit 0
     let limactl = root.join("bin/limactl");
     fs::write(&limactl, script).unwrap();
     fs::set_permissions(&limactl, fs::Permissions::from_mode(0o755)).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         fs::write(bundle.join(name), b"").unwrap();
     }
@@ -68,7 +82,7 @@ exit 0
         r#"{"hash":"abcd","protocol":3}"#,
     )
     .unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let path = std::env::var_os("PATH").unwrap();
     std::env::set_var(
         "PATH",
@@ -108,8 +122,24 @@ exit 0
         "the VM forwards the recorded port {port}: {template}"
     );
 
-    // the kept VM is started on that port: the provider is asked to boot it
-    let start = running(&h, "dev", RELATED).unwrap_err();
+    // a call that needs its worker never starts it: refused, the fix
+    // `machine start` (one-root §3.3)
+    let refused = running(&h, "dev", RELATED).unwrap_err();
+    assert_eq!(refused.code, "Unavailable", "{refused:?}");
+    assert_eq!(
+        refused.detail.get_text("fix"),
+        Some("layerfs machine start dev"),
+        "{refused:?}"
+    );
+    let calls = fs::read_to_string(root.join("calls")).unwrap();
+    assert!(
+        !calls.lines().any(|line| line.starts_with("start")),
+        "a call started the machine: {calls}"
+    );
+
+    // `machine start` starts the kept VM on that port: the provider is
+    // asked to boot it
+    let start = start(&h, "dev").unwrap_err();
     assert_ne!(start.code, "InvalidInput", "{start:?}");
     assert_eq!(start.code, "Failed", "{start:?}");
     let calls = fs::read_to_string(root.join("calls")).unwrap();
@@ -119,6 +149,6 @@ exit 0
     );
 
     std::env::set_var("PATH", path);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     fs::remove_dir_all(root).unwrap();
 }

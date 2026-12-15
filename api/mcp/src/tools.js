@@ -61,7 +61,9 @@ const COMMON = {
 
 /**
  * The global options of a call (call surface 2.0), as schema properties:
- * `detail` for the long form, and `with` when the entry lists sections.
+ * `detail` for the long form and `with` when the entry lists sections. The
+ * server process's `LAYERFS_CALLER` names who makes every call; there is no
+ * per-call `caller` property.
  */
 export function globalOptions(spec) {
   const out = {

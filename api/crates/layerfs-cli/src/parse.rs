@@ -88,6 +88,53 @@ fn value(call: &Call, arg: &Arg, word: &str) -> Result<SdkValue, Usage> {
     }
 }
 
+/// `file glob <project> <branch> <pattern> [pattern ...] [path]`: takes
+/// the globs after the first out of `positionals` (whose table line holds
+/// `on_line` words, the folder last) and answers them. The last word is the
+/// folder when it starts with `/` and holds no `*`, `?` or `[`; every
+/// other word after the first pattern is one more pattern.
+fn more_globs<'w>(positionals: &mut Vec<&'w str>, on_line: usize) -> Vec<&'w str> {
+    // the words after project, branch and the first pattern
+    let after = on_line.saturating_sub(1);
+    if positionals.len() <= after {
+        return Vec::new();
+    }
+    let mut more = positionals.split_off(after);
+    let folder = |word: &&str| word.starts_with('/') && !word.contains(['*', '?', '[']);
+    if more.last().is_some_and(folder) {
+        positionals.extend(more.pop());
+    }
+    more
+}
+
+/// The refusal of a command line whose `given` positionals are more than
+/// the call's `on_line` arguments. When the last argument is a command line
+/// (`workspace exec`), its words were given unquoted: the refusal shows
+/// them quoted as one.
+fn too_many(call: &Call, on_line: &[&Arg], given: &[&str]) -> Usage {
+    let extra = &given[on_line.len()..];
+    let (many, verb) = match extra.len() {
+        1 => ("one too many", "is"),
+        _ => ("too many", "are"),
+    };
+    let mut message = format!(
+        "{} {} takes {} argument{}; `{}` {verb} {many}",
+        call.family,
+        call.call.replace('_', "-"),
+        on_line.len(),
+        if on_line.len() == 1 { "" } else { "s" },
+        extra.join(" ")
+    );
+    if on_line.last().is_some_and(|arg| arg.name == "command") {
+        let line = given[on_line.len() - 1..].join(" ");
+        message.push_str(&format!(
+            "; quote the command line as one word: {}",
+            crate::view::quote(&line)
+        ));
+    }
+    usage(message)
+}
+
 /// Bytes as text when they are UTF-8, else as bytes.
 fn content(bytes: Vec<u8>) -> SdkValue {
     match String::from_utf8(bytes) {
@@ -155,7 +202,12 @@ fn parse_with(
             Some((flag, inline)) if flag.starts_with("--") => (flag, Some(inline.to_owned())),
             _ => (word.as_str(), None),
         };
+        // `file grep -n`: every match already answers its line number
+        if call.name() == "file.grep" && word == "-n" {
+            continue;
+        }
         let (flag, inline) = match (call.name().as_str(), flag.as_bytes()) {
+            ("file.grep", b"-i") => ("--ignore-case", None),
             ("file.grep", [b'-', short @ (b'A' | b'B' | b'C'), rest @ ..]) => {
                 let flag = match short {
                     b'A' => "--after-context",
@@ -207,6 +259,11 @@ fn parse_with(
                 switches.detail = true;
                 fields.push((layerfs_api::DETAIL.to_owned(), SdkValue::Bool(true)));
             }
+            // who makes the call (#1104); `LAYERFS_CALLER` when not given
+            "--caller" => {
+                let caller = take(&mut i)?;
+                fields.push((layerfs_api::CALLER.to_owned(), SdkValue::Text(caller)));
+            }
             // `--with` may be given more than once: its sections add up
             "--with" => {
                 let sections = take(&mut i)?;
@@ -240,6 +297,16 @@ fn parse_with(
             }
             _ => {
                 let fail = || {
+                    // an unquoted command line (`workspace exec host:x git
+                    // status --short`) reaches its first option with the
+                    // positionals already too many: that is the mistake
+                    let on_line: Vec<&Arg> = call.args.iter().filter(|a| !piped(a)).collect();
+                    let variadic = call.family == "file" && matches!(call.call, "grep" | "glob");
+                    if !variadic && positionals.len() > on_line.len() {
+                        let mut given = positionals.clone();
+                        given.push(word.as_str());
+                        return too_many(call, &on_line, &given);
+                    }
                     if flag == "--offset" && call.arg("line").is_some() {
                         return usage(format!(
                             "{}: unknown option --offset; did you mean `--line` (1-based)?",
@@ -265,6 +332,7 @@ fn parse_with(
                     accepted.push("--text".to_owned());
                     accepted.push("--json".to_owned());
                     accepted.push("--detail".to_owned());
+                    accepted.push("--caller".to_owned());
                     if is_doctor(call) {
                         accepted.push("--fail-on".to_owned());
                     }
@@ -404,18 +472,12 @@ fn parse_with(
         return Err(usage(format!("{named} is missing {}", missing.join(" "))));
     }
     let variadic_paths = call.family == "file" && call.call == "grep";
+    let mut globs: Vec<&str> = Vec::new();
+    if call.family == "file" && call.call == "glob" {
+        globs = more_globs(&mut positionals, on_line.len());
+    }
     if !variadic_paths && positionals.len() > on_line.len() {
-        let extra: Vec<&str> = positionals[on_line.len()..].to_vec();
-        let (many, verb) = match extra.len() {
-            1 => ("one too many", "is"),
-            _ => ("too many", "are"),
-        };
-        return Err(usage(format!(
-            "{named} takes {} argument{}; `{}` {verb} {many}",
-            on_line.len(),
-            if on_line.len() == 1 { "" } else { "s" },
-            extra.join(" ")
-        )));
+        return Err(too_many(call, &on_line, &positionals));
     }
     let absolute = |path: &str| {
         if path.starts_with('/') {
@@ -445,6 +507,17 @@ fn parse_with(
         fields.push((
             "paths".to_owned(),
             SdkValue::List(paths.iter().copied().map(SdkValue::text).collect()),
+        ));
+    }
+    if !globs.is_empty() {
+        if fields.iter().any(|(name, _)| name == "patterns") {
+            return Err(usage(
+                "give extra patterns positionally or with --patterns, not both",
+            ));
+        }
+        fields.push((
+            "patterns".to_owned(),
+            SdkValue::List(globs.into_iter().map(SdkValue::text).collect()),
         ));
     }
     if let Some(arg) = secret {

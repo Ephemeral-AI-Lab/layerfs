@@ -330,12 +330,15 @@ impl Service {
         Failure::Custody(Box::new(refusal))
     }
     /// FUSE Attach is a Linux capability; elsewhere only NFS serving attaches.
+    /// Neither the writeback cache nor `allow_other` (#1207) is served here:
+    /// each is refused `Unsupported` with its bind released, so a caller that
+    /// asked for one never gets a mount without it.
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn attach(
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
-        writeback: bool,
+        (writeback, allow_other): (bool, bool),
         target: Option<&str>,
         _timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
@@ -344,6 +347,9 @@ impl Service {
                 token,
                 "the kernel writeback cache requires a FUSE mount, which requires Linux",
             );
+        }
+        if allow_other {
+            return self.refuse_attach(token, "attach:allow-other", Self::ALLOW_OTHER_OFF_ROUTE);
         }
         if let Some(export) = self.export.clone() {
             return self.attach_export(&export, token, (name, target));

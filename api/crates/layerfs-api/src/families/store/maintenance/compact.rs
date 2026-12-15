@@ -35,7 +35,12 @@ const FORM: Form = Form::of(
     ],
 );
 
-/// Its table entry.
+/// Its table entry. The phases declared are a sqlite Store's run (`install`
+/// its commit point; a run with nothing to rebuild sends `mark` alone). A
+/// PostgreSQL Store's run sends `mark`, `build` (no byte counts), `swap` (its
+/// commit point) and `cleanup` instead (`postgresql/compact/run.rs` in
+/// `layerfs-persistence`); one list per call cannot say both, as for
+/// `store.upgrade`.
 pub(crate) const CALL: Call = call(
     "store",
     "compact",

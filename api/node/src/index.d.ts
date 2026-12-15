@@ -63,12 +63,17 @@ export interface Scope {
 /** What every call's options may carry: `detail` for the long form of its
  * answer (every key, nulls included), `with` for the sections its table
  * entry lists, `log_tag`, an opaque tag (at most 128 bytes) for the
- * call's line in the home's call log, and `signal`, a standard `AbortSignal`
- * to stop this call. */
+ * call's line in the home's call log, `caller`, who makes the call (#1104),
+ * and `signal`, a standard `AbortSignal` to stop this call. */
 export interface CallOptions {
   detail?: boolean;
   with?: readonly string[];
   log_tag?: string;
+  /** Who makes the call, 1 to 255 bytes with no control character; every
+   * Commit the call makes records it. Required: when left out, the
+   * process's `LAYERFS_CALLER` is used, and a call with neither is refused
+   * `InvalidInput`. */
+  caller?: string;
   /** Requests cancellation or cooperative stop for the call. */
   signal?: AbortSignal;
 }
@@ -114,6 +119,8 @@ export interface CallSpec {
     progress: boolean;
     phases?: readonly CallPhase[];
     quiet: boolean;
+    /** Whether the call is of the write class (made to change state); false for the read class. */
+    writes: boolean;
     profile: "agent" | "full";
   };
 }
@@ -136,7 +143,14 @@ export interface HomeLogOptions extends CallOptions {
   project?: string;
   client?: string;
   tag?: string;
+  store?: string;
   outcome?: string;
+  by?: string;
+  workspace?: string;
+  not_by?: string | readonly string[];
+  not_tag?: string | readonly string[];
+  untagged?: boolean;
+  writes?: boolean;
   since?: WholeNumber;
   limit?: WholeNumber;
   cursor?: string;
@@ -166,6 +180,7 @@ export interface ProjectListOptions extends CallOptions {
 export interface ProjectStatsOptions extends CallOptions {
   branch?: string;
   at?: string;
+  path?: string;
 }
 
 /** Options of `project.doctor`; an unknown option is refused. */
@@ -182,6 +197,7 @@ export interface ProjectVerifyOptions extends CallOptions {
 export interface ProjectExportOptions extends CallOptions {
   branch?: string;
   at?: string;
+  path?: string;
   build_against?: string;
   on_progress?: ProgressHandler;
 }
@@ -258,6 +274,7 @@ export interface FileListOptions extends CallOptions {
 
 /** Options of `file.glob`; an unknown option is refused. */
 export interface FileGlobOptions extends CallOptions {
+  patterns?: readonly string[];
   exclude?: string;
   at?: string;
   limit?: WholeNumber;
@@ -299,7 +316,9 @@ export interface FileBlameOptions extends CallOptions {
 /** Options of `file.write`; an unknown option is refused. */
 export interface FileWriteOptions extends CallOptions {
   mode?: string;
+  create?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -309,6 +328,7 @@ export interface FileEditOptions extends CallOptions {
   new_string: string | readonly string[];
   replace_all?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -316,6 +336,7 @@ export interface FileEditOptions extends CallOptions {
 export interface FileRmOptions extends CallOptions {
   recursive?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -329,18 +350,23 @@ export interface FileMkdirOptions extends CallOptions {
 /** Options of `file.mv`; an unknown option is refused. */
 export interface FileMvOptions extends CallOptions {
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
 /** Options of `file.cp`; an unknown option is refused. */
 export interface FileCpOptions extends CallOptions {
+  from?: string;
+  overwrite?: boolean;
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
 /** Options of `file.apply`; an unknown option is refused. */
 export interface FileApplyOptions extends CallOptions {
   expected?: string;
+  unchanged_since?: string;
   message?: string;
 }
 
@@ -401,6 +427,8 @@ export interface SandboxDoctorOptions extends CallOptions {
 /** Options of `workspace.list`; an unknown option is refused. */
 export interface WorkspaceListOptions extends CallOptions {
   sandbox?: string;
+  project?: string;
+  by?: string;
   limit?: WholeNumber;
   cursor?: string;
 }
@@ -412,6 +440,8 @@ export interface WorkspaceMountOptions extends CallOptions {
   path?: string;
   name?: string;
   writeback?: boolean;
+  allow_other?: boolean;
+  force?: boolean;
 }
 
 /** Options of `workspace.exec`; an unknown option is refused. */
@@ -538,7 +568,6 @@ export interface MachineUpdateOptions extends CallOptions {
   image?: string;
   docker?: string;
   wsl?: string;
-  daemon?: string;
   workspaces?: WholeNumber;
 }
 
@@ -742,7 +771,7 @@ export interface FileFamily {
   /** move a path; one Commit */
   mv(project: string, branch: string, from: string, to: string, options?: FileMvOptions): Promise<Result>;
   /** copy a path, a folder with everything in it; one Commit */
-  cp(project: string, branch: string, from: string, to: string, options?: FileCpOptions): Promise<Result>;
+  cp(project: string, branch: string, path: string, to: string, options?: FileCpOptions): Promise<Result>;
   /** apply a unified diff or a list of changes; one Commit, all or none */
   apply(project: string, branch: string, changes: Value, options?: FileApplyOptions): Promise<Result>;
 }
@@ -815,7 +844,7 @@ export interface MachineFamily {
   create(name: string, platform: string, options?: MachineCreateOptions): Promise<Result>;
   /** delete a VM machine and its disk */
   remove(machine: string, options?: MachineRemoveOptions): Promise<Result>;
-  /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon */
+  /** set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution */
   update(machine: string, options?: MachineUpdateOptions): Promise<Result>;
   /** a machine and what is on it, from the records; with --full, every level below */
   tree(machine: string, options?: MachineTreeOptions): Promise<Result>;

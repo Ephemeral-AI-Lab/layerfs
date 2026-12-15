@@ -130,7 +130,7 @@ impl Fixture {
 
     /// The bind of the fixture's sqlite Stores folder (#535 §6.3; records
     /// layout 4: one folder its daemons' Stores are in).
-    fn store_bind(&self) -> Bind {
+    pub(crate) fn store_bind(&self) -> Bind {
         Bind::stores(&self.store).unwrap()
     }
 

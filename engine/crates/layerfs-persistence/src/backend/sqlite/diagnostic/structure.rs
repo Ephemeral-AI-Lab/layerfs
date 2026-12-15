@@ -1,7 +1,7 @@
 //! Raw engine evidence when schema/authority validation could not open handles.
 use crate::backend::{
     error::BackendError,
-    sqlite::session::{connection::open_diagnostic_read_only, rows},
+    sqlite::session::{close::close_under_lane, connection::open_diagnostic_read_only, rows},
 };
 use crate::diagnostic::{emit, Observation, Options, Outcome};
 use layerfs_storage::port::PersistenceError;
@@ -20,14 +20,15 @@ pub fn sqlite_structure(
     options.check()?;
     // The Store open rule: with no `-shm` (no connection holds the Store),
     // the lane is tried once and held through the first read. A held lane
-    // leaves coverage incomplete, while a successful first read can create sidecars.
-    let (connection, writer, _) =
+    // leaves coverage incomplete. A first read on an unheld Store makes the
+    // sidecars, and the close under the lane below removes them again.
+    let (connection, writer, closes) =
         open_diagnostic_read_only(path, &mut |error| evidence(error, observer))?;
     if let Some(writer) = writer {
         writer.release().map_err(|_| BackendError::Unknown)?;
     }
     let interrupt = connection.get_interrupt_handle();
-    std::thread::scope(|scope| {
+    let checked = std::thread::scope(|scope| {
         let (done, ended) = std::sync::mpsc::channel::<()>();
         // admitted before the SQL runs: without the watcher no deadline or
         // cancel could cut the check, so a thread the OS refuses is Capacity
@@ -109,7 +110,11 @@ pub fn sqlite_structure(
         }
         options.check()?;
         result
-    })
+    });
+    if closes {
+        close_under_lane(connection, path);
+    }
+    checked
 }
 fn classify(error: Error, observer: &mut dyn FnMut(Observation)) -> PersistenceError {
     evidence(error, observer).into()

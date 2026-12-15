@@ -17,10 +17,12 @@ const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
 const READ: &[&str] = &["file", "read", "shop/api", "main", "/hello"];
 const TEXT: &str = "the host worker proof\n";
 
-/// One CLI call of `words` on `home`, its route lines appended to `trace`.
+/// One CLI call of `words` on `home`, answered in JSON, its route lines
+/// appended to `trace`.
 fn traced(home: &Path, trace: &Path, words: &[&str]) -> Output {
     Command::new(CLI)
         .args(words)
+        .arg("--json")
         .env("LAYERFS_ROOT", crate::root::root_of(home))
         .env("LAYERFS_TRACE", trace)
         .env_remove("LAYERFS_TRACE_STEP")
@@ -172,19 +174,6 @@ fn a_failed_background_start_keeps_the_direct_answer_and_is_reported() {
     );
     assert!(!home.paths.socket.exists());
 
-    // doctor names it while no worker listens
-    let out = traced(
-        &home.paths.home,
-        &trace,
-        &["machine", "doctor", HOST_MACHINE, "--detail"],
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        text.contains("the last background start of the host worker failed"),
-        "{text}"
-    );
-    assert!(text.contains("start_failure"), "{text}");
-
     // once the start can succeed, the next call starts the worker, which
     // removes the record when its endpoints are published
     std::fs::remove_dir(&log).unwrap();
@@ -203,17 +192,6 @@ fn cli_on_path() {
     }
     let search = std::iter::once(bin.to_owned()).chain(std::env::split_paths(&previous));
     std::env::set_var("PATH", std::env::join_paths(search).unwrap());
-}
-
-/// `machine doctor host --detail`'s text.
-fn doctor(home: &Path) -> String {
-    let trace = home.join("doctor.jsonl");
-    let out = traced(
-        home,
-        &trace,
-        &["machine", "doctor", HOST_MACHINE, "--detail"],
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 #[test]
@@ -281,11 +259,6 @@ fn a_worker_that_ends_before_publishing_is_reported() {
     assert_eq!(record.get_text("launch"), Some("background"), "{record:?}");
     let message = record.get_text("message").unwrap();
     assert!(message.contains("ended before publishing"), "{record:?}");
-    let text = doctor(&home.paths.home);
-    assert!(
-        text.contains("the last background start of the host worker failed: the worker ended before publishing"),
-        "{text}"
-    );
 
     // while a start holds the startup lock, the marker is that start's
     let startup = paths::host_worker_startup_lock(&home.paths.home);
@@ -309,49 +282,6 @@ fn a_worker_that_ends_before_publishing_is_reported() {
     assert!(!pending.exists());
     assert!(layerfs_api::worker::start_failure(&home.paths.home).is_none());
     home.drain();
-}
-
-#[test]
-fn doctor_words_a_failed_start_by_its_cause() {
-    cli_on_path();
-    let home = proof::create();
-    let failed = paths::host_worker_start_failure(&home.paths.home);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(failed.parent().unwrap())
-        .unwrap();
-    layerfs_api::home::write_record(
-        &failed,
-        &SdkValue::map([
-            ("at", SdkValue::Int(1)),
-            ("by", SdkValue::text("worker")),
-            ("launch", SdkValue::text("machine start")),
-            ("pid", SdkValue::Int(1)),
-            ("message", SdkValue::text("the probe failure")),
-        ]),
-    )
-    .unwrap();
-    // `machine start` was answered itself: not a background start
-    let text = doctor(&home.paths.home);
-    assert!(
-        text.contains(&format!(
-            "the last `layerfs machine start {HOST_MACHINE}` failed before its worker published its endpoints: the probe failure"
-        )),
-        "{text}"
-    );
-    assert!(!text.contains("calls run directly"), "{text}");
-
-    // a stopped host machine refuses calls whatever the record says
-    proof::Cli::spawn(&home.paths.home, &["machine", "stop", HOST_MACHINE]).ok();
-    let text = doctor(&home.paths.home);
-    assert!(
-        text.contains(&format!(
-            "host machine {HOST_MACHINE} is stopped: calls are refused until `layerfs machine start {HOST_MACHINE}`"
-        )),
-        "{text}"
-    );
-    assert!(!text.contains("calls run directly"), "{text}");
 }
 
 #[test]

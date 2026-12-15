@@ -18,6 +18,10 @@ const LOCAL: [(nix::sys::statfs::FsType, &str); 3] = [
     (nix::sys::statfs::BTRFS_SUPER_MAGIC, "btrfs"),
 ];
 
+/// 9p's `statfs` type: WSL2 serves the Windows drives under `/mnt` with it.
+#[cfg(target_os = "linux")]
+const V9FS_MAGIC: u64 = 0x0102_1997;
+
 /// Why direct Store access is refused here: the reason of `Unsupported`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Unsupported(pub String);
@@ -83,6 +87,19 @@ pub fn check(store: &Path) -> Result<&'static str, Unsupported> {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        // Before the mode: a 9p folder shows 0777 whatever chmod does, so
+        // the private-directory check would ask for a chmod that cannot work.
+        if nix::sys::statfs::statfs(directory)
+            .is_ok_and(|stat| stat.filesystem_type().0 as u64 == V9FS_MAGIC)
+        {
+            return Err(Unsupported(format!(
+                "the Store's directory {} is on a 9p filesystem (WSL2 serves the Windows \
+                 drives under /mnt with it), which keeps neither a private mode nor SQLite's \
+                 locks; keep the LayerFS home (LAYERFS_ROOT) on the Linux filesystem, such as \
+                 the default ~/.layerfs",
+                directory.display()
+            )));
+        }
         check_private_directory(directory)?;
         let stat = nix::sys::statfs::statfs(directory).map_err(|error| {
             Unsupported(format!(

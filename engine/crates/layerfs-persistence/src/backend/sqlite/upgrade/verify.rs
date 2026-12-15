@@ -53,21 +53,114 @@ pub(crate) fn rows(connection: &Connection) -> Result<Vec<Row>, UpgradeError> {
 
 /// Refuses `Busy` while any `gc_intent` row is live or uncertain: an
 /// old-build mount or other GC op still names this Store (§5.1 step 3).
-pub(crate) fn no_live_intent(connection: &Connection) -> Result<(), UpgradeError> {
-    let live: i64 = connection
-        .query_row(
-            "SELECT count(*) FROM gc_intent WHERE state<>'done' OR uncertain<>0",
-            [],
-            |r| r.get(0),
+/// First, every row this process can prove dead is settled (#300): the same
+/// judgment admission would give the row now (an owner of another boot of
+/// this machine, a vanished or reused pid in this namespace), reused from
+/// the GC admission, needs no Store read beyond the row itself, and the
+/// deletes go away with this transaction's COMMIT — or roll back with the
+/// refusal. An uncertain row is never settled by an observer, even when
+/// dead: the owning call (or an operator's `gc_release`) clears it. A row
+/// this build cannot read is never judged: it holds the Store like a live
+/// one, and the refusal names it. Answers the number of rows settled.
+pub(crate) fn settle_dead_intents(connection: &Connection) -> Result<usize, UpgradeError> {
+    let owners = crate::gc::admission::intents::OwnerView::now();
+    let mut place = crate::gc::admission::place::PlaceView::supplied();
+    let mut settled = 0;
+    let mut remaining = 0;
+    let mut unreadable = Vec::new();
+    for intent in live_intents(connection)? {
+        let intent = match intent {
+            Ok(intent) => intent,
+            Err(why) => {
+                remaining += 1;
+                unreadable.push(why);
+                continue;
+            }
+        };
+        let settleable = place
+            .settleable(&intent, false, &owners)
+            .map_err(|e| UpgradeError::Failed(format!("judging gc_intent: {e:?}")))?;
+        if !settleable {
+            remaining += 1;
+            continue;
+        }
+        settled += connection
+            .execute(
+                "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
+                [intent.op_id.as_slice()],
+            )
+            .map_err(|e| error(e, "settling a provably dead gc_intent row"))?;
+    }
+    if remaining == 0 {
+        return Ok(settled);
+    }
+    let unread = match unreadable.len() {
+        0 => String::new(),
+        n => {
+            let named = unreadable.iter().take(UNREADABLE_NAMED);
+            let more = match n.saturating_sub(UNREADABLE_NAMED) {
+                0 => String::new(),
+                rest => format!("; and {rest} more"),
+            };
+            let named = named.map(String::as_str).collect::<Vec<_>>().join("; ");
+            format!(" ({n} of them this build cannot read: {named}{more})")
+        }
+    };
+    Err(UpgradeError::Busy(format!(
+        "this Store has {remaining} live or uncertain {} that nothing in this process \
+         proves dead{unread}. This build does not open the Store before its \
+         upgrade: release them with the build that wrote it, then upgrade again. An \
+         owner that still runs releases its own row when it ends; for a Branch's or \
+         project's row whose owner is gone, `store repair-mount-holders` `settle` and \
+         then `release` it (settle alone only marks it uncertain, which still holds \
+         the Store); a Store-scope row is cleared at the engine with \
+         `gc_mark_uncertain`, then `gc_release`",
+        intent_rows(remaining)
+    )))
+}
+
+/// How many unreadable rows the refusal names; the rest are counted.
+const UNREADABLE_NAMED: usize = 3;
+
+/// `gc_intent row` or `gc_intent rows`, for `n` rows.
+pub(crate) fn intent_rows(n: usize) -> &'static str {
+    match n {
+        1 => "gc_intent row",
+        _ => "gc_intent rows",
+    }
+}
+
+/// The live or uncertain `gc_intent` rows, each decoded by the admission's
+/// own row decoder, or why it could not be: the row's op and the decoder's
+/// refusal.
+fn live_intents(
+    connection: &Connection,
+) -> Result<Vec<Result<layerfs_history::GcIntent, String>>, UpgradeError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT op_id, kind, scope_kind, scope_id, workspace, sandbox, machine, project, branch,
+                    owner_runtime, owner_boot, state, uncertain, phase, evidence
+             FROM gc_intent WHERE state <> 'done' OR uncertain <> 0",
         )
         .map_err(|e| error(e, "reading gc_intent"))?;
-    match live {
-        0 => Ok(()),
-        n => Err(UpgradeError::Busy(format!(
-            "{n} live or uncertain gc_intent rows (a mount or GC op of an older build) name \
-             this Store"
-        ))),
+    let mut rows = statement
+        .query([])
+        .map_err(|e| error(e, "reading gc_intent"))?;
+    let mut intents = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| error(e, "reading gc_intent"))? {
+        let op = match row.get_ref(0) {
+            Ok(rusqlite::types::ValueRef::Blob(bytes)) => crate::gc::admission::intents::hex(bytes),
+            _ => "?".to_owned(),
+        };
+        let intent = crate::backend::sqlite::session::rows::record(row, 15)
+            .map_err(|e| format!("op {op}: {e:?}"))
+            .and_then(|record| {
+                crate::gc::admission::intents::intent_row(&record)
+                    .map_err(|e| format!("op {op}: {e:?}"))
+            });
+        intents.push(intent);
     }
+    Ok(intents)
 }
 
 /// §7 on the open transaction: `before` taken in `check`, `expected` the
@@ -158,7 +251,7 @@ fn open_validation(
     Ok(())
 }
 
-/// The engine selection of a schema-3 `user_version`.
+/// The engine selection of a schema-3 or 4 `user_version`.
 pub(crate) fn selection(user_version: i64) -> (SqlitePackLayout, SqliteAcquisitionSchema) {
     let (acquisition, layout) = frozen::selection(user_version);
     let layout = match layout {

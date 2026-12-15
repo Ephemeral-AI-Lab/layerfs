@@ -48,14 +48,19 @@ const METADATA_METHODS: [&str; 5] = [
 
 /// The fields a file write request's header may carry; content and changes
 /// never travel in it.
-const FIELDS: [&str; 12] = [
+const FIELDS: [&str; 17] = [
     "branch",
     "path",
     "from",
     "to",
+    "at",
+    "overwrite",
     "mode",
     "message",
+    "caller",
     "expected",
+    "unchangedSince",
+    "create",
     "oldText",
     "newText",
     "replaceAll",
@@ -143,9 +148,10 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
                 Err(error) => return Err(not_json(&error.0)),
             };
             drop(text);
-            let changes = list
-                .into_iter()
-                .map(store_change)
+            let changes = (list.into_iter().enumerate())
+                .map(|(index, change)| {
+                    store_change(change).map_err(|e| crate::data::file::with_index(e, index))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             args.retain(|(name, _)| name != "changes");
             args.push(("changes".to_owned(), SdkValue::List(changes)));
@@ -527,7 +533,7 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         }
         "branch.remove" => name == "branch" && matches!(value, SdkValue::Text(_)),
         "branch.merge" => match name.as_str() {
-            "branch" | "with" | "name" | "expected" | "message" => {
+            "branch" | "with" | "name" | "expected" | "message" | "caller" => {
                 matches!(value, SdkValue::Text(_))
             }
             "units" => matches!(

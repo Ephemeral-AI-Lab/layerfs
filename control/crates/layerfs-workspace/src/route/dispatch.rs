@@ -26,18 +26,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
         }
     }
     let path = match call.path() {
-        Some(_) => match workspace::by_name(&host, call.path()) {
-            Ok(path) => path,
-            Err(error) if matches!(call, Call::Unmount { .. }) && error.code == "NotMounted" => {
-                if let Some(answer) =
-                    layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(&host, call.path())?
-                {
-                    return Ok(answer);
-                }
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        },
+        Some(_) => workspace::by_name(&host, call.path())?,
         None => None,
     };
     layerfs_home::log::trace::step("by_name");
@@ -51,21 +40,32 @@ pub fn call(host: Host, call: Call) -> Outcome {
             branch,
             name,
             writeback,
+            allow_other,
             workspaces,
             target,
+            force,
+            caller,
         } => workspace::mount(
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, workspaces, target.as_deref()),
+            (
+                (writeback, allow_other),
+                force,
+                workspaces,
+                target.as_deref(),
+            ),
+            caller.as_deref(),
         ),
         Call::Commit {
             force,
             ref expected,
+            ref caller,
             ..
         } => {
             let force = force.unwrap_or(false);
-            workspace::commit(&host, path.as_deref(), force, expected.as_deref())
+            let commit = (force, expected.as_deref(), caller.as_deref());
+            workspace::commit(&host, path.as_deref(), commit)
         }
         Call::Unmount { discard, force, .. } => workspace::unmount(
             &host,
@@ -95,6 +95,8 @@ pub fn call(host: Host, call: Call) -> Outcome {
             exec_id,
             workspace,
             tag,
+            caller,
+            live,
             ..
         } => crate::exec::run::exec(
             &host,
@@ -108,6 +110,8 @@ pub fn call(host: Host, call: Call) -> Outcome {
                 exec_id: exec_id.as_deref(),
                 workspace: workspace.as_deref(),
                 tag: tag.as_deref(),
+                caller: caller.as_deref(),
+                live,
             },
         ),
         Call::ExecCancel {

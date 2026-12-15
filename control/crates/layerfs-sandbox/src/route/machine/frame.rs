@@ -107,15 +107,25 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             branch,
             name,
             writeback,
+            allow_other,
             workspaces,
             target,
+            force,
+            caller,
         } => {
             fields.push(("branch", opt(branch)));
             fields.extend(target.as_deref().map(|t| ("target", text(t))));
             fields.extend(name.as_deref().map(|n| ("name", text(n))));
+            fields.extend(caller.as_deref().map(|c| ("caller", text(c))));
             // only when asked: a default mount's frame is as before
             if *writeback {
                 fields.push(("writeback", SdkValue::Bool(true)));
+            }
+            if *allow_other {
+                fields.push(("allow_other", SdkValue::Bool(true)));
+            }
+            if *force {
+                fields.push(("force", SdkValue::Bool(true)));
             }
             fields.extend(workspaces.map(|k| ("workspaces", SdkValue::Int(i64::from(k)))));
         }
@@ -129,6 +139,8 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             exec_id,
             workspace,
             tag,
+            caller,
+            live,
         } => {
             fields.push(("path", opt(path)));
             fields.extend(directory.as_deref().map(|d| ("directory", text(d))));
@@ -144,6 +156,11 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             fields.extend(exec_id.as_deref().map(|id| ("execId", text(id))));
             fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
             fields.extend(tag.as_deref().map(|t| ("tag", text(t))));
+            fields.extend(caller.as_deref().map(|c| ("caller", text(c))));
+            // only when asked: an exec that is not live sends the frame as before
+            if *live {
+                fields.push(("live", SdkValue::Bool(true)));
+            }
         }
         Call::ExecCancel {
             path,
@@ -160,12 +177,14 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             path,
             force,
             expected,
+            caller,
         } => {
             fields.push(("path", opt(path)));
             fields.extend(message(sent).map(|m| ("message", m)));
             said = true;
             fields.extend(force.map(|f| ("force", SdkValue::Bool(f))));
             fields.extend(expected.as_deref().map(|e| ("expected", text(e))));
+            fields.extend(caller.as_deref().map(|a| ("caller", text(a))));
         }
         Call::Unmount {
             path,
@@ -326,10 +345,13 @@ fn call(op: Op, more: &SdkValue) -> Call {
             branch: text("branch"),
             name: text("name"),
             writeback: more.get_bool("writeback"),
+            allow_other: more.get_bool("allow_other"),
             workspaces: more
                 .get_int("workspaces")
                 .and_then(|k| u32::try_from(k).ok()),
             target: text("target"),
+            force: more.get_bool("force"),
+            caller: text("caller"),
         },
         Op::Exec => Call::Exec {
             path: text("path"),
@@ -353,6 +375,8 @@ fn call(op: Op, more: &SdkValue) -> Call {
             exec_id: text("execId"),
             workspace: text("workspace"),
             tag: text("tag"),
+            caller: text("caller"),
+            live: more.get_bool("live"),
         },
         Op::ExecCancel => Call::ExecCancel {
             path: text("path"),
@@ -364,6 +388,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
             path: text("path"),
             expected: text("expected"),
             force: flag("force"),
+            caller: text("caller"),
         },
         Op::Unmount => Call::Unmount {
             path: text("path"),

@@ -9,10 +9,13 @@
 //! worker op `store.diagnose`, [`super::store::worker`]); a PostgreSQL
 //! Store keeps it in its database. One verdict as the Store probe gives it
 //! ([`Findings`]). No finding has a proven remedy (D6): `project delete` is
-//! destructive and no call restores a manifest.
+//! destructive and no call restores the home's manifest; a machine's copy
+//! is rebuilt by a `store move` to the machine the Store is on, which the
+//! finding names without a proof.
 use super::store::{worker, Findings};
 use super::Probe;
 use crate::doctor::verdict::{Reason, Status, Verdict};
+use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::state::State;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::record::identity;
@@ -163,7 +166,8 @@ fn manifest(
                         Some(_) => incomplete(
                             why.unwrap_or("no complete project manifest").to_owned(),
                             &format!("machine {machine}"),
-                        ),
+                        )
+                        .no_fix(worker_fix(store_name, &machine)),
                         None => Verdict {
                             message: Some("the worker's answer names no manifest".to_owned()),
                             ..Verdict::unchecked(Reason::Lost, Some(MANIFEST))
@@ -188,6 +192,18 @@ fn incomplete(why: String, on: &str) -> Verdict {
     Verdict::found(Status::Error, MANIFEST, message)
         .evidence(SdkValue::map([("on", SdkValue::text(on))]))
         .no_fix(NO_MANIFEST_FIX)
+}
+
+/// Why a machine's missing or incomplete copy has no proven remedy, and the
+/// call that writes it: a `store move` to the machine the Store is already
+/// on rebuilds the entries its worker keeps from the Store file there (a
+/// Store moved there before `store move` wrote them).
+fn worker_fix(store: &str, machine: &str) -> String {
+    format!(
+        "no proven remedy (D6): `layerfs store move {store} {machine}` rebuilds the project entries machine {machine} keeps from the Store it holds (a Workspace mount of the project there writes its entry too), and no doctor proof test covers that yet",
+        store = shell_word(store),
+        machine = shell_word(machine),
+    )
 }
 
 /// `project.record` failed with `message`; no remedy: `project delete` is

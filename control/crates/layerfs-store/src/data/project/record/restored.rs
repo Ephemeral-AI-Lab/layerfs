@@ -414,3 +414,70 @@ pub fn repair_project(
     updated.write(home)?;
     Ok(Some(updated))
 }
+
+/// The project entries a worker keeps for Store `store` under its `root`
+/// (the records [`discovery::project`] reads there for a Sandbox and the
+/// doctor), rebuilt from the Store file `file` it holds: the
+/// `store.move` step after the file is installed on a worker, and the
+/// same step a `store move` to the machine the Store is already on sends
+/// to write entries a move before it left out. One complete record per
+/// project the Store lists with a `main` Branch, written only where the
+/// entry is missing or incomplete (a new one without `created`); nothing
+/// is removed. Answers
+/// `{ written: [name], left: [{ project, message }] }`, `left` naming
+/// each project the Store lists with no `main` Branch to name.
+///
+/// [`discovery::project`]: crate::data::project::record::discovery::project
+pub fn write_entries(root: &Path, store: &str, record: &SdkValue, file: &Path) -> Result<SdkValue> {
+    let identity = crate::admin::record::identity::identity_of(record)?;
+    if identity.kind != Kind::Sqlite {
+        return Err(refused(
+            "Unsupported",
+            "only a sqlite Store keeps project entries on a machine",
+        ));
+    }
+    if !file.is_file() {
+        return Err(refused(
+            "NotFound",
+            format!("no Store file {}", file.display()),
+        ));
+    }
+    let (found, sqlite) = projects_in_diagnostic(file, &identity)?;
+    let restored = Restored {
+        identity,
+        file: file.to_path_buf(),
+        sqlite,
+    };
+    let _lock = layerfs_home::lock::home::take(root)?;
+    let planned = records(root, store, &restored, &found)?;
+    let mut written = Vec::new();
+    for entry in planned.writes.iter().filter(|entry| complete(entry)) {
+        // a new entry has no `created`, as one this side's own Init writes:
+        // a Sandbox call that brings the caller's record merges its fields
+        // in and keeps the manifest, rather than replacing it as the record
+        // of a project removed and made again
+        let entry = match ProjectRecord::read(root, store, entry.name())? {
+            None => entry.clone().without("created"),
+            Some(_) => entry.clone(),
+        };
+        entry.write(root)?;
+        written.push(SdkValue::text(entry.name()));
+    }
+    let left = found
+        .iter()
+        .filter(|item| item.main.is_none())
+        .map(|item| {
+            SdkValue::map([
+                ("project", SdkValue::text(&item.name)),
+                (
+                    "message",
+                    SdkValue::text(format!("Store {store} has no main Branch of its stack")),
+                ),
+            ])
+        })
+        .collect();
+    Ok(SdkValue::map([
+        ("written", SdkValue::List(written)),
+        ("left", SdkValue::List(left)),
+    ]))
+}

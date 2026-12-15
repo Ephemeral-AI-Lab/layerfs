@@ -18,6 +18,8 @@
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod host;
+#[path = "../support/postgres_url.rs"]
+mod postgres_url;
 
 use layerfs_history::{BranchId, WorkspaceId};
 use layerfs_home::disk::{paths, private_dir, write_entity, write_record};
@@ -387,6 +389,9 @@ fn postgresql_reopens_after_idle_connections_end() {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
         return;
     };
+    // the relay takes the server's place in a URL: libpq keywords are read
+    // as the same URL
+    let url = postgres_url::as_url(&url);
     let Some(exe) = executable() else {
         eprintln!("NOT_RUN: no layerfs-daemon executable (set LAYERFS_DAEMON_EXE)");
         return;

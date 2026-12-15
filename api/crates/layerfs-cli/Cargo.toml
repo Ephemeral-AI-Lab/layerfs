@@ -21,6 +21,10 @@ default = ["machine"]
 # built with --no-default-features, so no machine adapter runs in a machine.
 machine = ["layerfs-api/machine"]
 tls = ["layerfs-api/tls"]
+# The Store's stage boundaries (stopfix E1), for the `stage_stop` tests
+# only: `cargo test -p layerfs-cli --features store-fault --test
+# stage_stop`. Never a default feature; the boundary guard checks.
+store-fault = ["layerfs-store/store-fault"]
 
 [dependencies]
 layerfs-api = { path = "../layerfs-api" }

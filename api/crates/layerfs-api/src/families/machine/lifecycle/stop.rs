@@ -11,8 +11,10 @@ use layerfs_home::reply::outcome::Outcome;
 #[cfg(feature = "machine")]
 use layerfs_protocol::sdk::SdkValue;
 
-/// Its answer: `ok`, `unchanged` when it was stopped already, what a
-/// forced stop stopped beside it, and from the host worker's drain: the
+/// Its answer: `ok`, `unchanged` when it was stopped already, the
+/// Sandboxes it closed (`closed`, with a sentence of `left` for each it
+/// skipped or could not close), what a forced stop could not tell
+/// (`unknown_workspaces`), and from the host worker's drain: the
 /// uncertain write outcomes it could not record up to then (§8.5) and the
 /// admitted writes still running, when there are any.
 const FORM: Form = Form::of(
@@ -20,8 +22,8 @@ const FORM: Form = Form::of(
     &[
         "ok",
         "unchanged",
-        "stopped_sandboxes",
-        "stopped_sandboxes_count",
+        "closed",
+        "left",
         "unknown_workspaces",
         "unknown_workspaces_count",
         "unrecorded_writes",
@@ -32,8 +34,8 @@ const FORM: Form = Form::of(
     &[
         "ok",
         "unchanged",
-        "stopped_sandboxes",
-        "stopped_sandboxes_count",
+        "closed",
+        "left",
         "unknown_workspaces",
         "unknown_workspaces_count",
         "unrecorded_writes",

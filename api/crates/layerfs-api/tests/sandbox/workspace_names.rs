@@ -43,7 +43,8 @@ fn home_with_a_named_workspace(tag: &str) -> PathBuf {
         &SdkValue::map([("name", t("app")), ("created", SdkValue::Int(1))]),
     )
     .unwrap();
-    // the native daemon a call would launch: never started here
+    // the native machine's record; the daemon a call would launch, never
+    // started here, is the test's stand-in (`crate::stand_in_daemon`)
     let native = paths::machine_record(&home, layerfs_home::names::HOST_MACHINE);
     // (a home made without the machine calls has no native record yet)
     let record = read_record(&native).unwrap().unwrap_or_else(|| {
@@ -52,14 +53,7 @@ fn home_with_a_named_workspace(tag: &str) -> PathBuf {
             ("platform", t("host")),
         ])
     });
-    // a recorded daemon must be a file (6deb7f6995); this one never runs
-    let daemon = home.join("daemon-never-run");
-    std::fs::write(&daemon, b"").unwrap();
-    write_record(
-        &native,
-        &home::with_field(record, "daemon", t(&daemon.display().to_string())),
-    )
-    .unwrap();
+    write_record(&native, &record).unwrap();
     sandbox_one(&home);
     write_record(
         &paths::workspace_dir(&home, "one").join(format!("{}.json", "ab".repeat(32))),
@@ -104,6 +98,7 @@ fn sandbox_one(home: &Path) {
 
 #[test]
 fn a_name_is_unique_in_its_sandbox() {
+    let _daemon = crate::stand_in_daemon();
     let home = home_with_a_named_workspace("unique");
     let mount = |name: &str| {
         call(
@@ -152,6 +147,7 @@ fn fix_of(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> (String, String
 
 #[test]
 fn a_mount_without_a_name_takes_its_branch_s_made_valid() {
+    let _daemon = crate::stand_in_daemon();
     let home = home_with_a_named_workspace("default");
     let mount = |branch: &str| {
         fix_of(
@@ -193,6 +189,7 @@ fn a_mount_without_a_name_takes_its_branch_s_made_valid() {
 
 #[test]
 fn every_workspace_call_takes_the_name_and_refuses_the_path() {
+    let _daemon = crate::stand_in_daemon();
     let home = home_with_a_named_workspace("forms");
     for (call_name, extra) in [
         ("workspace.status", vec![]),
@@ -205,9 +202,22 @@ fn every_workspace_call_takes_the_name_and_refuses_the_path() {
             args.extend(extra.iter().cloned());
             call(&home, call_name, &args)
         };
-        // the name reaches the Sandbox; the path form is gone (2.0)
-        let (code, message) = run("one:dev").unwrap_err();
-        assert_eq!(code, "NotFound", "{call_name}: {message}");
+        // the name reaches the Sandbox; the path form is gone (2.0). Its
+        // Store's daemon is recorded nowhere, so an unmount closes the
+        // record it left (one-root §3.4a) and every other call is refused.
+        // On Linux the fixture's record (the macOS `process` runtime) is not
+        // one this build reads, so the unmount says so instead
+        let answered = run("one:dev");
+        if call_name == "workspace.unmount" && cfg!(target_os = "linux") {
+            let (code, message) = answered.unwrap_err();
+            assert_eq!(code, "InvalidInput", "{call_name}: {message}");
+            assert!(message.contains("not one this build reads"), "{message}");
+        } else if call_name == "workspace.unmount" {
+            assert!(answered.is_ok(), "{call_name}: {answered:?}");
+        } else {
+            let (code, message) = answered.unwrap_err();
+            assert_eq!(code, "NotFound", "{call_name}: {message}");
+        }
         let (code, message) = run("one:/w/1").unwrap_err();
         assert_eq!(code, "InvalidInput", "{call_name}: {message}");
         // a name no Workspace record carries is not mounted
@@ -228,6 +238,7 @@ fn every_workspace_call_takes_the_name_and_refuses_the_path() {
 /// `work-3`, ... read from the project's Branches.
 #[test]
 fn a_mount_of_main_forks_an_unused_branch_name() {
+    let _daemon = crate::stand_in_daemon();
     let home = tempdir("unused");
     home::open(&home).unwrap();
     let folder = tempdir("unused-folder");
@@ -263,6 +274,7 @@ fn a_mount_of_main_forks_an_unused_branch_name() {
 /// A `--writeback` mount's suggested commands keep the flag.
 #[test]
 fn a_writeback_mount_s_fix_keeps_the_flag() {
+    let _daemon = crate::stand_in_daemon();
     let home = home_with_a_named_workspace("writeback-fix");
     let mount = |branch: &str| {
         fix_of(

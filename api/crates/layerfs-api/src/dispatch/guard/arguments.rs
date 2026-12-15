@@ -1,6 +1,8 @@
 //! A call's arguments checked against its table entry before any effect:
 //! every name known, every required positional and option present, every value of its
-//! kind. Sizes become whole bytes. Front ends strip their functions
+//! kind. Sizes become whole bytes. A Commit-id argument given empty is
+//! refused as the Store refuses any text that is no Commit id, so no route
+//! reads it as left out. Front ends strip their functions
 //! (`on_progress`, exec sinks) before the call reaches the library.
 use crate::dispatch::table::{Call, Kind};
 use layerfs_home::reply::outcome::refused;
@@ -45,6 +47,10 @@ pub fn check(call: &Call, args: SdkValue) -> Result<Vec<(String, SdkValue)>, Sdk
             }
             _ => kind(call, arg.name, arg.kind, value)?,
         };
+        // an empty Commit id is a mistake, never a guard left out
+        if arg.commit_id && matches!(&value, SdkValue::Text(text) if text.is_empty()) {
+            return Err(layerfs_store_service::history::resolve::not_an_id(""));
+        }
         out.push((arg.name.to_owned(), value));
     }
     Ok(out)

@@ -23,24 +23,13 @@ fn call(home: &Path, method: &str, args: &[(&str, SdkValue)]) -> SdkValue {
 }
 #[test]
 fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdout() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset");
         return;
     };
     let home = tempdir("phase1-live-home");
     let source = tempdir("phase1-live-source");
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_api::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     call(&home, "store.create", &[("name", t("live"))]);
     call(
         &home,

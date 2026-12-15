@@ -75,25 +75,6 @@ fn lease(path: &std::path::Path, exclusive: bool) -> Result<Option<Lease>, SdkRe
         Ok(None)
     }
 }
-/// Whether another unmount caller currently holds `<record_file>.unmount-lock`.
-pub(crate) fn is_leased(record_file: &std::path::Path) -> Result<bool, SdkRefusal> {
-    let path = record_file.with_extension("unmount-lock");
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(failed(error)),
-    };
-    let free = layerfs_home::lock::flock::try_lock(&file, true).map_err(failed)?;
-    if free {
-        layerfs_home::lock::flock::unlock(&file);
-    }
-    Ok(!free)
-}
 /// Explicit unlock matters when a concurrent fork inherited the descriptor.
 pub struct Attempt {
     _lease: Lease,
@@ -195,6 +176,14 @@ fn inspect(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
             ])))
         }
     }
+}
+/// Refuses while an unmount of the Workspace whose unmount record is
+/// `record` is in flight (`Unmounting`, its lease held by its caller): the
+/// refusal [`inspect`] answers then. Any other record, or none, admits:
+/// what forgets a Workspace whose daemon no longer runs
+/// (`discovery::forget_orphan`) checks this first.
+pub(crate) fn in_flight(record: &std::path::Path) -> Result<(), SdkRefusal> {
+    inspect(record).map(drop)
 }
 /// The entries of the Sandbox's `workspace/` folder; none before its first
 /// Workspace.
@@ -448,10 +437,13 @@ pub fn forceable(value: &SdkValue) -> bool {
 /// (`ExportKept::forceable` in the daemon). Any other stage keeps its answer.
 const FORCEABLE_STAGE: &str = "Detach";
 /// Whether a later unmount or force may send the record's Workspace to the
-/// daemon again instead of answering the record (#538): a forced teardown
-/// whose abort was written and whose one detach the kernel refused `EBUSY`
-/// while a process held the mount. The daemon then asks only for that
-/// detach again (`Kept::retryable` there); its own guard stays the gate.
+/// daemon again instead of answering the record: a forced teardown whose
+/// abort was written and whose one detach did not happen, either refused
+/// `EBUSY` while a process held the mount (#538) or failed otherwise, as an
+/// NFS client unmount that could not reach its mount point (#1230). The
+/// daemon then asks only for that detach again, and only when it can
+/// (`Kept::retryable`, `ExportKept::restartable` there: a helper still
+/// running never qualifies); its own guard stays the gate.
 pub fn retryable(value: &SdkValue) -> bool {
     let original = value.get("detail");
     let detail = |key| original.and_then(|detail| detail.get_text(key));
@@ -460,7 +452,7 @@ pub fn retryable(value: &SdkValue) -> bool {
         && value.get_text("code") == Some("Failed")
         && value.get_text("stage") == Some(FORCEABLE_STAGE)
         && detail("abort") == Some("Written")
-        && detail("detach") == Some("Busy")
+        && matches!(detail("detach"), Some("Busy" | "Failed"))
 }
 /// Whether an unmount (`force` when forced) is sent for a Workspace that
 /// has a terminal record `value`, instead of answering that record.

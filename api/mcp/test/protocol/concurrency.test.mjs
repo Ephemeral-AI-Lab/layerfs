@@ -70,9 +70,9 @@ test("SIGTERM closes idle Stores and exits 0", async () => {
   }
 });
 
-// The live case needs the native daemon at LAYERFS_DAEMON, a Sandbox and a
-// mount; without the daemon it is skipped (NOT_RUN).
-test("workspace_cancel reaches a running exec while four workspace_exec calls are active", { timeout: 115_000, skip: !process.env.LAYERFS_DAEMON && "NOT_RUN: LAYERFS_DAEMON unset" }, async () => {
+// The live case needs the native daemon of the build folder LAYERFS_BUILD
+// names, a Sandbox and a mount; without it it is skipped (NOT_RUN).
+test("workspace_cancel reaches a running exec while four workspace_exec calls are active", { timeout: 115_000, skip: !process.env.LAYERFS_BUILD && "NOT_RUN: LAYERFS_BUILD unset" }, async () => {
   const host = process.platform === "darwin" ? "macos-host" : "linux-host";
   const box = workspace("cancel", { "a.txt": "a\n" });
   // the server's pool is Node's default, four threads, read as it starts
@@ -82,11 +82,8 @@ test("workspace_cancel reaches a running exec while four workspace_exec calls ar
   let ws;
   try {
     await run("store_create", { name: "shop" });
-    const updated = spawnSync(CLI, ["machine", "update", host, "--daemon", process.env.LAYERFS_DAEMON], {
-      env: { ...process.env, LAYERFS_ROOT: box.root },
-      timeout: 30_000,
-    });
-    assert.equal(updated.status, 0, String(updated.stderr));
+    // the host daemon: the one of the build folder LAYERFS_BUILD names, which
+    // the server reads itself (no record names one)
     await run("project_init", { project: "shop/api", folder: box.source });
     await run("branch_fork", { project: "shop/api", name: "dev", from: "main" });
     await run("sandbox_create", { name: "s1", machine: host });

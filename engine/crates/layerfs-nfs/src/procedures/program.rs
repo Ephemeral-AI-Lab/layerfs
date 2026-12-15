@@ -96,10 +96,14 @@ pub fn call(
         0 => Ok(()),
         1 => {
             let serial = handle(kernel, arguments).map_err(garbage)?;
-            match serial.and_then(|serial| kernel.getattr(serial)) {
-                Ok(stat) => {
+            let identity = kernel.identity();
+            let found = serial
+                .and_then(|serial| kernel.getattr(serial))
+                .and_then(|stat| identity.fileid(stat.serial).map(|fileid| (fileid, stat)));
+            match found {
+                Ok((fileid, stat)) => {
                     out.u32(Status::Ok.code());
-                    kernel.identity().fattr3(out, &stat);
+                    identity.fattr3(out, &stat, fileid);
                 }
                 Err(status) => {
                     out.u32(status.code());

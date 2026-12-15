@@ -158,20 +158,45 @@ pub fn saved(spec: &Call, value: &SdkValue) -> Vec<(String, SdkValue)> {
         }
         _ => {}
     }
+    // the exit code a `workspace.exec` answers, and whether a
+    // `branch.merge` fast-forwarded, as the full result said them
+    for (call, key) in [
+        ("workspace.exec", "exit_code"),
+        ("branch.merge", "fast_forward"),
+    ] {
+        if spec.name() == call {
+            if let Some(found) = value.get(key).filter(|v| **v != SdkValue::Null) {
+                fields.push((key.to_owned(), found.clone()));
+            }
+        }
+    }
     fields
 }
 
 /// One line: `{ v, at, ms, client, argv, outcome, kind?, commit?, layer?,
+/// exit_code?, fast_forward?, caller?, workspace?, workspace_id?, sandbox?,
 /// tag? }`. `outcome` is `ok` or the refusal's code; `saved` is what
-/// [`saved`] found in the call's full result.
+/// [`saved`] found in the call's full result; the extras' facts are what the
+/// call's route noted: its checked caller (absent when it was refused before the
+/// caller was read), the Workspace it names or a mount answered, the
+/// Workspace id the route resolved and the Sandbox it ran against.
+/// The outcome- and route-dependent fields of a line beyond its fixed facts.
+pub struct Extras<'a> {
+    /// What [`saved`] found in the call's full result.
+    pub saved: Vec<(String, SdkValue)>,
+    /// What the call's route noted.
+    pub facts: &'a layerfs_home::log::calls::CallFacts,
+    /// The opaque tag the call carried.
+    pub tag: Option<&'a str>,
+}
+
 pub fn line(
     at: i64,
     ms: i64,
     client: &str,
     argv: Vec<SdkValue>,
     outcome: &Outcome,
-    saved: Vec<(String, SdkValue)>,
-    tag: Option<&str>,
+    extras: Extras<'_>,
 ) -> SdkValue {
     let mut fields = vec![
         ("v".to_owned(), SdkValue::Int(1)),
@@ -183,13 +208,25 @@ pub fn line(
     match outcome {
         Ok(_) => {
             fields.push(("outcome".to_owned(), SdkValue::text("ok")));
-            fields.extend(saved);
+            fields.extend(extras.saved);
         }
         Err(SdkRefusal { code, .. }) => {
             fields.push(("outcome".to_owned(), SdkValue::Text(cut(code))));
         }
     }
-    if let Some(tag) = tag {
+    if let Some(caller) = &extras.facts.caller {
+        fields.push(("caller".to_owned(), SdkValue::text(caller)));
+    }
+    if let Some(workspace) = &extras.facts.workspace {
+        fields.push(("workspace".to_owned(), SdkValue::text(workspace)));
+    }
+    if let Some(workspace_id) = &extras.facts.workspace_id {
+        fields.push(("workspace_id".to_owned(), SdkValue::text(workspace_id)));
+    }
+    if let Some(sandbox) = &extras.facts.sandbox {
+        fields.push(("sandbox".to_owned(), SdkValue::text(sandbox)));
+    }
+    if let Some(tag) = extras.tag {
         fields.push(("tag".to_owned(), SdkValue::text(tag)));
     }
     SdkValue::Map(fields)

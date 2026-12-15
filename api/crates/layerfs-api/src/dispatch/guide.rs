@@ -23,7 +23,7 @@ const FAMILIES: &[(&str, &str)] = &[
     ),
     (
         "sandbox",
-        "Sandboxes: isolated places that run commands for one project",
+        "Sandboxes: isolated places that run commands; shared, bound to no project",
     ),
     (
         "workspace",
@@ -118,6 +118,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "expected",
         "refuse Conflict unless the Branch's head is this Commit",
     ),
+    (
+        "*",
+        "unchanged_since",
+        "refuse Conflict if a path this call changes differs at the head from this Commit",
+    ),
     ("*", "message", "the Commit message"),
     (
         "*",
@@ -154,6 +159,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "the Branch counted; main when left out",
     ),
     (
+        "project.stats",
+        "path",
+        "count only below this folder, or this one file, such as /src/app",
+    ),
+    (
         "project.export",
         "branch",
         "the Branch exported; main when left out",
@@ -162,6 +172,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "project.export",
         "at",
         "export this Commit instead of the Branch's head",
+    ),
+    (
+        "project.export",
+        "path",
+        "export only this folder or file, such as /src/app; a file needs an absent destination",
     ),
     (
         "project.export",
@@ -257,26 +272,61 @@ const ARGS: &[(&str, &str, &str)] = &[
         "only this file, or this folder and what is under it",
     ),
     ("file.read", "line", "the first line read"),
-    ("file.read", "limit", "the most lines read"),
+    (
+        "file.read",
+        "limit",
+        "the most lines read, 1 or more; the answer stops at 48 KiB either way",
+    ),
+    (
+        "file.read",
+        "offset",
+        "the byte offset of --line at a pinned Commit (--at): a next_offset, or 0 for line 1",
+    ),
+    (
+        "file.read",
+        "offset_proof",
+        "the next_offset_proof that came with a positive offset",
+    ),
     (
         "file.list",
         "path",
         "an absolute folder in the project; / is the root",
     ),
-    ("file.glob", "pattern", "a glob, such as **/*.ts"),
-    ("file.glob", "path", "the folder searched; / when left out"),
+    (
+        "file.glob",
+        "pattern",
+        "a glob, such as **/*.ts, more than one allowed; one with a / is matched from / (src/*.ts is /src/*.ts), one without matches a name at any depth",
+    ),
+    (
+        "file.glob",
+        "path",
+        "the folder searched, given last: a last word that starts with / and holds no *, ? or [; / when left out",
+    ),
+    (
+        "file.glob",
+        "patterns",
+        "more globs, given positionally in the CLI; a path matches when any glob does",
+    ),
     (
         "file.grep",
         "pattern",
-        "a literal text, not a regular expression",
+        "a regular expression; literal text with --fixed",
     ),
-    ("file.grep", "path", "the folder searched; / when left out"),
+    (
+        "file.grep",
+        "path",
+        "a file or folder searched, more than one allowed; / when left out",
+    ),
     (
         "file.grep",
         "include",
         "search only paths that match this glob",
     ),
-    ("file.grep", "ignore_case", "match letters of either case"),
+    (
+        "file.grep",
+        "ignore_case",
+        "match letters of either case; also --ignore-case",
+    ),
     ("file.grep", "fixed", "match literal text instead of an expression"),
     ("file.grep", "before_context", "show N lines before a match"),
     ("file.grep", "after_context", "show N lines after a match"),
@@ -288,6 +338,16 @@ const ARGS: &[(&str, &str, &str)] = &[
         "file.history",
         "traversal",
         "provenance follows the path into the Branches it came from; branch stays on this one",
+    ),
+    (
+        "file.apply",
+        "changes",
+        "a unified diff with --patch, else a JSON list of changes (see Input); from stdin or a file",
+    ),
+    (
+        "file.write",
+        "create",
+        "refuse Conflict if the path exists at the head: write only a new file",
     ),
     ("file.blame", "line", "the first line blamed"),
     ("file.blame", "limit", "the most lines blamed"),
@@ -315,8 +375,18 @@ const ARGS: &[(&str, &str, &str)] = &[
     ("file.mv", "from", "the absolute path moved"),
     (
         "file.cp",
-        "from",
+        "path",
         "the absolute path copied; a folder with everything in it",
+    ),
+    (
+        "file.cp",
+        "from",
+        "copy the path as this Branch, main or Commit holds it, read at one Commit; this Branch when left out",
+    ),
+    (
+        "file.cp",
+        "overwrite",
+        "replace what the destination holds instead of refusing Exists",
     ),
     ("sandbox.create", "name", "the new Sandbox's name"),
     (
@@ -360,6 +430,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "sandbox",
         "list only this Sandbox's Workspaces",
     ),
+    (
+        "workspace.list",
+        "by",
+        "list only Workspaces mounted by these callers: a caller, a prefix ending in _, or a comma list",
+    ),
     ("workspace.mount", "project", "the project whose Branch it mounts"),
     ("workspace.mount", "branch", "a Branch other than main"),
     (
@@ -386,6 +461,16 @@ const ARGS: &[(&str, &str, &str)] = &[
         "workspace.mount",
         "writeback",
         "cache writes in the kernel: a write returns before it reaches the Workspace; close, fsync, Commit, status and a normal unmount write it out first",
+    ),
+    (
+        "workspace.mount",
+        "allow_other",
+        "with --host on Linux: let other identities enter the mount under its files' permissions, as Windows programs do through \\\\wsl.localhost on WSL2; needs the line user_allow_other in /etc/fuse.conf",
+    ),
+    (
+        "workspace.mount",
+        "force",
+        "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy naming them",
     ),
     (
         "workspace.exec",
@@ -463,7 +548,42 @@ const ARGS: &[(&str, &str, &str)] = &[
         "since",
         "only calls at or after this time, in milliseconds since 1970",
     ),
-    ("home.log", "limit", "the most lines in one page"),
+    (
+        "home.log",
+        "by",
+        "only calls by these callers: a caller, a prefix ending in _, or a comma list",
+    ),
+    (
+        "home.log",
+        "workspace",
+        "only calls that named this Workspace, by handle or 64-hex id",
+    ),
+    (
+        "home.log",
+        "store",
+        "only calls that named this Store or one of its projects",
+    ),
+    (
+        "home.log",
+        "not_by",
+        "leave out calls by these callers, matched as --by; repeatable",
+    ),
+    (
+        "home.log",
+        "not_tag",
+        "leave out calls with this log tag, or a prefix ending in :; repeatable",
+    ),
+    ("home.log", "untagged", "only calls made with no log tag"),
+    (
+        "home.log",
+        "writes",
+        "only calls of the write class (made to change state), whatever their outcome",
+    ),
+    (
+        "home.log",
+        "limit",
+        "the most lines in one page, 1 to 1000; a page past 1 MiB ends early",
+    ),
     (
         "home.move",
         "to",
@@ -606,6 +726,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "store.repair_mount_holders",
+        "expect_dead",
+        "settle or release only while the holder is still proven dead",
+    ),
+    (
+        "store.repair_mount_holders",
         "operator",
         "the label a release records; empty is local",
     ),
@@ -663,6 +788,7 @@ const EXAMPLES: &[(&str, &str)] = &[
         "layerfs project hide-path shop/web /secrets.env",
     ),
     ("project.doctor", "layerfs project doctor shop/web"),
+    ("project.verify", "layerfs project verify shop/web --progress"),
     (
         "branch.list",
         "layerfs branch list shop/web --prefix agent-",
@@ -723,7 +849,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     (
         "file.apply",
-        "layerfs file apply shop/web work --from changes.json -m \"refactor\"",
+        "git diff | layerfs file apply shop/web work --patch -m \"port 8080\"",
     ),
     (
         "sandbox.create",
@@ -752,6 +878,10 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("workspace.unmount", "layerfs workspace unmount box:work"),
     ("workspace.status", "layerfs workspace status box:work"),
+    (
+        "workspace.changes",
+        "layerfs workspace changes box:work --path /src",
+    ),
     ("workspace.doctor", "layerfs workspace doctor box:work"),
     ("machine.list", "layerfs machine list --with live"),
     ("machine.get", "layerfs machine get docker --with live"),
@@ -794,6 +924,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
     ("store.tree", "layerfs store tree shop"),
     ("store.doctor", "layerfs store doctor shop"),
+    ("store.verify", "layerfs store verify shop --progress"),
     (
         "backup.connect",
         "layerfs backup connect r2 r2://my-bucket --access-key KEY --key-stdin",

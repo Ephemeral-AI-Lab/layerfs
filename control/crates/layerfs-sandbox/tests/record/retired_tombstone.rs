@@ -154,7 +154,20 @@ fn native_store(home: &Path) -> bool {
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     let machine = paths::machine_record(home, layerfs_home::names::HOST_MACHINE);
     let record = read_record(&machine).unwrap().unwrap_or(SdkValue::Null);
-    let record = disk::with_field(record, "daemon", t("/bin/sh"));
+    // the host daemon (no record names one): any file, never run here, in
+    // the build folder LAYERFS_BUILD names (macOS `bin/`, Linux its bundle)
+    let build = std::env::temp_dir().join(format!("lfs-tombstone-build-{}", std::process::id()));
+    for at in [
+        build.join("bin"),
+        build
+            .join("bundle")
+            .join(format!("linux-{}", std::env::consts::ARCH)),
+    ] {
+        std::fs::create_dir_all(&at).unwrap();
+        let _ = std::fs::remove_file(at.join("layerfs-daemon"));
+        std::os::unix::fs::symlink("/bin/sh", at.join("layerfs-daemon")).unwrap();
+    }
+    std::env::set_var("LAYERFS_BUILD", &build);
     let record = disk::with_field(record, "image_archive", t("/bin/sh"));
     let record = disk::with_field(record, "platform", t("host"));
     write_record(&machine, &record).unwrap();
@@ -286,11 +299,13 @@ fn a_missing_vm_and_a_nameless_machine_write_no_tombstone() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A machine recorded stopped, whose forced `machine.stop` ended the
-/// Sandbox's runtime (`machine_stopped`): its daemon ended with the VM, so
-/// the remove writes the tombstone of the generation it recorded.
+/// A machine whose worker a `machine start` or `machine stop` confirmed
+/// stopped: the close of its Sandboxes by their records (their runtimes
+/// ended with the worker) writes the tombstone of the generation each
+/// recorded.
 #[test]
-fn a_machine_recorded_stopped_writes_the_tombstone() {
+fn a_close_by_records_writes_the_tombstone() {
+    use layerfs_machine::{MachineUsers, Reach};
     let home = new_home("stopped");
     on_dev(&home, &[("state", t("stopped"))]);
     let record = map(vec![
@@ -302,16 +317,14 @@ fn a_machine_recorded_stopped_writes_the_tombstone() {
         ("platform", t("lima")),
         ("runtime", t("namespaces")),
         ("backend", t("namespaces")),
-        ("machine_stopped", SdkValue::Bool(true)),
-        ("machine_stop_unknown", SdkValue::Bool(false)),
     ]);
     write_record(&paths::sandbox_record(&home, "s1"), &record).unwrap();
-    let left = gone_left(removed(&home, "s1", false));
-    assert!(
-        left.iter()
-            .any(|said| said.contains("machine dev is stopped")),
-        "{left:?}"
-    );
+    let mut sink = |_| {};
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let close = layerfs_sandbox::users::MACHINE.related().close_on;
+    let closed = close(&home, "dev", Reach::Ended, &mut events).unwrap();
+    assert_eq!(closed.closed, ["s1"], "{closed:?}");
+    assert!(closed.left.is_empty(), "{closed:?}");
     assert!(!paths::sandbox_dir(&home, "s1").exists());
     let tombstone = read_record(&paths::sandbox_tombstone(&home, "dev", "s1"))
         .unwrap()

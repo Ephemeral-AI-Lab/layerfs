@@ -9,6 +9,7 @@ mod probe_bucket;
 mod probe_daemon;
 mod probe_home;
 mod probe_machine;
+mod probe_machine_share;
 mod probe_project;
 mod probe_sandbox;
 mod probe_store;

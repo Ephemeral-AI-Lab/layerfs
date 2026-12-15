@@ -111,6 +111,11 @@ impl Writer {
     pub fn patch_u32(&mut self, at: usize, value: u32) {
         self.data[at..at + 4].copy_from_slice(&value.to_be_bytes());
     }
+    /// Overwrites the eight bytes at `at`, written earlier by [`Self::u64`],
+    /// with `value`.
+    pub fn patch_u64(&mut self, at: usize, value: u64) {
+        self.data[at..at + 8].copy_from_slice(&value.to_be_bytes());
+    }
     pub fn raw_mut(&mut self) -> &mut Vec<u8> {
         &mut self.data
     }

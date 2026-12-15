@@ -1,5 +1,5 @@
 //! `file.edit`: replace a text in a file; one Commit.
-use super::write::EXPECTED;
+use super::write::{EXPECTED, UNCHANGED_SINCE};
 use super::{guard, text};
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Bool, Name, Project, Text};
@@ -61,6 +61,7 @@ pub(crate) const CALL: Call = call(
         opt("new_string", Text).redact().required().repeat(),
         opt("replace_all", Bool),
         EXPECTED,
+        UNCHANGED_SINCE,
         MESSAGE,
     ],
     "apply one or more replacement pairs in order; one Commit",

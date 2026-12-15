@@ -71,34 +71,10 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
 /// resolved or `stat`ed, which can block on its soft mount while the
 /// Sandbox's guard is held.
 pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
-    let real = |point: &PathBuf| -> Option<PathBuf> {
-        Some(
-            point
-                .parent()?
-                .canonicalize()
-                .ok()?
-                .join(point.file_name()?),
-        )
-    };
-    let wanted = |table: &[PathBuf]| -> Vec<PathBuf> {
-        let mut found: Vec<PathBuf> = (points.iter())
-            .flat_map(|point| [Some(point.clone()), real(point)])
-            .flatten()
-            .filter(|point| table.contains(point))
-            .collect();
-        found.sort_by(|a, b| {
-            b.components()
-                .count()
-                .cmp(&a.components().count())
-                .then_with(|| a.cmp(b))
-        });
-        found.dedup();
-        found
-    };
-    for point in wanted(&super::mount_points()?) {
+    for point in mounted(points)? {
         super::force_unmount(&point)?;
     }
-    if !wanted(&super::mount_points()?).is_empty() {
+    if !mounted(points)?.is_empty() {
         return Err(io::Error::other("a mount of the dead daemon remains"));
     }
     let home_real = home.canonicalize().ok();
@@ -112,6 +88,37 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
         drop(std::fs::remove_dir(point));
     }
     Ok(())
+}
+
+/// The mount points of `points` in the mount table now, deepest first and
+/// deduplicated, each matched by its path or by its folder's real path and
+/// its own name (the table names real paths): the point itself is never
+/// resolved or `stat`ed, which can block on a dead NFS soft mount.
+pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let table = super::mount_points()?;
+    let mut found: Vec<PathBuf> = (points.iter())
+        .flat_map(|point| [Some(point.clone()), real(point)])
+        .flatten()
+        .filter(|point| table.contains(point))
+        .collect();
+    found.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    found.dedup();
+    Ok(found)
+}
+
+fn real(point: &Path) -> Option<PathBuf> {
+    Some(
+        point
+            .parent()?
+            .canonicalize()
+            .ok()?
+            .join(point.file_name()?),
+    )
 }
 
 /// The target of `directory`'s `workspaces` when it is a link: the mount

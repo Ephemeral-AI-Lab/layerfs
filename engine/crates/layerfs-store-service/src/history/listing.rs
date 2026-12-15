@@ -378,6 +378,7 @@ fn commit_row(record: &CommitRecord, branch: Option<&str>, used: Use) -> SdkValu
         fields.push(("messageTruncated", SdkValue::Bool(cut)));
     }
     fields.extend([
+        ("caller", SdkValue::opt_text(meta.caller.as_deref())),
         ("branch", SdkValue::opt_text(branch)),
         (
             "parent",
@@ -422,21 +423,24 @@ fn commit_row(record: &CommitRecord, branch: Option<&str>, used: Use) -> SdkValu
     map(fields)
 }
 
-/// A publication of main as a row: the Branch and Commit it came from, no
-/// message and no Save of its own.
-fn layer_row(record: &LayerRecord, source: Option<&str>, used: Use) -> SdkValue {
+/// A publication of main as a row: the Branch and Commit it came from, the
+/// message of that Commit (a Layer records none of its own), and no Save of
+/// its own.
+fn layer_row(record: &LayerRecord, source: Source<'_>, used: Use) -> SdkValue {
     let via = match record.source_commit {
         Some(_) => "publish",
         None => "init",
     };
+    let (text, cut) = message(source.message, used);
     let mut fields: Vec<(&str, SdkValue)> = vec![
         ("commit", SdkValue::text(hex(record.id.as_slice()))),
-        ("message", SdkValue::Null),
+        ("message", text),
     ];
     if used == Use::List {
-        fields.push(("messageTruncated", SdkValue::Bool(false)));
+        fields.push(("messageTruncated", SdkValue::Bool(cut)));
     }
     fields.extend([
+        ("caller", SdkValue::Null),
         ("branch", SdkValue::text(MAIN)),
         (
             "parent",
@@ -448,7 +452,7 @@ fn layer_row(record: &LayerRecord, source: Option<&str>, used: Use) -> SdkValue 
         ("via", SdkValue::text(via)),
         ("createdMs", SdkValue::Null),
         ("mergedFrom", SdkValue::Null),
-        ("sourceBranch", SdkValue::opt_text(source)),
+        ("sourceBranch", SdkValue::opt_text(source.branch)),
         (
             "sourceCommit",
             SdkValue::opt_text(record.source_commit.map(|id| hex(id.as_slice()))),
@@ -478,10 +482,35 @@ fn row(store: &Arc<Store>, names: &mut BranchNames, saved: &Saved, used: Use) ->
             commit_row(record, branch.as_deref(), used)
         }
         Saved::Layer(record) => {
-            let source = names.of(store, record.source_branch)?;
-            layer_row(record, source.as_deref(), used)
+            let branch = names.of(store, record.source_branch)?;
+            let message = source_message(store, record)?;
+            let source = Source {
+                branch: branch.as_deref(),
+                message: message.as_deref(),
+            };
+            layer_row(record, source, used)
         }
     })
+}
+
+/// Where a publication of main came from: the Branch, and the message of
+/// the Commit it published.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    branch: Option<&'a str>,
+    message: Option<&'a str>,
+}
+
+/// The message of the Commit `record` published, read by its id; none for
+/// the project's first Layer, or when that Commit is no longer held.
+fn source_message(store: &Arc<Store>, record: &LayerRecord) -> Result<Option<String>> {
+    let Some(commit) = record.source_commit else {
+        return Ok(None);
+    };
+    let found = store
+        .published(|history| history.commit(commit))
+        .map_err(args::published)?;
+    Ok(found.and_then(|commit| commit.meta.message))
 }
 
 fn not_in_history(what: &str, branch: &str) -> SdkRefusal {
@@ -538,7 +567,10 @@ fn parent(saved: &Saved) -> Option<NodeId> {
 /// on `main`, of its publications. The answer's `at` is the Commit the
 /// first page started at, which a later page names as `at` beside `after`:
 /// it then lists what that Commit's history holds even if the Branch has
-/// moved, and is refused `NoSuchCommit` when that Commit is gone.
+/// moved, and is refused `NoSuchCommit` when that Commit is gone. A
+/// Branch's list holds only its own Commits, so its last page also answers
+/// `forkedFrom`, the node the Branch was forked at: a fresh fork lists no
+/// Commit, and its head is that node.
 pub fn commits(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
@@ -546,9 +578,20 @@ pub fn commits(
     from: From<'_>,
     limit: args::Arg<usize>,
 ) -> Answer {
-    let head = head(store, stack, branch)?;
+    let record = match branch == MAIN {
+        true => None,
+        false => Some(args::branch(store, stack, branch)?),
+    };
+    let head = match &record {
+        Some(record) => args::branch_node(record),
+        None => NodeId::Layer(stack.head_layer),
+    };
     let limit = limit?;
+    // a Branch's own Commits end where it was forked, also when that is
+    // another Branch's Commit
+    let fork = record.as_ref().and_then(|record| record.forked_from);
     let chain = |node: NodeId| match (node, branch == MAIN) {
+        _ if fork == Some(node) => None,
         (NodeId::Layer(_), true) | (NodeId::Commit(_), false) => Some(node),
         _ => None,
     };
@@ -589,6 +632,9 @@ pub fn commits(
                             SdkValue::Null,
                         ));
                     }
+                    if fork == Some(NodeId::Commit(record.id)) {
+                        break 'walk;
+                    }
                     let saved = Saved::Commit(Box::new(record));
                     current = parent(&saved).and_then(chain);
                     if !page.add(row(store, &mut names, &saved, Use::List)?) {
@@ -604,8 +650,13 @@ pub fn commits(
             break;
         }
     }
+    let last = !page.more;
     let mut fields = page.answer("commit");
     fields.push(("at", SdkValue::opt_text(start.map(node_text))));
+    if let (Some(record), true) = (&record, last) {
+        let fork = (record.forked_from).unwrap_or(NodeId::Layer(record.base_layer));
+        fields.push(("forkedFrom", SdkValue::text(node_text(fork))));
+    }
     crate::filesystem::root::answer(fields)
 }
 

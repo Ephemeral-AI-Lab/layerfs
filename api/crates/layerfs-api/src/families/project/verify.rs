@@ -13,6 +13,7 @@ pub(crate) const CALL: Call = call(
     "audit the project's history and the objects its live heads reach",
     run,
 )
+.reads()
 .unopened()
 .form(&verify::PROJECT)
 .phases(&[phase("physical"), phase("structural"), phase("content")]);

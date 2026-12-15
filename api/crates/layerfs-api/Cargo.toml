@@ -31,7 +31,8 @@ libc = "=0.2.189"
 # faults in layerfs-store. Never a default feature; the boundary guard checks.
 worker-fault = ["layerfs-store/worker-fault"]
 # https:// remotes: Cloudflare R2, MinIO behind TLS. Off by default; the
-# sealed Linux build the worker runs turns it on.
+# host's `layerfs` is built with it. A machine's worker needs none: see
+# layerfs-store's `tls`.
 tls = ["layerfs-inspect/tls"]
 # The machine calls (2.0, #533): host builds only. The guest worker is built
 # without it, so no machine adapter runs inside a machine.

@@ -24,10 +24,10 @@
 //! the end every Commit row is on a chain, the audit and amcheck pass.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 //!
-//! Split into three binaries (this one, `verify_paused_commit_sweeps_third_a`
-//! and `_third_b`) so each stays well under the 120 s test ceiling; a
-//! process runs at most `verify768::SWEEPS` sweeps at once (see
-//! `verify_unknown_allocators`).
+//! Split into three binaries (`commit_abort_paused_commit_sweeps`,
+//! `commit_abort_paused_third_a` and `_b`) so each stays well under the
+//! 120 s test ceiling; a process runs at most `verify768::SWEEPS` sweeps at
+//! once (see `verify768::sweep_slot`).
 // Each binary runs part of the shared body.
 #![allow(dead_code)]
 use crate::adversary;

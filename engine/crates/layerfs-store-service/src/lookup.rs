@@ -224,6 +224,58 @@ fn removed_detail(state: &RemovedState) -> SdkValue {
     )])
 }
 
+/// A private Workspace bind's admission refusal as the call's answer, or
+/// `None` for any other bind failure. The bind is refused before its
+/// Workspace opens, so nothing was changed. A live operation (`Busy`) names
+/// what holds the Branch and says a retry is safe once it ends; an owner
+/// that is gone or uncertain (`Unresolved`) says a retry meets it again until
+/// it is settled. The detail is the history refusal's own.
+pub fn bind_admission(refusal: &crate::store::BindRefusal) -> Option<SdkRefusal> {
+    use crate::store::BindError;
+    let mut error = &refusal.error;
+    while let BindError::Cleanup { original, .. } = error {
+        error = original;
+    }
+    let BindError::History(error) = error else {
+        return None;
+    };
+    let target = match &refusal.snapshot {
+        Some(snapshot) => format!("Branch {}", snapshot.branch.name.as_str()),
+        None => "the Branch".to_owned(),
+    };
+    let held = |state: &layerfs_history::OpConflict| {
+        let mut held = format!("{} at {}", state.kind.as_str(), state.entity);
+        let mut facts = Vec::new();
+        if let Some(phase) = &state.phase {
+            facts.push(format!("phase {phase}"));
+        }
+        if !state.op.is_empty() {
+            facts.push(format!("op {}", state.op));
+        }
+        if !facts.is_empty() {
+            held.push_str(&format!(" ({})", facts.join(", ")));
+        }
+        held
+    };
+    let message = match error.cause() {
+        HistoryError::BusyOp(state) => format!(
+            "{target} is busy: a live {} holds it. Nothing was changed; retrying the call is safe once that operation ends",
+            held(state)
+        ),
+        HistoryError::Busy => format!(
+            "{target} is busy: another operation holds the Store's admission. Nothing was changed; retrying the call is safe"
+        ),
+        HistoryError::Unresolved(state) => format!(
+            "{target} is held by an earlier {} whose owner is gone or uncertain. Nothing was changed; a retry meets it again until it is settled (`layerfs store repair-mount-holders`)",
+            held(state)
+        ),
+        _ => return None,
+    };
+    let mut answer = history(error.clone());
+    answer.message = message;
+    Some(answer)
+}
+
 /// A content failure as a refusal.
 pub fn content(error: ContentError) -> SdkRefusal {
     let code = match error {

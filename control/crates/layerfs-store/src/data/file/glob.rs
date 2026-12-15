@@ -106,23 +106,35 @@ pub(super) fn search_args(page: &Page) -> Args {
     args
 }
 
-/// `file.glob`: one page of the paths under a folder that match a glob.
+/// `file.glob`: one page of the paths under a folder that match one of its
+/// globs, each `{ path, type, inode }` as a folder listing's entry.
 pub fn glob(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outcome {
-    let given = search_filters(request, false);
+    let mut given = search_filters(request, false);
+    // a filter left off is no filter: the cursor's holds
+    let more = (!request.patterns.is_empty())
+        .then(|| SdkValue::List(request.patterns.iter().map(SdkValue::text).collect()));
+    given.push(("patterns", more.unwrap_or_default()));
     let page = Page::of("file.glob", given, request.cursor.as_deref(), request.limit)?;
-    let value = run(
-        home,
-        events,
-        &request.project,
-        "file.glob",
-        search_args(&page),
-    )?;
+    let mut args = search_args(&page);
+    if let Some((_, patterns)) = (page.filters.iter()).find(|(name, _)| *name == "patterns") {
+        if *patterns != SdkValue::Null {
+            args.put("patterns", patterns.clone());
+        }
+    }
+    let value = run(home, events, &request.project, "file.glob", args)?;
+    let row = |row: &SdkValue| {
+        SdkValue::map([
+            ("path", take(row, "path")),
+            ("type", take(row, "type")),
+            ("inode", take(row, "inode")),
+        ])
+    };
     let next_place = match take(&value, "nextAfterPath") {
         SdkValue::Null => take(&value, "nextPagePos"),
         after => after,
     };
     Ok(SdkValue::map([
-        ("items", items(&value, Clone::clone)),
+        ("items", items(&value, row)),
         ("next_cursor", page.next(next_place, pin(&value))),
         ("commit", pin(&value)),
         ("root", take(&value, "root")),

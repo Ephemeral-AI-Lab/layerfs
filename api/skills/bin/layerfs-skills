@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+// Install, list, update and uninstall the develop-in-layerfs skill in a project.
+import { main } from "../src/cli.js";
+
+try {
+  process.exitCode = await main(process.argv.slice(2));
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  process.stderr.write(`layerfs-skills: ${message}\n`);
+  process.exitCode = 1;
+}

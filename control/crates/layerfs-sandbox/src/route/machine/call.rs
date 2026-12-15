@@ -163,21 +163,32 @@ pub enum Call {
     /// only when true); `workspaces` is the K a daemon this mount starts
     /// holds at most (its Sandbox's or its machine's, D9); `target` is a
     /// host mount's `--path`, an existing empty folder the daemon mounts
-    /// at (host mode).
+    /// at (host mode); `force` ends a daemon that gave no answer in time
+    /// (one-root §3.4a) or a host daemon of another build that serves
+    /// Workspaces, closing them (§3.4; a frame carries it only when true);
+    /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
+    /// carries it only when true).
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
+        allow_other: bool,
         workspaces: Option<u32>,
         target: Option<String>,
+        force: bool,
+        /// The caller of the `workspace.mount` call, when it had one:
+        /// kept in the Workspace's record.
+        caller: Option<String>,
     },
     /// `workspace.exec(path, command, { cwd, env, stdin })` with its exec
     /// id; `directory` and the Workspace's id (`workspace`) from a caller
     /// that keeps the Workspace's record and the command's (#535 G4); `cwd`
     /// is a folder of the Workspace as a path from its root, `env` its
     /// `K=V` variables and `stdin` its whole standard input (call surface
-    /// 2.0); `tag` is the log tag of the call that asked for it, kept in
-    /// the command's record (layerfs-project#178).
+    /// 2.0); `tag` is the log tag of the call that asked for it, and
+    /// `caller` its caller, both kept in the command's record
+    /// (layerfs-project#178); `live` sends its output to the caller while
+    /// it runs (#1193; a frame carries it only when true).
     Exec {
         path: Option<String>,
         directory: Option<String>,
@@ -188,6 +199,8 @@ pub enum Call {
         exec_id: Option<String>,
         workspace: Option<String>,
         tag: Option<String>,
+        caller: Option<String>,
+        live: bool,
     },
     /// `workspace.cancel(path, { exec })`: the command `exec_id` names, or
     /// with none every command running in the Workspace; the Workspace's
@@ -206,6 +219,8 @@ pub enum Call {
         path: Option<String>,
         force: Option<bool>,
         expected: Option<String>,
+        /// Who makes the Commit (#1104).
+        caller: Option<String>,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {
@@ -252,6 +267,12 @@ impl Call {
             | Self::Status { path, .. } => path.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether it is an exec whose output goes to its caller while it runs
+    /// (#1193).
+    pub fn live(&self) -> bool {
+        matches!(self, Self::Exec { live: true, .. })
     }
 
     /// The call with its Workspace `path` (a name resolved to its path).
@@ -317,10 +338,12 @@ pub struct Host {
     pub postgresql: Option<PgSelection>,
     /// The request's Commit message.
     pub message: Message,
-    /// Where a forwarded command's exec tells, while it runs, that the
-    /// command started (`{ exec_started: { stop } }`): the caller that keeps
-    /// its record records the stop handle then (layerfs-project#113).
-    pub started: Option<std::sync::mpsc::Sender<SdkValue>>,
+    /// Where an exec's events go to its caller while it runs, through the
+    /// relay that runs it (`relay`'s `reporting`), bounded: that a forwarded
+    /// command started (`{ exec_started: { stop } }`), so the caller that
+    /// keeps its record records the stop handle then (layerfs-project#113),
+    /// and a live exec's output (#1193, `crate::exec::live`).
+    pub started: Option<std::sync::mpsc::SyncSender<SdkValue>>,
     /// What a create's daemon adds when it cannot connect to its
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.

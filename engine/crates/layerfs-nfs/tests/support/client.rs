@@ -66,6 +66,14 @@ fn attr(reader: &mut Reader<'_>) -> Attr {
 fn post_op(reader: &mut Reader<'_>) -> Option<Attr> {
     reader.bool().unwrap().then(|| attr(reader))
 }
+/// The serial an export's handle names (its bytes 9..17, see
+/// `layerfs_nfs::protocol::handle`). A `fileid` is not the serial but its
+/// kernel inode number: 1 for the root, the serial plus one otherwise (#1254).
+pub fn serial(handle: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word.copy_from_slice(&handle[9..17]);
+    u64::from_be_bytes(word)
+}
 /// A LOOKUP answer: its status, the object's handle and attributes when
 /// found, and the directory's attributes.
 pub type Lookup = (u32, Option<(Vec<u8>, Attr)>, Option<Attr>);

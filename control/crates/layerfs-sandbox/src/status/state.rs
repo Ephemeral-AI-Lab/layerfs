@@ -3,12 +3,12 @@
 //! probe, so `sandbox list`, `sandbox get`, the home's tree, the Sandbox
 //! doctor and the Workspace calls all say the same thing of it.
 //!
-//! In order: a live owner's `op` is `busy` (`create` or `remove`); a
-//! forced `machine.stop` whose outcome is not known (`machine_stop_unknown`)
-//! is `broken` `unresolved`; a dead `sandbox.create` or `sandbox.remove`
-//! `op` is ignored on read (settling into `last_op` on the next write); a
-//! record with no runtime id, or a runtime a confirmed stop ended, is
-//! `broken` `missing`; a machine that is not ready makes it `blocked`; a
+//! In order: a live owner's `op` is `busy` (`create` or `remove`); a dead
+//! `sandbox.create` or `sandbox.remove` `op` is ignored on read (settling
+//! into `last_op` on the next write); a record with no runtime
+//! ([`SandboxRecord::has_runtime`]) is `broken` `missing`; a machine that
+//! is not ready makes it `blocked` (a machine start or stop closes the
+//! Sandboxes on it, one root, one build, 2026-12-09); a
 //! record of the retired docker backend is `broken` `unsupported`; a
 //! `reason` a live read recorded (`lost`, `not_answering`) is `broken`
 //! with it; anything else is `ready`. Every `fix` is `layerfs sandbox
@@ -43,6 +43,19 @@ impl SandboxRecord {
     /// `machine` (records only: [`machine_state`]). See the module's doc for
     /// the order.
     pub fn status(&self, machine: &State) -> State {
+        self.status_with(machine, self.has_runtime())
+    }
+
+    /// [`Self::status`] of a worker's own record, read under the worker's
+    /// root (the doctor's worker-side probe): its machine is that worker,
+    /// which answers, and its runtime is
+    /// [`SandboxRecord::has_runtime_in_worker`]'s.
+    pub fn status_in_worker(&self) -> State {
+        self.status_with(&State::Ready, self.has_runtime_in_worker())
+    }
+
+    /// [`Self::status`] with whether its record names a runtime (`runtime`).
+    fn status_with(&self, machine: &State, runtime: bool) -> State {
         let broken = |reason| State::broken(reason, Some(&remove_fix(self.name())));
         if let Some(op) = self.op() {
             if op.standing() == Standing::Running {
@@ -53,10 +66,7 @@ impl SandboxRecord {
                 };
             }
         }
-        if self.machine_stop_unknown() {
-            return broken(Reason::Unresolved);
-        }
-        if self.machine_stopped() || self.id().is_none() {
+        if !runtime {
             return broken(Reason::Missing);
         }
         // a retired Sandbox's remove asks its machine's worker to forget it:
@@ -97,7 +107,6 @@ impl SandboxRecord {
                 ),
                 None => "a stop of its runtime was attempted and its outcome is not known".into(),
             },
-            Reason::Missing if self.machine_stopped() => "its runtime was stopped".to_owned(),
             Reason::Missing => "it has no runtime: its create never recorded one".to_owned(),
             Reason::Unsupported => "it was started by the retired docker backend; removing it \
                                     removes its records and leaves its container"

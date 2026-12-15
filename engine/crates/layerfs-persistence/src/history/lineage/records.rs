@@ -169,7 +169,7 @@ pub(crate) fn chain_window(
         .map_err(sql)?;
     let mut ordered = Vec::with_capacity(rows.len());
     for row in &rows {
-        let (Ok(segment), Ok(depth)) = (cell::<i64>(row, 19), cell::<i64>(row, 20)) else {
+        let (Ok(segment), Ok(depth)) = (cell::<i64>(row, 20), cell::<i64>(row, 21)) else {
             break;
         };
         ordered.push(((segment, std::cmp::Reverse(depth)), row));
@@ -182,7 +182,7 @@ pub(crate) fn chain_window(
         if !matches!(commit_column(row, 0), Ok(Some(found)) if found == id) {
             break;
         }
-        let Ok(serial) = unsigned(row, 18) else { break };
+        let Ok(serial) = unsigned(row, 19) else { break };
         match commit_row(row) {
             Ok(record) => {
                 next = record.parent;

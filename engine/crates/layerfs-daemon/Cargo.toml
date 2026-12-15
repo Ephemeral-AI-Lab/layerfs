@@ -24,6 +24,8 @@ layerfs-persistence = { path = "../layerfs-persistence" }
 blake3 = { version = "=1.8.5", default-features = false }
 nix = { version = "=0.31.3", features = ["fs", "user", "process", "resource"] }
 layerfs-os = { path = "../layerfs-os" }
+# Its build in Hello: the sha256 of its own executable (one-root §3.4).
+sha2 = "=0.11.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 unicode-normalization = "=0.1.25"
@@ -50,6 +52,11 @@ path = "tests/standalone/negotiation_flags.rs"
 [[test]]
 name = "fuse_user"
 path = "tests/standalone/fuse_user.rs"
+
+# Reads the whole process's memory: no other test may share its process.
+[[test]]
+name = "idle_memory"
+path = "tests/standalone/idle_memory.rs"
 
 [features]
 # Test-only fault switches for daemon Activity custody and reclaim panic

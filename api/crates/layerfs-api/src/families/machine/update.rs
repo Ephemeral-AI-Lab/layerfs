@@ -1,6 +1,7 @@
 //! `machine.update`: set a machine's image and the Workspaces each daemon
-//! of its Sandboxes holds, or a built-in machine's Docker socket, WSL
-//! distribution and daemon.
+//! of its Sandboxes holds, or a built-in machine's Docker socket and WSL
+//! distribution. It sets no daemon: the host machine runs the one of the
+//! build its CLI sits in (one root, builds beside their CLI).
 use crate::dispatch::table::Kind::{Int, Name, Size, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 #[cfg(feature = "machine")]
@@ -26,7 +27,6 @@ const FORM: Form = Form::of(
         "image",
         "docker",
         "wsl",
-        "daemon",
         "workspaces",
     ],
 );
@@ -42,10 +42,9 @@ pub(crate) const CALL: Call = call(
         opt("image", Text),
         opt("docker", Text),
         opt("wsl", Text),
-        opt("daemon", Text),
         opt("workspaces", Int),
     ],
-    "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
+    "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution",
     run,
 )
 .policy(Policy::Machine("machine"))
@@ -67,7 +66,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         image: text("image"),
         docker: text("docker"),
         wsl: text("wsl"),
-        daemon: text("daemon"),
         workspaces,
     };
     layerfs_machine::with_users::update(&context.home, &request, &layerfs_sandbox::users::MACHINE)

@@ -68,7 +68,9 @@ intent; a failed read is `Unknown`, never a release.
 If the Store cannot open for verification, `sqlite_structure`
 opens the file `READ_ONLY` under the Store open rule (with no `-shm` beside
 it, one nonblocking lane admission protects its first read; a held lane
-leaves coverage incomplete. See [SQLite: Session](sqlite.md#session)),
+leaves coverage incomplete. With neither `-shm` nor `-wal` it opens
+`READ_WRITE` but `query_only` and closes under the lane, so it leaves no
+sidecar behind. See [SQLite: Session](sqlite.md#session)),
 with `query_only`,
 `busy_timeout=0`, and runs
 `integrity_check(100)` or `quick_check(100)` in one transaction. It is a

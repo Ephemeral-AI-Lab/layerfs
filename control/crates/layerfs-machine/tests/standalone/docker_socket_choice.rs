@@ -7,8 +7,7 @@
 use layerfs_home::disk;
 use layerfs_machine::route::{read_frame_within, write_frame, MAX_HELLO};
 use layerfs_machine::{
-    docker_socket, ensure_built_ins, record::machine::MachineRecord, running, update,
-    MachineUpdate, Related,
+    docker_socket, ensure_built_ins, record::machine::MachineRecord, update, MachineUpdate, Related,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs;
@@ -34,7 +33,7 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
 
@@ -46,7 +45,6 @@ fn set_docker(home: &Path, value: &str) -> Result<SdkValue, SdkRefusal> {
         image: None,
         docker: Some(value.into()),
         wsl: None,
-        daemon: None,
         workspaces: None,
     };
     update(home, &request, RELATED)
@@ -94,6 +92,18 @@ fn worker(stop: Arc<AtomicBool>) -> (u16, std::thread::JoinHandle<()>) {
     (port, thread)
 }
 
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
+
 #[test]
 fn the_first_start_records_the_socket_and_an_empty_docker_setting_clears_it() {
     let root = PathBuf::from(format!("/tmp/lfs-dsc-{}", std::process::id()));
@@ -120,8 +130,10 @@ esac
     let docker = root.join("bin/docker");
     fs::write(&docker, script).unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         fs::write(bundle.join(name), b"").unwrap();
     }
@@ -136,13 +148,13 @@ esac
         "DOCKER_HOST",
         "DOCKER_CONTEXT",
         "DOCKER_CONFIG",
-        "LAYERFS_BUNDLE",
+        "LAYERFS_BUILD",
         "LAYERFS_TOOL_FALLBACKS",
     ]
     .into_iter()
     .map(|name| (name, std::env::var_os(name)))
     .collect();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     std::env::set_var(
         "PATH",
@@ -168,7 +180,7 @@ esac
     assert_eq!(chosen(&h), (first.clone(), "env:DOCKER_HOST".to_owned()));
 
     // the first start runs on that socket and records it, whatever its outcome
-    let started = running(&h, "docker", RELATED).unwrap_err();
+    let started = start(&h, "docker").unwrap_err();
     assert_eq!(started.code, "Unavailable", "{}", started.message);
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     let on_first = format!("-H unix://{} ", first.display());
@@ -257,7 +269,7 @@ esac
         .with("image", SdkValue::text("test-base"))
         .write(&h2)
         .unwrap();
-    let failed = running(&h2, "docker", RELATED).unwrap_err();
+    let failed = start(&h2, "docker").unwrap_err();
     pinging.join().unwrap();
     let record = MachineRecord::of(&h2, "docker").unwrap();
     assert_eq!(

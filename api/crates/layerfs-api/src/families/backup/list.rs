@@ -46,6 +46,7 @@ pub(crate) const CALL: Call = call(
     "the Store files in the connected buckets, with the Store each is linked to",
     run,
 )
+.reads()
 .form(&FORM);
 
 /// Runs `backup.list`.

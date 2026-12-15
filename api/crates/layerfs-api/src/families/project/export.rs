@@ -1,5 +1,5 @@
-//! `project.export`: export a Branch's committed tree to a folder on this
-//! computer.
+//! `project.export`: export a Branch's committed tree, or one folder or
+//! file of it, to this computer.
 use crate::dispatch::table::Kind::{Name, Project, Text};
 use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form};
@@ -30,13 +30,15 @@ pub(crate) const CALL: Call = call(
     &[a("project", Project), a("destination", Text)],
     &[
         opt("branch", Name),
-        opt("at", Name),
+        opt("at", Name).commit_id(),
+        opt("path", Text).redact_path(),
         opt("build_against", Name),
         PROGRESS,
     ],
     "export a Branch's committed tree to a folder on this computer",
     run,
 )
+.reads()
 .form(&FORM)
 .phases(&[
     phase("prepare"),
@@ -53,6 +55,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         branch: text("branch"),
         at: text("at"),
         build_against: text("build_against"),
+        path: text("path"),
     };
     let (home, events) = context.parts();
     export(home, events, &request)

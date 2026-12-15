@@ -2,6 +2,9 @@
 #[path = "../../../layerfs-api/tests/support/invariants.rs"]
 mod shared;
 
+// `stage_stop` prints its skips through it; `store_process` has none
+#[allow(unused_imports)]
+pub use shared::not_run;
 pub use shared::{DoctorCheck, FileCheck, LeftoverScope, MountCheck, SettledExpect};
 
 use crate::common::{layerfs, run, text};
@@ -77,14 +80,6 @@ fn cli_call(
             "remove".into(),
             arg_text(args, "project").into(),
             arg_text(args, "branch").into(),
-            "--json".into(),
-        ],
-        "machine.update" => vec![
-            "machine".into(),
-            "update".into(),
-            arg_text(args, "machine").into(),
-            "--daemon".into(),
-            arg_text(args, "daemon").into(),
             "--json".into(),
         ],
         "workspace.mount" => vec![

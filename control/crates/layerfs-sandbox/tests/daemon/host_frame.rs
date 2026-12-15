@@ -45,6 +45,8 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         exec_id: None,
         workspace: None,
         tag: None,
+        caller: None,
+        live: false,
     };
     assert_eq!(
         print(&encode(&sent(exec, Message::Null)).unwrap()),
@@ -63,6 +65,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         path: Some("w".to_owned()),
         force: Some(true),
         expected: None,
+        caller: None,
     };
     let frame = print(&encode(&sent(commit, Message::Text("m".to_owned()))).unwrap());
     assert!(
@@ -77,8 +80,11 @@ fn a_mount_frame_names_writeback_only_when_asked() {
         branch: Some("dev".to_owned()),
         name: Some("w2".to_owned()),
         writeback,
+        allow_other: false,
         workspaces: None,
         target: None,
+        force: false,
+        caller: None,
     };
     let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
     assert!(
@@ -94,6 +100,29 @@ fn a_mount_frame_names_writeback_only_when_asked() {
     assert_eq!(read.call, mount(true));
     // a frame from a caller that does not know the field mounts without it
     let plain = frame.replace(r#""writeback":true,"#, "");
+    assert_eq!(decode(&parse(&plain).unwrap()).unwrap().call, mount(false));
+}
+
+#[test]
+fn a_mount_frame_names_allow_other_only_when_asked() {
+    let mount = |allow_other| Call::Mount {
+        branch: Some("dev".to_owned()),
+        name: Some("w2".to_owned()),
+        writeback: false,
+        allow_other,
+        workspaces: None,
+        target: Some("/home/me/w2".to_owned()),
+        force: false,
+        caller: None,
+    };
+    let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
+    assert!(!frame.contains("allow_other"), "{frame}");
+    let frame = print(&encode(&sent(mount(true), Message::Absent)).unwrap());
+    assert!(frame.contains(r#""allow_other":true"#), "{frame}");
+    let read = decode(&parse(&frame).unwrap()).unwrap();
+    assert_eq!(read.call, mount(true));
+    // a frame from a caller that does not know the field mounts without it
+    let plain = frame.replace(r#""allow_other":true,"#, "");
     assert_eq!(decode(&parse(&plain).unwrap()).unwrap().call, mount(false));
 }
 
@@ -115,16 +144,22 @@ fn a_frame_reads_back_to_its_request() {
             branch: Some("dev".to_owned()),
             name: Some("w2".to_owned()),
             writeback: true,
+            allow_other: false,
             workspaces: Some(4),
             target: None,
+            force: false,
+            caller: None,
         },
-        // a host mount at its `--path`
+        // a host mount at its `--path`, forced (one-root §3.4)
         Call::Mount {
             branch: Some("dev".to_owned()),
             name: Some("w3".to_owned()),
             writeback: false,
+            allow_other: true,
             workspaces: Some(4),
             target: Some("/home/me/checkout".to_owned()),
+            force: true,
+            caller: Some("dsh_root".to_owned()),
         },
         Call::Exec {
             path: Some("/w".to_owned()),
@@ -136,6 +171,8 @@ fn a_frame_reads_back_to_its_request() {
             exec_id: Some("e1".to_owned()),
             workspace: Some("ab".repeat(32)),
             tag: Some("dsh:s1".to_owned()),
+            caller: Some("dsh_root_task".to_owned()),
+            live: true,
         },
         Call::ExecCancel {
             path: Some("w2".to_owned()),
@@ -147,6 +184,7 @@ fn a_frame_reads_back_to_its_request() {
             path: Some("/w".to_owned()),
             force: None,
             expected: Some("ab".repeat(33)),
+            caller: Some("agent-a".to_owned()),
         },
         Call::Unmount {
             path: Some("/w".to_owned()),
@@ -160,7 +198,7 @@ fn a_frame_reads_back_to_its_request() {
             limit: Some(50),
         },
     ];
-    // one of each operation, and a host mount at its `--path`
+    // one of each operation and a host mount at its `--path`
     assert_eq!(calls.len(), OPS.len() + 1);
     for call in calls {
         let read = decode(&encode(&sent(call.clone(), Message::Absent)).unwrap()).unwrap();
@@ -202,6 +240,7 @@ fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
         path: Some("w".to_owned()),
         force: None,
         expected: None,
+        caller: None,
     };
     let refusal = encode(&sent(commit, Message::NotText)).err().unwrap();
     assert_eq!(

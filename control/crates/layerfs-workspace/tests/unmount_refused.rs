@@ -140,6 +140,10 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                 overlay_sqlite: Some("3.51.0".into()),
                 store_sqlite: Some("3.51.0".into()),
                 store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                build: layerfs_protocol::daemon::DaemonBuild {
+                    stamp: "unknown".to_owned(),
+                    sha256: [0; 32],
+                },
             }),
             Request::Status(_) => Reply::Status(Box::new(status())),
             Request::Unmount(control) if control.discard => {
@@ -306,6 +310,7 @@ fn commit(home: &Path) -> Result<SdkValue, SdkRefusal> {
             path: Some(MOUNT.to_owned()),
             force: None,
             expected: None,
+            caller: None,
         },
     )
 }

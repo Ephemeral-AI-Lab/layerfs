@@ -23,7 +23,7 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     let (application_id, user_version) = read_header(path)?;
     let header = classify(application_id, user_version);
     let variant = match header {
-        Header::Schema(2) => recorded_variant(path, user_version),
+        Header::Schema(2..=4) => recorded_variant(path, user_version),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -33,8 +33,10 @@ pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     })
 }
 
-/// The recorded-source variant of a schema-2 Store, as step 2 -> 3 would
-/// recognize it (`"d"` or `"d-appended"`). When the WAL holds no committed
+/// The recorded-source variant of a schema-2, 3 or 4 Store, as its step would
+/// recognize it (`"d"` or `"d-appended"`; `"3"` or `"3-upgraded"`; `"4"` or
+/// `"4-upgraded"`). When
+/// the WAL holds no committed
 /// frame the main file is the whole state and is read on an immutable
 /// connection (no lock, no sidecar); otherwise on a plain read-only
 /// connection, which sees the WAL. Evidence only: an unreadable Store is no
@@ -58,8 +60,23 @@ fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
         )
         .ok()?;
     let live = frozen::rows(&connection).ok()?;
-    if source != frozen::source_v2(user_version) || definition != frozen::definition(&live) {
+    let expected = match user_version {
+        76..=78 | 82..=84 => frozen::source_v4(user_version),
+        56..=58 | 62..=64 => frozen::source_v3(user_version),
+        _ => frozen::source_v2(user_version),
+    };
+    if source != expected || definition != frozen::definition(&live) {
         return None;
+    }
+    if expected == frozen::source_v4(user_version) {
+        return frozen::recognize_v4(&live, user_version)
+            .ok()?
+            .map(str::to_owned);
+    }
+    if expected == frozen::source_v3(user_version) {
+        return frozen::recognize_v3(&live, user_version)
+            .ok()?
+            .map(str::to_owned);
     }
     let (fresh, migrated) = frozen::rows_v2(user_version).ok()?;
     frozen::recognize_rows(&live, &fresh, &migrated).map(str::to_owned)
@@ -233,8 +250,15 @@ pub(crate) fn upgrade(
             after,
             steps,
             binding,
+            settled,
         }) => {
             let mut warnings = Vec::new();
+            if settled > 0 {
+                warnings.push(format!(
+                    "settled {settled} provably dead {}",
+                    verify::intent_rows(settled)
+                ));
+            }
             match connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                 r.get::<_, i64>(0)
             }) {
@@ -281,6 +305,7 @@ enum Done {
         after: i64,
         steps: Vec<String>,
         binding: Vec<u8>,
+        settled: usize,
     },
 }
 
@@ -314,7 +339,7 @@ fn transaction(
         Header::Schema(schema) => schema,
         _ => FLOOR,
     };
-    verify::no_live_intent(connection)?;
+    let settled = verify::settle_dead_intents(connection)?;
     let before = verify::values(connection)?;
     let rows_before = verify::rows(connection)?;
     let binding: Vec<u8> = connection
@@ -322,6 +347,10 @@ fn transaction(
             r.get(0)
         })
         .map_err(|e| error(e, "reading the binding"))?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterCheck", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
     context.cancelled()?;
 
     phase("convert");
@@ -330,11 +359,19 @@ fn transaction(
         .ok_or_else(|| {
             UpgradeError::Failed("verify: no frozen target for the live schema".to_owned())
         })?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterConvert", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
 
     phase("verify");
     context.cancelled()?;
     verify::verify(connection, &before, &expected, context.user_version)?;
     context.cancelled()?;
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterVerify", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
 
     // The point of no return: the watcher stops before COMMIT and cancel is
     // not read again.
@@ -355,11 +392,16 @@ fn transaction(
             other => UpgradeError::Unknown(format!("COMMIT: {other:?}")),
         });
     }
+    #[cfg(feature = "store-fault")]
+    crate::backend::fault::stage("store.upgrade:AfterCommit", &|| {
+        request.cancel.load(Ordering::SeqCst)
+    });
     Ok(Done::Committed {
         before: format_before,
         after: SQLITE_LATEST,
         steps: names,
         binding,
+        settled,
     })
 }
 

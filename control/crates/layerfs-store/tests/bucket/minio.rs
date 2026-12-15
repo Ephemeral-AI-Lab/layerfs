@@ -311,15 +311,17 @@ fn multipart_above_the_part_size() {
     )
     .unwrap();
     assert_eq!(sent.pieces, 0);
-    let put = requests(&seen);
+    // exactly these (#1241): each part once, then the stat of piece 0 that
+    // clears pieces an older copy left (`remove_pieces_from`)
     assert_eq!(
-        put[..5],
+        requests(&seen),
         [
             "POST create",
             "PUT part 1",
             "PUT part 2",
             "PUT part 3",
-            "POST upload"
+            "POST upload",
+            "HEAD object"
         ]
     );
     assert_eq!(
@@ -327,10 +329,13 @@ fn multipart_above_the_part_size() {
         data.len() as u64
     );
     assert!(remote.pending_uploads("store.sqlite").unwrap().is_empty());
+    let before = requests(&seen).len();
     let mut out = fs::File::create(root.join("down")).unwrap();
     let got = pieces::download(&remote, "store.sqlite", &mut out).unwrap();
     assert_eq!(got.sha256, sent.sha256);
     assert_eq!(fs::read(root.join("down")).unwrap(), data);
+    // the download: its stat, then the object, nothing written (#1241)
+    assert_eq!(requests(&seen)[before..], ["HEAD object", "GET object"]);
 }
 
 /// Multipart straight to the service, over whichever scheme it serves
@@ -382,6 +387,7 @@ fn failed_multipart(fault: Fault) {
     let error = remote
         .upload_file("store.sqlite", &root.join("file"), None, &Metadata::new())
         .unwrap_err();
+    let sent = requests(&seen);
     match fault {
         Fault::RefusePart2 => assert_eq!(
             error,
@@ -406,9 +412,9 @@ fn failed_multipart(fault: Fault) {
                 .unwrap();
         }
     }
-    // part 2 was sent once, never again; then the upload was aborted
+    // exactly these (#1241): part 2 once, never again, then one abort
     assert_eq!(
-        requests(&seen)[..4],
+        sent,
         ["POST create", "PUT part 1", "PUT part 2", "DELETE upload"]
     );
     assert!(remote.pending_uploads("store.sqlite").unwrap().is_empty());

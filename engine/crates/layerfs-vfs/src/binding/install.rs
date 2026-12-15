@@ -27,7 +27,7 @@ impl PreparedBase {
     }
     /// The install of a merge: `changed` lists, sorted, the serials whose
     /// value differs between the root constructed from the capture and this
-    /// one ([`Overlay::install_merged`]).
+    /// one; the kernel check of a writeback install reads it.
     #[must_use]
     pub fn merged(mut self, changed: std::sync::Arc<[u64]>) -> Self {
         self.merged = changed;
@@ -116,11 +116,8 @@ impl Workspace {
                 Err(error) => return Err((error.into(), prepared)),
             }
         }
-        if let Err(error) = overlay.install_merged(
-            prepared.capture,
-            prepared.next.identity().0.to_bytes(),
-            &prepared.merged,
-        ) {
+        if let Err(error) = overlay.install(prepared.capture, prepared.next.identity().0.to_bytes())
+        {
             return Err((error.into(), prepared));
         }
         // No fallible work follows known SQL success; old immutable plans own

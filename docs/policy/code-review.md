@@ -12,14 +12,14 @@ repeat them:
 
 | Rule | Owner |
 | --- | --- |
-| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](../general/agent-measurement-policy.md), [benchmark rules](../general/benchmark_rules.md) |
+| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
 | One attempted operation, no retries; SQLite Stores Normal only, Durable `NOT_RUN` | root [`AGENTS.md`](../../AGENTS.md) §Active persistence profile and §4; [engine guide](../../engine/AGENTS.md#failure-persistence-and-dependencies) |
 | Tests built with `--no-run` first, then each run under a 120-second wall timeout | root `AGENTS.md` §4 |
 | Production LOC in every commit | root `AGENTS.md` §Production LOC comparison |
 | 999/200-line ceilings, no tests in `src/`, unsafe allowlist | [engine guide](../../engine/AGENTS.md#production-file-size-and-responsibility) |
 | fuser Git source and revision | [engine guide](../../engine/AGENTS.md#fuser-git-source) |
 | When architecture docs must change | [architecture doc update policy](architecture-doc-update.md) |
-| Release waivers | [release policy](../general/release-policy.md) |
+| Release waivers | [release policy](release-policy.md) |
 | There is no CI | root `AGENTS.md` §4 |
 
 The policy applies to PRs into the release branch, `main` (LayerFS 2.0 moved
@@ -59,9 +59,9 @@ The owner approves a PR, at any tier, in the following cases.
 - changes production source under `core/crates/*/src/`, except
   `layerfs-telemetry` outside its `risk:format` file;
 - falls in the `risk:format`, `risk:store`, `risk:delete` or `risk:security` set;
-- changes an owner-only path: every `AGENTS.md`, `docs/policy/**`,
-  `docs/general/{agent-measurement-policy,benchmark_rules,release-policy,documentation-policy}.md`,
-  `.config/nextest.toml`, or a guard
+- changes an owner-only path: every `AGENTS.md`, `docs/policy/**` (the
+  measurement workflow, benchmark rules, release and documentation policies
+  among them), `.config/nextest.toml`, or a guard
   tool (`tools/{check_product_boundary,production_loc,ci_tests}.py`);
 - adds a dependency;
 - changes the fuser source: its `git` or `rev` in
@@ -146,9 +146,11 @@ what it reviewed, its findings and their disposition, and checks it ran or
 left open. State explicitly when the agent had no findings.
 
 After a push, refresh the report for the new head and cover at least the new
-changes. A maintainer returns a PR with a missing, incomplete or stale report
-to the contributor for revision before starting code review. A current report
-is required to merge, alongside the review record and approvals for the tier.
+changes. A maintainer's fix commits are the exception: the maintainer's review
+record covers them ([Merging](#merging)). A maintainer returns a PR with a
+missing, incomplete or stale report to the contributor for revision before
+starting code review. A current report is required to merge, alongside the
+review record and approvals for the tier.
 
 ## Evidence the author reports
 
@@ -223,7 +225,7 @@ In the `Review record`, name the paths checked and any added work. The author
 explains why the added work is needed and how it grows.
 
 If any condition fails or is uncertain, measure the affected workload against
-the base under the [measurement workflow](../general/agent-measurement-policy.md).
+the base under the [measurement workflow](agent-measurement-policy.md).
 Report speed, RSS and storage under comparable conditions. Explain what
 triggered measurement, what the evidence says about the cause, and why the
 change is warranted. If a measurement cannot fit the budget, report `NOT_RUN`
@@ -261,42 +263,101 @@ PRs are squash-merged. The author writes the squash commit's message,
 including its `Production LOC:` line computed against the base branch's head
 at merge time.
 
-Whoever merges a PR deletes its head branch on GitHub in the same step,
-unless another open PR uses that branch as its base: retarget those PRs
-first, then delete it. Push follow-up work to a new branch, not to a merged
-one. Deleting a GitHub branch does not touch anyone's local branch or
-worktree; each owner removes their own.
+A maintainer fixes what review finds on the PR itself, before it merges: pull
+its head into a LayerFS Branch, make the fix there and run the checks on the
+contributor's change and the fix together, say so in a PR comment, then push
+the fix commit to the PR's branch. The review record names the new head and
+the fix's evidence. The squash commit stays credited to the PR's author and
+the PR shows Merged. A fix that changes the design, that the author disputes,
+or that cannot be pushed to the PR's branch (a fork without maintainer edits)
+lands after the merge in its own PR instead. Never fold a contributor's PR
+into a new commit and close it.
+
+GitHub deletes a merged PR's head branch automatically ("Automatically
+delete head branches" is on). If another open PR uses that branch as its
+base, retarget it before merging. Push follow-up work to a new branch, not
+to a merged one. Deleting a GitHub branch does not touch anyone's local
+branch or worktree: each owner runs `git fetch --prune` and removes their
+own.
 
 ### Removing branches
 
-The release branch `main` and the former 2.0 branch `layerfs_v2_0_0` are
-never deleted. Any
-other branch on GitHub counts as **merged** when one of these holds:
+`main` is the only branch never deleted. GitHub deletes a branch only when
+its PR merges; a PR that is closed instead keeps its branch, so the person
+who closes it deletes it in the same step, as below.
 
-- its tip is an ancestor of a release branch;
-- it is the head of a merged PR and its tip is the commit that PR merged
-  (squash merges leave no ancestry);
-- every one of its commits is patch-equivalent to a commit already in a
-  release branch (`git cherry <release> <branch>` prints no `+` line).
+A branch on GitHub counts as **landed** when one of these holds:
 
-Anyone may delete a merged branch without asking. Delete with the tip you
-checked as a lease, so a branch pushed to since then is refused rather than
-lost:
+- its tip is an ancestor of `main`;
+- every one of its commits is patch-equivalent to a commit on `main`
+  (`git cherry main <branch>` prints no `+` line);
+- it is the head of a PR closed as superseded by a PR that merged, or as
+  landed at a named commit on `main`, and its tip is the one that PR
+  closed with.
+
+**Closing a superseded or landed PR.** Close it with a comment that names
+the replacement PR or the landed commit, and delete its branch at once:
+
+```bash
+gh pr close <n> --delete-branch --comment "Superseded by #<m> (<sha>): a new revision; PRs are not force-pushed."
+```
+
+The comment and the PR's recorded head keep the branch's name and tip, so it
+can be restored.
+
+**Closing a PR for good.** A PR closed without its change landing: its
+author deletes the branch when closing, or says in the closing comment why
+it is kept.
+
+**Inactive branches.** A branch with no open PR and no push for 30 days is
+stale. A sweep lists the stale branches on a tracking issue and mentions
+each one's last committer; after 7 more days with no objection, the sweep
+deletes them.
+
+**Deleting.** Anyone may delete a landed branch, or a stale branch at the
+end of its notice, without asking. Never delete a branch that is the base or
+head of an open PR. Delete with the tip you checked as a lease, so a branch
+pushed to since then is refused rather than lost:
 
 ```bash
 git push origin --force-with-lease=refs/heads/<branch>:<sha> :refs/heads/<branch>
 ```
 
-A branch with any commit outside the release branches is not merged, even
-if its PR was closed or it was pushed to after its PR merged. Keep it, and
-keep any branch that is the base of an open PR; only its owner deletes it.
-Record the name and tip of each branch deleted in a sweep (in the PR or
-issue that did it), so one can be restored from its tip if needed.
+Record the name and tip of each branch a sweep deletes (in the issue, PR or
+commit that did it), so one can be restored from its tip:
+`git fetch origin <sha>` and then
+`git push origin <sha>:refs/heads/<branch>`.
 
 ## Issue intake and planning
 
 [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
-public product bugs and feature requests. Maintainers file internal
+public product bugs and feature requests, filed as
+[contribute-to-layerfs](../../skills/contribute-to-layerfs/references/issue.md)
+says (owner, 2026-12-12; blank issues are off).
+
+**Triage check.** The `triage` workflow
+([.github/workflows/triage.yml](../../.github/workflows/triage.yml),
+[tools/triage.py](../../tools/triage.py)) runs on every new or edited issue,
+label change and `Implementation approval` comment, and every 15 minutes on
+the open pull requests updated in the last hour (GitHub blocks
+`pull_request_target` on public repositories by default). It
+reads only the body, labels, events and comments through the GitHub API and
+never runs contributed code; it gates nothing.
+
+| Label | Set while |
+| --- | --- |
+| `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
+| `cannot-run` | the issue is a `Cannot run LayerFS` report |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow) |
+
+It applies the proposed labels that exist: the priority, the type and the
+topics, each only while the item has none of that kind, so a maintainer's
+correction is never replaced (owner, 2026-12-13: no separate triage step).
+A proposed `P0` is never applied to an issue. An issue still labelled `needs-evidence`
+7 days after the comment is closed as not planned by a triager; a pull
+request labelled `needs-evidence` is not reviewed. A maintainer can run it
+by hand (`python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
+the workflow's manual run, which defaults to a dry run). Maintainers file internal
 implementation, verification and planning work in
 [layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues).
 When a public report needs a private task, link the task to the original
@@ -352,7 +413,7 @@ S1 in any layer, a typo is S4 in any layer.
 
 | Priority | Expectation |
 | --- | --- |
-| **P0** | assigned at triage. The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](../general/release-policy.md#release-requirements)). |
+| **P0** | assigned at triage by the owner only (owner, 2026-12-12; the triage workflow removes an issue's `P0` that anyone else adds). The path is disabled or refused at once, with an exact refusal and no silent fallback. The affected Store or home is kept unchanged as evidence. The fix, with a regression test, is the next change merged in the area. An S1 blocks a release and is never waived ([release policy](release-policy.md#release-requirements)). |
 | **P1** | assigned at triage; regression test; fixed for the next release unless the owner waives it under the release policy |
 | **P2** | scheduled at triage; does not block a release |
 | **P3** | backlog; `good first issue` candidates |
@@ -366,8 +427,10 @@ never a public issue.
 ## Labels
 
 Each PR and issue carries one priority, one or more topics and one type. The
-author sets them and the reviewer or triager corrects them. They are set by
-hand (there is no CI).
+author proposes them on a `Proposed labels:` line (outside contributors
+cannot set labels); the [triage check](#issue-intake-and-planning) refuses
+a proposed name that is not a label and applies the rest, and a maintainer
+corrects them. `P0` on an issue is the owner's alone.
 
 **Priority: exactly one.** On a PR it is the tier; on an issue it is the
 priority from the severity and urgency table. Search separates the two:
@@ -434,7 +497,7 @@ and their new path.
 | `risk:security` | `control/crates/layerfs-home/src/secret/keys.rs`, `control/crates/layerfs-store/src/backup/{bucket/auth.rs,s3_api/sign.rs}`, `control/crates/layerfs-machine/src/table/postgresql_url.rs`, `control/crates/layerfs-sandbox/src/backend/namespaces/**`, `control/crates/layerfs-inspect/src/{worker_server.rs,worker_server/**}`, `control/crates/layerfs-machine/src/route/{hello,client}.rs`, `engine/crates/layerfs-protocol/src/duplex/handshake.rs`, `engine/crates/layerfs-os/src/process/**`, `engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs`, `core/crates/layerfs-storage/src/encoding/codec.rs`; new `unsafe` or FFI anywhere (found by the boundary guard and the risky-lines scan, not by path) |
 | `risk:deps` | `Cargo.lock`, `**/package-lock.json`, `.cargo/**`; and dependency, feature or build-flag hunks in any `Cargo.toml`, `package.json` or `pyproject.toml` |
 | `perf` | `core/crates/layerfs-content/src/file/construction/**`, `core/crates/layerfs-storage/src/{encoding,save,pack}/**`, `engine/crates/layerfs-store-service/src/store/commit*.rs`, `engine/crates/layerfs-persistence/src/backend/*/lane/**`, `engine/crates/layerfs-vfs/src/construction/**`, `engine/crates/layerfs-fuse/src/dispatch/**`, `engine/crates/layerfs-overlay/src/payload/**` |
-| contract docs | `docs/architecture/**/README.md`, `docs/general/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `.agents/skills/**` |
+| contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `skills/**` and its mirrors `.agents/skills/**`, `.claude/skills/**` |
 
 A path set changes with the code: a PR that adds, moves or removes a file that
 belongs in a set updates this table in the same commit.

@@ -20,6 +20,7 @@ pub(crate) const CALL: Call = call(
     "a Store and its projects, from the records",
     run,
 )
+.reads()
 .unopened()
 .form(&STORE_NODE);
 

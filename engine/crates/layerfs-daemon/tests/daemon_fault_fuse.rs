@@ -3,15 +3,15 @@
 #![cfg(feature = "daemon-fault")]
 #![cfg(target_os = "linux")]
 
+#[path = "support/kernel/fusectl.rs"]
+#[allow(dead_code)]
+mod fusectl;
 #[path = "../../layerfs-store-service/tests/support/installed_store.rs"]
 #[allow(dead_code)]
 mod installed;
 #[path = "support/mounted.rs"]
 #[allow(dead_code)]
 mod mounted;
-#[path = "support/kernel/fusectl.rs"]
-#[allow(dead_code)]
-mod fusectl;
 
 use layerfs_daemon::workspace::fault::{arm, FaultPoint};
 use layerfs_daemon::workspace::Failure;
@@ -57,6 +57,7 @@ fn mounted_fuse_commit_publish_panic_allows_force_unmount_and_removes_overlay() 
             harness
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    caller: None,
                     token,
                     force: false,
                     message: None,
@@ -146,6 +147,7 @@ fn mounted_fuse_post_publish_commit_panic_preserves_published_for_force_unmount(
             harness
                 .service
                 .execute_control(&Request::Commit(CommitControl {
+                    caller: None,
                     token,
                     force: false,
                     message: None,

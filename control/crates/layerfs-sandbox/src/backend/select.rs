@@ -9,7 +9,6 @@
 //! `crate::backend::dispatch::Sandbox` handle. A Sandbox also names its
 //! platform (#529), recorded beside the runtime; every later call follows
 //! the record, not the caller's deployment.
-use crate::exec::output::{Place, Spool};
 use crate::route::machine::Deploy;
 #[cfg(target_os = "linux")]
 use crate::Image;
@@ -18,6 +17,7 @@ use crate::SandboxRecord;
 use crate::{CommandIdentity, ExecExit, ExecSlot, Sandbox};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
+use std::io::Write;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
@@ -260,18 +260,19 @@ pub fn home(runtime: &Sandbox) -> String {
     runtime.home_directory()
 }
 
-/// One command to its end: exit code, stdout, stderr. A stream past the
-/// inline window spills to its file at `place` (`crate::exec::output`); `stdin`
-/// is given to the command whole. `slot` names the command for its stop
-/// handle and is told it at spawn.
+/// One command to its end: its exit. Its stdout and stderr go to `stdout`
+/// and `stderr` as the backend reads them (the caller's spools,
+/// `crate::exec::output`, behind a live exec's tees, `crate::exec::live`);
+/// `stdin` is given to the command whole. `slot` names the command for its
+/// stop handle and is told it at spawn.
 pub fn run(
     (sandbox, runtime): (&str, &Sandbox),
     identity: CommandIdentity,
     (arguments, environment, stdin): (Vec<String>, Vec<String>, Option<Vec<u8>>),
-    (directory, place): (&str, Option<&Place>),
+    directory: &str,
     slot: ExecSlot<'_>,
-) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
-    let (mut stdout, mut stderr) = (Spool::at(place, "stdout"), Spool::at(place, "stderr"));
+    (stdout, stderr): (&mut (dyn Write + Send), &mut (dyn Write + Send)),
+) -> Result<ExecExit, SdkRefusal> {
     let request = crate::ExecRequest {
         identity,
         arguments,
@@ -279,10 +280,9 @@ pub fn run(
         directory: directory.to_owned(),
         stdin,
     };
-    let exit = runtime
-        .run_in(&request, slot, &mut stdout, &mut stderr)
-        .map_err(|failure| no_helper(sandbox, failure))?;
-    Ok((exit, stdout, stderr))
+    runtime
+        .run_in(&request, slot, stdout, stderr)
+        .map_err(|failure| no_helper(sandbox, failure))
 }
 
 /// A command's failure `failure` in Sandbox `sandbox`; one refused because

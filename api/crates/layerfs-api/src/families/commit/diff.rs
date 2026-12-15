@@ -7,7 +7,11 @@ use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::commit::{diff, CommitDiff};
 
-/// One path that differs; `change` is added, modified or removed.
+/// One path that differs; `change` is added, modified, removed, mtime when
+/// only the modification time differs (same inode, kind, content, mode), or
+/// identity when the same kind, content and mode have a new inode (a file
+/// rewritten through a rename, or a folder replaced: its children are listed
+/// on their own; its time may differ too).
 /// `metadata_fields` names which saved metadata differs (`mode`, `mtime`).
 const ROW: Form = Form::of(
     &["path", "change"],
@@ -26,11 +30,13 @@ const ROW: Form = Form::of(
 /// One line of a `--with patch` hunk list: `op` and `text` in both forms,
 /// a blank line's empty `text` too.
 const HUNK: Form = Form::of(&["op", "text"], &[], &["op", "text"]);
-/// What `--with patch` adds to an item.
+/// What `--with patch` adds to an item: `no_text` is why a changed file
+/// has no lines (`binary`, or `too_large` past 1 MiB); `hunks_omitted`
+/// that its lines did not fit the answer.
 const PATCH: Form = Form::of(
     &[],
-    &["hunks", "hunks_omitted"],
-    &["hunks", "hunks_omitted"],
+    &["hunks", "hunks_omitted", "no_text"],
+    &["hunks", "hunks_omitted", "no_text"],
 )
 .parts(&[("hunks", Part::Rows(&HUNK))]);
 const FORM: Form = Form::of(
@@ -44,9 +50,9 @@ const FORM: Form = Form::of(
 pub(crate) const CALL: Call = call(
     "commit",
     "diff",
-    &[a("project", Project), a("ref", Name)],
+    &[a("project", Project), a("ref", Name).commit_id()],
     &[
-        opt("from", Name),
+        opt("from", Name).commit_id(),
         opt("path", Text).redact_path(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
@@ -54,9 +60,10 @@ pub(crate) const CALL: Call = call(
     "the paths that differ between two Commits or Branches",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
-.with(&[Section::item("patch", &["hunks", "hunks_omitted"]).shaped(&PATCH)])
+.with(&[Section::item("patch", &["hunks", "hunks_omitted", "no_text"]).shaped(&PATCH)])
 .paged(Paging::Cursor)
 .agent();
 

@@ -74,6 +74,11 @@ pub(super) fn run(helper: &Helper, port: u16, directory: &str, wait: Duration) -
         Ok(Err(error)) if error.raw_os_error() == Some(libc::EBUSY) => {
             Ran::Busy(format!("{call:?}: {error}"))
         }
+        Ok(Err(error))
+            if matches!(call, Call::Unmount(_)) && error.raw_os_error() == Some(libc::EPERM) =>
+        {
+            Ran::Failed(format!("{call:?}: {error}{}", super::helper::REFUSED_CAUSE))
+        }
         Ok(Err(error)) => Ran::Failed(format!("{call:?}: {error}")),
         Err(_) => Ran::Interrupted(
             format!("{call:?} did not return in {wait:?}; it may still end in the kernel"),

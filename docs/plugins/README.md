@@ -33,8 +33,8 @@ Build a LayerFS plugin with me: <what it should do>.
    families of calls from one table; agents that only have Bash use
    the `layerfs` command, which makes the same calls. Tell me which calls the plugin
    needs before writing code.
-3. Read the skill in .agents/skills/layerfs-js-sdk/. If agents will call LayerFS through
-   the plugin, give them that skill.
+3. Read the skill in skills/develop-in-layerfs/ (the `layerfs` command only). If agents
+   will work in LayerFS through the plugin, give them that skill.
 4. Design within these rules:
    - Use only the package's public calls. Never import LayerFS source files.
    - The one setting is LAYERFS_ROOT (default ~/.layerfs), the LayerFS root whose home is

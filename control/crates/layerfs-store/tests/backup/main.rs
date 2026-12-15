@@ -1,4 +1,5 @@
 mod copies;
+mod load_stop;
 mod progress;
 mod restore_install;
 mod restored_records;

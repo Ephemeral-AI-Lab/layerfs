@@ -1,5 +1,5 @@
 //! `file.blame`: the Commit that last changed each line of a window.
-use super::read::{date, pin, run, take, window};
+use super::read::{date, pin, run, take, window, MAX_LINES};
 use super::requests::FileBlame;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
@@ -41,7 +41,7 @@ fn owners(lines: &[SdkValue]) -> (Vec<SdkValue>, Vec<SdkValue>) {
 /// `file.blame`: the Commit that last changed each line of a window of a
 /// text file, as runs of lines, each Commit listed once.
 pub fn blame(home: &Path, events: &mut Events<'_>, request: &FileBlame) -> Outcome {
-    let (start, end) = window("file.blame", request.line, request.limit)?;
+    let (start, end) = window("file.blame", request.line, request.limit, Some(MAX_LINES))?;
     let mut args = Args::default();
     args.at(&request.branch, request.at.as_deref())
         .text("path", &request.path)

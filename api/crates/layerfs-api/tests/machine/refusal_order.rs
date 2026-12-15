@@ -91,16 +91,7 @@ fn the_first_broken_rule_is_the_refusal() {
     .unwrap();
     assert_eq!(
         update(&[("machine", t("box")), ("wsl", t("Ubuntu"))]),
-        "docker, wsl and daemon are the built-in machines' settings"
-    );
-    let daemon_and_wsl = update(&[
-        ("machine", t(layerfs_home::names::HOST_MACHINE)),
-        ("daemon", t("relative")),
-        ("wsl", t("Ubuntu")),
-    ]);
-    assert_eq!(
-        daemon_and_wsl,
-        "daemon must be the absolute path of a file; relative is not one"
+        "docker and wsl are the built-in machines' settings"
     );
     #[cfg(not(windows))]
     assert_eq!(

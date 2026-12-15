@@ -68,6 +68,7 @@ pub(crate) const CALL: Call = call(
     "a Sandbox's files: its roots, one page of a folder, or one byte window of a file",
     run,
 )
+.reads()
 .quiet()
 .form(&FORM)
 .paged(Paging::Cursor);

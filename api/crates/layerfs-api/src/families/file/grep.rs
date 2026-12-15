@@ -50,13 +50,14 @@ pub(crate) const CALL: Call = call(
         opt("files_only", Bool),
         opt("count", Bool),
         opt("paths", Json).redact(),
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],
     "search files and folders for lines matching a regular expression or literal text",
     run,
 )
+.reads()
 .scoped(Rule::File(&["path", "paths"]))
 .form(&FORM)
 .paged(Paging::Cursor)
@@ -87,6 +88,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         project: text(args, "project").unwrap_or_default(),
         branch: text(args, "branch").unwrap_or_default(),
         pattern: text(args, "pattern").unwrap_or_default(),
+        patterns: Vec::new(),
         path: text(args, "path"),
         include: text(args, "include"),
         exclude: text(args, "exclude"),

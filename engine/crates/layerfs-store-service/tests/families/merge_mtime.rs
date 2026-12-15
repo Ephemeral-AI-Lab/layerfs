@@ -244,3 +244,146 @@ fn rebinding_directories_stamps_files_whose_contents_changed_at_their_paths() {
     }
     fixture.cleanup();
 }
+
+#[test]
+fn divergent_merge_stamps_ours_source_newer_than_theirs_lww_artifact() {
+    let fixture = Fixture::new("symmetric-mtime-a-merges-b", |source| {
+        fs::write(source.join(".lww"), "*.o\n").unwrap();
+        fs::write(source.join("common.h"), "#define FACTOR 2\n").unwrap();
+        fs::write(
+            source.join("mod_2.c"),
+            "int tag(void) { return 10 * FACTOR; }\n",
+        )
+        .unwrap();
+        fs::write(source.join("mod_2.o"), "old-obj-base").unwrap();
+        fs::write(source.join("cached.o"), "untouched-obj").unwrap();
+        5
+    });
+    fixture.fork("a");
+    fixture.fork("b");
+
+    // A (destination) edits the shared header first.
+    fixture.apply("a", vec![write("/common.h", "#define FACTOR 3\n")]);
+    let hdr_a_before = time(&fixture, "a", "/common.h");
+    let cached_before = time(&fixture, "a", "/cached.o");
+    thread::sleep(Duration::from_millis(15));
+
+    // B (incoming) edits mod_2.c and compiles stale mod_2.o later against the old header.
+    fixture.apply(
+        "b",
+        vec![
+            write("/mod_2.c", "int tag(void) { return 25 * FACTOR; }\n"),
+            write("/mod_2.o", "stale-obj-from-b"),
+        ],
+    );
+    let obj_b = time(&fixture, "b", "/mod_2.o");
+    assert!(obj_b > hdr_a_before);
+
+    // A <- B: common.h (ours) must be strictly newer than mod_2.o (theirs, /.lww),
+    // while unrelated cached.o keeps its original mtime.
+    let answer = merge(&fixture, None);
+    let merge_time = commit(&fixture, &answer).get_int("createdMs").unwrap();
+    let hdr_after = time(&fixture, "a", "/common.h");
+    let src_after = time(&fixture, "a", "/mod_2.c");
+    let obj_after = time(&fixture, "a", "/mod_2.o");
+
+    assert_eq!(hdr_after, merge_time);
+    assert_eq!(src_after, merge_time);
+    assert!(
+        hdr_after > obj_after,
+        "ours header ({hdr_after}) must be strictly newer than incoming /.lww artifact ({obj_after})"
+    );
+    assert_eq!(time(&fixture, "a", "/cached.o"), cached_before);
+    fixture.cleanup();
+}
+
+#[test]
+fn divergent_merge_stamps_theirs_source_newer_than_ours_lww_artifact() {
+    let fixture = Fixture::new("symmetric-mtime-b-merges-a", |source| {
+        fs::write(source.join(".lww"), "*.o\n").unwrap();
+        fs::write(source.join("common.h"), "#define FACTOR 2\n").unwrap();
+        fs::write(
+            source.join("mod_2.c"),
+            "int tag(void) { return 10 * FACTOR; }\n",
+        )
+        .unwrap();
+        fs::write(source.join("mod_2.o"), "old-obj-base").unwrap();
+        4
+    });
+    fixture.fork("a");
+    fixture.fork("b");
+
+    // B edits header first; A compiles stale mod_2.o later.
+    fixture.apply("b", vec![write("/common.h", "#define FACTOR 3\n")]);
+    thread::sleep(Duration::from_millis(15));
+    fixture.apply(
+        "a",
+        vec![
+            write("/mod_2.c", "int tag(void) { return 25 * FACTOR; }\n"),
+            write("/mod_2.o", "stale-obj-from-a"),
+        ],
+    );
+
+    // A <- B (where A has stale mod_2.o and B has new common.h).
+    let answer = merge(&fixture, None);
+    let merge_time = commit(&fixture, &answer).get_int("createdMs").unwrap();
+    let hdr_after = time(&fixture, "a", "/common.h");
+    let obj_after = time(&fixture, "a", "/mod_2.o");
+
+    assert_eq!(hdr_after, merge_time);
+    assert!(
+        hdr_after > obj_after,
+        "incoming header ({hdr_after}) must be strictly newer than ours /.lww artifact ({obj_after})"
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn merge_clock_advances_past_future_skewed_artifact_mtime() {
+    let fixture = Fixture::new("clock-skew-merge-mtime", |source| {
+        fs::write(source.join(".lww"), "*.o\n").unwrap();
+        fs::write(source.join("common.h"), "#define FACTOR 2\n").unwrap();
+        fs::write(source.join("mod_2.o"), "old-obj-base").unwrap();
+        fs::write(source.join("cached.o"), "untouched-obj").unwrap();
+        4
+    });
+    fixture.fork("a");
+    fixture.fork("b");
+
+    let cached_before = time(&fixture, "a", "/cached.o");
+    fixture.apply("a", vec![write("/common.h", "#define FACTOR 3\n")]);
+
+    // Simulate a remote worker whose clock is +5 seconds ahead of the merging host.
+    let future_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 5;
+    fixture.workspace_commit(
+        "b",
+        &[
+            Change::Write("/mod_2.o", b"skewed-stale-obj"),
+            Change::Mtime("/mod_2.o", future_sec),
+        ],
+        84,
+        || {},
+    );
+
+    let answer = merge(&fixture, None);
+    let merge_time = commit(&fixture, &answer).get_int("createdMs").unwrap();
+    let hdr_after = time(&fixture, "a", "/common.h");
+    let obj_after = time(&fixture, "a", "/mod_2.o");
+
+    assert_eq!(hdr_after, merge_time);
+    assert!(
+        hdr_after > future_sec * 1000,
+        "merge clock ({hdr_after}) must advance past skewed artifact ({}ms)",
+        future_sec * 1000
+    );
+    assert!(
+        hdr_after > obj_after,
+        "changed header ({hdr_after}) must be strictly newer than skewed /.lww artifact ({obj_after})"
+    );
+    assert_eq!(time(&fixture, "a", "/cached.o"), cached_before);
+    fixture.cleanup();
+}

@@ -43,7 +43,9 @@ impl EnvFixture {
         let bin = root.join("bin");
         let home = root.join("home");
         let cache = root.join("cache");
-        let bundle = root.join("bundle");
+        // a build folder: its bundle is `bundle/linux-<arch>/`
+        let build = root.join("build");
+        let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
         for dir in [&bin, &home, &cache, &bundle] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -80,7 +82,7 @@ impl EnvFixture {
 
         std::env::set_var("PATH", &bin);
         std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
-        std::env::set_var("LAYERFS_BUNDLE", &bundle);
+        std::env::set_var("LAYERFS_BUILD", &build);
         std::env::set_var("XDG_CACHE_HOME", &cache);
         std::env::set_var("DOCKER_HOST", format!("unix://{}", socket.display()));
 
@@ -110,6 +112,8 @@ impl Drop for EnvFixture {
             let _ = UnixStream::connect(self.root.join("engine.sock"));
             let _ = thread.join();
         }
+        // its build folder goes with it (the environment lock is still held)
+        std::env::remove_var("LAYERFS_BUILD");
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }

@@ -207,6 +207,7 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
             token,
             force: false,
             message: Some("empty-add".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
@@ -334,6 +335,7 @@ fn mac_legacy_16g_template_not_prestaged_for_empty_or_tiny16k() {
             token: tok_e,
             force: false,
             message: Some("seed-tiny16k".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
@@ -460,6 +462,7 @@ fn mac_legacy_16g_template_not_prestaged_for_empty_or_tiny16k() {
             token: tok_rt,
             force: false,
             message: Some("back-to-empty".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
@@ -678,6 +681,7 @@ fn mac_sandbox_prestaged_root_claimed_on_hit_and_ejected_on_miss() {
             token: tok_2,
             force: false,
             message: Some("b2-commit".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
@@ -699,6 +703,7 @@ fn mac_sandbox_prestaged_root_claimed_on_hit_and_ejected_on_miss() {
             token: tok_3,
             force: false,
             message: Some("b3-commit".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()

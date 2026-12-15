@@ -8,14 +8,16 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::data::commit::{get, CommitGet};
 
 /// `branch` is the Branch the Commit was made on; a publication of main
-/// answers its `source_branch` and `source_commit`.
+/// answers its `source_branch` and `source_commit`, and the `message` of
+/// that Commit. `root` is the Commit's tree, in the short form too.
 const FORM: Form = Form::of(
     &[],
-    &["branch", "parent", "message"],
+    &["branch", "parent", "message", "caller", "root"],
     &[
         "branch",
         "parent",
         "message",
+        "caller",
         "commit",
         "second_parent",
         "base",
@@ -40,11 +42,12 @@ const FORM: Form = Form::of(
 pub(crate) const CALL: Call = call(
     "commit",
     "get",
-    &[a("project", Project), a("commit", Name)],
+    &[a("project", Project), a("commit", Name).commit_id()],
     &[opt("branch", Name)],
     "one Commit, by its id or a prefix of 8 or more characters",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM);
 

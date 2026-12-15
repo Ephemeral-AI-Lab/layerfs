@@ -52,9 +52,10 @@ pub const DAEMON_CONNECTIONS: u16 = 8;
 pub const IDLE_TTL_MS: u32 = 60_000;
 
 /// A decoded request still in flight this long is expired (#547 slice 5):
-/// long enough that a 64 MiB Commit finishes normally, short enough that a
-/// fence/Store/diagnostic wait cannot hold a pool slot forever.
-pub const REQUEST_DEADLINE_MS: u32 = 300_000;
+/// one hour, so a Commit of a large target (tens of GiB, minutes in the
+/// publish phase) answers its caller rather than an unknown outcome (#1144),
+/// and a fence/Store/diagnostic wait still cannot hold a pool slot forever.
+pub const REQUEST_DEADLINE_MS: u32 = 3_600_000;
 
 pub fn setup(
     private: [u8; 32],
@@ -270,55 +271,58 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
     }
     let made = (|| -> Result<CreatedEnv, SdkRefusal> {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        // a record of the retired docker backend is forgotten, as `sandbox
-        // remove` forgets it, so its name is free again (D-8): nothing it
-        // named runs
-        if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
-            let daemon = outdated
-                .layout_3_daemon()
-                .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
-            if !(outdated.retired() || daemon.retired()) {
-                return Err(crate::record::reopen::layout_3(id));
+        {
+            // a record of the retired docker backend is forgotten, as `sandbox
+            // remove` forgets it, so its name is free again (D-8): nothing it
+            // named runs
+            if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
+                let daemon = outdated
+                    .layout_3_daemon()
+                    .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+                if !(outdated.retired() || daemon.retired()) {
+                    return Err(crate::record::reopen::layout_3(id));
+                }
+                discard(&directory, &daemon)?;
             }
-            discard(&directory, &daemon)?;
-        }
-        if let Some(environment) = crate::record::discovery::started(&directory)? {
-            let recorded = SandboxRecord::read_in(&directory, id)?;
-            let same_place = place.as_ref().is_some_and(|(machine, generation)| {
-                recorded.as_ref().is_some_and(|record| {
-                    record.machine() == machine && record.generation() == Some(generation.as_str())
-                })
-            });
-            if same_place {
-                let name = environment
-                    .name()
-                    .map(str::to_owned)
-                    .unwrap_or(sandbox_name(host.deploy(), id)?);
-                return Ok(CreatedEnv::Existing(Box::new(Started {
-                    sandbox: Some(id.to_owned()),
-                    name: Some(name),
-                    image: environment.image().map(str::to_owned),
-                    platform: environment.platform().map(str::to_owned),
-                    runtime: environment.runtime().map(str::to_owned),
-                    route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
-                    runtime_id: recorded
-                        .as_ref()
-                        .and_then(|r| r.runtime_id().map(str::to_owned))
-                        .or_else(|| environment.container().map(str::to_owned)),
-                    network: environment.network().map(str::to_owned),
-                    control: None,
-                    existing: true,
-                })));
+            if let Some(environment) = crate::record::discovery::started(&directory)? {
+                let recorded = SandboxRecord::read_in(&directory, id)?;
+                let same_place = place.as_ref().is_some_and(|(machine, generation)| {
+                    recorded.as_ref().is_some_and(|record| {
+                        record.machine() == machine
+                            && record.generation() == Some(generation.as_str())
+                    })
+                });
+                if same_place {
+                    let name = environment
+                        .name()
+                        .map(str::to_owned)
+                        .unwrap_or(sandbox_name(host.deploy(), id)?);
+                    return Ok(CreatedEnv::Existing(Box::new(Started {
+                        sandbox: Some(id.to_owned()),
+                        name: Some(name),
+                        image: environment.image().map(str::to_owned),
+                        platform: environment.platform().map(str::to_owned),
+                        runtime: environment.runtime().map(str::to_owned),
+                        route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
+                        runtime_id: recorded
+                            .as_ref()
+                            .and_then(|r| r.runtime_id().map(str::to_owned))
+                            .or_else(|| environment.container().map(str::to_owned)),
+                        network: environment.network().map(str::to_owned),
+                        control: None,
+                        existing: true,
+                    })));
+                }
+                return Err(refused(
+                    "Exists",
+                    format!(
+                        "a Sandbox is recorded at {} on this machine; `sandbox.remove` removes it",
+                        directory.display()
+                    ),
+                ));
             }
-            return Err(refused(
-                "Exists",
-                format!(
-                    "a Sandbox is recorded at {} on this machine; `sandbox.remove` removes it",
-                    directory.display()
-                ),
-            ));
+            start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
         }
-        start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
     })();
     let runtime = match made {
         Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
@@ -436,6 +440,9 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
     for store in &stores {
         let state = match crate::lifecycle::registry::daemon_live(host, store) {
             Ok(state) => state,
+            // busy, never gone (one-root §3.4a): its Workspaces are kept, so
+            // only a forced close goes on without it
+            Err(refusal) if !force && refusal.detail.get_bool("unanswered") => return Err(refusal),
             Err(_) if crate::lifecycle::dead_daemon::daemon_dead(&directory, store) => {
                 let dead = crate::lifecycle::dead_daemon::recorded_bound_for(&directory, store)?;
                 dead_paths.extend(dead.iter().map(|entry| entry.path.clone()));
@@ -751,6 +758,9 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
     let left = left.into_iter().chain(unretired).collect();
     crate::lifecycle::create::unmounted(&directory)?;
     crate::lifecycle::registry::forget(&directory)?;
+    // a runtime gone without its Delete left its run folder and private
+    // root: they go with it, so its name can be created again
+    crate::record::sweep::close_run(&host.home, &directory, &value);
     std::fs::remove_dir_all(&directory).map_err(failed)?;
     layerfs_home::record::generation::moved_above(&directory);
     Ok(SdkValue::map([
@@ -760,12 +770,24 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
     ]))
 }
 
-/// Reclaims the daemon of the call's Store in the Sandbox it names, found
-/// gone (it crashed, its Workspaces with it): confirms the daemon process is
-/// dead, clears the mount points its Workspace records name
-/// ([`crate::Daemon::clear_mounts`]), ends their Store mount intents, deletes
-/// its folder, then removes its records and those of its Workspaces, under the
-/// Sandbox folder's guard, which the caller holds (`route::place`).
+/// `Busy`: Sandbox `id`'s daemon of Store `store` (its recorded pid `pid`)
+/// is to be closed, but its process could not be read (`refusal`), so it
+/// may still run: nothing is cleared, ended or deleted (review F2). No
+/// `fix`: a fix never closes Workspaces.
+fn unreadable_daemon(id: &str, store: &str, pid: Option<i64>, refusal: &SdkRefusal) -> SdkRefusal {
+    let named = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
+    let mut busy = refused(
+        "Busy",
+        format!(
+            "Sandbox {id}'s daemon of Store {store}{named} was not closed: its process could not \
+             be read ({}), so it may still run; nothing was cleared, ended or deleted",
+            refusal.message
+        ),
+    );
+    busy.detail = layerfs_home::disk::with_field(busy.detail, "daemon", SdkValue::Bool(true));
+    busy
+}
+
 /// Clears `points`, a dead daemon's Workspace mounts, inside the running
 /// namespaces Sandbox `id` recorded in `directory`; one that no longer runs
 /// took them with it.
@@ -786,20 +808,65 @@ pub(crate) fn clear_inside(
     }
 }
 
+/// Closes the daemon of the call's Store in the Sandbox it names, with
+/// its Workspaces (one-root §3.4, §3.4a: Workspaces are ephemeral, a
+/// leftover is never resumed): one found gone (one-root §3.4a: a definitive
+/// answer from its endpoint), or one a mount ends with `--force` (busy) or
+/// a host mount ends (another build). The
+/// mount points its Workspace records name are cleared
+/// ([`crate::Daemon::clear_mounts`]); its recorded process is ended when
+/// that exact process still runs (TERM, then KILL: a process now under
+/// its id that is not it is never signalled), their Store mount intents are
+/// ended once the daemon is confirmed dead or stopped, then one Delete of
+/// its folder (every overlay in it, whatever it holds: nothing refuses
+/// because one holds changes), then its records, those of its Workspaces
+/// and its `SandboxRecord.daemons` entry, under the Sandbox folder's guard,
+/// which the caller holds (`route::place`). A Workspace record this build
+/// cannot read is left as it is; a daemon record this build cannot read
+/// (an earlier build's) ends no process, ends no Store intent and deletes
+/// no folder, and only its records go. A readable record of this build is
+/// validated against this deployment's run root (`reopen::recorded_daemon`)
+/// and its process is looked at (`for_close`) before anything is touched
+/// (review F2): a foreign run root refuses `InvalidInput`, a recorded pid
+/// that now names another process means the daemon is gone (never
+/// signalled, its folder deleted), and a process that cannot be read at all
+/// may still be the daemon, so the close is refused `Busy`, naming it, and
+/// nothing is cleared, ended or deleted.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    // Validate run-root ownership and confirmed-dead process identity before
-    // detaching mounts, releasing Store mount holders, or deleting anything.
-    let recorded_daemon =
-        crate::lifecycle::dead_daemon::validated_dead_daemon(host, id, &directory, store)?;
+    // a daemon record this build cannot read (an earlier build's) names
+    // no process to end and no folder to delete: both are left as they are,
+    // and only its records go below, so a daemon of this build replaces it;
+    // a readable record of this build must belong to this deployment's run
+    // root before any mount, Store holder, or file is touched.
+    let value = crate::record::discovery::daemon_record(&directory, store)
+        .ok()
+        .flatten();
+    let recorded = match value {
+        Some(value) if crate::record::reopen::unread(&value).is_none() => {
+            let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
+            Some((value, recorded))
+        }
+        _ => None,
+    };
+    let found = match recorded {
+        None => None,
+        Some((value, recorded)) => {
+            let pid = value.pid();
+            match recorded.clone().for_close() {
+                Ok(live) => Some((recorded, live)),
+                Err(refusal) => return Err(unreadable_daemon(id, store, pid, &refusal)),
+            }
+        }
+    };
     let workspaces: Vec<_> = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect();
     let points: Vec<_> = workspaces
         .iter()
-        .filter_map(|(_, workspace)| workspace.path().map(std::path::PathBuf::from))
+        .filter_map(|(_, workspace)| workspace.path().map(PathBuf::from))
         .collect();
     let bound: Vec<_> = workspaces
         .iter()
@@ -834,8 +901,19 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
-    crate::lifecycle::dead_daemon::end_dead_intents(host, store, &bound)?;
-    recorded_daemon.stopped().delete().map_err(refusal::wire)?;
+    if let Some((recorded, live)) = found {
+        // its exact process, when it still runs, is ended; one gone, or a
+        // pid that now names another process, is never signalled
+        let mut owner = match live {
+            Some(mut live) => {
+                live.stop(STOP_S).map_err(refusal::wire)?;
+                live
+            }
+            None => recorded.stopped(),
+        };
+        crate::lifecycle::dead_daemon::end_dead_intents(host, store, &bound)?;
+        owner.delete().map_err(refusal::wire)?;
+    }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
     // to dial is not replayed as `Retained` by the next mount of the same
@@ -851,5 +929,12 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         }
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
-    crate::record::discovery::forget_daemon(&directory, store)
+    crate::record::discovery::forget_daemon(&directory, store)?;
+    let _sandbox = crate::record::lock_in(&directory, id)?;
+    if let Some(sandbox) = SandboxRecord::read_in(&directory, id)? {
+        if sandbox.daemon_of(store).is_some() {
+            sandbox.without_daemon(store).write_in(&directory)?;
+        }
+    }
+    Ok(())
 }

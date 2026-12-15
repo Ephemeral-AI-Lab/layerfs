@@ -2,7 +2,8 @@
 //! records layout 4): a Sandbox whose Store daemon is killed behind
 //! control's back, a Workspace mounted on it, reads `broken` `lost` in
 //! `sandbox.get`, and `sandbox.remove --force` clears it. The live half needs the
-//! native daemon at LAYERFS_DAEMON; without it, it says NOT_RUN.
+//! native daemon of the build folder LAYERFS_BUILD names; without it, it
+//! says NOT_RUN.
 use layerfs_api::home::{self, paths};
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;
@@ -37,23 +38,12 @@ fn ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
 
 #[test]
 fn a_sandbox_killed_behind_controls_back_is_lost_until_removed() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         return;
     };
     let home = tempdir("home");
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let folder = tempdir("folder");
     std::fs::write(folder.join("README.md"), "lost\n").unwrap();
     ok(&home, "store.create", &[("name", t("shop"))]);

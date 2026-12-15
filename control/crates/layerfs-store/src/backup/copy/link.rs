@@ -57,6 +57,22 @@ impl StoreLink {
         self.fields.get_text("file")
     }
 
+    /// The size of the copy its last transfer moved.
+    pub fn bytes(&self) -> Option<u64> {
+        match self.fields.get("last").and_then(|last| last.get("bytes")) {
+            Some(SdkValue::Int(bytes)) => u64::try_from(*bytes).ok(),
+            _ => None,
+        }
+    }
+
+    /// Whether it records a failed transfer (`attempt`), which only a
+    /// transfer that works clears.
+    pub fn failed(&self) -> bool {
+        self.fields
+            .get(crate::admin::status::get::ATTEMPT)
+            .is_some()
+    }
+
     /// The heads digest it records, as hex.
     pub fn heads(&self) -> Option<String> {
         match self.fields.get("heads") {

@@ -60,8 +60,8 @@ Commit acquires them, one capture at a time, so it is unique.
 | Changed base file | Indexed edits over the retained `FileView`; its length and root come from its page's window. Draft records stay in an 8 MiB [record cache](../../core/files/edits.md#record-cache); the file's record scope holds only what does not fit | `apply_indexed_edits_view_backed` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | Fresh symlink | Target from the capture | `emit_symlink` | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
 | Fresh directory | Page built by Content from its header | streamed update | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
-| Base inode whose only change is mtime | Base row kept; live row carried past install (`keep_live_row`) | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
-| Changed mode or time | Fresh metadata tree, or base tree patched | attribute build or patch | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Base inode whose kind, content, links, mode and mtime all match its row | Base row kept exactly | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
+| Changed mode or time (a time-only change included, layerfs-project#387) | Fresh metadata tree, or base tree patched | attribute build or patch | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
 | Non-root row with `nlink` 0 | Skipped (tombstone) | none | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 
 ### Base files of one inode page (#810 F5)

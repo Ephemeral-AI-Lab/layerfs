@@ -1,7 +1,8 @@
 //! Named Sandboxes and Workspaces (#533 step 12) on `native`: create, the
 //! name unique across the home, the wrong-machine refusal, mount, exec,
 //! status, commit, unmount and remove. The live half needs the macOS (or
-//! Linux, as root) daemon at LAYERFS_DAEMON; without it, it says NOT_RUN.
+//! Linux, as root) daemon of the build folder LAYERFS_BUILD names; without
+//! it, it says NOT_RUN.
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;
@@ -122,22 +123,11 @@ fn named_sandboxes_on_native() {
         "InvalidInput"
     );
 
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Some(daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         return;
     };
     assert!(Path::new(&daemon).is_file());
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let made = ok(
         &home,
         "sandbox.create",

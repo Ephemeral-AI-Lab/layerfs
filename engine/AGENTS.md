@@ -50,8 +50,8 @@ is in the [archived guide history](../docs/research/history/agents-guides/README
   planned. Privileged command cancellation and client provenance are outside
   the owner's scope.
 - **Where to start:** cluster-one work with the
-  [handbook](../docs/general/cluster_one_handbook.md) and the
-  [CAS/CDC/delta guide](../docs/general/cas_cdc_deltaencoding_handbook.md);
+  [handbook](../docs/develop/cluster_one_handbook.md) and the
+  [CAS/CDC/delta guide](../docs/develop/cas_cdc_deltaencoding_handbook.md);
   cluster-two work with the engine topics it touches, the
   [flows](../docs/architecture/flows/README.md) and
   [Where each call runs](../docs/architecture/control/README.md#where-each-call-runs).
@@ -169,12 +169,12 @@ lifecycles (names and paths rechecked 2026-11-16):
 ## Optimization and performance debugging
 
 Before changing a performance-sensitive path or diagnosing a performance
-finding, read the [optimization guide](../docs/general/optimization-guide.md);
+finding, read the [optimization rules](../docs/develop/optimization.md#part-1-rules);
 its FUSE, SQLite and complexity rules are mandatory. Reject quadratic or worse
 scaling; use SQLite-backed mutable indexes and state, not custom duplicate
 trees or graphs; account for request, SQL, I/O, copy, residency and cleanup
 work. A SQLite claim needs both EXPLAIN and correlated runtime database
-profiling. The [optimization handbook](../docs/general/optimization-handbook.md)
+profiling. The [optimization procedure](../docs/develop/optimization.md#part-2-procedure)
 is the working procedure. A docs-only change needs no campaign.
 
 ## Product source and external verification
@@ -291,7 +291,7 @@ python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-- **With the [worktree launcher](../docs/general/parallel-worktrees.md)**, run
+- **With the [worktree launcher](../docs/develop/parallel-worktrees.md)**, run
   the same checks per package through `tools/worktree.py cargo` (it refuses
   workspace aggregates): tests on Linux where they need a Linux Store or
   mount, Clippy on macOS when the Linux build image has none.
@@ -322,7 +322,7 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   identities; keep the transport's required-profile refusal. A docs build
   proves no binary profile.
 - **Measurements** also follow the
-  [measurement workflow](../docs/general/agent-measurement-policy.md) and the
+  [measurement workflow](../docs/policy/agent-measurement-policy.md) and the
   [owning harness guide](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/blob/main/fs-bench-pro/AGENTS.md);
   frozen identities, cache states and budgets are evidence contracts, not
   product limits.
@@ -366,3 +366,5 @@ dependency change is authorized.
 | `layerfs-persistence` | `src/backend/sqlite/lifecycle/file_control.rs`, macOS only | sets and reads back `SQLITE_FCNTL_PERSIST_WAL` under sole seal ownership and on a live-Store snapshot's own new destination connection (#506); owner authorization 2026-10-07, "Approve the narrowly audited seal wrapper" ([decision](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/SEAL-PERSIST-WAL-DECISION-20261007.md)); no manual sidecar deletion |
 | `layerfs-os` | `src/process/darwin.rs`, macOS only | `proc_pidinfo`, `proc_listallpids` and the `sysctl` boot id, each with its SAFETY comment; moved below the drivers by layerfs-project#112 (finding R10, accepted 2026-11-06, #101 M-3), into `layerfs-bridge` (now `layerfs-os`, #828) |
 | `layerfs-os` | `src/process/inherit.rs`, Unix | `Command::pre_exec` marking every descriptor above stderr close-on-exec in a spawned host worker (Linux `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`, else `fcntl` over the descriptors listed before the fork), each with its SAFETY comment; #833 review finding 1, owner approved 2026-11-27 ("Approve it") |
+| `layerfs-os` | `src/process/exit_on.rs`, Unix | `sigaction` setting a handler for `SIGINT`/`SIGTERM` once the CLI's signal wait failed, and the handler's `_exit` with the CLI's outcome-unknown code (3) unless its answer is written, each with its SAFETY comment; the handler does only atomic loads and `_exit`; layerfs-project#373 review 7, owner approved 2026-12-08 ("Approve it") |
+| `layerfs-os` | `src/process/trim.rs`, Linux with glibc | `malloc_trim(0)`, giving every arena's whole free pages back to the kernel once the daemon goes quiet after a Commit or an unmount, with its SAFETY comment; elsewhere a no-op; layerfs-project#352, owner approved 2026-12-14 ("Approve it") |

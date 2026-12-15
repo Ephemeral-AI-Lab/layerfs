@@ -67,6 +67,21 @@ fn every_write_streams_through_the_worker_as_one_commit() {
             vec!["file", "mv", "shop/api", "work", "/d/c.txt", "/d/e.txt"],
             b"",
         ),
+        // a copy as main holds it: `from` and `overwrite` pass the header
+        (
+            vec![
+                "file",
+                "cp",
+                "shop/api",
+                "work",
+                "/hello",
+                "/d/e.txt",
+                "--from",
+                "main",
+                "--overwrite",
+            ],
+            b"",
+        ),
         (vec!["file", "rm", "shop/api", "work", "/hello"], b""),
         (
             vec!["file", "apply", "shop/api", "work"],
@@ -86,7 +101,7 @@ fn every_write_streams_through_the_worker_as_one_commit() {
     }
     assert_eq!(commits(path, "shop/api", "work"), before + calls.len());
     assert_eq!(read(path, "work", "/a.txt"), "beta\n");
-    assert_eq!(read(path, "work", "/d/e.txt"), "beta\n");
+    assert_eq!(read(path, "work", "/d/e.txt"), "hello\n");
     assert_eq!(read(path, "work", "/x"), "x\n");
     assert_eq!(size(path, "work", "/b.bin"), binary.len() as i64);
     assert_eq!(size(path, "work", "/y/big"), 1 << 20);

@@ -1,4 +1,5 @@
 mod diff_entries;
+mod diff_no_text;
 mod diff_pages;
 mod diff_replay;
 mod diff_resume;

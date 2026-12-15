@@ -45,85 +45,16 @@ use layerfs_protocol::daemon::{
     Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
-use std::{
-    net::{IpAddr, Ipv4Addr, TcpListener},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{net::TcpListener, path::PathBuf, sync::Arc};
 
-pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
+pub use super::helper::{Helper, HELPER_WAIT};
 use super::mounter::{flush_default, refresh, WINDOW};
-pub use super::mounter::{Configured, Mounter};
+pub use super::mounter::{Configured, ExportServingConfig, Mounter};
 
 /// Stale inodes one install refreshes through the mount point at most.
 pub const REFRESHED: usize = 4096;
 /// `0` turns the post-install refresh off (see [`Service::installed_export`]).
 pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
-/// Declared NFS serving inputs, assembled once by the application.
-#[derive(Clone, Debug)]
-pub struct ExportServingConfig {
-    /// Existing daemon-owned directory; each mount is a new child of it.
-    pub mounts: PathBuf,
-    /// Runtime command identity presented as every inode's owner.
-    pub command_uid: u32,
-    pub command_gid: u32,
-    /// Address each export listens on, port chosen by the system.
-    pub listen: IpAddr,
-    pub mounter: Mounter,
-    /// Refuse creating macOS AppleDouble `._*` names.
-    pub refuse_apple_double: bool,
-    /// Lookup references one export keeps before collecting.
-    pub lookups_held: usize,
-    /// How long one client helper may run before it is killed and reported
-    /// as unknown. Production value [`HELPER_WAIT`].
-    pub helper_wait: std::time::Duration,
-    /// The post-KILL window in which the helper's own exit is still observed
-    /// synchronously; past it the child goes to the retained queue. Zero
-    /// skips the window, so a test reaches the retained path at once with a
-    /// bounded wait. Production value [`REAP_WAIT`].
-    pub reap_wait: std::time::Duration,
-    /// Test hook, `None` in production: a file read line by line in place of
-    /// the host's mount table, so a test states which mounts exist without
-    /// mounting anything.
-    pub mount_table: Option<PathBuf>,
-    /// The AppleDouble companions' scratch root: one directory per mounted
-    /// namespace below it. The daemon sets its own directory's
-    /// `appledouble` (D5): several daemons may share one mount home, and
-    /// nothing of one daemon lives in it. [`Self::new`] keeps
-    /// `<mounts>/.appledouble` for tests and examples that own their home.
-    pub spill_root: PathBuf,
-    /// Optional macOS APFSX ASIF CoW backend (`None` keeps loopback NFSv3).
-    #[cfg(target_os = "macos")]
-    pub(crate) apfs: Option<Arc<super::super::apfs::ApfsCache>>,
-}
-impl ExportServingConfig {
-    pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
-        Self {
-            command_uid,
-            command_gid,
-            listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            mounter,
-            refuse_apple_double: true,
-            lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
-            helper_wait: HELPER_WAIT,
-            reap_wait: REAP_WAIT,
-            mount_table: None,
-            spill_root: mounts.join(".appledouble"),
-            #[cfg(target_os = "macos")]
-            apfs: None,
-            mounts,
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn enable_apfs(&mut self, cache_root: PathBuf, work_root: PathBuf) {
-        self.apfs = Some(Arc::new(super::super::apfs::ApfsCache::new(
-            cache_root,
-            work_root,
-            self.helper_wait,
-        )));
-    }
-}
 /// Process-wide NFS serving: configuration only; each Attach starts its own
 /// export and each terminal operation stops it.
 #[derive(Debug)]
@@ -495,6 +426,7 @@ impl Service {
                     })),
                     evidence: Box::new(()),
                     forced: None,
+                    helper_ended: false,
                 })));
             }
             Ran::Busy(detail) | Ran::Failed(detail) => {
@@ -542,6 +474,7 @@ impl Service {
                 exported: None,
                 evidence: Box::new((failure, mount, released, revoke)),
                 forced: None,
+                helper_ended: false,
             })),
         }
     }
@@ -721,6 +654,7 @@ impl Service {
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| {
             (&m.unmount, !m.configured.unmount)
         });
+        let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
@@ -742,6 +676,7 @@ impl Service {
                     format!("client unmount: {detail}"),
                     exported,
                     None,
+                    helper_ended,
                 ));
             }
         }
@@ -807,6 +742,7 @@ impl Service {
                         adopted,
                     },
                     forced,
+                    false,
                 ))
             }
         };
@@ -823,6 +759,7 @@ impl Service {
                     exported: None,
                     evidence: Box::new((failure, mount, released)),
                     forced,
+                    helper_ended: false,
                 },
             ));
         }
@@ -914,6 +851,7 @@ impl Service {
             }
             let (helper, ran) =
                 self.detach_helper(export_guard.exported(), |m| (&m.force, !m.configured.force));
+            let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
             match ran {
                 Ran::Done => {}
                 Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
@@ -934,6 +872,7 @@ impl Service {
                         format!("forced client unmount: {detail}"),
                         exported,
                         Some(facts),
+                        helper_ended,
                     ));
                 }
             }

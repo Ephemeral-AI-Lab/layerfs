@@ -300,19 +300,15 @@ impl Daemon {
         })
     }
 
-    /// Its endpoint while that exact process runs; one that exited is the
-    /// stopped observation ([`WireFailure::container_stopped`]).
+    /// Its recorded endpoint. Whether it is gone is not judged here
+    /// (one-root §3.4a): one look at its endpoint decides
+    /// (`Dial::hello_once`).
     pub fn endpoint(&self) -> Result<SocketAddr, Box<WireFailure>> {
-        let Some(process) = self.process else {
-            return Err(self.invalid("running endpoint admission"));
-        };
-        if self.port == 0 || self.stop_attempted || self.delete_attempted {
+        if self.process.is_none() {
             return Err(self.invalid("running endpoint admission"));
         }
-        if !process.alive() {
-            let mut failure = self.invalid(crate::runtime::STOPPED);
-            failure.observed_container = Some(self.id);
-            return Err(failure);
+        if self.port == 0 || self.stop_attempted || self.delete_attempted {
+            return Err(self.invalid("running endpoint admission"));
         }
         Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)))
     }

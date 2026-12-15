@@ -32,7 +32,7 @@ pub use guest::frame::{
 };
 #[cfg(feature = "machine")]
 pub(crate) use guest::hello::sealed_hash;
-pub use guest::hello::{is_mismatch, replace_with, Hello, PROTOCOL};
+pub use guest::hello::{is_mismatch, other_build, replace_with, Hello, PROTOCOL};
 pub use guest::observation::{ReadCause, ReadFailure};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

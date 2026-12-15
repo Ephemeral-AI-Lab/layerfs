@@ -770,3 +770,82 @@ fn home_log_filters_pages_and_refuses_a_stale_cursor() {
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// The calls of each page's rows, newest first.
+fn calls_of(home: &Path, args: &[(&str, SdkValue)]) -> Vec<String> {
+    let (items, ..) = page(home, args);
+    items
+        .iter()
+        .map(|row| row.get_text("call").unwrap().to_owned())
+        .collect()
+}
+
+/// `home.log --store`, `--writes`, `--not-by`, `--not-tag` and
+/// `--untagged` through the call surface: the write class is the table's,
+/// `not_by` and `not_tag` take one text or a list, and `untagged` with
+/// `tag` is refused.
+#[test]
+fn home_log_filters_by_store_write_class_and_exclusions() {
+    let _env = serial();
+    let (home, folder) = project();
+    let by = |caller: &str| ("caller", t(caller));
+    ok(&home, "store.list", &[by("dsh-admin")]);
+    std::env::set_var("LAYERFS_LOGS_TAG", "agent:1");
+    ok(
+        &home,
+        "branch.fork",
+        &[
+            p(),
+            ("name", t("agent")),
+            ("from", t("main")),
+            by("agent_a"),
+        ],
+    );
+    std::env::remove_var("LAYERFS_LOGS_TAG");
+    let _ = call(&home, "store.get", &[("store", t("nope")), by("agent_a")]);
+    // the class is the table's: reads are not writes, refused or not
+    assert!(layerfs_api::find("branch.fork").unwrap().writes);
+    assert!(!layerfs_api::find("store.get").unwrap().writes);
+    assert!(!layerfs_api::find("home.log").unwrap().writes);
+    assert_eq!(
+        calls_of(&home, &[("writes", SdkValue::Bool(true))]),
+        ["branch.fork", "project.init", "store.create"]
+    );
+    assert_eq!(
+        calls_of(&home, &[("store", t("shop"))]),
+        ["branch.fork", "project.init", "store.create"]
+    );
+    assert_eq!(
+        calls_of(&home, &[("not_by", t("dsh-admin"))]),
+        ["store.get", "branch.fork", "project.init", "store.create"]
+    );
+    let both = SdkValue::List(vec![t("dsh-admin"), t("agent_a")]);
+    assert_eq!(
+        calls_of(&home, &[("not_by", both)]),
+        ["project.init", "store.create"]
+    );
+    assert_eq!(
+        calls_of(&home, &[("not_tag", t("agent:"))]),
+        ["store.get", "store.list", "project.init", "store.create"]
+    );
+    assert_eq!(
+        calls_of(&home, &[("untagged", SdkValue::Bool(true))]),
+        ["store.get", "store.list", "project.init", "store.create"]
+    );
+    for (args, why) in [
+        (
+            vec![("untagged", SdkValue::Bool(true)), ("tag", t("agent:"))],
+            "untagged with a tag",
+        ),
+        (vec![("not_by", t("a,,b"))], "an empty caller"),
+        (vec![("not_tag", t(""))], "an empty tag"),
+    ] {
+        assert_eq!(
+            call(&home, "home.log", &args),
+            Err("InvalidInput".into()),
+            "{why}"
+        );
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}

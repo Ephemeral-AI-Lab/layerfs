@@ -6,7 +6,11 @@
 `tree` lists the nodes; `doctor` asks, per node, whether it can be reached
 and is usable, with one probe or one small read in bounded time and never a
 data scan, and reports each finding with a proven remedy or the reason
-there is none. Neither changes anything. The user-facing contract is
+there is none. Neither changes anything: a doctor settles no operation,
+deletes no leftover and writes no record (owner decision I1,
+2026-12-07); what an ended Store operation left is a finding
+(`store.leftovers`) that names the maintenance call that settles and
+deletes it. The user-facing contract is
 [calls.md: The doctors](../../../versioned/2.0.0/calls.md#the-doctors).
 
 | | |
@@ -202,7 +206,8 @@ is `backup test-write <bucket>`. Data audits use [`store verify` and
        daemon.rs            channel, Hello `store_session`
        workspace.rs         listed, root, activity
        store/               run (connect, identity, format), schema,
-                            mount_holders, worker (`store.diagnose`)
+                            mount_holders, worker (`store.diagnose`),
+                            leftovers (a dead `op`, the record's leftovers)
        store_reach.rs       worker op `store.reach`
        project.rs           record, listed, manifest
        bucket.rs            over layerfs_store::backup::bucket::probe
@@ -213,7 +218,7 @@ is `backup test-write <bucket>`. Data audits use [`store verify` and
 
 | Rule | Enforced by |
 | --- | --- |
-| A doctor and a tree wait for no lock and start no machine. Store reach records its observation for `store get`. An absent home stays absent (`unopened`) | [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs), [`dispatch/answer/mod.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/mod.rs) |
+| A doctor and a tree wait for no lock and start no machine. Store reach records its observation for `store get`. An absent home stays absent (`unopened`). A doctor settles no `op`, deletes no leftover and writes no `sweep.jsonl` line: `store.leftovers` reports them (stopfix J3) | [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs), [`dispatch/answer/mod.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/mod.rs), [`store/leftovers.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store/leftovers.rs); test [`doctor_read_only.rs`](../../../../api/crates/layerfs-api/tests/store/doctor_read_only.rs) |
 | One probe or one small read per node, within its budget; never a data scan (D1) | [`probe/request.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/request.rs) `budget` |
 | `tree` and `doctor` list the same nodes: one enumerator (D2) | [`children.rs`](../../../../control/crates/layerfs-inspect/src/node/children.rs) |
 | A node whose dependency blocks it is `not_checked` with `blocked_by`; `blocked_by` and `reason` never both | [`verdict.rs`](../../../../control/crates/layerfs-inspect/src/doctor/verdict.rs), [`walk.rs`](../../../../control/crates/layerfs-inspect/src/doctor/walk.rs) |

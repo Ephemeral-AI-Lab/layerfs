@@ -167,9 +167,12 @@ impl PlaceView {
     /// two running copies of one home (a cloned home) mint tokens with the
     /// same home id, so the other copy's newer start does not prove this
     /// holder gone. The operator settles and releases such a row.
+    ///
+    /// No Store read is part of it: the judgment needs only the row and the
+    /// caller's views, so the SQLite upgrade can judge before its COMMIT
+    /// (#300).
     pub(crate) fn liveness(
         &mut self,
-        _tx: &Transaction<'_>,
         intent: &GcIntent,
         shared_store: bool,
         owners: &OwnerView,
@@ -193,12 +196,11 @@ impl PlaceView {
     /// caller's namespace/boot evidence) proves `intent` dead.
     pub(crate) fn dead(
         &mut self,
-        tx: &Transaction<'_>,
         intent: &GcIntent,
         shared_store: bool,
         owners: &OwnerView,
     ) -> HistoryResult<bool> {
-        Ok(self.liveness(tx, intent, shared_store, owners)? == Liveness::Dead)
+        Ok(self.liveness(intent, shared_store, owners)? == Liveness::Dead)
     }
 
     /// True only when an observer may settle `intent`: the authority proves
@@ -209,11 +211,10 @@ impl PlaceView {
     /// operation may not have finished.
     pub(crate) fn settleable(
         &mut self,
-        tx: &Transaction<'_>,
         intent: &GcIntent,
         shared_store: bool,
         owners: &OwnerView,
     ) -> HistoryResult<bool> {
-        Ok(!intent.uncertain && self.dead(tx, intent, shared_store, owners)?)
+        Ok(!intent.uncertain && self.dead(intent, shared_store, owners)?)
     }
 }

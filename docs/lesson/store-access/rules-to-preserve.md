@@ -154,8 +154,8 @@ surviving assertion").
 ### 8. Measurement rules for claims
 
 Owner: [AGENTS.md Measurements](../../../AGENTS.md#measurements) and the
-[measurement workflow §1](../../general/agent-measurement-policy.md#1-a-warm-cache-must-never-credit-a-measured-phase)
-and [§3](../../general/agent-measurement-policy.md#3-running-a-measurement).
+[measurement workflow §1](../../policy/agent-measurement-policy.md#1-a-warm-cache-must-never-credit-a-measured-phase)
+and [§3](../../policy/agent-measurement-policy.md#3-running-a-measurement).
 
 - One sample per arm (ABBA order in #816), cold state declared and enforced,
   every test command under 120 s. One producer per Commit holds by

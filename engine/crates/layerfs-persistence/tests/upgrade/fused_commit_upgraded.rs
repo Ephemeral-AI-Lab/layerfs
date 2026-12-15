@@ -2,9 +2,12 @@
 //! brought to the current format. An upgraded Store has `commit.attempt`
 //! where `ADD COLUMN` appended it (PostgreSQL after `history_serial`;
 //! SQLite's d-appended variant at the end), not where a new Store has it,
-//! so every text the fused path sends must name its columns. Two fused
-//! Commits per Store (the second with a parent line), each found by its
-//! attempt with its attempt stored, and the Branch's snapshot read back.
+//! so every text the fused path sends must name its columns; `caller`
+//! (appended as `author` on the oldest Stores, renamed in place on a fresh
+//! schema-4 or -5 one) sits wherever the chain left it. Two fused Commits
+//! per Store (the second with a parent line and a caller), each found by
+//! its attempt with its attempt and caller stored, and the Branch's
+//! snapshot read back.
 //!
 //! PostgreSQL needs `LAYERFS_TEST_POSTGRES_URL` (NOT_RUN without it); the
 //! SQLite cases always run.
@@ -38,7 +41,7 @@ fn lib_dev(history: &HistoryProvider) -> BranchSnapshot {
 
 /// Two fused Commits on `lib/dev`, each checked by its attempt.
 fn two_fused(label: &str, history: &HistoryProvider) {
-    for seed in [41u8, 42] {
+    for (seed, caller) in [(41u8, None), (42, Some("agent-a"))] {
         let snapshot = lib_dev(history);
         let attempt = CommitAttempt::from_bytes([seed; 16]);
         let request = CommitRequest {
@@ -52,6 +55,7 @@ fn two_fused(label: &str, history: &HistoryProvider) {
             second_parent: None,
             meta: CommitMeta {
                 attempt: Some(attempt),
+                caller: caller.map(str::to_owned),
                 ..CommitMeta::new(CommitVia::Workspace)
             },
             force: false,
@@ -68,6 +72,16 @@ fn two_fused(label: &str, history: &HistoryProvider) {
         let found = history.commit_by_attempt(attempt).unwrap().unwrap();
         assert_eq!(found.id, record.id, "{label}: found by its attempt");
         assert_eq!(found.meta.attempt, Some(attempt), "{label}: attempt stored");
+        assert_eq!(
+            found.meta.caller.as_deref(),
+            caller,
+            "{label}: caller stored"
+        );
+        assert_eq!(
+            history.commit(record.id).unwrap().as_ref(),
+            Some(&found),
+            "{label}"
+        );
         let now = lib_dev(history);
         assert_eq!(now.branch.head_commit, Some(record.id), "{label}: head");
         assert_eq!(now.effective_root, support::root(seed), "{label}: root");
@@ -79,26 +93,34 @@ fn postgresql_fused_commits_on_an_upgraded_store() {
     let Some(admin) = support::pg::url() else {
         return;
     };
-    let db = FixtureDb::restore(&admin, "fused768");
-    let request = UpgradeRequest {
-        cancel: &AtomicBool::new(false),
-        failpoint: None,
-    };
-    upgrade_postgresql(&db.url, SCHEMA, &request, &mut |_| {}).unwrap();
-    let binding: Vec<u8> = db
-        .client()
-        .query_one("SELECT binding_key FROM history_meta", &[])
-        .unwrap()
-        .get(0);
-    let handles =
-        PostgresHandles::open_writable(&PostgresSelection::new(&db.url, SCHEMA), &binding, [1; 32])
-            .unwrap();
-    two_fused("postgresql", &handles.history);
+    for folder in ["postgresql/v3", "postgresql/v5", "postgresql/v5/5-upgraded"] {
+        let db = FixtureDb::restore_from(&admin, "fused768", folder);
+        let request = UpgradeRequest {
+            cancel: &AtomicBool::new(false),
+            failpoint: None,
+        };
+        upgrade_postgresql(&db.url, SCHEMA, &request, &mut |_| {}).unwrap();
+        let binding: Vec<u8> = db
+            .client()
+            .query_one("SELECT binding_key FROM history_meta", &[])
+            .unwrap()
+            .get(0);
+        let handles = PostgresHandles::open_writable(
+            &PostgresSelection::new(&db.url, SCHEMA),
+            &binding,
+            [1; 32],
+        )
+        .unwrap();
+        two_fused(&format!("postgresql {folder}"), &handles.history);
+    }
 }
 
 #[test]
 fn sqlite_fused_commits_on_upgraded_stores() {
-    for (variant, folder) in SQLITE_V2 {
+    let cases = SQLITE_V2
+        .into_iter()
+        .chain([("4", "sqlite/v4"), ("4-upgraded", "sqlite/v4/4-upgraded")]);
+    for (variant, folder) in cases {
         let temp = Temp::new("fused-upgraded");
         let path = sqlite_fixture_copy(temp.path(), folder);
         let request = UpgradeRequest {

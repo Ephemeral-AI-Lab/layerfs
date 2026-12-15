@@ -28,9 +28,21 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
+
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
 
 #[test]
 fn incompatible_start_retains_custody_and_second_start_never_replays_provider_work() {
@@ -99,8 +111,10 @@ esac
     let docker = root.join("bin/docker");
     fs::write(&docker, script).unwrap();
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         fs::write(bundle.join(name), b"").unwrap();
     }
@@ -109,7 +123,7 @@ esac
         r#"{"hash":"abcd","protocol":3}"#,
     )
     .unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let path = std::env::var_os("PATH").unwrap();
     std::env::set_var(
         "PATH",
@@ -123,12 +137,15 @@ esac
         .with("image", SdkValue::text("test-base"))
         .write(&h)
         .unwrap();
-    let first = running(&h, "docker", RELATED).unwrap_err();
+    let first = start(&h, "docker").unwrap_err();
     assert_eq!(first.code, "Unavailable");
-    assert_eq!(
-        first.detail.get_text("fix"),
-        Some("layerfs machine stop docker && layerfs machine start docker"),
-        "the fix replaces the worker (R2)"
+    // the worker it started is of another build: its bundle is stale, and
+    // no command alone fixes that, so the message names the rebuild first
+    assert_eq!(first.detail.get_text("fix"), None, "{}", first.message);
+    assert!(
+        first.message.contains("linux_bundle.py"),
+        "{}",
+        first.message
     );
     let record = MachineRecord::of(&h, "docker").unwrap();
     assert_eq!(record.reason(), Some(Reason::Outdated));
@@ -150,6 +167,18 @@ esac
     let calls = fs::read_to_string(root.join("calls")).unwrap();
     let second = running(&h, "docker", RELATED).unwrap_err();
     assert_eq!(second.code, "Unavailable");
+    // no runnable fix (review F5): the message names the start
+    assert_eq!(second.detail.get_text("fix"), None);
+    // a call other than `machine start` that reaches a worker of another
+    // build names the build it runs and the start that replaces it
+    assert!(
+        second.message.starts_with("docker runs build ")
+            && second.message.ends_with(
+                "; `layerfs machine start docker` with the CLI you mean to use replaces the worker and closes docker's Sandboxes"
+            ),
+        "{}",
+        second.message
+    );
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),
         calls,
@@ -158,6 +187,6 @@ esac
     stopped.store(true, Ordering::Relaxed);
     server.join().unwrap();
     std::env::set_var("PATH", path);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     fs::remove_dir_all(root).unwrap();
 }

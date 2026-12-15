@@ -233,9 +233,9 @@ impl Method {
         match self {
             Self::Read => match (args.get_int("startLine"), args.get_int("endLine")) {
                 (Some(start), Some(end)) => {
+                    // any window: the Store's reply budget bounds the answer
                     start >= 1
                         && start <= end
-                        && (end == MAX_SAFE || end.saturating_sub(start) < MAX_LINES)
                         && end <= MAX_SAFE
                         && args.get_bool("binary")
                         && args
@@ -381,6 +381,11 @@ impl ReadMethod {
                     "ignoreCase" => matches!(value, SdkValue::Bool(_)),
                     "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
                     "afterPath" => matches!(value, SdkValue::Text(_)),
+                    "patterns" => matches!(
+                        value,
+                        SdkValue::List(items) if items.len() <= 256
+                            && items.iter().all(|v| matches!(v, SdkValue::Text(_)))
+                    ),
                     _ => false,
                 }) && args.get_text("branch").is_some()
                     && args.get_text("pattern").is_some()
@@ -478,7 +483,7 @@ impl ReadMethod {
                 }) && valid_limit(args.get_int("limit"))
             }
             Self::ProjectStats => fields.iter().all(|(name, value)| match name.as_str() {
-                "branch" | "commit" => matches!(value, SdkValue::Text(_)),
+                "branch" | "commit" | "path" => matches!(value, SdkValue::Text(_)),
                 _ => false,
             }),
             Self::StoreStats => fields.is_empty(),
@@ -559,10 +564,19 @@ pub(crate) fn routed(
     // rows copy the basename into both name and path. Allow six JSON bytes
     // per input byte, duplicated header fields, and fixed reply metadata.
     // The other routed reads answer within the engine's own reply budgets:
-    // 48 KiB for glob, grep, history, blame and commit diff pages, 64 KiB for
+    // 48 KiB for glob, grep, history, blame and commit diff pages (128 KiB
+    // for a commit diff page narrowed by `path`), 64 KiB for
     // commit and branch list pages (a message is at most 4 KiB), a few KiB
     // for commit get and the statistics, all far under this bound.
     const _: () = assert!(12 * 48 * 1024 + 2 * HOST_MAX_REQUEST + 4096 <= HOST_MAX_REPLY);
+    // A commit diff page narrowed by `path` has its own, larger budget; its
+    // rows are not duplicated, so six JSON bytes per budget byte.
+    const _: () = assert!(
+        6 * layerfs_store_service::filesystem::compare::diff::SCOPED_REPLY_BUDGET
+            + 2 * HOST_MAX_REQUEST
+            + 4096
+            <= HOST_MAX_REPLY
+    );
     let project = match checked.store_wide() {
         true => "",
         false => target.project.as_str(),

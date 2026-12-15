@@ -92,9 +92,8 @@ fn a_removed_base_directory_keeps_its_whiteouts_and_has_no_value() {
 fn inodes_created_and_removed_inside_the_capture_are_never_constructed() {
     let b = Bench::new("cs-transient");
     let mut d = Drive::new(&b);
-    // Create-and-delete under the root nets to no change: the root row - and
-    // so the whole root - is kept, and the pre-op model is what to check.
-    let quiet = d.model.clone();
+    // Create-and-delete under the root leaves its names as they were: only
+    // the root's time changes, and it is saved (layerfs-project#387).
     let file = d.create("temp", 0o644);
     d.write("temp", 0, &[3; 90_000]);
     let link = d.symlink("temp-link", b"temp");
@@ -104,7 +103,7 @@ fn inodes_created_and_removed_inside_the_capture_are_never_constructed() {
     d.remove("temp-dir");
 
     let recording = Recording::new(&b.overlay);
-    let built = build_over(&b, &recording, &quiet, "transient");
+    let built = build_over(&b, &recording, &d.model, "transient");
     let log = recording.log.borrow();
     let work = built.work;
     assert_eq!((work.fresh_serials, work.files_constructed), (0, 0));
@@ -120,9 +119,12 @@ fn inodes_created_and_removed_inside_the_capture_are_never_constructed() {
             assert_eq!(row.nlink, 0, "serial {serial}");
         }
     }
-    // The kept stored value is still written once - the base root is kept.
+    // Only the root's value is written: its time, under its kept directory.
     assert_eq!(work.values_written, 1);
-    assert_eq!(built.root, b.fixture.root);
+    let store = &b.fixture.store;
+    let (old, new) = (value(store, b.fixture.root, 1), value(store, built.root, 1));
+    assert_eq!(new.content_root, old.content_root);
+    assert_ne!(new.metadata_root, old.metadata_root);
     drop(log);
     built.release(&b);
 }
@@ -326,23 +328,23 @@ fn a_base_file_with_only_metadata_changes_keeps_its_content_root() {
     let b = Bench::new("cs-base-meta");
     let mut d = Drive::new(&b);
     d.chmod("file", 0o400);
-    // An mtime-only capture is not a change: serial 8 keeps its whole base row.
-    let quiet = d.model.clone();
+    // A time-only change is saved like a mode change (layerfs-project#387).
     d.utimens(".git/index", (5, 6));
     let recording = Recording::new(&b.overlay);
-    let built = build_over(&b, &recording, &quiet, "base metadata");
+    let built = build_over(&b, &recording, &d.model, "base metadata");
     let store = &b.fixture.store;
-    {
-        let (old, new) = (value(store, b.fixture.root, 2), value(store, built.root, 2));
-        assert_eq!(new.content_root, old.content_root);
-        assert_ne!(new.metadata_root, old.metadata_root);
-        assert_eq!(new.namespace_ref_count, old.namespace_ref_count);
+    for serial in [2, 8] {
+        let (old, new) = (
+            value(store, b.fixture.root, serial),
+            value(store, built.root, serial),
+        );
+        assert_eq!(new.content_root, old.content_root, "serial {serial}");
+        assert_ne!(new.metadata_root, old.metadata_root, "serial {serial}");
+        assert_eq!(
+            new.namespace_ref_count, old.namespace_ref_count,
+            "serial {serial}"
+        );
     }
-    assert_eq!(
-        value(store, built.root, 8),
-        value(store, b.fixture.root, 8),
-        "serial 8: the base row is kept exactly"
-    );
     let work = built.work;
     // Both files keep their base content with no read (#810 F5).
     assert_eq!(
@@ -353,7 +355,7 @@ fn a_base_file_with_only_metadata_changes_keeps_its_content_root() {
         ),
         (0, 0, 2)
     );
-    assert_eq!((work.metadata_patched, work.metadata_built), (1, 0));
+    assert_eq!((work.metadata_patched, work.metadata_built), (2, 0));
     // No name changed anywhere: no header, no name cursor, no name point.
     assert_eq!(work.headers_written, 0);
     let log = recording.log.borrow();
@@ -388,26 +390,23 @@ fn a_base_directory_and_symlink_keep_their_content_roots_under_new_metadata() {
     let b = Bench::new("cs-base-nonfile");
     let mut d = Drive::new(&b);
     d.chmod("output", 0o1700);
-    // A symlink has no mode to change and its time is not a change either.
-    let quiet = d.model.clone();
+    // A symlink has no mode to change; its time is saved (layerfs-project#387).
     d.utimens("symlink", (0, 0));
     let recording = Recording::new(&b.overlay);
-    let built = build_over(&b, &recording, &quiet, "base non-files");
+    let built = build_over(&b, &recording, &d.model, "base non-files");
     let store = &b.fixture.store;
-    {
-        let (old, new) = (value(store, b.fixture.root, 7), value(store, built.root, 7));
-        assert_eq!(new.content_root, old.content_root);
-        assert_ne!(new.metadata_root, old.metadata_root);
+    for serial in [7, 3] {
+        let (old, new) = (
+            value(store, b.fixture.root, serial),
+            value(store, built.root, serial),
+        );
+        assert_eq!(new.content_root, old.content_root, "serial {serial}");
+        assert_ne!(new.metadata_root, old.metadata_root, "serial {serial}");
     }
-    assert_eq!(
-        value(store, built.root, 3),
-        value(store, b.fixture.root, 3),
-        "serial 3: the base row is kept exactly"
-    );
     // A stored symlink's target is never read from the capture.
     assert_eq!(recording.log.borrow().count(Call::Symlink), 0);
     assert_eq!(built.work.symlinks, 0);
-    assert_eq!(built.work.metadata_patched, 1);
+    assert_eq!(built.work.metadata_patched, 2);
     built.release(&b);
 }
 

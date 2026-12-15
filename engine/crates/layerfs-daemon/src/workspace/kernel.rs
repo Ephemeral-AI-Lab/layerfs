@@ -107,6 +107,17 @@ impl MountPoint {
         })
     }
 }
+/// 9p's `statfs` type: WSL2 serves the Windows drives under `/mnt` with it.
+#[cfg(target_os = "linux")]
+const V9FS_MAGIC: u64 = 0x0102_1997;
+
+/// Whether `path` is on a 9p filesystem, where fusermount3 mounts nothing.
+/// A `statfs` that fails decides nothing here: the checks after it report.
+#[cfg(target_os = "linux")]
+fn on_9p(path: &Path) -> bool {
+    nix::sys::statfs::statfs(path).is_ok_and(|stat| stat.filesystem_type().0 as u64 == V9FS_MAGIC)
+}
+
 /// The explicit mount points this daemon's Workspaces hold, from the check
 /// that admitted each to its detach: two attaches never share one.
 #[derive(Clone, Debug, Default)]
@@ -129,7 +140,8 @@ impl Targets {
     /// An explicit mount point is refused `Invalid` at `attach:target`
     /// before any kernel effect unless it is an existing directory (not a
     /// symbolic link) with no entry, on its parent's filesystem (not already
-    /// a mount point), and no Workspace of this daemon holds it. The hold
+    /// a mount point), not on 9p (a WSL2 Windows drive, on Linux), and no
+    /// Workspace of this daemon holds it. The hold
     /// names the canonical path, the one the kernel's mount table names.
     /// Every filesystem check runs outside this set's lock, which is held
     /// only to read or change the set: a target under a hung mount stalls
@@ -162,6 +174,14 @@ impl Targets {
         };
         let path = std::fs::canonicalize(target)
             .map_err(|error| refused(format!("mount target {shown}: {error}")))?;
+        #[cfg(target_os = "linux")]
+        if on_9p(&path) {
+            return Err(refused(format!(
+                "mount target {shown} is on a 9p filesystem (WSL2 serves the Windows drives \
+                 under /mnt with it), where fusermount3 does not mount; choose an empty folder \
+                 on the Linux filesystem, such as one under your home"
+            )));
+        }
         // Held already: refused before the target's contents are read.
         taken(&path)?;
         let parent = path.parent().map(std::fs::metadata);

@@ -1,7 +1,8 @@
 //! The `file` family on the call surface 2.0 (package F-file): reads at a
 //! Branch's head or at `--at` (an id or a prefix), a file that is not text
 //! answered as `binary` and its `size`, octal modes, the head guard
-//! `--expected`, `edit --replace-all`, `rm --recursive`, `apply` with the
+//! `--expected`, the path guards `--create` and `--unchanged-since`,
+//! `edit --replace-all`, `rm --recursive`, `apply` with the
 //! single calls' field names, and cursor pages that carry their filters
 //! and the Commit their first page read. Store calls: Linux only.
 #[path = "../support/root.rs"]
@@ -189,18 +190,31 @@ fn reads_answer_text_binary_windows_and_octal_modes_at_a_head_or_a_prefix() {
             )),
         "{stat:?}"
     );
-    // a window of more than 2000 lines is refused
-    let wide = refused(
+    // a window of more than 2000 lines is taken: the reply budget bounds
+    // the answer, not a line count; a window of none is refused
+    let wide = ok(
         &home,
         "file.read",
         &[
             p(),
             dev(),
             ("path", t("/a.txt")),
-            ("limit", SdkValue::Int(2001)),
+            ("limit", SdkValue::Int(50_000)),
         ],
     );
-    assert_eq!(wide.code, "InvalidInput");
+    assert_eq!(wide.get_text("text"), Some("ONE\ntwo\nthree\n"), "{wide:?}");
+    let none = refused(
+        &home,
+        "file.read",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("limit", SdkValue::Int(0)),
+        ],
+    );
+    assert_eq!(none.code, "InvalidInput");
+    assert!(none.message.contains("`limit` is 1 or more"), "{none:?}");
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -357,6 +371,96 @@ fn writes_guard_the_head_and_edit_rm_mkdir_and_apply_take_their_new_options() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// `create` and `unchanged_since` guard single paths: `Conflict` with the
+/// head as `commit` and the paths as `conflicts`, flat for the next call,
+/// and `reason` in the detail; a Commit of another path refuses neither.
+/// A refused change of `apply` is named in its message by its index.
+#[test]
+fn path_guards_refuse_only_the_paths_a_write_changes() {
+    let (home, folder) = project();
+    let code = |refusal: &SdkRefusal| layerfs_home::reply::outcome::public_code(&refusal.code);
+    let made = write(&home, "/a.txt", t("a\n"));
+    let read = head(&made);
+    let create = ("create", SdkValue::Bool(true));
+    let taken = refused(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("content", t("b")),
+            create.clone(),
+        ],
+    );
+    assert_eq!(code(&taken), "Conflict");
+    assert_eq!(taken.detail.get_text("reason"), Some("exists"));
+    assert_eq!(next(&taken, "commit"), t(&read));
+    assert_eq!(next(&taken, "conflicts"), SdkValue::List(vec![t("/a.txt")]));
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/n.txt")),
+            ("content", t("n")),
+            create,
+        ],
+    );
+    // another path changed since `read`: a write of /a.txt still lands
+    let since = ("unchanged_since", t(&read[..10]));
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("content", t("mine\n")),
+            since.clone(),
+        ],
+    );
+    // /a.txt changed since `read` (the write above): an edit is refused
+    let changed = refused(
+        &home,
+        "file.edit",
+        &[
+            p(),
+            dev(),
+            ("path", t("/a.txt")),
+            ("old_string", t("mine")),
+            ("new_string", t("x")),
+            since.clone(),
+        ],
+    );
+    assert_eq!(code(&changed), "Conflict");
+    assert_eq!(changed.detail.get_text("reason"), Some("changed"));
+    assert_eq!(
+        next(&changed, "conflicts"),
+        SdkValue::List(vec![t("/a.txt")])
+    );
+    assert!(changed.message.contains("since"), "{changed:?}");
+    // apply names the change it stopped at
+    let changes = SdkValue::List(vec![
+        map(&[("op", t("write")), ("path", t("/w")), ("content", t("w"))]),
+        map(&[
+            ("op", t("edit")),
+            ("path", t("/n.txt")),
+            ("old_string", t("missing")),
+            ("new_string", t("x")),
+        ]),
+    ]);
+    let stopped = refused(&home, "file.apply", &[p(), dev(), ("changes", changes)]);
+    assert_eq!(
+        stopped.message,
+        "changes[1] (edit /n.txt): the old text is not in /n.txt"
+    );
+    assert_eq!(stopped.detail.get_int("index"), Some(1));
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
     let (home, folder) = project();
@@ -428,7 +532,74 @@ fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
             ("exclude", t("node_modules")),
         ],
     );
-    assert_eq!(items(&ts), vec![t("/src/0.ts"), t("/src/a.ts")]);
+    let entry = |path: &str| SdkValue::map([("path", t(path)), ("type", t("file"))]);
+    assert_eq!(items(&ts), vec![entry("/src/0.ts"), entry("/src/a.ts")]);
+    // several globs: a path matches when any does; the long row adds inode
+    let globs = ok(
+        &home,
+        "file.glob",
+        &[
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            (
+                "patterns",
+                SdkValue::List(vec![t("README.md"), t("src/0.*")]),
+            ),
+            detail(),
+        ],
+    );
+    let found: Vec<_> = (items(&globs).iter())
+        .map(|row| {
+            (
+                row.get_text("path").unwrap().to_owned(),
+                row.get_int("inode").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("/README.md".to_owned(), true),
+            ("/src/0.ts".to_owned(), true),
+            ("/src/a.ts".to_owned(), true)
+        ]
+    );
+    // a page's cursor carries the extra globs
+    let globbed = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            ("limit", SdkValue::Int(1)),
+        ];
+        args.extend(extra.iter().cloned());
+        ok(&home, "file.glob", &args)
+    };
+    let patterns = ("patterns", SdkValue::List(vec![t("README.md")]));
+    let first = globbed(std::slice::from_ref(&patterns));
+    assert_eq!(items(&first), vec![entry("/README.md")]);
+    let cursor = first.get_text("next_cursor").unwrap().to_owned();
+    let rest = globbed(&[("cursor", t(&cursor))]);
+    assert_eq!(items(&rest), vec![entry("/src/a.ts")]);
+    let other = refused(
+        &home,
+        "file.glob",
+        &[
+            p(),
+            dev(),
+            ("pattern", t("/src/a.ts")),
+            ("patterns", SdkValue::List(vec![t("*.md")])),
+            ("cursor", t(&cursor)),
+        ],
+    );
+    assert_eq!(other.code, "InvalidInput", "{other:?}");
+    let bad = refused(
+        &home,
+        "file.glob",
+        &[p(), dev(), ("pattern", t("*")), ("patterns", t("*.md"))],
+    );
+    assert_eq!(bad.code, "InvalidInput", "{bad:?}");
     // grep: literal, --ignore-case, --include, --exclude
     let grep = |extra: &[(&str, SdkValue)]| {
         let mut args = vec![p(), dev(), ("pattern", t("login"))];
@@ -705,8 +876,10 @@ fn a_patch_keeps_blank_lines_and_covers_added_files() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
-/// `file.read`'s short form (conformance R2 F3, F4, F6): `size` only for a
-/// file that is not text; `next_line` only while a line is left, so a cut
+/// `file.read`'s short form (conformance R2 F4, F6): `size`, the whole
+/// file's bytes, always, so a window that is not the whole text shows it
+/// (F3 showed it only for a file that is not text); `next_line` only while
+/// a line is left, so a cut
 /// last line has none; `file.edit`'s `replaced` always in the long form,
 /// in the short form only past 1.
 #[test]
@@ -719,7 +892,7 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     };
     write(&home, "/a.txt", t("one\ntwo\n"));
     let text = read("/a.txt", &[]);
-    assert_eq!(text.get("size"), None, "{text:?}");
+    assert_eq!(text.get_int("size"), Some(8), "{text:?}");
     assert_eq!(read("/a.txt", &[detail()]).get_int("size"), Some(8));
     write(&home, "/bin", SdkValue::Bytes(vec![0, 255, 1]));
     let binary = read("/bin", &[]);
@@ -765,6 +938,77 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     write(&home, "/g.txt", t("oo\n"));
     let both = edit("/g.txt", &[("replace_all", SdkValue::Bool(true))]);
     assert_eq!(both.get_int("replaced"), Some(2), "{both:?}");
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// `file.cp` with `from` copies a path as another Branch or Commit holds
+/// it, `overwrite` replacing what the destination holds; a change list's
+/// `cp` takes the same fields. An unknown reference or a path it does not
+/// hold is `NotFound`.
+#[test]
+fn cp_from_copies_a_path_as_another_branch_or_commit_holds_it() {
+    let (home, folder) = project();
+    let code = |refusal: &SdkRefusal| layerfs_home::reply::outcome::public_code(&refusal.code);
+    let read = |path: &str| {
+        let read = ok(&home, "file.read", &[p(), dev(), ("path", t(path))]);
+        read.get_text("text").unwrap_or_default().to_owned()
+    };
+    let mine = write(&home, "/README.md", t("mine\n"));
+    let cp = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![
+            p(),
+            dev(),
+            ("path", t("/README.md")),
+            ("to", t("/README.md")),
+        ];
+        args.extend(extra.iter().cloned());
+        call(&home, "file.cp", &args)
+    };
+    let held = cp(&[("from", t("main"))]).unwrap_err();
+    assert_eq!(code(&held), "Exists", "{held:?}");
+    let over = ("overwrite", SdkValue::Bool(true));
+    let since = ("unchanged_since", t(&head(&mine)));
+    let taken = cp(&[("from", t("main")), over.clone(), since]).unwrap();
+    assert_ne!(head(&taken), head(&mine));
+    assert_eq!(read("/README.md"), "hello\n");
+    // a Commit by a prefix: the one written above
+    let at = head(&mine);
+    cp(&[("from", t(&at[..12])), over.clone()]).unwrap();
+    assert_eq!(read("/README.md"), "mine\n");
+    let unknown = cp(&[("from", t("nosuch")), over.clone()]).unwrap_err();
+    assert_eq!(code(&unknown), "NotFound", "{unknown:?}");
+    assert_eq!(unknown.message, "Branch nosuch does not exist");
+    // a change list's cp: `path`, `to`, `from`, `overwrite`
+    let change = |fields: &[(&str, SdkValue)]| {
+        let mut all = vec![("op", t("cp"))];
+        all.extend(fields.iter().cloned());
+        let changes = SdkValue::List(vec![map(&all)]);
+        call(&home, "file.apply", &[p(), dev(), ("changes", changes)])
+    };
+    let listed = [
+        ("path", t("/README.md")),
+        ("to", t("/README.md")),
+        ("from", t("main")),
+        over,
+    ];
+    change(&listed).unwrap();
+    assert_eq!(read("/README.md"), "hello\n");
+    let gone = change(&[("path", t("/gone")), ("to", t("/x")), ("from", t("main"))]);
+    let gone = gone.unwrap_err();
+    assert_eq!(code(&gone), "NotFound", "{gone:?}");
+    assert!(
+        gone.message
+            .starts_with("changes[0] (cp /gone): /gone does not exist at main@"),
+        "{gone:?}"
+    );
+    // the path copied is `path`: `from` alone is no longer it
+    let old = change(&[("from", t("/README.md")), ("to", t("/y"))]).unwrap_err();
+    assert_eq!(code(&old), "InvalidInput", "{old:?}");
+    assert!(
+        old.message.contains("names the path copied as `path`"),
+        "{old:?}"
+    );
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
 }
@@ -977,4 +1221,68 @@ fn glob_and_grep_keyset_pagination_matches_full_scan() {
 
     std::fs::remove_dir_all(home).unwrap();
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// An empty head or path guard (`--expected ""`, `--unchanged-since ""`)
+/// and an empty `at` or `from` are refused `InvalidInput` as any text that
+/// is no Commit id is, on the direct route, and nothing is committed.
+#[test]
+fn an_empty_commit_id_is_refused_and_commits_nothing() {
+    let (home, _folder) = project();
+    write(&home, "/a.txt", t("a\n"));
+    let listed = |home: &Path| items(&ok(home, "commit.list", &[p(), dev()])).len();
+    let before = listed(&home);
+    let change = SdkValue::List(vec![SdkValue::map([
+        ("op", t("write")),
+        ("path", t("/z")),
+        ("content", t("z")),
+    ])]);
+    let writes: Vec<(&str, Vec<(&str, SdkValue)>)> = vec![
+        (
+            "file.write",
+            vec![("path", t("/a.txt")), ("content", t("b\n"))],
+        ),
+        (
+            "file.edit",
+            vec![
+                ("path", t("/a.txt")),
+                ("old_string", t("a")),
+                ("new_string", t("b")),
+            ],
+        ),
+        ("file.rm", vec![("path", t("/a.txt"))]),
+        ("file.mv", vec![("from", t("/a.txt")), ("to", t("/b.txt"))]),
+        ("file.cp", vec![("path", t("/a.txt")), ("to", t("/b.txt"))]),
+        ("file.apply", vec![("changes", change)]),
+    ];
+    let mut tried = Vec::new();
+    for (name, args) in &writes {
+        for guard in ["expected", "unchanged_since"] {
+            tried.push((*name, args.clone(), guard));
+        }
+    }
+    tried.push(("file.mkdir", vec![("path", t("/d"))], "expected"));
+    tried.push((
+        "file.cp",
+        vec![("path", t("/a.txt")), ("to", t("/b.txt"))],
+        "from",
+    ));
+    for read in ["file.read", "file.stat", "file.history", "file.blame"] {
+        tried.push((read, vec![("path", t("/a.txt"))], "at"));
+    }
+    for (name, args, guard) in tried {
+        let mut all = vec![p(), dev()];
+        all.extend(args);
+        all.push((guard, t("")));
+        let refusal = refused(&home, name, &all);
+        assert_eq!(refusal.code, "InvalidInput", "{name} {guard}: {refusal:?}");
+        assert_eq!(
+            refusal.message,
+            "`` is not a Commit id: give its 66 characters, or a prefix of 8 or more",
+            "{name} {guard}"
+        );
+    }
+    assert_eq!(listed(&home), before);
+    let read = ok(&home, "file.read", &[p(), dev(), ("path", t("/a.txt"))]);
+    assert_eq!(read.get_text("text"), Some("a\n"));
 }

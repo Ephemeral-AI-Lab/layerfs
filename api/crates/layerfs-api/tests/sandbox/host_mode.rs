@@ -1,9 +1,9 @@
 //! Host mode (H-2, H-5): `workspace mount --host [--path P]` mounts in the
 //! built-in host environment with no `sandbox create`. Its refusals come
-//! before any effect; the live half (LAYERFS_DAEMON, an ordinary user)
+//! before any effect; the live half (LAYERFS_BUILD, an ordinary user)
 //! mounts at the default path and at `--path`, runs a command, commits,
 //! unmounts, sees the host daemon end itself once idle and its Store then
-//! free, and mounts again on a new daemon. Without LAYERFS_DAEMON the live
+//! free, and mounts again on a new daemon. Without LAYERFS_BUILD the live
 //! half says NOT_RUN.
 use layerfs_api::home::{self, paths, read_record};
 use layerfs_protocol::sdk::SdkValue;
@@ -12,8 +12,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn tempdir(tag: &str) -> PathBuf {
-    // short: a macOS host daemon's NFS mount and sockets live under it
-    let dir = PathBuf::from(format!("/tmp/lfs-hm-{tag}-{}", std::process::id()));
+    // macOS: `/tmp`, short, because a host daemon's NFS mount and sockets live
+    // under it. Linux: the test temporary directory, because `/tmp` is often
+    // tmpfs there and the Store refuses a filesystem that does not carry SQLite
+    // locks between kernels (it needs ext4, xfs or btrfs).
+    let base = match cfg!(target_os = "macos") {
+        true => PathBuf::from("/tmp"),
+        false => std::env::temp_dir(),
+    };
+    let dir = base.join(format!("lfs-hm-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -153,6 +160,11 @@ fn host_mount_refusals_come_before_any_effect() {
     );
     let stray = mount(&[("sandbox", t("s1")), ("path", t("/tmp"))]);
     assert_eq!(refused(&home, "workspace.mount", &stray).0, "InvalidInput");
+    // `--allow-other` is a host mount option (#1207)
+    let shared = mount(&[("sandbox", t("s1")), ("allow_other", SdkValue::Bool(true))]);
+    let (code, message) = refused(&home, "workspace.mount", &shared);
+    assert_eq!(code, "InvalidInput", "{message}");
+    assert!(message.contains("--host"), "{message}");
     // `--path` must be an existing empty directory the caller owns
     let full = home.join("full");
     std::fs::create_dir(&full).unwrap();
@@ -171,6 +183,12 @@ fn host_mount_refusals_come_before_any_effect() {
         let args = mount(&[
             ("host", SdkValue::Bool(true)),
             ("writeback", SdkValue::Bool(true)),
+        ]);
+        let (code, message) = refused(&home, "workspace.mount", &args);
+        assert_eq!(code, "Unsupported", "{message}");
+        let args = mount(&[
+            ("host", SdkValue::Bool(true)),
+            ("allow_other", SdkValue::Bool(true)),
         ]);
         let (code, message) = refused(&home, "workspace.mount", &args);
         assert_eq!(code, "Unsupported", "{message}");
@@ -203,22 +221,14 @@ fn alive(pid: u32) -> bool {
 
 #[test]
 fn host_mode_mounts_runs_commits_and_ends_idle() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live host mount");
         return;
     };
     // the host daemon ends after 1.5 s idle here (hidden test knob)
     std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "1500");
     let home = home_with_project("live");
     let _leftovers = Leftovers(home.clone());
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
-        ],
-    );
     // the default path: <home>/sandbox/host/workspaces/<name>
     let mounted = ok(
         &home,
@@ -411,20 +421,12 @@ fn mounted(point: &Path) -> bool {
 /// kernel's writeback cache (`--writeback`), which macOS refuses first.
 #[test]
 fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live host mount");
         return;
     };
     let home = home_with_project("killed");
     let _leftovers = Leftovers(home.clone());
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
-        ],
-    );
     let writeback = cfg!(target_os = "linux");
     let mounted_at = ok(
         &home,
@@ -502,20 +504,12 @@ fn a_killed_host_daemon_s_mounts_are_cleared_and_writeback_runs_on_linux() {
 /// Store no longer, so `store remove` is not refused `InUse` forever.
 #[test]
 fn an_unrecorded_host_daemon_is_reclaimed_and_holds_its_store_no_longer() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live host mount");
         return;
     };
     let home = home_with_project("orphan");
     let _leftovers = Leftovers(home.clone());
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
-        ],
-    );
     let folder = paths::sandbox_dir(&home, "host");
     let records = folder.join("daemon/shop");
     // the records go, and so does what this process keeps of the daemon:
@@ -597,20 +591,12 @@ fn an_unrecorded_host_daemon_is_reclaimed_and_holds_its_store_no_longer() {
 /// mounts in it, rather than being refused `Busy` while it is made.
 #[test]
 fn two_first_host_mounts_at_once_both_mount() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live host mount");
         return;
     };
     let home = home_with_project("first");
     let _leftovers = Leftovers(home.clone());
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
-        ],
-    );
     assert!(!paths::sandbox_dir(&home, "host").exists());
     let start = std::sync::Arc::new(std::sync::Barrier::new(2));
     let mounts: Vec<_> = ["a", "b"]
@@ -682,20 +668,12 @@ fn pages(home: &Path, limit: i64, path: Option<&str>) -> Vec<Vec<(String, String
 
 #[test]
 fn workspace_changes_pages_every_change_once() {
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live host mount");
+    let Some(_daemon) = crate::live_daemon() else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live host mount");
         return;
     };
     let home = home_with_project("pages");
     let _leftovers = Leftovers(home.clone());
-    ok(
-        &home,
-        "machine.update",
-        &[
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("daemon", t(&daemon)),
-        ],
-    );
     ok(
         &home,
         "workspace.mount",

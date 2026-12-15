@@ -87,10 +87,7 @@ fn a_removed_path_is_hidden_in_reads_stat_list_and_glob_until_recreated() {
     let matched: Vec<&str> = match globbed.get("items") {
         Some(SdkValue::List(items)) => items
             .iter()
-            .filter_map(|item| match item {
-                SdkValue::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
+            .filter_map(|item| item.get_text("path"))
             .collect(),
         other => panic!("no glob items: {other:?}"),
     };

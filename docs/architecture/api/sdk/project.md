@@ -206,8 +206,8 @@ $ layerfs project get shop/api
 Entry counts and size of the tree at a Branch's head or a Commit.
 
 ```text
-CLI     layerfs project stats <project> [--branch B] [--at C]
-Node    await layerfs.project.stats(project, { branch, at })
+CLI     layerfs project stats <project> [--branch B] [--at C] [--path P]
+Node    await layerfs.project.stats(project, { branch, at, path })
 ```
 
 | Argument | Kind | Rule |
@@ -215,6 +215,7 @@ Node    await layerfs.project.stats(project, { branch, at })
 | `project` | project | `<store>/<project>` |
 | `branch` option | name | the Branch counted; default `main` |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
+| `path` option | text | count only what is below this folder, or this one file or symlink: an absolute path in the project |
 
 | Answer | Keys |
 | --- | --- |
@@ -234,6 +235,13 @@ work bound; past it the counts are partial and `partial: true`, never a
 silent cap. An object read error is a refusal, not a partial answer
 ([`tree/stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
 
+With `--path`, only what is below that folder is counted (the folder
+itself left out), or that one file or symlink. `size` is then the summed
+length of the visible files it reached, a hard link once per path: the
+bytes `project export --path` writes, so a client can show an export's
+progress against it. A missing path is refused `NotFound`, and a path
+`project hide-path` hides is refused like a read of it.
+
 ```console
 $ layerfs project stats shop/api
 {"file_count":2,"dir_count":1,"symlink_count":0,"size":19}
@@ -244,8 +252,8 @@ $ layerfs project stats shop/api
 Export a Branch's committed tree to a folder on this computer.
 
 ```text
-CLI     layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C] [--progress]
-Node    await layerfs.project.export(project, destination, { branch, at, build_against, on_progress })
+CLI     layerfs project export <project> <destination> [--branch B] [--at C] [--path P] [--build-against C] [--progress]
+Node    await layerfs.project.export(project, destination, { branch, at, path, build_against, on_progress })
 MCP     project_export { "project": "...", "destination": "...", "build_against": "..." }
 ```
 
@@ -255,6 +263,7 @@ MCP     project_export { "project": "...", "destination": "...", "build_against"
 | `destination` | text | an absolute path on this computer: absent, or an empty folder |
 | `branch` option | name | the Branch exported; default `main` |
 | `at` option | name | export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters |
+| `path` option | text | export only this folder, file or symlink: an absolute path in the project (`/` is the whole tree) |
 | `build_against` option | name | compare against the Commit or Layer that fed the existing build, by id or unambiguous prefix of 8 or more characters in this project |
 | `on_progress` option | function |  |
 
@@ -271,16 +280,43 @@ later writes and Workspace overlays are not in it. Short: `{ file_count,
 size }` (`size` the bytes written); the long form adds `dir_count`,
 `symlink_count`, `commit` (the exported node, its full id) and `root`.
 
+With `path`, only that entry of the pinned tree is exported, with the same
+fidelity: a folder becomes the destination folder (its contents, its own mode
+and time); a file or symlink becomes the destination itself, which must then
+be absent (an existing empty folder is refused `Exists`). A missing path, or
+one under a file, is refused `NotFound`, and a path hidden by
+`project.hide_path` is refused `NotFound` (raised `Removed`) like a read of
+it, before anything is written. The answer counts only the exported entries; `commit` and `root`
+still name the pinned snapshot.
+
+```console
+$ layerfs project export shop/api /tmp/app --path /src/app
+{"file_count":12,"size":48211}
+$ layerfs project export shop/api /tmp/README.md --path /README.md --at 5c77a1d0
+{"file_count":1,"size":905}
+```
+
 `destination` must be absent or an empty real folder, outside the home, with
 an existing parent. Everything is written into a private `0700` staging
 folder beside it, tracked under `store/<store>/export-staging/<id>.json` with
-an exclusive `flock`, owner identity and `(dev, ino)`, then renamed onto it once
+an exclusive `flock`, owner identity and `(dev, ino)` (created and locked under
+the `export-staging` folder's own lock, which a sweep takes first; that folder
+is never removed, so concurrent exports never lose it), then renamed onto it once
 complete; any cooperative failure removes this call's staging folder, and a
 killed export's verified staging folder is swept on the next `project.export`
 or Store maintenance call without touching concurrent or unrelated folders
 ([`project/export/`](../../../../control/crates/layerfs-store/src/data/project/export/mod.rs)).
 Progress events are `{phase, done, total}`: `prepare`, `export` and
-`finalize`, `done` the bytes written so far and `total` null; `finalize`
+`finalize`, `done` the bytes written so far and `total` the pinned node's
+recorded logical bytes (one record read, no prescan; a worker sends it in
+its `prepare` event, and from a worker that sends none, an older build,
+`total` is null until `finalize`). With `path`, `total` is the file's
+length for a file, 0 for a symlink, and null until `finalize` for a folder
+(no record counts a folder; `project.stats` counts it). `total` is an estimate until `finalize`: a hard
+link's bytes are written once per path, so the export can exceed it and
+`total` follows `done` up (never below it); hidden paths are skipped, so
+the export can end below it; `finalize` sends `done == total`, the bytes
+written. `finalize`
 comes only once the folder is in place, and `export` events come at most
 every 200 ms ([`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs)).
 
@@ -308,9 +344,9 @@ Both snapshots and their metadata stay immutable
 | Refusal | When |
 | --- | --- |
 | `InvalidInput` | a bad path or Branch; a destination that is not empty (raised `NotEmpty`) or whose parent is not a folder (raised `NotDirectory`); an ambiguous prefix (`matches`) |
-| `NotFound` | the Branch, the `--at` Commit, the comparison snapshot or the destination's parent is missing |
-| `Unsupported` | the worker did not confirm it applied build timestamps |
-| `Exists` | the destination is a file or symlink (not followed) |
+| `NotFound` | the Branch, the `--at` Commit, the comparison snapshot, the `path` or the destination's parent is missing |
+| `Unsupported` | the worker did not confirm it applied build timestamps or the `path` |
+| `Exists` | the destination is a file or symlink (not followed); with a `path` that names a file or symlink, the destination exists at all |
 | `Conflict` | host names collide (a case-insensitive filesystem); nothing is overwritten |
 | `Unavailable` | a required worker is stopped or not reached; nothing starts it |
 | `Stopped` | stopped by the caller before `finalize` (`detail { phase, committed: false, where: null }`) |
@@ -320,10 +356,10 @@ Export only reads history: a lost reply changes nothing in the Store.
 
 ```console
 $ layerfs project export shop/api /tmp/demo/export --branch agent --progress
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":14,"total":null}
-{"phase":"finalize","done":14,"total":null}
+{"phase":"prepare","done":null,"total":14}
+{"phase":"export","done":0,"total":14}
+{"phase":"export","done":14,"total":14}
+{"phase":"finalize","done":14,"total":14}
 {"file_count":2,"size":14}
 ```
 
@@ -365,7 +401,7 @@ doctor point at).
 | Refusal | When | Source |
 | --- | --- | --- |
 | `NotFound` | the Store or project is missing (or already retired) | [`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs) |
-| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project | same |
+| `Busy` | a Sandbox of the project is recorded (`detail.related` lists each), or another call's `op` holds the project. The host environment holds it only through a daemon of the project's Store that is not gone (a busy one holds): a gone one holds nothing, its Workspaces closed (one-root §3.4a, [sandboxes](../../control/sandboxes/README.md)) | same |
 | `InUse` | a Workspace of the project is mounted (raised `MountsActive`) | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Unknown` | worker route: the answer was lost; the intent stays | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 

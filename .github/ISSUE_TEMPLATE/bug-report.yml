@@ -1,26 +1,62 @@
 name: Bug report
-description: Report a problem with the LayerFS product.
+description: Report something LayerFS does wrong, with evidence made inside LayerFS.
 labels:
   - bug
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/references/issue.md#a-bug).
+        Open the issue first, reproduce the bug under the tag `gh:layerfs:<this issue's number>`, then edit
+        the issue to paste the block `evidence.py make --kind issue` wrote. If LayerFS will not install or start,
+        use the **LayerFS cannot run** form instead. The triage check labels the issue `needs-evidence` until
+        `evidence.py check --issue <n>` passes.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Contribution rules
+      options:
+        - label: I read contribute-to-layerfs and will add the evidence block made under this issue's tag.
+          required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What goes wrong, in one or two sentences.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: The evidence.md block, whole and unchanged. Leave it empty now and add it once the issue has its number.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The layerfs calls, run under the tag gh:layerfs:<n>.
+      render: bash
+    validations:
+      required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
-      description: Describe what you expected LayerFS to do.
+      label: Expected and actual
+      description: "Expected: what LayerFS should do. Actual: what it did."
     validations:
       required: true
   - type: textarea
-    id: actual
+    id: ai
     attributes:
-      label: Actual behavior and reproduction
-      description: Give the smallest set of steps that reproduces the problem and the output you saw.
+      label: AI use
+      description: Harness, model and what it did; or None.
     validations:
       required: true
-  - type: textarea
-    id: environment
+  - type: input
+    id: labels
     attributes:
-      label: Environment
-      description: Include the LayerFS version, platform, interface, and Store type if relevant.
+      label: Proposed labels
+      description: One priority (P0–P3), the type `bug`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
+      placeholder: P2, bug, engine/workspace
     validations:
       required: true

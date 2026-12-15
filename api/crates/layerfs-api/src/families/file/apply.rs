@@ -1,5 +1,5 @@
 //! `file.apply`: apply a list of changes; one Commit, all or none.
-use super::write::EXPECTED;
+use super::write::{EXPECTED, UNCHANGED_SINCE};
 use super::{guard, text};
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Json, Name, Project};
@@ -42,7 +42,7 @@ pub(crate) const CALL: Call = call(
     "file",
     "apply",
     &[a("project", Project), a("branch", Name), a("changes", Json)],
-    &[EXPECTED, MESSAGE],
+    &[EXPECTED, UNCHANGED_SINCE, MESSAGE],
     "apply a unified diff or a list of changes; one Commit, all or none",
     run,
 )

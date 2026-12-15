@@ -17,6 +17,7 @@ pub fn merge(service: &StoreService, args: &SdkValue) -> Answer {
         into: args.get_text("name"),
         expected: args.get_text("expected"),
         message: args.get_text("message"),
+        caller: args.get_text("caller"),
         units: &units,
     };
     branch::merge(&service.store, &stack, &request)

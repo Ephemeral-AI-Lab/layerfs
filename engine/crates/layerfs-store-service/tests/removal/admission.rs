@@ -281,11 +281,13 @@ fn a_mount_refuses_every_removal_through_the_service() {
 }
 
 /// F43R2-2 (§5.1): a mount checks every scope it names for a live operation,
-/// so a live Init or merge row at the Branch's project refuses it `Busy` with
-/// the operation's entity, phase and op. Two mounts of one Branch still share
-/// the scope, so neither refuses the other.
+/// so a live Init row at the Branch's project refuses it `Busy` with the
+/// operation's entity, phase and op. A live merge or publish does not: both
+/// only hold GC away and a merge already admits beside a live mount, so a
+/// write to one Branch never waits on another's publish. Two mounts of one
+/// Branch still share the scope, so neither refuses the other.
 #[test]
-fn a_mount_sees_a_live_init_or_merge_but_shares_with_another_mount() {
+fn a_mount_sees_a_live_init_but_shares_with_a_merge_and_another_mount() {
     let fixture = Fixture::new("admission-init-mount", |source| {
         fs::write(source.join("a.txt"), b"a\n").unwrap();
         1
@@ -309,36 +311,57 @@ fn a_mount_sees_a_live_init_or_merge_but_shares_with_another_mount() {
         )
     };
 
-    // A live Init or merge is an operation at project scope; a mount of the
+    // A live Init is an operation at project scope; a mount of the
     // project's Branch must see it and be refused with its phase and op.
-    for (index, (kind, phase)) in [(GcIntentKind::Init, "init"), (GcIntentKind::Merge, "merge")]
+    let op = [0x40; 16];
+    let operation = GcIntent::shared(
+        op,
+        GcIntentKind::Init,
+        GcScopeKind::Project,
+        stack.id.as_slice(),
+    )
+    .named(Some("installed"), None)
+    .with_phase(Some("init"));
+    history.gc_register(&operation).expect("admit the Init");
+    let refused = history
+        .gc_register(&mount(0x70))
+        .expect_err("the live Init holds the project");
+    let refused = lookup::history(refused);
+    assert_eq!(refused.code, "Busy", "{refused:?}");
+    let entity = refused.detail.get("entity").expect("entity detail");
+    assert_eq!(entity.get_text("kind"), Some("project"), "{entity:?}");
+    assert_eq!(entity.get_text("name"), Some("installed"), "{entity:?}");
+    assert_eq!(refused.detail.get_text("phase"), Some("init"));
+    assert_eq!(
+        refused.detail.get_text("op"),
+        Some(lookup::hex(&op).as_str())
+    );
+    history.gc_release(&op).expect("release the Init");
+
+    // A live merge into this Branch, and a publish of another, at the same
+    // project scope: the mount is admitted beside both.
+    for (index, (branch, phase)) in [("work", "merge"), ("other", "publish")]
         .into_iter()
         .enumerate()
     {
-        let op = [0x40 + index as u8; 16];
-        let operation = GcIntent::shared(op, kind, GcScopeKind::Project, stack.id.as_slice())
-            .named(Some("installed"), None)
-            .with_phase(Some(phase));
+        let op = [0x50 + index as u8; 16];
+        let operation = GcIntent::shared(
+            op,
+            GcIntentKind::Merge,
+            GcScopeKind::Project,
+            stack.id.as_slice(),
+        )
+        .named(Some("installed"), Some(branch))
+        .with_phase(Some(phase));
+        history.gc_register(&operation).expect("admit the merge");
+        let mounted = mount(0x71 + index as u8);
         history
-            .gc_register(&operation)
-            .expect("admit the Init/merge");
-
-        let refused = history
-            .gc_register(&mount(0x70 + index as u8))
-            .expect_err("the live operation holds the project");
-        let refused = lookup::history(refused);
-        assert_eq!(refused.code, "Busy", "{refused:?}");
-        let entity = refused.detail.get("entity").expect("entity detail");
-        assert_eq!(entity.get_text("kind"), Some("project"), "{entity:?}");
-        assert_eq!(entity.get_text("name"), Some("installed"), "{entity:?}");
-        assert_eq!(refused.detail.get_text("phase"), Some(phase));
-        assert_eq!(
-            refused.detail.get_text("op"),
-            Some(lookup::hex(&op).as_str())
-        );
-
-        history.gc_release(&op).expect("release the Init/merge");
-        history.gc_release(&mount(0x70 + index as u8).op_id).ok();
+            .gc_register(&mounted)
+            .expect("a live merge does not hold the mount");
+        history
+            .gc_release(&mounted.op_id)
+            .expect("release the mount");
+        history.gc_release(&op).expect("release the merge");
     }
 
     // Mounts are shared: two live mounts of the Branch do not refuse each

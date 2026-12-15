@@ -137,6 +137,15 @@ fn bounds(prefix: &str) -> Option<([u8; 33], [u8; 33])> {
     Some((low, high))
 }
 
+/// The refusal of `text` as a Commit id: `InvalidInput`, naming the
+/// lengths an id or a prefix of one has. The call surface refuses an empty
+/// Commit-id argument with it before any route is chosen.
+pub fn not_an_id(text: &str) -> SdkRefusal {
+    invalid(format!(
+        "`{text}` is not a Commit id: give its {FULL} characters, or a prefix of {PREFIX} or more"
+    ))
+}
+
 /// The Commit of `stack` that `text` names: its full identity, or a prefix
 /// of 8 or more of its characters, resolved by the catalog in one read. On
 /// main a publication is a Layer, read the same way. Refused `InvalidInput`
@@ -146,9 +155,7 @@ fn bounds(prefix: &str) -> Option<([u8; 33], [u8; 33])> {
 pub fn commit(store: &Arc<Store>, stack: &LayerStackRecord, text: &str) -> Result<Saved> {
     let hex_text = text.bytes().all(|c| digit(c).is_some());
     if !hex_text || !(PREFIX..=FULL).contains(&text.len()) {
-        return Err(invalid(format!(
-            "`{text}` is not a Commit id: give its {FULL} characters, or a prefix of {PREFIX} or more"
-        )));
+        return Err(not_an_id(text));
     }
     if text.len() == FULL {
         return match args::node(text) {

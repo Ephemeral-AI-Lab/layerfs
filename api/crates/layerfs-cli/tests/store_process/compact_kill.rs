@@ -534,10 +534,12 @@ fn sigint_and_sigterm_during_build_before_commit_stop_cleanly() {
         let (tx, rx) = mpsc::channel();
         let stderr = child.stderr.take().unwrap();
         std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr).lines() {
-                let Ok(line) = line else { return };
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
                 if tx.send(line).is_err() {
-                    return;
+                    break;
                 }
             }
         });

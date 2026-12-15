@@ -30,7 +30,7 @@ retires the optimization scope; it does not relabel these results as passes.
 - [Artifact preparation and remaining publication steps](artifacts.md)
 - [GitHub release announcement draft](github-release.md)
 - [Versioned manual](../../versioned/0.1.4/README.md)
-- [Changelog](../../releases/v0.1.4/CHANGELOG.md)
+- [Changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.4/CHANGELOG.md)
 - [Current benchmark/root-cause report](../../roadmap/0.1/0.1.4/issue98/README.md)
 - [Historical issue #95 report](../../roadmap/0.1/0.1.4/issue95/README.md)
 

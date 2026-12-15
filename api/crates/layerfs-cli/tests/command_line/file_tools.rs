@@ -1,6 +1,7 @@
 //! One Agent-style Branch session through the real CLI.
 use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Output;
 
@@ -381,6 +382,456 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
         Some("new trailing line without LF")
     );
 
+    // Two edits far apart are two small hunks, not one block from the
+    // first change to the last, and the patch applies back.
+    let long = (1..=60).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "line {n}");
+        out
+    });
+    ok(file(&home, "write", &["/docs/long"], long.as_bytes()));
+    let before = ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]));
+    let before = json::parse(&before).unwrap();
+    let before = before.get_text("commit").unwrap();
+    ok(file(
+        &home,
+        "edit",
+        &[
+            "/docs/long",
+            "--old-string",
+            "line 2\n",
+            "--new-string",
+            "line two\n",
+            "--old-string",
+            "line 50\n",
+            "--new-string",
+            "line fifty\nline fifty-one\n",
+        ],
+        b"",
+    ));
+    let diff = ok(call(
+        &home,
+        &[
+            "commit",
+            "diff",
+            "s/p",
+            "dev",
+            "--from",
+            before,
+            "--path",
+            "/docs/long",
+            "--with",
+            "patch",
+        ],
+    ));
+    assert_eq!(
+        diff,
+        "--- a/docs/long\n+++ b/docs/long\n\
+         @@ -1,5 +1,5 @@\n line 1\n-line 2\n+line two\n line 3\n line 4\n line 5\n\
+         @@ -47,7 +47,8 @@\n line 47\n line 48\n line 49\n-line 50\n+line fifty\n+line fifty-one\n line 51\n line 52\n line 53\n"
+    );
+    ok(call(
+        &home,
+        &[
+            "branch",
+            "fork",
+            "s/p",
+            "replay-long",
+            "dev",
+            "--at",
+            before,
+        ],
+    ));
+    ok(run_with_stdin(
+        &mut bare_layerfs(
+            &home,
+            &["file", "apply", "s/p", "replay-long", "--patch", "-"],
+        ),
+        diff.as_bytes(),
+    ));
+    let replayed = ok(call(
+        &home,
+        &["file", "read", "s/p", "replay-long", "/docs/long", "--json"],
+    ));
+    let edited = ok(call(
+        &home,
+        &["file", "read", "s/p", "dev", "/docs/long", "--json"],
+    ));
+    assert_eq!(
+        json::parse(&replayed).unwrap().get_text("text"),
+        json::parse(&edited).unwrap().get_text("text")
+    );
+
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+fn head_of(home: &Path) -> String {
+    let branch = ok(call(home, &["branch", "get", "s/p", "dev", "--json"]));
+    let branch = json::parse(&branch).unwrap();
+    branch.get_text("commit").unwrap().to_owned()
+}
+
+/// A refused call's `--json` answer, on stderr.
+fn refused_json(out: Output) -> layerfs_protocol::sdk::SdkValue {
+    assert_eq!(out.status.code(), Some(125), "{}", text(&out.stdout));
+    json::parse(&text(&out.stderr)).unwrap()
+}
+
+/// Two agents write one path on a shared Branch: the second, with
+/// `--create` or `--unchanged-since` the head it read, is refused `Conflict`
+/// naming the path, while a Commit of another path refuses neither.
+#[test]
+fn two_writers_of_one_path_are_refused_by_the_path_guards() {
+    let source = tempdir("file-guard-src");
+    let home = tempdir("file-guard-home");
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+
+    // both create /shared.js: the second is refused, `exists`
+    ok(file(
+        &home,
+        "write",
+        &["/shared.js", "--create"],
+        b"first\n",
+    ));
+    let args = ["/shared.js", "--create", "--json", "--detail"];
+    let second = refused_json(file(&home, "write", &args, b"second\n"));
+    assert_eq!(second.get_text("error"), Some("Conflict"), "{second:?}");
+    assert_eq!(
+        second.get_text("message"),
+        Some("/shared.js already exists at the head of Branch dev; nothing was committed")
+    );
+    let detail = second.get("detail").unwrap();
+    assert_eq!(detail.get_text("reason"), Some("exists"));
+    assert_eq!(
+        second.get("conflicts"),
+        Some(&layerfs_protocol::sdk::SdkValue::List(vec![
+            layerfs_protocol::sdk::SdkValue::text("/shared.js")
+        ]))
+    );
+    assert_eq!(second.get_text("commit"), Some(head_of(&home).as_str()));
+
+    // both read the head; an unrelated Commit lands, then both write
+    // /shared.js: the first goes through, the second is refused `changed`
+    ok(file(&home, "write", &["/keep.js"], b"keep\n"));
+    let read = head_of(&home);
+    ok(file(&home, "write", &["/other.js"], b"other\n"));
+    let since = ["--unchanged-since", &read[..12]];
+    ok(file(
+        &home,
+        "write",
+        &[&["/shared.js"][..], &since].concat(),
+        b"mine\n",
+    ));
+    let late = [&["/shared.js"][..], &since, &["--json", "--detail"]].concat();
+    let late = refused_json(file(&home, "write", &late, b"theirs\n"));
+    assert_eq!(late.get_text("error"), Some("Conflict"), "{late:?}");
+    let message = late.get_text("message").unwrap();
+    assert!(
+        message.starts_with("1 path changed on Branch dev since ")
+            && message.ends_with(": /shared.js; nothing was committed"),
+        "{message}"
+    );
+    let detail = late.get("detail").unwrap();
+    assert_eq!(detail.get_text("reason"), Some("changed"));
+    assert_eq!(
+        detail.get_text("since").map(|s| &s[..12]),
+        Some(&read[..12])
+    );
+    let kept = ok(file(&home, "read", &["/shared.js", "--json"], b""));
+    assert_eq!(json::parse(&kept).unwrap().get_text("text"), Some("mine\n"));
+    // edit, rm and mv take it too; a path changed by nobody passes
+    let edit = [
+        &["/shared.js", "--old-string", "mine", "--new-string", "x"][..],
+        &since,
+    ]
+    .concat();
+    assert_eq!(file(&home, "edit", &edit, b"").status.code(), Some(125));
+    ok(file(
+        &home,
+        "mv",
+        &[&["/keep.js", "/moved.js"][..], &since].concat(),
+        b"",
+    ));
+    let moved = [&["/other.js", "/elsewhere.js"][..], &since].concat();
+    assert_eq!(file(&home, "mv", &moved, b"").status.code(), Some(125));
+    assert_eq!(
+        file(&home, "rm", &[&["/shared.js"][..], &since].concat(), b"")
+            .status
+            .code(),
+        Some(125)
+    );
+    // a Commit of another Branch is refused, named
+    ok(call(&home, &["branch", "fork", "s/p", "away", "dev"]));
+    let away = ok(call(
+        &home,
+        &["file", "write", "s/p", "away", "/z", "--json"],
+    ));
+    let away = json::parse(&away).unwrap();
+    let away = away.get_text("commit").unwrap();
+    let args = ["/shared.js", "--unchanged-since", away, "--json"];
+    let foreign = refused_json(file(&home, "write", &args, b"z\n"));
+    assert_eq!(foreign.get_text("error"), Some("NotFound"));
+    assert!(
+        (foreign.get_text("message").unwrap()).contains("is not in the history of Branch dev"),
+        "{foreign:?}"
+    );
+
+    // two writers race to create one path: one lands, the other is
+    // refused `Conflict` (the guard, or the merge when it lost the race
+    // after its check), and the file is the winner's
+    let racers: Vec<_> = ["a\n", "b\n"]
+        .into_iter()
+        .map(|content| {
+            let home = home.clone();
+            std::thread::spawn(move || {
+                let args = ["/race.js", "--create", "--json"];
+                (content, file(&home, "write", &args, content.as_bytes()))
+            })
+        })
+        .collect();
+    let mut won = Vec::new();
+    for racer in racers {
+        let (content, out) = racer.join().unwrap();
+        match out.status.code() {
+            Some(0) => won.push(content),
+            _ => {
+                let lost = refused_json(out);
+                assert_eq!(lost.get_text("error"), Some("Conflict"), "{lost:?}");
+            }
+        }
+    }
+    assert_eq!(won.len(), 1, "{won:?}");
+    let race = ok(file(&home, "read", &["/race.js", "--json"], b""));
+    assert_eq!(json::parse(&race).unwrap().get_text("text"), Some(won[0]));
+
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A refused change of `file apply`, or a refused pair of `file edit`, is
+/// named in the message; text output echoes the first 20 changed lines.
+#[test]
+fn a_refused_change_is_named_and_the_echo_is_cut() {
+    let source = tempdir("file-named-src");
+    let home = tempdir("file-named-home");
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    ok(file(&home, "write", &["/app.js"], b"one\ntwo\n"));
+
+    let changes = br#"[{"op":"edit","path":"/app.js","old_string":"one","new_string":"1"},{"op":"edit","path":"/app.js","old_string":"three","new_string":"3"}]"#;
+    let missed = refused_json(file(&home, "apply", &["--json", "--detail"], changes));
+    assert_eq!(missed.get_text("error"), Some("NotFound"));
+    assert_eq!(
+        missed.get_text("message"),
+        Some("changes[1] (edit /app.js): the old text is not in /app.js")
+    );
+    let detail = missed.get("detail").unwrap();
+    assert_eq!(detail.get_int("index"), Some(1));
+    assert_eq!(detail.get_text("path"), Some("/app.js"));
+    let unknown = br#"[{"op":"edit","path":"/app.js","old_string":"one","new_string":"1"},{"op":"edit","path":"/app.js","oops":1}]"#;
+    let unknown = refused_json(file(&home, "apply", &["--json"], unknown));
+    assert!(
+        (unknown.get_text("message").unwrap())
+            .starts_with("changes[1]: `oops` is not a change field"),
+        "{unknown:?}"
+    );
+    let pairs = [
+        "/app.js",
+        "--old-string",
+        "one",
+        "--new-string",
+        "1",
+        "--old-string",
+        "three",
+        "--new-string",
+        "3",
+        "--json",
+    ];
+    let pair = refused_json(file(&home, "edit", &pairs, b""));
+    assert_eq!(
+        pair.get_text("message"),
+        Some("--old-string 2 of 2: the old text is not in /app.js")
+    );
+    // a plain edit keeps its message
+    let one = [
+        "/app.js",
+        "--old-string",
+        "three",
+        "--new-string",
+        "3",
+        "--json",
+    ];
+    let one = refused_json(file(&home, "edit", &one, b""));
+    assert_eq!(
+        one.get_text("message"),
+        Some("the old text is not in /app.js")
+    );
+
+    // 30 lines replaced: 60 changed lines, 20 echoed, the rest counted
+    let before = (1..=30).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "{n}");
+        out
+    });
+    ok(file(&home, "write", &["/many"], before.as_bytes()));
+    let mut patch = "--- a/many\n+++ b/many\n@@ -1,30 +1,30 @@\n".to_owned();
+    patch.extend((1..=30).map(|n| format!("-{n}\n")));
+    patch.extend((1..=30).map(|n| format!("+n{n}\n")));
+    let echoed = ok(file(&home, "apply", &["--patch", "-"], patch.as_bytes()));
+    let rows = echoed
+        .lines()
+        .filter(|line| line.starts_with("/many:"))
+        .count();
+    assert_eq!(rows, 20, "{echoed}");
+    assert!(
+        echoed.ends_with("... and 40 more changed lines (--json lists them)\n"),
+        "{echoed}"
+    );
+
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The whole text of `path` on Branch dev at its head, page by page as the
+/// skill's helper reads it: `--line <next_line> --at <commit>` until no
+/// `next_line` is left.
+fn whole(home: &Path, path: &str) -> String {
+    let at = head_of(home);
+    let (mut text, mut line) = (String::new(), "1".to_owned());
+    loop {
+        let args = [path, "--at", &at, "--line", &line, "--json"];
+        let page = json::parse(&ok(file(home, "read", &args, b""))).unwrap();
+        text.push_str(page.get_text("text").unwrap());
+        match page.get_int("next_line") {
+            Some(next) => line = next.to_string(),
+            None => return text,
+        }
+    }
+}
+
+/// The diff row of `path` between Branch dev and main, if they differ.
+fn against_main(home: &Path, path: &str) -> Option<layerfs_protocol::sdk::SdkValue> {
+    let args = [
+        "commit", "diff", "s/p", "dev", "--from", "main", "--path", path,
+    ];
+    let diff = ok(call(home, &[&args[..], &["--json", "--detail"]].concat()));
+    match json::parse(&diff).unwrap().get("items") {
+        Some(layerfs_protocol::sdk::SdkValue::List(items)) => items.first().cloned(),
+        other => panic!("no items: {other:?}"),
+    }
+}
+
+/// Taking main's version of a conflicting file: one `file read --json`
+/// holds only its first window (`size` says how much is missing), and
+/// `file cp --from main --overwrite` copies the whole file, text or binary,
+/// byte for byte, guarded by `--unchanged-since`.
+#[test]
+fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
+    let source = tempdir("file-cp-from-src");
+    let home = tempdir("file-cp-from-home");
+    let big = (0..5000).fold(String::new(), |mut out, n| {
+        let _ = writeln!(out, "line {n}: {}", "xyz ".repeat(n % 20));
+        out
+    });
+    assert!(big.len() > 100_000);
+    let binary: Vec<u8> = (0..150_000u32).map(|n| (n * 31 % 256) as u8).collect();
+    std::fs::write(source.join("big.txt"), &big).unwrap();
+    std::fs::write(source.join("data.bin"), &binary).unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    let mine = big.replace("line 7:", "LINE SEVEN:");
+    ok(file(&home, "write", &["/big.txt"], mine.as_bytes()));
+    ok(file(&home, "write", &["/data.bin"], b"\0mine"));
+
+    // one read is one window: its size is the whole file's
+    let read = ok(call(
+        &home,
+        &["file", "read", "s/p", "main", "/big.txt", "--json"],
+    ));
+    let read = json::parse(&read).unwrap();
+    let window = read.get_text("text").unwrap().len();
+    assert!(window < big.len() && read.get_int("next_line").is_some());
+    assert_eq!(read.get_int("size"), Some(big.len() as i64));
+
+    let since = head_of(&home);
+    let take = |path: &str, extra: &[&str]| {
+        let args = [&[path, path, "--from", "main"][..], extra].concat();
+        file(&home, "cp", &args, b"")
+    };
+    // an existing path is refused without --overwrite
+    let held = refused_json(take("/big.txt", &["--json"]));
+    assert_eq!(held.get_text("error"), Some("Exists"), "{held:?}");
+    ok(take(
+        "/big.txt",
+        &["--overwrite", "--unchanged-since", &since],
+    ));
+    assert_eq!(whole(&home, "/big.txt"), big);
+    ok(take("/data.bin", &["--overwrite"]));
+    let row = against_main(&home, "/data.bin");
+    assert!(
+        row.as_ref().is_none_or(
+            |row| row.get("content") == Some(&layerfs_protocol::sdk::SdkValue::Bool(false))
+        ),
+        "{row:?}"
+    );
+    // to a new path
+    ok(file(
+        &home,
+        "cp",
+        &["/big.txt", "/copy.txt", "--from", "main"],
+        b"",
+    ));
+    assert_eq!(whole(&home, "/copy.txt"), big);
+
+    // the guard covers the destination: refused once another Commit changed it
+    ok(file(&home, "write", &["/big.txt"], b"moved on\n"));
+    let late = take(
+        "/big.txt",
+        &[
+            "--overwrite",
+            "--unchanged-since",
+            &since,
+            "--json",
+            "--detail",
+        ],
+    );
+    let late = refused_json(late);
+    assert_eq!(late.get_text("error"), Some("Conflict"), "{late:?}");
+    assert_eq!(
+        late.get("detail").unwrap().get_text("reason"),
+        Some("changed")
+    );
+
+    // an unknown reference; a path the reference does not hold
+    let args = [
+        "/big.txt", "/x.txt", "--from", "nosuch", "--json", "--detail",
+    ];
+    let unknown = refused_json(file(&home, "cp", &args, b""));
+    assert_eq!(unknown.get_text("error"), Some("NotFound"), "{unknown:?}");
+    assert_eq!(
+        unknown.get_text("message"),
+        Some("Branch nosuch does not exist")
+    );
+    let args = ["/gone.txt", "/x.txt", "--from", "main", "--json"];
+    let missing = refused_json(file(&home, "cp", &args, b""));
+    assert_eq!(missing.get_text("error"), Some("NotFound"), "{missing:?}");
+    let message = missing.get_text("message").unwrap();
+    assert!(
+        message.starts_with("/gone.txt does not exist at main@"),
+        "{message}"
+    );
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

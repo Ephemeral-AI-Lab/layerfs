@@ -1,7 +1,9 @@
 //! The route of a Sandbox host operation (#535 §6.4): run in this process, or
 //! sent to its machine's worker with the records it needs, and run there
 //! (`in_worker`); the typed host request both sides build ([`Host`],
-//! layerfs-project#108), and spooled output streamed back as events.
+//! layerfs-project#108); an exec's events and spooled output go back to
+//! its caller through `relay`.
+use super::relay::{drain, reporting};
 use crate::deploy::{self, Side};
 use crate::record::SandboxRecord;
 use crate::route::machine::{Call, Deploy, Host, Message, Op, Sent, StoreUrl};
@@ -337,9 +339,7 @@ fn host_op(
 ) -> Outcome {
     let home = home.to_path_buf();
     let machine = record.machine();
-    if let Some(machine) = layerfs_machine::record::machine::MachineRecord::read(&home, machine)? {
-        machine.not_held()?;
-    }
+    super::held::ready(&home, record, asked.call.op())?;
     let Asked {
         call,
         message,
@@ -543,20 +543,36 @@ fn host_op(
             // (a mount's reach check, a status's head) runs on the
             // process's one held read session, opened when one is needed;
             // exec, Commit, unmount and close open nothing. A create runs
-            // on no Store.
+            // on no Store. A sqlite Store of an older format, which this
+            // build does not open, does not stop an unmount ([`opened_for`]):
+            // the lease alone covers it then. A close here keeps the
+            // refusal, with its forced fix (a worker's close goes on).
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
                     match target.store_ref.kind() == StoreKind::Postgresql {
                         true => (Some(lease), None),
-                        false => (
-                            None,
-                            Some(layerfs_store::admin::open::cache::hold(
+                        false => {
+                            let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
-                            )?),
-                        ),
+                            );
+                            let opened = match op {
+                                Op::Unmount => opened_for(op, held)?,
+                                _ => Some(held?),
+                            };
+                            match opened {
+                                Some(path) => (None, Some(path)),
+                                None => (
+                                    Some(layerfs_store::admin::open::lease::hold(
+                                        &home,
+                                        &target.store,
+                                    )?),
+                                    None,
+                                ),
+                            }
+                        }
                     }
                 }
             };
@@ -566,6 +582,11 @@ fn host_op(
             let out = match op {
                 Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
                 Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
+                // a live exec's output goes to its caller while it runs
+                // (#1193), relayed as a worker relays it
+                Op::Exec if call.live() => {
+                    reporting(host, call, local, &mut |event| events.event(event))?
+                }
                 _ => local(host, call)?,
             };
             let out = drain(out, &mut |event| events.event(event));
@@ -833,10 +854,11 @@ pub fn in_worker(
     }
     let out = match &call {
         // a command whose record its caller keeps: its start goes back to
-        // that caller as an event while it runs
+        // that caller as an event while it runs; a live one's output too
+        // (#1193)
         Call::Exec {
-            workspace: Some(_), ..
-        } => reporting(host, call, runner, events),
+            workspace, live, ..
+        } if workspace.is_some() || *live => reporting(host, call, runner, events),
         _ => runner(host, call),
     };
     let out = drain(out?, events);
@@ -856,66 +878,22 @@ fn touched(side: &Side<'_>, choice: &deploy::Choice, out: &SdkValue) {
     }
 }
 
-/// Runs `call` (an exec whose record its caller keeps) with `runner` on a
-/// thread of its own, passing each event its exec sends through `started`
-/// to `events` as it comes, until it returns. The wait for events ends when
-/// the runner does: nothing here times it.
-fn reporting(
-    mut host: Host,
-    call: Call,
-    runner: Local,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    let (sender, received) = std::sync::mpsc::channel();
-    host.started = Some(sender.clone());
-    std::thread::scope(|scope| {
-        let ran = std::thread::Builder::new()
-            .name("layerfs-exec-report".into())
-            .spawn_scoped(scope, move || {
-                // its end is told even when the runner panics
-                let _ended = Ended(sender);
-                runner(host, call)
-            })
-            // both senders went with the closure, so nothing is received
-            // and the runner never ran
-            .map_err(|error| {
-                refused(
-                    "Unavailable",
-                    format!("the exec could not start: its thread did not start ({error})"),
-                )
-            })?;
-        while let Ok(event) = received.recv() {
-            if event == SdkValue::Null {
-                break;
-            }
-            events(event);
-        }
-        ran.join()
-            .unwrap_or_else(|_| Err(refused("Failed", "the exec stopped before it answered")))
-    })
-}
-
-/// Tells [`reporting`] that its runner ended, when dropped.
-struct Ended(std::sync::mpsc::Sender<SdkValue>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let _ = self.0.send(SdkValue::Null);
-    }
-}
-
 /// A closed Sandbox's sqlite Store, held open here at `opened`: its log is
 /// checkpointed and truncated before the close is answered (#86).
-/// The Store a call on this side holds open while it runs, from its
-/// attempted open `held`. A close needs none: a Store of an older schema
-/// version (#776), which this build does not open, does not stop it, and
-/// each mount intent it cannot end there is named in its `left`. Every
-/// other call keeps the refusal.
+/// The Store a call holds open while it runs, from its attempted open
+/// `held`. A close and an unmount need none: a Store of an older schema
+/// version (#776), which this build does not open, does not stop them. A
+/// worker's close names each mount intent it cannot end there in its
+/// `left`; an unmount asks only the Workspace's daemon, and one whose
+/// daemon is gone is forgotten from records alone
+/// (`discovery::forget_orphan`), so `store upgrade` is not needed first.
+/// Every other call keeps the refusal. The home side asks this for an
+/// unmount alone: a close there keeps `OldStore`, with its forced fix.
 pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
     match held {
         Ok(path) => Ok(Some(path)),
         Err(refusal)
-            if op == Op::SandboxClose
+            if matches!(op, Op::SandboxClose | Op::Unmount)
                 && layerfs_store::admin::status::state::outdated_status(&refusal).is_some() =>
         {
             Ok(None)
@@ -928,48 +906,4 @@ fn closed(op: Op, opened: Option<&Path>, out: &Outcome) {
     if let (Some(path), Op::SandboxClose, true) = (opened, op, out.is_ok()) {
         let _ = layerfs_store::admin::open::checkpoint::released(path);
     }
-}
-
-/// An exec result whose output the host spooled (a stream over 1 MiB):
-/// each spooled stream goes to the caller as output events (`{ stream,
-/// bytes }`), one page at a time and in order, then the spool is closed.
-/// The reply keeps the stream null with its byte count and says
-/// `streamed`; the CLI's `--stream` and the front ends' sinks receive it.
-/// Any other result passes through.
-fn drain(out: SdkValue, emit: &mut dyn FnMut(SdkValue)) -> Outcome {
-    let Some(id) = out.get_text("output").map(str::to_owned) else {
-        return Ok(out);
-    };
-    let mut buffer = vec![0u8; crate::exec::output::INLINE];
-    let sent = (|| {
-        for (stream, size) in [("stdout", "stdoutBytes"), ("stderr", "stderrBytes")] {
-            if !matches!(out.get(stream), Some(SdkValue::Null)) || out.get_int(size) == Some(0) {
-                continue;
-            }
-            let mut offset = 0u64;
-            loop {
-                let (length, end) = crate::exec::output::page(&id, stream, offset, &mut buffer)?;
-                if length > 0 {
-                    emit(SdkValue::map([
-                        ("stream", SdkValue::text(stream)),
-                        ("bytes", SdkValue::Bytes(buffer[..length].to_vec())),
-                    ]));
-                }
-                offset += length as u64;
-                if end || length == 0 {
-                    break;
-                }
-            }
-        }
-        Ok::<(), SdkRefusal>(())
-    })();
-    crate::exec::output::release(&id)?;
-    sent?;
-    let out = match out {
-        SdkValue::Map(fields) => {
-            SdkValue::Map(fields.into_iter().filter(|(n, _)| n != "output").collect())
-        }
-        other => other,
-    };
-    Ok(disk::with_field(out, "streamed", SdkValue::Bool(true)))
 }

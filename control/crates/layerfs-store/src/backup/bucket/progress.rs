@@ -70,6 +70,18 @@ pub fn observe_stoppable<T>(
     work()
 }
 
+/// Runs `work` with no stop checked on this thread: for a request that
+/// releases remote state (a multipart abort), sent whatever the stop says.
+/// The progress stays; the stop, if any, is restored after.
+pub fn unstoppable<T>(work: impl FnOnce() -> T) -> T {
+    let _restore = Restore(
+        CURRENT.with(|current| current.borrow().clone()),
+        CURRENT_STOP.with(|stop| stop.borrow_mut().take()),
+        true,
+    );
+    work()
+}
+
 /// Runs `work` with no progress on this thread; the current one, if any,
 /// is restored after.
 pub fn quiet<T>(work: impl FnOnce() -> T) -> T {

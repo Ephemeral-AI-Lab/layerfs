@@ -10,7 +10,6 @@
 //! one inspect `workspaces` read of that worker's Workspace records).
 use layerfs_home::disk::layout::{detect, Layout};
 use layerfs_home::disk::{read_record, with_field};
-use layerfs_home::names::HOST_MACHINE;
 use layerfs_home::record::generation;
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_home::reply::state::{Reason, State};
@@ -160,7 +159,7 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
         ("layout", layout.map_or(SdkValue::Null, SdkValue::Int)),
         ("mode", mode(home).map_or(SdkValue::Null, SdkValue::text)),
         ("bundle", bundle_value(build)),
-        ("daemon", daemon_value(home, build)),
+        ("daemon", daemon_value(build)),
         ("cache", cache),
     ]));
     if with.platforms {
@@ -227,7 +226,7 @@ fn optional(text: Option<&str>) -> SdkValue {
 }
 
 fn bundle_value(build: Build<'_>) -> SdkValue {
-    let Ok((dir, source)) = layerfs_machine::bundle_place("linux") else {
+    let Ok((dir, source)) = layerfs_machine::bundle_place() else {
         return SdkValue::Null;
     };
     let manifest = read_record(&dir.join("bundle.json")).ok().flatten();
@@ -249,14 +248,16 @@ fn bundle_value(build: Build<'_>) -> SdkValue {
 }
 
 /// The daemon the host machine runs, as its Sandbox launch chooses it: the
-/// one its record names (`recorded`), else the host's default
-/// ([`layerfs_machine::host_daemon`]: on macOS the one beside this
-/// command, else the bundle folder's) (`default`), with the build it
-/// names; read from files only.
+/// one of the build this CLI sits in ([`layerfs_machine::host_daemon_place`]:
+/// on macOS `layerfs-daemon` beside the CLI, on Linux its bundle's; or the
+/// test hook's), with the build it names; read from files only. No record
+/// chooses another: a `daemon` an older home's record still holds is
+/// ignored.
 pub struct HostDaemon {
     /// Where it is.
     pub path: std::path::PathBuf,
-    /// `recorded` or `default`.
+    /// `default` (beside the CLI) or `env:LAYERFS_BUILD` (the build folder
+    /// that setting names).
     pub source: &'static str,
     /// Whether it is a file.
     pub present: bool,
@@ -265,30 +266,28 @@ pub struct HostDaemon {
 }
 
 impl HostDaemon {
-    /// The host machine's daemon in `home` (a record that cannot be read
-    /// leaves the default), or `None` when the user cache is unknown.
-    pub fn of(home: &Path) -> Option<Self> {
-        use layerfs_machine::record::machine::MachineRecord;
-        let recorded = MachineRecord::read(home, layerfs_home::names::HOST_MACHINE)
-            .ok()
-            .flatten()
-            .and_then(|r| r.daemon().map(std::path::PathBuf::from));
-        let (path, source) = match recorded {
-            Some(path) => (path, "recorded"),
-            None => (layerfs_machine::host_daemon().ok()?, "default"),
-        };
+    /// The host machine's daemon, or `None` when this CLI's folder is not
+    /// known.
+    pub fn of() -> Option<Self> {
+        let (path, source) = layerfs_machine::host_daemon_place().ok()?;
+        Some(Self::at(path, source))
+    }
+
+    /// The daemon at `path`, found as `source` says, read as the host
+    /// machine's.
+    pub fn at(path: std::path::PathBuf, source: &'static str) -> Self {
         // only a regular file is read (a FIFO or device would block or never end)
         let present = path.is_file();
         let stamp = present
             .then(|| std::fs::read(&path).ok())
             .flatten()
             .and_then(|bytes| stamp(&bytes));
-        Some(Self {
+        Self {
             present,
             path,
             source,
             stamp,
-        })
+        }
     }
 
     /// Whether it comes from `build` (as [`matches`] says).
@@ -303,7 +302,7 @@ impl HostDaemon {
     /// `DaemonMissing`'s message.
     pub fn missing(&self) -> String {
         format!(
-            "no host machine daemon at {}; the host machine needs this build's `layerfs-daemon`: `layerfs machine update {HOST_MACHINE} --daemon <path>`",
+            "no host machine daemon at {}; the host machine runs the `layerfs-daemon` of the build this `layerfs` sits in: put it there",
             self.path.display()
         )
     }
@@ -314,7 +313,7 @@ impl HostDaemon {
         let ours = build.commit?;
         (self.matches(build) == SdkValue::Bool(false)).then(|| {
             format!(
-                "the host machine's daemon at {} was built from {}, this build from {}; record this build's daemon with `layerfs machine update {HOST_MACHINE} --daemon <path>`",
+                "the host machine's daemon at {} was built from {}, this build from {}; the build folder of this `layerfs` holds another build's daemon: put this build's there",
                 self.path.display(),
                 short(theirs),
                 short(ours)
@@ -324,13 +323,26 @@ impl HostDaemon {
 }
 
 /// `refusal` of a Sandbox start whose daemon (its detail's `daemon`) is the
-/// native machine's and of another build than `build`, or names no build
-/// at all (one older than the build marker): it says so, and its `fix`
-/// records this build's daemon when [`own_daemon`] finds one, else runs
-/// `layerfs home doctor`, which names the daemon and its build. Any other
-/// refusal comes back as it is; one whose detail names no `daemon` (no
-/// start failed) without reading anything.
-pub fn native_start(home: &Path, build: Build<'_>, refusal: SdkRefusal) -> SdkRefusal {
+/// native machine's ([`HostDaemon::of`]) and of another build than `build`
+/// ([`native_start_of`]).
+pub fn native_start(build: Build<'_>, refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.detail.get_text("daemon").is_none() || build.commit.is_none() {
+        return refusal;
+    }
+    match HostDaemon::of() {
+        Some(daemon) => native_start_of(&daemon, build, refusal),
+        None => refusal,
+    }
+}
+
+/// `refusal` of a Sandbox start whose daemon (its detail's `daemon`) is
+/// `daemon` and of another build than `build`, or names no build at all
+/// (one older than the build marker): it says so, and that this CLI's build
+/// folder has to hold this build's daemon; its `fix` runs `layerfs home
+/// doctor`, which names the daemon and its build. Any other refusal comes
+/// back as it is; one whose detail names no `daemon` (no start failed)
+/// without reading anything.
+pub fn native_start_of(daemon: &HostDaemon, build: Build<'_>, refusal: SdkRefusal) -> SdkRefusal {
     let Some(started) = refusal
         .detail
         .get_text("daemon")
@@ -341,9 +353,9 @@ pub fn native_start(home: &Path, build: Build<'_>, refusal: SdkRefusal) -> SdkRe
     let Some(ours) = build.commit else {
         return refusal;
     };
-    let Some(daemon) = HostDaemon::of(home).filter(|d| d.path == started) else {
+    if daemon.path != started {
         return refusal;
-    };
+    }
     let said = match &daemon.stamp {
         Some((theirs, _)) if daemon.matches(build) == SdkValue::Bool(false) => format!(
             "The host machine's daemon {} was built from {}, this build from {}: \
@@ -361,37 +373,19 @@ pub fn native_start(home: &Path, build: Build<'_>, refusal: SdkRefusal) -> SdkRe
         ),
         None => return refusal,
     };
-    let fix = match own_daemon(build) {
-        Some(path) => format!(
-            "layerfs machine update {HOST_MACHINE} --daemon {}",
-            layerfs_home::reply::outcome::shell_word(&path.display().to_string())
-        ),
-        None => "layerfs home doctor".to_owned(),
-    };
-    let message = format!("{}. {said}", refusal.message);
-    layerfs_home::reply::outcome::with_fix(SdkRefusal { message, ..refusal }, fix)
+    let message = format!(
+        "{}. {said}; the host daemon is the one of the build this `layerfs` sits in, so that \
+         build folder has to hold this build's `layerfs-daemon`",
+        refusal.message
+    );
+    layerfs_home::reply::outcome::with_fix(SdkRefusal { message, ..refusal }, "layerfs home doctor")
 }
 
-/// This build's own `layerfs-daemon`: of [`layerfs_machine::own_daemons`]
-/// (the one beside the running program, such as a runtime's `bin/`, then
-/// the one in this host's bundle folder), the first that is a file stamped
-/// with `build`'s commit. Read from files only.
-pub fn own_daemon(build: Build<'_>) -> Option<std::path::PathBuf> {
-    let ours = build.commit?;
-    layerfs_machine::own_daemons().into_iter().find(|path| {
-        path.is_file()
-            && std::fs::read(path)
-                .ok()
-                .and_then(|bytes| stamp(&bytes))
-                .is_some_and(|(commit, _)| commit == ours)
-    })
-}
-
-/// The host machine's daemon (macOS only; null elsewhere): the one its
-/// record names, else the default ([`HostDaemon::of`]).
+/// The host machine's daemon (macOS only; null elsewhere): the one beside
+/// this CLI ([`HostDaemon::of`]).
 #[cfg(target_os = "macos")]
-fn daemon_value(home: &Path, build: Build<'_>) -> SdkValue {
-    let Some(daemon) = HostDaemon::of(home) else {
+fn daemon_value(build: Build<'_>) -> SdkValue {
+    let Some(daemon) = HostDaemon::of() else {
         return SdkValue::Null;
     };
     let (commit, dirty) = match &daemon.stamp {
@@ -409,7 +403,7 @@ fn daemon_value(home: &Path, build: Build<'_>) -> SdkValue {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn daemon_value(_home: &Path, _build: Build<'_>) -> SdkValue {
+fn daemon_value(_build: Build<'_>) -> SdkValue {
     SdkValue::Null
 }
 

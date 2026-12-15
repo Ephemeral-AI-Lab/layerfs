@@ -10,7 +10,7 @@ running, is what a run spends its time on.
   slow     binaries that take 5 s or more to run (macOS host, 2026-10-23)
   heavy    binaries that take 5 s or more of build CPU (moved by the owner,
            2026-10-23)
-  mount    daemon targets and the control mount targets that are Linux-only (`#![cfg(target_os =
+  mount    daemon targets and the control and doctor mount targets that are Linux-only (`#![cfg(target_os =
            "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
            fresh container each (forced_unavailable needs fusectl unmounted)
   nightly  slow and heavy together (the name of the removed nightly CI run)
@@ -52,6 +52,11 @@ MOUNT_PACKAGE = "layerfs-daemon"
 # kernel_commit, #828).
 CONTROL_PACKAGE = "layerfs-sandbox"
 API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_application", "kernel_commit"}
+# The doctor's #747 reproduction mounts a Workspace in the kernel through a
+# real daemon `Service` and mounts fusectl as the control mount targets do: it
+# needs /dev/fuse and root, which only the mount lane's container gives.
+INSPECT_PACKAGE = "layerfs-inspect"
+INSPECT_MOUNT_TARGETS = {"doctor_747"}
 
 # (package, test target): run seconds on the macOS host, 2026-10-23.
 SLOW = {
@@ -59,6 +64,9 @@ SLOW = {
     ("layerfs-store", "bucket", "write_test"): 10.21,
     # Native CLI forwarded cancellation, phase 1 verification, 2026-11-09.
     ("layerfs-cli", "exec_cancel_forwarded"): 6.09,
+    # Live exec output (#1193): three host-mode mounts, each command held on a
+    # gate for 1.5 s, macOS host, 2026-12-15 (with the implementation).
+    ("layerfs-api", "sandbox", "exec_live_output"): 5.02,
     # Independent overwrite closure and interruption fixture (4096 Commits).
     ("layerfs-persistence", "diagnostic", "overwrite"): 15.33,
     ("layerfs-nfs", "helper_deadline"): 60.1,
@@ -155,18 +163,21 @@ SLOW = {
     # and the audit deadline scaled by located objects (review round 2),
     # --test-threads 3, macOS host at a 1-minute load of 3-7 on 14 cores,
     # 2026-11-26.
-    ("layerfs-store-service", "allocators", "unknown"): 38.1,
-    ("layerfs-store-service", "allocators", "warm_b"): 36.8,
     ("layerfs-store-service", "allocators", "cold_a"): 31.0,
     ("layerfs-store-service", "allocators", "cold_b"): 30.2,
-    ("layerfs-store-service", "allocators", "cold_c"): 31.0,
-    ("layerfs-store-service", "allocators", "cold_d"): 30.3,
-    ("layerfs-store-service", "allocators", "raced_a"): 38.5,
-    ("layerfs-store-service", "allocators", "raced_b"): 38.3,
-    ("layerfs-store-service", "allocators", "raced_c"): 38.4,
+    # Joined in one `allocators` binary (#828) the 21 sweeps ran past 120 s
+    # (2026-12-08): the other modules are binaries of their own again, each
+    # pair or triple of sweeps one binary; figures as for the modules above.
+    ("layerfs-store-service", "allocators_cold_cd"): 31.0,
+    ("layerfs-store-service", "allocators_warm"): 38.1,
+    ("layerfs-store-service", "allocators_raced"): 38.5,
+    ("layerfs-store-service", "allocators_raced_b"): 38.3,
+    ("layerfs-store-service", "allocators_raced_c"): 38.4,
     ("layerfs-store-service", "commit_abort_paused_commit_sweeps"): 69.5,
-    ("layerfs-store-service", "commit_abort", "paused_commit_sweeps_third_a"): 45.6,
-    ("layerfs-store-service", "commit_abort", "paused_commit_sweeps_third_b"): 45.9,
+    # Binaries of their own again (2026-12-08): joined in `commit_abort`
+    # they ran its sweeps past 120 s.
+    ("layerfs-store-service", "commit_abort_paused_third_a"): 45.6,
+    ("layerfs-store-service", "commit_abort_paused_third_b"): 45.9,
     ("layerfs-store-service", "ids", "generation_and_kept_ids"): 29.7,
     ("layerfs-store-service", "commit_model", "differential_faults"): 16.1,
     ("layerfs-store-service", "commit_abort", "fused_injected_aborts"): 10.8,
@@ -180,7 +191,11 @@ SLOW = {
     # 2026-11-25. failed_save ran in three bounded invocations (its two
     # 6,000-file PostgreSQL halves alone); the figure is their sum.
     ("layerfs-store-service", "ids", "interleavings"): 33.5,
-    ("layerfs-store-service", "commit_abort", "release_faults"): 46.6,
+    # release_faults left `commit_abort` for two binaries of its own
+    # (2026-12-08): the reverse sweeps with the held release, and the
+    # in-order sweeps; 46.6 s for the module before the split.
+    ("layerfs-store-service", "commit_abort_release"): 46.6,
+    ("layerfs-store-service", "commit_abort_release_in_order"): 46.6,
     ("layerfs-store-service", "commit_abort_failed_save"): 192.5,
     # #768 review fixes, --test-threads 3, macOS host, 2026-11-25: the idle
     # reader's check waits its 5 s cap once.
@@ -202,6 +217,32 @@ SLOW = {
     # the cut at each of its 42 server messages (#804), macOS host, 2026-11-25.
     ("layerfs-persistence", "upgrade", "postgresql"): 5.0,
     ("layerfs-persistence", "upgrade", "postgresql_wire"): 12.16,
+    # The fast lane's longest tests under nextest (one process per test, 14 at
+    # once, each binary its own database), Linux Sandbox, 2026-12-08: 30 s or
+    # more each, so the lane's wall time is no longer one sweep's. Faults at
+    # every server message of an acquisition flight, unit and read.
+    ("layerfs-persistence", "postgresql_acquisition", "flights"): 110.1,
+    ("layerfs-persistence", "postgresql_acquisition", "units"): 81.8,
+    ("layerfs-persistence", "postgresql_acquisition", "reads"): 30.2,
+    ("layerfs-persistence", "postgresql_gc", "mark_edges"): 62.7,
+    # Faults at every message of a similar-files and a base-files Commit.
+    ("layerfs-store-service", "commit_fault", "similar_kill"): 76.6,
+    ("layerfs-store-service", "commit_fault", "similar_drop"): 68.3,
+    ("layerfs-store-service", "commit_fault", "base_files_kill"): 70.0,
+    ("layerfs-store-service", "commit_fault", "base_files_drop"): 66.2,
+    ("layerfs-store-service", "history_round_trips", "fault_kill"): 70.1,
+    ("layerfs-store-service", "history_round_trips", "fault_drop"): 67.0,
+    # The host worker's idle, drain and write-queue bounds, waited out.
+    ("layerfs-cli", "host_worker", "idle"): 70.1,
+    ("layerfs-cli", "host_worker", "drain"): 61.0,
+    ("layerfs-cli", "host_worker_writes", "queue"): 35.7,
+    ("layerfs-cli", "host_worker_load", "calls"): 30.4,
+    ("layerfs-cli", "host_worker_load", "writes"): 30.2,
+    # Faults at every message of a mount and of a named bind: short, but they
+    # lose their race beside other tests under nextest (pass alone), 2026-12-08.
+    ("layerfs-store-service", "mount", "fault_drop"): 3.4,
+    ("layerfs-store-service", "mount", "fault_kill"): 3.4,
+    ("layerfs-store-service", "write_round_trips", "bind_named_fault"): 6.0,
 }
 
 # (package, test target): build CPU seconds in the cold mold build of CI run
@@ -221,18 +262,36 @@ HEAVY = {
 }
 
 # (package, test target): the cargo feature of that package the target needs. Without
-# it the target builds empty (`#![cfg(feature = ...)]`), so both lanes pass over it;
-# the nightly run builds and runs each group alone, with only that package's feature
-# on, so no other binary is ever built with it. `worker-fault` is the worker's fault
-# switches (layerfs-project#177): run seconds on the macOS host, 2026-11-16, of the
-# three binaries (4.87, 3.26 and 19.16) #828 joined into layerfs-api's one.
+# it the target builds empty (`#![cfg(feature = ...)]`), or, for an area binary, the
+# tests that need it are ignored (`#[cfg_attr(not(feature = ...), ignore = ...)]`)
+# and both lanes run the rest; the nightly run builds and runs each group alone, with
+# only that package's feature on, so no other binary is ever built with it.
+# `worker-fault` is the worker's fault switches (layerfs-project#177): run seconds
+# on the macOS host, 2026-11-16, of the three binaries (4.87, 3.26 and 19.16) #828
+# joined into layerfs-api's one.
+# `stage_stop` is the stop at every stage boundary (stopfix E1): 9.97 s as uid 0
+# in a Linux container with MinIO, all 98 cases run, 2026-12-07; without the
+# `LAYERFS_REMOTE_*` variables or uid 0 its backup cases say NOT_RUN.
+# `export_race` is `project.export`'s staging against a concurrent sweep
+# (stopfix A5): 0.06 s as uid 501 in a Linux Sandbox, 2 tests, 2026-12-08.
+# layerfs-api's `machine` targets hold doctor, settle and Store move tests whose
+# machine probe needs the machine adapters (without them every machine is an
+# `error` and what it hosts `not_checked`): run seconds of each whole binary
+# with the feature on the macOS host, no PostgreSQL, the larger of two runs,
+# 2026-12-08.
 FEATURED = {
+    ("layerfs-api", "doctors"): ("machine", 10.21),
+    ("layerfs-api", "project"): ("machine", 8.03),
+    ("layerfs-api", "sandbox"): ("machine", 1.74),
+    ("layerfs-api", "store"): ("machine", 6.87),
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
+    ("layerfs-cli", "stage_stop"): ("store-fault", 9.97),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),
     # macOS only (APFSX), 2026-12-13: 1.13 s with one Lazy HTTP mount.
     ("layerfs-daemon", "daemon_fault_apfs"): ("daemon-fault", 1.13),
     ("layerfs-daemon", "daemon_fault_fuse"): ("daemon-fault", 0.20),
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
+    ("layerfs-store", "export_race"): ("store-fault", 0.06),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
 }
 
@@ -284,7 +343,9 @@ def mount_targets(meta):
     that joins portable and Linux-only modules (#828), each Linux-only module."""
     found = []
     for package, name, source in test_targets(meta):
-        if package == CONTROL_PACKAGE and name in API_MOUNT_TARGETS:
+        if (package == CONTROL_PACKAGE and name in API_MOUNT_TARGETS) or (
+            package == INSPECT_PACKAGE and name in INSPECT_MOUNT_TARGETS
+        ):
             found.append((package, name))
             continue
         if package != MOUNT_PACKAGE:

@@ -283,10 +283,13 @@ fn found(
         // before it was admitted, without a capacity notice, or is still
         // starting, said nothing of the Sandbox, and neither did one that
         // did not answer the read in its bound (`Unavailable`; a read
-        // changes nothing, so its unknown outcome is harmless): as an
-        // unanswered forward
+        // changes nothing, so its unknown outcome is harmless), nor did a
+        // daemon that gave no answer in time (busy, `place::no_answer`,
+        // one-root §3.4a): as an unanswered forward
         Ok(Err(refusal))
-            if refusal.detail.get_bool("retryable") || refusal.code == "Unavailable" =>
+            if refusal.detail.get_bool("retryable")
+                || refusal.detail.get_bool("unanswered")
+                || refusal.code == "Unavailable" =>
         {
             Found::Unanswered(refusal.message)
         }

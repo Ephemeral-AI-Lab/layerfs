@@ -104,8 +104,14 @@ pub(crate) fn save_files(
                     let mut logical = 0u128;
                     let mut producer = BatchProducer::new(&sender);
                     while let Some(job) = next_job(jobs, (&took, me), &mut producer) {
-                        let result =
-                            construct_file(&job, policy, &capacities, &mut producer, deadline, stop);
+                        let result = construct_file(
+                            &job,
+                            policy,
+                            &capacities,
+                            &mut producer,
+                            deadline,
+                            stop,
+                        );
                         if result.is_ok() {
                             counters.built(job.stamp.len);
                             logical += u128::from(job.stamp.len);

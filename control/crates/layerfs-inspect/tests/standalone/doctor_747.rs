@@ -1,5 +1,7 @@
 //! The Ephemeral-AI-Lab/layerfs#747 reproduction gives `workspace.activity`
-//! with `no_fix_reason`; privileged Linux container (a real FUSE mount).
+//! with `no_fix_reason`; privileged Linux container (a real FUSE mount, and
+//! root to mount fusectl): it runs in the mount lane (`tools/ci_tests.py`
+//! `INSPECT_MOUNT_TARGETS`), not the fast tier.
 //!
 //! A real daemon `Service` over an installed Store mounts a Workspace in
 //! the kernel; a file is written through the mount; its Commit meets an
@@ -88,6 +90,10 @@ fn serve(
                         overlay_sqlite: Some("fixture-sqlite".into()),
                         store_sqlite: Some("fixture-sqlite".into()),
                         store_session: StoreSession::Quarantined,
+                        build: layerfs_protocol::daemon::DaemonBuild {
+                            stamp: "unknown".to_owned(),
+                            sha256: [0; 32],
+                        },
                     }),
                     Request::EndSession => Reply::SessionEnded,
                     Request::Sdk(_) => {
@@ -219,6 +225,7 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
     // its Commit's outcome is not known: the daemon keeps custody
     let uncertain = harness.service.execute(
         &Request::Commit(CommitControl {
+            caller: None,
             token,
             force: false,
             message: None,

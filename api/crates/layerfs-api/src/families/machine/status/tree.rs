@@ -23,6 +23,7 @@ pub(crate) const CALL: Call = call(
     "a machine and what is on it, from the records; with --full, every level below",
     run,
 )
+.reads()
 .unopened()
 .form(&MACHINE_NODE);
 

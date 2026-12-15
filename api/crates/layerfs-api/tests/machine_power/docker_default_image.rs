@@ -85,8 +85,11 @@ esac
     std::env::set_var("XDG_CACHE_HOME", &cache);
     // a sealed bundle of empty stand-ins, with no image archive yet; its
     // bundle.json names the image's content identity, as every 2.0 bundle's
-    let bundle = tempdir("bundle");
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = tempdir("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::env::set_var("LAYERFS_BUILD", &build);
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         std::fs::write(bundle.join(name), b"").unwrap();
     }
@@ -164,6 +167,6 @@ esac
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(tools);
-    let _ = std::fs::remove_dir_all(bundle);
+    let _ = std::fs::remove_dir_all(build);
     let _ = std::fs::remove_dir_all(cache);
 }

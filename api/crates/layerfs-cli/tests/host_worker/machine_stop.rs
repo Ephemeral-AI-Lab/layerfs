@@ -122,7 +122,10 @@ fn stop_fences_warm_sdk_and_new_cli_calls_until_explicit_start() {
     state(&home, "enabled", "ready");
     assert_ne!(home.ping().get("generation"), Some(&gen));
     assert_eq!(cli(&home, &read).ok(), expected);
-    assert_eq!(proof::commits(&home), history);
+    // read through the CLI, as the worker runs: `proof::commits` reads in
+    // this process, whose idle Store lease would hold the CLI's stop
+    let after = cli(&home, &["commit", "list", "shop/api", "main"]).ok();
+    assert_eq!(after.get("items"), history.get("items"), "{after:?}");
     cli(&home, &stop).ok();
 }
 

@@ -51,6 +51,7 @@ fn a_record_keeps_its_tag_and_program_and_one_from_before_them_decodes() {
     let id = ExecId::parse("e1").unwrap();
     let made = ExecRecord::new(&id, "ab12", ("/w/1", Some("w1"))).started_by(
         Some("dsh:session-7:turn-2"),
+        Some("dsh_session-7"),
         "TOKEN=zq9 npm run build -- --secret=1",
     );
     assert_eq!(made.tag.as_deref(), Some("dsh:session-7:turn-2"));
@@ -71,19 +72,22 @@ fn a_record_keeps_its_tag_and_program_and_one_from_before_them_decodes() {
             ("started", SdkValue::Int(made.started)),
             ("tag", SdkValue::text("dsh:session-7:turn-2")),
             ("program", SdkValue::text("npm")),
+            ("caller", SdkValue::text("dsh_session-7")),
         ])
     );
+    assert_eq!(made.caller.as_deref(), Some("dsh_session-7"));
+    assert_eq!(written.get_text("caller"), Some("dsh_session-7"));
 
     // a tag a log line would not carry is not kept
     let plain = || ExecRecord::new(&id, "ab12", ("/w/1", None));
     for unusable in ["", "a\nb", &"t".repeat(129)] {
         assert_eq!(
-            plain().started_by(Some(unusable), "ls").tag,
+            plain().started_by(Some(unusable), None, "ls").tag,
             None,
             "{unusable:?}"
         );
     }
-    assert_eq!(plain().started_by(None, "ls").tag, None);
+    assert_eq!(plain().started_by(None, None, "ls").tag, None);
 
     // a record written before the fields has neither, and it decodes; a
     // rewrite (a cancel's mark, a stale claim put back) adds neither
@@ -106,7 +110,7 @@ fn running_lists_the_commands_whose_owner_still_runs() {
     let start = |id: &str, workspace: &str, started: i64, route: Route| {
         let id = ExecId::parse(id).unwrap();
         let mut made =
-            ExecRecord::new(&id, workspace, ("/w", None)).started_by(Some("t"), "sleep 20");
+            ExecRecord::new(&id, workspace, ("/w", None)).started_by(Some("t"), None, "sleep 20");
         made.started = started;
         made.route = route;
         Running::start(&dir, "s1", &made, &mut unreached).unwrap()
@@ -118,7 +122,7 @@ fn running_lists_the_commands_whose_owner_still_runs() {
     // another start time (a reused id)
     let stale = |id: &str, owner: SdkValue| {
         let id = ExecId::parse(id).unwrap();
-        let mut made = ExecRecord::new(&id, "aa", ("/w", None)).started_by(None, "npm test");
+        let mut made = ExecRecord::new(&id, "aa", ("/w", None)).started_by(None, None, "npm test");
         made.owner = owner;
         let file = exec::file(&dir, "aa", id.as_str());
         write_entity(&file, &made.encode()).unwrap();

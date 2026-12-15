@@ -181,7 +181,7 @@ fn no_list_get_or_status_call_starts_a_machine() {
     std::env::set_var("LAYERFS_TOOL_FALLBACKS", "");
     let cache = tempdir("cache");
     std::env::set_var("XDG_CACHE_HOME", &cache);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
 
     // no worker recorded
     let home = home_with_stopped_vm("none");

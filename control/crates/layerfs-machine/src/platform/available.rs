@@ -30,10 +30,10 @@ pub fn platforms(home: &Path) -> Outcome {
     });
     let mut tools = adapters::Tools::from_env();
     tools.docker_socket = socket.clone();
-    // a platform that runs a worker needs this build's bundle
+    // a platform that runs a worker needs this build's bundle (beside the CLI)
     let bundle = crate::setup::bundle::bundle()
         .err()
-        .and_then(|_| crate::setup::bundle::bundle_dir("linux").ok())
+        .and_then(|_| crate::setup::bundle::bundle_dir().ok())
         .map(|dir| format!("bundle:{}", dir.display()));
     let rows = adapters::platforms(host)
         .iter()

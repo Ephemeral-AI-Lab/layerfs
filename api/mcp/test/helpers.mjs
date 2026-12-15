@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
+process.env.LAYERFS_CALLER ??= "layerfs-mcp-test";
+
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const SERVER = join(ROOT, "src/server.js");
 export const REPO = fileURLToPath(new URL("../../..", import.meta.url));

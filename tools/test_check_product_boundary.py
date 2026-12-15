@@ -244,6 +244,15 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertTrue(fault_feature_violations(store + 'machine=["store-fault"]\n'))
         self.assertTrue(fault_feature_violations(store + 'default=["layerfs-persistence/store-fault"]\n'))
 
+        stage = Path("control/crates/layerfs-store/src/admin/stage.rs")
+        self.assertFalse(violations(stage, store_switch))
+        self.assertFalse(violations(stage, '#[cfg(not(feature = "store-fault"))]\nmacro_rules! stage { () => {}; }'))
+        cli = '[package]\nname="layerfs-cli"\n[features]\n'
+        self.assertFalse(fault_feature_violations(cli + 'store-fault=["layerfs-store/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(cli + 'store-fault=["layerfs-persistence/store-fault"]\n'))
+        self.assertTrue(fault_feature_violations(cli + 'default=["store-fault"]\n'))
+        self.assertTrue(violations(Path("api/crates/layerfs-cli/src/main.rs"), store_switch))
+
         api = '[package]\nname="layerfs-api"\n'
         self.assertTrue(fault_feature_violations(api + "[features]\nstore-fault=[]\n"))
         self.assertTrue(fault_feature_violations(api + "[features]\ndaemon-fault=[]\n"))
@@ -449,6 +458,12 @@ class ProductBoundaryTests(unittest.TestCase):
         # #833 review: a spawned host worker's descriptors marked close-on-exec
         inherit = Path("engine/crates/layerfs-os/src/process/inherit.rs")
         self.assertFalse(unsafe_violations(inherit, "fn f() { unsafe { command.pre_exec(mark); } }"))
+        # layerfs-project#373 review 7: the CLI's handler after a failed signal wait
+        exit_on = Path("engine/crates/layerfs-os/src/process/exit_on.rs")
+        self.assertFalse(unsafe_violations(exit_on, "fn f() { unsafe { libc::_exit(3) } }"))
+        # layerfs-project#352: freed heap memory given back after a Commit
+        trim = Path("engine/crates/layerfs-os/src/process/trim.rs")
+        self.assertFalse(unsafe_violations(trim, "fn f() { unsafe { libc::malloc_trim(0) }; }"))
         for sibling in ("process/identity.rs", "process/linux.rs", "process/mod.rs", "runtime.rs"):
             with self.subTest(sibling=sibling):
                 path = Path("engine/crates/layerfs-os/src") / sibling

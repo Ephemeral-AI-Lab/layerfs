@@ -711,6 +711,7 @@ impl Service {
                         format!("client unmount: {detail}"),
                         exported,
                         None,
+                        true,
                     ));
                 }
             }
@@ -759,6 +760,7 @@ impl Service {
                         format!("forced client unmount: {detail}"),
                         exported,
                         Some(facts),
+                        true,
                     ));
                 }
             }
@@ -837,6 +839,7 @@ impl Service {
                     exported: None,
                     evidence: Box::new((failure, mount)),
                     forced,
+                    helper_ended: false,
                 },
             ));
         }

@@ -1,7 +1,7 @@
 # The doctors
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Part of the [2.0.0 manual](README.md). Sources: [the calls](calls.md#the-doctors),
 the `doctor` key of `core/docs/issues/call-surface-2-0/calls.json`, and the
@@ -21,7 +21,7 @@ command as `fix`, and you decide whether to run it.
 | --- | --- |
 | `layerfs home doctor [--full]` | The home, then each machine, Store and bucket |
 | `layerfs machine doctor <machine> [--full]` | The machine, then its worker, its Sandboxes and its reach of each PostgreSQL Store |
-| `layerfs store doctor <store> [--machine M] [--full]` | The Store (connection, identity, format, mount holders, backups), then each of its projects |
+| `layerfs store doctor <store> [--machine M] [--full]` | The Store (connection, identity, format, mount holders, backups, and what an ended operation left, which it reports and never deletes), then each of its projects |
 | `layerfs sandbox doctor <sandbox> [--full]` | The Sandbox's runtime, then each of its daemons (one per Store) |
 | `layerfs workspace doctor <sandbox>:<workspace>` | One Workspace: listed by its daemon, its root answers, no uncertain outcome |
 | `layerfs project doctor <project>` | The project's record, its Store's own list and its manifest |

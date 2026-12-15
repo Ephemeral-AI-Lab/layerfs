@@ -17,8 +17,8 @@ composition belongs under [api/](../api/AGENTS.md). Neither layer is a fallback
 implementation for core. The retired v0.1.6 reference remains absent; its recovery
 tag and historical evidence are described in the root guide.
 
-Start with the [cluster-one handbook](../docs/general/cluster_one_handbook.md)
-and [CAS/CDC/delta guide](../docs/general/cas_cdc_deltaencoding_handbook.md).
+Start with the [cluster-one handbook](../docs/develop/cluster_one_handbook.md)
+and [CAS/CDC/delta guide](../docs/develop/cas_cdc_deltaencoding_handbook.md).
 Preserve canonical compatibility, public ports, source pins and limitations.
 For Workspace integration also read the
 [architecture guide](../docs/architecture/README.md) and the relevant engine

@@ -25,7 +25,7 @@ const RELATED: Related = Related {
     sandboxes_on: none,
     hosted_on: none,
     can_remove: free,
-    can_stop: free,
+    close_on: |_, _, _, _| Ok(layerfs_machine::Closed::default()),
     can_change: free,
 };
 
@@ -40,9 +40,12 @@ fn scratch(tag: &str) -> PathBuf {
     path
 }
 
-fn bundle(root: &Path) -> PathBuf {
-    let dir = root.join("bundle");
-    std::fs::create_dir(&dir).unwrap();
+/// A build folder under `root` (answered) whose bundle,
+/// `bundle/linux-<arch>/`, holds empty binaries.
+fn build(root: &Path) -> PathBuf {
+    let build = root.join("build");
+    let dir = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    std::fs::create_dir_all(&dir).unwrap();
     for name in ["layerfs", "layerfs-daemon", "layerfs-sandbox-helper"] {
         std::fs::write(dir.join(name), b"").unwrap();
     }
@@ -51,7 +54,7 @@ fn bundle(root: &Path) -> PathBuf {
         r#"{"hash":"0123abcd","protocol":3}"#,
     )
     .unwrap();
-    dir
+    build
 }
 
 /// A docker CLI that always reports a running worker container and accepts
@@ -77,17 +80,29 @@ esac
     script
 }
 
+/// `machine.start` of machine `name`: the one call that starts a machine.
+fn start(home: &Path, name: &str) -> layerfs_home::reply::outcome::Outcome {
+    let mut sink = |_| {};
+    let name = layerfs_home::names::MachineName::parse(name).unwrap();
+    layerfs_machine::start(
+        home,
+        &name,
+        RELATED,
+        &mut layerfs_home::reply::events::Events::new(&mut sink),
+    )
+}
+
 #[test]
 fn a_start_that_cannot_stop_the_old_worker_mints_no_incarnation() {
     let root = scratch("unconfirmed-stop");
-    let dir = bundle(&root);
+    let dir = build(&root);
     docker_that_does_not_stop(&root);
     let old_path = std::env::var_os("PATH").unwrap();
     std::env::set_var(
         "PATH",
         format!("{}/bin:{}", root.display(), old_path.to_string_lossy()),
     );
-    std::env::set_var("LAYERFS_BUNDLE", &dir);
+    std::env::set_var("LAYERFS_BUILD", &dir);
 
     let home_dir = root.join("home");
     let id = disk::ensure(&home_dir).unwrap().id;
@@ -100,7 +115,7 @@ fn a_start_that_cannot_stop_the_old_worker_mints_no_incarnation() {
         .write(&home_dir)
         .unwrap();
 
-    let refusal = layerfs_machine::running(&home_dir, "docker", RELATED).unwrap_err();
+    let refusal = start(&home_dir, "docker").unwrap_err();
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
     assert!(
         refusal.message.contains("did not stop"),
@@ -115,6 +130,6 @@ fn a_start_that_cannot_stop_the_old_worker_mints_no_incarnation() {
     assert!(!disk::paths::worker_record(&home_dir, "docker").is_file());
 
     std::env::set_var("PATH", old_path);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     std::fs::remove_dir_all(root).unwrap();
 }

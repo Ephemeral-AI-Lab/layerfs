@@ -126,12 +126,12 @@ Samples:        one per arm; host load <1-min load> (recorded, not a reason to r
 
 - This lesson is about comparing counts. Which cache state may support a timing
   claim is governed by the
-  [measurement workflow §1](../../general/agent-measurement-policy.md#1-a-warm-cache-must-never-credit-a-measured-phase):
+  [measurement workflow §1](../../policy/agent-measurement-policy.md#1-a-warm-cache-must-never-credit-a-measured-phase):
   a warm cache must never credit a measured phase. Nothing here relaxes that.
   Warm counts are useful for diagnosis; they never qualify a timed result.
 - One sample per case and arm stays the rule
   ([AGENTS.md, Measurements](../../../AGENTS.md#measurements);
-  [workflow §3](../../general/agent-measurement-policy.md#3-running-a-measurement)).
+  [workflow §3](../../policy/agent-measurement-policy.md#3-running-a-measurement)).
   The template records host load so a reader can weigh a time. It does not license
   a rerun of an arm whose number came out inconvenient.
 - Restating a cap under the right state is not a pass. A cap changes only by an

@@ -497,8 +497,9 @@ impl CliMemS3 {
         let endpoint = format!("http://{addr}");
         let done = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&done);
-        let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        // Object key -> (body, headers).
+        type Objects = HashMap<String, (Vec<u8>, Vec<(String, String)>)>;
+        let objects: Arc<Mutex<Objects>> = Arc::new(Mutex::new(HashMap::new()));
 
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Acquire) {

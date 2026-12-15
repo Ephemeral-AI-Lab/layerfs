@@ -91,10 +91,27 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `point` (or its real path) is a mount point now.
+/// The mount points of `points` in the mount table now, each matched as
+/// [`still_mounted`] matches it.
+pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for point in points {
+        if still_mounted(point)? {
+            found.push(point.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `point` is a mount point now, matched by its path or by its
+/// folder's real path and its own name (the table names real paths): the
+/// point itself is never resolved or `stat`ed, which can block on a FUSE
+/// mount whose daemon hangs.
 fn still_mounted(point: &Path) -> io::Result<bool> {
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let real = point.canonicalize().ok();
+    let real = (point.parent().and_then(|parent| parent.canonicalize().ok()))
+        .zip(point.file_name())
+        .map(|(parent, name)| parent.join(name));
     Ok(crate::backend::namespaces::linux::mounts::table(&table)
         .iter()
         .any(|(_, at, _)| at == point || real.as_deref() == Some(at.as_path())))

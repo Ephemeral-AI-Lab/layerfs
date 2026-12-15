@@ -503,7 +503,7 @@ impl<'a> PoolingLeaf<'a> {
     }
     /// Builds the same physical body without parsing the canonical leaf again.
     pub fn body(&self, ordinals: &[u32]) -> ContentResult<Vec<u8>> {
-        if ordinals.len() != self.leaf.rows.len() || ordinals.iter().any(|ordinal| *ordinal == 0) {
+        if ordinals.len() != self.leaf.rows.len() || ordinals.contains(&0) {
             return Err(ContentError::InvalidRecord("pooled ordinal count"));
         }
         let mut body = Vec::with_capacity(pooled_physical_length(self.canonical.len())?);

@@ -21,8 +21,10 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
         // such an answer (a send or connect failure, or a refusal before any
         // effect) has no stage.
         // A forced teardown's abort and detach dispositions travel too: a
-        // detach the kernel refused `EBUSY` is the one custody a later
-        // unmount or force may ask again (#538).
+        // detach that did not happen (refused `EBUSY`, #538, or failed,
+        // #1230) is the one custody a later unmount or force may ask again.
+        // The message ends with the custody's own words (what `umount`
+        // printed, for an NFS client unmount): the record keeps no other copy.
         OperationCause::Retained(custody) => {
             let mut detail = vec![
                 ("stage", SdkValue::text(stage_text(custody.stage))),
@@ -33,18 +35,29 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
                 detail.push(("abort", text(&facts.abort)));
                 detail.push(("detach", text(&facts.detach)));
             }
-            let busy = custody.forced.as_ref().is_some_and(|facts| {
-                facts.abort == AbortDisposition::Written && facts.detach == DetachDisposition::Busy
-            });
+            let at_detach = custody.stage == TeardownStage::Detach;
+            let forced = |detach: DetachDisposition| {
+                custody.forced.as_ref().is_some_and(|facts| {
+                    facts.abort == AbortDisposition::Written && facts.detach == detach
+                })
+            };
+            let advice = if at_detach && forced(DetachDisposition::Busy) {
+                "aborted; a process still holds the mount, so the kernel refused its detach; unmount again with `--force` once it exits".to_owned()
+            } else if at_detach && forced(DetachDisposition::Failed) {
+                "aborted; the detach failed, so the mount is still held; once its cause is gone, a later `--force` unmount may ask for it again".to_owned()
+            } else if at_detach && custody.forced.is_none() {
+                "the mount was not detached and is still held; one `--force` unmount may finish it".to_owned()
+            } else {
+                format!(
+                    "teardown custody retained at {}; do not resend",
+                    stage_text(custody.stage)
+                )
+            };
             Some(SdkRefusal {
                 code: "Failed".to_owned(),
-                message: if busy && custody.stage == TeardownStage::Detach {
-                    "aborted; a process still holds the mount, so the kernel refused its detach; unmount again with `--force` once it exits".to_owned()
-                } else {
-                    format!(
-                        "teardown custody retained at {}; do not resend",
-                        stage_text(custody.stage)
-                    )
+                message: match custody.detail.trim() {
+                    "" => advice,
+                    cause => format!("{advice}: {cause}"),
                 },
                 detail: SdkValue::Map(
                     detail.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
@@ -175,6 +188,17 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
         },
     };
     layerfs_home::reply::outcome::with_fix(refusal, "layerfs home doctor")
+}
+
+/// The refusal of a daemon whose Hello this build could not read (a daemon
+/// of another LayerFS build, one-root §3.4): [`unreadable`]'s for a read.
+pub(crate) fn unreadable_hello() -> SdkRefusal {
+    unreadable(&layerfs_protocol::daemon::Request::Hello(
+        layerfs_protocol::daemon::HelloRequest {
+            expected_instance: None,
+            wait_for_store: false,
+        },
+    ))
 }
 
 /// A retained teardown stage as the machine's unmount record writes it.

@@ -32,8 +32,8 @@ The previous [0.1.2 manual](../0.1.2/README.md) remains its historical contract;
 its unchanged-five-table and blanket protocol compatibility statements do not
 describe 0.1.3.
 
-The [changelog](../../releases/v0.1.3/CHANGELOG.md) summarizes the release, and
-the [engineering account](../../releases/v0.1.3/engineering.md) explains the
+The [changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.3/CHANGELOG.md) summarizes the release, and
+the [engineering account](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.3/engineering.md) explains the
 benchmark-driven changes. The [development checkpoint
 evidence](../../roadmap/0.1/0.1.3/checkpoint-evidence/README.md) retains exact
 source identities, measurement boundaries and verification coverage. Historical

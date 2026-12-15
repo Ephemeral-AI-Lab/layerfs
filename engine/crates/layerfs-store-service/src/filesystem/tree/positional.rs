@@ -19,7 +19,6 @@ use layerfs_content::{
         directory::read::{list_after, DirectoryReadWork},
         pages::DirectoryRoot,
     },
-    merge::Rule,
     object::inode_leaf::InodeKind,
     AuthenticatedObjects,
 };
@@ -746,14 +745,15 @@ impl Page<'_> {
     }
 }
 
-/// One page of the paths under `path` that match the glob `pattern` and
-/// that `filters` do not leave out. The walk starts from `entry`, the
-/// call's one lookup (#818 R3), and reads through its `memo`.
+/// One page of the paths under `path` that one of `globs` matches and
+/// that `filters` do not leave out, each `{ path, type, inode }` as a
+/// folder listing's entry. The walk starts from `entry`, the call's one
+/// lookup (#818 R3), and reads through its `memo`.
 #[allow(clippy::too_many_arguments)]
 pub fn glob<'a>(
     memo: Memo<'a>,
     snap: &'a Snap,
-    pattern: &str,
+    globs: &search::Globs,
     path: &str,
     entry: Option<EntryFacts>,
     seen: &Visibility,
@@ -763,7 +763,6 @@ pub fn glob<'a>(
     after_path: Option<&str>,
     wide: bool,
 ) -> Answer {
-    let rule = Rule::glob(pattern);
     let effective_pos = if after_path.is_some() { 0 } else { pos };
     let mut skeleton = header(snap, path);
     skeleton.extend(paging_fields());
@@ -772,7 +771,7 @@ pub fn glob<'a>(
     let mut last_path: Option<String> = None;
     // Only the folders the pattern's literal leading folders allow.
     let top = super::super::root::found(snap, path, entry)?;
-    let within = walk::leading(pattern);
+    let within = globs.leading();
     let excluded = |file: &str| filters.excluded(file);
     walk::walk_excluding_after(
         memo,
@@ -784,20 +783,23 @@ pub fn glob<'a>(
         after_path,
         false,
         excluded,
-        |file, _| {
+        |file, entry| {
             if seen.hidden(file).is_some() {
                 return Ok(true);
             }
-            if !rule.matches_path(file) {
+            if !globs.matches_path(file) {
                 return Ok(true);
             }
             if found < effective_pos {
                 found += 1;
                 return Ok(true);
             }
-            // The path answers twice on a page it ends: as item and cursor.
-            let cost = facts::value_bytes(&SdkValue::text(file)) + 1;
-            if !args::admit(items.len(), limit, spent, 2 * cost, room, || {
+            let item = glob_item(file, &entry);
+            // The path answers twice on a page it ends: in its item and as
+            // the cursor.
+            let cost = facts::value_bytes(&item) + 1;
+            let cursor = facts::value_bytes(&SdkValue::text(file));
+            if !args::admit(items.len(), limit, spent, cost + cursor, room, || {
                 format!("path {file}")
             })? {
                 more = true;
@@ -805,7 +807,7 @@ pub fn glob<'a>(
             }
             spent += cost;
             last_path = Some(file.to_owned());
-            items.push(SdkValue::text(file));
+            items.push(item);
             Ok(true)
         },
     )?;
@@ -823,4 +825,14 @@ pub fn glob<'a>(
         ("nextAfterPath", next_after),
     ]);
     answer(fields)
+}
+
+/// One path a glob matched, as a folder listing's entry: `{ path, type,
+/// inode }`.
+pub fn glob_item(path: &str, entry: &EntryFacts) -> SdkValue {
+    SdkValue::map([
+        ("path", SdkValue::text(path)),
+        ("type", SdkValue::text(kind_name(entry.value.kind))),
+        ("inode", SdkValue::Int(entry.serial as i64)),
+    ])
 }

@@ -153,23 +153,30 @@ mod machines {
             State::Ready
         );
         // what a live read or a start found stays until it changes
+        // a worker of another build is replaced by a start, which closes
+        // the Sandboxes on the machine (one root, one build, 2026-12-09)
         let outdated = dev("running").broken_as(Reason::Outdated, "worker of another build");
-        assert_eq!(
-            broken(&outdated.recorded(0)),
-            (
-                Reason::Outdated,
-                Some("layerfs machine stop dev && layerfs machine start dev")
-            )
-        );
+        assert_eq!(broken(&outdated.recorded(0)), (Reason::Outdated, None));
         let on_it = outdated.recorded(2);
-        assert_eq!(
-            broken(&on_it).1,
-            Some("layerfs machine stop dev --force && layerfs machine start dev")
-        );
+        assert_eq!(broken(&on_it).1, None);
         assert_eq!(
             outdated.message(&on_it, 2).as_deref(),
-            Some("worker of another build; 2 Sandboxes are on it")
+            Some(
+                "worker of another build; 2 Sandboxes are on it, which `layerfs machine start dev` \
+                 closes"
+            )
         );
+        // the verdict is a reason like any other, kept in `reason`
+        assert_eq!(outdated.reason(), Some(Reason::Outdated));
+        assert_eq!(
+            outdated.field("error"),
+            Some(&SdkValue::text("worker of another build"))
+        );
+        // a mended record is not broken
+        assert_eq!(outdated.clone().mended().reason(), None);
+        assert_eq!(outdated.clone().mended().recorded(0), State::Ready);
+        let silent = outdated.broken_as(Reason::NotAnswering, "no answer");
+        assert_eq!(broken(&silent.recorded(0)), (Reason::NotAnswering, None));
         let down = dev("stopped").broken_as(Reason::EngineDown, "Docker does not answer");
         let fix = if cfg!(target_os = "macos") {
             "open -a Docker"
@@ -223,10 +230,7 @@ mod machines {
         );
         // a gone owner (id 0): dead create reads broken failed; dead remove/start/stop are ignored on read
         let unresolved = held("machine.create", 0, true);
-        assert_eq!(
-            broken(&unresolved.recorded(0)),
-            (Reason::Failed, Some("layerfs machine start dev"))
-        );
+        assert_eq!(broken(&unresolved.recorded(0)), (Reason::Failed, None));
         let lost_start = held("machine.start", 0, true);
         assert_eq!(lost_start.recorded(0), State::Ready);
         let stale = held("machine.remove", 0, false);
@@ -419,6 +423,23 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
         sandbox_with(false, Some(("sandbox.create", 0, true))).status(&ready),
         broken(Reason::Missing)
     );
+    // a home record a `native` start wrote its `runtime_id` into before
+    // its create answered (a create that died between the two): still no
+    // runtime, as every operation's `free()` says; only a worker's own
+    // record of a Sandbox it started counts a `runtime_id` without an `id`
+    let pending = layerfs_sandbox::record::SandboxRecord::from_record(
+        "b",
+        value(r#"{"name":"b","runtime_id":"c0ffee"}"#),
+    );
+    assert_eq!(pending.status(&ready), broken(Reason::Missing));
+    assert!(!pending.has_runtime() && pending.has_runtime_in_worker());
+    assert_eq!(pending.status_in_worker(), State::Ready);
+    // one whose runtime ended (`id: null`) has none on either side
+    let ended = layerfs_sandbox::record::SandboxRecord::from_record(
+        "b",
+        value(r#"{"name":"b","runtime_id":"c0ffee","id":null}"#),
+    );
+    assert_eq!(ended.status_in_worker(), broken(Reason::Missing));
     let lost_remove = sandbox_with(true, Some(("sandbox.remove", 0, true)));
     lost_remove.free().unwrap();
     let op = lost_remove.op().unwrap();

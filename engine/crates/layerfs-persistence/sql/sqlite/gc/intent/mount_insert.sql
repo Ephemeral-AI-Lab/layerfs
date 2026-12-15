@@ -5,6 +5,9 @@
 -- The Branch check carries #814 fix A's admission rule too: the Branch is
 -- live, its stack is not retired, and the live `layer_stack` row exists, so
 -- a fast-path admission refuses exactly what `validate_scope` refuses.
+-- A merge or publish is no conflict: it holds GC away as a mount does, and
+-- each publishes under a compare-and-set on its target head, so a mount of any
+-- Branch, the target included, shares the project with it.
 -- Returns zero rows whenever the Branch is missing/retired, any live operation
 -- conflicts in scope, or `op_id` already exists (retry or retained `done`), so
 -- the caller falls through inside the same transaction to settle dead intents
@@ -28,7 +31,7 @@ SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, ($13 <> 0), $14,
            SELECT 1
              FROM gc_intent g
             WHERE g.state <> 'done'
-              AND g.kind IN ('init', 'merge', 'removal', 'compaction')
+              AND g.kind IN ('init', 'removal', 'compaction')
               AND (
                   g.scope_kind = 'store'
                   OR (g.scope_kind = 'project' AND g.scope_id = $17)

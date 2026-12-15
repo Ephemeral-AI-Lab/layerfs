@@ -1,0 +1,180 @@
+"""Focused tests for the issue check in evidence.py and the triage plan."""
+
+import unittest
+
+import triage
+
+evidence = triage.evidence
+REPO = "Ephemeral-AI-Lab/layerfs"
+EXISTING = {"P0", "P1", "P2", "P3", "bug", "new feature", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
+
+
+def issue_block(tag, kind="issue"):
+    """A real block made by evidence.block, for an issue with no failures."""
+    made = {
+        "format": evidence.FORMAT,
+        "kind": kind,
+        "tag": tag,
+        "environment": {
+            "layerfs": {"version": "2.0.0", "commit": "0123456789abcdef", "dirty": False},
+            "host": {"system": "Linux", "release": "6.8", "arch": "x86_64"},
+            "sandboxes": [],
+            "stores": [],
+        },
+        "summary": {
+            "first_at": "2026-12-12T00:00:00Z",
+            "last_at": "2026-12-12T00:00:01Z",
+            "last_ms": 5,
+            "calls": 2,
+            "callers": 1,
+            "refused": {},
+            "time": {"exec_ms": 1, "workspace_commit_ms": 0, "other_ms": 4},
+            "speed": {},
+            "used": {"file read": 2},
+        },
+        "failures": [],
+    }
+    return evidence.block(made)
+
+
+def item(body, labels=(), pr=False):
+    made = {"body": body, "labels": [{"name": name} for name in labels], "state": "open"}
+    if pr:
+        made["pull_request"] = {}
+    return made
+
+
+class ProposedLabelTests(unittest.TestCase):
+    def test_inline_line_and_form_heading_both_read(self):
+        self.assertEqual(evidence.proposed_labels("x\nProposed labels: P2, bug, `api/sdk`\n"), ["P2", "bug", "api/sdk"])
+        self.assertEqual(evidence.proposed_labels("### Proposed labels\n\nP3, docs\n"), ["P3", "docs"])
+        self.assertEqual(evidence.proposed_labels("### Proposed labels\n\n_No response_\n"), [])
+        self.assertIsNone(evidence.proposed_labels("### Summary\n\nnothing\n"))
+
+    def test_problems_name_each_wrong_label(self):
+        problems = evidence.label_problems(["bug", "api", "enhancement", "needs-evidence"], EXISTING)
+        self.assertIn("proposed label `api` is not a label of this repository", problems)
+        self.assertIn("proposed label `enhancement` is retired (see the label table)", problems)
+        self.assertIn("proposed label `needs-evidence` is set by triage, not proposed", problems)
+        self.assertTrue(any("0 priorities" in problem for problem in problems))
+        self.assertEqual(evidence.label_problems(["P2", "bug", "api/sdk", "postgresql"], EXISTING), [])
+        self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "bug", "docs"], EXISTING)))
+        self.assertTrue(evidence.label_problems(None, EXISTING)[0].startswith("no `Proposed labels:` line"))
+
+
+class IssueRouteTests(unittest.TestCase):
+    def judge(self, body, number=7):
+        route, _, problems = evidence.judge_issue(body, REPO, number, EXISTING)
+        return route, problems
+
+    def test_block_with_this_issues_tag_passes(self):
+        body = "### Summary\n\nx\n\n" + issue_block("gh:layerfs:7") + "\nProposed labels: P2, bug\n"
+        self.assertEqual(self.judge(body), ("evidence", []))
+
+    def test_block_from_another_issue_fails(self):
+        route, problems = self.judge(issue_block("gh:layerfs:8") + "\nProposed labels: P2, bug\n")
+        self.assertEqual(route, "evidence")
+        self.assertEqual(problems, ["the block's tag is gh:layerfs:8, not gh:layerfs:7, this issue's tag"])
+
+    def test_edited_block_fails(self):
+        body = issue_block("gh:layerfs:7").replace("Calls:** 2", "Calls:** 3") + "\nProposed labels: P2, bug\n"
+        self.assertIn("the readable part was edited: it is not what evidence.json renders", self.judge(body)[1])
+
+    def test_cannot_run_must_be_the_first_line_and_show_output(self):
+        good = "Cannot run LayerFS\n\n```\nnpm ERR! EBADPLATFORM\n```\n\nProposed labels: P1, bug\n"
+        self.assertEqual(self.judge(good), ("cannot-run", []))
+        self.assertEqual(
+            self.judge("### Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, bug\n")[0], "cannot-run"
+        )
+        route, problems = self.judge("Cannot run LayerFS\n\nit fails\n\nProposed labels: P1, bug\n")
+        self.assertEqual(route, "cannot-run")
+        self.assertEqual(len(problems), 1)
+        route, problems = self.judge("### Summary\n\nCannot run LayerFS — by inspection\n\nProposed labels: P1, bug\n")
+        self.assertIsNone(route)
+        self.assertTrue(problems[0].startswith("no layerfs-evidence block"))
+
+    def test_feature_request_needs_no_block(self):
+        self.assertEqual(self.judge("### Problem\n\nx\n\nProposed labels: P3, new feature, api/sdk\n"), ("feature", []))
+
+
+class PlanTests(unittest.TestCase):
+    def plan(self, made, comments=(), labeller=None, owners=("owner",)):
+        return triage.plan(REPO, 7, made, EXISTING, list(comments), labeller, set(owners))
+
+    def test_p0_added_by_someone_else_is_removed(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, bug\n"
+        steps = self.plan(item(body, ["P0", "bug"]), labeller="maintainer")
+        self.assertIn("P0", steps["remove"])
+        self.assertIn("P1", steps["add"])
+        self.assertIn("only the owner sets it", steps["comment"])
+        kept = self.plan(item(body, ["P0", "bug"]), labeller="owner")
+        self.assertNotIn("P0", kept["remove"])
+        self.assertEqual(kept["add"], ["cannot-run"])
+        self.assertIsNone(kept["comment"])
+
+    def test_failing_issue_gets_label_type_and_one_comment_edited_in_place(self):
+        body = "### Summary\n\nbroken\n\nProposed labels: P2, bug\n"
+        steps = self.plan(item(body))
+        self.assertEqual(steps["add"], ["P2", "bug", "needs-evidence"])
+        self.assertTrue(steps["comment"].startswith(triage.MARKER))
+        self.assertIsNone(steps["comment_id"])
+        again = self.plan(item(body, steps["add"]), comments=[{"id": 9, "body": steps["comment"]}])
+        self.assertEqual((again["add"], again["remove"], again["comment"]), ([], [], None))
+
+    def test_passing_issue_clears_triage_labels_and_says_so(self):
+        body = issue_block("gh:layerfs:7") + "\nProposed labels: P2, bug\n"
+        old = {"id": 9, "body": triage.MARKER + "\n\nold problems"}
+        steps = self.plan(item(body, ["needs-evidence", "P2", "bug"]), comments=[old])
+        self.assertEqual((steps["add"], steps["remove"]), ([], ["needs-evidence"]))
+        self.assertEqual(steps["comment_id"], 9)
+        self.assertIn("checks pass", steps["comment"])
+
+    def test_feature_waits_for_a_maintainers_approval(self):
+        body = "### Problem\n\nx\n\nProposed labels: P3, new feature\n"
+        self.assertIn("awaiting-approval", self.plan(item(body))["add"])
+        stranger = {"id": 1, "author_association": "NONE", "body": "Implementation approval: approved"}
+        self.assertIn("awaiting-approval", self.plan(item(body), comments=[stranger])["add"])
+        maintainer = {"id": 2, "author_association": "MEMBER", "body": "Implementation approval: approved"}
+        steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[maintainer])
+        self.assertEqual(steps["remove"], ["awaiting-approval"])
+
+    def test_an_owner_approves_whatever_its_association(self):
+        # a private member of the organization reads as CONTRIBUTOR to the workflow
+        body = "### Problem\n\nx\n\nProposed labels: P3, new feature\n"
+        owner = {"id": 3, "author_association": "CONTRIBUTOR", "user": {"login": "owner"},
+                 "body": "Implementation approval\n\nApproved as proposed."}
+        steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[owner])
+        self.assertEqual(steps["remove"], ["awaiting-approval"])
+        other = dict(owner, user={"login": "someone"})
+        self.assertIn("awaiting-approval", self.plan(item(body), comments=[other])["add"])
+
+    def test_the_scheduled_run_takes_pull_requests_updated_within_the_window(self):
+        now = triage.datetime(2026, 12, 13, 12, 0, tzinfo=triage.timezone.utc)
+        pulls = [
+            {"number": 1, "updated_at": "2026-12-13T11:59:00Z"},
+            {"number": 2, "updated_at": "2026-12-13T11:00:00Z"},
+            {"number": 3, "updated_at": "2026-12-13T10:59:59Z"},
+        ]
+        self.assertEqual(triage.recent(pulls, 60, now), [1, 2])
+        self.assertEqual(triage.recent([], 60, now), [])
+
+    def test_proposed_labels_fill_only_empty_kinds(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, bug, api/sdk, postgresql\n"
+        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "bug", "cannot-run"])
+        corrected = self.plan(item(body, ["P1", "setting", "engine/commit", "cannot-run"]))
+        self.assertEqual((corrected["add"], corrected["remove"]), ([], []))
+
+    def test_proposed_p0_is_applied_to_a_pr_but_never_an_issue(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, bug\n"
+        self.assertEqual(self.plan(item(body))["add"], ["bug", "cannot-run"])
+        self.assertTrue(triage.from_proposal("Proposed labels: P0, bug\n", EXISTING, set(), True) >= {"P0"})
+
+    def test_unknown_proposed_names_are_skipped_and_reported(self):
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: bug, api, build\n"
+        steps = self.plan(item(body))
+        self.assertEqual(steps["add"], ["bug", "cannot-run", "needs-evidence"])
+        self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 //! A call prints its readable answer on stdout, or one JSON line with
-//! `--json`. A refusal goes to stderr in the same form, with exit 125 (130 when `Stopped`).
+//! `--json`. A refusal goes to stderr in the same form, with exit 125 (130 when `Stopped`;
+//! 3 when a second signal ends the process before the answer is written in full).
 use crate::run::{REFUSED, STOPPED};
 use layerfs_api::{json, Form, NodeKind, Part, Status};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -402,9 +403,12 @@ const BYTE_PHASES: [&str; 9] = [
 ];
 
 /// One progress event as the terminal line shows it, `elapsed` seconds
-/// after the first: `done`/`total` in bytes (with a rate) only in a phase
+/// after its phase's first ([`PhaseClock`]): `done`/`total` in bytes (with a rate) only in a phase
 /// that moves bytes, else as plain counts (a doctor's or a create's steps;
-/// conformance R4 F8).
+/// conformance R4 F8). A byte phase with a known `total` above 0 adds the
+/// share done, `floor(100 × done / total)` capped at 100, and, once the
+/// rate is measured over at least 1 s with `done` above 0, the time left at
+/// that rate: `phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`.
 pub fn progress_line(phase: &str, done: Option<i64>, total: Option<i64>, elapsed: f64) -> String {
     let bytes = BYTE_PHASES.contains(&phase);
     let shown = |n: i64| match bytes {
@@ -417,12 +421,60 @@ pub fn progress_line(phase: &str, done: Option<i64>, total: Option<i64>, elapsed
         if let Some(total) = total {
             status.push_str(&format!("/{}", shown(total)));
         }
+        let known = total.filter(|&total| bytes && total > 0);
+        if let Some(total) = known {
+            let share = (i128::from(done.max(0)) * 100 / i128::from(total)).min(100);
+            status.push_str(&format!("  {share}%"));
+        }
         if bytes && elapsed > 0.5 && done > 0 {
             let rate = (done as f64) / elapsed;
-            status.push_str(&format!("  ({}/s)", format_size(rate as i64)));
+            let left = match known {
+                Some(total) if elapsed >= 1.0 => {
+                    let seconds = (total.saturating_sub(done).max(0) as f64 / rate).ceil();
+                    format!(", ~{} left", time_left(seconds as u64))
+                }
+                _ => String::new(),
+            };
+            status.push_str(&format!("  ({}/s{left})", format_size(rate as i64)));
         }
     }
     status
+}
+
+/// Where the progress line's rate is measured from: the first event of
+/// the phase it is shown for. Each phase counts its own `done` from 0, so a
+/// call with several byte phases (`store.move`, `backup.create`) starts the
+/// clock again at each phase change; the time spent in earlier phases would
+/// otherwise lower the rate and raise the time left.
+#[derive(Debug, Default)]
+pub struct PhaseClock {
+    phase: String,
+    start: Option<std::time::Instant>,
+}
+
+impl PhaseClock {
+    /// Seconds from the first event of `phase` (in a row) to `now`.
+    pub fn elapsed(&mut self, phase: &str, now: std::time::Instant) -> f64 {
+        match self.start {
+            Some(start) if self.phase == phase => (now - start).as_secs_f64(),
+            _ => {
+                self.phase.clear();
+                self.phase.push_str(phase);
+                self.start = Some(now);
+                0.0
+            }
+        }
+    }
+}
+
+/// A time left as the progress line shows it: `~Ns` under a minute, `~Nm`
+/// under an hour, else `~NhMm` (whole minutes and hours, rounded down).
+fn time_left(seconds: u64) -> String {
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m", seconds / 60),
+        _ => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 /// Formats byte counts as human units (B, KiB, MiB, GiB, TiB, PiB).
@@ -628,7 +680,8 @@ fn state(row: &SdkValue) -> String {
 /// state keeps its STATE column when every row left `state: ready` out, in
 /// the place its long form gives it; the STATE cell carries the row's
 /// reason and what blocks it ([`state`]). A row's fix and message are
-/// lines under the table, named by the row's first cell. A `*_not_listed`
+/// lines under the table, named by the row's first cell; a message cut
+/// short (`message_truncated`) ends in `…` and takes no column. A `*_not_listed`
 /// flag is no column: a note under the table names the rows it is set on.
 fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
     let mut columns: Vec<&str> = Vec::new();
@@ -642,6 +695,7 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
                     }
                 } else if scalar(value)
                     && !BESIDE.contains(&key.as_str())
+                    && key != "message_truncated"
                     && !columns.contains(&key.as_str())
                 {
                     columns.push(key);
@@ -706,12 +760,16 @@ fn table(rows: &[SdkValue], declared: Option<&Form>, pad: &str) -> String {
     let beside: Vec<(String, String)> = (rows.iter().zip(&cells))
         .flat_map(|(row, cells)| {
             BESIDE.iter().filter_map(move |key| {
-                let said = row.get_text(key)?;
+                let mut said = row.get_text(key)?.to_owned();
+                if *key == "message" && row.get("message_truncated") == Some(&SdkValue::Bool(true))
+                {
+                    said.push_str(" …");
+                }
                 let named = match *key {
                     "fix" => format!("fix {}:", cells[0]),
                     _ => format!("{}:", cells[0]),
                 };
-                Some((named, said.to_owned()))
+                Some((named, said))
             })
         })
         .collect();

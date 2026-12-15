@@ -9,8 +9,8 @@
 //! for a Sandbox's init: its root is this host's `/` and its mount table
 //! this host's, which is every part of the read but a mount namespace of
 //! its own (NOT_RUN here: making one needs a privilege the test host does
-//! not give). The run folder is under `/tmp`, where a read from `/`
-//! reaches it.
+//! not give). The run folder is under the temporary folder (`/tmp` when
+//! that is in `/layerfs/home`), where a read from `/` reaches it.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{paths, write_record};
 use layerfs_os::process::LocalProcess;
@@ -69,8 +69,21 @@ fn nobody() -> Recorded {
     (4_000_000, 1, format!("{:032x}", 7))
 }
 
+/// Where a fixture's scratch folder goes: the temporary folder, or `/tmp`
+/// when that is under `/layerfs/home`, as in a LayerFS Sandbox whose
+/// `TMPDIR` is in its home. The stand-in init's root is this host's `/`,
+/// where a path under `/layerfs/home` names the Sandbox's home, not its run
+/// folder.
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir();
+    match dir.starts_with(layerfs_sandbox::SANDBOX_HOME) {
+        true => PathBuf::from("/tmp"),
+        false => dir,
+    }
+}
+
 fn fixture(tag: &str, runtime: &'static str, live: bool) -> Fixture {
-    let scratch = std::env::temp_dir().join(format!(
+    let scratch = temp_dir().join(format!(
         "rfiles-{tag}-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)

@@ -100,6 +100,7 @@ pub fn commit(service: &Service, token: WorkspaceToken, message: &str) -> Result
             token,
             force: false,
             message: Some(message.into()),
+            caller: None,
             expected: None,
         }))
         .map(|success| success.reply)

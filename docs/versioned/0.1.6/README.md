@@ -35,7 +35,7 @@ Explicit compaction stays removed by the earlier owner decision.
    (`truncate` route migration, Commit `previous_head`, failed-publication retry).
 5. Three new benchmark families and three extended ones — multi-branch graphs,
    longer histories, concurrent workspaces and retained-state access.
-   [Full changelog](../../../docs/releases/v0.1.6/CHANGELOG.md).
+   [Full changelog](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.6/CHANGELOG.md).
 
 ## Read this manual
 

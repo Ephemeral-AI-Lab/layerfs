@@ -21,19 +21,21 @@ const DEPLOYED: &str = "abcd0123";
 /// The tests here set the process's trace settings: one at a time.
 static SETTINGS: Mutex<()> = Mutex::new(());
 
-/// A fresh folder `tag` holding a bundle of [`DEPLOYED`], named by
-/// `LAYERFS_BUNDLE`, and its trace file, named by `LAYERFS_TRACE`.
+/// A fresh build folder `tag` (named by `LAYERFS_BUILD`) holding a bundle
+/// of [`DEPLOYED`] as `bundle/linux-<arch>/`, and its trace file, named by
+/// `LAYERFS_TRACE`.
 fn traced(tag: &str) -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("layerfs-trace-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let bundle = (dir.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    std::fs::create_dir_all(&bundle).unwrap();
     std::fs::write(
-        dir.join("bundle.json"),
+        bundle.join("bundle.json"),
         format!("{{\"hash\":\"{DEPLOYED}\"}}"),
     )
     .unwrap();
     let trace = dir.join("trace.jsonl");
-    std::env::set_var("LAYERFS_BUNDLE", &dir);
+    std::env::set_var("LAYERFS_BUILD", &dir);
     std::env::set_var("LAYERFS_TRACE", &trace);
     (dir, trace)
 }

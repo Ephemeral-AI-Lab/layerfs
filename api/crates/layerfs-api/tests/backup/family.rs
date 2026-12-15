@@ -191,7 +191,39 @@ fn backups_against_minio() {
         &[("store", t("shop")), ("bucket", t("b1"))],
     );
     assert_eq!(made.get_text("file"), Some("shop"));
+    assert_eq!(made.get("unchanged"), None, "{made:?}");
     assert_eq!(states(&home), vec![pair("shop", "current")]);
+    // nothing changed: the next create sends nothing and records nothing
+    // (#1240); a second later, a new upload would show in `modified_at`
+    let before = listed(&home);
+    let record_before = std::fs::read(paths::store_record(&home, "shop")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let again = ok(
+        &home,
+        "backup.create",
+        &[
+            ("store", t("shop")),
+            ("bucket", t("b1")),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(
+        again.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{again:?}"
+    );
+    assert_eq!(again.get_text("outcome"), Some("unchanged"));
+    assert_eq!(again.get_text("file"), Some("shop"));
+    assert_eq!(
+        again.get_text("sha256"),
+        before[0].get_text("sha256"),
+        "{again:?}"
+    );
+    assert_eq!(listed(&home), before);
+    assert_eq!(
+        std::fs::read(paths::store_record(&home, "shop")).unwrap(),
+        record_before
+    );
     // connected again at the same URL, the key is replaced and the Store's
     // link stays (spec v21)
     let store_record = std::fs::read(paths::store_record(&home, "shop")).unwrap();
@@ -245,11 +277,13 @@ fn backups_against_minio() {
         ],
     );
     assert_eq!(refused.unwrap_err().0, "Conflict");
-    ok(
+    let sent = ok(
         &home,
         "backup.create",
         &[("store", t("shop")), ("bucket", t("b1"))],
     );
+    // a changed Store is sent (#1240)
+    assert_eq!(sent.get("unchanged"), None, "{sent:?}");
     assert_eq!(states(&home), vec![pair("shop", "current")]);
 
     // a restore as a new Store on native, with its project records
@@ -299,7 +333,11 @@ fn backups_against_minio() {
     // a Store behind a worker backs up: the bytes come through this process
     write_record(
         &paths::machine_record(&home, "box"),
-        &SdkValue::map([("name", t("box")), ("platform", t("lima"))]),
+        &SdkValue::map([
+            ("name", t("box")),
+            ("platform", t("lima")),
+            ("vm_name", t("layerfs-test-box")),
+        ]),
     )
     .unwrap();
     let root = tempdir("guest");
@@ -317,14 +355,19 @@ fn backups_against_minio() {
         "store.move",
         &[("store", t("shop")), ("machine", t("box"))],
     );
-    ok(
-        &home,
-        "backup.create",
-        &[
-            ("store", t("shop")),
-            ("bucket", t("b1")),
-            ("file", t("from-box")),
-        ],
+    let boxed_args = [
+        ("store", t("shop")),
+        ("bucket", t("b1")),
+        ("file", t("from-box")),
+    ];
+    let first = ok(&home, "backup.create", &boxed_args);
+    assert_eq!(first.get("unchanged"), None, "{first:?}");
+    // again, unchanged: its heads read through the worker, nothing sent (#1240)
+    let again = ok(&home, "backup.create", &boxed_args);
+    assert_eq!(
+        again.get("unchanged"),
+        Some(&SdkValue::Bool(true)),
+        "{again:?}"
     );
 
     // the four states: current, store_changed (copy), unlinked (shop's old
@@ -546,7 +589,8 @@ fn foreign_copies_and_unrecorded_links() {
     )
     .unwrap_err();
     assert_eq!(refused.0, "Exists", "{refused:?}");
-    assert!(refused.1.contains(&format!("{id}/native")), "{refused:?}");
+    // `<home id>/<machine>`: this home on its host machine
+    assert!(refused.1.contains(&format!("({id}/")), "{refused:?}");
     // the object is still this home's copy
     assert_eq!(states(&home), vec![pair("shop", "current")]);
     // another file is the other home's own

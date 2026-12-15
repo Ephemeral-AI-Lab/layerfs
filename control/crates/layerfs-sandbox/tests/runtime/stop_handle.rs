@@ -98,7 +98,9 @@ fn a_leader_id_that_names_another_process_is_ended() {
         cancel(&other, Duration::from_secs(1)).unwrap(),
         Cancelled::Ended
     );
-    child.kill().unwrap();
+    // the whole group: a shell that forks `sleep` (dash) would leave it
+    // holding the test's output for its 600 s
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid as i32), Signal::SIGKILL).unwrap();
     child.wait().unwrap();
 }
 

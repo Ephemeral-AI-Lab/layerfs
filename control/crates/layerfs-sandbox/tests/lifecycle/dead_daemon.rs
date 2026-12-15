@@ -266,13 +266,12 @@ fn confirmed_dead_requires_complete_identity_and_never_guesses_alive_processes()
 }
 
 #[test]
-fn unmount_dead_workspace_refuses_without_force_and_cleans_records_and_holder_with_force() {
-    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
+fn reclaim_daemon_clears_records_updates_sandbox_record_and_ends_store_holders() {
     use layerfs_sandbox::record::SandboxRecord;
     let home = std::env::temp_dir()
         .canonicalize()
         .unwrap()
-        .join(format!("lfs-dead-unmount-{}", std::process::id()));
+        .join(format!("lfs-dead-reclaim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     disk::private_dir(&home).unwrap();
     disk::ensure(&home).unwrap();
@@ -329,47 +328,9 @@ fn unmount_dead_workspace_refuses_without_force_and_cleans_records_and_holder_wi
     assert_eq!(holder_count(&home, "demo"), 2);
 
     let host = host.select("demo", "app").unwrap();
-    // Without --force: refuses Unavailable, states uncommitted changes were lost, touches nothing.
-    let refused = unmount_dead_workspace(&host, p1.to_str().unwrap(), false).unwrap_err();
-    assert_eq!(refused.code, "Unavailable", "{refused:?}");
-    assert!(refused.message.contains("uncommitted"), "{refused:?}");
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs workspace unmount box1:b1 --discard --force")
-    );
-    assert!(p1.is_dir() && ws1.is_file());
-    assert_eq!(holder_count(&home, "demo"), 2);
+    layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "demo").unwrap();
 
-    // With --force on b1: clears b1 and its holder, keeps b2 and daemon/demo while b2 stays.
-    let ans = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap();
-    assert_eq!(ans.get_text("kind"), Some("ForceUnmounted"));
     assert!(!p1.exists() && !ws1.exists());
-    assert_eq!(holder_count(&home, "demo"), 1);
-    assert!(p2.is_dir() && ws2.is_file());
-    assert!(env.join("daemon").join("demo").is_dir());
-    assert!(SandboxRecord::read(&home, "box1")
-        .unwrap()
-        .unwrap()
-        .daemon_of("demo")
-        .is_some());
-
-    // Repeating on already-cleaned b1 returns the same terminal ForceUnmounted without touching b2.
-    let repeat = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap();
-    assert_eq!(repeat.get_text("kind"), Some("ForceUnmounted"));
-    assert_eq!(holder_count(&home, "demo"), 1);
-    assert!(p2.is_dir() && ws2.is_file());
-
-    // Clearing the receipt (as remounting b1 via save_workspace does) drops the terminal replay.
-    layerfs_sandbox::lifecycle::dead_daemon::clear_cleaned(
-        &folder,
-        Some("b1"),
-        p1.to_str().unwrap(),
-    );
-    let after_clear = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap_err();
-    assert_eq!(after_clear.code, "NotMounted", "{after_clear:?}");
-
-    // With --force on last workspace b2: also cleans daemon/demo and drops it from SandboxRecord.
-    unmount_dead_workspace(&host, p2.to_str().unwrap(), true).unwrap();
     assert!(!p2.exists() && !ws2.exists());
     assert_eq!(holder_count(&home, "demo"), 0);
     assert!(!env.join("daemon").join("demo").exists());
@@ -380,67 +341,6 @@ fn unmount_dead_workspace_refuses_without_force_and_cleans_records_and_holder_wi
     assert!(p3.is_dir() && ws3.is_file());
 
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
-    std::fs::remove_dir_all(&home).unwrap();
-}
-
-#[test]
-fn unmount_dead_workspace_refuses_when_daemon_process_is_alive() {
-    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
-    let home = std::env::temp_dir()
-        .canonicalize()
-        .unwrap()
-        .join(format!("lfs-live-guard-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    disk::private_dir(&home).unwrap();
-    disk::ensure(&home).unwrap();
-    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, "box2").unwrap();
-    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "box2").unwrap();
-    let env = paths::run_root(&home).join(&given);
-    std::fs::create_dir_all(env.join("daemon").join("demo")).unwrap();
-    write_record(
-        &paths::sandbox_record(&home, "box2"),
-        &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
-            ("name", t("box2")),
-            ("machine", t(layerfs_home::names::HOST_MACHINE)),
-            ("id", t("box2")),
-            ("environment", local(&given, &env, None).to_record()),
-            (
-                "daemons",
-                SdkValue::List(vec![SdkValue::map([
-                    ("store", t("demo")),
-                    ("state", t("started")),
-                ])]),
-            ),
-        ]),
-    )
-    .unwrap();
-    let folder = paths::sandbox_dir(&home, "box2");
-    let me = LocalProcess::observe(std::process::id()).unwrap();
-    let rec_dir = discovery::daemon_dir(&folder, "demo");
-    disk::private_dir(rec_dir.parent().unwrap()).unwrap();
-    disk::private_dir(&rec_dir).unwrap();
-    write_record(
-        &rec_dir.join("record.json"),
-        &local(&given, &env.join("daemon").join("demo"), Some(me))
-            .of_store("demo", 4)
-            .to_record(),
-    )
-    .unwrap();
-    let mounts = folder.join("workspaces");
-    let records = folder.join("workspace");
-    std::fs::create_dir_all(&records).unwrap();
-    let p1 = mounts.join("b1");
-    std::fs::create_dir_all(&p1).unwrap();
-    let ws1 = named_workspace(&records, 0x44, "b1", "demo", &p1);
-    let host = Host {
-        store: "demo".to_owned(),
-        ..host
-    };
-    let err = unmount_dead_workspace(&host, p1.to_str().unwrap(), true).unwrap_err();
-    assert_eq!(err.code, "Unavailable", "{err:?}");
-    assert!(p1.is_dir() && ws1.is_file());
-    assert!(env.join("daemon").join("demo").is_dir());
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -596,16 +496,8 @@ fn reclaim_daemon_foreign_run_root_refusal_keeps_mount_holder_and_mount_point() 
 }
 
 #[test]
-fn close_and_unmount_foreign_daemon_run_root_refusal_keeps_holder_and_mount_point() {
-    use layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace;
+fn close_foreign_daemon_run_root_refusal_keeps_holder_and_mount_point() {
     let (home, host, point, ws_file) = foreign_run_root_fixture("close-unmount", "fbox2", 0x72);
-    let selected = host.select("demo", "app").unwrap();
-
-    let err_unmount = unmount_dead_workspace(&selected, point.to_str().unwrap(), true).unwrap_err();
-    assert_eq!(err_unmount.code, "InvalidInput", "{err_unmount:?}");
-    assert_eq!(holder_count(&home, "demo"), 1);
-    assert!(point.exists());
-    assert!(ws_file.exists());
 
     let err_close =
         layerfs_sandbox::lifecycle::serve::close(&host, false, &[], &NoDrain).unwrap_err();

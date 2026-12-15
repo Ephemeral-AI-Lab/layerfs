@@ -60,6 +60,7 @@ pub(crate) const CALL: Call = call(
     "a Workspace's uncommitted changes, and whether its Branch moved",
     run,
 )
+.reads()
 .form(&FORM)
 .agent()
 .scoped(Rule::Workspace);

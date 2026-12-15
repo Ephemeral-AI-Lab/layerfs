@@ -20,6 +20,7 @@ pub(crate) const CALL: Call = call(
     "check a machine, then its worker, Sandboxes and Store reaches; with --full, every level below",
     run,
 )
+.reads()
 .unopened()
 .form(&MACHINE)
 .phases(&[

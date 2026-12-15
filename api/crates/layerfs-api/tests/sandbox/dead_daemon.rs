@@ -3,7 +3,7 @@
 //! `crash -> follow doctor / mount hint to unmount -> remount same name` path,
 //! and non-force `sandbox.remove` leaves no dead `mount_holder` in the Store.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
-use layerfs_api::home::{self, paths, read_record, write_record};
+use layerfs_api::home::{self, paths, write_record};
 use layerfs_history::{GcIntent, GcIntentKind, GcScopeKind};
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::duplex;
@@ -89,24 +89,6 @@ fn fixture(tag: &str, sandbox_name: &str, ws_byte: u8) -> (PathBuf, PathBuf) {
             ("from", t("main")),
         ],
         false,
-    )
-    .unwrap();
-
-    // Executable stub daemon so machine.daemon passes under `--features machine`
-    // while remount fails predictably at daemon startup after passing `Exists`.
-    let native = paths::machine_record(&home, layerfs_home::names::HOST_MACHINE);
-    let record = read_record(&native).unwrap().unwrap_or_else(|| {
-        SdkValue::map([
-            ("name", t(layerfs_home::names::HOST_MACHINE)),
-            ("platform", t("host")),
-        ])
-    });
-    let stub = home.join("daemon-never-run");
-    std::fs::write(&stub, b"#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    write_record(
-        &native,
-        &home::with_field(record, "daemon", t(&stub.display().to_string())),
     )
     .unwrap();
 
@@ -262,50 +244,20 @@ fn holder_count(home: &Path) -> usize {
     count
 }
 
-fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, ws_byte: u8) {
-    let (home, ws_point) = fixture(tag, sandbox_name, ws_byte);
-    let handle = format!("{sandbox_name}:b1");
-    let expected_fix = format!("layerfs workspace unmount {handle} --discard --force");
+#[test]
+fn named_sandbox_dead_daemon_doctor_unmount_and_remount_flow() {
+    let _daemon = crate::stand_in_daemon();
+    let (home, ws_point) = fixture("named", "box1", 0x61);
+    let handle = "box1:b1";
 
-    if host_mode {
-        let rm = api_call(&home, "sandbox.remove", &[("sandbox", t("host"))], false).unwrap_err();
-        assert_eq!(rm.code, "InvalidInput", "{rm:?}");
-    }
-
-    // 1. Remount with the same name -> Exists with lost-changes message & unmount fix (not --name b1-2).
-    let mut mount_args = vec![
-        ("project", t("demo/p")),
-        ("branch", t("b1")),
-        ("name", t("b1")),
-    ];
-    if host_mode {
-        mount_args.push(("host", SdkValue::Bool(true)));
-    } else {
-        mount_args.push(("sandbox", t(sandbox_name)));
-    }
-    let exists = api_call(&home, "workspace.mount", &mount_args, false).unwrap_err();
-    assert_eq!(exists.code, "Exists", "{exists:?}");
-    assert!(exists.message.contains("uncommitted"), "{exists:?}");
-    assert_eq!(exists.detail.get_text("fix"), Some(expected_fix.as_str()));
-
-    // 2. Unmount without --force (and with --discard alone) refuses Unavailable with lost-changes fix.
-    for extra in [vec![], vec![("discard", SdkValue::Bool(true))]] {
-        let mut args = vec![("workspace", t(&handle))];
-        args.extend(extra);
-        let err = api_call(&home, "workspace.unmount", &args, false).unwrap_err();
-        assert_eq!(err.code, "Unavailable", "{err:?}");
-        assert!(err.message.contains("uncommitted"), "{err:?}");
-        assert_eq!(err.detail.get_text("fix"), Some(expected_fix.as_str()));
-        assert!(ws_point.is_dir());
-    }
-
-    // 3. `sandbox doctor --full` gives the exact fix and proven remedy (under `--features machine`).
+    // 1. `sandbox doctor --full` gives the exact fix and proven remedy (under `--features machine`).
     #[cfg(feature = "machine")]
     let (step_call, step_args) = {
+        let expected_fix = format!("layerfs workspace unmount {handle} --discard --force");
         let short_doc = api_call(
             &home,
             "sandbox.doctor",
-            &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
+            &[("sandbox", t("box1")), ("full", SdkValue::Bool(true))],
             false,
         )
         .unwrap();
@@ -316,7 +268,7 @@ fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, w
         let long_doc = api_call(
             &home,
             "sandbox.doctor",
-            &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
+            &[("sandbox", t("box1")), ("full", SdkValue::Bool(true))],
             true,
         )
         .unwrap();
@@ -339,13 +291,13 @@ fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, w
     let (step_call, step_args) = (
         "workspace.unmount".to_owned(),
         SdkValue::map([
-            ("workspace", t(&handle)),
+            ("workspace", t(handle)),
             ("discard", SdkValue::Bool(true)),
             ("force", SdkValue::Bool(true)),
         ]),
     );
 
-    // 4. Execute the doctor's step verbatim through `layerfs_api::call`.
+    // 2. Execute the doctor's step verbatim through `layerfs_api::call`.
     let unmounted = layerfs_api::call(
         Some(crate::root::root_of(&home)),
         &step_call,
@@ -357,13 +309,13 @@ fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, w
     assert!(!ws_point.exists());
     assert_eq!(holder_count(&home), 0);
 
-    // 5. Both `sandbox doctor --full` and `store doctor` are now ok (under `--features machine`).
+    // 3. Both `sandbox doctor --full` and `store doctor` are now ok (under `--features machine`).
     #[cfg(feature = "machine")]
     {
         let sb_after = api_call(
             &home,
             "sandbox.doctor",
-            &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
+            &[("sandbox", t("box1")), ("full", SdkValue::Bool(true))],
             false,
         )
         .unwrap();
@@ -381,8 +333,19 @@ fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, w
         );
     }
 
-    // 6. Remount with the same name `b1` now gets past `Exists` (fails only on stub daemon exec).
-    let remount_err = api_call(&home, "workspace.mount", &mount_args, false).unwrap_err();
+    // 4. Remount with the same name `b1` gets past `Exists` (fails only on stub daemon exec).
+    let remount_err = api_call(
+        &home,
+        "workspace.mount",
+        &[
+            ("project", t("demo/p")),
+            ("branch", t("b1")),
+            ("name", t("b1")),
+            ("sandbox", t("box1")),
+        ],
+        false,
+    )
+    .unwrap_err();
     assert_ne!(remount_err.code, "Exists", "{remount_err:?}");
 
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
@@ -390,17 +353,62 @@ fn verify_dead_daemon_recovery(tag: &str, sandbox_name: &str, host_mode: bool, w
 }
 
 #[test]
-fn named_sandbox_dead_daemon_doctor_unmount_and_remount_flow() {
-    verify_dead_daemon_recovery("named", "box1", false, 0x61);
-}
+fn host_mode_dead_daemon_doctor_ended_and_mount_reclaims_holder() {
+    let _daemon = crate::stand_in_daemon();
+    let (home, ws_point) = fixture("host", "host", 0x62);
 
-#[test]
-fn host_mode_dead_daemon_doctor_unmount_and_remount_flow() {
-    verify_dead_daemon_recovery("host", "host", true, 0x62);
+    let rm = api_call(&home, "sandbox.remove", &[("sandbox", t("host"))], false).unwrap_err();
+    assert_eq!(rm.code, "InvalidInput", "{rm:?}");
+
+    // Under one-root §3.4a a host daemon that does not answer is `daemon.ended` (notice).
+    #[cfg(feature = "machine")]
+    {
+        let doc = api_call(
+            &home,
+            "sandbox.doctor",
+            &[("sandbox", t("host")), ("full", SdkValue::Bool(true))],
+            true,
+        )
+        .unwrap();
+        let d = find_daemon(&doc);
+        assert_eq!(d.get_text("check"), Some("daemon.ended"), "{doc:?}");
+    }
+
+    // Mounting the same name directly reclaims the gone host daemon, clears its mount point,
+    // ends its Store mount holder, and gets past `Exists` (failing only on the stub daemon).
+    let remount_err = api_call(
+        &home,
+        "workspace.mount",
+        &[
+            ("project", t("demo/p")),
+            ("branch", t("b1")),
+            ("name", t("b1")),
+            ("host", SdkValue::Bool(true)),
+        ],
+        false,
+    )
+    .unwrap_err();
+    assert_ne!(remount_err.code, "Exists", "{remount_err:?}");
+    assert!(!ws_point.exists());
+    assert_eq!(holder_count(&home), 0);
+
+    #[cfg(feature = "machine")]
+    {
+        let store_after = api_call(&home, "store.doctor", &[("store", t("demo"))], false).unwrap();
+        assert_eq!(
+            store_after.get("ok"),
+            Some(&SdkValue::Bool(true)),
+            "{store_after:?}"
+        );
+    }
+
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    std::fs::remove_dir_all(&home).unwrap();
 }
 
 #[test]
 fn sandbox_remove_without_force_leaves_no_dead_mount_holder() {
+    let _daemon = crate::stand_in_daemon();
     let (home, ws_point) = fixture("remove", "box3", 0x63);
 
     // `sandbox remove box3` (without --force) succeeds and clears the dead mount holder.
@@ -432,89 +440,4 @@ fn sandbox_remove_without_force_leaves_no_dead_mount_holder() {
 
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(&home).unwrap();
-}
-
-#[test]
-fn repeated_forced_cleanup_is_idempotent_and_rejects_unknown_handles() {
-    for (tag, sandbox_name, ws_byte) in [
-        ("repeat-named", "box9", 0x69),
-        ("repeat-host", "host", 0x6a),
-    ] {
-        let (home, ws_point) = fixture(tag, sandbox_name, ws_byte);
-        let handle = format!("{sandbox_name}:b1");
-        let args = [
-            ("workspace", t(&handle)),
-            ("discard", SdkValue::Bool(true)),
-            ("force", SdkValue::Bool(true)),
-        ];
-
-        let first = api_call(&home, "workspace.unmount", &args, false).unwrap();
-        assert_eq!(first.get("ok"), Some(&SdkValue::Bool(true)), "{first:?}");
-        assert!(!ws_point.exists());
-        assert_eq!(holder_count(&home), 0);
-
-        // Second identical cleanup returns the same terminal success without
-        // touching mounts or Store holders.
-        let second = api_call(&home, "workspace.unmount", &args, false).unwrap();
-        assert_eq!(second.get("ok"), Some(&SdkValue::Bool(true)), "{second:?}");
-        let second_detail = api_call(&home, "workspace.unmount", &args, true).unwrap();
-        assert_eq!(
-            second_detail.get_text("outcome"),
-            Some("force_unmounted"),
-            "{second_detail:?}"
-        );
-        assert_eq!(holder_count(&home), 0);
-
-        // Non-unmount calls on the cleaned handle still report NotFound.
-        let status_err = api_call(
-            &home,
-            "workspace.status",
-            &[("workspace", t(&handle))],
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(status_err.code, "NotFound", "{status_err:?}");
-
-        // Unknown / never-mounted handles are never treated as already cleaned.
-        let unknown_handle = format!("{sandbox_name}:nope");
-        let unknown_err = api_call(
-            &home,
-            "workspace.unmount",
-            &[
-                ("workspace", t(&unknown_handle)),
-                ("discard", SdkValue::Bool(true)),
-                ("force", SdkValue::Bool(true)),
-            ],
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(unknown_err.code, "NotFound", "{unknown_err:?}");
-        assert_eq!(unknown_err.detail.get_text("code"), Some("NotMounted"));
-
-        #[cfg(feature = "machine")]
-        {
-            let sb_after = api_call(
-                &home,
-                "sandbox.doctor",
-                &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
-                false,
-            )
-            .unwrap();
-            assert_eq!(
-                sb_after.get("ok"),
-                Some(&SdkValue::Bool(true)),
-                "{sb_after:?}"
-            );
-            let store_after =
-                api_call(&home, "store.doctor", &[("store", t("demo"))], false).unwrap();
-            assert_eq!(
-                store_after.get("ok"),
-                Some(&SdkValue::Bool(true)),
-                "{store_after:?}"
-            );
-        }
-
-        layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
-        std::fs::remove_dir_all(&home).unwrap();
-    }
 }

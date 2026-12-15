@@ -64,7 +64,7 @@ Collection PASS does not mean every historical latency objective passed.
 Historical original and later mixed-file workloads have different recipes and
 cannot supply an unqualified before/after speedup. Host CPU/storage scope also
 differs from container limits. Benchmark preparation and verifier improvements
-are not product throughput improvements. The [engineering account](../../releases/v0.1.3/engineering.md)
+are not product throughput improvements. The [engineering account](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9df2eabf674974ddf6ffe3643d9235158493f17b/docs/releases/v0.1.3/engineering.md)
 preserves those distinctions and the remaining performance targets.
 
 ## Distribution

@@ -31,6 +31,12 @@ use std::time::{Duration, Instant};
 #[path = "../../layerfs-machine/tests/support/thread_limit.rs"]
 mod thread_limit;
 
+#[path = "store_fault/end_record.rs"]
+mod end_record;
+
+#[path = "support/not_run.rs"]
+mod not_run;
+
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -653,8 +659,14 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     assert_eq!(unresolved.phase(), "upload");
     assert_eq!(unresolved.standing(), Standing::Unresolved);
     assert!(unresolved.uncertain(), "{unresolved:?}");
-    assert!(after_uncertain.unblocked().is_ok(), "a dead op refuses no lease");
-    assert!(after_uncertain.unheld().is_ok(), "a dead op refuses no operation");
+    assert!(
+        after_uncertain.unblocked().is_ok(),
+        "a dead op refuses no lease"
+    );
+    assert!(
+        after_uncertain.unheld().is_ok(),
+        "a dead op refuses no operation"
+    );
     let id = unresolved.id().to_owned();
     // A read that does not take the record for an operation leaves the op in
     // place: neither `store.get` nor its live read settles it (R4).
@@ -662,8 +674,7 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     let mut sink = |_| {};
     let mut events = Events::new(&mut sink);
     let mut get = |with| {
-        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines)
-            .unwrap()
+        layerfs_store::admin::status::get::get(home, &mut events, "shop", with, &machines).unwrap()
     };
     get(With::default());
     get(With {
@@ -672,7 +683,9 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
     });
     let unread = StoreRecord::of(home, "shop").unwrap();
     assert_eq!(
-        unread.op().map(|op| (op.id().to_owned(), op.phase().to_owned())),
+        unread
+            .op()
+            .map(|op| (op.id().to_owned(), op.phase().to_owned())),
         Some((id.clone(), "upload".to_owned())),
         "a read does not settle the dead op"
     );
@@ -742,4 +755,128 @@ fn backup_create_and_restore_transfer_panics_end_intents() {
 
     stop.store(true, Ordering::Release);
     let _ = server.join();
+}
+
+/// Clears the stage gate this process carries when dropped.
+struct StageGate;
+
+impl Drop for StageGate {
+    fn drop(&mut self) {
+        std::env::remove_var(layerfs_store::admin::stage::gate::GATE_ENV);
+        std::env::remove_var(layerfs_store::admin::stage::gate::POINT_ENV);
+    }
+}
+
+/// #373 B5: a dead `backup.restore` is decided outside every lock and
+/// written under the home lock. A project entry claimed between the two (at
+/// the stage point `backup.restore:SettleDecided`, by a live Init of this
+/// process) is read again under the lock: a write call's settle (here a
+/// maintenance call's cleanup) refuses `Busy`, the claim stays and so does
+/// the restore's `op`. Before the fix the write removed every entry the
+/// decision had not seen.
+#[test]
+fn a_restore_settle_reads_project_entries_again_under_the_home_lock() {
+    use layerfs_store::admin::record::leftovers::{clean, Caller};
+    use layerfs_store::admin::stage::gate::{GATE_ENV, POINT_ENV};
+    use layerfs_store::data::project::record::intent::claim;
+    use layerfs_store::data::project::record::project::ProjectRecord;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixListener;
+
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("restore-settle") else {
+        return;
+    };
+    let home = temp.path().to_path_buf();
+    if !create_local_store(&home, "shop") {
+        return;
+    }
+    let installed = std::fs::metadata(paths::store_file(&home, "shop")).unwrap();
+    let staged = SdkValue::map([
+        ("dev", SdkValue::text(installed.dev().to_string())),
+        ("ino", SdkValue::text(installed.ino().to_string())),
+    ]);
+    let args = SdkValue::map([
+        ("bucket", SdkValue::text("b1")),
+        ("file", SdkValue::text("shop")),
+        ("staged", staged),
+    ]);
+    let op = SdkValue::map([
+        ("id", SdkValue::text("op-restore-dead")),
+        ("name", SdkValue::text("backup.restore")),
+        ("phase", SdkValue::text("install")),
+        ("args", args),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("started", SdkValue::Int(1)),
+        ("updated", SdkValue::Int(1)),
+        ("uncertain", SdkValue::Bool(true)),
+    ]);
+    let record = StoreRecord::of(&home, "shop").unwrap().with("op", op);
+    record.write(&home).unwrap();
+
+    // the gate: a short socket path, outside the home
+    let socket = std::env::temp_dir().join(format!("b5-gate-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let _gate = StageGate;
+    std::env::set_var(GATE_ENV, &socket);
+    std::env::set_var(POINT_ENV, "backup.restore:SettleDecided");
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let claimer = {
+        let (home, done) = (home.clone(), done.clone());
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(30);
+            while !done.load(Ordering::Acquire) && Instant::now() < until {
+                let mut parked = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("gate accept: {e}"),
+                };
+                parked.set_nonblocking(false).unwrap();
+                parked
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut point = String::new();
+                BufReader::new(&parked).read_line(&mut point).unwrap();
+                assert_eq!(point.trim(), "backup.restore:SettleDecided");
+                // between the decision and its write, an Init claims a
+                // project the restored Store does not hold
+                claim(&home, "shop", "late", "check").unwrap();
+                parked.write_all(b"g").unwrap();
+                return true;
+            }
+            false
+        })
+    };
+    let settled = clean(&home, "shop", Caller::before(TestUsers.related()), None);
+    done.store(true, Ordering::Release);
+    let parked = claimer.join().unwrap();
+    let _ = std::fs::remove_file(&socket);
+    assert!(
+        parked,
+        "the settle never reached backup.restore:SettleDecided"
+    );
+
+    let refusal = settled.expect_err("the settle removed an entry claimed after its decision");
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    let entry = ProjectRecord::read(&home, "shop", "late").unwrap();
+    assert!(
+        entry
+            .as_ref()
+            .and_then(ProjectRecord::op)
+            .is_some_and(|op| op.mine()),
+        "the live claim changed: {:?}",
+        entry.as_ref().map(ProjectRecord::to_record)
+    );
+    let record = StoreRecord::of(&home, "shop").unwrap();
+    assert_eq!(
+        record.op().map(|op| op.id().to_owned()).as_deref(),
+        Some("op-restore-dead"),
+        "{:?}",
+        record.to_record()
+    );
 }

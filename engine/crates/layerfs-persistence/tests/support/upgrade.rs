@@ -36,6 +36,22 @@ pub fn unhex(text: &str) -> Vec<u8> {
 pub const SQLITE_V2: [(&str, &str); 2] =
     [("d", "sqlite/v2"), ("d-appended", "sqlite/v2/d-appended")];
 
+/// Every SQLite fixture an upgrade starts from: `(variant, folder, the
+/// schema it holds)`.
+pub const SQLITE_FIXTURES: [(&str, &str, i64); 6] = [
+    ("d", "sqlite/v2", 2),
+    ("d-appended", "sqlite/v2/d-appended", 2),
+    ("3", "sqlite/v3", 3),
+    ("3-upgraded", "sqlite/v3/3-upgraded", 3),
+    ("4", "sqlite/v4", 4),
+    ("4-upgraded", "sqlite/v4/4-upgraded", 4),
+];
+
+/// The step names an upgrade from schema `from` to `to` runs.
+pub fn steps(from: i64, to: i64) -> Vec<String> {
+    (from..to).map(|v| format!("{v}->{}", v + 1)).collect()
+}
+
 /// Copies the base SQLite v2 fixture into `dir` as `store.sqlite`.
 pub fn sqlite_v2_copy(dir: &Path) -> PathBuf {
     sqlite_fixture_copy(dir, "sqlite/v2")

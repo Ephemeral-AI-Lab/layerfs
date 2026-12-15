@@ -135,12 +135,18 @@ fn a_socket_left_without_its_private_mode_is_replaced_by_the_next_owner() {
         "the stale endpoint delayed the call to {:?}",
         began.elapsed()
     );
-    for endpoint in [&home.paths.socket, &home.paths.control] {
-        assert_eq!(
-            endpoint.metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
+    // the read ran direct and started the worker in the background (#833),
+    // which replaces both endpoints with private ones once it publishes
+    proof::wait_for("both endpoints replaced with mode 0600", || {
+        [&home.paths.socket, &home.paths.control]
+            .iter()
+            .all(|endpoint| {
+                endpoint
+                    .metadata()
+                    .is_ok_and(|meta| meta.permissions().mode() & 0o777 == 0o600)
+            })
+            .then_some(())
+    });
     drained(&home);
 }
 

@@ -614,6 +614,7 @@ fn successful_calls_clear_only_same_call_last_op() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+#[cfg(target_os = "linux")]
 struct MemS3 {
     endpoint: String,
     addr: std::net::SocketAddr,
@@ -622,17 +623,14 @@ struct MemS3 {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+// Linux only: the waiter's thread id and its blocked state come from
+// `gettid` and `/proc/self/task/<tid>/{stat,wchan}`.
+#[cfg(target_os = "linux")]
 fn thread_os_tid() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
+    u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
 }
 
+#[cfg(target_os = "linux")]
 fn wait_until_blocked(
     tid: &std::sync::atomic::AtomicU64,
     ready: impl Fn() -> bool,
@@ -645,26 +643,15 @@ fn wait_until_blocked(
     loop {
         let os_tid = tid.load(Ordering::Acquire);
         if os_tid != 0 && ready() {
-            #[cfg(target_os = "linux")]
-            {
-                let stat_path = format!("/proc/self/task/{os_tid}/stat");
-                let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
-                let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
-                let state = stat
-                    .rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().next())
-                    .unwrap_or("");
-                let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
-                if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
-                    return;
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = expect_wchan;
-                for _ in 0..1024 {
-                    std::thread::yield_now();
-                }
+            let stat_path = format!("/proc/self/task/{os_tid}/stat");
+            let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
+            let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("");
+            let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
+            if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
                 return;
             }
         }
@@ -676,13 +663,16 @@ fn wait_until_blocked(
     }
 }
 
+/// Reports each PUT's key, then waits for a release before replying.
+#[cfg(target_os = "linux")]
+type PutGate = (
+    std::sync::mpsc::Sender<String>,
+    std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+);
+
+#[cfg(target_os = "linux")]
 impl MemS3 {
-    fn start(
-        put_gate: Option<(
-            std::sync::mpsc::Sender<String>,
-            std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
-        )>,
-    ) -> Self {
+    fn start(put_gate: Option<PutGate>) -> Self {
         use std::collections::HashMap;
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::{
@@ -698,8 +688,9 @@ impl MemS3 {
         let put_replied_flag = Arc::new(AtomicBool::new(false));
         let head_after_put = Arc::new(AtomicBool::new(false));
         let head_after_put_flag = Arc::clone(&head_after_put);
-        let objects: Arc<Mutex<HashMap<String, (Vec<u8>, Vec<(String, String)>)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        // Object key -> (body, headers).
+        type Objects = HashMap<String, (Vec<u8>, Vec<(String, String)>)>;
+        let objects: Arc<Mutex<Objects>> = Arc::new(Mutex::new(HashMap::new()));
 
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Acquire) {
@@ -859,6 +850,7 @@ impl MemS3 {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for MemS3 {
     fn drop(&mut self) {
         self.done.store(true, std::sync::atomic::Ordering::Release);
@@ -869,6 +861,7 @@ impl Drop for MemS3 {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     use layerfs_home::disk::{paths, read_record, write_record};
@@ -990,15 +983,8 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     }
 
     let can_install = {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            true
-        }
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0)
     };
 
     if can_install {
@@ -1175,6 +1161,7 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sending() {
     use layerfs_home::disk::{paths, read_record, write_record};
@@ -1233,7 +1220,6 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
     let stop = Stop::new();
     let stop_flag = stop.share();
     let home_for_lock = home.clone();
-    let (done_hold_tx, done_hold_rx) = mpsc::channel();
     let create_tid = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let create_tid_ref = Arc::clone(&create_tid);
     let head_after_put = Arc::clone(&s3.head_after_put);
@@ -1249,7 +1235,13 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
             &["nanosleep", "nsleep", "hrtimeout"],
         );
         stop_flag.store(true, std::sync::atomic::Ordering::Release);
-        let _ = done_hold_rx.recv_timeout(Duration::from_secs(10));
+        // the stopped create settles its `op` under the Store lock with the
+        // lock's bounded wait (B6): the lock is held a moment longer, then
+        // released whatever the call does, as a holder that does not wait
+        // for this call would; holding it until the call answers is a
+        // circular wait only the 120 s bound would end
+        std::thread::sleep(Duration::from_millis(500));
+        drop(_store_lock);
     });
 
     let started = Instant::now();
@@ -1270,7 +1262,6 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
         "elapsed={:?}",
         started.elapsed()
     );
-    let _ = done_hold_tx.send(());
     blocker.join().unwrap();
 
     assert_eq!(refused.code, "Stopped", "{refused:?}");
@@ -1288,19 +1279,15 @@ fn backup_create_post_upload_store_lock_stop_reports_committed_and_preserves_sen
             .is_some(),
         "sending marker must be kept: {rec:?}"
     );
+    // the lock came free within the settle's bound, so the stop is settled,
+    // not left owned by this process (B6)
     assert!(
-        rec.get("op").is_none_or(|raw| {
-            layerfs_home::record::intent::Op::decode(raw).is_some_and(|op| !op.owner_alive())
-        }),
-        "stopped op must not stay live for this process: {rec:?}"
+        rec.get("op").is_none(),
+        "stopped op must be settled: {rec:?}"
     );
-    if rec.get("op").is_none() {
-        assert_eq!(
-            rec.get("last_op").and_then(|v| v.get_text("outcome")),
-            Some("stopped"),
-            "settled stopped backup must record last_op: {rec:?}"
-        );
-    }
+    let last = rec.get("last_op").cloned().unwrap_or_default();
+    assert_eq!(last.get_text("outcome"), Some("stopped"), "{rec:?}");
+    assert_eq!(last.get_text("phase"), Some("upload"), "{rec:?}");
     let next = layerfs_api::call(
         Some(root_path),
         "backup.create",

@@ -376,6 +376,12 @@ fn check_entry(pending: &SdkValue, entry: &Call, row: &SdkValue) {
     let flag = |key: &str| at(row, key) == &SdkValue::Bool(true);
     assert_eq!(entry.progress(), flag("progress"), "{call}: progress");
     assert_eq!(entry.quiet, flag("quiet"), "{call}: quiet");
+    // the write class: every row says it, and the entry's is the row's
+    assert_eq!(
+        Some(&SdkValue::Bool(entry.writes)),
+        row.get("writes"),
+        "{call}: writes"
+    );
     assert_eq!(
         Some(entry.profile.word()),
         row.get_text("profile"),
@@ -565,7 +571,7 @@ fn a_migrated_entry_declares_what_its_row_says() {
     }
     // the global options are the specification's
     let globals = list(at(&spec, "global_options"));
-    for name in [layerfs_api::DETAIL, layerfs_api::WITH] {
+    for name in [layerfs_api::DETAIL, layerfs_api::WITH, layerfs_api::CALLER] {
         assert!(globals
             .iter()
             .any(|option| option.get_text("name") == Some(name)));
@@ -1164,7 +1170,7 @@ fn home_log_and_clear_log_answer_in_their_rows_shapes() {
     let newest = &list(at(&short, "items"))[0];
     assert_eq!(
         keys(newest),
-        ["call", "outcome", "logged_at", "error"],
+        ["call", "outcome", "logged_at", "caller", "error"],
         "{newest:?}"
     );
     assert_eq!(newest.get_text("call"), Some("store.get"));
@@ -1251,6 +1257,11 @@ fn the_table_s_json_carries_each_migrated_entry_s_forms() {
         let sections: Vec<&str> = entry.with.iter().map(|section| section.name).collect();
         assert_eq!(sections, keys(at(said, "with")), "{name}");
         assert_eq!(entry.paging.word(), said.get_text("paging"), "{name}");
+        assert_eq!(
+            Some(&SdkValue::Bool(entry.writes)),
+            said.get("writes"),
+            "{name}: writes"
+        );
         assert_eq!(
             Some(entry.profile.word()),
             said.get_text("profile"),
@@ -1344,7 +1355,14 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
 #[test]
 fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     let spec = read(SPEC);
-    assert_eq!(spec.get_int("version"), Some(25));
+    // 27: the global option `caller` and the Commit's caller (#1104);
+    // 28: each row's write class and the new `home log` filters;
+    // 29: the file writes' path guards `--create` and `--unchanged-since`;
+    // 30: `commit list`'s `forked_from` and `commit diff`'s `no_text`;
+    // 31: `file cp --from` and `--overwrite`, `file read`'s `size` always;
+    // 32: `file glob`'s object rows and `--patterns`, `commit get`'s short
+    // `root`, `file read --limit` past 2000 and `file grep -i`
+    assert_eq!(spec.get_int("version"), Some(32));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

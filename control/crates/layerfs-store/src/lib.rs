@@ -23,7 +23,7 @@ pub mod words;
 #[doc(hidden)]
 pub use admin::open::close::close_idle;
 pub use admin::record::store::stores;
-pub use users::{Related, StoreUsers};
+pub use users::{Related, StoreUsers, LEASES};
 
 // below re-exports an old path; wave 3 rewrites its callers and deletes it.
 #[doc(hidden)]

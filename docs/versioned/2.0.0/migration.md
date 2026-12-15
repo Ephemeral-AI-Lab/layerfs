@@ -1,7 +1,7 @@
 # Migrating to LayerFS 2.0.0
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Part of the [2.0.0 manual](README.md). It maps what a program written against
 the earlier JavaScript surface used (packages, constructors, methods and
@@ -71,7 +71,7 @@ PostgreSQL is built into every artifact, so no build flag selects it; only TLS
 is optional (`--features tls`), and a call that needs an `https://` remote is
 refused `Unsupported` without it. Each artifact needs the glibc of the host
 that built it (2.39 on the host used). See
-[artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
+[the 2.0.0 artifact qualification](../../release-notes/2.0.0/artifact-qualification.md).
 
 ## 2. Constructors, settings and entry points
 
@@ -122,7 +122,7 @@ short form; `detail: true` asks the long form
 | `branch.publish(branch, commit?)` | `branch.publish(project, branch, { at, expected, force })` | **Replaced.** |
 | `sandbox.create({ image })` answering a numbered Sandbox | `sandbox.create(name, { machine, image, workspaces })` | **Changed.** A Sandbox is named and is an environment on a machine (this host's with no `machine`), bound to no project: `workspace.mount` starts one daemon per Store in it, each holding at most `workspaces` (K, default the machine's, else 16) Workspaces (records layout 4). [`sandbox`](../../architecture/api/sdk/sandbox.md) |
 | `sandbox.list_workspaces(sandbox, ...)` | `sandbox.get(sandbox)` (its `workspaces`), `workspace.list({ sandbox, limit, cursor })` | **Replaced.** |
-| `sandbox.close(sandbox)` | `sandbox.remove(sandbox, { force })` | **Changed.** `InUse` while a Workspace is mounted, `Busy` while a command runs, unless `force` |
+| `sandbox.close(sandbox)` | `sandbox.remove(sandbox, { force })` | **Changed.** `InUse` while a Workspace is mounted, `Busy` while a command runs, unless `force`. A Sandbox also ends when its machine is started over or stopped (`machine.start`, `machine.stop` close every Sandbox on it) |
 | `workspace.mount(sandbox, branch)` answering `{ sandbox, path }` | `workspace.mount(project, branch, { sandbox, host, path, name, writeback })` answering `{ workspace, path }` | **Changed.** It names the project and where to mount: `sandbox`, or `host: true` for host mode (no Sandbox: the built-in environment `host`, handles `host:<name>`, at `path` if given; its daemon ends itself after 60 s idle). `workspace` is `<sandbox>:<name>`, the name the Branch's unless given; `main` is refused, mount a forked Branch |
 | `workspace.exec(ws, command, message?, { stdout?, stderr? })` | `workspace.exec(workspace, command, { cwd, env, stdin, stream, stdout, stderr, on_progress })` | **Replaced.** See [section 7](#7-progress-and-exec-output) |
 | `workspace.commit(ws, message?, force?)`, `workspace.unmount(ws, discard?)` | `workspace.commit(workspace, { message, expected, force })`, `workspace.unmount(workspace, { discard, force })` | **Replaced.** |
@@ -228,11 +228,11 @@ Every call of the table, its shell line and what it was:
 | `machine.stats` | `layerfs machine stats <machine> [--with space]` | `machine.stats`, `machine.space` |
 | `machine.files` | `layerfs machine files <machine> [path] [--depth 1] [--limit 100] [--cursor C] [--byte-offset 0] [--byte-length 262144]` | same name |
 | `machine.log` | `layerfs machine log <machine> [--limit 200] [--cursor C]` | `logs.machine` |
-| `machine.start` | `layerfs machine start <machine>` | same name |
-| `machine.stop` | `layerfs machine stop <machine> [--force]` | same name |
+| `machine.start` | `layerfs machine start <machine>` | same name; a worker not of this CLI's build is replaced from the bundle beside the CLI and the machine's Sandboxes are closed (`closed`, `left`) |
+| `machine.stop` | `layerfs machine stop <machine> [--force]` | same name; closes the machine's Sandboxes (`closed`, `left`), never refused for them; `--force` only for a worker that does not answer |
 | `machine.create` | `layerfs machine create <name> <platform> [--cpus 2] [--memory 4G] [--disk 20G] [--image I] [--os-image I]` | same name |
 | `machine.remove` | `layerfs machine remove <machine>` | same name |
-| `machine.update` | `layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P]` | same name |
+| `machine.update` | `layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D]` (no `--daemon`: the host daemon is the one beside the CLI, and a recorded one is ignored) | same name |
 | `machine.doctor` | `layerfs machine doctor <machine> [--full]` | new |
 | `machine.tree` | `layerfs machine tree <machine> [--full]` | new |
 | `store.list` | `layerfs store list [--machine M] [--with stats]` | same name |
@@ -473,7 +473,7 @@ not the native call.
 | `client.results(after?)`, a ring of per-call results (#521) | none | **Not restored** (owner decision, [#31](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/31#issuecomment-6657201351)) |
 | the call trace and operator reads of `@layerfs/backend` | the home's call log: one line per call in `<home>/trace/calls.jsonl` (CLI words with redacted values, outcome, time, client, an optional tag), read with `home.log` and cleared with `home.clear_log`; `LAYERFS_TRACE=<file>` appends one `worker.connection` line per connection to a machine's worker | **Changed** (#659). [home and records](../../architecture/control/home/README.md#traces-and-the-call-log) |
 | a health check (`layerfs doctor` of the 2.0 previews, Node `doctor()`, Python `layerfs.doctor()`) | table calls over one node tree: `home.doctor`, `machine.doctor`, `store.doctor`, `sandbox.doctor` (each `--full` for every level below), `workspace.doctor`, `project.doctor`, `backup.doctor`, and the trees `machine.tree`, `sandbox.tree`, `store.tree`, `home.get --with tree`. Each node answers `status` and, when not `ok`, a `check` code, `message` and a proven `fix` or `no_fix_reason`; nothing is changed. `project doctor --full` (now `project verify`, planned) and `backup doctor --full` (now `backup test-write`) are gone with no alias | **Replaced**, with no alias (R1). [The doctors](calls.md#the-doctors) |
-| leftovers in the doctor's report, `doctor.fix` | none: LayerFS removes what interrupted operations left itself, at fixed points in later calls and only where it can prove nothing owns it; each removal is a line of `log/sweep.jsonl` ([`home`](calls.md#home-6)). The 2.0 previews' `home.leftovers` and `home.prune` were removed in spec v20 (owner 2026-11-19) with no alias; both exit 2 | **Removed** (v20) |
+| leftovers in the doctor's report, `doctor.fix` | `store.doctor`'s warning `store.leftovers`: a Store's ended operation and each leftover, reported and never deleted, with no `fix` (`layerfs store compact <store>` cleans them). LayerFS removes what interrupted operations left itself, at fixed points in later calls and only where it can prove nothing owns it; each removal is a line of `log/sweep.jsonl` ([`home`](calls.md#home-6)). The 2.0 previews' `home.leftovers` and `home.prune` were removed in spec v20 (owner 2026-11-19) with no alias; both exit 2 | **Changed**: reported by `store.doctor` only; `doctor.fix`, `home.leftovers` and `home.prune` **removed** (v20) |
 | `close()` | `close()` closes idle Stores; the command does it after every call | **Changed** (section 2) |
 
 A doctor **exits 0 once its report is made**, whatever it found, unless
@@ -500,6 +500,8 @@ or with no Sandbox `workspace.mount --host`, `exec`, `commit`, `unmount`
 | `mount` of `main` | refused `InvalidInput`: fork a Branch from it | **Changed** |
 | a Sandbox of one project with one daemon (records layout 3) | a Sandbox is an environment bound to no project; each mount starts or reuses the daemon of its project's Store there, one per Store (records layout 4). `sandbox get --detail` shows each daemon (`daemons`) and the K the next one starts with (`workspace_capacity`); `sandbox log --store S` reads one daemon's log; `sandbox doctor` checks every daemon | **Changed** (no backward compatibility): a layout 3 Sandbox is refused `Unsupported` with `fix: layerfs sandbox remove <name>`; create it again |
 | (new) | host mode: `workspace mount <project> <branch> --host [--path P]` mounts on this host with no Sandbox, in the built-in environment `host`, as this user (macOS loopback NFS, `--writeback` refused; Linux FUSE through the setuid `fusermount3`); its daemon ends itself after 60 s with no mounted Workspace and then holds its Store and machine no longer; `sandbox remove host` and `sandbox create host` are refused | **New.** Refused on Windows and as root |
+| a daemon judged alive by its recorded process (pid, start time, boot); a gone daemon's Workspaces kept while their overlays held changes (`InUse`/`Busy`, `Dirty` with `--discard`) | a daemon is gone only on a definitive answer from its recorded endpoint (one look, 5 s; [the rule](machines-and-stores.md)), and its Workspaces are then closed silently (records removed, overlays discarded) at its Store's next mount, by a host Store call once the Store is free, or by their unmount; no answer in time is busy: refused `Busy`, Workspaces kept, `workspace mount --force` ends it | **Changed** (one-root §3.4a): uncommitted changes of a Workspace whose daemon died are lost; commit before a daemon can end |
+| a host daemon of another build was used or reclaimed as found | a host daemon's Hello names its build; a host mount uses one of this CLI's build (the `layerfs-daemon` beside it), ends one of another build that serves no Workspace, and refuses `Busy` naming the Workspaces one of another build serves; `workspace mount --host --force` ends it and closes them | **New** (one-root §3.4). An earlier CLI and a newer daemon refuse each other's Hello as unreadable |
 | `commit` | one Commit; merges first when the Branch moved since the mount, `force` publishes over a moved head; a conflict writes markers and commits nothing (`Conflict`) | unchanged in meaning |
 | a Sandbox's commands on its machine's network (a server another Sandbox ran was reachable on `127.0.0.1`, two Sandboxes could not use one port) | every namespaces Sandbox's commands have a network of their own: their own `127.0.0.1`, out to anything, siblings, the daemon's and the worker's port at the machine's addresses closed (forwards on the host stay, guarded by their secrets) | **Changed** (2026-11-24, no backward compatibility): reach a machine service at the machine's address, not `127.0.0.1`; a Sandbox started by an earlier build is broken after the upgrade (`layerfs sandbox remove` and create it again); on a Linux host forwarding off, a dropping forward chain or a resolver with no IPv4 server a Sandbox reaches refuses `sandbox.create` `Unavailable` with the fix; IPv6 other than `::1` fails at once. macOS `macos-host` unchanged. [Backends](../../architecture/control/sandboxes/backends.md#every-namespaces-sandboxs-own-network) |
 | the Store profile | WAL with `synchronous=NORMAL`, the only SQLite profile (record label `normal`; a record that says `disposable` reads as `normal` and is never rewritten); Durable is disabled by the owner | **Changed** from 1.1.0's `synchronous=OFF` (owner, 2026-11-17; OFF removed 2026-11-23); no power-loss guarantee is claimed yet |
@@ -517,7 +519,7 @@ Back up and move Stores with the existing guides, not with this page:
 These existed in #521 and have no 2.0 call. The owner decision of 2026-11-05
 (recorded in the [#31](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/31#issuecomment-6657201351) decision record, §0) is to **follow the project baseline**: they
 are **not restored in 2.0** and are listed as known gaps in the
-[interface report](../../general/interface-report-2.0.0.md#known-gaps). A
+[interface report](../../release-notes/2.0.0/interface-report.md#known-gaps). A
 named consumer would reopen each one.
 
 | Old (#521) | What 2.0 has instead | Evidence |
@@ -546,7 +548,7 @@ function), and the folder scope refusals in
 [the calls](calls.md#folder-scope). The install steps of section 1 were
 run on Linux x64 for the earlier version of this
 page (tree pinned in the
-[interface report](../../general/interface-report-2.0.0.md#pinned-identity))
+[interface report](../../release-notes/2.0.0/interface-report.md#pinned-identity))
 and not rerun.
 
 The Sandbox and Workspace rows above (records layout 4, host mode) were

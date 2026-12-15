@@ -352,6 +352,17 @@ impl Sandbox {
         }
     }
 
+    /// After a known stop, what it holds of this machine beside its
+    /// directory (a namespaces Sandbox's cgroup), the directory kept.
+    pub fn release(&mut self) -> Result<(), Box<WireFailure>> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Process(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(sandbox) => sandbox.release(),
+        }
+    }
+
     pub fn delete(&mut self) -> Result<(), Box<WireFailure>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -439,6 +450,22 @@ impl Daemon {
         {
             let _ = (points, home);
             Ok(())
+        }
+    }
+
+    /// Which of the mount points `points` are still in this kernel's mount
+    /// table (a process environment's, which outlive their daemon), matched
+    /// as [`Self::clear_mounts`] matches them: a point is never resolved
+    /// or `stat`ed itself, which can block on a dead NFS mount.
+    pub fn mounted(points: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            process::host_os::mounts::mounted(points)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = points;
+            Ok(Vec::new())
         }
     }
 

@@ -42,7 +42,7 @@ fn bad_record(home: &Path) {
 #[test]
 fn home_doctor_reports_an_absent_home_and_makes_none() {
     let home = home_path("clean");
-    let out = layerfs(&home, &["home", "doctor", "--detail"]);
+    let out = layerfs(&home, &["home", "doctor", "--detail", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = layerfs_home::json::parse(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
     assert_eq!(report.get_text("id"), Some("home"), "{report:?}");
@@ -87,7 +87,7 @@ fn home_doctor_text_names_each_node_that_is_not_ok() {
     assert!(lines.last().unwrap().contains("counts: "), "{text}");
     assert!(lines.last().unwrap().contains("error"), "{text}");
     // the JSON short form: the path to the home's error, no `ok`
-    let json = layerfs(&home, &["home", "doctor"]);
+    let json = layerfs(&home, &["home", "doctor", "--json"]);
     let json = layerfs_api::json::parse(String::from_utf8_lossy(&json.stdout).trim()).unwrap();
     assert!(json.get("ok").is_none(), "{json:?}");
     assert_eq!(json.get_text("status"), Some("error"), "{json:?}");

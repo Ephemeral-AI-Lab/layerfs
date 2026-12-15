@@ -15,7 +15,11 @@ use layerfs_sandbox::status::state::activity;
 use layerfs_sandbox::status::stats::shown_usage;
 
 /// One command running in a Workspace.
-const COMMAND: Form = Form::of(&["exec"], &[], &["exec", "started_at", "program", "tag"]);
+const COMMAND: Form = Form::of(
+    &["exec"],
+    &[],
+    &["exec", "started_at", "program", "tag", "caller"],
+);
 /// One Workspace: its handle and Branch, the commands running in it and
 /// its state when not ready, then what its daemon and record say of it.
 const WORKSPACE: Form = Form::of(
@@ -119,6 +123,7 @@ pub(crate) const CALL: Call = call(
     "one Sandbox: its state and its Workspaces",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::own("stats", &STATS_KEYS).shaped(&STATS)]);
 
@@ -219,6 +224,7 @@ fn workspace(listed: &ListedWorkspace) -> SdkValue {
             ("started_at", at(command.get_int("started"))),
             ("program", field(command, "program")),
             ("tag", field(command, "tag")),
+            ("caller", field(command, "caller")),
         ])
     });
     let state = activity(item.get_text("activity").unwrap_or("idle"), &listed.ws);

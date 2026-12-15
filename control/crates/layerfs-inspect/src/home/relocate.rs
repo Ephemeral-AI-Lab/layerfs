@@ -300,7 +300,7 @@ fn nothing_runs(home: &Path) -> Result<()> {
             ));
         }
     }
-    if let Some(dir) = layerfs_store::backup::jobs::restore::downloading(home)? {
+    if let Some(dir) = layerfs_store::backup::jobs::staging::downloading(home)? {
         return Err(refused(
             "InUse",
             format!(
@@ -328,16 +328,24 @@ fn nothing_runs(home: &Path) -> Result<()> {
             open.push(name);
         }
     }
-    if let Some(first) = open.first() {
-        return Err(with_fix(
-            refused(
-                "InUse",
-                format!(
-                    "host-machine Sandboxes are open: {}; remove them, then move the home",
-                    open.join(", ")
-                ),
+    if !open.is_empty() {
+        // the host environment is never removed: what frees it is added
+        let host = layerfs_home::names::HOST_ENVIRONMENT;
+        let has_host = open.iter().any(|name| name == host);
+        let then = match (has_host, open.len()) {
+            (true, 1) => "free the host environment, then move the home",
+            (true, _) => "remove the others, free the host environment, then move the home",
+            (false, _) => "remove them, then move the home",
+        };
+        let refusal = refused(
+            "InUse",
+            format!(
+                "host-machine Sandboxes are open: {}; {then}",
+                open.join(", ")
             ),
-            format!("layerfs sandbox remove {first}"),
+        );
+        return Err(layerfs_sandbox::status::inventory::freed_by(
+            home, refusal, &open,
         ));
     }
     Ok(())

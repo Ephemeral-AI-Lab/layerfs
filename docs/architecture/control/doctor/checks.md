@@ -7,9 +7,7 @@ give, what each kind's probe reads, the invariants the codes stand for, what
 left the doctor, and where LayerFS removes leftovers itself. The codes have
 one source, `CHECKS` in
 [`probe/checks.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/checks.rs);
-this page, the JS SDK skill's
-[`doctor.md`](../../../../.agents/skills/layerfs-js-sdk/references/methods/doctor.md)
-and `calls.json` `doctor.checks` are tested against it
+this page and `calls.json` `doctor.checks` are tested against it
 ([`check_codes.rs`](../../../../control/crates/layerfs-inspect/tests/doctor/check_codes.rs)).
 
 | | |
@@ -29,15 +27,17 @@ this order; the next shows once that one is fixed.
 | `home.record` | home | error | a record cannot be read (one finding, the first unreadable record); a record rewritten during the read can show once, and a rerun clears it |
 | `home.disk` | home | warning | under 2 GiB free at the home |
 | `machine.provider` | machine | error, notice | the provider is silent (an Engine that does not answer), the VM missing or broken (error), or stopped (notice); a machine a Store or Sandbox names with no record and not built in is missing |
-| `machine.daemon` | machine | error, warning | on `host` and `native`: the daemon executable is missing (error) or of another build (warning); on a worker machine: the recorded daemon executable is missing |
+| `machine.daemon` | machine | error, warning | on the host machine: the daemon beside this CLI (`<cli dir>/layerfs-daemon`, on Linux its bundle's, or the one of the build folder the internal `LAYERFS_BUILD` names) cannot be located (error), is missing or not executable, or is of another build (warning); no machine record's `daemon` is read |
+| `machine.allow_other` | machine | notice | on the host machine of a WSL2 Linux, when the daemon beside this CLI is fine: `/etc/fuse.conf` does not hold `user_allow_other` (or cannot be read), so `workspace mount --host --allow-other`, which Windows programs need to open a host mount through `\\wsl.localhost`, would be refused; the message names the line and the daemon's commands that add it without joining it to a last line that has no newline; for a file it cannot read, which those commands would append to blind, it asks to make the file readable instead (#1227). Nothing is written ([`machine/share.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/machine/share.rs), #1207) |
 | `machine.bundle` | machine | error | on a worker machine: the sealed bundle for this version is missing |
 | `machine.disk` | machine | warning | under 2 GiB free on the data disk |
 | `worker.answer` | worker | error | the worker does not answer an authenticated hello within 5 s |
 | `worker.build` | worker | error | the worker answers and is of another build (protocol or bundle); its Sandboxes are `not_checked`, blocked by it |
 | `worker.retained` | worker | notice | the worker retains write records (outcomes a caller may not know) |
-| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one: pid, start time and boot, never pid alone |
+| `sandbox.runtime` | sandbox | error | the runtime is not the recorded one: pid, start time and boot, never pid alone. A worker's own record of a Sandbox it started has a `runtime_id` and no `id`, so it counts as a runtime there, and only there: under a worker's root the record's state is read as is (`in_worker`, `SandboxRecord::status_in_worker`), because the worker has no machine records. A home record with a `runtime_id` and no `id` is a create that has not answered (on `native` the start writes it first) and has no runtime (`broken` `missing`, as every operation's `free()` refuses it); a record that `ended()` wrote (`id: null`) still has no runtime |
 | `sandbox.network` | sandbox | error | a running namespaces Sandbox's network is not there: its own namespace, its host end `lfs<id12>` with its recorded address |
-| `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello within 5 s |
+| `daemon.ended` | daemon | notice | no daemon of its Store is recorded in its Sandbox's folder or, on the host, its endpoint says definitively that the recorded daemon is gone ([daemon liveness](../sandboxes/README.md), one-root §3.4a: missing keys, nothing listening, identities refused or another instance; it ended itself idle, crashed or was killed; a daemon that does not answer in time is busy and reads `not_checked` `timeout` or answer lost, never `ended`): ended: its Workspaces are closed and it is replaced at the next mount. Its Workspaces are then `not_checked`, blocked by it. A worker probes the daemons of the Stores the caller's home records (`stores`) and those its own folder records |
+| `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello within 5 s (in a Sandbox other than the host environment; the host's is `daemon.ended`) |
 | `daemon.phase` | daemon | warning, error | the daemon is installing or starting (warning) or retains a startup failure (error) |
 | `daemon.store_session` | daemon | error | Hello's `store_session` is quarantined, uncertain or stale (`StaleStore`): the daemon cannot read its Store |
 | `workspace.listed` | workspace | error | a recorded Workspace is not listed by its daemon, or a listed one is not recorded |
@@ -48,6 +48,7 @@ this order; the next shows once that one is fixed.
 | `store.format` | store | error | the Store's format is not this build's |
 | `store.mount_holders` | store | error, notice, not_checked | a live mount holder this home owns whose `liveness` is not `live` (error); holders of another home on a shared Store (notice); more than 64 rows (`not_checked`, `reason: incomplete`) |
 | `store.backup` | store | notice | a linked bucket's backup heads are behind the Store's |
+| `store.leftovers` | store | warning | the Store's record holds a dead owner's `op` or a leftover of an ended operation: the maintenance call it names (`store compact`) settles and deletes them; the doctor does neither ([Store leftovers](#store-leftovers)) |
 | `store_reach.connection` | store_reach | error | the machine cannot reach the PostgreSQL Store (worker op `store.reach`, 5 s) |
 | `project.record` | project | error | the project's record cannot be read |
 | `project.listed` | project | notice | the Store lists a project the home does not record (a stray entry) |
@@ -73,7 +74,7 @@ to one verdict. None takes a lock, writes a record or scans data (D1).
 | sandbox | runtime match by pid, start time and boot; a namespaces Sandbox's network | 2 s | [`probe/sandbox.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/sandbox.rs) |
 | daemon | channel connect, auth, Hello with `store_session` | 5 s | [`probe/daemon.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/daemon.rs) |
 | workspace | the paged `sandbox.doctor_workspaces` list (32 rows a page) with the daemon's recorded kernel mount phase | 5 s | [`probe/workspace.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/workspace.rs) |
-| store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
+| store | connect, login, id and format (a sqlite Store on a worker machine through the worker op `store.diagnose` cut `schema`); live mount holders with the `liveness` `store repair-mount-holders … preview` gives; linked buckets' backup heads; last, from the record and this computer's files, a dead owner's `op` and the Store's `leftovers` with their sizes (`store.leftovers`) | 5 s | [`probe/store/`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store) |
 | store_reach | the worker op `store.reach` on that machine | 5 s | [`probe/store_reach.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store_reach.rs) |
 | project | its record, the Store's project list, the manifest its Sandboxes read (the worker's copy for a sqlite Store on a worker machine) | 2 s | [`probe/project.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/project.rs) |
 | bucket | one signed request (`layerfs_store::backup::bucket::probe`) | 5 s | [`probe/bucket.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/bucket.rs) |
@@ -100,6 +101,7 @@ that reports a breach.
 | Every recorded Workspace is listed by its daemon, and every listed one is recorded | workspace | `workspace.listed` |
 | No Workspace holds an uncertain outcome | workspace | `workspace.activity` |
 | The Store's id and format match its record | store | `store.identity`, `store.format` |
+| No dead owner's `op` or leftover waits for a maintenance call | store | `store.leftovers` |
 | Every live mount holder this home owns has a Sandbox and Workspace | store | `store.mount_holders` |
 | Every attached machine reaches the PostgreSQL Store | store_reach | `store_reach.connection` |
 | Every project record is listed by its Store, with a complete manifest | project | `project.listed`, `project.manifest` |
@@ -114,6 +116,7 @@ that reports a breach.
 | A SQLite Store's retained operator-audit rows | `store get --with live`: `gc_audit` |
 | A machine's recorded state against the observed one | the machine probe reports what it observes; `machine get --with live` refreshes |
 | Exec records and orphan Workspace folders | swept by LayerFS ([Leftovers](#leftovers)) |
+| What an ended Store operation left on a machine (a Store's `leftovers`) | a check: `store.leftovers`, with the rows and sizes `store get` shows as `leftovers` and `leftover_bytes` ([Store leftovers](#store-leftovers)) |
 
 ## Leftovers
 
@@ -155,6 +158,50 @@ on another device. What an integration keeps in a home (`secret/`,
 | `export_container` | an image export container labelled `layerfs.role=image-export` with this home's id | the same copy, before the step | the copy lock of its image can be taken without waiting |
 | `backup_staging` | `store/<s>/backup.staging`, `store.sqlite.backup` | the next `backup create` of that Store, or a `backup restore` that replaces it ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)) | the Store's `backup.lock` is held by the sweeping call |
 | `init_copy` | `incoming/init-<16 hex>/` in a worker root | the call that settles its Init ([`with_users.rs`](../../../../control/crates/layerfs-store/src/data/project/with_users.rs) `discard_copy`) | nothing holds the copy's folder lock |
+
+### Store leftovers
+
+What an ended Store operation left on a machine and the Store's record
+names (`leftovers` entries `{ kind, on, by, at, size, project, copy }`:
+`store_copy`, `partial`, `backup_staged`, `restore_staging`, `compaction`,
+`init_staged`, and the legacy `incoming_on` and `last_transfer.retired:
+false`) has one name everywhere: `store get` answers `leftovers` (one row
+per visible entry; an entry of the operation still running is left out)
+and `leftover_bytes`, the sum of the sizes known (null when none is). A
+size comes from the entry, else for a `store_copy` from the move that left
+it (`last_transfer.bytes`), else, on a machine whose calls run here, from
+the file itself (`store.sqlite.incoming` for `partial`, `store.sqlite` for
+a `store_copy` on a machine the record does not place the Store on)
+([`get.rs`](../../../../control/crates/layerfs-store/src/admin/status/get.rs)
+`leftovers_shown`). `tree` shows none of it.
+
+`store doctor` reports them and changes nothing (doctors are read-only,
+owner decision I1, 2026-12-07): its last check, `store.leftovers`, is a
+`warning` when the record holds a dead owner's `op` or any leftover, with
+evidence `{ op: { name, phase, id, standing } | null, settled_by,
+leftovers, leftover_bytes, cleaned_by }` (`leftovers` and
+`leftover_bytes` as `store get` answers them) and a `no_fix_reason` that
+names `layerfs store compact <store>`, the maintenance call that settles
+the operation and deletes every kind; no remedy is proven (D6)
+([`leftovers.rs`](../../../../control/crates/layerfs-inspect/src/doctor/probe/store/leftovers.rs)).
+It reads the record and this computer's files only: no lock, worker,
+settle, delete, record write or `sweep.jsonl` line.
+
+One cleanup deletes them, `leftovers::clean`
+([`leftovers.rs`](../../../../control/crates/layerfs-store/src/admin/record/leftovers.rs)),
+run only by maintenance calls: one attempt an entry, the stop read before
+each delete and never after a delete on another machine was sent; an entry
+leaves the record only once its bytes are gone. Who runs it decides where a
+failure goes:
+
+| When | Callers | Settles a dead `op` first | A failure |
+| --- | --- | --- | --- |
+| `Before` | `store.move`, `store.compact`, `store.upgrade`, `backup.create` (not its own machine's staged copy, which it unstages itself under `backup.lock`), `backup.restore`, before each begins its `op` | yes; that settle, a live operation holding the Store and a stop are the call's answer | `sweep.jsonl` (`store_leftovers`), the entry kept and the next tried |
+| `After` | `store.upgrade` after its commit point | no | `sweep.jsonl`; never the call's answer |
+| `Strict` | `store.remove` and `project.delete` (the staged Init copies) | no | the first is the call's answer |
+
+A `compaction` entry is the engine's own: only the next `store compact`
+removes it.
 
 ## Related
 

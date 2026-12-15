@@ -26,7 +26,8 @@ fuse -> workspace, never back.
                  "fd=..,rootmode=40000,user_id=..,group_id=..,
                   allow_other,default_permissions,max_read=..")
                or, Mounting::User: fusermount3 -o "nosuid,nodev,
-                 noatime,default_permissions,fsname=layerfs,max_read=.."
+                 noatime,[allow_other,]default_permissions,fsname=layerfs,
+                 max_read=.."  (allow_other only when asked, #1207)
                  -- dir; the device comes back over _FUSE_COMMFD
    Handshake   Session::from_fd -> INIT -> negotiate()
    Spawn       "layerfs-mount-<id>" runs SessionRunner::run
@@ -137,7 +138,7 @@ The mount's `requests` counter also includes inline replies and refusals.
 
 | Identity | Rule | Source |
 | --- | --- | --- |
-| Inode number | Root serial is inode 1; any other is serial + 1; 0 is `ESTALE` | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
+| Inode number | Root serial is inode 1; any other is serial + 1; 0 is `ESTALE`. NFS's `fileid` follows the same rule | [`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs), [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Generation | The mount's `owner_id` | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
 | Link count | Directory: 0 once removed, else child directories + 2; others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Times | One stored mtime shows as atime, mtime, ctime and crtime | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
@@ -195,7 +196,7 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `create_directory` | `mkdir` 0755 | An existing directory is never adopted by it. An explicit target (`SessionConfig::adopted`) skips it: the daemon checked that directory is empty, and the session never removes it |
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
-| `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other`, so only the owner's identity, which the commands share, enters; type `fuse`, source `layerfs` as for `attach` |
+| `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
 | `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Exactly one plain attempt; never `-z` or another lazy unmount. The helper's words are mapped back to the errno they describe (`EBUSY` stays the reversible answer), else `EIO` with a `LAYERFS_FUSERMOUNT_UNMOUNT` stderr line; a helper past `HELPER_WAIT` is killed and answers `ETIMEDOUT` |
 | `mount_entry` | read `/proc/self/mountinfo` | Topmost row at exactly this path; sends nothing to the mount |
 | `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). An ordinary user cannot mount the copy: forced unmount is then unavailable (`abort_bound: false`), as is a refused open of the control on the user route; the kernel gives a connection's control files to its mount owner |
@@ -227,6 +228,28 @@ privilege (`KernelRoute::FuseUser`, `Mounting::User`). The setuid
    the refusal's detail names the helper's end and what was found and done
  Session::from_fd(device) ...        the rest of attach is unchanged
 ```
+
+**`allow_other` on request** (#1207). A default `fuse-user` mount has no
+`allow_other`, so the kernel admits only processes whose uid matches the
+mount owner, root included in the refusal. WSL2's `\\wsl.localhost` server
+(plan9) runs as root and only sets its filesystem uid to the default user
+per request, so a Windows program is refused every access. An
+`AttachWith { allow_other: true }` (record kind 24, 25 with a target; a
+host mount's `--allow-other`) adds `allow_other` before
+`default_permissions`: any identity enters and the kernel checks each access
+against the inode's owner, group and mode with the caller's filesystem
+uid, so the plan9 server acts with the default user's rights. `fusermount3`
+grants it to an ordinary user only when `/etc/fuse.conf` holds
+`user_allow_other`, on a line ending in its newline and under 256 bytes
+(libfuse's `read_conf`); the daemon reads that file the same way
+(`layerfs_os::share`) before
+any kernel effect and refuses the attach `SdkRefused` `Unsupported` at
+`attach:allow-other` when it does not, or when the daemon's mounts are not
+`Mounting::User` (the direct route already mounts with `allow_other`; NFS
+takes no such choice), releasing the bind as a refused writeback attach
+does ([`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs),
+[`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs)).
+The daemon never edits `/etc/fuse.conf`.
 
 A refusal whose run left nothing (`Refused::settled`) is an ordinary failed
 attach: the entry returns to Unattached. Otherwise a mount may remain at the

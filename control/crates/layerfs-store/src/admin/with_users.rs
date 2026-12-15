@@ -24,9 +24,9 @@ pub use crate::close_idle;
 /// `store.compact`: reclaim one Store's dead bytes, answering the
 /// flattened report (`layerfs_store::admin::maintenance::compact_report::compact_report`). A refusal
 /// gets the call that clears it as its `fix` (spec v19): starting a sqlite
-/// Store's machine whose worker was not reached, or replacing a worker of
-/// another build (the stop forced when Sandboxes are on the machine); the
-/// same `store compact` after a lost reply or an unresolved earlier run.
+/// Store's stopped machine; the same `store compact` after a lost reply or
+/// an unresolved earlier run. A worker of another build or one that does
+/// not answer gets none (review F5, [`with_store_fix`]).
 pub fn compact(
     home: &Path,
     events: &mut Events<'_>,
@@ -34,8 +34,8 @@ pub fn compact(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let store = name.as_str();
-    crate::admin::maintenance::compact::compact(home, events, store)
-        .map_err(|refusal| with_store_fix(home, store, refusal, "compact", users))
+    crate::admin::maintenance::compact::compact_with(home, events, store, users.related())
+        .map_err(|refusal| with_store_fix(store, refusal, "compact"))
 }
 
 /// `store.upgrade`: brings an older-format Store to the latest format in
@@ -61,7 +61,7 @@ pub fn upgrade(
                 .message
                 .contains(layerfs_persistence::upgrade::NEWER)
         {
-            return with_store_fix(home, store, refusal, "upgrade", users);
+            return with_store_fix(store, refusal, "upgrade");
         }
         let kind = StoreRecord::read(home, store).ok().flatten();
         let call = match kind.and_then(|record| record.kind().ok()) {
@@ -77,17 +77,14 @@ pub fn upgrade(
 }
 
 /// `refusal` of Store call `call` (`compact`, `upgrade`) on Store `store`
-/// with the fix that clears it, when it carries none (spec v19): starting a
-/// sqlite Store's machine whose worker was not reached, or replacing a
-/// worker of another build (the stop forced when Sandboxes are on the
-/// machine); the same call after a lost reply or an unresolved earlier run.
-fn with_store_fix(
-    home: &Path,
-    store: &str,
-    refusal: SdkRefusal,
-    call: &str,
-    users: &dyn StoreUsers,
-) -> SdkRefusal {
+/// with the fix that clears it, when it carries none (spec v19): the same
+/// call after a lost reply or an unresolved earlier run. A sqlite Store's
+/// machine whose worker is of another build or does not answer gets none
+/// (review F5): `layerfs machine start M` would replace that worker and
+/// close every Sandbox on M, and a stray older CLI would put its own build
+/// back, so the refusal only says so. A stopped machine's refusal carries
+/// its `layerfs machine start M` fix already and is returned as it is.
+fn with_store_fix(store: &str, refusal: SdkRefusal, call: &str) -> SdkRefusal {
     if refusal
         .detail
         .get(FIX)
@@ -95,24 +92,7 @@ fn with_store_fix(
     {
         return refusal;
     }
-    let machine = || {
-        let record = StoreRecord::read(home, store).ok().flatten()?;
-        let machine = record.machine().ok()?;
-        let worker = !layerfs_machine::runs_here(home, &machine).unwrap_or(false);
-        (record.kind().ok()? == StoreKind::Sqlite && worker).then_some(machine)
-    };
     let fix = match refusal.code.as_str() {
-        "Unavailable" => match machine() {
-            Some(machine) if layerfs_machine::route::is_mismatch(&refusal) => {
-                let on = users.sandboxes_on(home, &machine).map_or(0, |on| on.len());
-                Some(layerfs_machine::status::state::replace_worker(&machine, on))
-            }
-            Some(machine) => Some(format!(
-                "layerfs machine start {machine}",
-                machine = shell_word(&machine)
-            )),
-            None => None,
-        },
         "Unknown" | "Unresolved" => Some(format!(
             "layerfs store {call} {store}",
             store = shell_word(store)

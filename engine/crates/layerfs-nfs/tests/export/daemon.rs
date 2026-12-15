@@ -10,7 +10,7 @@ use crate::client;
 use crate::rig;
 use client::{Client, NOENT};
 use layerfs_daemon::workspace::{
-    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
+    Configured, ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
@@ -82,6 +82,7 @@ fn phase(service: &Service, token: WorkspaceToken) -> MountPhase {
 fn commit(service: &Service, token: WorkspaceToken) -> Reply {
     service
         .execute_control(&Request::Commit(CommitControl {
+            caller: None,
             token,
             force: false,
             message: Some("over nfs".into()),
@@ -122,6 +123,7 @@ fn workspace_control_over_the_nfs_route() {
         unmount: recording("unmount", &log, Some(&busy)),
         force: recording("force", &log, None),
         flush: Some(recording("flush", &log, None)),
+        configured: Configured::default(),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
         mounts.clone(),
@@ -333,6 +335,7 @@ fn startup_reclaim_clears_only_its_own_spill_and_leaves_the_shared_home() {
             unmount: recording("unmount", &log, None),
             force: recording("force", &log, None),
             flush: None,
+            configured: Configured::default(),
         },
     );
     config.mount_table = Some(table.clone());
@@ -389,6 +392,7 @@ fn an_explicit_target_is_adopted_and_kept() {
         unmount: recording("unmount", &log, None),
         force: recording("force", &log, None),
         flush: Some(recording("flush", &log, None)),
+        configured: Configured::default(),
     };
     let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
     config.spill_root = work.join("appledouble");
@@ -400,6 +404,7 @@ fn an_explicit_target_is_adopted_and_kept() {
             writeback: false,
             name: None,
             target: Some(target.display().to_string()),
+            allow_other: false,
         })
     };
     for refused in ["full", "file", "link", "missing"] {
@@ -470,6 +475,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
         unmount: recording("unmount", &log, None),
         force: recording("force", &log, None),
         flush: Some(recording("flush", &log, None)),
+        configured: Configured::default(),
     };
     let mut config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
     config.spill_root = work.join("appledouble");
@@ -480,6 +486,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
             writeback: false,
             name: None,
             target: Some(target.display().to_string()),
+            allow_other: false,
         })
     };
     let held = |outcome: Result<_, Failure>, what: &str| match outcome {

@@ -1,5 +1,6 @@
 //! A sqlite Store's file on the machine that holds it (H §7.3): the steps a
-//! `store move`, a `store remove` and a `store create --machine` take on each side. They run in the
+//! `store move`, a `store remove` and a `store create --machine` take on each side
+//! (and, on a worker, the project entries a move writes beside the file). They run in the
 //! caller's process for a machine whose calls run there (under the home) and in a machine's worker
 //! for every other machine (under the worker's root). Paths come from the
 //! root and the Store's name only, never from the caller. The steps that
@@ -406,6 +407,14 @@ pub fn run_observed_stoppable(
             }
             Ok(SdkValue::map([("removed", SdkValue::Bool(existed))]))
         }
+        // entries: the project entries kept beside the Store, rebuilt from
+        // the file installed here; missing or incomplete ones only
+        StoreStep::Entries => {
+            let record = frame.store_record.as_ref().ok_or_else(|| {
+                refused("InvalidInput", "a Store entries step carries its record")
+            })?;
+            crate::data::project::record::restored::write_entries(root, store, record, &file)
+        }
     }
 }
 
@@ -420,7 +429,8 @@ fn takes_step_lock(step: &StoreStep) -> bool {
         | StoreStep::Verify { .. }
         | StoreStep::Install
         | StoreStep::Retire
-        | StoreStep::Remove => true,
+        | StoreStep::Remove
+        | StoreStep::Entries => true,
     }
 }
 

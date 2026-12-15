@@ -1,10 +1,11 @@
-//! The inline metadata form and the no-change rule (STORAGE_BATCH_SPEC 4.8).
+//! The inline metadata form and the no-change rule (STORAGE_BATCH_SPEC 4.8,
+//! with time-only changes saved since layerfs-project#387).
 //!
 //! Every base row here carries the root form, exactly as an Init-written row
-//! does. An attempt that captures no real change keeps the base root - and so
-//! each of its rows, byte for byte - while a real change writes the inline
-//! form with the live mode and mtime. Untouched root-form rows keep their
-//! exact stored bytes.
+//! does. An attempt that captures no change keeps the base root - and so each
+//! of its rows, byte for byte - while a change, a time-only one included,
+//! writes the inline form with the live mode and mtime. Untouched root-form
+//! rows keep their exact stored bytes.
 use crate::common;
 use crate::harness;
 use crate::oracle;
@@ -122,33 +123,65 @@ fn changed(
     serials
 }
 
+/// Each of `serials` keeps its content root under inline metadata holding
+/// its live mtime (layerfs-project#387).
+fn times_saved(
+    b: &Bench,
+    built_root: layerfs_content::filesystem::FilesystemRootId,
+    serials: &[u64],
+) {
+    let store = &b.fixture.store;
+    for &serial in serials {
+        let (old, new) = (
+            value(store, b.fixture.root, serial),
+            value(store, built_root, serial),
+        );
+        assert_eq!(
+            new.content_root, old.content_root,
+            "serial {serial}: content kept"
+        );
+        let InodeMetadata::Inline(portable) = new.metadata_root else {
+            panic!("serial {serial}: expected the inline metadata form");
+        };
+        let inode = producer::fact(b, serial);
+        assert_eq!(
+            (portable.mtime_seconds, portable.mtime_nanoseconds),
+            (inode.mtime_seconds, inode.mtime_nanoseconds),
+            "serial {serial}: the saved value carries the live mtime"
+        );
+    }
+}
+
 #[test]
-fn an_mtime_only_capture_keeps_the_base_root_and_row() {
+fn an_mtime_only_capture_saves_the_live_time() {
     let (fixture, model) = base();
     let b = Bench::over("ci-mtime", fixture, 4 * 1024 * 1024);
-    let mut d = Drive::with_model(&b, model.clone());
+    let mut d = Drive::with_model(&b, model);
     d.utimens("a", (9, 10));
-    // The live view holds the new time; the kept row holds the base's.
-    let built = build_over(&b, &b.overlay, &model, "mtime only");
-    assert_eq!(built.root, b.fixture.root);
+    let built = build_over(&b, &b.overlay, &d.model, "mtime only");
+    assert_ne!(built.root, b.fixture.root);
     assert_eq!(
         changed(&b.fixture.store, b.fixture.root, built.root),
-        Vec::<u64>::new()
+        vec![2]
     );
+    times_saved(&b, built.root, &[2]);
     built.release(&b);
 }
 
 #[test]
-fn an_identical_rewrite_and_a_net_zero_directory_keep_the_base_root() {
+fn an_identical_rewrite_and_a_net_zero_directory_save_their_times() {
     let (fixture, model) = base();
     let b = Bench::over("ci-noops", fixture, 4 * 1024 * 1024);
-    let mut d = Drive::with_model(&b, model.clone());
+    let mut d = Drive::with_model(&b, model);
     d.write("a", 0, A_BYTES);
     d.create("d/tmp", 0o600);
     d.remove("d/tmp");
-    let quiet = model.clone();
-    let built = build_over(&b, &b.overlay, &quiet, "no real change");
-    assert_eq!(built.root, b.fixture.root);
+    let built = build_over(&b, &b.overlay, &d.model, "times only");
+    assert_eq!(
+        changed(&b.fixture.store, b.fixture.root, built.root),
+        vec![2, 3]
+    );
+    times_saved(&b, built.root, &[2, 3]);
     built.release(&b);
 }
 
@@ -161,15 +194,14 @@ fn a_real_change_writes_the_inline_form_beside_three_no_ops() {
     d.utimens("a", (9, 10));
     d.write("a", 0, A_BYTES);
     d.chmod("a", 0o600);
-    // The net-zero directory edit comes after the model snapshot: the stored
-    // row keeps the base time the snapshot still holds.
-    let quiet = d.model.clone();
+    // The net-zero directory edit changes only "d"'s time, which is saved.
     d.create("d/tmp", 0o600);
     d.remove("d/tmp");
-    let built = build_over(&b, &b.overlay, &quiet, "one change");
+    let built = build_over(&b, &b.overlay, &d.model, "one change");
     assert_ne!(built.root, b.fixture.root);
     let store = &b.fixture.store;
-    assert_eq!(changed(store, b.fixture.root, built.root), vec![2]);
+    assert_eq!(changed(store, b.fixture.root, built.root), vec![2, 3]);
+    times_saved(&b, built.root, &[3]);
     let (old, new) = (value(store, b.fixture.root, 2), value(store, built.root, 2));
     let InodeMetadata::Inline(portable) = new.metadata_root else {
         panic!("serial 2: expected the inline metadata form");
@@ -182,13 +214,11 @@ fn a_real_change_writes_the_inline_form_beside_three_no_ops() {
         "the inline value carries the live mtime"
     );
     assert_eq!(new.content_root, old.content_root);
-    // Untouched root-form rows keep their exact stored bytes.
-    for serial in [3, 4] {
-        assert_eq!(
-            value(store, built.root, serial),
-            value(store, b.fixture.root, serial),
-            "serial {serial}: the untouched base row kept its exact bytes"
-        );
-    }
+    // The untouched root-form row keeps its exact stored bytes.
+    assert_eq!(
+        value(store, built.root, 4),
+        value(store, b.fixture.root, 4),
+        "serial 4: the untouched base row kept its exact bytes"
+    );
     built.release(&b);
 }

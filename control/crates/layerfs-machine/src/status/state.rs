@@ -15,9 +15,15 @@
 //! (`native`) is always `ready`; a record
 //! with no `vm_name` (an earlier build's) is `broken` `outdated` with the
 //! fix `machine remove`, after the removes of what is recorded on it
-//! ([`MachineRecord::status_held`]); a recorded `reason` is `broken` with it; then
-//! `running` is `ready` and anything else `stopped`. `unknown` is never
+//! ([`MachineRecord::status_held`]); a recorded `reason` is `broken` with it;
+//! then `running` is `ready` and anything else `stopped`. `unknown` is never
 //! recorded: only a live read that could not be made answers it.
+//!
+//! `outdated` says the machine's worker is not of this build (one root,
+//! one build, 2026-12-09): it is a reason like any other, recorded in
+//! `reason`. Its message names `machine start`, which starts a worker from
+//! the bundle and closes the Sandboxes on the machine; it carries no
+//! runnable `fix` (review F5).
 //!
 //! Built without the `machine` feature too: the caller says whether the
 //! record's platform was removed (`layerfs-sandbox`'s
@@ -54,13 +60,14 @@ pub fn start_docker() -> &'static str {
     }
 }
 
-/// The `fix` of a worker of another build (ruling R2, review fix 5): a
-/// stop and a start, the stop forced when Sandboxes are recorded on the
-/// machine (nothing can be sent through the old worker to remove them).
-pub fn replace_worker(machine: &str, sandboxes: usize) -> String {
-    let force = if sandboxes > 0 { " --force" } else { "" };
+/// The `fix` of a machine whose worker does not answer (`not_answering`),
+/// is of another build (`outdated`), or is stopped: `machine start`, which
+/// starts a worker from the bundle and closes the Sandboxes on the machine
+/// (one root, one build, 2026-12-09). Never refused because Sandboxes or
+/// Workspaces are there.
+pub fn start_fix(machine: &str) -> String {
     format!(
-        "layerfs machine stop {machine}{force} && layerfs machine start {machine}",
+        "layerfs machine start {machine}",
         machine = shell_word(machine)
     )
 }
@@ -82,15 +89,14 @@ pub fn settle(machine: &str, op: &Op) -> String {
 
 /// The one runnable line that fixes a machine broken for `reason`, when
 /// there is one.
-fn fix(machine: &str, reason: Reason, removed: bool, sandboxes: usize) -> Option<String> {
+fn fix(machine: &str, reason: Reason, removed: bool) -> Option<String> {
     match reason {
         Reason::EngineDown => Some(start_docker().to_owned()),
-        // a start does not replace a worker that runs and does not answer
-        Reason::Outdated | Reason::NotAnswering => Some(replace_worker(machine, sandboxes)),
-        Reason::Failed => Some(format!(
-            "layerfs machine start {machine}",
-            machine = shell_word(machine)
-        )),
+        // a start replaces a worker of another build or one that does not
+        // answer, closing the Sandboxes on the machine: named in the
+        // message, never a runnable `fix` (review F5), since a stray older
+        // CLI would put its build back and close every Sandbox there
+        Reason::Outdated | Reason::NotAnswering | Reason::Failed => None,
         Reason::Missing => Some(format!(
             "layerfs machine remove {machine}",
             machine = shell_word(machine)
@@ -160,10 +166,9 @@ impl MachineRecord {
     }
 
     /// The machine's state as its record says it, with no probe. `removed`
-    /// says its platform was removed in 2.0; `sandboxes` is how many
-    /// Sandboxes are recorded on it, which the `fix` of an outdated worker
-    /// depends on. See the module's doc for the order.
-    pub fn status(&self, removed: bool, sandboxes: usize) -> State {
+    /// says its platform was removed in 2.0; how many Sandboxes are
+    /// recorded on it changes no fix. See the module's doc for the order.
+    pub fn status(&self, removed: bool, _sandboxes: usize) -> State {
         let name = self.name();
         if let Some(op) = self.op() {
             if op.standing() == Standing::Running {
@@ -174,12 +179,12 @@ impl MachineRecord {
                 };
             }
             if !op.owner_alive() && op.name() == CREATE {
-                let fix = fix(name, Reason::Failed, false, sandboxes);
+                let fix = fix(name, Reason::Failed, false);
                 return State::broken(Reason::Failed, fix.as_deref());
             }
         }
         if removed {
-            let fix = fix(name, Reason::Unsupported, true, sandboxes);
+            let fix = fix(name, Reason::Unsupported, true);
             return State::broken(Reason::Unsupported, fix.as_deref());
         }
         if name == layerfs_home::names::HOST_MACHINE && self.recorded_state() == Some("stopped") {
@@ -195,7 +200,7 @@ impl MachineRecord {
             return State::broken(Reason::Outdated, Some(&fix));
         }
         if let Some(reason) = self.reason() {
-            let fix = fix(name, reason, false, sandboxes);
+            let fix = fix(name, reason, false);
             return State::broken(reason, fix.as_deref());
         }
         match self.recorded_state() {
@@ -224,9 +229,10 @@ impl MachineRecord {
     }
 
     /// The sentence behind a broken machine's reason, the long form's
-    /// `message`: the record's `error`; for an outdated worker with
-    /// Sandboxes on the machine it names how many; for an unsettled dead
-    /// create it says which phase stopped and what settles it.
+    /// `message`: the record's `error`; for an outdated or silent worker
+    /// with Sandboxes on the machine it names how many, which its start
+    /// closes; for an unsettled dead create it says which phase stopped and
+    /// what settles it.
     pub fn message(&self, state: &State, sandboxes: usize) -> Option<String> {
         let State::Broken { reason, .. } = state else {
             return None;
@@ -236,9 +242,20 @@ impl MachineRecord {
         }
         let said = self.text("error").map(str::to_owned);
         match reason {
-            Reason::Outdated if sandboxes > 0 => {
-                let said = said.unwrap_or_else(|| "its worker is from another build".to_owned());
-                Some(format!("{said}; {}", count(sandboxes)))
+            Reason::Outdated | Reason::NotAnswering => {
+                let said = match (said, reason) {
+                    (Some(said), _) => said,
+                    (None, Reason::Outdated) => "its worker is of another build".to_owned(),
+                    (None, _) => "its worker does not answer".to_owned(),
+                };
+                Some(match sandboxes {
+                    0 => said,
+                    n => format!(
+                        "{said}; {}, which `{}` closes",
+                        count(n),
+                        start_fix(self.name())
+                    ),
+                })
             }
             Reason::Failed => {
                 if let Some(op) = self

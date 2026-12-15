@@ -180,12 +180,11 @@ impl Overlay {
             },
             local_inodes,
             // A capture resets dirty_inodes while its lower rows remain
-            // visible. A kept-live row is deliberately never counted dirty.
+            // visible.
             attributes: (attributes
                 && (state.dirty_inodes != 0
                     || state.captured.is_some()
-                    || state.consolidating.is_some()
-                    || !self.open.borrow().kept_live.rows.is_empty()))
+                    || state.consolidating.is_some()))
             .then_some(KernelDirectoryAttributeScope {
                 directory,
                 floor,

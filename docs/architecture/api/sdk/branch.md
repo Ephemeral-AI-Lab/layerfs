@@ -205,7 +205,15 @@ changes. If `branch` already holds `from`, merging in place answers `unchanged`.
 A divergent merge or an advance that brings in file contents writes one
 merge Commit, with `branch`'s head as `parent` when it is a Commit and
 `from`'s head as `second_parent`. In a merge Commit, new and content-changed
-files take the merge time, and unchanged files keep the destination's time. `--into NEW`
+files take the merge time, and unchanged files keep the destination's time,
+as do folders whose listing (names and the inodes they bind) is unchanged.
+The merge time is the merge's own wall clock (later when a changed file
+already holds a later time), so a source the merge changed looks newer than
+output built before it. Two merges of the same sides therefore give the
+same files but not the same `root`: they differ in those files' times
+alone, and `commit diff` between the two results lists each such path as
+`mtime` (no content, mode, kind or inode change), never as `modified`
+(Quarry v3). `--into NEW`
 writes the result to a new Branch and changes neither side. `main` takes
 changes through `publish`. Merging into it without `--into` is `InvalidInput`.
 
@@ -221,7 +229,7 @@ the final publish holds it.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them; or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
+| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |
@@ -261,15 +269,25 @@ Publishes the Branch's head, or with `--at` one Commit of its history, as
 `main`'s next head. `commit` is `main`'s new head. A Commit `main` already
 holds, or whose tree equals `main`'s head, answers `unchanged` with
 `main`'s head. `previous` is `main`'s head before, when it was not the
-Branch's base. The new Layer prepares file mtimes relative to the
-previous `main`: new or content-changed inodes get the publication clock,
-and unchanged inodes retain the destination's time. A byte-identical
-replacement at the same path also keeps that time when its new inode has
-one link. The Layer's `root`
+Branch's base. The new Layer prepares mtimes relative to the
+previous `main`: new or content-changed files get the publication clock,
+and unchanged inodes retain the destination's time: a file with the same
+bytes and a folder with the same listing keep it even when the Branch
+saved a new time for them (a `touch`), so a Branch whose only changes are
+times publishes as `unchanged`. A byte-identical replacement at the same
+path also keeps that time when its new inode has one link, and so does a
+folder replaced by one with the same listing. The Layer's `root`
 is its own immutable tree. `source_commit` still identifies the original
 Branch Commit, including when that Commit came from a Git checkout in a
 Workspace. Historical pins read the metadata recorded by their own roots
 ([`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs)).
+A Layer records no message or caller of its own: `commit list <project>
+main` and `commit get` answer the published Commit's `message`
+([`history/listing.rs`](../../../../engine/crates/layerfs-store-service/src/history/listing.rs)),
+so give the message to the Commit published (`file write -m`, `workspace
+commit -m`, `branch merge -m`). A Commit's message is part of its identity
+and a Commit whose tree equals its parent's is `unchanged`, so a head's
+message is not changed after the fact; there is no `publish -m`.
 
 Without `--force` the publish is refused `Conflict` when `main` gained a
 publication since the Branch forked, so no work on `main` is dropped: merge

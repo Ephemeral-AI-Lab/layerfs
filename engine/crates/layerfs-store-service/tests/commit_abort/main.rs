@@ -1,3 +1,9 @@
+// Its sweeps that hold `verify768::sweep_slot` for long are binaries of
+// their own, so each stays well under the 120 s test ceiling (a process runs
+// at most `verify768::SWEEPS` sweeps at once): `commit_abort_release`
+// (module `release_faults`), `commit_abort_release_in_order`
+// (`release_faults_in_order`), `commit_abort_paused_third_a` and
+// `commit_abort_paused_third_b` (`paused_commit_sweeps_third_a` and `_b`).
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
@@ -6,9 +12,6 @@ mod fallback_custody;
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod fused_injected_aborts;
-mod paused_commit_sweeps_third_a;
-mod paused_commit_sweeps_third_b;
-mod release_faults;
 mod sqlite_fused_aborts;
 #[allow(dead_code)]
 #[path = "../support/verify/core.rs"]

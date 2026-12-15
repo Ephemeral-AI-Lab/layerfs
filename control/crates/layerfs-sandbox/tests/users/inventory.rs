@@ -232,30 +232,8 @@ fn the_checks_refuse_in_use_with_the_same_texts() {
             held("machine", "fc"),
         ]))
     );
-    let refusal = inventory::can_stop_machine(&home, "dev").unwrap_err();
-    assert_eq!(
-        refusal.message,
-        "machine dev runs Sandboxes a, c: remove them first, or stop it with --force"
-    );
-    let next = refusal.detail.get("next").unwrap();
-    assert_eq!(next.get("sandboxes"), Some(&listed(&["a", "c"])));
-    assert_eq!(
-        refusal.detail.get_text("fix"),
-        Some("layerfs sandbox remove a && layerfs sandbox remove c && layerfs machine stop dev")
-    );
-    let related = refusal.detail.get("related").unwrap();
-    assert_eq!(
-        related,
-        &SdkValue::List(
-            ["a", "c"]
-                .iter()
-                .map(|n| SdkValue::map([
-                    ("kind", SdkValue::text("sandbox")),
-                    ("name", SdkValue::text(*n))
-                ]))
-                .collect()
-        )
-    );
+    // `machine stop` is never refused for Sandboxes (one root, one build):
+    // it closes them, so no check of its own is here
     let refusal =
         inventory::can_change_machine(&home, layerfs_home::names::HOST_MACHINE).unwrap_err();
     assert_eq!(
@@ -448,7 +426,6 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
     assert!(layerfs_home::lock::flock::try_lock(&file, true).unwrap());
     let checks = [
         inventory::can_change_machine(&home, HOST_MACHINE).unwrap_err(),
-        inventory::can_stop_machine(&home, HOST_MACHINE).unwrap_err(),
         inventory::store_idle(&home, "docs").unwrap_err(),
     ];
     layerfs_home::lock::flock::unlock(&file);
@@ -470,43 +447,7 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A host daemon that ended itself idle holds its Store no longer; once the
-/// Store is free (`store remove` and the other `store_idle` callers), the
-/// host environment forgets it, so no later host call reads that Store.
-#[test]
-fn a_free_store_s_ended_host_daemon_is_forgotten() {
-    let home = home();
-    let run = home.join("run/layerfs-0-host");
-    let daemon = run.join("daemon/docs");
-    std::fs::create_dir_all(&daemon).unwrap();
-    std::fs::write(
-        daemon.join("daemon.log"),
-        "LAYERFS_DAEMON_LISTEN 127.0.0.1:1\nLAYERFS_DAEMON_IDLE_EXIT\n",
-    )
-    .unwrap();
-    record(
-        &paths::sandbox_record(&home, "host"),
-        &format!(
-            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","environment":{{"directory":"{}"}},"daemons":[{{"store":"docs","state":"started"}}]}}"#,
-            run.display()
-        ),
-    );
-    let records = home.join("sandbox/host/daemon/docs");
-    record(
-        &records.join("record.json"),
-        &format!(
-            r#"{{"directory":"{}","pid":999999999,"start":"1","boot":"0000000000000000000000000000000a"}}"#,
-            daemon.display()
-        ),
-    );
-    // b, a Sandbox of docs that runs, still holds it: nothing is forgotten
-    assert!(inventory::store_idle(&home, "docs").is_err());
-    assert!(records.is_dir());
-    std::fs::remove_dir_all(home.join("sandbox/b")).unwrap();
-    inventory::store_idle(&home, "docs").unwrap();
-    let host = std::fs::read_to_string(paths::sandbox_record(&home, "host")).unwrap();
-    assert!(!host.contains("\"docs\""), "{host}");
-    assert!(!records.exists(), "its daemon record folder goes");
-    assert!(!daemon.exists(), "its run folder goes too");
-    let _ = std::fs::remove_dir_all(&home);
-}
+// A host daemon that does not answer (it ended itself idle, crashed or was
+// killed) holds neither its Store nor its machine, and a Store call that
+// finds the Store free closes it with its Workspaces, whatever their
+// overlays hold (one-root §3.4a): `tests/lifecycle/host_daemon.rs`.

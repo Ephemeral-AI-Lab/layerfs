@@ -14,8 +14,8 @@ pub use remove::settle_dead as settle_remove;
 pub mod force_remove;
 #[cfg(unix)]
 pub(crate) mod launch;
-/// The Sandbox side of `machine stop --force`.
-#[cfg(feature = "machine")]
+/// The Sandbox side of `machine start` and `machine stop`: the close of
+/// the Sandboxes on a machine.
 pub(crate) mod machine_stop;
 #[doc(hidden)]
 pub mod mount_intents;

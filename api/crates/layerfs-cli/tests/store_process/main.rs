@@ -7,6 +7,7 @@ mod concurrent_reads;
 #[path = "../support/invariants.rs"]
 mod invariants;
 mod move_kill;
+mod project_export_stages;
 mod project_init_export_kill;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;

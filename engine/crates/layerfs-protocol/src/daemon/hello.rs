@@ -33,8 +33,12 @@ pub(crate) fn put_status(out: &mut Writer, status: &DaemonStatus) -> Result<(), 
     out.byte(status.phase as u8)?;
     out.blob(status.overlay_sqlite.as_deref().unwrap_or("").as_bytes())?;
     out.blob(status.store_sqlite.as_deref().unwrap_or("").as_bytes())?;
-    // D11's trailing byte: an older decoder ends before it (see `status`).
-    out.byte(status.store_session as u8)
+    out.byte(status.store_session as u8)?;
+    // The build it runs (one-root §3.4), after D11's byte: a decoder of an
+    // earlier build refuses the answer as trailing bytes, and an answer
+    // without it, or with a build of another shape, is refused here: both
+    // read as an unreadable answer, a daemon of another build.
+    out.blob(status.build.to_text().as_bytes())
 }
 pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlError> {
     let instance = input.array()?;
@@ -47,26 +51,23 @@ pub(crate) fn status(input: &mut Reader<'_>) -> Result<DaemonStatus, ControlErro
     };
     let overlay = input.text(64)?;
     let store = input.text(64)?;
-    // An older daemon's answer ends here: its Store session is not said.
-    let store_session = if input.at_end() {
-        StoreSession::Unknown
-    } else {
-        match input.byte()? {
-            0 => StoreSession::Unknown,
-            1 => StoreSession::NotOpen,
-            2 => StoreSession::Open,
-            3 => StoreSession::Quarantined,
-            4 => StoreSession::Uncertain,
-            5 => StoreSession::Stale,
-            _ => return Err(ControlError("daemon store session")),
-        }
+    let store_session = match input.byte()? {
+        0 => StoreSession::Unknown,
+        1 => StoreSession::NotOpen,
+        2 => StoreSession::Open,
+        3 => StoreSession::Quarantined,
+        4 => StoreSession::Uncertain,
+        5 => StoreSession::Stale,
+        _ => return Err(ControlError("daemon store session")),
     };
+    let build = DaemonBuild::parse(&input.text(DaemonBuild::MAX)?)?;
     let value = DaemonStatus {
         instance,
         phase,
         overlay_sqlite: (!overlay.is_empty()).then_some(overlay),
         store_sqlite: (!store.is_empty()).then_some(store),
         store_session,
+        build,
     };
     check(&value)?;
     Ok(value)
@@ -82,6 +83,10 @@ fn check(status: &DaemonStatus) -> Result<(), ControlError> {
         .any(|v| v.is_empty() || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_graphic()))
     {
         return Err(ControlError("daemon observation facts"));
+    }
+    let text = status.build.to_text();
+    if text.len() > DaemonBuild::MAX || DaemonBuild::parse(&text).as_ref() != Ok(&status.build) {
+        return Err(ControlError("daemon build"));
     }
     if status.phase == DaemonPhase::ControlReady
         && (status.overlay_sqlite.is_none() || status.store_sqlite.is_none())
@@ -131,18 +136,81 @@ pub struct DaemonStatus {
     pub overlay_sqlite: Option<String>,
     /// Actual validated global Store version when established.
     pub store_sqlite: Option<String>,
-    /// Whether the daemon can read its Store (layerfs-project#227 D11);
-    /// `Unknown` from a daemon that does not send it.
+    /// Whether the daemon can read its Store (layerfs-project#227 D11).
     pub store_session: StoreSession,
+    /// The build it runs (one-root §3.4).
+    pub build: DaemonBuild,
+}
+/// The build a daemon runs, as its Hello names it (one-root §3.4): the
+/// sha256 of its own executable, read once when it started, which is its
+/// identity (a byte-identical copy anywhere is the same build, one changed
+/// byte another), and the stamp built into it, which only words it for a
+/// person. On the wire it is one text, `<stamp> <sha256 in 64 lowercase hex>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DaemonBuild {
+    /// `<40 hex>:clean`, `<40 hex>:dirty`, or `unknown` for a build made
+    /// without `LAYERFS_BUILD_COMMIT`.
+    pub stamp: String,
+    /// The sha256 of its executable's bytes.
+    pub sha256: [u8; 32],
+}
+impl DaemonBuild {
+    /// The longest text it is on the wire.
+    pub const MAX: usize = 160;
+    /// Its wire text.
+    pub fn to_text(&self) -> String {
+        format!("{} {}", self.stamp, self.sha256_hex())
+    }
+    /// Its sha256 as 64 lowercase hex digits.
+    pub fn sha256_hex(&self) -> String {
+        crate::sdk::hex(&self.sha256)
+    }
+    /// The build `text` names; one of another shape is refused.
+    pub fn parse(text: &str) -> Result<Self, ControlError> {
+        let bad = || ControlError("daemon build");
+        let (stamp, hex) = text.split_once(' ').ok_or_else(bad)?;
+        if stamp != "unknown" && Self::commit_of(stamp).is_none() {
+            return Err(bad());
+        }
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        };
+        let hex = hex.as_bytes();
+        if hex.len() != 64 {
+            return Err(bad());
+        }
+        let mut sha256 = [0; 32];
+        for (byte, pair) in sha256.iter_mut().zip(hex.chunks_exact(2)) {
+            *byte = (digit(pair[0]).ok_or_else(bad)? << 4) | digit(pair[1]).ok_or_else(bad)?;
+        }
+        Ok(Self {
+            stamp: stamp.to_owned(),
+            sha256,
+        })
+    }
+    /// The commit of stamp `stamp` and whether its tree was dirty; `None`
+    /// for `unknown` or any other text.
+    pub fn commit_of(stamp: &str) -> Option<(&str, bool)> {
+        let (commit, state) = stamp.split_at_checked(40)?;
+        if !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        match state {
+            ":clean" => Some((commit, false)),
+            ":dirty" => Some((commit, true)),
+            _ => None,
+        }
+    }
 }
 /// The daemon's Store session as its Hello answers it (layerfs-project#227
 /// D11): the `daemon.store_session` check is an error for `Quarantined`,
-/// `Uncertain` and `Stale`. Additive: an older daemon's answer, which ends
-/// before this field, reads as `Unknown`.
+/// `Uncertain` and `Stale`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum StoreSession {
-    /// The daemon did not say (an older build).
+    /// The daemon did not say.
     Unknown = 0,
     /// No Store session yet: installation is pending or running.
     NotOpen = 1,

@@ -48,10 +48,26 @@ const START: &[&str] = &[
 ];
 
 const OPTIONS: &[&str] = &[
+    "--caller NAME    who makes the call, recorded with its Commits; else LAYERFS_CALLER; required",
     "--text, --json   readable text (default); pass --json for one line of JSON",
     "--detail         every key of the result, and a refusal's detail ({ phase, committed, where } for Stopped)",
     "--with a,b       add the sections a call lists",
     "-h, --help       help for a family or a call",
+];
+
+/// `file apply`'s two input forms, each with a short example.
+const APPLY_INPUT: &[&str] = &[
+    "a unified diff, with --patch: --- a/<path> and +++ b/<path> headers (or /<path>),",
+    "--- /dev/null to add a file, +++ /dev/null to delete one:",
+    "    --- a/src/app.js",
+    "    +++ b/src/app.js",
+    "    @@ -1 +1 @@",
+    "    -const port = 80;",
+    "    +const port = 8080;",
+    "a JSON list of changes, without --patch: applied in order; each an op and its call's fields",
+    "(ops write, edit, mkdir, chmod, rm, cp, mv):",
+    r#"    [{"op":"edit","path":"/src/app.js","old_string":"80","new_string":"8080"},"#,
+    r#"     {"op":"write","path":"/README.md","content":"port 8080\n"}]"#,
 ];
 
 /// One call's usage line.
@@ -65,6 +81,9 @@ pub fn usage(call: &Call) -> String {
         let word = match arg.optional {
             true if call.family == "file" && call.call == "grep" && arg.name == "path" => {
                 "[path ...]".to_owned()
+            }
+            false if call.family == "file" && call.call == "glob" && arg.name == "pattern" => {
+                "<pattern> [pattern ...]".to_owned()
             }
             true => format!("[{}]", shell(arg.name)),
             false => format!("<{}>", shell(arg.name)),
@@ -83,7 +102,10 @@ pub fn usage(call: &Call) -> String {
         }
     }
     if call.family == "file" && call.call == "apply" {
-        line.push_str(" [--patch [<file>|-]] [--from <file>] (input from stdin by default)");
+        line.push_str(
+            " [--patch [<file>|-]] [--from <file>] \
+             (stdin by default: a JSON list, or a unified diff with the patch option)",
+        );
     } else if piped(call) {
         line.push_str(" [--from <file>] (content from stdin)");
     }
@@ -117,7 +139,11 @@ fn option_word(call: &Call, arg: &Arg) -> Option<String> {
         (_, "context", Kind::Int) if call.family == "file" && call.call == "grep" => {
             "-C N".to_owned()
         }
+        (_, "ignore_case", Kind::Bool) if call.family == "file" && call.call == "grep" => {
+            "-i".to_owned()
+        }
         (_, "paths", Kind::Json) if call.family == "file" && call.call == "grep" => return None,
+        (_, "patterns", Kind::Json) if call.family == "file" && call.call == "glob" => return None,
         (_, name, Kind::Bool | Kind::Content) => format!("--{}", shell(name)),
         (_, name, Kind::Json) if arg.repeat => format!("--{} K=V", shell(name)),
         (_, name, _) => format!(
@@ -191,6 +217,7 @@ fn top() -> String {
     ));
     text.push_str(
         "Exit 0 done · 1 a doctor's rollup reached its --fail-on status · 2 wrong command line · \
+         3 outcome unknown (a second signal ended it before its answer; inspect before acting) · \
          125 refused · 130 stopped (Stopped; --detail adds { phase, committed, where }), with the reason on stderr\n",
     );
     text.push_str(
@@ -257,9 +284,26 @@ pub fn call_help(call: &Call) -> String {
     if !args.is_empty() {
         text.push_str(&format!("\n{}\n{}", bold("Arguments"), rows(&args)));
     }
+    if call.family == "file" && call.call == "apply" {
+        text.push_str(&format!("\n{}\n", bold("Input")));
+        for line in APPLY_INPUT {
+            text.push_str(&format!("  {line}\n"));
+        }
+    }
     let mut options: Vec<(String, String)> = (call.options.iter())
         .filter_map(|a| Some((option_word(call, a)?, means(a.name))))
         .collect();
+    if call.family == "file" && call.call == "apply" {
+        let patch =
+            "the input is a unified diff, not a JSON list: from this file, or stdin with - or no file"
+                .to_owned();
+        options.push(("--patch [<file>|-]".to_owned(), patch));
+    }
+    if call.family == "file" && call.call == "grep" {
+        let numbered =
+            "accepted and changes nothing: every match answers its line number".to_owned();
+        options.push(("-n".to_owned(), numbered));
+    }
     if piped(call) {
         let from = "read the content from this file instead of stdin".to_owned();
         options.push(("--from <file>".to_owned(), from));

@@ -173,6 +173,8 @@ fn a_recreated_name_drops_its_older_tombstone() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Linux only: it deploys the `namespaces` runtime, which macOS refuses.
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
     use layerfs_sandbox::lifecycle::serve::create;

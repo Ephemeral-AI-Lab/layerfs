@@ -11,11 +11,12 @@ use crate::admin::record::intent;
 use crate::admin::record::settle::{self, Kind, Leftover};
 use crate::admin::record::store::{self, StoreRecord};
 use crate::admin::route::executor::{self, Executor};
+use crate::admin::stage::stage;
 use crate::backend::sqlite::family::{
-    advance_stop, begin_maintenance_stoppable, ended_with, progress, settle_stoppable,
+    advance_stop, begin_maintenance_stoppable, ended_with, progress, settle_stoppable, step,
     step_observed, step_on,
 };
-use crate::backend::sqlite::move_leftover::retired_stoppable;
+use crate::backend::sqlite::move_leftover::retired;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::Related;
@@ -70,6 +71,7 @@ fn transfer(
     let call = intent::MOVE;
     let mut written = None;
     let result = run(&home, events, name, target, call, &mut written, related);
+    let mut settled = Ok(());
     if let (Err((phase, refusal)), Some(op)) = (&result, &written) {
         let stopped = refusal.code == "Stopped";
         // past install both copies exist: a record phase that failed (its
@@ -89,7 +91,7 @@ fn transfer(
         } else {
             None
         };
-        ended_with(
+        settled = ended_with(
             &home,
             name,
             op,
@@ -117,29 +119,38 @@ fn transfer(
         );
     }
     let verb = "store move";
-    result.map_err(|(phase, mut refusal)| {
-        // past record the Store is on `to`: a retire that did not finish
-        // says which machine now holds it and which copy stayed
-        if phase == "retire" {
-            if let Some(op) = &written {
-                let from = op.args().get_text("from").unwrap_or("");
-                let to = op.args().get_text("to").unwrap_or("");
-                refusal.message = format!(
+    result
+        .map_err(|(phase, mut refusal)| {
+            // past record the Store is on `to`: a retire that did not finish
+            // says which machine now holds it and which copy stayed
+            if phase == "retire" {
+                if let Some(op) = &written {
+                    let from = op.args().get_text("from").unwrap_or("");
+                    let to = op.args().get_text("to").unwrap_or("");
+                    // a copy already deleted is never reported as kept (S2)
+                    let gone = refusal.detail.get("retired") == Some(&SdkValue::Bool(true));
+                    let source = if gone {
+                        format!("source copy on {from} was retired, its record not updated")
+                    } else {
+                        format!("source copy on {from} was not retired")
+                    };
+                    refusal.message = format!(
                     "{verb}, {phase}: Store {name} is now on {to} (authority switched to {to}; \
-                     source copy on {from} was not retired: {})",
+                     {source}: {})",
                     refusal.message
                 );
-                refusal.detail = with_field(refusal.detail, "authority", SdkValue::text(to));
-                refusal.detail = with_field(refusal.detail, "source", SdkValue::text(from));
-                refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(false));
-                refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
-                return refusal;
+                    refusal.detail = with_field(refusal.detail, "authority", SdkValue::text(to));
+                    refusal.detail = with_field(refusal.detail, "source", SdkValue::text(from));
+                    refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(gone));
+                    refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
+                    return refusal;
+                }
             }
-        }
-        refusal.message = format!("{verb}, {phase}: {}", refusal.message);
-        refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
-        refusal
-    })
+            refusal.message = format!("{verb}, {phase}: {}", refusal.message);
+            refusal.detail = with_field(refusal.detail, "phase", SdkValue::text(phase));
+            refusal
+        })
+        .map_err(|refusal| intent::with_settle(refusal, settled))
 }
 
 /// The check phase, then the rest once `op` is written into `written`.
@@ -190,6 +201,7 @@ fn run(
         at("check", record.admit_machine(&home))?;
         at("check", record.unheld())?;
         at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
+        at("check", entries_where_held(&home, name))?;
         return Ok(unchanged(name, target));
     }
     at(
@@ -200,12 +212,14 @@ fn run(
     // first the copy an ended move left, which this call clears
     at(
         "check",
-        super::move_leftover::resolve(&home, name, target, related),
+        super::move_leftover::resolve(&home, name, related, Some(&stop_flag))
+            .map_err(|r| stop_check(r, record.sqlite_machine())),
     )?;
     let record = at("check", StoreRecord::of(&home, name))?;
     at("check", record.unheld())?;
     let Some((from, to)) = at("check", sides(&home, &record, target))? else {
         at("check", intent::clear_last_op(&home, name, intent::MOVE))?;
+        at("check", entries_where_held(&home, name))?;
         return Ok(unchanged(name, target));
     };
     // what holds the Store is refused before any machine is reached
@@ -215,7 +229,6 @@ fn run(
         held_now(&home, name, related, worker.as_ref(), Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
-    at("check", settle::clean_init_staged_best_effort(&home, name))?;
     crate::data::project::export::sweep_dead_staging(&home, name, record.binding());
     at(
         "check",
@@ -263,6 +276,7 @@ fn run(
         settle_stoppable(&home, name, related, op, Some(&stop_flag))
             .map_err(|r| stop_check(r, Some(&from))),
     )?;
+    stage!("store.move", "AfterCheck", events.stopped());
     phases(
         &home,
         events,
@@ -388,25 +402,102 @@ fn complete_records(home: &Path, name: &str, call: &str) {
         Err(refusal) => vec![(String::new(), refusal.message)],
     };
     for (project, why) in left {
-        let _ = disk::log_line(
-            home,
-            "repair.jsonl",
-            &SdkValue::map([
-                ("at", SdkValue::Int(disk::now_ms())),
-                ("call", SdkValue::text(call)),
-                ("store", SdkValue::text(name)),
-                (
-                    "project",
-                    if project.is_empty() {
-                        SdkValue::Null
-                    } else {
-                        SdkValue::text(project)
-                    },
-                ),
-                ("message", SdkValue::text(why)),
-            ]),
-        );
+        let project = Some(project.as_str()).filter(|project| !project.is_empty());
+        repair_line(home, call, name, project, &why);
     }
+}
+
+/// One line of `log/repair.jsonl` for call `call` on Store `name`: project
+/// `project` (none for the whole Store) was left as it was, and why.
+fn repair_line(home: &Path, call: &str, name: &str, project: Option<&str>, why: &str) {
+    let _ = disk::log_line(
+        home,
+        "repair.jsonl",
+        &SdkValue::map([
+            ("at", SdkValue::Int(disk::now_ms())),
+            ("call", SdkValue::text(call)),
+            ("store", SdkValue::text(name)),
+            ("project", SdkValue::opt_text(project.map(str::to_owned))),
+            ("message", SdkValue::text(why)),
+        ]),
+    );
+}
+
+/// The entries step for Store `name` on `executor`, by the Store's record:
+/// the worker rebuilds the project entries it keeps beside the Store from
+/// the file it holds ([`restored::write_entries`]).
+///
+/// [`restored::write_entries`]: crate::data::project::record::restored::write_entries
+fn write_entries(home: &Path, executor: &mut Executor, name: &str) -> Result<SdkValue> {
+    let record = StoreRecord::of(home, name)?.to_record().clone();
+    let frame = StepFrame {
+        store: name.to_owned(),
+        store_record: Some(record),
+        step: StoreStep::Entries,
+    };
+    step(home, executor, &frame)
+}
+
+/// Writes the project entries a worker keeps beside Store `name` once its
+/// file is installed there: a Sandbox on that machine and the doctor's
+/// `project.manifest` read them, and only `project init` wrote them before.
+/// Best effort, as [`complete_records`]: the Store is installed already, so
+/// an entry not written does not fail the move; each project left, or the
+/// whole step, is a line of `log/repair.jsonl`, and a `store move` to the
+/// same machine writes them later.
+fn entries_after_install(home: &Path, target: &mut Executor, name: &str, call: &str) {
+    match write_entries(home, target, name) {
+        Ok(answer) => {
+            let left = match answer.get("left") {
+                Some(SdkValue::List(left)) => left.clone(),
+                _ => Vec::new(),
+            };
+            for item in left {
+                let project = item.get_text("project");
+                let why = item.get_text("message").unwrap_or("not written");
+                repair_line(home, call, name, project, why);
+            }
+        }
+        Err(refusal) => repair_line(
+            home,
+            call,
+            name,
+            None,
+            &format!(
+                "project entries not written on the target: {}",
+                refusal.message
+            ),
+        ),
+    }
+}
+
+/// A move to the machine Store `name` is already on writes the project
+/// entries that machine's worker keeps beside it, where they are missing
+/// or incomplete: the repair for a Store a move before the entries step
+/// brought there. Nothing for a Store this computer runs; a worker that
+/// does not answer refuses, with `layerfs machine start` as its fix.
+fn entries_where_held(home: &Path, name: &str) -> Result<()> {
+    let record = StoreRecord::of(home, name)?;
+    let Some(machine) = record.sqlite_machine().map(str::to_owned) else {
+        return Ok(());
+    };
+    let mut executor = executor::on_machine(home, &machine)?;
+    if let Executor::Worker(worker) = &mut executor {
+        let start = format!(
+            "layerfs machine start {machine}",
+            machine = shell_word(&machine)
+        );
+        worker.ready().map_err(|refusal| with_fix(refusal, start))?;
+        let answer = write_entries(home, &mut executor, name)?;
+        if let Some(SdkValue::List(left)) = answer.get("left") {
+            for item in left {
+                let project = item.get_text("project");
+                let why = item.get_text("message").unwrap_or("not written");
+                repair_line(home, intent::MOVE, name, project, why);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn phases(
@@ -459,6 +550,7 @@ fn phases(
         ),
     )?;
     let total = snapshot.get_int("bytes").unwrap_or(0) as u64;
+    stage!("store.move", "AfterSnapshot", events.stopped());
     // send, in pieces through this process
     let mut offset = 0u64;
     enter(&home, events, op, name, "send", from, Some((0, total)))?;
@@ -496,6 +588,7 @@ fn phases(
         )?;
         offset += len;
         progress(events, "send", Some((offset, total)));
+        stage!("store.move", "DuringSend", events.stopped());
         if events.stopped() {
             return Err(stop_here("send", false, from));
         }
@@ -503,6 +596,7 @@ fn phases(
             break;
         }
     }
+    stage!("store.move", "AfterSend", events.stopped());
     // verify, install
     enter(&home, events, op, name, "verify", from, None)?;
     if events.stopped() {
@@ -526,6 +620,7 @@ fn phases(
             &StepFrame::on(name, digest),
         ),
     )?;
+    stage!("store.move", "AfterVerify", events.stopped());
     if events.stopped() {
         return Err(stop_here("install", false, from));
     }
@@ -547,6 +642,7 @@ fn phases(
             &StepFrame::on(name, StoreStep::Install),
         ),
     )?;
+    stage!("store.move", "AfterInstall", events.stopped());
     // record: the Store is on `to` from here on. The same write records
     // that the source's copy is not yet retired and keeps `op`, certain, at
     // retire while it is: a retire that does not finish leaves a Store in
@@ -554,6 +650,9 @@ fn phases(
     enter(&home, events, op, name, "record", from, None)?;
     if matches!(source, Executor::Local) || matches!(target, Executor::Local) {
         complete_records(&home, name, op.name());
+    }
+    if matches!(target, Executor::Worker(_)) {
+        entries_after_install(&home, target, name, op.name());
     }
     let last = SdkValue::map([
         ("call", SdkValue::text(op.name())),
@@ -568,6 +667,7 @@ fn phases(
         ("heads", snapshot.get("heads").cloned().unwrap_or_default()),
         ("retired", SdkValue::Bool(false)),
     ]);
+    stage!("store.move", "BeforeRecord", events.stopped());
     *op = op.clone().at("retire");
     let retiring = with_field(op.to_record().clone(), "uncertain", SdkValue::Bool(false));
     at(
@@ -598,6 +698,7 @@ fn phases(
             record.with(op::FIELD, retiring.clone()).write(&home)
         })(),
     )?;
+    stage!("store.move", "AfterRecord", events.stopped());
     // retire the source's copy: the file in this process's home, on a
     // machine whose calls run here (its folder holds the home's records), or the Store's whole folder under a worker's root,
     // with the project entries a worker keeps there
@@ -621,12 +722,14 @@ fn phases(
             &StepFrame::on(name, retire),
         ),
     )?;
-    map_step(
-        "retire",
-        true,
-        to,
-        retired_stoppable(&home, name, op.id(), Some(events.stop_flag())).map(|()| SdkValue::Null),
-    )?;
+    stage!("store.move", "AfterRetire", events.stopped());
+    // the source's copy is gone: no stop is read from here on, and the
+    // bookkeeping that says so runs to its end (S2, B4); a record that
+    // cannot be written still answers that the copy was retired
+    retired(&home, name, op.id()).map_err(|mut refusal| {
+        refusal.detail = with_field(refusal.detail, "retired", SdkValue::Bool(true));
+        ("retire", refusal)
+    })?;
     Ok(SdkValue::map([
         ("moved_bytes", SdkValue::Int(total as i64)),
         ("outcome", SdkValue::text("moved")),

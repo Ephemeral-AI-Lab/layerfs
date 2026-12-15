@@ -49,20 +49,21 @@ pub fn get(home: &Path, name: &MachineName, live: bool, users: &dyn MachineUsers
     Ok(answer)
 }
 
-/// `machine.start`, with its phases on `events`. The start stops a previous
-/// worker and confirms it gone (the machine crate does), persists the ordered
-/// incarnation in the home `MachineRecord` before the worker serves, and then
-/// settles the intents a previous incarnation left in each Store on that
-/// machine (spec §3.1). A start that cannot confirm the old worker or record
-/// the token fails before any settle; a Store the reconcile cannot reach is
-/// left for the next start.
+/// `machine.start`, with its phases on `events`. A worker that answers and
+/// is this build's is left as it is; any other is stopped and confirmed
+/// gone, the Sandboxes on the machine are closed (`closed`), and the
+/// machine crate persists the ordered incarnation in the home
+/// `MachineRecord` before the new worker, started from the bundle, serves;
+/// then the intents a previous incarnation left in each Store on that
+/// machine are settled (spec §3.1). A start that cannot confirm the old
+/// worker or record the token fails before any settle; a Store the
+/// reconcile cannot reach is left for the next start.
 pub fn start(
     home: &Path,
     events: &mut Events<'_>,
     name: &MachineName,
     users: &dyn MachineUsers,
 ) -> Outcome {
-    users.settle_stop_unknown(home, name.as_str())?;
     #[cfg(unix)]
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::start(home, name);
@@ -141,12 +142,12 @@ pub fn running(
     name: &str,
     users: &dyn MachineUsers,
 ) -> Result<Option<Endpoint>, SdkRefusal> {
-    users.settle_stop_unknown(home, name)?;
     crate::running(home, name, users.related())
 }
 
-/// `machine.stop`, with its phases on `events`; `force` stops it and this
-/// home's Sandboxes on it without asking its worker.
+/// `machine.stop`, with its phases on `events`: it closes the Sandboxes on
+/// the machine and is never refused for them; `force` stops a worker that
+/// does not answer and closes this home's Sandboxes on it without asking it.
 pub fn stop(
     home: &Path,
     events: &mut Events<'_>,
@@ -154,7 +155,6 @@ pub fn stop(
     force: bool,
     users: &dyn MachineUsers,
 ) -> Outcome {
-    users.settle_stop_unknown(home, name.as_str())?;
     #[cfg(unix)]
     if name.as_str() == layerfs_home::names::HOST_MACHINE {
         return crate::lifecycle::host::stop(home, events, name, force, users);
@@ -185,7 +185,6 @@ pub fn remove(
     name: &MachineName,
     users: &dyn MachineUsers,
 ) -> Outcome {
-    users.settle_stop_unknown(home, name.as_str())?;
     let removed = crate::remove(home, name, users.related(), events)?;
     users.forget(home, name.as_str())?;
     Ok(removed)
@@ -193,6 +192,5 @@ pub fn remove(
 
 /// `machine.update`.
 pub fn update(home: &Path, request: &MachineUpdate, users: &dyn MachineUsers) -> Outcome {
-    users.settle_stop_unknown(home, request.name.as_str())?;
     crate::update(home, request, users.related())
 }

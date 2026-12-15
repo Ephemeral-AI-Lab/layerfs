@@ -24,6 +24,7 @@ pub(crate) const CALL: Call = call(
     "one Branch and its head Commit",
     run,
 )
+.reads()
 .scoped(Rule::BranchGet)
 .form(&FORM);
 

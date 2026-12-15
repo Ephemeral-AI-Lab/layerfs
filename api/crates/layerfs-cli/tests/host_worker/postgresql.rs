@@ -90,6 +90,8 @@ fn held_session_serves_later_reads_without_a_login() {
 fn rotation_retires_old_sessions_and_refuses_the_old_revision() {
     let Some(server) = server() else { return };
     let mut db = Db::new(&server, "rot");
+    // asked before any session of the role, whose backends are counted
+    let checks_passwords = db.checks_passwords();
     let home = connected(&db, db.at());
     let path = &home.paths.home;
     ok(path, READ);
@@ -127,13 +129,22 @@ fn rotation_retires_old_sessions_and_refuses_the_old_revision() {
     assert_eq!(db.backends(), new_backends);
 
     // The current revision with another password never reaches a held
-    // session: it dials its own login, which the server refuses.
-    let wrong = raw(&home, &new_revision, "not-the-password");
-    assert!(wrong.get("error").is_some(), "{wrong:?}");
-    // a refused login never names the password it sent
-    let said = layerfs_home::json::print(&wrong);
-    assert!(!said.contains("not-the-password"), "{said}");
-    assert_eq!(db.settle(0).len(), 0, "the held session was retired");
+    // session: it dials its own login, which the server refuses. A server
+    // that trusts every login lets that one in too, so there this part
+    // cannot run.
+    if checks_passwords {
+        let wrong = raw(&home, &new_revision, "not-the-password");
+        assert!(wrong.get("error").is_some(), "{wrong:?}");
+        // a refused login never names the password it sent
+        let said = layerfs_home::json::print(&wrong);
+        assert!(!said.contains("not-the-password"), "{said}");
+        assert_eq!(db.settle(0).len(), 0, "the held session was retired");
+    } else {
+        eprintln!(
+            "NOT_RUN: the wrong-password case: the server lets any password in (trust auth); \
+             it needs one that authenticates by password (SCRAM)"
+        );
+    }
     ok(path, READ);
     assert_eq!(db.settle(1).len(), 1);
 
@@ -614,18 +625,14 @@ fn a_retire_names_its_revision_and_never_fences_the_current_login() {
     assert_eq!(postgresql.get_int("stores"), Some(1), "{ping:?}");
     assert_eq!(postgresql.get_int("idle"), Some(1), "{ping:?}");
     assert_eq!(postgresql.get_int("lent"), Some(0), "{ping:?}");
-    // and so does the doctor's ping evidence
-    let report = ok(path, &["machine", "doctor", HOST_MACHINE, "--detail"]);
-    let Some(SdkValue::List(checks)) = report.get("tree").and_then(|tree| tree.get("checks"))
-    else {
-        panic!("doctor checks: {report:?}")
-    };
-    let pinged = checks
-        .iter()
-        .find(|row| row.get_text("check") == Some("machine.worker.ping"))
-        .and_then(|row| row.get("evidence"))
-        .and_then(|evidence| evidence.get("postgresql"))
-        .expect("the doctor's postgresql evidence");
+    // and so does the host machine's live worker fact (the host machine has
+    // no worker node in its doctor)
+    let machine = ok(path, &["machine", "get", HOST_MACHINE, "--with", "live"]);
+    let pinged = machine
+        .get("live")
+        .and_then(|live| live.get("worker"))
+        .and_then(|worker| worker.get("postgresql"))
+        .unwrap_or_else(|| panic!("the live worker's postgresql field: {machine:?}"));
     assert_eq!(pinged.get_int("idle"), Some(1), "{pinged:?}");
     drain(&home);
 }

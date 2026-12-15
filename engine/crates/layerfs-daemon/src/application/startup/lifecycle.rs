@@ -14,7 +14,9 @@ use layerfs_overlay::ProfileConfig;
 use layerfs_persistence::{
     PersistenceConfig, PostgresSelection, SqlitePersistenceProfile, SynchronousCommit,
 };
-use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
+use layerfs_protocol::daemon::{
+    DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession,
+};
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
 use std::{
@@ -53,6 +55,8 @@ impl State {
 pub struct Application {
     pub(crate) setup: DaemonSetup,
     pub(crate) instance: [u8; 32],
+    /// The build its Hello names ([`own_build`]).
+    pub(crate) build: DaemonBuild,
     pub(crate) owner: Owner,
     /// Fixed shared kernel workers, entered before control readiness.
     pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
@@ -67,6 +71,9 @@ pub struct Application {
     pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
+    /// Commits answered and unmounts, after which the daemon process gives
+    /// freed heap memory back once quiet (layerfs-project#352).
+    pub(crate) quiet: Arc<super::trim::Quiet>,
 }
 
 impl Drop for Application {
@@ -77,6 +84,37 @@ impl Drop for Application {
         }
     }
 }
+/// The build this daemon runs, as its Hello names it (one-root §3.4): the
+/// sha256 of its own executable, its identity, and the stamp built into it
+/// (`build.rs`), which only words it. Read once per process, when the first
+/// [`Application::start`] begins, before anything could replace the file:
+/// on Linux the running image itself (`/proc/self/exe`), elsewhere the file
+/// at its path. An executable it cannot read fails that start.
+fn own_build() -> std::io::Result<DaemonBuild> {
+    use sha2::Digest;
+    static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
+    if let Some(build) = BUILD.get() {
+        return Ok(build.clone());
+    }
+    #[cfg(target_os = "linux")]
+    let executable = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    let bytes = std::fs::read(&executable).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "reading its own executable {} for its build: {error}",
+                executable.display()
+            ),
+        )
+    })?;
+    let build = DaemonBuild {
+        stamp: env!("LAYERFS_DAEMON_BUILD_IDENTITY").to_owned(),
+        sha256: sha2::Sha256::digest(&bytes).into(),
+    };
+    Ok(BUILD.get_or_init(|| build).clone())
+}
 /// A status with its Store session completed; called with the Application
 /// state lock released (`session.rs`).
 fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
@@ -85,6 +123,8 @@ fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
 }
 impl Application {
     pub(super) fn start(setup: DaemonSetup) -> Result<Arc<Self>, ApplicationError> {
+        // its executable as it is now, before anything could replace it
+        let build = own_build().map_err(ApplicationError::Io)?;
         let l = setup.limits;
         let usize_value = |n| {
             usize::try_from(n).map_err(|_| {
@@ -214,6 +254,7 @@ impl Application {
         Ok(Arc::new(Self {
             setup,
             instance,
+            build,
             owner,
             kernel,
             export,
@@ -232,6 +273,7 @@ impl Application {
             changed: Condvar::new(),
             fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
+            quiet: Arc::default(),
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
@@ -264,6 +306,7 @@ impl Application {
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
             store_session: StoreSession::Unknown,
+            build: self.build.clone(),
         };
         (status, self.store_session(state))
     }

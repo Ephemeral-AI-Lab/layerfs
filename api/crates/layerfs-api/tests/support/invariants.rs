@@ -1,11 +1,22 @@
 #![allow(dead_code)]
 use layerfs_api::home::{paths, read_record};
-use layerfs_home::names::HOST_MACHINE;
 use layerfs_protocol::sdk::SdkValue;
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Says that a case, or one of its checks, did not run, and why: one line
+/// `NOT_RUN <case>: <reason>` on the process's own standard error, `<case>`
+/// the test's name. The harness keeps a passing case's `eprintln!` output
+/// to itself; this line it does not, so a run shows every skip beside the
+/// case's result and a lane counts them by the `NOT_RUN ` prefix (E4,
+/// layerfs-project#373 N5).
+pub fn not_run(reason: &str) {
+    let case = std::thread::current().name().unwrap_or("?").to_owned();
+    let _ = writeln!(std::io::stderr(), "NOT_RUN {case}: {reason}");
+}
 
 pub type CallFn<'a> =
     &'a mut dyn FnMut(&Path, &str, &[(&str, SdkValue)]) -> Result<SdkValue, (String, String)>;
@@ -366,14 +377,11 @@ fn assert_leftovers(
                 .get("blocked_by")
                 .and_then(|b| b.get("machine"))
                 .is_some()
-            && doctor
-                .get("blocked_by")
-                .and_then(|b| b.get_text("status"))
-                == Some("error");
+            && doctor.get("blocked_by").and_then(|b| b.get_text("status")) == Some("error");
         if blocked_without_machine {
-            eprintln!(
-                "NOT_RUN: store.doctor skipped for {store} (built without feature \"machine\")"
-            );
+            not_run(&format!(
+                "store.doctor for {store} (built without feature \"machine\")"
+            ));
         } else {
             assert_eq!(
                 status, "ok",
@@ -484,24 +492,20 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
     };
     #[cfg(unix)]
     if layerfs_home::lock::flock::euid() == 0 {
-        eprintln!(
-            "NOT_RUN: workspace mount --host skipped for {store} (refused as root; uid 0)"
-        );
+        not_run(&format!(
+            "workspace mount --host skipped for {store} (refused as root; uid 0)"
+        ));
         return;
     }
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset (workspace mount requires daemon)");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        not_run(&format!(
+            "workspace mount skipped for {store} (LAYERFS_BUILD unset; it needs a daemon)"
+        ));
         return;
     };
     if std::env::var_os("LAYERFS_TEST_HOST_IDLE_MS").is_none() {
         std::env::set_var("LAYERFS_TEST_HOST_IDLE_MS", "50");
     }
-    call(
-        home,
-        "machine.update",
-        &[("machine", t(HOST_MACHINE)), ("daemon", t(&daemon))],
-    )
-    .unwrap_or_else(|e| panic!("I1 machine.update {HOST_MACHINE}: {e:?}"));
 
     let seq = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -523,17 +527,15 @@ fn check_mount(home: &Path, store: &str, check: MountCheck<'_>, call: CallFn<'_>
         source_branch.to_owned()
     };
 
+    type Call<'b> =
+        dyn FnMut(&Path, &str, &[(&str, SdkValue)]) -> Result<SdkValue, (String, String)> + 'b;
     struct Cleanup<'a, 'b> {
         home: &'a Path,
         store: &'a str,
         project: &'a str,
         branch: Option<String>,
         ws: Option<String>,
-        call: &'b mut dyn FnMut(
-            &Path,
-            &str,
-            &[(&str, SdkValue)],
-        ) -> Result<SdkValue, (String, String)>,
+        call: &'b mut Call<'b>,
     }
     impl Drop for Cleanup<'_, '_> {
         fn drop(&mut self) {

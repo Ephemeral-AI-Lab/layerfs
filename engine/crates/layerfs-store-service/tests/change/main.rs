@@ -1,12 +1,15 @@
 mod append_deltas;
 mod capacity_code;
 mod chunk_deltas;
+mod copy_at;
 mod cost;
 mod edit_large_text;
 mod fs_mode;
+mod guard;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod publish_overlap;
 mod refusals;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]

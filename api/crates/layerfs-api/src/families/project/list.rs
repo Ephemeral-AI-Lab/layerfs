@@ -43,6 +43,7 @@ pub(crate) const CALL: Call = call(
     "every project in the home, or one Store's",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::item("stats", &["size"])])
 .paged(Paging::Cursor);

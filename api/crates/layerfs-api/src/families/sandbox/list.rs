@@ -62,6 +62,7 @@ pub(crate) const CALL: Call = call(
     "every Sandbox in the home, or one project's or one machine's",
     run,
 )
+.reads()
 .form(&FORM)
 .paged(Paging::Cursor);
 

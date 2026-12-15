@@ -1,7 +1,7 @@
 {
- "version": 25,
+ "version": 32,
  "frozen": "2026-11-19",
- "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23.",
+ "unfrozen": "2026-12-03, deliberately, by S1 (Ephemeral-AI-Lab/layerfs#896): the tree calls (machine.tree, sandbox.tree, store.tree), workspace.doctor (Ephemeral-AI-Lab/layerfs#829) and backup.test_write are added; the doctors answer one node tree (doctor); project.doctor and backup.doctor lose --full with no alias; --fail-on gains warning and not_checked. S2 (Ephemeral-AI-Lab/layerfs#897) adds store.verify and project.verify. This file is edited directly: build.py and families/*.json still describe version 23. Version 26 (Ephemeral-AI-Lab/layerfs#1104): every call takes the global option author, required (else LAYERFS_AUTHOR), and commit.list rows and commit.get answer the Commit's author. Version 27: the global option author is renamed caller (else LAYERFS_CALLER), with no alias or fallback; commit.list rows and commit.get answer the Commit's caller. Call-log rows, running commands and Workspace list rows name their caller; home log filters by caller and Workspace, and workspace list filters by project and caller. Version 28: every row says whether its call is of the write class (writes: the call is made to change state; false for the read class), and the call table's form carries it; home log gains --store (calls that named a Store or one of its projects), --not-by and --not-tag (exclusions, repeatable), --untagged and --writes, and a page holds its limit up to 1 MiB of stored lines (64 KiB before). Version 29: file.write gains --create (refuse `Conflict` when the path exists at the head), and file.write, file.edit, file.rm, file.mv, file.cp and file.apply gain --unchanged-since C (refuse `Conflict` when a path the call changes differs at the head from Commit C, which must be in the Branch's history); both name the paths as `conflicts`, with the detail's `reason` `exists` or `changed`, and combine with --expected. A refused change of file.apply, or pair of file.edit, is named in the message. Version 30: commit.list answers forked_from on a Branch's last page (the node it was forked at: the list holds only the Branch's own Commits, so a fresh fork lists none); commit.diff --with patch adds no_text to an item, why a changed file has no lines (binary, or too_large past 1 MiB). Version 31: file.cp gains --from R (copy the path as Branch, main or Commit R holds it, read at the one Commit R stands at when the call starts; the bytes stay in the Store) and --overwrite (replace what the destination holds instead of refusing `Exists`: a file onto a file in place, anything else removed first); its positionals are renamed `<path> <to>` (were `<from> <to>`), since `from` now names the reference, as `commit diff --from` does. A file.apply `cp` change takes the same fields: `path`, `to`, `from` (the reference) and `overwrite`; one without `path` is refused `InvalidInput`. An unknown reference is `NotFound` (detail code `NoSuchBranch` or `NoSuchCommit`), a path it does not hold `NotFound` naming it (`NoSuchPath`). file.read's short form always answers `size`, the whole file's bytes, so a window that is not the whole text shows it (before: only for a file that is not text). Version 32: file.glob answers each path as an object, {path, type} as file.list answers an entry (the long form adds inode), and gains --patterns (more globs, given as extra positionals in the CLI; a path matches when any glob does); commit.get's short form adds root; file.read's --limit takes any number of lines (it was 1 to 2000): the answer still stops at the 48 KiB reply budget and answers next_line; file.grep takes -i for --ignore-case and accepts -n, which changes nothing (every match answers its line). A publication of main answers the message of the Commit it published in commit.get and commit.list (it answered none).",
  "base": "caff58a43b",
  "states": [
   "ready",
@@ -151,6 +151,14 @@
    "help": "tags this call's line in the call log, as today; a setting of the caller, not call context"
   },
   {
+   "name": "caller",
+   "kind": "Text",
+   "cli": "--caller <name>, else LAYERFS_CALLER=<name> (a setting)",
+   "node": "caller: \"agent-a\"",
+   "python": "caller=\"agent-a\"",
+   "help": "who makes the call, 1 to 255 bytes with no control character; required on every call (else LAYERFS_CALLER), refused InvalidInput when missing; every Commit the call makes records it"
+  },
+  {
    "name": "from",
    "kind": "Text",
    "cli": "--from <file>",
@@ -188,6 +196,7 @@
    "home.disk",
    "machine.provider",
    "machine.daemon",
+   "machine.allow_other",
    "machine.bundle",
    "machine.disk",
    "worker.answer",
@@ -195,6 +204,7 @@
    "worker.retained",
    "sandbox.runtime",
    "sandbox.network",
+   "daemon.ended",
    "daemon.answer",
    "daemon.phase",
    "daemon.store_session",
@@ -206,6 +216,7 @@
    "store.format",
    "store.mount_holders",
    "store.backup",
+   "store.leftovers",
    "store_reach.connection",
    "project.record",
    "project.listed",
@@ -546,6 +557,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -617,6 +629,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -712,6 +725,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -768,7 +782,7 @@
       "project.stats"
      ],
      "help": "entry counts and size of the tree at a Branch's head or a Commit",
-     "cli": "layerfs project stats <project> [--branch B] [--at C]",
+     "cli": "layerfs project stats <project> [--branch B] [--at C] [--path P]",
      "positionals": [
       {
        "name": "project",
@@ -786,6 +800,12 @@
        "name": "at",
        "kind": "Name",
        "help": "read as of this Commit: a full id, or a prefix of 8 or more characters"
+      },
+      {
+       "name": "path",
+       "kind": "Text",
+       "help": "count only what is below this folder, or this one file or symlink: an absolute path in the project; size is then the summed length of its files",
+       "redact": true
       }
      ],
      "stdin": null,
@@ -793,6 +813,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -843,7 +864,7 @@
       "project.export"
      ],
      "help": "export a Branch's committed tree to a folder on this computer",
-     "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C]",
+     "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--path P] [--build-against C]",
      "positionals": [
       {
        "name": "project",
@@ -867,6 +888,12 @@
        "help": "export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters"
       },
       {
+       "name": "path",
+       "kind": "Text",
+       "help": "export only this folder, file or symlink: an absolute path in the project; a folder becomes the destination folder, a file or symlink the destination itself (absent)",
+       "redact": true
+      },
+      {
        "name": "build_against",
        "kind": "Name",
        "help": "give changed files fresh build times relative to this Commit or Layer id or prefix"
@@ -877,6 +904,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -923,6 +951,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -973,6 +1002,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -1018,6 +1048,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -1085,6 +1116,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1164,7 +1196,7 @@
       {
        "name": "limit",
        "kind": "Int",
-       "help": "explicit window of 1 to 2000 lines; default: as much of the file as fits 48 KiB"
+       "help": "the most lines in the window, 1 or more; the answer stops at 48 KiB either way; default: as much of the file as fits 48 KiB"
       },
       {
        "name": "offset",
@@ -1182,10 +1214,12 @@
      "paging": "line",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
-       "text"
+       "text",
+       "size"
       ],
       "sometimes": [
        "start_line",
@@ -1194,8 +1228,7 @@
        "next_offset",
        "next_offset_proof",
        "line_truncated",
-       "binary",
-       "size"
+       "binary"
       ]
      },
      "long": [
@@ -1215,7 +1248,7 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\"}",
+       "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"size\":5120,\"start_line\":42,\"commit\":\"32ab9e01\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\"}",
        "binary: {\"binary\":true,\"size\":90112}"
       ],
       "long": "{\"text\":\"export function login(user) {\\n  const s = await open(user)\\n  return s\\n\",\"next_line\":45,\"next_offset\":1420,\"next_offset_proof\":\"<offset proof>\",\"line_truncated\":false,\"binary\":false,\"size\":5120,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/src/app.ts\",\"start_line\":42,\"end_line\":44}"
@@ -1274,6 +1307,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1356,6 +1390,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1420,7 +1455,7 @@
       "file.glob"
      ],
      "help": "paths under a folder that match a glob",
-     "cli": "layerfs file glob <project> <branch> <pattern> [path] [--exclude G] [--at C] [--limit 100] [--cursor C]",
+     "cli": "layerfs file glob <project> <branch> <pattern> [pattern ...] [path] [--exclude G] [--at C] [--limit 100] [--cursor C]",
      "positionals": [
       {
        "name": "project",
@@ -1444,6 +1479,12 @@
       }
      ],
      "options": [
+      {
+       "name": "patterns",
+       "kind": "Json",
+       "help": "more globs, given as extra positionals in the CLI; a path matches when any glob does",
+       "redact": true
+      },
       {
        "name": "exclude",
        "kind": "Text",
@@ -1473,6 +1514,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1491,14 +1533,25 @@
       "skipped_hidden"
      ],
      "item": {
-      "scalar": "path"
+      "short": {
+       "always": [
+        "path",
+        "type"
+       ],
+       "sometimes": []
+      },
+      "long": [
+       "path",
+       "type",
+       "inode"
+      ]
      },
      "examples": {
       "short": [
-       "{\"items\":[\"/src/app.ts\",\"/src/db/pool.ts\"]}",
-       "more pages: {\"items\":[\"/src/app.ts\"],\"next_cursor\":\"L3NyYy9hcHAudHM\"}"
+       "{\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\"},{\"path\":\"/src/db/pool.ts\",\"type\":\"file\"}]}",
+       "more pages: {\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\"}],\"next_cursor\":\"L3NyYy9hcHAudHM\"}"
       ],
-      "long": "{\"items\":[\"/src/app.ts\",\"/src/db/pool.ts\"],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/\",\"skipped_hidden\":0}"
+      "long": "{\"items\":[{\"path\":\"/src/app.ts\",\"type\":\"file\",\"inode\":12},{\"path\":\"/src/db/pool.ts\",\"type\":\"file\",\"inode\":19}],\"next_cursor\":null,\"commit\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"path\":\"/\",\"skipped_hidden\":0}"
      },
      "dropped": [
       {
@@ -1531,7 +1584,7 @@
       "file.grep"
      ],
      "help": "search files and folders for lines matching a regular expression or literal text",
-     "cli": "layerfs file grep <project> <branch> <pattern> [path ...] [--include G] [--exclude G] [--ignore-case] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--at C] [--limit 100] [--cursor C]",
+     "cli": "layerfs file grep <project> <branch> <pattern> [path ...] [--include G] [--exclude G] [-i] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--at C] [--limit 100] [--cursor C]",
      "positionals": [
       {
        "name": "project",
@@ -1570,7 +1623,7 @@
       {
        "name": "ignore_case",
        "kind": "Bool",
-       "help": "match letters of either case"
+       "help": "match letters of either case (-i)"
       },
       {
        "name": "fixed",
@@ -1631,6 +1684,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -1754,6 +1808,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1867,6 +1922,7 @@
      "paging": "line",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -1921,7 +1977,7 @@
       "file.write"
      ],
      "help": "write a file; one Commit",
-     "cli": "layerfs file write <project> <branch> <path> [--mode M] [--expected C] [-m msg] < content",
+     "cli": "layerfs file write <project> <branch> <path> [--mode M] [--create] [--expected C] [--unchanged-since C] [-m msg] < content",
      "positionals": [
       {
        "name": "project",
@@ -1949,9 +2005,19 @@
        "help": "permission bits in octal, such as 0644, spelled as `file stat` answers them; a new file is 0644 and an existing one keeps its mode"
       },
       {
+       "name": "create",
+       "kind": "Bool",
+       "help": "refuse `Conflict` if the path exists at the head: write only a new file"
+      },
+      {
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -1966,6 +2032,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2010,7 +2077,7 @@
       "file.edit"
      ],
      "help": "apply one or more replacement pairs in order; one Commit",
-     "cli": "layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [-m msg]",
+     "cli": "layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2052,6 +2119,11 @@
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
       },
       {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
+      },
+      {
        "name": "message",
        "kind": "Text",
        "help": "the Commit message; `-m` in the shell",
@@ -2064,6 +2136,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2129,7 +2202,7 @@
       "file.rm"
      ],
      "help": "remove a path; one Commit",
-     "cli": "layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [-m msg]",
+     "cli": "layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2157,6 +2230,11 @@
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
       },
       {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
+      },
+      {
        "name": "message",
        "kind": "Text",
        "help": "the Commit message; `-m` in the shell",
@@ -2169,6 +2247,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2253,6 +2332,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2297,7 +2377,7 @@
       "file.mv"
      ],
      "help": "move a path; one Commit",
-     "cli": "layerfs file mv <project> <branch> <from> <to> [--expected C] [-m msg]",
+     "cli": "layerfs file mv <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2325,6 +2405,11 @@
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
       },
       {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
+      },
+      {
        "name": "message",
        "kind": "Text",
        "help": "the Commit message; `-m` in the shell",
@@ -2337,6 +2422,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -2392,7 +2478,7 @@
       "file.cp"
      ],
      "help": "copy a path, a folder with everything in it; one Commit",
-     "cli": "layerfs file cp <project> <branch> <from> <to> [--expected C] [-m msg]",
+     "cli": "layerfs file cp <project> <branch> <path> <to> [--from R] [--overwrite] [--expected C] [--unchanged-since C] [-m msg]",
      "positionals": [
       {
        "name": "project",
@@ -2403,7 +2489,7 @@
        "kind": "Name"
       },
       {
-       "name": "from",
+       "name": "path",
        "kind": "Text",
        "redact": true
       },
@@ -2415,9 +2501,24 @@
      ],
      "options": [
       {
+       "name": "from",
+       "kind": "Name",
+       "help": "copy the path as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it, read at the one Commit it stands at when the call starts; the Branch's own head when left out"
+      },
+      {
+       "name": "overwrite",
+       "kind": "Bool",
+       "help": "replace what `to` holds instead of refusing `Exists`: a file copied onto a file is refilled in place, anything else there is removed first"
+      },
+      {
        "name": "expected",
        "kind": "Name",
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
+      },
+      {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
       },
       {
        "name": "message",
@@ -2432,6 +2533,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2469,8 +2571,8 @@
      "dropped": [
       {
        "today": "<from_path>",
-       "now": "<from>",
-       "why": "shorter; the position says it is a path"
+       "now": "<path>",
+       "why": "the position says it is a path; `--from` names the Branch or Commit copied from"
       },
       {
        "today": "<to_path>",
@@ -2478,7 +2580,7 @@
        "why": "shorter; the position says it is a path"
       }
      ],
-     "new_work": "`--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count."
+     "new_work": "`--expected` is new: today a file write has no head guard; it merges when the Branch moved and is refused `Conflict` only when a path it changed conflicts. An id prefix is new as well. A prefix that matches more than one Commit is refused `InvalidInput` with `matches`, a count. `--from` and `--overwrite` are new (version 31): today a copy reads the Branch's own head and refuses an existing destination `Exists`."
     },
     {
      "call": "file.apply",
@@ -2487,7 +2589,7 @@
       "file.apply"
      ],
      "help": "apply a unified diff or a list of changes; one Commit, all or none",
-     "cli": "layerfs file apply <project> <branch> [--expected C] [-m msg] < changes.json",
+     "cli": "layerfs file apply <project> <branch> [--expected C] [--unchanged-since C] [-m msg] < changes.json",
      "positionals": [
       {
        "name": "project",
@@ -2510,6 +2612,11 @@
        "help": "refuse `Conflict` unless the Branch's head is this Commit"
       },
       {
+       "name": "unchanged_since",
+       "kind": "Name",
+       "help": "refuse `Conflict` if a path this call changes differs at the head from this Commit, an id or a prefix of 8 or more characters in the Branch's history; a path absent at both is unchanged"
+      },
+      {
        "name": "message",
        "kind": "Text",
        "help": "the Commit message; `-m` in the shell",
@@ -2522,6 +2629,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -2606,6 +2714,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [],
@@ -2705,6 +2814,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -2865,6 +2975,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -2912,7 +3023,7 @@
        "a Workspace mid-Commit: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"state\":\"busy\",\"op\":{\"name\":\"commit\",\"phase\":\"publish\",\"started_at\":\"2026-11-18T09:16:59Z\"}}]}",
        "--with stats: {\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"stats\":{\"daemon\":{\"pid\":4121,\"started_at\":\"2026-11-18T09:02:11Z\"},\"usage\":{\"cpu_ms\":8120,\"memory_bytes\":48234496,\"memory_peak_bytes\":61865984,\"memory_file_bytes\":12582912,\"pid_count\":3,\"oom_kill_count\":0},\"workspaces\":[{\"workspace\":\"tests:agent\",\"overlay_bytes\":8675328}]}}"
       ],
-      "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
+      "long": "{\"state\":\"ready\",\"workspaces\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"path\":\"/workspaces/1\",\"commit\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"branch_moved\":false,\"pending_merge\":false,\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null,\"caller\":\"claude_code_agent\"}],\"id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\"}],\"op\":null,\"blocked_by\":null,\"reason\":null,\"fix\":null,\"observed_at\":null,\"message\":null,\"sandbox\":\"tests\",\"stores\":[\"shop\"],\"machine\":\"dev\",\"platform\":\"lima\",\"image\":\"node:22\",\"backend\":\"namespaces\",\"route\":\"fuse\",\"created_at\":\"2026-11-18T09:02:11Z\",\"workspace_capacity\":16,\"daemons\":[{\"store\":\"shop\",\"workspaces\":16,\"started\":true,\"mounted\":1,\"ended\":false,\"message\":null}],\"network\":\"lfs9c0f2a7b41d6 10.213.0.1/31\"}"
      },
      "dropped": [
       {
@@ -2979,7 +3090,8 @@
         "exec",
         "started_at",
         "program",
-        "tag"
+        "tag",
+        "caller"
        ]
       },
       "daemons": {
@@ -3044,6 +3156,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -3157,6 +3270,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -3265,6 +3379,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -3332,6 +3447,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -3398,6 +3514,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -3494,13 +3611,23 @@
      "badge": "new",
      "today": [],
      "help": "every mounted Workspace, or one Sandbox's",
-     "cli": "layerfs workspace list [--sandbox S] [--limit 100] [--cursor C]",
+     "cli": "layerfs workspace list [--sandbox S] [--project P] [--by callers] [--limit 100] [--cursor C]",
      "positionals": [],
      "options": [
       {
        "name": "sandbox",
        "kind": "Name",
        "help": "list only this Sandbox's Workspaces"
+      },
+      {
+       "name": "project",
+       "kind": "Project",
+       "help": "list only this project's Workspaces"
+      },
+      {
+       "name": "by",
+       "kind": "Text",
+       "help": "list only Workspaces mounted by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list"
       },
       {
        "name": "limit",
@@ -3520,6 +3647,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -3541,7 +3669,10 @@
         "workspace",
         "branch"
        ],
-       "sometimes": []
+       "sometimes": [
+        "caller",
+        "running"
+       ]
       },
       "long": [
        "workspace",
@@ -3549,20 +3680,23 @@
        "sandbox",
        "project",
        "path",
-       "mounted_at"
+       "mounted_at",
+       "caller",
+       "running",
+       "commands"
       ]
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}]}",
-       "a Sandbox on a stopped machine: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"not_listed\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"message\":\"machine docker is stopped\"}]}",
-       "a worker did not answer: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"not_listed\":[{\"sandbox\":\"build-1\",\"reason\":\"lost\",\"message\":\"the worker of machine demo-build did not answer\"}]}",
-       "more pages: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\"}],\"next_cursor\":\"dGVzdHM6YWdlbnQ\"}"
+       "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}]}",
+       "a Sandbox on a stopped machine: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"not_listed\":[{\"sandbox\":\"sim-1\",\"blocked_by\":{\"machine\":\"docker\",\"reason\":\"stopped\"},\"message\":\"machine docker is stopped\"}]}",
+       "a worker did not answer: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"not_listed\":[{\"sandbox\":\"build-1\",\"reason\":\"lost\",\"message\":\"the worker of machine demo-build did not answer\"}]}",
+       "more pages: {\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"caller\":\"claude_code_agent\"}],\"next_cursor\":\"dGVzdHM6YWdlbnQ\"}"
       ],
-      "long": "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"sandbox\":\"tests\",\"project\":\"shop/api\",\"path\":\"/workspaces/1\",\"mounted_at\":\"2026-11-18T09:02:11Z\"}],\"next_cursor\":null,\"not_listed\":[]}"
+      "long": "{\"items\":[{\"workspace\":\"tests:agent\",\"branch\":\"agent\",\"sandbox\":\"tests\",\"project\":\"shop/api\",\"path\":\"/workspaces/1\",\"mounted_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"running\":[\"exec-9c0f2a7b41d6e803\"],\"commands\":[{\"exec\":\"exec-9c0f2a7b41d6e803\",\"started_at\":\"2026-11-18T09:16:59Z\",\"program\":\"npm\",\"tag\":null,\"caller\":\"claude_code_agent\"}]}],\"next_cursor\":null,\"not_listed\":[]}"
      },
      "dropped": [],
-     "new_work": "The call is new. The home's Workspace records (`workspace/<id>.json`: name, branch, path, created) cover a Sandbox on `native` and one reached directly; for every other Sandbox the machine's worker keeps them, and a new worker request must list the records of the named Sandboxes (today a worker lists Workspaces only by asking one Sandbox's daemon). One request per ready machine in the page; a machine that is not ready is not contacted. Every Workspace needs a name for its handle: the default name is new work of `workspace.mount`. `not_listed` entries are {sandbox, blocked_by | reason, message}; the long form carries both keys, one of them null.",
+     "new_work": "The call is new. The home's Workspace records (`workspace/<id>.json`: name, branch, path, created) cover a Sandbox on `native` and one reached directly; for every other Sandbox the machine's worker keeps them, and a new worker request must list the records of the named Sandboxes (today a worker lists Workspaces only by asking one Sandbox's daemon). One request per ready machine in the page; a machine that is not ready is not contacted. Every Workspace needs a name for its handle: the default name is new work of `workspace.mount`. `not_listed` entries are {sandbox, blocked_by | reason, message}; the long form carries both keys, one of them null. `running` and `commands` are null (unknown) when the Sandbox's exec records cannot be read, as in `sandbox.get`.",
      "nested": {
       "not_listed": {
        "short": {
@@ -3591,7 +3725,7 @@
       "workspace.mount"
      ],
      "help": "mount a project's Branch in a Sandbox, or on this host",
-     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback]",
+     "cli": "layerfs workspace mount <project> <branch> [--sandbox S] [--host] [--path P] [--name N] [--writeback] [--allow-other] [--force]",
      "positionals": [
       {
        "name": "project",
@@ -3627,6 +3761,16 @@
        "name": "writeback",
        "kind": "Bool",
        "help": "mount with the kernel's writeback cache: a `write()` returns once the kernel holds it, and the kernel writes it out to the Workspace later; `close`, `fsync`, a Commit, `workspace status` and a normal unmount write it out first, a discard unmount drops what is not written out, and a write the Workspace refused at write-out is reported at the writer's `close`/`fsync` and refuses the next Commit `Failed`. A merged Commit that changes a file the kernel still references is refused `Busy`. Default: off. Refused `Unsupported` where the Sandbox or host serves Workspaces over NFS (macOS) or the kernel does not offer it"
+      },
+      {
+       "name": "allow_other",
+       "kind": "Bool",
+       "help": "with --host on Linux only (#1207): mount with FUSE `allow_other`, so identities other than yours enter the mount under the files' owner, group and mode (as Windows programs do through `\\\\wsl.localhost` on WSL2, whose server runs as root and acts as the default user). Needs the line `user_allow_other` in /etc/fuse.conf, which LayerFS never edits. Default: off. Refused InvalidInput without --host, Unsupported on macOS (decided before any effect) and Unsupported when /etc/fuse.conf does not allow it (the daemon's refusal at `attach:allow-other`, before any kernel effect, naming the line)"
+      },
+      {
+       "name": "force",
+       "kind": "Bool",
+       "help": "end the project's Store's daemon in that Sandbox and close its Workspaces (records removed, overlays discarded, uncommitted changes lost), then start another, when it is busy (it gave no answer in time, or closed the connection before a Hello answered) or, with --host, runs another build and serves Workspaces. Without it such a mount is refused Busy naming them; a gone daemon, and a host daemon of another build that serves none, are replaced without it"
       }
      ],
      "stdin": null,
@@ -3634,6 +3778,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -3686,7 +3831,19 @@
       },
       {
        "error": "InvalidInput",
-       "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or not an empty directory the caller owns",
+       "when": "the Branch is main, or the default name is empty or reserved; both or neither of --sandbox and --host; --path without --host, or a --path that is not an empty directory the caller owns",
+       "adds": [
+        "fix"
+       ]
+      },
+      {
+       "error": "Busy",
+       "when": "--host, and this host's daemon of the project's Store runs another build and serves Workspaces (named in the message and next.workspaces); --force closes them",
+       "adds": []
+      },
+      {
+       "error": "Busy",
+       "when": "the project's Store's daemon in that Sandbox is busy: it gave no answer in time, or closed the connection before a Hello answered (never taken as gone; it and its Workspaces are named in the message and next.workspaces); retry, or --force closes them",
        "adds": [
         "fix"
        ]
@@ -3694,6 +3851,11 @@
       {
        "error": "Unsupported",
        "when": "--writeback where the Sandbox serves Workspaces over NFS; decided before any effect",
+       "adds": []
+      },
+      {
+       "error": "Unsupported",
+       "when": "--allow-other on macOS (decided before any effect), or where /etc/fuse.conf does not hold user_allow_other (the daemon refuses the attach at attach:allow-other before any kernel effect, its bind released)",
        "adds": []
       }
      ]
@@ -3757,6 +3919,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -3854,6 +4017,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [],
@@ -3945,6 +4109,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -4033,6 +4198,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4115,6 +4281,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -4242,6 +4409,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4301,6 +4469,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -4395,6 +4564,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4470,6 +4640,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -4531,6 +4702,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "agent",
      "short": {
       "always": [
@@ -4617,6 +4789,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4713,6 +4886,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4786,6 +4960,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -4859,18 +5034,21 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
        "items"
       ],
       "sometimes": [
-       "next_cursor"
+       "next_cursor",
+       "forked_from"
       ]
      },
      "long": [
       "items",
-      "next_cursor"
+      "next_cursor",
+      "forked_from"
      ],
      "item": {
       "short": {
@@ -4880,6 +5058,7 @@
        "sometimes": [
         "message",
         "message_truncated",
+        "caller",
         "source_branch"
        ]
       },
@@ -4887,6 +5066,7 @@
        "commit",
        "message",
        "message_truncated",
+       "caller",
        "source_branch",
        "branch",
        "parent",
@@ -4908,7 +5088,7 @@
        "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\"},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\"}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}",
        "main: {\"items\":[{\"commit\":\"6f0a2b9c\",\"source_branch\":\"agent\"},{\"commit\":\"32ab9e01\"}]}"
       ],
-      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
+      "long": "{\"items\":[{\"commit\":\"5c77a1d0\",\"message\":\"fix login options\",\"message_truncated\":false,\"caller\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412},{\"commit\":\"12d1c0ff\",\"message\":\"Apply filesystem changes\",\"message_truncated\":false,\"caller\":\"agent-a\",\"source_branch\":null,\"branch\":\"agent\",\"parent\":null,\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"9f3c0b7a\",\"via\":\"file\",\"created_at\":\"2026-11-18T09:15:59Z\",\"merged_from\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":612,\"new_stored_bytes\":377,\"new_metadata_bytes\":398}],\"next_cursor\":\"eyJuIjoiMTJkMSJ9\"}"
      },
      "dropped": [
       {
@@ -4965,19 +5145,23 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
       "sometimes": [
        "branch",
        "parent",
-       "message"
+       "message",
+       "caller",
+       "root"
       ]
      },
      "long": [
       "branch",
       "parent",
       "message",
+      "caller",
       "commit",
       "second_parent",
       "base",
@@ -4999,9 +5183,9 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\"}"
+       "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\",\"root\":\"c41d77e2\"}"
       ],
-      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
+      "long": "{\"branch\":\"agent\",\"parent\":\"12d1c0ff\",\"message\":\"fix login options\",\"caller\":\"agent-a\",\"commit\":\"5c77a1d0\",\"second_parent\":null,\"base\":\"32ab9e01\",\"root\":\"c41d77e2\",\"via\":\"workspace\",\"created_at\":\"2026-11-18T09:16:59Z\",\"merged_from\":null,\"displaced\":null,\"overwritten\":[],\"overwritten_count\":null,\"units\":[],\"source_branch\":null,\"source_commit\":null,\"size\":52428800,\"new_canonical_bytes\":4096,\"new_stored_bytes\":1890,\"new_metadata_bytes\":412}"
      },
      "dropped": [
       {
@@ -5063,14 +5247,16 @@
        "where": "item",
        "keys": [
         "hunks",
-        "hunks_omitted"
+        "hunks_omitted",
+        "no_text"
        ],
-       "help": "each changed text file's lines as a list of {op, text}, op being ' ', '-' or '+'; hunks_omitted is true when they did not fit the page"
+       "help": "each changed text file's lines as a list of {op, text}, op being ' ', '-' or '+'; hunks_omitted is true when they did not fit the page; no_text says why a changed file has no lines: binary, or too_large past 1 MiB"
       }
      },
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "agent",
      "short": {
       "always": [
@@ -5200,6 +5386,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -5553,7 +5740,9 @@
          "long": [
           "bucket",
           "id",
-          "provider"
+          "provider",
+          "url",
+          "access_key"
          ]
         },
         "machines": {
@@ -5629,6 +5818,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -5667,7 +5857,7 @@
       "long": "{\"home\":\"/Users/me/.layerfs\",\"state\":\"ready\",\"version\":\"2.0.0\",\"generation\":4182,\"reason\":null,\"fix\":null,\"message\":null,\"layout\":3,\"mode\":\"0700\",\"bundle\":{\"path\":\"/Users/me/Library/Caches/layerfs/2.0.0/linux\",\"source\":\"cache\",\"present\":true,\"commit\":\"caff58a43b\",\"dirty\":false,\"matches\":true},\"daemon\":{\"path\":\"/Users/me/Library/Caches/layerfs/2.0.0/darwin/layerfs-daemon\",\"source\":\"default\",\"present\":true,\"commit\":\"caff58a43b\",\"dirty\":false,\"matches\":true},\"cache\":{\"path\":\"/Users/me/Library/Caches/layerfs\"}}"
      },
      "dropped": [],
-     "new_work": "`generation` is new: a counter kept in the home and moved under the home's lock by every record write (machines, Stores, projects, Sandboxes, the Workspaces the home records, buckets, saved logins). A live read writes a record only when the derived state word or its reason changes, so polling does not move it; `observed_at` goes to an observation file beside the record, outside the counter. An op whose owner died is ignored on read without a write, so the counter does not signal that. `state` with `reason` and `fix` is new: today `home.state` is `missing`, `current`, `needs_conversion` or `unknown`, and a home it cannot read is answered as `unknown`, not refused. `version` is new in the answer (the build has it). `--with tree` is new: one read of the home's records that derives each node's state as `machine get`, `store get` and `sandbox list` derive it without a probe, from the last state word and reason each record holds. A node carries only what records hold: a machine's `cpus` and `memory_bytes` (null where its record has none), a PostgreSQL Store's `connections` ({machine, url}; `machine` is null for the home's own address), a Sandbox's `image`, a bucket's `provider`. `--with platforms` is today's `machine.platforms` answer under `platforms`, with `platforms` as `items`, `kernel` as `route` and `options[].name` as `option`. Flattening: `home {path, state, layout, mode}` becomes the top-level `home` (the path), `state`, `layout` and `mode`; `bundle.dir` becomes `bundle.path`. `warnings` and `home.mode_ok` leave the answer: `bundle.present`, `bundle.matches` and `daemon.matches` carry the facts, and `home doctor` reports them as findings. `daemon` is null where this computer runs no native daemon, as today. `message` is the sentence behind a `broken` state (today's `HomeMissing` or `HomeNeedsConversion` warning text) and null when `ready`.",
+     "new_work": "`generation` is new: a counter kept in the home and moved under the home's lock by every record write (machines, Stores, projects, Sandboxes, the Workspaces the home records, buckets, saved logins). A live read writes a record only when the derived state word or its reason changes, so polling does not move it; `observed_at` goes to an observation file beside the record, outside the counter. An op whose owner died is ignored on read without a write, so the counter does not signal that. `state` with `reason` and `fix` is new: today `home.state` is `missing`, `current`, `needs_conversion` or `unknown`, and a home it cannot read is answered as `unknown`, not refused. `version` is new in the answer (the build has it). `--with tree` is new: one read of the home's records that derives each node's state as `machine get`, `store get` and `sandbox list` derive it without a probe, from the last state word and reason each record holds. A node carries only what records hold: a machine's `cpus` and `memory_bytes` (null where its record has none), a PostgreSQL Store's `connections` ({machine, url}; `machine` is null for the home's own address), a Sandbox's `image`, a bucket's `provider` (and with `--detail` its `url` and `access_key`, the key's id; never the secret). `--with platforms` is today's `machine.platforms` answer under `platforms`, with `platforms` as `items`, `kernel` as `route` and `options[].name` as `option`. Flattening: `home {path, state, layout, mode}` becomes the top-level `home` (the path), `state`, `layout` and `mode`; `bundle.dir` becomes `bundle.path`. `warnings` and `home.mode_ok` leave the answer: `bundle.present`, `bundle.matches` and `daemon.matches` carry the facts, and `home doctor` reports them as findings. `daemon` is null where this computer runs no native daemon, as today. `message` is the sentence behind a `broken` state (today's `HomeMissing` or `HomeNeedsConversion` warning text) and null when `ready`.",
      "nested": {
       "bundle": {
        "long": [
@@ -5711,7 +5901,7 @@
       "logs.list"
      ],
      "help": "the calls made against this home, newest first",
-     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--outcome O] [--since T] [--limit 200] [--cursor C]",
+     "cli": "layerfs home log [--call C] [--project P] [--client C] [--tag T] [--store S] [--outcome O] [--by callers] [--workspace W] [--not-by callers]... [--not-tag T]... [--untagged] [--writes] [--since T] [--limit 200] [--cursor C]",
      "positionals": [],
      "options": [
       {
@@ -5722,7 +5912,7 @@
       {
        "name": "project",
        "kind": "Project",
-       "help": "only calls that named this project"
+       "help": "only calls that named this project as a word of the call"
       },
       {
        "name": "client",
@@ -5735,9 +5925,46 @@
        "help": "only calls made with this log tag: the whole tag, or a prefix that ends in `:`"
       },
       {
+       "name": "store",
+       "kind": "Name",
+       "help": "only calls that named this Store: one of its projects (<store>/<name>), the Store argument of a store or backup call, or the value of --store; a removed project still counts"
+      },
+      {
        "name": "outcome",
        "kind": "Text",
        "help": "only calls with this outcome word or refusal code"
+      },
+      {
+       "name": "by",
+       "kind": "Text",
+       "help": "only calls made by these callers: a whole caller, a prefix ending in `_` that also matches the bare name, or a comma list"
+      },
+      {
+       "name": "workspace",
+       "kind": "Text",
+       "help": "only calls that named this Workspace, by handle or 64-hex id"
+      },
+      {
+       "name": "not_by",
+       "kind": "Text",
+       "help": "leave out calls by these callers, each matched as `by` matches; a comma list, and repeatable; a line with no caller stays",
+       "repeat": true
+      },
+      {
+       "name": "not_tag",
+       "kind": "Text",
+       "help": "leave out calls made with this log tag: the whole tag, or a prefix that ends in `:`; repeatable; a line with no tag stays",
+       "repeat": true
+      },
+      {
+       "name": "untagged",
+       "kind": "Bool",
+       "help": "only calls made with no log tag; refused with `tag`"
+      },
+      {
+       "name": "writes",
+       "kind": "Bool",
+       "help": "only calls of the write class (the row's `writes`), whatever their outcome; a call this build does not know is left out"
       },
       {
        "name": "since",
@@ -5747,7 +5974,7 @@
       {
        "name": "limit",
        "kind": "Int",
-       "help": "the most lines in one page, 1 to 1000",
+       "help": "the most lines in one page, 1 to 1000; a page ends early, with a next_cursor, only past 1 MiB of stored lines",
        "default": 200
       },
       {
@@ -5762,6 +5989,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -5781,7 +6009,8 @@
        "always": [
         "call",
         "outcome",
-        "logged_at"
+        "logged_at",
+        "caller"
        ],
        "sometimes": [
         "project",
@@ -5792,21 +6021,27 @@
        "call",
        "outcome",
        "logged_at",
+       "caller",
        "project",
        "error",
        "duration_ms",
        "client",
        "argv",
        "commit",
-       "tag"
+       "tag",
+       "workspace",
+       "workspace_id",
+       "sandbox",
+       "exit_code",
+       "fast_forward"
       ]
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"project\":\"shop/api\"},{\"call\":\"workspace.commit\",\"outcome\":\"refused\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"project\":\"shop/api\",\"error\":\"Conflict\"}]}",
-       "more pages: {\"items\":[{\"call\":\"sandbox.create\",\"outcome\":\"created\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"project\":\"shop/api\"}],\"next_cursor\":\"MTc5NDc4MTM3NjU0MA\"}"
+       "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\"},{\"call\":\"workspace.commit\",\"outcome\":\"refused\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\",\"error\":\"Conflict\"}]}",
+       "more pages: {\"items\":[{\"call\":\"sandbox.create\",\"outcome\":\"created\",\"logged_at\":\"2026-11-18T09:02:11Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\"}],\"next_cursor\":\"MTc5NDc4MTM3NjU0MA\"}"
       ],
-      "long": "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"project\":\"shop/api\",\"error\":null,\"duration_ms\":41,\"client\":\"cli\",\"argv\":[\"file\",\"write\",\"shop/api\",\"agent\",\"<10 bytes>\",\"<24 bytes>\"],\"commit\":\"12d1c0ff\",\"tag\":null}],\"next_cursor\":null,\"skipped\":0}"
+      "long": "{\"items\":[{\"call\":\"file.write\",\"outcome\":\"committed\",\"logged_at\":\"2026-11-18T09:16:59Z\",\"caller\":\"claude_code_agent\",\"project\":\"shop/api\",\"error\":null,\"duration_ms\":41,\"client\":\"cli\",\"argv\":[\"file\",\"write\",\"shop/api\",\"agent\",\"<10 bytes>\",\"<24 bytes>\"],\"commit\":\"12d1c0ff\",\"tag\":null,\"workspace\":null,\"workspace_id\":null,\"sandbox\":null,\"exit_code\":null,\"fast_forward\":null}],\"next_cursor\":null,\"skipped\":0}"
      },
      "dropped": [
       {
@@ -5815,7 +6050,7 @@
        "why": "`op` is only ever the state companion; a log row names its call"
       }
      ],
-     "new_work": "The call moves from the `logs` family; the reader and its filters are today's. Changes to a row: `at` (milliseconds) to `logged_at`, `ms` to `duration_ms`, `lines` to `items`, `next` and `has_more` to `next_cursor`. `call` and `project` are new as keys: a line stores the call's `argv`, and the filters already derive both from it; `--op` becomes `--call`. Redaction is today's (byte counts in `argv`); the list of redacted arguments moves from one name list to each argument's `redact` field. `outcome` splits: today it is `ok` or the refusal code, with the result's word in `kind`; now the word is `outcome` and the code is `error`. `v` and `layer` leave the row. The default page is 200 lines (100 today)."
+     "new_work": "The call moves from the `logs` family; the reader and its filters are today's. Changes to a row: `at` (milliseconds) to `logged_at`, `ms` to `duration_ms`, `lines` to `items`, `next` and `has_more` to `next_cursor`. `call` and `project` are new as keys: a line stores the call's `argv`, and the filters already derive both from it; `--op` becomes `--call`. Redaction is today's (byte counts in `argv`); the list of redacted arguments moves from one name list to each argument's `redact` field. `outcome` splits: today it is `ok` or the refusal code, with the result's word in `kind`; now the word is `outcome` and the code is `error`. `v` and `layer` leave the row. The default page is 200 lines (100 today). Version 28: --store matches a line's argv words (no project list is read, so a removed project's calls stay), --writes uses the call table's write class at read time, so older lines are classed too, and the cursor carries the new filters. A page held at most 64 KiB of stored lines, whatever the limit; it now holds 1 MiB, so a page of 1000 lines of up to 1 KiB each is whole, and a short page always has a next_cursor."
     },
     {
      "call": "home.clear_log",
@@ -5832,6 +6067,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -5873,6 +6109,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6003,6 +6240,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6061,6 +6299,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6114,7 +6353,7 @@
      },
      "examples": {
       "short": [
-       "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}]}"
+       "{\"items\":[{\"machine\":\"native\",\"platform\":\"native\"},{\"machine\":\"dev\",\"platform\":\"lima\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\"},{\"machine\":\"demo-build\",\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}]}"
       ],
       "long": "{\"items\":[{\"machine\":\"dev\",\"platform\":\"lima\",\"state\":\"ready\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":4,\"memory_bytes\":8589934592,\"disk_bytes\":68719476736,\"image\":null,\"os_image\":null,\"docker\":null,\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"shop\"],\"stores_count\":null,\"sandboxes\":[\"tests\"],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"},{\"machine\":\"docker\",\"platform\":\"docker\",\"state\":\"stopped\",\"op\":null,\"reason\":null,\"fix\":null,\"observed_at\":\"2026-11-18T09:15:59Z\",\"backend\":\"namespaces\",\"supports\":[\"sqlite\",\"postgresql_sandbox\",\"log\"],\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"os_image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"message\":null,\"stores\":[\"sim-website\"],\"stores_count\":null,\"sandboxes\":[],\"sandboxes_count\":null,\"created_at\":\"2026-11-17T09:16:59Z\"}]}"
      },
@@ -6171,6 +6410,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6216,8 +6456,8 @@
        "{\"platform\":\"lima\",\"state\":\"ready\"}",
        "starting: {\"platform\":\"lima\",\"state\":\"busy\",\"op\":{\"name\":\"start\",\"phase\":\"boot\",\"started_at\":\"2026-11-18T09:16:59Z\"}}",
        "stopped: {\"platform\":\"docker\",\"state\":\"stopped\"}",
-       "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build && layerfs machine start demo-build\"}",
-       "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\",\"fix\":\"layerfs machine stop demo-build --force && layerfs machine start demo-build\"}",
+       "outdated worker: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
+       "outdated worker, Sandboxes on it: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"outdated\"}",
        "lost reply on a create: {\"platform\":\"lima\",\"state\":\"broken\",\"reason\":\"unresolved\",\"fix\":\"layerfs machine remove dev\"}",
        "--with live, Docker not running: {\"platform\":\"docker\",\"state\":\"broken\",\"reason\":\"engine_down\",\"fix\":\"open -a Docker\"}",
        "--with live: {\"platform\":\"lima\",\"state\":\"ready\",\"observed_at\":\"2026-11-18T09:16:59Z\",\"live\":{\"disk_free_bytes\":52613349376,\"tool_version\":\"1.2.3\",\"worker\":{\"protocol\":3,\"bundle\":\"8888888888888888888888888888888888888888888888888888888888888888\"}}}",
@@ -6280,6 +6520,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6376,6 +6617,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6497,6 +6739,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -6608,6 +6851,7 @@
      "paging": null,
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6708,6 +6952,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -6811,6 +7056,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": true,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -6874,27 +7120,33 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
       "sometimes": [
        "ok",
-       "unchanged"
+       "unchanged",
+       "closed",
+       "left"
       ]
      },
      "long": [
       "ok",
       "unchanged",
       "outcome",
-      "machine"
+      "machine",
+      "closed",
+      "left"
      ],
      "item": null,
      "examples": {
       "short": [
        "{\"ok\":true}",
-       "already running: {\"unchanged\":true}"
+       "already running: {\"unchanged\":true}",
+       "its worker replaced: {\"closed\":[\"tests\"]}"
       ],
-      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\"}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"outcome\":\"started\",\"machine\":\"dev\",\"closed\":[],\"left\":null}"
      },
      "dropped": [
       {
@@ -6931,14 +7183,15 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
       "sometimes": [
        "ok",
        "unchanged",
-       "stopped_sandboxes",
-       "stopped_sandboxes_count",
+       "closed",
+       "left",
        "unknown_workspaces",
        "unknown_workspaces_count",
        "unrecorded_writes",
@@ -6950,8 +7203,8 @@
      "long": [
       "ok",
       "unchanged",
-      "stopped_sandboxes",
-      "stopped_sandboxes_count",
+      "closed",
+      "left",
       "unknown_workspaces",
       "unknown_workspaces_count",
       "unrecorded_writes",
@@ -6967,9 +7220,9 @@
       "short": [
        "{\"ok\":true}",
        "already stopped: {\"unchanged\":true}",
-       "--force with a Sandbox on it: {\"stopped_sandboxes\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
+       "--force with a Sandbox on it: {\"closed\":[\"tests\"],\"unknown_workspaces\":[\"tests:agent\"]}"
       ],
-      "long": "{\"ok\":true,\"unchanged\":false,\"stopped_sandboxes\":null,\"stopped_sandboxes_count\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
+      "long": "{\"ok\":true,\"unchanged\":false,\"closed\":[],\"left\":null,\"unknown_workspaces\":null,\"unknown_workspaces_count\":null,\"outcome\":\"stopped\",\"machine\":\"dev\",\"forced\":false}"
      },
      "dropped": [
       {
@@ -7033,6 +7286,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7083,6 +7337,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7118,8 +7373,8 @@
      "today": [
       "machine.update"
      ],
-     "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket, WSL distribution and daemon",
-     "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--daemon P] [--workspaces K]",
+     "help": "set a machine's image and Workspaces per daemon, or a built-in machine's Docker socket and WSL distribution",
+     "cli": "layerfs machine update <machine> [--cpus N] [--memory M] [--image I] [--docker S] [--wsl D] [--workspaces K]",
      "positionals": [
       {
        "name": "machine",
@@ -7153,11 +7408,6 @@
        "help": "a Windows host's WSL distribution"
       },
       {
-       "name": "daemon",
-       "kind": "Text",
-       "help": "the absolute path of the daemon a built-in machine's Sandboxes run"
-      },
-      {
        "name": "workspaces",
        "kind": "Int",
        "help": "the Workspaces each daemon of a Sandbox on it holds at most, 1 to 256, for a Sandbox whose create names none"
@@ -7168,6 +7418,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7186,7 +7437,6 @@
       "image",
       "docker",
       "wsl",
-      "daemon",
       "workspaces"
      ],
      "item": null,
@@ -7194,13 +7444,18 @@
       "short": [
        "{\"ok\":true}"
       ],
-      "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"daemon\":null,\"workspaces\":null}"
+      "long": "{\"ok\":true,\"outcome\":\"updated\",\"machine\":\"docker\",\"platform\":\"docker\",\"cpus\":null,\"memory_bytes\":null,\"disk_bytes\":null,\"image\":null,\"docker\":\"/var/run/docker.sock\",\"wsl\":null,\"workspaces\":null}"
      },
      "dropped": [
       {
        "today": "<name>",
        "now": "<machine>",
        "why": "an existing thing is named by its own word, never `name`"
+      },
+      {
+       "today": "--daemon",
+       "now": "(dropped)",
+       "why": "one root, one build: a machine runs the daemon of the build its CLI sits in, so no record names one"
       }
      ],
      "new_work": null
@@ -7229,6 +7484,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7302,6 +7558,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -7411,6 +7668,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7552,6 +7810,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -7671,6 +7930,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7747,6 +8007,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -7820,6 +8081,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7878,6 +8140,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7933,6 +8196,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -7981,6 +8245,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8032,6 +8297,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -8083,6 +8349,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8137,11 +8404,8 @@
       },
       {
        "error": "Unavailable",
-       "when": "the machine's worker is of another build",
-       "adds": [
-        "fix"
-       ],
-       "fix": "layerfs machine stop M && layerfs machine start M (--force on the stop when Sandboxes are on it)",
+       "when": "the machine's worker is of another build: the message names `layerfs machine start M` with the CLI meant (it closes the Sandboxes on M); no runnable fix (review F5)",
+       "adds": [],
        "state": "blocked, reason outdated"
       },
       {
@@ -8202,6 +8466,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8246,11 +8511,16 @@
       },
       {
        "error": "Unavailable",
-       "when": "the Store's machine is stopped, or its worker is of another build",
+       "when": "the Store's machine is stopped",
        "adds": [
         "fix"
        ],
-       "fix": "layerfs machine start M / layerfs machine stop M && layerfs machine start M"
+       "fix": "layerfs machine start M"
+      },
+      {
+       "error": "Unavailable",
+       "when": "its worker is of another build or does not answer: no runnable fix (review F5); the message says that `layerfs machine start M` with the CLI you mean to use replaces the worker and closes M's Sandboxes",
+       "adds": []
       },
       {
        "error": "Unsupported",
@@ -8344,6 +8614,7 @@
      "paging": "cursor",
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8447,11 +8718,16 @@
       },
       {
        "error": "Unavailable",
-       "when": "the Store's machine is stopped or its worker is of another build",
+       "when": "the Store's machine is stopped",
        "adds": [
         "fix"
        ],
        "fix": "layerfs machine start M"
+      },
+      {
+       "error": "Unavailable",
+       "when": "its worker is of another build or does not answer: no runnable fix (review F5); the message says that `layerfs machine start M` with the CLI you mean to use replaces the worker and closes M's Sandboxes",
+       "adds": []
       },
       {
        "error": "Unknown",
@@ -8484,6 +8760,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -8560,6 +8837,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -8647,6 +8925,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -8726,6 +9005,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8787,6 +9067,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -8841,6 +9122,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [
@@ -8929,6 +9211,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [
@@ -8991,6 +9274,7 @@
      "paging": null,
      "progress": true,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],
@@ -9047,6 +9331,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": false,
      "profile": "full",
      "short": {
       "always": [],
@@ -9136,6 +9421,7 @@
      "paging": null,
      "progress": false,
      "quiet": false,
+     "writes": true,
      "profile": "full",
      "short": {
       "always": [],

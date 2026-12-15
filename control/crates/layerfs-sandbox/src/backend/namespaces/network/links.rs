@@ -166,6 +166,11 @@ impl Routes {
             if oif.and_then(sandbox).is_some() {
                 continue;
             }
+            // LayerFS's own egress table (52) holds the pool's no-oif `throw` routes;
+            // they are this machine's, not foreign routes that clash with the pool.
+            if table != RT_TABLE_MAIN {
+                continue;
+            }
             if net.prefix == 0 {
                 if table == RT_TABLE_MAIN && mtu.is_none() {
                     mtu = oif

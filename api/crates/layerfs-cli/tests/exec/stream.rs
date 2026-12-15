@@ -1,7 +1,8 @@
 //! `layerfs workspace exec --stream` (#533 review, group calls): the
 //! command's output passes through and the command exits with the
 //! command's own code; 125 stays for refusals. The live half needs the
-//! native daemon at LAYERFS_DAEMON; without it, it says NOT_RUN.
+//! native daemon of the build folder LAYERFS_BUILD names; without it, it
+//! says NOT_RUN.
 use layerfs_api::home;
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;
@@ -47,23 +48,12 @@ fn exec_stream_passes_output_and_the_commands_exit_code() {
     let refused = layerfs(&home, &["workspace", "exec", "t1:/w", "true", "--stream"]);
     assert_eq!(refused.status.code(), Some(125));
 
-    let Ok(daemon) = std::env::var("LAYERFS_DAEMON") else {
-        eprintln!("NOT_RUN: LAYERFS_DAEMON unset, no live Sandbox");
+    let Ok(_build) = std::env::var("LAYERFS_BUILD") else {
+        eprintln!("NOT_RUN: LAYERFS_BUILD unset, no live Sandbox");
         let _ = std::fs::remove_dir_all(home);
         return;
     };
     home::open(&home).unwrap();
-    // the native machine's daemon is a setting of its record
-    layerfs_api::call(
-        Some(crate::root::root_of(&home)),
-        "machine.update",
-        SdkValue::map([
-            ("machine", SdkValue::text(layerfs_api::names::HOST_MACHINE)),
-            ("daemon", SdkValue::text(daemon.as_str())),
-        ]),
-        &mut |_| {},
-    )
-    .unwrap();
     let folder = tempdir("folder");
     std::fs::write(folder.join("README.md"), "streamed\n").unwrap();
     ok(&home, "store.create", &[("name", t("shop"))]);

@@ -63,7 +63,7 @@ fn bucket_write_test_exits_one_and_reports_the_retained_version() {
 
 #[cfg(unix)]
 #[test]
-fn a_second_sigterm_exits_with_the_signal_number() {
+fn a_second_signal_before_the_answer_exits_unknown() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::time::{Duration, Instant};
@@ -116,7 +116,9 @@ fn a_second_sigterm_exits_with_the_signal_number() {
     };
     std::fs::remove_dir_all(&root).unwrap();
     assert!(reading, "the write test never reached the stalled read");
-    assert_eq!(status.and_then(|status| status.code()), Some(143));
+    // the second signal before the answer ends the process at once with
+    // exit 3: the outcome is unknown (the #225 stop model)
+    assert_eq!(status.and_then(|status| status.code()), Some(3));
 }
 
 #[test]
@@ -212,7 +214,7 @@ fn each_doctor_answers_or_refuses_without_making_a_home() {
     let root = home("families");
     assert!(!root.exists());
     // the home: a report, exit 0
-    let out = layerfs(&root, &["home", "doctor", "--detail"]);
+    let out = layerfs(&root, &["home", "doctor", "--detail", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = layerfs_home::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert_eq!(report.get_text("id"), Some("home"), "{report:?}");
@@ -222,15 +224,15 @@ fn each_doctor_answers_or_refuses_without_making_a_home() {
     assert!(!root.exists(), "home doctor --full made a home");
     // a thing that is not there: a refusal naming it
     for args in [
-        &["machine", "doctor", "missing"][..],
-        &["store", "doctor", "missing"],
-        &["project", "doctor", "missing/p"],
-        &["sandbox", "doctor", "missing"],
-        &["workspace", "doctor", "missing:w"],
-        &["backup", "doctor", "missing"],
-        &["machine", "tree", "missing"],
-        &["sandbox", "tree", "missing"],
-        &["store", "tree", "missing"],
+        &["machine", "doctor", "missing", "--json"][..],
+        &["store", "doctor", "missing", "--json"],
+        &["project", "doctor", "missing/p", "--json"],
+        &["sandbox", "doctor", "missing", "--json"],
+        &["workspace", "doctor", "missing:w", "--json"],
+        &["backup", "doctor", "missing", "--json"],
+        &["machine", "tree", "missing", "--json"],
+        &["sandbox", "tree", "missing", "--json"],
+        &["store", "tree", "missing", "--json"],
     ] {
         let out = layerfs(&root, args);
         assert_eq!(out.status.code(), Some(125), "{args:?}: {out:?}");

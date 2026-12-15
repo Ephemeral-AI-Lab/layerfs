@@ -264,7 +264,7 @@
         "project.stats"
       ],
       "help": "entry counts and size of the tree at a Branch's head or a Commit",
-      "cli": "layerfs project stats <project> [--branch B] [--at C]",
+      "cli": "layerfs project stats <project> [--branch B] [--at C] [--path P]",
       "positionals": [
         {
           "name": "project",
@@ -282,6 +282,12 @@
           "name": "at",
           "kind": "Name",
           "help": "read as of this Commit: a full id, or a prefix of 8 or more characters"
+        },
+        {
+          "name": "path",
+          "kind": "Text",
+          "help": "count only what is below this folder, or this one file or symlink: an absolute path in the project; size is then the summed length of its files",
+          "redact": true
         }
       ],
       "stdin": null,
@@ -340,7 +346,7 @@
         "project.export"
       ],
       "help": "export a Branch's committed tree to a folder on this computer",
-      "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--build-against C]",
+      "cli": "layerfs project export <project> <destination> [--branch B] [--at C] [--path P] [--build-against C]",
       "positionals": [
         {
           "name": "project",
@@ -362,6 +368,12 @@
           "name": "at",
           "kind": "Name",
           "help": "export this Commit instead of the Branch's head: a full id, or a prefix of 8 or more characters"
+        },
+        {
+          "name": "path",
+          "kind": "Text",
+          "help": "export only this folder, file or symlink: an absolute path in the project; a folder becomes the destination folder, a file or symlink the destination itself (absent)",
+          "redact": true
         },
         {
           "name": "build_against",

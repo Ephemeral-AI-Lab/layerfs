@@ -65,7 +65,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 
 | Syntax | Meaning |
 | --- | --- |
-| `#` | comment |
+| `#` at the start of a line | comment. As in gitignore, a `#` later in a line is part of the pattern, so `*.json # note` matches nothing; a `branch.merge` Conflict names such rules in its message and as `lwwComments` (#1149) |
 | `!pattern` | negates: clears an earlier match |
 | trailing `/` | ignored |
 | pattern containing `/` | anchored at the root |
@@ -148,9 +148,38 @@ destination's visible tree with the clean result after conflict and LWW decision
 changed contents, including a file that replaces different contents at an
 existing name. A retained inode with identical bytes keeps its destination
 mtime, and its resolved mode and other attributes carry through. Hard links
-share one timestamp. The timestamp pass skips equal inode and directory pages,
+share one timestamp. A folder follows the same rule: a retained folder
+whose listing is unchanged (its content root equal to the destination's,
+so the same names bind the same inode serials) keeps its destination
+mtime, with its mode carried through, whatever time the source gave it.
+A folder whose listing changed keeps the merged result's time, the one
+[Metadata](#metadata) decided: it is not stamped with the merge clock,
+which is for file contents. So a Branch whose only changes are `touch`ed
+files and folders, times a Commit saves (layerfs-project#387), publishes as
+no change, and a divergent merge of it changes nothing in the destination.
+An advance that brings no file contents still fast-forwards to the incoming
+node, its times included ([`branch.merge`](../../api/sdk/branch.md#branchmerge)).
+The timestamp pass skips equal inode and directory pages,
 keeps its work in bounded merge records, and rewrites metadata with the
 existing inode formats. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
+
+The stamp is the caller's wall clock, advanced past any later time a
+changed file already holds, never a time derived from the sides: output
+built after both heads were saved (a target kept in another Branch or
+outside LayerFS) must still look older than a source the merge changed.
+The merge result is therefore deterministic in its files, not in its root:
+two merges of the same sides give the same bindings, bytes and modes, and
+differ only in the times of the inodes this pass stamped. `commit.diff`
+lists a path whose only difference is its time as `mtime` with
+`content: false` ([Commit diff](../../api/sdk/commit.md#commitdiff)).
+
+`branch.publish` runs the same pass against `main`'s head with the
+publication clock (`stamp_publication`). It also keeps `main`'s time where
+a byte-identical file with one link, or a folder with the same listing,
+replaced the inode at a path. `verify_publication_times`, the Store audit's
+check of a published root against its source Commit, accepts exactly
+these differences: the same inodes, each differing at most in its mtime,
+folders included.
 
 ## Conflict markers
 

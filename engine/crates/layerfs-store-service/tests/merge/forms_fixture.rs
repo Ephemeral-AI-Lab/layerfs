@@ -7,7 +7,17 @@
 //! carries #360, converted to schema version 2 (#91, inode value and
 //! binding hint blocks) with `tools/store_blocks.py migrate`, and moved to
 //! schema version 3 (#776 R1: the Commit attempt column and index, empty for
-//! its two Commits; versions 42 to 62) by a one-off offline rewrite.
+//! its two Commits; versions 42 to 62) by a one-off offline rewrite, then to
+//! schema version 4 (#1104: the Commit author column, null for both; versions
+//! 62 to 82) by another: step 3 -> 4's `ALTER TABLE` and version updates,
+//! with the author line added to the recorded source after `attempt` and the
+//! recorded definition taken from the live schema, as `store upgrade`
+//! refuses this hand-made Store (it has no `gc_intent`), and then to schema
+//! version 5 (#1133: the Commit author column renamed `caller`; versions 82
+//! to 102) by a third: step 4 -> 5's `RENAME COLUMN` and version updates,
+//! with the recorded source's author line renamed as the rename rewrites
+//! the schema text, its two version CHECKs moved as the live tables' are,
+//! and the recorded definition again taken from the live schema.
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;

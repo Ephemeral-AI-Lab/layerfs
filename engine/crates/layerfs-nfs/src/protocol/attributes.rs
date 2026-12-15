@@ -1,7 +1,7 @@
 //! NFSv3 (RFC 1813) status codes and the projection of Workspace inode facts.
 use crate::protocol::xdr::Writer;
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_vfs::{Refusal, ViewStat};
+use layerfs_vfs::{inode_number, InodeNumberRefusal, Refusal, ViewStat};
 
 /// `nfsstat3` values this server returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,14 +72,12 @@ pub struct Identity {
     pub gid: u32,
     /// `fsid` of every attribute; one export is one filesystem.
     pub fsid: u64,
-    /// Added to every serial shown as a `fileid` (0: the serial itself).
+    /// Optional offset added to non-zero serials shown as `fileid` (0 uses the
+    /// shared kernel inode rule [`layerfs_vfs::inode_number`]; non-zero aligns
+    /// a cold-NFS export with another presentation such as APFSX synthesis).
     pub fileid_offset: u64,
 }
 impl Identity {
-    /// The `fileid` a client sees for `serial`.
-    pub fn fileid(self, serial: u64) -> u64 {
-        serial.wrapping_add(self.fileid_offset)
-    }
     /// POSIX link count, as the FUSE adapter projects it: a directory's is
     /// derived (0 once removed, else two plus its child directories); any
     /// other kind's is its namespace reference count.
@@ -94,10 +92,30 @@ impl Identity {
             u32::try_from(value.namespace_refs).unwrap_or(u32::MAX)
         }
     }
-    /// Encodes one `fattr3`. The Workspace keeps one timestamp; atime, mtime
-    /// and ctime all show it. `fileid` is the serial plus the export's
-    /// [`Identity::fileid_offset`].
-    pub fn fattr3(self, out: &mut Writer, value: &ViewStat) {
+    /// The `fileid` of `serial`: the inode number the FUSE route shows for
+    /// it too ([`layerfs_vfs::inode_number`]) when [`Self::fileid_offset`] is
+    /// 0, so one file has one number on both routes (the root is 1, any other
+    /// serial the serial plus one); when [`Self::fileid_offset`] is non-zero,
+    /// `serial + fileid_offset` so a cold-NFS export aligns with an APFSX
+    /// synthesized image. Serial 0 is stale; a serial with no number above it
+    /// is a server fault (NFSv3 has no `EOVERFLOW`).
+    pub fn fileid(self, serial: u64) -> Result<u64, Status> {
+        if self.fileid_offset != 0 {
+            if serial == 0 {
+                return Err(Status::Stale);
+            }
+            return serial
+                .checked_add(self.fileid_offset)
+                .ok_or(Status::ServerFault);
+        }
+        inode_number(self.root, serial).map_err(|refusal| match refusal {
+            InodeNumberRefusal::Stale => Status::Stale,
+            InodeNumberRefusal::Overflow => Status::ServerFault,
+        })
+    }
+    /// Encodes one `fattr3` of `value` shown as `fileid` ([`Self::fileid`]).
+    /// The Workspace keeps one timestamp; atime, mtime and ctime all show it.
+    pub fn fattr3(self, out: &mut Writer, value: &ViewStat, fileid: u64) {
         let (seconds, nanoseconds) = time(
             value.metadata.mtime_seconds,
             value.metadata.mtime_nanoseconds,
@@ -109,15 +127,23 @@ impl Identity {
         out.u32(self.uid).u32(self.gid);
         out.u64(value.logical_len).u64(used);
         out.u32(0).u32(0); // rdev
-        out.u64(self.fsid).u64(self.fileid(value.serial));
+        out.u64(self.fsid).u64(fileid);
         for _ in 0..3 {
             out.u32(seconds).u32(nanoseconds);
         }
     }
-    /// `post_op_attr` carrying attributes.
+    /// `post_op_attr` carrying attributes; absent for a serial with no
+    /// `fileid`, as RFC 1813 keeps the field optional.
     pub fn post_op(self, out: &mut Writer, value: &ViewStat) {
-        out.bool(true);
-        self.fattr3(out, value);
+        match self.fileid(value.serial) {
+            Ok(fileid) => {
+                out.bool(true);
+                self.fattr3(out, value, fileid);
+            }
+            Err(_) => {
+                out.bool(false);
+            }
+        }
     }
 }
 /// The `ctime` a client sees for `value` (the one stored timestamp), as the

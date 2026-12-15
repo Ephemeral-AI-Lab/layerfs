@@ -62,6 +62,7 @@ pub(crate) const CALL: Call = call(
     "the Sandbox images a machine holds",
     run,
 )
+.reads()
 .form(&FORM)
 .with(&[Section::own("docker", &["images", "reason", "message"])]);
 

@@ -120,7 +120,9 @@ fn items(value: &SdkValue, each: impl Fn(&SdkValue) -> SdkValue) -> SdkValue {
 
 /// `commit.list`: one page of a Branch's Commits, newest first; on main,
 /// its publications. The cursor carries `--at` as given and the Commit the
-/// first page started at, so a later page lists the same history.
+/// first page started at, so a later page lists the same history. A
+/// Branch's last page names the node it was forked at (`forked_from`): the
+/// list holds only the Branch's own Commits.
 pub fn list(home: &Path, events: &mut Events<'_>, request: &CommitList) -> Outcome {
     let limit = cursor::limit(LIST, request.limit, cursor::DEFAULT_LIMIT)?;
     // `at` is the cursor's own place: `--at` travels as `given_at`
@@ -168,6 +170,10 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &CommitList) -> Outco
     Ok(SdkValue::map([
         ("items", items(&value, row)),
         ("next_cursor", next),
+        (
+            "forked_from",
+            value.get("forkedFrom").cloned().unwrap_or_default(),
+        ),
     ]))
 }
 

@@ -373,6 +373,9 @@ fn prepare(
 ) -> Result<File, RuntimeError> {
     // root alone: this directory is what the root shows as `/layerfs/daemon`
     fs::set_permissions(&paths.local.directory, Permissions::from_mode(0o700))?;
+    let folder = |path: &Path, mode: u32| {
+        (fs::DirBuilder::new().mode(mode).create(path)).map_err(RuntimeError::from)
+    };
     let private = |path: &Path| {
         OpenOptions::new()
             .write(true)
@@ -381,31 +384,28 @@ fn prepare(
             .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
             .open(path)
     };
-    fs::DirBuilder::new().mode(0o700).create(
+    folder(
         paths
             .local
             .config
             .parent()
             .ok_or(RuntimeError::Protocol("namespaces path"))?,
+        0o700,
     )?;
     // each daemon's own folder, `daemon/<store>` (`instance::daemon`)
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(paths.local.directory.join("daemon"))?;
+    folder(&paths.local.directory.join("daemon"), 0o700)?;
     // no `workspaces` here: the daemon mounts at `/layerfs/workspaces` in
     // the Sandbox's own root (#846)
-    fs::DirBuilder::new()
-        .mode(0o755)
-        .create(&paths.bin_directory)?;
-    fs::DirBuilder::new().mode(0o700).create(&paths.local.tmp)?;
+    folder(&paths.bin_directory, 0o755)?;
+    folder(&paths.local.tmp, 0o700)?;
     fs::set_permissions(&paths.local.tmp, Permissions::from_mode(0o1777))?;
-    fs::DirBuilder::new().mode(0o755).create(&paths.root)?;
+    folder(&paths.root, 0o755)?;
     let layer = paths
         .upper
         .parent()
         .ok_or(RuntimeError::Protocol("namespaces path"))?;
     for directory in [layer, &paths.upper, &paths.work] {
-        fs::DirBuilder::new().mode(0o700).create(directory)?;
+        folder(directory, 0o700)?;
     }
     fs::copy(&request.daemon_executable, &paths.bin)?;
     fs::set_permissions(&paths.bin, Permissions::from_mode(0o755))?;

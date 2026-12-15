@@ -8,7 +8,8 @@
 //! as its stdin: the worker keeps it until its endpoints are published, so
 //! concurrent first calls start one worker, and one that dies first frees
 //! it. A start that fails never fails the call: its reason is in the trace
-//! and in [`start_failure`]'s record, which doctor reports. The caller
+//! and in [`start_failure`]'s record (no doctor check reads it since #900:
+//! the host machine has no worker node). The caller
 //! writes a pending marker before it spawns; a worker that ends before it
 //! publishes, even by a signal, leaves the marker with the startup lock
 //! free, which [`start_failure`] reports as such.
@@ -86,7 +87,7 @@ impl HostPaths {
             &self.home,
             layerfs_home::names::HOST_MACHINE,
         )?;
-        // From here this start is the one doctor reports: an earlier
+        // From here this start is the one the record names: an earlier
         // failure is superseded, and the marker outlives a worker that
         // dies before it publishes.
         let pending = SdkValue::map([

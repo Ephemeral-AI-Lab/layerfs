@@ -2,7 +2,9 @@
 #[path = "../support/client.rs"]
 mod client;
 mod collect;
+mod cookies;
 mod daemon;
+mod inode;
 mod mounter;
 mod protocol;
 mod read_only;

@@ -14,12 +14,15 @@ mod unmount;
 pub use capacity::{
     AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
 };
-pub use commit::{CommitControl, ConflictReport, MergedCommit, TEXT_FIELD_LIMIT};
+pub use commit::{
+    caller_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_CALLER_BYTES,
+    TEXT_FIELD_LIMIT,
+};
 pub use forced::{
     AbortDisposition, CommitKnowledge, DetachDisposition, ForceUnmounted, ForcedCleanup,
     ForcedFacts, ForcedOutcome,
 };
-pub use hello::{DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
+pub use hello::{DaemonBuild, DaemonPhase, DaemonStatus, HelloRequest, StoreSession};
 pub use mount::{
     MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, TeardownCustody, TeardownStage,
     MOUNT_DIRECTORY_LIMIT, WRITEBACK_CACHE,

@@ -10,8 +10,10 @@ use std::os::unix::fs::PermissionsExt;
 fn concurrent_first_use_runtime_updates_pruning_and_engine_separation() {
     let root = std::env::temp_dir().join(format!("lfs-image-reuse-{}", std::process::id()));
     fs::create_dir_all(root.join("bin")).unwrap();
-    let bundle = root.join("bundle");
-    fs::create_dir(&bundle).unwrap();
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = root.join("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    fs::create_dir_all(&bundle).unwrap();
     fs::write(bundle.join("sandbox-image.tar"), b"archive").unwrap();
     let script = format!(
         r#"#!/bin/sh
@@ -50,7 +52,7 @@ esac
         ),
     );
     std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let write = |runtime: &str, image: &str| {
         fs::write(
             bundle.join("bundle.json"),
@@ -116,7 +118,7 @@ esac
     );
     assert_eq!(count(), 4, "a refused bundle imported");
     std::env::set_var("PATH", old_path);
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     match old_cache {
         Some(value) => std::env::set_var("XDG_CACHE_HOME", value),
         None => std::env::remove_var("XDG_CACHE_HOME"),

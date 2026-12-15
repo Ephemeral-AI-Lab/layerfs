@@ -18,11 +18,13 @@ use layerfs_content::compare::tree::{same_inode, same_metadata};
 use layerfs_content::compare::{
     inode_changes, list_directory, locate, name_from_hints, DifferenceWork, EntryFacts, TreeTable,
 };
+use layerfs_content::filesystem::tree::attribute::read_portable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ObjectId};
 use layerfs_history::LayerStackId;
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::filesystem::compare::diff::same_content;
 use layerfs_store_service::store::CatalogHints;
 use std::collections::BTreeSet;
 use std::fs;
@@ -237,20 +239,57 @@ fn walked(reader: &dyn AuthenticatedObjects, from: ObjectId, to: ObjectId) -> Ve
                 continue;
             }
         }
-        out.push(shown(&path, before, after));
+        out.push(shown(reader, &path, before, after));
     }
     out
 }
 
 /// One listed change as `commit.diff` shows it: the path, how it changed and
-/// whether the inode differs.
-fn shown(path: &str, before: Option<EntryFacts>, after: Option<EntryFacts>) -> String {
+/// whether the inode differs. The same kind, bytes and mode is `mtime` in the
+/// same inode (only its time differs) and `identity` in a new one.
+fn shown(
+    reader: &dyn AuthenticatedObjects,
+    path: &str,
+    before: Option<EntryFacts>,
+    after: Option<EntryFacts>,
+) -> String {
     let (change, identity) = match (before, after) {
         (None, _) => ("added", false),
         (_, None) => ("removed", false),
+        (Some(x), Some(y)) if x.serial != y.serial && same_but_time(reader, &x, &y).is_some() => {
+            ("identity", true)
+        }
+        (Some(x), Some(y)) if same_but_time(reader, &x, &y) == Some(true) => ("mtime", false),
         (Some(x), Some(y)) => ("modified", x.serial != y.serial),
     };
     format!("{path} {change} {identity}")
+}
+
+/// Whether two entries have the same kind, bytes and mode: `None` when
+/// they differ in one of those, else whether their modification times
+/// differ.
+fn same_but_time(
+    reader: &dyn AuthenticatedObjects,
+    x: &EntryFacts,
+    y: &EntryFacts,
+) -> Option<bool> {
+    if x.value.kind != y.value.kind {
+        return None;
+    }
+    let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
+    let mut read = |entry: &EntryFacts| {
+        read_portable(
+            reader,
+            entry.value.metadata_root,
+            entry.value.kind,
+            &mut work,
+        )
+        .unwrap()
+    };
+    let (a, b) = (read(x), read(y));
+    let same = a.mode == b.mode
+        && (x.value.kind == InodeKind::Directory || same_content(reader, x, y).unwrap());
+    same.then(|| (a.mtime_seconds, a.mtime_nanoseconds) != (b.mtime_seconds, b.mtime_nanoseconds))
 }
 
 /// The daemon's listing, all pages of `page` items.

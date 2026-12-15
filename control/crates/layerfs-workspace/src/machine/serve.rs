@@ -63,7 +63,7 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
     }
 }
 
-/// `workspace.mount(project, branch, { sandbox, name, writeback })`: a new
+/// `workspace.mount(project, branch, { sandbox, name, writeback, force })`: a new
 /// Workspace of `branch` of the call's project (`host.project` in
 /// `host.store`) in Sandbox `sandbox`, which must be running; its
 /// `sandbox`, `path`, `name`, `image`, `platform` and `runtime`. The daemon
@@ -77,8 +77,12 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// The daemon finds the Branch by its project's name on its own Store
 /// reader (#64): this process reads no Store, and a missing project or
 /// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
-/// asks the daemon for the kernel's writeback cache; its `Unsupported`
-/// refusal is the call's answer. A refusal after the placement says a
+/// asks the daemon for the kernel's writeback cache, and `allow_other`
+/// (#1207) for a host mount other identities enter; its `Unsupported`
+/// refusal of either is the call's answer. `force` lets the placement end a daemon
+/// that gave no answer in time (one-root §3.4a) or a host daemon of
+/// another build that serves Workspaces, closing them (§3.4). A refusal
+/// after the placement says a
 /// daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
 /// existing empty folder its caller checked: the daemon mounts there
 /// instead of in the environment's mount home, and the Workspace's record
@@ -87,7 +91,13 @@ pub fn mount(
     host: &Host,
     branch: Option<&str>,
     name: Option<&str>,
-    (writeback, workspaces, target): (bool, Option<u32>, Option<&str>),
+    ((writeback, allow_other), force, workspaces, target): (
+        (bool, bool),
+        bool,
+        Option<u32>,
+        Option<&str>,
+    ),
+    caller: Option<&str>,
 ) -> Outcome {
     let branch = required(branch, "branch")?;
     let sandbox = match host.sandbox.as_deref() {
@@ -120,26 +130,30 @@ pub fn mount(
         Some(text) => Some(WorkspaceName::parse(text)?),
         None => None,
     };
-    // a name in use is refused before the daemon is reached
-    let recorded = layerfs_sandbox::record::discovery::workspaces(&directory)?;
-    free(sandbox, &directory, &recorded, name.as_ref())?;
     let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
     };
+    // a name held by a Workspace whose daemon is definitively gone is freed
+    // first: that daemon's Workspaces are closed as placement closes them
+    // (one-root §3.4a), so the same name mounts again
+    if let Some(name) = name.as_ref() {
+        reclaim_if_gone(host, &directory, |record| {
+            record.name() == Some(name.as_str())
+        })?;
+    }
     let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     // checked again under the guard, where it holds
-    free(sandbox, &directory, &workspaces_now, name.as_ref())?;
+    free(sandbox, &workspaces_now, name.as_ref())?;
     let k = workspaces.unwrap_or(WORKSPACES);
-    let (state, _) =
-        layerfs_sandbox::route::place::place(host, k).map_err(|refusal| {
-            match refusal.code.as_str() {
-                "NoSuchSandbox" => no_sandbox(refusal),
-                _ => refusal,
-            }
-        })?;
-    // placement may have reclaimed a dead daemon's Workspace records
+    let (state, _) = layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
+        match refusal.code.as_str() {
+            "NoSuchSandbox" => no_sandbox(refusal),
+            _ => refusal,
+        }
+    })?;
+    // placement may have reclaimed a gone/busy/old-build daemon's Workspace records
     let workspaces_now = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
@@ -189,6 +203,7 @@ pub fn mount(
         workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
+            .with_allow_other(allow_other)
             .at_target(target.map(str::to_owned))
             .mount_named(
                 id,
@@ -199,8 +214,8 @@ pub fn mount(
     let mounted = mounted.map_err(|failure| match (&failure.bound, &failure.failure.cause) {
         // the daemon's lookup refusal, nothing bound: the call's answer
         (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => placed(refusal.clone()),
-        // its refusal of a writeback attach (`Unsupported`), after which it
-        // released the bind unless that Workspace has changes
+        // its refusal of a writeback or allow_other attach (`Unsupported`),
+        // after which it released the bind unless that Workspace has changes
         (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
             placed(still_bound(refusal.clone(), sandbox, bound))
         }
@@ -231,8 +246,14 @@ pub fn mount(
         fields.push(("name".to_owned(), SdkValue::opt_text(shown)));
     }
     let name = name.as_ref().map(WorkspaceName::as_str);
-    layerfs_sandbox::record::discovery::save_workspace(&state, &mounted, (project, branch), name)
-        .map_err(placed)?;
+    layerfs_sandbox::record::discovery::save_workspace(
+        &state,
+        &mounted,
+        (project, branch),
+        name,
+        caller,
+    )
+    .map_err(placed)?;
     lock(&state.mounts)?.insert(
         mounted.ready.directory.clone(),
         Mount {
@@ -268,64 +289,76 @@ pub fn still_bound(
     )
 }
 
+/// One-root §3.4a: when the recorded daemon of the Store of the Workspace
+/// record `matches` picks is definitively gone (its endpoint refuses, or
+/// another daemon answers there), its Workspaces are closed now, as
+/// placement closes them (`serve::reclaim_daemon`: their mounts detached,
+/// records removed, overlays discarded): `true` when it did. A daemon that
+/// answers, or gives no answer in time (busy), is left as it is. Under the
+/// Sandbox folder's guard, which the caller holds.
+fn reclaim_if_gone(
+    host: &Host,
+    directory: &std::path::Path,
+    matches: impl Fn(&WorkspaceRecord) -> bool,
+) -> Result<bool, SdkRefusal> {
+    use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
+    let store = (records.iter())
+        .find(|(_, record)| matches(record))
+        .and_then(|(_, record)| record.store().map(str::to_owned));
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
+        Some(Heard::Gone(_)) => {
+            layerfs_sandbox::lifecycle::serve::reclaim_daemon(host, &store)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
-/// carries `name` (#536 C3). When that Workspace's daemon is confirmed dead,
-/// says its uncommitted changes were lost and points to forced unmount.
+/// carries `name` (#536 C3).
 fn free(
     sandbox: &str,
-    directory: &std::path::Path,
     records: &[(std::path::PathBuf, WorkspaceRecord)],
     name: Option<&WorkspaceName>,
 ) -> Result<(), SdkRefusal> {
     let Some(name) = name else {
         return Ok(());
     };
-    let Some((_, existing)) =
-        (records.iter()).find(|(_, record)| record.name() == Some(name.as_str()))
-    else {
-        return Ok(());
-    };
-    if let Some(store) = existing
-        .store()
-        .filter(|store| layerfs_sandbox::lifecycle::dead_daemon::daemon_dead(directory, store))
-    {
-        let handle = format!("{sandbox}:{name}");
-        let refusal = layerfs_home::reply::outcome::refused(
+    if (records.iter()).any(|(_, record)| record.name() == Some(name.as_str())) {
+        return Err(layerfs_home::reply::outcome::refused(
             "Exists",
             format!(
-                "Sandbox {sandbox} still has a Workspace named {name} from a stopped daemon \
-                 (Store {store}), and any uncommitted changes in `{handle}` were lost: unmount \
-                 `{handle}` with `--discard --force` first, or pick another name"
-            ),
-        );
-        return Err(layerfs_home::reply::outcome::with_fix(
-            refusal,
-            format!(
-                "layerfs workspace unmount {} --discard --force",
-                shell_word(&handle)
+                "Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"
             ),
         ));
     }
-    Err(layerfs_home::reply::outcome::refused(
-        "Exists",
-        format!(
-            "Sandbox {sandbox} already has a Workspace named {name}: pick another name, or unmount `{sandbox}:{name}` first"
-        ),
-    ))
+    Ok(())
 }
 
 /// The Workspace `path` names, by its name when it is not absolute (the
-/// `<sandbox>:<name>` form, #536 C3): the path of the Workspace record in
-/// the Sandbox's folder that carries the name. Refused `NotMounted` when
-/// none does.
+/// `<sandbox>:<name>` form, #536 C3) or by its record's id (`<sandbox>:<id>`,
+/// the handle of a record without a name): the path of the Workspace
+/// record in the Sandbox's folder that carries the name or the id. Refused
+/// `NotMounted` when none does.
 pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRefusal> {
     let Some(name) = path.filter(|path| !path.starts_with('/')) else {
         return Ok(path.map(str::to_owned));
     };
-    let name = WorkspaceName::parse(name)?;
+    let id = layerfs_home::names::is_workspace_id(name);
+    let name = match id {
+        true => WorkspaceName::listed(name.to_owned()),
+        false => WorkspaceName::parse(name)?,
+    };
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
-    let found = (layerfs_sandbox::record::discovery::workspaces(&directory)?.into_iter())
-        .find(|(_, record)| record.name() == Some(name.as_str()));
+    let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
+    let found = records.into_iter().find(|(_, record)| match id {
+        true => record.id() == Some(name.as_str()),
+        false => record.name() == Some(name.as_str()),
+    });
     let Some((_, record)) = found else {
         let sandbox = host.sandbox.as_deref().unwrap_or("");
         return Err(layerfs_home::reply::outcome::refused(
@@ -334,6 +367,9 @@ pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRef
         ));
     };
     let path = required(record.path(), "path")?.to_owned();
+    if let Some(id) = record.id() {
+        layerfs_home::log::calls::note_workspace_id(id);
+    }
     Ok(Some(path))
 }
 
@@ -444,10 +480,14 @@ fn changes_of(
     fields
 }
 
-/// `workspace.commit(ws, { message?, force?, expected? })` of the
+/// `workspace.commit(ws, { message?, force?, expected?, caller? })` of the
 /// Workspace at `path`, the Branch's head read in this process for
 /// `expected`.
-pub fn commit(host: &Host, path: Option<&str>, force: bool, expected: Option<&str>) -> Outcome {
+pub fn commit(
+    host: &Host,
+    path: Option<&str>,
+    commit: (bool, Option<&str>, Option<&str>),
+) -> Outcome {
     let open = host.open_args();
     let mut resolve = |text: &str| {
         let args = SdkValue::map([
@@ -459,7 +499,7 @@ pub fn commit(host: &Host, path: Option<&str>, force: bool, expected: Option<&st
     commit_with(
         host,
         path,
-        (force, expected),
+        commit,
         (
             &mut |id, name| {
                 let args = SdkValue::map([
@@ -557,7 +597,7 @@ fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefus
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
-    (force, expected): (bool, Option<&str>),
+    (force, expected, caller): (bool, Option<&str>, Option<&str>),
     (head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
 ) -> Outcome {
     let state = sandbox(host)?;
@@ -614,6 +654,7 @@ pub fn commit_with(
             token,
             force,
             message: host.message.text().map(str::to_owned),
+            caller: caller.map(str::to_owned),
             expected,
         })
         .map_err(|failure| match moved_from_expected(expected, &failure) {
@@ -644,42 +685,37 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// `path`: the daemon's answer. It is refused `Busy` while a command of the
 /// Workspace runs; `force` cancels them first (D-10). A stale command
 /// record is removed and logged. Its folder (`workspace/<id>/`) goes with
-/// it.
+/// it. With no daemon of its Store running in the Sandbox (none recorded,
+/// or the recorded one does not answer while the Sandbox's environment
+/// runs), the Workspace is closed instead: the records it left and the
+/// overlay the gone daemon left of it go, whatever it holds (one-root
+/// §3.4a), settled as this unmount settles them: `Busy` while a command
+/// runs or its mount point is still mounted, `force` cancelling and
+/// clearing first
+/// ([`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)).
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    // its daemon definitively gone: it is closed with that daemon's
+    // Workspaces, its stale mount detached first (one-root §3.4a)
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
+    if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
+        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+        if reclaim_if_gone(host, &directory, |record| record.path() == Some(path))? {
+            return values::unmounted(&Unmounted::Closed);
+        }
+    }
     let state = match sandbox(host) {
-        Ok(state) => {
-            if state
-                .daemon
-                .as_ref()
-                .is_some_and(|daemon| daemon.endpoint().is_err_and(|f| f.container_stopped()))
-            {
-                layerfs_sandbox::lifecycle::registry::forget_daemon(
-                    &state.directory,
-                    &state.store,
-                )?;
-                return layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace(
-                    host, path, force,
-                );
-            }
-            state
+        Ok(state) => state,
+        // No daemon of its Store runs here: it ended or crashed, and the
+        // Workspace with it. The records it left are forgotten with its
+        // overlay, so the Workspace leaves `workspace list`.
+        Err(refusal) if orphaned(host, &refusal) => {
+            return match layerfs_sandbox::record::discovery::forget_orphan(host, path, force)? {
+                true => values::unmounted(&Unmounted::Closed),
+                false => Err(refusal),
+            };
         }
-        Err(refusal) if refusal.detail.get_bool("containerGone") => {
-            return layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace(
-                host, path, force,
-            );
-        }
-        Err(refusal) => {
-            if layerfs_sandbox::record::discovery::workspace_at(&directory, path)?.is_none() {
-                if let Some(answer) =
-                    layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
-                {
-                    return Ok(answer);
-                }
-            }
-            return Err(refusal);
-        }
+        Err(refusal) => return Err(refusal),
     };
     // The daemon's ownership of this entry, from a refresh before the first
     // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
@@ -714,14 +750,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         Err(error) if error.code == "NotMounted" => {
             match layerfs_sandbox::record::discovery::workspace_token(&state, path)? {
                 Some(token) => token,
-                None => {
-                    if let Some(answer) =
-                        layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(host, Some(path))?
-                    {
-                        return Ok(answer);
-                    }
-                    return Err(error);
-                }
+                None => return Err(error),
             }
         }
         Err(error) => return Err(error),
@@ -866,6 +895,21 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     outcome
 }
 
+/// Whether `refusal`, the daemon lookup's for the call's Store, says no
+/// daemon of it runs in a Sandbox whose environment does: none is recorded
+/// (`NotMounted`), or the recorded one is gone (`containerGone`) while the
+/// environment itself still runs. A gone environment keeps its refusal:
+/// `sandbox remove` reclaims it.
+fn orphaned(host: &Host, refusal: &SdkRefusal) -> bool {
+    match refusal.code.as_str() {
+        "NotMounted" => true,
+        _ if refusal.detail.get_bool("containerGone") => {
+            layerfs_sandbox::lifecycle::registry::environment(host).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// A Dirty refusal of the Workspace at `path`, with what [`dirty_fields`]
 /// lists from one bounded overlay read and V22-7's fix.
 fn dirty(
@@ -892,8 +936,10 @@ fn dirty(
 /// [`layerfs_home::reply::values::SHOWN`] entries of the overlay read `read`, each `{ path, change,
 /// type }`, `type` left out for a file), `changes_count` only beside a cut
 /// list (RC-A F3), and `pending_merge`. With no read, the daemon's own
-/// paths stand, each as `{ path }`.
-pub fn dirty_fields(refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
+/// paths stand, each as `{ path }`. The message counts the same changes
+/// the fields list, "or more" when the list is cut: the daemon's own
+/// paths stop at 256, so their number is no count.
+pub fn dirty_fields(mut refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
     let (entries, partial) = match read.and_then(|found| found.get("entries")) {
         Some(SdkValue::List(entries)) => (
             entries.iter().map(status_entry).collect(),
@@ -910,6 +956,11 @@ pub fn dirty_fields(refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal 
         },
     };
     let pending = refusal.detail.get_bool("pendingMerge");
+    let more = if partial { " or more" } else { "" };
+    refusal.message = format!(
+        "{}{more} uncommitted change(s); unmount with discard to drop them",
+        entries.len()
+    );
     let (shown, count) = layerfs_home::reply::values::shown(entries, 0, partial);
     let mut refusal = with_next(refusal, "changes", shown);
     if count != SdkValue::Null {

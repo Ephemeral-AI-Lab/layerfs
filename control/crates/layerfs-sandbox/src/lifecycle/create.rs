@@ -171,10 +171,7 @@ fn started_on(
     }
     let machine = named.unwrap_or(layerfs_home::names::HOST_MACHINE);
     #[cfg(feature = "machine")]
-    {
-        crate::lifecycle::machine_stop::settle_unknown(&home, machine)?;
-        layerfs_machine::settle_dead(&home, machine)?;
-    }
+    layerfs_machine::settle_dead(&home, machine)?;
     let dir = paths::sandbox_dir(&home, name);
     let (record, op, prior) = prepare_claim(&home, &dir, machine, request, local)?;
     // a worker keeps its own record of the Sandbox: it is sent the machine

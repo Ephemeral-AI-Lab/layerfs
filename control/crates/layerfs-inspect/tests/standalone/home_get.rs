@@ -2,7 +2,7 @@
 //! calling build only when their commits are equal and both trees were
 //! clean; a different commit is a mismatch (the home doctor reports it; the
 //! answer carries no warning list since the call surface 2.0), and anything
-//! it cannot tell is null. One test, since it sets `LAYERFS_BUNDLE` for the
+//! it cannot tell is null. One test, since it sets `LAYERFS_BUILD` for the
 //! whole process.
 use layerfs_inspect::home::get::{get, stamp, Build, With, BUILD_MARKER};
 use layerfs_protocol::sdk::SdkValue;
@@ -21,8 +21,11 @@ fn folder(name: &str) -> PathBuf {
 #[test]
 fn bundle_commits_match_mismatch_or_cannot_tell() {
     let home = folder("home");
-    let bundle = folder("bundle");
-    std::env::set_var("LAYERFS_BUNDLE", &bundle);
+    // a build folder: its bundle is `bundle/linux-<arch>/`
+    let build = folder("build");
+    let bundle = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::env::set_var("LAYERFS_BUILD", &build);
     let clean = Build {
         commit: Some(OURS),
         dirty: false,
@@ -30,7 +33,7 @@ fn bundle_commits_match_mismatch_or_cannot_tell() {
 
     let got = get(&home, clean, With::default()).unwrap();
     let b = got.get("bundle").unwrap();
-    assert_eq!(b.get_text("source"), Some("env:LAYERFS_BUNDLE"));
+    assert_eq!(b.get_text("source"), Some("env:LAYERFS_BUILD"));
     assert_eq!(b.get("present"), Some(&SdkValue::Bool(false)));
     assert_eq!(b.get("matches"), Some(&SdkValue::Null));
     assert!(b.get_text("path").is_some() && b.get("dir").is_none());
@@ -93,9 +96,9 @@ fn bundle_commits_match_mismatch_or_cannot_tell() {
         Some(&SdkValue::Null)
     );
 
-    std::env::remove_var("LAYERFS_BUNDLE");
+    std::env::remove_var("LAYERFS_BUILD");
     let _ = std::fs::remove_dir_all(&home);
-    let _ = std::fs::remove_dir_all(&bundle);
+    let _ = std::fs::remove_dir_all(&build);
 }
 
 #[test]

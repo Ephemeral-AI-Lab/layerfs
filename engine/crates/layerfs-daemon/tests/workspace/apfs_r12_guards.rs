@@ -132,6 +132,7 @@ fn commit_ws_id(service: &Service, token: WorkspaceToken, msg: &str) -> CommitId
             token,
             force: false,
             message: Some(msg.into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()

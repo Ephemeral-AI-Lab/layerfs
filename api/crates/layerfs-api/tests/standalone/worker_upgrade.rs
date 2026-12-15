@@ -178,19 +178,19 @@ fn another_running_operation_refuses_busy() {
     assert_eq!(file_state(&home), before);
 }
 
-/// Dead uncertain operation left by another call is settled to `last_op`
-/// and does not refuse `Unresolved`.
+/// A dead uncertain operation left by another call is settled to
+/// `last_op`, and the upgrade then runs (a new Store answers `current`).
 #[test]
 fn another_call_s_dead_operation_settles_to_last_op_without_refusal() {
     let Some(home) = home_with_shop("dead-other") else {
         return;
     };
     let compact = intent::begin(&home, "shop", intent::COMPACT, "build", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &compact, "lost");
+    intent::leave(&home, "shop", &compact, "lost").unwrap();
+    // the dead compaction is settled and the upgrade runs: the Store is new
     let (outcome, _) = upgrade(&home);
-    if let Err(refusal) = &outcome {
-        assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
-    }
+    let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(op_of(&home).is_none());
     let rec = StoreRecord::of(&home, "shop").unwrap();
     let last = rec
@@ -210,7 +210,7 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
         return;
     };
     let earlier = intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &earlier, "the worker's reply was lost");
+    intent::leave(&home, "shop", &earlier, "the worker's reply was lost").unwrap();
     let record = StoreRecord::of(&home, "shop").unwrap();
     assert_eq!(record.op().unwrap().standing(), Standing::Unresolved);
     assert!(layerfs_store::admin::status::state::held(&record).is_none());
@@ -225,18 +225,13 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     assert_eq!(last.get_text("name"), Some("store.upgrade"));
     assert_eq!(last.get_text("phase"), Some("convert"));
     assert_eq!(last.get_text("outcome"), Some("stopped"));
-    // Re-running upgrade also succeeds cleanly without Unresolved.
+    // A re-run after another dead upgrade settles it and answers `current`.
     let earlier2 =
         intent::begin(&home, "shop", intent::UPGRADE, "convert", SdkValue::Null).unwrap();
-    intent::leave(&home, "shop", &earlier2, "lost again");
+    intent::leave(&home, "shop", &earlier2, "lost again").unwrap();
     let (outcome, _) = upgrade(&home);
-    match &outcome {
-        Ok(answer) => assert!(op_of(&home).is_none(), "{answer:?}"),
-        Err(refusal) => {
-            assert_ne!(refusal.code, "Unresolved", "{refusal:?}");
-            assert_ne!(refusal.code, "Unknown", "{refusal:?}");
-        }
-    }
+    let answer = outcome.unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert!(op_of(&home).is_none(), "settled op stays cleared");
 }
 
@@ -350,7 +345,7 @@ fn a_stopped_machine_is_unavailable_and_its_format_unknown() {
     let format = get_format(&fixture.home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
     assert_eq!(format.get("version"), Some(&SdkValue::Null));
-    assert_eq!(format.get_int("latest"), Some(3));
+    assert_eq!(format.get_int("latest"), Some(5));
     assert_eq!(format.get("fix"), Some(&SdkValue::Null));
     let items = list_formats(&fixture.home);
     assert_eq!(items.len(), 1);
@@ -371,7 +366,7 @@ fn the_worker_answers_a_format_section() {
     let args = SdkValue::map([("store", t("shop"))]);
     let section = route::call(&fixture.endpoint, FORMAT_OP, args, &mut |_| {}).unwrap();
     assert!(section.get_text("status").is_some(), "{section:?}");
-    assert_eq!(section.get_int("latest"), Some(3));
+    assert_eq!(section.get_int("latest"), Some(5));
     let args = SdkValue::map([("store", t("other"))]);
     let section = route::call(&fixture.endpoint, FORMAT_OP, args, &mut |_| {}).unwrap();
     assert_eq!(section.get_text("status"), Some("unknown"));
@@ -556,7 +551,7 @@ fn a_postgresql_store_s_upgrade_is_refused_before_anything_is_dialled() {
     // the format of a server that does not answer is not known
     let format = get_format(&home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
-    assert_eq!(format.get_int("latest"), Some(4));
+    assert_eq!(format.get_int("latest"), Some(6));
 }
 
 /// A compaction record beside the Store's path under the home does not

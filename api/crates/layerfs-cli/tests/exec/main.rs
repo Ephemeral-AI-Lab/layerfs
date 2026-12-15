@@ -7,6 +7,7 @@ mod live;
 mod root;
 mod stream;
 mod stream_exit;
+mod stream_live;
 #[allow(dead_code)]
 #[path = "../support/stream_worker.rs"]
 mod stream_worker;

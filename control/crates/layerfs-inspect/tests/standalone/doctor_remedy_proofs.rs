@@ -6,6 +6,9 @@
 //! privileged Linux container's ext4 `/tmp`) and an isolated PostgreSQL
 //! database for the shared Store proof. Missing prerequisites fail the proof.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[path = "../support/postgres_url.rs"]
+mod postgres_url;
 #[path = "../support/store_holders.rs"]
 mod store_holders;
 use layerfs_inspect::doctor::probe::store::mount_holders::REMEDY;
@@ -16,7 +19,7 @@ use store_holders::{
 };
 
 /// `store.mount_holders.settle_release` (Ephemeral-AI-Lab/layerfs#748): a
-/// Sandbox removed after a forced `machine stop` left its mount admission;
+/// Sandbox a `machine stop` closed by its records left its mount admission;
 /// `store repair-mount-holders <store>/<project> <branch> settle --op <op>`
 /// then `release` end it, and the Store's holders are `ok`.
 #[test]
@@ -76,6 +79,9 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
 
     let url = std::env::var("LAYERFS_TEST_POSTGRES_URL")
         .expect("the privileged remedy lane requires an isolated PostgreSQL database");
+    // `store connect` takes a URL, its login given apart: libpq keywords
+    // are read as the same URL
+    let url = postgres_url::as_url(&url);
     let (scheme, rest) = url.split_once("://").expect("a PostgreSQL URL");
     let (login, address) = rest.rsplit_once('@').expect("a PostgreSQL URL with a role");
     let (role, password) = login.split_once(':').unwrap_or((login, "unused"));
@@ -307,14 +313,9 @@ fn daemon_answer_reclaim_workspaces() {
     assert_eq!(step.args.get("discard"), Some(&SdkValue::Bool(true)));
     assert_eq!(step.args.get("force"), Some(&SdkValue::Bool(true)));
 
-    // Execute the step's dead-workspace forced unmount.
+    // Execute the dead-daemon reclamation that `workspace.unmount` dispatches to.
     let host = host.select("s", "app").unwrap();
-    layerfs_sandbox::lifecycle::dead_daemon::unmount_dead_workspace(
-        &host,
-        ws_point.to_str().unwrap(),
-        step.args.get_bool("force"),
-    )
-    .unwrap();
+    layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "s").unwrap();
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
 
     assert_eq!(probe(&home.root, Kind::Sandbox, "sb"), Verdict::ok());

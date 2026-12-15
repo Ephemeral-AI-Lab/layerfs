@@ -217,8 +217,12 @@ fn the_exec_id_is_the_first_event_and_travels_to_the_worker() {
     let (short, events) = exec(&home, &[("workspace", t("d1:one")), ("command", t("true"))]);
     let other = first_id(&events).unwrap();
     assert_ne!(other, id);
-    // the short answer of a command that wrote nothing is its code alone
-    assert_eq!(layerfs_home::json::print(&short), r#"{"exit_code":0}"#);
+    // the short answer of a command that wrote nothing still carries its
+    // (empty) stdout and stderr beside its code
+    assert_eq!(
+        layerfs_home::json::print(&short),
+        r#"{"exit_code":0,"stdout":"","stderr":""}"#
+    );
     let frames = seen.lock().unwrap().clone();
     let sent: Vec<_> = frames
         .iter()

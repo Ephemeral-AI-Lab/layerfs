@@ -1,7 +1,7 @@
 # Node and Python
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Part of the [2.0.0 manual](README.md). Sources:
 [`api/node/src/index.js`](../../../api/node/src/index.js),
@@ -134,7 +134,7 @@ lfs = layerfs.client(root="/data/lfs", scope={"project": "shop/web", "folder": "
   for the wheel to install. A macOS arm64 wheel and a Linux x64 glibc wheel
   were built and installed on this branch; the Linux arm64 wheel (O20) is
   `NOT_RUN`. The installed artifacts were qualified in
-  [artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
+  [the 2.0.0 artifact qualification](../../release-notes/2.0.0/artifact-qualification.md).
 
 ```python
 import asyncio
@@ -177,15 +177,20 @@ the caller's process. A required stopped machine is `Unavailable`.
 
 The function receives `{ phase, done, total }`: `prepare`, `export` (`done`
 the bytes written so far, at most every 200 ms) and `finalize`, which comes
-only once the folder is in place; `total` is `null`/`None`. Only a
-successful return means success. Run in Node on macOS (a three-file
-project):
+only once the folder is in place. `total` is the pinned Commit's recorded
+logical bytes, sent from `prepare` on (null until `finalize` from a worker
+that sends none, an older build); it is an estimate until `finalize`
+(a hidden path is not written, so the export can end below it; a hard
+link's bytes are written once per path, so `total` rises with `done`), and
+`finalize` sends `done == total`, the bytes written. Only a successful
+return means success. The same events from `layerfs project export
+--progress` (Linux, 2026-12-08), a three-file, 17-byte project:
 
 ```text
-{"phase":"prepare","done":null,"total":null}
-{"phase":"export","done":0,"total":null}
-{"phase":"export","done":17,"total":null}
-{"phase":"finalize","done":17,"total":null}
+{"phase":"prepare","done":null,"total":17}
+{"phase":"export","done":0,"total":17}
+{"phase":"export","done":17,"total":17}
+{"phase":"finalize","done":17,"total":17}
 {"file_count":3,"size":17}
 ```
 

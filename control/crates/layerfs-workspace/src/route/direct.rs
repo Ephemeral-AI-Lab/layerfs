@@ -57,25 +57,30 @@ pub fn call(
             branch,
             name,
             writeback,
+            allow_other,
             workspaces,
             target: at,
+            force,
+            caller,
         } => serve::mount(
             &host,
             branch.as_deref(),
             name.as_deref(),
-            (writeback, workspaces, at.as_deref()),
+            ((writeback, allow_other), force, workspaces, at.as_deref()),
+            caller.as_deref(),
         ),
         Call::Commit {
             ref path,
             force,
             ref expected,
+            ref caller,
         } => {
             let path = serve::by_name(&host, path.as_deref())?;
             let force = force.unwrap_or(false);
             serve::commit_with(
                 &host,
                 path.as_deref(),
-                (force, expected.as_deref()),
+                (force, expected.as_deref(), caller.as_deref()),
                 (
                     &mut |id, name| {
                         let op = StoreOp::ListBranches {
@@ -103,19 +108,7 @@ pub fn call(
             discard,
             force,
         } => {
-            let path = match serve::by_name(&host, path.as_deref()) {
-                Ok(path) => path,
-                Err(error) if error.code == "NotMounted" => {
-                    if let Some(answer) = layerfs_sandbox::lifecycle::dead_daemon::cleaned_terminal(
-                        &host,
-                        path.as_deref(),
-                    )? {
-                        return Ok(answer);
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            };
+            let path = serve::by_name(&host, path.as_deref())?;
             let (discard, force) = (discard.unwrap_or(false), force.unwrap_or(false));
             serve::unmount(&host, path.as_deref(), discard, force)
         }

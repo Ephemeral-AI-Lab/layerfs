@@ -1,7 +1,7 @@
 # Limitations
 
-> **Status:** Release candidate for LayerFS 2.0.0 (GitHub pre-release
-> [`v2.0.0-rc.2`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0-rc.2), source-only).
+> **Status:** Released for LayerFS 2.0.0 (GitHub release
+> [`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0), source-only).
 
 Firecracker, Microsandbox and SSH machines were removed in 2.0 (owner,
 2026-11-08); their code is gone. A record of one that a home still holds
@@ -24,21 +24,23 @@ for this manual.
 
 ## Release state
 
-- 2.0.0 is out only as the GitHub pre-release `v2.0.0-rc.2`, source-only;
-  its release requirements were not run
-  ([release record](../../release-notes/2.0.0/README.md)). No package is
+- 2.0.0 is out as the GitHub release `v2.0.0`, source-only; its open
+  release requirements were waived by the owner, not run
+  ([release record](../../release-notes/2.0.0/README.md)). It follows the
+  pre-release `v2.0.0-rc.2` (2026-12-01). No package is
   published from it to npm, PyPI or crates.io; `@layerfs/node@2.0.0-rc.1` on
   npm was built from older source (2026-11-08).
 - The work order's terminal pass (step 19, 2026-11-02, debug builds, one Mac)
   passed the twelve cells on all seven machine kinds of that time and on two
   Linux rows; R2, Windows and Durable were `NOT_RUN`. It predates most of 2.0
-  and does not cover `v2.0.0-rc.2`; Firecracker, Microsandbox and SSH were
+  and does not cover `v2.0.0`; Firecracker, Microsandbox and SSH were
   removed afterwards (2026-11-08). See
   [TERMINAL-PASS.md](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/533/TERMINAL-PASS.md).
 - The workspace's Cargo version is `2.0.0` (since `085376a7a8`), as is
   the Python wheel; the Node package is `2.0.0-rc.1` for its first npm
-  prerelease. The bundle and daemon cache paths use
-  `<cache>/layerfs/bundle/2.0.0/`.
+  prerelease. There is no bundle or daemon cache
+  place: a build holds its sealed bundle in `bundle/linux-<arch>/` beside
+  its `bin/`.
 - Every sqlite Store opens with WAL and `synchronous=NORMAL` (owner,
   2026-11-17), ahead of its safety and performance gate, which has not run:
   no power-loss guarantee is claimed. Files written outside SQLite (install,
@@ -135,7 +137,7 @@ step commits.
   `workspace exec-cancel` (now `workspace cancel`; on Lima also stale and unreachable forwarded
   records); PostgreSQL Sandboxes on them were not run in that pass
   ([receipt](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/project-113/receipts/fb02aa0666/machines-live/RESULTS.md)). On macOS the `docker` machine's
-  worker did run (a private test bundle, `LAYERFS_BUNDLE`): `store push` (now `store move`) to
+  worker did run (a private test bundle, named by a since-retired test hook): `store push` (now `store move`) to
   `docker`, its Sandboxes and the twelve cells passed; see the terminal pass.
   That run used the retired docker backend: the `docker` machine running
   `namespaces` Sandboxes in its worker container (D-8) has not been run
@@ -145,7 +147,11 @@ step commits.
   (D11, R1) were tested with stand-in tools and workers, and live on the
   `lima` and `apple-container` machines above; no Docker
   worker was started or stopped by them. There is no idle
-  stop and no start on demand (D11).
+  stop and no start on demand (D11). The start that replaces a worker of
+  another build and closes the machine's Sandboxes, and the stop that
+  closes them (one root, one build, 2026-12-09), are tested with stand-in
+  workers and records only; neither has run live on a Lima, Docker or
+  Apple container machine.
 - **The docker default image** (#535 P5). Loading the bundle's
   `sandbox-image.tar` with `docker load` and running the worker container
   on the id it reports was tested with a stand-in `docker`
@@ -165,14 +171,17 @@ step commits.
   as on macOS: #535 G8) and the Linux arm64 wheel (O20) are `NOT_RUN`. A
   Linux x64 wheel, addon and command were built and installed outside the
   checkout (sqlite Stores; PostgreSQL Stores only in the opt-in feature build), in
-  [artifact-qualification-2.0.0.md](../../general/artifact-qualification-2.0.0.md).
-- **Windows** (O5). Windows has no host machine; its sqlite
+  [the 2.0.0 artifact qualification](../../release-notes/2.0.0/artifact-qualification.md).
+- **Windows** (O5). Native Windows has no host machine; its sqlite
   Stores and Init are meant to live in a WSL worker. Not run. The library
   does not build for Windows yet: `home/`, `store/`, `worker/`, `start.rs`
   and the Sandbox family use `std::os::unix` without a cfg gate (review
   P1-28, paused for the owner; a Windows `cargo check` on this Mac stopped
   earlier, at the `zstd-sys` and `blake3` build scripts, which need an MSVC
-  C toolchain).
+  C toolchain). Running LayerFS **inside WSL2** (as `linux-host`, with
+  non-root `--host` FUSE mounts and root `namespaces` kernel checks) is
+  documented and verified in
+  [Run LayerFS on Windows with WSL2](../../install/windows-wsl2.md).
 - **R2.** Backups were run against MinIO only; R2 is `NOT_RUN` (no
   credentials).
 - **PostgreSQL.** `store connect`, Init and Sandboxes on the host machine and
@@ -217,6 +226,19 @@ On macOS arm64, with the debug builds of `cs20-pkg-z` (from
 
 ## Seen in the code, not tested
 
+- Daemon liveness (one-root §3.4a, [the rule](machines-and-stores.md)):
+  a daemon is gone only on a definitive answer, and no answer in time or a
+  connection closed before a Hello is busy, refused `Busy`, so a slow or
+  saturated daemon (an earlier build's at capacity included) keeps its
+  Workspaces. A daemon that hangs for good stays busy until `workspace
+  mount --force` ends it; on the host and on macOS one whose recorded
+  process is gone is gone. Another LayerFS daemon on the recorded port
+  that closes the connection after a failed handshake reads as busy, not
+  gone (Linux namespaces Sandboxes; elsewhere its recorded process decides).
+  A daemon this process already holds is asked on an idle pooled
+  connection, else on a new one, at each call that checks it. Tested with
+  stand-in daemons (`tests/lifecycle/host_daemon.rs`), not with a real
+  daemon of an earlier build.
 - `file.apply` changes use `op`, `path`, `from`, `to`, `content`,
   `old_string`, `new_string`, `replace_all`, `mode` and `recursive`; any
   other field is refused `InvalidInput` (run: `from_path` is refused), so a

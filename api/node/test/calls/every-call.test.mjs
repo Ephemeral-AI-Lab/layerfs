@@ -8,6 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import layerfs, { client, table, families, LayerFSError } from "../../src/index.js";
 
+process.env.LAYERFS_CALLER ??= "layerfs-node-test";
+
 const hostMachine = process.platform === "darwin" ? "macos-host" : "linux-host";
 const temp = (tag) => {
   const dir = mkdtempSync(join(tmpdir(), `layerfs-node-${tag}-`));
@@ -84,6 +86,19 @@ test("every call reaches the library, which checks its arguments first", async (
   rmSync(home, { recursive: true, force: true });
 });
 
+test("caller is a global option and the old author option is refused", async () => {
+  const home = temp("caller");
+  const lfs = client({ root: home });
+  try {
+    assert.deepEqual((await lfs.store.list({ caller: "node-caller" })).items, []);
+    await assert.rejects(lfs.store.list({ author: "node-caller" }), /unknown option "author"/);
+    await assert.rejects(lfs.store.list({ caller: "" }), /`caller` must be 1 to 255 bytes with no control character/);
+    await assert.rejects(lfs.store.list({ caller: 1 }), /`caller` must be text/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("a Store, an Init with progress, files, Branches and a folder scope", async () => {
   const home = temp("home");
   const folder = temp("folder");
@@ -129,12 +144,12 @@ test("the call log names the client node and takes log_tag with any call (#659)"
   assert.equal(lfs.logs, undefined);
   const short = await lfs.home.log({ tag: "dsh:s1:" });
   assert.deepEqual(Object.keys(short), ["items"]);
-  assert.deepEqual(short.items.map((row) => Object.keys(row)), [["call", "outcome", "logged_at", "error"], ["call", "outcome", "logged_at"]]);
+  assert.deepEqual(short.items.map((row) => Object.keys(row)), [["call", "outcome", "logged_at", "caller", "error"], ["call", "outcome", "logged_at", "caller"]]);
   const page = await lfs.home.log({ tag: "dsh:s1:", detail: true });
   assert.equal(page.next_cursor, null);
-  assert.deepEqual(page.items.map((l) => [l.call, l.client, l.argv, l.outcome, l.error, l.tag]), [
-    ["store.get", "node", ["store", "get", "nope"], "refused", "NotFound", "dsh:s1:r2"],
-    ["store.list", "node", ["store", "list"], "ok", null, "dsh:s1:r1"],
+  assert.deepEqual(page.items.map((l) => [l.call, l.client, l.argv, l.outcome, l.error, l.tag, l.caller]), [
+    ["store.get", "node", ["store", "get", "nope"], "refused", "NotFound", "dsh:s1:r2", "layerfs-node-test"],
+    ["store.list", "node", ["store", "list"], "ok", null, "dsh:s1:r1", "layerfs-node-test"],
   ]);
   // pages: a cursor carries its filters, and answers no other call's
   const first = await lfs.home.log({ limit: 1 });

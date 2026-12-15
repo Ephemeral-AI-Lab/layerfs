@@ -38,8 +38,9 @@ pub(crate) fn check(
     let migrated = schema_rows(&trusted, &work)?;
     let migrated_definition = definition(&migrated)?;
     // A Store `store upgrade` brought from schema 2 (#804) has `attempt`
-    // appended after every other `commit` column, after the position columns
-    // too when the Store had been position-migrated: admitted the same way.
+    // appended after every other `commit` column but `caller`, after the
+    // position columns too when the Store had been position-migrated:
+    // admitted the same way.
     let upgraded = with_attempt_appended(&shipped_scripts(selection)?, &work)?;
     let upgraded_definition = definition(&upgraded)?;
     reappend_attempt(&trusted)?;
@@ -140,7 +141,8 @@ fn with_attempt_appended(
 }
 
 /// Drops `commit.attempt` (and its index) and adds both back, so the column
-/// ends the column list as `ALTER TABLE ... ADD COLUMN` writes it.
+/// ends the column list as `ALTER TABLE ... ADD COLUMN` writes it, before
+/// `caller`, which `store upgrade` appended after it (as `author`).
 fn reappend_attempt(scratch: &rusqlite::Connection) -> Result<(), BackendError> {
     let index =
         "CREATE UNIQUE INDEX commit_attempt ON \"commit\"(attempt) WHERE attempt IS NOT NULL";
@@ -150,8 +152,25 @@ fn reappend_attempt(scratch: &rusqlite::Connection) -> Result<(), BackendError> 
              ALTER TABLE \"commit\" ADD COLUMN attempt BLOB CHECK(attempt IS NULL OR length(attempt)=16); \
              {index}"
         ))
+        .map_err(rows::error)?;
+    reappend_caller(scratch)
+}
+
+/// Drops `commit.caller` and adds it back, so it ends the column list as
+/// `store upgrade`'s appends and rename leave it: the live schema's text.
+fn reappend_caller(scratch: &rusqlite::Connection) -> Result<(), BackendError> {
+    scratch
+        .execute_batch(&format!(
+            "ALTER TABLE \"commit\" DROP COLUMN caller; {ADD_CALLER}",
+        ))
         .map_err(rows::error)
 }
+
+/// The live schema's caller column, as `ALTER TABLE` writes it. Not the
+/// frozen `ADD_AUTHOR`: step 3 -> 4's append keeps `author` byte for byte,
+/// and this build's doctor re-appends the renamed column.
+const ADD_CALLER: &str = "ALTER TABLE \"commit\" ADD COLUMN caller TEXT \
+CHECK(caller IS NULL OR length(CAST(caller AS BLOB)) BETWEEN 1 AND 255)";
 
 /// The schema rows the shipped scripts create, ordered as recorded.
 fn schema_rows(

@@ -40,6 +40,7 @@ fn status(node: &SdkValue) -> &str {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_store_another_writer_holds_is_busy_not_a_schema_error() {
     let home = tempdir("home");
     layerfs_api::call(

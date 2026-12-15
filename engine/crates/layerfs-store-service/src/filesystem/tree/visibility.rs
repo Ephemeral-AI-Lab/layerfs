@@ -14,7 +14,6 @@ use layerfs_content::compare::{memo::Memo, EntryFacts};
 use layerfs_content::filesystem::{
     name::path::PathName, tree::directory::read as directory, tree::pages::DirectoryRoot,
 };
-use layerfs_content::merge::Rule;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::AuthenticatedObjects;
 use layerfs_history::error::{RemovedPath, RemovedState};
@@ -239,7 +238,7 @@ impl Visibility {
         Ok(count)
     }
 
-    /// The number of hidden entries at or below `path` that the glob `pattern`
+    /// The number of hidden entries at or below `path` that one of `globs`
     /// matches: the `removed_count` of a glob, independent of the page. It
     /// counts every hidden entry the glob would otherwise return, at any depth
     /// under the query root, not only the root's direct children: the pattern
@@ -250,13 +249,12 @@ impl Visibility {
         pages: &dyn AuthenticatedObjects,
         snap: &root::Snap,
         path: &str,
-        pattern: &str,
+        globs: &crate::filesystem::text::search::Globs,
         excluded: impl Fn(&str) -> bool,
     ) -> Result<i64, SdkRefusal> {
         if self.markers.is_empty() {
             return Ok(0);
         }
-        let rule = Rule::glob(pattern);
         let root = path.trim_start_matches('/');
         let mut found: BTreeSet<String> = BTreeSet::new();
         let mut walked: Vec<String> = Vec::new();
@@ -286,7 +284,7 @@ impl Visibility {
             if self.hidden(&full).is_none() {
                 continue;
             }
-            if rule.matches_path(&full) {
+            if globs.matches_path(&full) {
                 found.insert(full.clone());
             }
             if entry.value.kind == InodeKind::Directory {
@@ -304,7 +302,7 @@ impl Visibility {
                     false,
                     &excluded,
                     |child, _| {
-                        if rule.matches_path(child) {
+                        if globs.matches_path(child) {
                             found.insert(child.to_owned());
                         }
                         Ok(true)

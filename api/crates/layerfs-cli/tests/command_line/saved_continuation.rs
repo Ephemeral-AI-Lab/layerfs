@@ -190,7 +190,8 @@ fn postgresql_saved_queries_resume_in_new_processes() {
     };
     let home = tempdir("pg-continuation-home");
     let source = tempdir("pg-continuation-source");
-    let pg = crate::postgres_url::TestPostgres::parse(&url);
+    let database = crate::postgres_url::TestDatabase::create(&url, "saved_continuation");
+    let pg = &database.pg;
     let password_stdin = format!("{}\n", pg.password);
     let out = common::run_with_stdin(
         &mut layerfs(

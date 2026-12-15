@@ -105,3 +105,43 @@ fn a_refused_create_removes_only_the_directory_this_call_made() {
     assert_eq!(std::fs::read(&marker).unwrap(), b"another caller's file");
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// A Store folder with no record that holds project records refuses
+/// `store.create` with `Exists` and names what the folder holds, never a
+/// cause it did not find (layerfs-project#373 N1): here a Store partly
+/// removed, its record gone first, and no restore folder anywhere in the
+/// home. Nothing is made or deleted.
+#[test]
+fn a_folder_left_without_its_record_is_named_for_what_it_holds() {
+    let Some(home) = scratch(&std::env::temp_dir(), "left") else {
+        return;
+    };
+    layerfs_home::disk::layout::create(&home).unwrap();
+    let name = StoreName::parse("left").unwrap();
+    let project = paths::project_record(&home, &name, "p");
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    std::fs::write(&project, br#"{"name":"p"}"#).unwrap();
+    let folder = paths::store_dir(&home, &name).display().to_string();
+    let refusal = layerfs_store::backend::sqlite::create::create(&home, &name, None).unwrap_err();
+    assert_eq!(refusal.code, "Exists", "{}", refusal.message);
+    assert!(refusal.message.contains(&folder), "{}", refusal.message);
+    assert!(
+        refusal.message.contains("1 project record (p)"),
+        "{}",
+        refusal.message
+    );
+    assert!(!refusal.message.contains("restore"), "{}", refusal.message);
+    // a Store file left beside them is named too
+    std::fs::write(paths::store_file(&home, &name), b"").unwrap();
+    let refusal = layerfs_store::backend::sqlite::create::create(&home, &name, None).unwrap_err();
+    assert_eq!(refusal.code, "Exists", "{}", refusal.message);
+    assert!(
+        refusal.message.contains("a Store file, store.sqlite"),
+        "{}",
+        refusal.message
+    );
+    assert!(!refusal.message.contains("restore"), "{}", refusal.message);
+    assert!(project.exists(), "the project record was deleted");
+    assert!(!paths::store_record(&home, &name).exists());
+    std::fs::remove_dir_all(home).unwrap();
+}

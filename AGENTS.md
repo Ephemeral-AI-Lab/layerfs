@@ -45,8 +45,8 @@ assignment. Earlier wording of these guides is in the
   not establish a built replacement.
 - **Two workstreams, one set of layers.** Cluster one is the core algorithms
   (Content, Storage, History, Telemetry) with engine Persistence and Project
-  Init: start with the [cluster-one handbook](docs/general/cluster_one_handbook.md)
-  and the [CAS/CDC/delta handbook](docs/general/cas_cdc_deltaencoding_handbook.md).
+  Init: start with the [cluster-one handbook](docs/develop/cluster_one_handbook.md)
+  and the [CAS/CDC/delta handbook](docs/develop/cas_cdc_deltaencoding_handbook.md).
   Cluster two is engine Workspace, FUSE, daemon and Sandbox with API execution
   and Commit integration: start with the
   [architecture guide](docs/architecture/README.md) and its
@@ -265,13 +265,13 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 | --- | --- |
 | Any implementation | the two cluster-one handbooks and the [architecture guide](docs/architecture/README.md): the layer page and every topic the change touches |
 | Cluster two | also [Workspace](docs/architecture/engine/workspace/README.md), [Overlay](docs/architecture/engine/overlay/README.md), [Commit](docs/architecture/engine/commit/README.md), [Kernel routes](docs/architecture/engine/kernel-routes/README.md), [Daemon](docs/architecture/engine/daemon/README.md), [Bridge](docs/architecture/engine/bridge/README.md) |
-| Documentation or a release | [documentation policy](docs/general/documentation-policy.md), [release policy](docs/general/release-policy.md) |
+| Documentation or a release | [documentation policy](docs/policy/documentation-policy.md), [release policy](docs/policy/release-policy.md) |
 | A pull request or issue | [code review and triage policy](docs/policy/code-review.md) |
 | Code that reads or writes the Store (Commit, Init, file and history calls) | the architecture page it touches, and every lesson in [docs/lesson/store-access/](docs/lesson/store-access/) |
 | Running tests outside CI (PostgreSQL-backed binaries or a full pass) | every lesson in [docs/lesson/testing/](docs/lesson/testing/) |
 | Reviewing, triaging or measuring a performance issue | the [lesson index](docs/lesson/README.md)'s symptom table, then every lesson in [docs/lesson/store-access/](docs/lesson/store-access/) and [docs/lesson/measurement/](docs/lesson/measurement/) |
-| A measurement | [measurement workflow](docs/general/agent-measurement-policy.md), [benchmark rules](docs/general/benchmark_rules.md), [report template](docs/general/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
-| Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [recursive development skill](docs/recursive_development/SKILL.md), then [rust.md](docs/recursive_development/references/postgresql/rust.md) and [workflow.md](docs/recursive_development/references/postgresql/workflow.md); [multi-repo.md](docs/recursive_development/references/postgresql/multi-repo.md) when dsh-layerfs changes too |
+| A measurement | [measurement workflow](docs/policy/agent-measurement-policy.md), [benchmark rules](docs/policy/benchmark_rules.md), [report template](docs/policy/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
+| Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [develop-in-layerfs skill](skills/develop-in-layerfs/SKILL.md), then its [Rust example](skills/develop-in-layerfs/examples/rust-layerfs.md) and [work](skills/develop-in-layerfs/references/work.md); [multi-agent](skills/develop-in-layerfs/examples/multi-agent.md) when several agents change it |
 
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
@@ -287,9 +287,33 @@ not records.
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.
 
+## GitHub issue assignment
+
+1. Before moving a parent issue, read its GitHub sub-issue tree, including
+   nested sub-issues. Record the sprint, release label and immediate parent
+   of each issue in the move. A blocker or related issue is in scope only if
+   it is in the sub-issue tree or the user explicitly includes it.
+2. Apply the requested move to the parent and every sub-issue unless the user
+   explicitly gives a sub-issue a different assignment. Set the **Track**
+   field in the LayerFS GitHub Project for a sprint move. For a release move,
+   apply the target version label and remove the superseded release label.
+   Change only the assignment fields the user requested and preserve the
+   existing parent links.
+3. Read back the sprint, release label and parent link of every issue in the
+   move. Confirm the requested assignments, the prior value of any assignment
+   field outside the move, and each sub-issue's link to its immediate parent.
+   Report the parent, how many sub-issues moved, and any exceptions or
+   incomplete updates by issue number.
+
+## GitHub issue completion
+
+After closing an issue as completed or merging a pull request that closes one,
+apply the [LayerFS project workstream closure rule](https://github.com/Ephemeral-AI-Lab/layerfs-project#closing-a-workstream)
+before handing off. Verify the parent's GitHub state after closing it.
+
 ## Measurements
 
-The [measurement workflow](docs/general/agent-measurement-policy.md) owns these
+The [measurement workflow](docs/policy/agent-measurement-policy.md) owns these
 rules under the same numbers; moving them out of this file does not weaken
 them. In short:
 
@@ -329,11 +353,14 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   thread finishing without panicking). The §3 budgets stay stricter.
 - **Scope each loop's tests to the change.** After a fix, run what the diff
   can reach; run the full covering checks once, at final identity. How to
-  select and group them: [test speed-ups](docs/general/test-speed.md).
+  select and group them: [test speed-ups](docs/develop/test-speed.md).
 - **There is no CI** (owner: off since 2026-10-23, on every branch since
   2026-12-02; the GitHub Actions workflows were removed on 2026-12-05).
-  Nothing runs on a push, a pull request or a schedule, and nothing gates a
-  merge. Verify the changed scope with the
+  Nothing builds or tests on a push, a pull request or a schedule, and
+  nothing gates a merge. The one workflow, `triage` (owner, 2026-12-12),
+  reads issue and pull request bodies and labels and labels and comments
+  ([intake](docs/policy/code-review.md#issue-intake-and-planning)); it never
+  runs contributed code. Verify the changed scope with the
   [product checks](engine/AGENTS.md#checks-and-completion) and report checks
   and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
   test-selection helper and
@@ -387,8 +414,8 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   commits in `origin/main..HEAD` (or the range or message file given after
   it); run it before every push and treat any finding as a blocker.
 - **Local tools are optional.** The
-  [parallel worktree launcher](docs/general/parallel-worktrees.md) and
-  [cleanup script](docs/general/cleanup.md) are local tools; disk thresholds,
+  [parallel worktree launcher](docs/develop/parallel-worktrees.md) and
+  [cleanup script](docs/develop/cleanup.md) are local tools; disk thresholds,
   check cadence and cleanup authorization belong in the user's own agent
   instructions, not here.
 

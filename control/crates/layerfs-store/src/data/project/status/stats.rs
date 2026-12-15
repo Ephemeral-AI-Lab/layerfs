@@ -5,7 +5,7 @@ use layerfs_home::reply::{events::Events, outcome::Outcome};
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
 
-/// `project.stats(project, { branch, at })`.
+/// `project.stats(project, { branch, at, path })`.
 #[derive(Clone, Debug)]
 pub struct ProjectStats {
     /// `<store>/<project>`.
@@ -15,6 +15,9 @@ pub struct ProjectStats {
     /// The Commit of the Branch's history counted instead of its head: a
     /// full id, or a prefix of 8 or more characters.
     pub at: Option<String>,
+    /// Only this folder (what is below it), file or symlink: an absolute
+    /// path in the project; the whole tree when absent.
+    pub path: Option<String>,
 }
 
 /// Counts one immutable saved tree, the root directory left out:

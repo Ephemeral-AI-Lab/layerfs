@@ -7,6 +7,7 @@ mod old_format_columns;
 mod old_format_open;
 mod postgresql;
 mod postgresql_wire;
+mod previous_schema;
 mod sqlite;
 mod sqlite_crash;
 #[path = "../support/mod.rs"]

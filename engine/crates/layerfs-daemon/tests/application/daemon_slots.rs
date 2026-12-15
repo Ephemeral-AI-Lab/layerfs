@@ -152,7 +152,7 @@ fn start(label: &str, handshake_ms: u32, idle_ttl_ms: u32, request_deadline_ms: 
     child
 }
 
-fn connect(address: SocketAddr) -> Connection {
+fn handshake(address: SocketAddr) -> Result<Connection, ChannelError> {
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -165,7 +165,27 @@ fn connect(address: SocketAddr) -> Connection {
         &CLIENT_PRIVATE,
         duplex::public_key(&SERVER_PRIVATE).unwrap(),
     )
-    .unwrap()
+}
+
+/// How long a test waits for the daemon to free a slot its client gave up.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// Connects once the daemon admits the connection. A worker frees its slot
+/// when it sees its client's close, a moment after the client dropped the
+/// connection (#1253); until then a caller who needs that slot gets the
+/// capacity notice, so this tries again for up to [`SETTLE`]. A test that
+/// expects the notice opens its own stream.
+fn connect(address: SocketAddr) -> Connection {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        match handshake(address) {
+            Ok(connection) => return connection,
+            Err(ChannelError::Admission(_)) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("the daemon did not admit the connection: {error:?}"),
+        }
+    }
 }
 
 /// One authenticated client that reaches its Hello reply and then holds the
@@ -192,6 +212,21 @@ fn hello(address: SocketAddr) -> Connection {
         other => panic!("unexpected Hello reply: {other:?}"),
     }
     connection
+}
+
+/// The daemon's capacity model once `running` pool workers run, the query's
+/// own included. A worker whose client just closed may still be running
+/// (#1253), and so may an earlier query's, so this asks again until the
+/// count is `running` or [`SETTLE`] passed, and answers the last model.
+fn settled(address: SocketAddr, running: i64) -> CapacityModel {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let model = capacity(address);
+        if model.admission.pool_running == running || Instant::now() >= deadline {
+            return model;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The daemon's own control-capacity read model.
@@ -253,8 +288,9 @@ fn undecodable_records_do_not_consume_control_slots() {
     // after every failed worker released its slot.
     drop(hello(daemon.address));
 
-    let model = capacity(daemon.address);
-    // The query connection is the only worker running at this observation.
+    // Once that client's worker saw its close, the query connection is the
+    // only worker running.
+    let model = settled(daemon.address, 1);
     assert_eq!(model.admission.pool_running, 1);
     assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
     assert_eq!(
@@ -378,7 +414,8 @@ fn concurrent_failures_do_not_deadlock_or_leak() {
         thread.join().unwrap();
     }
 
-    let model = capacity(address);
+    // Once every worker saw its client's close, only the query runs.
+    let model = settled(address, 1);
     assert_eq!(model.admission.pool_running, 1);
     assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
     assert!(model.retained.count >= 1, "{model:?}");
@@ -408,9 +445,9 @@ fn idle_clients_are_reclaimed_for_a_new_connection() {
     // reclaimed an idle pool slot under pressure.
     drop(hello(daemon.address));
 
-    // The reclamation freed the whole idle pool: only the capacity query's
-    // own connection is running at this observation.
-    let model = capacity(daemon.address);
+    // The reclamation freed the whole idle pool: once the ninth client's
+    // worker saw its close, only the capacity query's own connection runs.
+    let model = settled(daemon.address, 1);
     assert_eq!(model.admission.pool_running, 1);
     assert_eq!(model.admission.pool_vacant, i64::from(CONNECTIONS) - 1);
 
@@ -539,10 +576,10 @@ fn start_ready(label: &str) -> Daemon {
 #[test]
 fn reserved_slot_serves_recovery_and_refuses_everything_else() {
     let daemon = start_ready("recovery");
-    // The daemon opened its Store and reports ControlReady.
-    drop(hello_ready(daemon.address));
-
     // Hold every pool slot idle; `idle_ttl` is large, so no reclamation runs.
+    // Each holder's Hello reply shows the daemon opened its Store and reports
+    // ControlReady. None is dropped first: a dropped client's slot comes free
+    // only once its worker saw the close (#1253).
     let holders: Vec<Connection> = (0..CONNECTIONS)
         .map(|_| hello_ready(daemon.address))
         .collect();
@@ -597,8 +634,9 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
         }
     }
 
-    // A tenth connection is also admitted to the reserved slot, but a
-    // non-recovery request is refused `Capacity` and the connection closes.
+    // A tenth connection is also admitted to the reserved slot, once the
+    // ninth's worker gave it back, but a non-recovery request is refused
+    // `Capacity` and the connection closes.
     {
         let mut refused = connect(daemon.address);
         refused
@@ -875,7 +913,7 @@ fn thread_limit_a_worker_the_os_refused_closes_its_connection_before_the_hello()
     assert!(stderr.contains("dropped before completion"), "{stderr}");
 
     drop(hello(daemon.address));
-    let after = capacity(daemon.address);
+    let after = settled(daemon.address, before.admission.pool_running);
     eprintln!("capacity before the refusal: {before:?}\nafter it: {after:?}");
     assert_eq!(
         (after.admission.pool_vacant, after.admission.pool_running),

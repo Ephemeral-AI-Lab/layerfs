@@ -37,7 +37,9 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
 A bucket is an r2 or S3-endpoint bucket and prefix, recorded by name in
 `backup/<name>/record.json`; each Store keeps one link per bucket in its
 record (its file, heads, last transfer and last attempt, as
-[`store get`](store.md#storeget) shows them). An object is
+[`store get`](store.md#storeget) shows them). The connected buckets, each
+with its provider, URL and key id (never the secret), are read with
+[`home get --with tree --detail`](home.md#homeget). An object is
 `<prefix>/<file>/store.sqlite` (whole, or a manifest) plus its pieces.
 LayerFS never deletes a bucket object. A folder scope refuses every
 `backup` call.
@@ -191,13 +193,23 @@ Node    await layerfs.backup.create(store, bucket, { file, on_progress })
 
 | Answer | Keys |
 | --- | --- |
-| short | `file`, `size` |
-| long | `file, size, outcome, store, bucket, object, sha256, heads_sha256` |
+| short | `file`, `size`; when set: `unchanged` |
+| long | `file, size, unchanged, outcome, store, bucket, object, sha256, heads_sha256` |
 | call | sends progress; writes one call-log line; MCP `admin` |
 
 Uploads a consistent snapshot of a sqlite Store and links the two, refusing
 to overwrite a copy this home did not last write there
 ([`jobs/create.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/create.rs)).
+A Store unchanged since its link last moved that file (its heads, history
+and the paths its projects hide, are the link's, the rule a restore uses
+to replace a Store) is not sent again when the bucket still holds that copy,
+written by this home and with the link's sha256: the create stats the
+object once, records no `op`, sends no progress and answers
+`unchanged: true` with `outcome: "unchanged"` and the link's copy
+(#1240). Anything else, a recorded `sending`, a failed transfer the link records
+(`attempt`) or a failed create's `last_op` included, backs up as below; a failed stat is the call's answer. A
+`store upgrade` moves no head: a create after an upgrade alone answers
+`unchanged`, and a restore brings that copy to the latest format.
 `--file` defaults to the Store's name: `[A-Za-z0-9._-]`, at most 128, no
 leading dot ([`registry.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/registry.rs)).
 It is recorded as the Store's `op` (`backup`), so every client reads the
@@ -218,7 +230,7 @@ leaves that copy known: the next `backup create` replaces it instead of
 refusing `Conflict`. A failure leaves the link as it
 was, apart from a `sending` the create already wrote, and writes what was
 tried to its `attempt`. The long form is `file,
-size, outcome, store, bucket, object, sha256, heads_sha256`.
+size, unchanged, outcome, store, bucket, object, sha256, heads_sha256`.
 
 | Refusal | When |
 | --- | --- |
@@ -229,6 +241,7 @@ size, outcome, store, bucket, object, sha256, heads_sha256`.
 | `Failed` | the snapshot, a piece read or the upload failed; the fetched copy's sha256 is not the snapshot's |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `upload`, or `committed: true` if interrupted on post-upload Store lock wait, settling `op` into `last_op { outcome: "stopped" }` while preserving `sending`; `where` is the Store's machine) |
 | `Unavailable` | the OS refused to start the thread of the transfer (`hash`, `upload`): the transfer did not start, and nothing was uploaded |
+| any code, `detail.committed: true` | the upload committed but the create's end could not be written: `backup <file> is in bucket <bucket> as <object>, but its end was not written: …`, with `detail.file` and `detail.object` (the backup is in the bucket) |
 | `Unknown` | the reply to the upload was lost, or the transfer thread panicked after `sending` was recorded: the file may or may not be replaced, and nothing is resent. The Store stays `ready` and settles into `last_op` (plus `attempt` with `"its outcome is not known: its process ended in phase <phase>"` and any `backup_staged` leftover; a stopped create without `Unknown` writes `"stopped in phase <phase>"`) on the next call that takes its record for an operation, such as `backup create` (which clears `backup.create`'s `last_op` once it succeeds) |
 
 ### backup.restore
@@ -286,7 +299,8 @@ catalog (`projects_in_diagnostic`), writes the link from `op.args` (keeping any
 previous link on legacy records without transfer metadata) and drops
 `op`, recording `restore_staging` in `leftovers` for the next `backup.restore`
 or maintenance call (`store.move`, `store.remove`) to clean via `sweep`, which
-also removes any orphan hard link left between `hard_link` and `record.write`
+also removes what a new-Store restore killed between `hard_link` and
+`record.write` left: its project records, then the link and the folder
 ([`jobs/restore.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore.rs)).
 A restore holds the lock of its staging folder until it ends, and
 `home.move` refuses `InUse` while it is held.
@@ -304,6 +318,7 @@ never unhidden) and no Store that hides a path: back it up again first.
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
 | `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
+| any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 
 ### backup.doctor
 

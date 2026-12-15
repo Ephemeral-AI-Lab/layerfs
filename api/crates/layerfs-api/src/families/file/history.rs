@@ -45,7 +45,7 @@ pub(crate) const CALL: Call = call(
         a("path", Text).redact_path(),
     ],
     &[
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("traversal", Text),
         opt("limit", Int),
         opt("cursor", Text).redact(),
@@ -53,6 +53,7 @@ pub(crate) const CALL: Call = call(
     "the Commits that changed one path, newest first",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
 .paged(Paging::Cursor);

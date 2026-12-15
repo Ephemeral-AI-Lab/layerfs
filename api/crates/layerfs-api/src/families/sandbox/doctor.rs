@@ -20,6 +20,7 @@ pub(crate) const CALL: Call = call(
     "check one Sandbox, then each of its daemons; with --full, their Workspaces too",
     run,
 )
+.reads()
 .unopened()
 .form(&SANDBOX)
 .phases(&[phase("self"), phase("daemons"), phase("workspaces")]);

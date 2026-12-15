@@ -61,6 +61,11 @@ pub enum StoreStep {
     Retire,
     /// Deletes the Store's whole directory on the machine.
     Remove,
+    /// Writes the project entries a worker keeps beside the Store, rebuilt
+    /// from the Store file it holds, by the record sent with the step:
+    /// after a move installs the file there, and in the repair a move to
+    /// the machine the Store is already on runs.
+    Entries,
 }
 
 /// A step on Store `store`, with the Store record a stage opens it by.
@@ -68,7 +73,8 @@ pub enum StoreStep {
 pub struct StepFrame {
     /// The Store.
     pub store: String,
-    /// Its record, sent with every step of a backup and with a create.
+    /// Its record, sent with every step of a backup, with a create and
+    /// with the entries step.
     pub store_record: Option<SdkValue>,
     /// The step.
     pub step: StoreStep,
@@ -91,6 +97,7 @@ impl StoreStep {
             Self::Install => "install",
             Self::Retire => "retire",
             Self::Remove => "remove",
+            Self::Entries => "entries",
         }
     }
 }
@@ -203,6 +210,7 @@ impl StepFrame {
             "install" => StoreStep::Install,
             "retire" => StoreStep::Retire,
             "remove" => StoreStep::Remove,
+            "entries" => StoreStep::Entries,
             _ => return Err(refused("InvalidInput", format!("no Store step {op}"))),
         };
         Ok(Self {

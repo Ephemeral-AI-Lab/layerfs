@@ -26,7 +26,7 @@ The `file` calls: read a Branch's files at its head or at a Commit without a mou
 
 | Call | Kind | Answer | MCP |
 | --- | --- | --- | --- |
-| [`file.read`](#fileread) | read, line window | `text`, or `binary` and `size` | `work` |
+| [`file.read`](#fileread) | read, line window | `text` and `size`, or `binary` and `size` | `work` |
 | [`file.stat`](#filestat) | read | `type`, `size`, `mode` | `admin` |
 | [`file.list`](#filelist) | read, paged | `{path, type}` rows | `work` |
 | [`file.glob`](#fileglob) | read, paged | paths | `work` |
@@ -57,10 +57,11 @@ Shared rules:
 | Version | a read reads the Branch's head, or `--at C`: a full Commit id or a prefix of 8 or more characters (a prefix more than one Commit starts with is `InvalidInput` with `matches`; a Branch name or a shorter prefix is `InvalidInput`, never read as a Branch). Every long form names the Commit read as `commit` (its full id), its `root` and the `path`. Reads never see a live Workspace | [`filesystem/root.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/root.rs) |
 | Paths | absolute, starting with `/`, at most 4096 bytes, no NUL, no trailing `/`, no empty, `.` or `..` component | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Pages | `list`, `glob`, `grep` and `history` answer `items` and `next_cursor`; `limit` is 1 to 1000 (100 by default), and a page also ends early at the reply budget, with a cursor. The cursor carries the call's filters and the Commit its first page read, so a later page reads the same tree while the Branch moves on. A cursor given with other filters or another pin, or to another call, is `InvalidInput`; one whose Commit is gone, `NotFound` | [`read.rs`](../../../../control/crates/layerfs-store/src/data/file/read.rs), [`cursor.rs`](../../../../control/crates/layerfs-home/src/reply/cursor.rs) |
-| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. With no line limit, a read returns up to 48 KiB and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
-| Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish` | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
+| Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (`read` 1 or more, `blame` 1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. A read returns up to 48 KiB whatever its line limit (the Store's reply budget, `window::BYTES`, bounds the answer, not the line count), and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
+| Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish`. The bind registers a mount admission, so a live Init of the project, a removal of the Branch or project, or a Store compaction refuses it; a publish or merge of any Branch, this one's included, does not (both only hold GC away, and the Commit meets a moved head as it always does) | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
 | Write answer | `commit`, the new Commit's full id; `unchanged` when nothing changed (`commit` is then the head); `merged` when the Branch moved during the call and the change was merged; `overwritten` (the first 20, then `overwritten_count`) for the paths `.lww` rules took. The long form adds `outcome` (`committed`, `merged` or `unchanged`), `branch`, `parent`, `root`, `message` and `created_at` | [`write.rs`](../../../../control/crates/layerfs-store/src/data/file/write.rs) |
-| Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit` | same |
+| Head guard | `--expected C`: the head the call's private Workspace bound to must be `C` (an id or prefix), else `Conflict` naming the head as `commit`. An empty `C` (as a failed shell lookup leaves it) is `InvalidInput`, refused before any route is chosen, as an empty `--unchanged-since`, `--at` or `cp --from` is: a guard given is never dropped | same, [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
+| Path guards | `--unchanged-since C` (`write`, `edit`, `rm`, `mv`, `cp`, `apply`): every path the call changes must be at the head as it was at `C`, else `Conflict`; Commits that changed other paths do not refuse it. `C` is an id or a prefix of 8 or more characters and must be in the Branch's history, else `NotFound` (raised `NotInHistory`). A path absent at both is unchanged; a folder `rm` removes, `mv` moves away or `cp` copies onto counts with everything under it; a folder `chmod` or `mkdir` changes counts alone; `cp`'s source is read, not changed. `--create` (`write`): the path must not exist at the head, else `Conflict`. Both are checked against the head the private Workspace bound to, where `--expected` is, and may be given with it. A Commit that lands after that bind merges with the call's change as every write does, so a path both changed is the merge's `Conflict` and nothing is lost (a path a `.lww` rule takes is overwritten, as always, and named in `overwritten`). The refusal names the paths in its message and as `conflicts` (the first 20, then `conflicts_count`), the head as `commit`; its detail adds `reason` (`exists` or `changed`), `branch`, `head`, `since` and the whole `conflicts` list | [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | Message | `-m` in the shell; without one the Commit message is `Apply filesystem changes` | same |
 | Mode | octal text, four digits `0000` to `7777` (`"0644"`), as `stat` answers it. A new file is `0644` and an existing one keeps its mode; a folder `mkdir` makes gets `--mode`, missing parents `0755` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | Scope | every path must be the scope's folder or under it; Branch names are composed into the scope's namespace; `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
@@ -81,13 +82,13 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset
 | `path` | text | an absolute path |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `line` option | int | the first line, 1-based; default `1` |
-| `limit` option | int | explicit window of 1 to 2,000 lines. The default window ends at EOF or 48 KiB |
+| `limit` option | int | the most lines in the window, 1 or more (it was 1 to 2,000 before call surface 31). The window ends at EOF or 48 KiB either way, and `next_line` says where the rest starts |
 | `offset` option | int | byte offset matching `line` at a pinned Commit (`--at`). Use the returned `next_offset`, or `0` for line 1. |
 | `offset_proof` option | text | the returned `next_offset_proof` for a positive offset |
 
 | Answer | Keys |
 | --- | --- |
-| short | `text` for text files, including an empty string. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `next_offset`, `next_offset_proof`, `line_truncated`, `binary`, `size` |
+| short | `text` for text files, including an empty string, and `size`, the whole file's bytes. Other keys when set: `start_line`, `commit` (when paged), `next_line`, `next_offset`, `next_offset_proof`, `line_truncated`, `binary` |
 | long | `text, next_line, next_offset, next_offset_proof, line_truncated, binary, size, commit, root, path, start_line, end_line` |
 | call | a line window: `line`, `limit` and optional `offset` with `offset_proof`; writes one call-log line; MCP `work` |
 
@@ -95,8 +96,13 @@ Node    await layerfs.file.read(project, branch, path, { at, line, limit, offset
 `next_offset` give the next line and, when available, its byte offset.
 `next_offset_proof` authenticates the byte offset and the validated text prefix.
 `line_truncated` says a long line was cut. A file that is not text answers
-`binary: true` and its `size` instead of `text` (the short form shows `size`
-only then; the long form always). The CLI numbers each displayed line and
+`binary: true` instead of `text`. Every answer carries `size`, the whole
+file's bytes, so a window that is not the whole text shows it: one read
+answers at most about 48 KiB of text, and a caller that pipes one
+`--json` answer on gets only that window. To take a whole file from another
+Branch or Commit, copy it with `file cp --from` (no bytes leave the Store);
+to read all of its text, page with `--line <next_line> --at <commit>` until
+no `next_line` is left. The CLI numbers each displayed line and
 prints the pinned next command (`--at`, `--offset`, `--offset-proof`, `--line`) on stderr. In
 JSON, resume with `next_line` as `line`, `next_offset` as `offset`, `next_offset_proof` as `offset_proof`, and the returned
 `commit` as `at`. The long form also includes `end_line`.
@@ -187,8 +193,8 @@ $ layerfs file list shop/api agent /
 Paths under a folder that match a glob.
 
 ```text
-CLI     layerfs file glob <project> <branch> <pattern> [path] [--exclude G] [--at C] [--limit 100] [--cursor C]
-Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, limit, cursor })
+CLI     layerfs file glob <project> <branch> <pattern> [pattern ...] [path] [--exclude G] [--at C] [--limit 100] [--cursor C]
+Node    await layerfs.file.glob(project, branch, pattern, path?, { patterns, exclude, at, limit, cursor })
 ```
 
 | Argument | Kind | Rule |
@@ -197,6 +203,7 @@ Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, 
 | `branch` | name | a Branch name |
 | `pattern` | text | a glob |
 | `path` | text | the folder searched; optional, default `/` |
+| `patterns` option | JSON | more globs; a path matches when any glob does. Give them positionally in the CLI |
 | `exclude` option | text | a glob of paths to leave out, such as node_modules |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `limit` option | int | the most rows in one page, 1 to 1000; default `100` |
@@ -206,10 +213,20 @@ Node    await layerfs.file.glob(project, branch, pattern, path?, { exclude, at, 
 | --- | --- |
 | short | `items`; when set: `next_cursor` |
 | long | `items, next_cursor, commit, root, path, skipped_hidden` |
-| `items[]` short | each a `path` |
+| `items[]` short | `path`, `type` |
+| `items[]` long | `path, type, inode` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-A row is a path. `--exclude` takes a glob in the `.lww` rules syntax that
+A row is `{path, type}` as a `file list` entry is (`type` is `file`, `dir`
+or `symlink`; the long row adds `inode`); before call surface 31 it was the
+path as a plain string. A glob is in the `.lww` rules syntax and is matched
+against the whole absolute path: one that holds a `/` is matched from `/`
+whether or not it starts with one (`src/*.ts` is `/src/*.ts`, even with a
+`path`), and one without a `/` matches a name at any depth (`*.md`). In the
+CLI every word after the first pattern is one more pattern, except a last
+word that starts with `/` and holds no `*`, `?` or `[`, which is the folder
+`path`; the patterns travel as `patterns`, and the cursor carries them.
+`--exclude` takes a glob in the `.lww` rules syntax that
 matches a path or one of its folders, so `--exclude node_modules` leaves out
 every `node_modules` folder and the walk does not enter it. In the long
 answer, `skipped_hidden` counts the remaining matches hidden by
@@ -218,8 +235,8 @@ size and cursor position. Each call uses the project's current removal markers.
 See the [Store visibility walk](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs).
 
 ```console
-$ layerfs file glob shop/api agent **/*.txt
-{"items":["/docs/a.txt"]}
+$ layerfs file glob shop/api agent '**/*.txt' '*.md' --json
+{"items":[{"path":"/README.md","type":"file"},{"path":"/docs/a.txt","type":"file"}]}
 ```
 
 ### file.grep
@@ -227,7 +244,7 @@ $ layerfs file glob shop/api agent **/*.txt
 Search one or more files or folders at a pinned snapshot.
 
 ```text
-CLI     layerfs file grep <project> <branch> <pattern> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--include G] [--exclude G] [--ignore-case] [--at C] [--limit 100] [--cursor C]
+CLI     layerfs file grep <project> <branch> <pattern> [path ...] [--fixed] [-A N] [-B N] [-C N] [--files-only] [--count] [--include G] [--exclude G] [-i] [--at C] [--limit 100] [--cursor C]
 Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed, before_context, after_context, context, files_only, count, include, exclude, ignore_case, at, limit, cursor })
 ```
 
@@ -243,7 +260,7 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed,
 | `files_only`, `count` | bool | return matching paths or counts of matching lines per path |
 | `include` option | text | search only paths that match this glob, such as *.ts |
 | `exclude` option | text | a glob of paths to leave out, such as node_modules |
-| `ignore_case` option | bool | match letters of either case |
+| `ignore_case` option | bool | match letters of either case; `-i` or `--ignore-case` in the CLI |
 | `at` option | name | read as of this Commit: a full id, or a prefix of 8 or more characters |
 | `limit` option | int | the most matching lines in one page, 1 to 1000; default `100` |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the pinned Commit and the filters |
@@ -257,7 +274,8 @@ Node    await layerfs.file.grep(project, branch, pattern, path?, { paths, fixed,
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Matching lines print as `path:line:text` and context lines as
-`path-line-text`. A line longer than the displayed prefix is marked
+`path-line-text`: every match answers its line, so the CLI accepts `-n` and
+it changes nothing. A line longer than the displayed prefix is marked
 `line_truncated`. Regex and context scans refuse lines beyond 1 MiB.
 Resumed `file.grep` cursors carry keyset coordinates (`path`, optional `root`,
 either `done: true` when the previous file finished or `offset`/`line` and
@@ -358,8 +376,8 @@ $ layerfs file blame shop/api agent /docs/a.txt
 Write a file; one Commit.
 
 ```text
-CLI     layerfs file write <project> <branch> <path> [--mode M] [--expected C] [-m msg] [--from <file>] (content from stdin)
-Node    await layerfs.file.write(project, branch, path, content, { mode, expected, message })
+CLI     layerfs file write <project> <branch> <path> [--mode M] [--create] [--expected C] [--unchanged-since C] [-m msg] [--from <file>] (content from stdin)
+Node    await layerfs.file.write(project, branch, path, content, { mode, create, expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
@@ -369,7 +387,9 @@ Node    await layerfs.file.write(project, branch, path, content, { mode, expecte
 | `path` | text | an absolute path |
 | `content` | content | the file's bytes, text or bytes; the shell reads stdin or `--from <file>` |
 | `mode` option | text | permission bits in octal, such as 0644, spelled as `file stat` answers them; a new file is 0644 and an existing one keeps its mode |
+| `create` option | bool | refuse `Conflict` if the path exists at the head: write only a new file |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -384,6 +404,25 @@ line (exit 2). The file is written in pieces of at most 65,519 bytes, and a
 piece equal to what is there is not rewritten. Missing parents are created
 with mode `0755`. A parent that is not a folder
 or a folder at `path` is `InvalidInput`.
+
+A whole-file write replaces what is at the head, which may be another
+writer's newer version. On a shared Branch write a new file with `--create`
+and replace a file with `--unchanged-since` the Commit it was read at
+([path guards](#calls), the shared rules):
+
+| Refusal | When | Next |
+| --- | --- | --- |
+| `Conflict` | `--create` and the path exists at the head: `<path> already exists at the head of Branch <branch>; nothing was committed`, `reason` `exists` | `commit` (the head), `conflicts` |
+| `Conflict` | `--unchanged-since C` and the path changed since `C`: `1 path changed on Branch <branch> since <C>: <path>; nothing was committed`, `reason` `changed` | `commit` (the head), `conflicts` |
+
+Run on macOS (`macos-host`) with a debug build (content on stdin):
+
+```console
+$ layerfs file write shop/api agent /src/new.js --create --json
+{"commit":"12296eeb10fe4f5da81549d5c84091e4ac1e947fe9a41e7c2be4d51e5303adba67"}
+$ layerfs file write shop/api agent /src/new.js --create --json
+{"error":"Conflict","message":"/src/new.js already exists at the head of Branch agent; nothing was committed","commit":"12296eeb10fe4f5da81549d5c84091e4ac1e947fe9a41e7c2be4d51e5303adba67","conflicts":["/src/new.js"]}
+```
 
 Run on macOS (`macos-host`) with a debug build (content on stdin):
 
@@ -405,8 +444,8 @@ each operation's before or after version. `changed_lines_omitted` indicates
 an incomplete preview.
 
 ```text
-CLI     layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [-m msg]
-Node    await layerfs.file.edit(project, branch, path, { old_string, new_string, replace_all, expected, message })
+CLI     layerfs file edit <project> <branch> <path> --old-string S ... --new-string S ... [--replace-all] [--expected C] [--unchanged-since C] [-m msg]
+Node    await layerfs.file.edit(project, branch, path, { old_string, new_string, replace_all, expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
@@ -418,6 +457,7 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 | `new_string` option | text | its replacement; required |
 | `replace_all` option | bool | replace every occurrence instead of exactly one |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -431,6 +471,10 @@ occurrence is replaced. The long form says how many as `replaced` (1 for a
 plain edit); the short form shows it only when more than one. The file is
 scanned and its tail shifted in 128 KiB windows, so memory does not grow with
 the file ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
+
+With more than one pair, a refused pair is named first in the message,
+`--old-string 2 of 3: the old text is not in /app.js`, and by its 0-based
+`index` in the detail.
 
 | Refusal | When | Next |
 | --- | --- | --- |
@@ -449,8 +493,8 @@ $ layerfs file edit shop/api agent /docs/a.txt --old-string nope --new-string th
 Remove a path; one Commit.
 
 ```text
-CLI     layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [-m msg]
-Node    await layerfs.file.rm(project, branch, path, { recursive, expected, message })
+CLI     layerfs file rm <project> <branch> <path> [--recursive] [--expected C] [--unchanged-since C] [-m msg]
+Node    await layerfs.file.rm(project, branch, path, { recursive, expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
@@ -460,6 +504,7 @@ Node    await layerfs.file.rm(project, branch, path, { recursive, expected, mess
 | `path` | text | an absolute path |
 | `recursive` option | bool | remove a folder with everything in it |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -516,8 +561,8 @@ $ layerfs file mkdir shop/api agent /src/lib
 Move a path; one Commit.
 
 ```text
-CLI     layerfs file mv <project> <branch> <from> <to> [--expected C] [-m msg]
-Node    await layerfs.file.mv(project, branch, from, to, { expected, message })
+CLI     layerfs file mv <project> <branch> <from> <to> [--expected C] [--unchanged-since C] [-m msg]
+Node    await layerfs.file.mv(project, branch, from, to, { expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
@@ -527,6 +572,7 @@ Node    await layerfs.file.mv(project, branch, from, to, { expected, message })
 | `from` | text | the absolute path moved |
 | `to` | text | the absolute path it moves to |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -548,17 +594,20 @@ $ layerfs file mv shop/api agent /src/lib/a.txt /src/lib/b.txt
 Copy a path, a folder with everything in it; one Commit.
 
 ```text
-CLI     layerfs file cp <project> <branch> <from> <to> [--expected C] [-m msg]
-Node    await layerfs.file.cp(project, branch, from, to, { expected, message })
+CLI     layerfs file cp <project> <branch> <path> <to> [--from R] [--overwrite] [--expected C] [--unchanged-since C] [-m msg]
+Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `project` | project | `<store>/<project>` |
-| `branch` | name | a Branch name |
-| `from` | text | the absolute path copied |
+| `branch` | name | a Branch name, the one written |
+| `path` | text | the absolute path copied |
 | `to` | text | the absolute path of the copy |
+| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
+| `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -568,13 +617,40 @@ Node    await layerfs.file.cp(project, branch, from, to, { expected, message })
 | call | writes one call-log line; MCP `admin` |
 
 Copies a path, a folder with everything in it, with `mv`'s path rules. New
-entries get new inode serials; a file seen twice (a hard link) becomes a
-link to its first copy, tracked in the private overlay's indexed records,
-not in memory; bytes are copied in 128 KiB windows.
+entries get new inode serials and keep their modes; a file seen twice (a
+hard link) becomes a link to its first copy, tracked in the private
+overlay's indexed records, not in memory; bytes are copied in 128 KiB
+windows, binary or text alike, inside the Store: none pass through the
+caller.
+
+With `--from R` the path is read from another tree: `R` is `main`, a Branch
+name, else a Commit id or a prefix of 8 or more characters, as `commit
+diff` reads its references. It is resolved once, when the call starts, to
+the one Commit it stands at, and every byte is read from that Commit's
+immutable tree, so a Branch that moves meanwhile cannot tear the copy. `to`
+may then equal `path` (`take main's version`), and nothing under `path` in
+the written Branch is read. An unknown `R` is `NotFound` (detail `code`
+`NoSuchBranch`, or `NoSuchCommit` for an id), a path `R` does not hold
+`NotFound` naming it (`/a.txt does not exist at main@32bec26c8d9fe7`), one
+the project hides at `R` `NotFound` (raised `Removed`). The Commit that
+follows chunks the copy as any write's, so the content objects `R` already
+holds are reused, not stored again: a 200,000-byte binary copied to a new
+path grew a test Store by 7 small objects (1,273 canonical bytes).
+
+`to` must not exist, else `Exists`, unless `--overwrite`: a file copied
+onto a file is refilled in place (its inode kept; only the windows that
+differ are written, and its mode set to the source's), anything else at
+`to` is removed with everything under it first. Without `--from`,
+`--overwrite` refuses a `path` inside `to` (`InvalidInput`, `source and
+destination overlap`). `--unchanged-since` covers `to`, with everything
+under it; `path` is only read. A copy that leaves the Branch as it was
+answers `unchanged`. The parent of `to` must exist, as without `--from`.
 
 ```console
 $ layerfs file cp shop/api agent /docs/a.txt /src/lib/a.txt
 {"commit":"12d6ccf6b37d590640d1bddd29622928ad04aa505886f8000d4c8b0bc56af0aa3c"}
+$ layerfs file cp s/p task /big.txt /big.txt --from main --overwrite --unchanged-since "$H" --json
+{"commit":"1287f36f5840b64b883a1e33d662dbcdd7f4894dd27f6a30f334904ebf61dc7203"}
 ```
 
 ### file.apply
@@ -582,8 +658,8 @@ $ layerfs file cp shop/api agent /docs/a.txt /src/lib/a.txt
 Apply a unified diff or a list of changes as one Commit.
 
 ```text
-CLI     layerfs file apply <project> <branch> [--expected C] [-m msg] [--patch [<file>|-]] [--from <file>]
-Node    await layerfs.file.apply(project, branch, changes, { expected, message })
+CLI     layerfs file apply <project> <branch> [--expected C] [--unchanged-since C] [-m msg] [--patch [<file>|-]] [--from <file>]
+Node    await layerfs.file.apply(project, branch, changes, { expected, unchanged_since, message })
 ```
 
 | Argument | Kind | Rule |
@@ -592,6 +668,7 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, message }
 | `branch` | name | a Branch name |
 | `changes` | JSON | a list of changes or unified diff text. The CLI accepts the diff with `--patch <file>` or `--patch -` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -602,8 +679,14 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, message }
 
 A list of changes applied in order as one Commit: each change sees the ones
 before it, and the first refused change stops the call with nothing
-committed (the refusal keeps its own code and names the change by its
-index). An empty list commits nothing and answers `unchanged`. In the shell
+committed. The refusal keeps its own code; its message starts with the
+change's 0-based index in the list and, when known, its `op` and path,
+`changes[1] (edit /src/app.js): the old text is not in /src/app.js`, and its
+detail carries `index`, `op` and `path` (a `cp` names the path copied and
+an `mv` its `from` as `path`, with `to`). An empty list commits nothing and answers `unchanged`.
+`layerfs help file apply` shows both input forms with an example of each.
+Text output echoes the first 20 changed lines, then how many more; `--json`
+answers every line the answer holds. In the shell
 the JSON comes from stdin, or from `--from <file>`. A unified diff can
 add, modify or delete UTF-8 regular files. The input and each target are
 limited to 1 MiB. Each original line and hunk position must match exactly.
@@ -620,7 +703,7 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
 | `rm` | `path`, `recursive` | remove a path |
-| `cp` | `from`, `to` | copy, keeping hard links |
+| `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path
@@ -637,12 +720,12 @@ printf '%s' '[{"op":"write","path":"/b.txt","content":"b\n"},{"op":"mkdir","path
 
 | Error | When | Source |
 | --- | --- | --- |
-| `InvalidInput` | a bad argument, change or cursor; a write to `main` (raised `ReadOnly`); a folder where a file is needed, a binary file read as text, a non-empty folder without `--recursive`; a path outside a folder scope (`out of scope: path`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
-| `NotFound` | the Store, project, Branch, Commit or path is missing; a path the project hides | [`resolve.rs`](../../../../control/crates/layerfs-store/src/admin/route/resolve.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
-| `Exists` | `mv` or `cp` onto a path that exists | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
-| `Conflict` | the head is not `--expected`, or the Branch moved during the write and a changed path conflicts; nothing is committed; `commit` names the head | same |
+| `InvalidInput` | a bad argument, change or cursor; a write to `main` (raised `ReadOnly`); a folder where a file is needed, a binary file read as text, a non-empty folder without `--recursive`; a path outside a folder scope (`out of scope: path`); an `--unchanged-since` that is not a Commit id or a prefix of 8 or more characters | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
+| `NotFound` | the Store, project, Branch, Commit or path is missing; a path the project hides; an `--unchanged-since` Commit that is not in the Branch's history (raised `NotInHistory`) | [`resolve.rs`](../../../../control/crates/layerfs-store/src/admin/route/resolve.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
+| `Exists` | `mv`, or `cp` without `--overwrite`, onto a path that exists | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
+| `Conflict` | the head is not `--expected`; a path the call changes changed since `--unchanged-since` (`reason` `changed`), or exists with `--create` (`reason` `exists`); or the Branch moved during the write and a changed path conflicts; nothing is committed; `commit` names the head and `conflicts` the paths (a head guard names none) | same, [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | `Capacity` | the Commit had no room | same |
-| `Busy`, `Unresolved`, `Unavailable` | a move or remove holds the Store; the worker is not reached | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
+| `Busy`, `Unresolved`, `Unavailable` | a move or remove holds the Store; the worker is not reached. A write's bind refused by a live Init, removal or compaction is `Busy` with the holder's `entity`, `phase` and `op` and the message "Branch B is busy: a live init at p (phase init, op …) holds it. Nothing was changed; retrying the call is safe once that operation ends"; an owner gone or uncertain is `Unresolved` ("Branch B is held by an earlier … whose owner is gone or uncertain. Nothing was changed; a retry meets it again until it is settled (`layerfs store repair-mount-holders`)") | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) `bind_admission` |
 | `Unknown` | a read's worker answer was lost (call again); a write's Commit ended unknown or its answer was lost: the Commit may exist, so read `branch get` or `commit list` before writing again | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
 ## Related

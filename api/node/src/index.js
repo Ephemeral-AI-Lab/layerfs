@@ -3,8 +3,9 @@
 // Each function takes its positionals in the table's order, then an options
 // object; every call is one call into the library, made once. Any call's
 // options may also carry `log_tag`, the tag of its call log line (#659),
-// `detail: true` for the long form of its answer, and `with: ["section"]`
-// for the sections its table entry lists (call surface 2.0).
+// `caller`, who makes the call (#1104), `detail: true` for the long form of
+// its answer, and `with: ["section"]` for the sections its table entry lists
+// (call surface 2.0).
 //
 //   import layerfs from "@layerfs/node";
 //   await layerfs.store.create("shop");
@@ -21,8 +22,9 @@ export const families = [...new Set(table.map((c) => c.family))];
 
 const FUNCTION = "function";
 // passed with any call's arguments; the library takes them out before
-// checking: the log tag, the global options `detail` and `with`, and `signal`
-const GLOBAL = new Set(["log_tag", "detail", "with", "signal"]);
+// checking: the log tag, the global options `detail`, `with` and `caller`,
+// and `signal`
+const GLOBAL = new Set(["log_tag", "detail", "with", "caller", "signal"]);
 
 function invalid(message) {
   return new LayerFSError("InvalidInput", message, null);
@@ -73,12 +75,15 @@ function bind(client, spec) {
         args[key] = value;
       }
     }
-    // `stream: true` passes the command's output on as it comes: to the
-    // stdout and stderr functions, else to this process's own
+    // `stream: true` passes the command's output on as it comes, while it
+    // runs: to the stdout and stderr functions, else to this process's own.
     if (args.stream === true) {
       on.stdout ??= (bytes) => process.stdout.write(bytes);
       on.stderr ??= (bytes) => process.stderr.write(bytes);
     }
+    // A stdout or stderr function asks for its output while it runs too,
+    // unless `stream: false`; a stream with no function stays unread
+    if (args.stream === undefined && (on.stdout || on.stderr)) args.stream = true;
     // The native queue delivers events before the answer. A handler that
     // throws does not stop delivery: its error is reported as a warning.
     const onEvent = Object.keys(on).length === 0 ? undefined : (text) => {

@@ -41,10 +41,9 @@ folder scope refuses every `sandbox` call (`out of scope: sandbox.<call>`).
 **A Sandbox's state** ([`state.rs`](../../../../control/crates/layerfs-sandbox/src/status/state.rs))
 is derived from its record and its machine's record, with no probe, in this
 order: `busy` with `op { name, phase, started_at }` while a `create` or
-`remove` runs; `broken` `unresolved` only when `machine_stop_unknown` holds
-(a dead `create` or `remove` `op`, even `uncertain: true`, is ignored on reads
-and settles into `last_op` on the next write); `broken` `missing` with no
-runtime id, or a runtime a confirmed machine stop ended; `blocked` with
+`remove` runs (a dead `create` or `remove` `op`, even `uncertain: true`, is
+ignored on reads and settles into `last_op` on the next write); `broken`
+`missing` with no runtime id; `blocked` with
 `blocked_by { machine, reason }` while its machine is not ready; `broken`
 `unsupported` for the retired docker backend; `broken` `lost` or
 `not_answering` when a `get` recorded it; else `ready`. Every broken
@@ -212,7 +211,7 @@ Node    await layerfs.sandbox.get(sandbox, { with })
 | `workspaces[]` long | `workspace, branch, running, state, op, reason, fix, path, commit, base_layer, mounted_at, branch_moved, pending_merge, commands, id` |
 | `workspaces[].running[]` short | each a `exec` |
 | `workspaces[].commands[]` short | `exec` |
-| `workspaces[].commands[]` long | `exec, started_at, program, tag` |
+| `workspaces[].commands[]` long | `exec, started_at, program, tag, caller` |
 | `--with stats` | adds `daemon`, `usage`, `usage_reason`, `daemon_capacity`, `workspaces` |
 | call | writes one call-log line; MCP `admin` |
 
@@ -240,7 +239,7 @@ Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 (`busy` with `op.name` `mount`, `commit` or `unmount`; `broken` with
 `fix: layerfs workspace unmount <workspace> --discard --force`). The long
 row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
-`pending_merge`, `commands` (`[{exec, started_at, program, tag}]`; no
+`pending_merge`, `commands` (`[{exec, started_at, program, tag, caller}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form
 adds `sandbox`, `stores` (the Stores its daemons serve), `machine, platform, image, backend, route,
 created_at`, `workspace_capacity` (K: the create's `--workspaces`, else

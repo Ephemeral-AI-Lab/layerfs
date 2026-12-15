@@ -21,7 +21,7 @@ use super::Probe;
 use crate::doctor::verdict::{Blocked, Reason, Status, Verdict};
 use crate::node::kind::{Id, Kind};
 use layerfs_home::reply::state::{Reason as StateReason, State};
-use layerfs_os::process::{self, LocalProcess};
+use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::SandboxRecord;
 use std::path::Path;
@@ -37,13 +37,26 @@ const NO_FIX: &str =
 
 /// The probe of `sandbox:<name>`.
 pub fn probe(probe: &Probe<'_>) -> Verdict {
+    judge(probe, false)
+}
+
+/// [`probe`] on the worker that runs the Sandbox (`remote::in_worker`),
+/// from the worker's root: its machine is that worker, which answers, so
+/// it is ready whatever the root's records say of it (they hold no
+/// machine records), and its record is the worker's own.
+pub fn in_worker(probe: &Probe<'_>) -> Verdict {
+    judge(probe, true)
+}
+
+/// [`probe`], with the Sandbox's machine taken as ready when `worker`.
+fn judge(probe: &Probe<'_>, worker: bool) -> Verdict {
     let (home, name) = (probe.home, probe.node.id.name.as_str());
     let record = match SandboxRecord::read(home, name) {
         Ok(Some(record)) => record,
         Ok(None) => return unchecked(Reason::Lost, "it has no record"),
         Err(_) => return unchecked(Reason::Lost, "its record cannot be read"),
     };
-    if let Some(verdict) = recorded(home, &record) {
+    if let Some(verdict) = recorded(home, &record, worker) {
         return verdict;
     }
     if record.daemon().and_then(|d| d.forward()).is_some() {
@@ -72,9 +85,14 @@ fn gone(message: impl Into<String>, evidence: SdkValue) -> Verdict {
 }
 
 /// What its records alone say of it, when that is its verdict: busy,
-/// blocked by its machine, or without a runtime.
-fn recorded(home: &Path, record: &SandboxRecord) -> Option<Verdict> {
-    let state = match layerfs_sandbox::status::state::state(home, record) {
+/// blocked by its machine, or without a runtime. On its `worker`, its
+/// machine is ready.
+fn recorded(home: &Path, record: &SandboxRecord, worker: bool) -> Option<Verdict> {
+    let state = match worker {
+        true => Ok(record.status_in_worker()),
+        false => layerfs_sandbox::status::state::state(home, record),
+    };
+    let state = match state {
         Ok(state) => state,
         Err(refusal) => {
             let message = format!("its state cannot be read: {}", refusal.message);
@@ -97,16 +115,10 @@ fn recorded(home: &Path, record: &SandboxRecord) -> Option<Verdict> {
         State::Broken {
             reason: StateReason::Missing,
             ..
-        } => {
-            let runtime = match record.machine_stopped() {
-                true => "stopped",
-                false => "none_recorded",
-            };
-            Some(gone(
-                said(),
-                SdkValue::map([("runtime", SdkValue::text(runtime))]),
-            ))
-        }
+        } => Some(gone(
+            said(),
+            SdkValue::map([("runtime", SdkValue::text("none_recorded"))]),
+        )),
         State::Broken {
             reason: reason @ (StateReason::Unresolved | StateReason::Unsupported),
             ..
@@ -270,27 +282,20 @@ enum Observation {
 }
 
 /// Whether `expected` runs on this kernel, the same process by its start
-/// time and boot.
+/// time and boot (`LocalProcess::alive`), is proven gone
+/// (`LocalProcess::gone`: another boot, no process under its id, or
+/// another or ended one there), or neither (a read that failed proves
+/// nothing).
 fn observed(expected: LocalProcess) -> Observation {
     if expected.pid == 0 || expected.pid > i32::MAX as u32 {
         return Observation::Gone;
     }
-    match process::stat(expected.pid) {
-        Ok(stat) => match process::boot() {
-            Ok(boot)
-                if !stat.ended() && stat.start == expected.start && Some(boot) == expected.boot =>
-            {
-                Observation::Present
-            }
-            Ok(_) => Observation::Gone,
-            Err(_) => Observation::Unknown,
-        },
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3) =>
-        {
-            Observation::Gone
-        }
-        Err(_) => Observation::Unknown,
+    if expected.alive() {
+        Observation::Present
+    } else if expected.gone() {
+        Observation::Gone
+    } else {
+        Observation::Unknown
     }
 }
 

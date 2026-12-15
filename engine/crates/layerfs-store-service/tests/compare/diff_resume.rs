@@ -30,6 +30,10 @@ fn tree(source: &std::path::Path) -> usize {
     }
     fs::write(source.join("c/deep/x"), b"x\n").unwrap();
     fs::write(source.join("z"), b"z\n").unwrap();
+    // the mode `file.write` gives the new `/a/f4`, whatever the umask: the
+    // same bytes and mode in a new inode read `identity` (#1233)
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(source.join("a/f4"), fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink("f0", source.join("a/link")).unwrap();
     std::os::unix::fs::symlink("f1", source.join("a/still")).unwrap();
     std::os::unix::fs::symlink("..", source.join("a/sub/up")).unwrap();
@@ -189,26 +193,21 @@ fn a_resumed_walk_lists_what_the_whole_walk_lists_after_its_cursor() {
     assert_eq!(flag("/d").0, "added");
     assert_eq!(flag("/a/link").0, "removed");
     assert_eq!(flag("/a/link2").0, "added");
-    // the same bytes in a new inode (written now, so its time differs too)
-    assert_eq!(flag("/a/f4"), modified(false, true, true));
+    // the same bytes in a new inode (written now, so its time differs too):
+    // `identity`, not `modified` (#1233)
+    assert_eq!(flag("/a/f4"), ("identity".to_owned(), false, true, true));
     // equal content with another mode: metadata only
     assert_eq!(flag("/a/f5"), modified(false, false, true));
     assert_eq!(flag("/a/sub"), modified(false, false, true));
     // a write in place: content, and the write's time
     assert_eq!(flag("/b/f1"), modified(true, false, true));
+    // a time alone, which a Commit records (layerfs-project#387), is listed
+    // as such, not as a modified file
+    assert_eq!(flag("/a/f6"), ("mtime".to_owned(), false, false, true));
     // a recreated directory and its files are new inodes
     assert!(flag("/b2").2 && flag("/b2/f0").2);
-    // unchanged entries, symlinks included, are not listed, nor is a regular
-    // file's time alone, which a Commit does not record
-    for path in [
-        "/a/f6",
-        "/a/still",
-        "/a/sub/up",
-        "/a/sub/g0",
-        "/a/f0",
-        "/b/f0",
-        "/z",
-    ] {
+    // unchanged entries, symlinks included, are not listed
+    for path in ["/a/still", "/a/sub/up", "/a/sub/g0", "/a/f0", "/b/f0", "/z"] {
         assert!(listed.iter().all(|item| item.0 != path), "{path} listed");
     }
     fixture.cleanup();

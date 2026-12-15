@@ -36,7 +36,7 @@ pub const RETAINED: &str = "worker.retained";
 pub const WAIT: Duration = Duration::from_secs(5);
 
 /// Why no call replaces a worker.
-const REPLACE: &str = "no proven remedy (D6): replacing a worker is `machine stop` then `machine start`, and no proof test covers it yet";
+const REPLACE: &str = "no proven remedy (D6): a worker that does not answer is replaced by `machine stop` then `machine start`, one of another build by `machine start`, which keeps its Sandboxes; no proof test covers either here yet";
 
 fn error(check: &'static str, message: impl Into<String>, evidence: SdkValue) -> Verdict {
     (Verdict::found(Status::Error, check, message).evidence(evidence)).no_fix(REPLACE)

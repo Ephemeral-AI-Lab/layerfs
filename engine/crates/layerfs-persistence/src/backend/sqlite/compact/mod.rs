@@ -54,6 +54,6 @@ pub use receipt::receipt;
 pub use repack::Rewritten;
 pub use space::{reserve, trim};
 pub use staged::{PackScan, StagedLocators};
-pub use types::io_error;
+pub use types::{db_error, io_error};
 pub use values::verify as verify_inode_blocks;
 pub use window::{staged_windows, windows, Window, GAP_BYTES, WINDOW_BYTES};

@@ -41,12 +41,6 @@ pub fn claimed(home: &Path, store: &str, name: &str) -> Result<bool> {
     Ok(op.is_some_and(|op| op.name() == INIT && op.mine()))
 }
 
-/// Clears the owner of `op` so the returned call leaves no running lock in this process.
-pub(crate) fn unowned(op: Op) -> Op {
-    let fields = layerfs_home::disk::with_field(op.to_record().clone(), "owner", SdkValue::Null);
-    Op::decode(&fields).unwrap_or(op)
-}
-
 /// Claims project `name` of Store `store` for an Init of this process:
 /// under the home's lock its entry folder is made and its record written
 /// holding the Init's `op` at `phase`. An entry already there is
@@ -135,7 +129,7 @@ pub fn uncertain(home: &Path, store: &str, name: &str, message: &str, log: bool)
     };
     match record.op() {
         Some(op) if op.mine() => {
-            let op = unowned(op.as_uncertain());
+            let op = op.as_uncertain().unowned();
             if log {
                 op.log_uncertain(home, "project", &format!("{store}/{name}"), message);
             }
@@ -197,15 +191,67 @@ pub fn remove_unrecorded_entry(home: &Path, store: &str, name: &str) -> Result<b
 /// `Unknown`, or `Failed` when `local` (a local add keeps its entry for
 /// diagnosis on a failure it cannot classify): its `op` is marked
 /// uncertain, and logged when `local` (a worker's Init logged its copy's
-/// line). Any other refusal is certain and removes the entry.
-pub fn settle_init<T>(home: &Path, store: &str, name: &str, outcome: &Result<T>, local: bool) {
+/// line). Any other refusal is certain and removes the entry. A copy sent
+/// to a machine is recorded `init_staged` first; when that record cannot
+/// be written the entry is kept (its `op` uncertain, for the next call to
+/// settle). Answers the Init's own `outcome`: a settle that fails never
+/// replaces it, so an `Unknown` stays `Unknown`; the failure is answered
+/// beside it (S4), in the message and as `detail.settle { code, message }`.
+/// A `Stopped` that already carries `detail.settle` (a worker Init stopped
+/// before its request, whose copy could not be discarded or recorded or
+/// whose entry could not be removed, `init/run.rs` `stopped_with`) is
+/// answered as it is and its entry left as that failure left it: settling
+/// it again could remove the entry of a copy nothing records. Its `op` is
+/// marked uncertain and no longer this process's here ([`uncertain`]), so
+/// another process's call settles it while this one goes on (a Node SDK or
+/// MCP process); when even that cannot be written it stays this process's
+/// until it ends, the next call settles it then, and the mark's failure is
+/// answered beside the first (`; marking it uncertain failed too: …`;
+/// #373 review 1).
+pub fn settle_init<T>(
+    home: &Path,
+    store: &str,
+    name: &str,
+    outcome: Result<T>,
+    local: bool,
+) -> Result<T> {
     let Err(refusal) = outcome else {
-        return;
+        return outcome;
     };
-    let record = ProjectRecord::read(home, store, name).ok().flatten();
+    if refusal.code == "Stopped" && refusal.detail.get("settle").is_some() {
+        return Err(
+            match uncertain(home, store, name, &refusal.message, false) {
+                Ok(()) => refusal,
+                Err(failure) => crate::admin::record::intent::beside(
+                    refusal,
+                    crate::admin::record::intent::Beside::Mark,
+                    &failure,
+                ),
+            },
+        );
+    }
+    match settle_refused(home, store, name, &refusal, local) {
+        Ok(()) => Err(refusal),
+        Err(failure) => Err(crate::admin::record::intent::beside(
+            refusal,
+            crate::admin::record::intent::Beside::Settle,
+            &failure,
+        )),
+    }
+}
+
+/// [`settle_init`] for a refused Init: settles its claim by `refusal`.
+fn settle_refused(
+    home: &Path,
+    store: &str,
+    name: &str,
+    refusal: &SdkRefusal,
+    local: bool,
+) -> Result<()> {
+    let record = ProjectRecord::read(home, store, name)?;
     let op = record.and_then(|record| record.op());
     let Some(op) = op.filter(|op| op.name() == INIT && op.mine()) else {
-        return;
+        return Ok(());
     };
     if (op.phase() == "send" && refusal.code == "Unknown")
         || (op.phase() == "install"
@@ -215,18 +261,9 @@ pub fn settle_init<T>(home: &Path, store: &str, name: &str, outcome: &Result<T>,
         if let (Some(machine), Some(copy)) =
             (op.args().get_text("machine"), op.args().get_text("copy"))
         {
-            let _ = crate::admin::record::settle::record_init_staged(
-                home,
-                store,
-                machine,
-                op.id(),
-                layerfs_home::disk::now_ms(),
-                name,
-                copy,
-            );
+            record_staged(home, (store, name), &op, machine, copy)?;
         }
-        let _ = abandon(home, store, name);
-        return;
+        return abandon(home, store, name);
     }
     let installing = op.phase() == "install";
     let unknown = match refusal.code.as_str() {
@@ -235,8 +272,35 @@ pub fn settle_init<T>(home: &Path, store: &str, name: &str, outcome: &Result<T>,
         _ => false,
     };
     let log = local && refusal.code != "Stopped";
-    let _ = match installing && unknown {
+    match installing && unknown {
         true => uncertain(home, store, name, &refusal.message, log),
         false => abandon(home, store, name),
+    }
+}
+
+/// Records the Init `op`'s copy `copy` on `machine` as an `init_staged`
+/// leftover of Store `store`. When it cannot be recorded the entry is kept
+/// with its `op` uncertain and no longer this process's (so no abandon
+/// removes it and the next call settles it) and the failure is answered.
+pub(crate) fn record_staged(
+    home: &Path,
+    (store, name): (&str, &str),
+    op: &Op,
+    machine: &str,
+    copy: &str,
+) -> Result<()> {
+    let now = layerfs_home::disk::now_ms();
+    let Err(refusal) = crate::admin::record::settle::record_init_staged(
+        home,
+        store,
+        machine,
+        op.id(),
+        now,
+        name,
+        copy,
+    ) else {
+        return Ok(());
     };
+    uncertain(home, store, name, &refusal.message, false)?;
+    Err(refusal)
 }

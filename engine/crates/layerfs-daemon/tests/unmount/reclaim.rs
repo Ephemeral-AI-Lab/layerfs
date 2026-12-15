@@ -138,6 +138,7 @@ fn committed_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let done = fixture
         .service
         .execute_control(&Request::Commit(CommitControl {
+            caller: None,
             token,
             force: false,
             message: None,

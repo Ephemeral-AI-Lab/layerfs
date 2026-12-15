@@ -306,14 +306,26 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
     let home = home();
     let ours = "1111111111111111111111111111111111111111";
     let theirs = "2222222222222222222222222222222222222222";
-    let daemon = home.join("layerfs-daemon");
+    // the host daemon is the one beside the CLI; a test binary has none, so
+    // LAYERFS_BUILD names a build folder holding it (no record does: an
+    // older home's `daemon` is ignored, as the one recorded here)
+    let build = home.join("build");
+    let daemon = match cfg!(target_os = "linux") {
+        true => build
+            .join("bundle")
+            .join(format!("linux-{}", std::env::consts::ARCH)),
+        false => build.join("bin"),
+    }
+    .join("layerfs-daemon");
+    std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
     daemon_file(&daemon, theirs, 0o755);
     let shown = daemon.display().to_string();
+    std::env::set_var("LAYERFS_BUILD", &build);
     let fields = |extra: Vec<(&'static str, SdkValue)>| {
         let mut all = vec![
             ("name", t(HOST_MACHINE)),
             ("platform", t("host")),
-            ("daemon", t(&shown)),
+            ("daemon", t("/an/older/home/s/layerfs-daemon")),
         ];
         all.extend(extra);
         all
@@ -334,14 +346,10 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
         .as_deref()
         .unwrap()
         .contains("was built from 22222222, this build from 11111111"));
-    assert_eq!(other.evidence.get_text("source"), Some("recorded"));
+    assert_eq!(other.evidence.get_text("source"), Some("env:LAYERFS_BUILD"));
+    assert_eq!(other.evidence.get_text("path"), Some(shown.as_str()));
     assert_eq!(other.evidence.get_text("commit"), Some(theirs));
     assert_eq!(other.evidence.get("matches"), Some(&SdkValue::Bool(false)));
-    assert!(other
-        .no_fix_reason
-        .as_deref()
-        .unwrap()
-        .contains("machine update"));
     // the same commit; a build that cannot compare
     assert_eq!(
         machine_with(&home, HOST_MACHINE, &with(theirs)),
@@ -356,10 +364,11 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
     let found = machine_with(&home, HOST_MACHINE, &with(ours));
     is(&found, Status::Warning, "machine.daemon");
     record(&home, HOST_MACHINE, fields(vec![]));
-    // a recorded daemon that cannot run, or is not there: an error
+    // a daemon that cannot run, or is not there: a warning (no record
+    // chose it)
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o644)).unwrap();
     let plain = machine(&home, HOST_MACHINE);
-    is(&plain, Status::Error, "machine.daemon");
+    is(&plain, Status::Warning, "machine.daemon");
     assert!(plain
         .message
         .as_deref()
@@ -367,7 +376,8 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
         .contains("is not executable"));
     std::fs::remove_file(&daemon).unwrap();
     let gone = machine(&home, HOST_MACHINE);
-    is(&gone, Status::Error, "machine.daemon");
+    std::env::remove_var("LAYERFS_BUILD");
+    is(&gone, Status::Warning, "machine.daemon");
     assert_eq!(gone.evidence.get("present"), Some(&SdkValue::Bool(false)));
     assert_eq!(gone.evidence.get_text("path"), Some(shown.as_str()));
     std::fs::remove_dir_all(home).unwrap();

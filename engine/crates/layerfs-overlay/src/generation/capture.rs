@@ -77,12 +77,6 @@ impl Overlay {
                 current.dirty_directory_entries = 0;
                 Ok(())
             })?;
-            // Kept rows are frozen with the generation; construction of this
-            // capture carries them again.
-            let kept: Vec<i64> = self.open.borrow().kept_live.rows.keys().copied().collect();
-            for serial in kept {
-                self.open.borrow_mut().kept_live.remove(serial);
-            }
             Ok(Capture {
                 engine: self.identity,
                 generation: state.active,
@@ -105,34 +99,16 @@ impl Overlay {
     }
     /// Changed inodes of the active generation after `after`, from the same
     /// indexed window a capture reads. A diagnostic observation: membership
-    /// may change between windows. A row carried for an mtime-only capture
-    /// ([`Self::keep_live_row`]) and not written since is no change and is
-    /// left out; a window of only such rows reads on, so an empty answer
-    /// still means the end.
+    /// may change between windows.
     pub fn active_inodes(&self, after: u64) -> OverlayResult<Vec<Inode>> {
         let state = self.live()?;
-        let mut after = after;
-        loop {
-            let window = self.query(
-                StatementKind::Capture,
-                sql::INODE_CAPTURE,
-                &[&state.active.0, &integer(after)?],
-                24,
-                inode::decode,
-            )?;
-            let Some(last) = window.last() else {
-                return Ok(window);
-            };
-            after = last.serial;
-            let open = self.open.borrow();
-            let kept = |row: &Inode| {
-                i64::try_from(row.serial).is_ok_and(|key| open.kept_live.rows.contains_key(&key))
-            };
-            let changed: Vec<Inode> = window.into_iter().filter(|row| !kept(row)).collect();
-            if !changed.is_empty() {
-                return Ok(changed);
-            }
-        }
+        self.query(
+            StatementKind::Capture,
+            sql::INODE_CAPTURE,
+            &[&state.active.0, &integer(after)?],
+            24,
+            inode::decode,
+        )
     }
     /// Changed name bindings of the active generation after `(parent, name)`,
     /// as [`Self::active_inodes`] observes inodes.
@@ -154,9 +130,7 @@ impl Overlay {
         )
     }
     /// The serials of `changed` that a changed row of the active generation
-    /// overlaps: an inode row of the serial, or a name binding under it. A
-    /// row carried for an mtime-only capture ([`Self::keep_live_row`]) and
-    /// not written since is no change, as in [`Self::active_inodes`]. Two
+    /// overlaps: an inode row of the serial, or a name binding under it. Two
     /// index seeks per serial: the work follows the list, not the rows
     /// written since the capture (#776 R3).
     pub fn active_overlap(&self, changed: &[u64]) -> OverlayResult<Vec<u64>> {
@@ -174,9 +148,7 @@ impl Overlay {
                 )?;
                 Ok(!rows.is_empty())
             };
-            let kept = self.open.borrow().kept_live.rows.contains_key(&key);
-            if (!kept && probe(sql::INODE_IN_GENERATION)?) || probe(sql::ENTRY_UNDER_IN_GENERATION)?
-            {
+            if probe(sql::INODE_IN_GENERATION)? || probe(sql::ENTRY_UNDER_IN_GENERATION)? {
                 overlap.push(serial);
             }
         }

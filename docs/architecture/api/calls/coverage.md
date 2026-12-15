@@ -46,7 +46,7 @@ Front-end problems: none.
 | --- | --- | --- | --- | --- | --- |
 | `home.init` | - | adopt | yes | yes | admin |
 | `home.get` | - | - | yes | yes | admin |
-| `home.log` | - | call, project, client, tag, outcome, since, limit, cursor | yes | yes | admin |
+| `home.log` | - | call, project, client, tag, store, outcome, by, workspace, not_by, not_tag, untagged, writes, since, limit, cursor | yes | yes | admin |
 | `home.clear_log` | - | - | yes | yes | admin |
 | `home.doctor` | - | full, on_progress() | yes | yes (--progress) | admin |
 | `home.move` | to | - | yes | yes | admin |
@@ -68,20 +68,20 @@ Front-end problems: none.
 | `commit.list` | project, branch | at, limit, cursor | yes | yes | yes |
 | `commit.get` | project, commit | branch | yes | yes | admin |
 | `commit.diff` | project, ref | from, path, limit, cursor | yes | yes | yes |
-| `file.read` | project, branch, path | at, line, limit | yes | yes | yes |
+| `file.read` | project, branch, path | at, line, limit, offset, offset_proof | yes | yes | yes |
 | `file.stat` | project, branch, path | at | yes | yes | admin |
 | `file.list` | project, branch, path | at, limit, cursor | yes | yes | yes |
-| `file.glob` | project, branch, pattern, ?path | exclude, at, limit, cursor | yes | yes | yes |
+| `file.glob` | project, branch, pattern, ?path | patterns, exclude, at, limit, cursor | yes | yes | yes |
 | `file.grep` | project, branch, pattern, ?path | include, exclude, ignore_case, fixed, after_context, before_context, context, files_only, count, paths, at, limit, cursor | yes | yes | yes |
 | `file.history` | project, branch, path | at, traversal, limit, cursor | yes | yes | admin |
 | `file.blame` | project, branch, path | at, line, limit | yes | yes | admin |
-| `file.write` | project, branch, path, content | mode, expected, message | yes | yes (stdin/--from) | yes |
-| `file.edit` | project, branch, path | old_string, new_string, replace_all, expected, message | yes | yes | yes |
-| `file.rm` | project, branch, path | recursive, expected, message | yes | yes | yes |
+| `file.write` | project, branch, path, content | mode, create, expected, unchanged_since, message | yes | yes (stdin/--from) | yes |
+| `file.edit` | project, branch, path | old_string, new_string, replace_all, expected, unchanged_since, message | yes | yes | yes |
+| `file.rm` | project, branch, path | recursive, expected, unchanged_since, message | yes | yes | yes |
 | `file.mkdir` | project, branch, path | mode, expected, message | yes | yes | admin |
-| `file.mv` | project, branch, from, to | expected, message | yes | yes | yes |
-| `file.cp` | project, branch, from, to | expected, message | yes | yes | admin |
-| `file.apply` | project, branch, changes | expected, message | yes | yes (stdin/--from, --patch) | admin |
+| `file.mv` | project, branch, from, to | expected, unchanged_since, message | yes | yes | yes |
+| `file.cp` | project, branch, path, to | from, overwrite, expected, unchanged_since, message | yes | yes | admin |
+| `file.apply` | project, branch, changes | expected, unchanged_since, message | yes | yes (stdin/--from, --patch) | admin |
 | `sandbox.create` | name | machine, image, workspaces, on_progress() | yes | yes (--progress) | yes |
 | `sandbox.list` | - | project, machine, limit, cursor | yes | yes | admin |
 | `sandbox.get` | sandbox | - | yes | yes | admin |
@@ -90,8 +90,8 @@ Front-end problems: none.
 | `sandbox.log` | sandbox | store, limit, cursor | yes | yes | admin |
 | `sandbox.tree` | sandbox | full | yes | yes | admin |
 | `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
-| `workspace.list` | - | sandbox, limit, cursor | yes | yes | yes |
-| `workspace.mount` | project, branch | sandbox, host, path, name, writeback | yes | yes | admin |
+| `workspace.list` | - | sandbox, project, by, limit, cursor | yes | yes | yes |
+| `workspace.mount` | project, branch | sandbox, host, path, name, writeback, allow_other, force | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes |
@@ -111,7 +111,7 @@ Front-end problems: none.
 | `machine.stop` | machine | force, on_progress() | yes | yes (--progress) | admin |
 | `machine.create` | name, platform | cpus, memory, disk, image, os_image, on_progress() | yes | yes (--progress) | admin |
 | `machine.remove` | machine | on_progress() | yes | yes (--progress) | admin |
-| `machine.update` | machine | cpus, memory, image, docker, wsl, daemon, workspaces | yes | yes | admin |
+| `machine.update` | machine | cpus, memory, image, docker, wsl, workspaces | yes | yes | admin |
 | `machine.tree` | machine | full | yes | yes | admin |
 | `machine.doctor` | machine | full, on_progress() | yes | yes (--progress) | admin |
 | `store.list` | - | machine | yes | yes | admin |
@@ -149,7 +149,7 @@ These are not calls and are not in the matrix.
 | a client with a LayerFS root and folder scope | `client({ root, scope })`, frozen | `--scope`, `--scope-project`, `--scope-branch`; the root is `LAYERFS_ROOT` only |
 | the module-level default client | `layerfs.<family>` | — |
 | `close` | `close()` | none: the command closes its idle Stores after every call |
-| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 (`130` for `Stopped`) |
+| the error | `LayerFSError { code, message, fix, detail }` and the next-call fields | JSON `{ error, message, fix, … }` on stderr (`detail` with `--detail`), exit 125 (`130` for `Stopped`; `3` when a second signal ends the process before its answer is written in full) |
 | `--text`, `--from`, `--NAME-from`, `-m`, `--password-stdin`, `--key-stdin` | — | readable output; content, JSON and text options from a file; `-m` is `--message`; a secret from stdin |
 | `layerfs worker` | — | serve a machine's worker |
 
@@ -158,7 +158,7 @@ These are not calls and are not in the matrix.
 | Difference | Why |
 | --- | --- |
 | The CLI reads a content or JSON positional (`file.write` content, `file.apply` changes) from stdin or `--from`, and an optional text option `--x` also from `--x-from <file>`; UTF-8 stdin is text, anything else bytes | a shell word cannot carry binary data or a document |
-| A wrong command line is exit 2 with plain text on stderr (unknown option, wrong positional count, a word not of its kind, unreadable JSON, a whole number beyond signed 64 bits); the packages refuse the same input `InvalidInput`. A library refusal is exit 125 (`130` when `Stopped`) with the packages' `{ error, message, fix, … }` | the command line is parsed against the table before the library is called |
+| A wrong command line is exit 2 with plain text on stderr (unknown option, wrong positional count, a word not of its kind, unreadable JSON, a whole number beyond signed 64 bits); the packages refuse the same input `InvalidInput`. A library refusal is exit 125 (`130` when `Stopped`; `3` when a second signal ends the process before its answer is written in full) with the packages' `{ error, message, fix, … }` | the command line is parsed against the table before the library is called |
 | The CLI has no `null` and no typed values: an omitted argument is omitted, a word is read by its kind, and a positional cannot be left out before one that is given | words are text |
 | Whole numbers: Node takes a safe-integer `number` or a `bigint`; the CLI a signed 64-bit decimal. The library reads signed 64 bits; the engine accepts line numbers, limits and modes only as safe integers | JavaScript numbers are doubles |
 | Function options exist in Node only, never cross into the library, and are `--progress` and `--stream` on the command line | a callback cannot cross a process |
@@ -204,7 +204,7 @@ filesystem with SQLite locks (`TMPDIR` on ext4, xfs or btrfs). Each test
 command runs under a wall limit of at most 120 s.
 
 ```text
-cargo +1.85.1 build --locked --offline -p layerfs-cli -p layerfs-node
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-node
 node api/scripts/native-addon.mjs --debug          # api/node/layerfs.node
 node api/scripts/coverage-doc.mjs                  # rewrite the matrix
 node api/scripts/coverage-doc.mjs --check          # fail when it is stale

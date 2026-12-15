@@ -237,11 +237,9 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     let forward = listed(&list, "fwd");
     assert_eq!(forward.get_text("state"), Some("broken"), "{forward:?}");
     assert_eq!(forward.get_text("reason"), Some("not_answering"));
-    // a start does not replace a worker that runs and does not answer
-    assert_eq!(
-        forward.get_text("fix"),
-        Some("layerfs machine stop fwd && layerfs machine start fwd")
-    );
+    // a start replaces a worker that runs and does not answer, closing
+    // the Sandboxes on the machine; named, never a runnable fix (review F5)
+    assert_eq!(forward.get_text("fix"), None);
     assert_eq!(listed(&list, "up").get_text("state"), Some("ready"));
     assert_eq!(fwd.join().unwrap(), None);
     assert_eq!(up.join().unwrap(), Some(false), "the probe sent a request");
@@ -312,15 +310,31 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     );
     let got = call(&home, "machine.get", &[("machine", "old")], true);
     assert_eq!(got.get_text("reason"), Some("outdated"), "{got:?}");
-    assert_eq!(
-        got.get_text("fix"),
-        Some("layerfs machine stop old && layerfs machine start old")
-    );
+    // a start replaces it, closing its Sandboxes; never a runnable fix
+    // (review F5)
+    assert_eq!(got.get_text("fix"), None);
+    // the verdict is a plain `reason`
+    assert_eq!(record(&home, "old").get_text("reason"), Some("outdated"));
     let worker = got.get("live").unwrap().get("worker").unwrap();
     assert_eq!(worker.get("protocol"), Some(&SdkValue::Null), "{worker:?}");
     assert_eq!(deny.join().unwrap(), None);
     assert_eq!(mute.join().unwrap(), None);
     assert_eq!(old.join().unwrap(), Some(false));
+
+    // a live read that finds this build's worker mends the recorded
+    // `outdated`: the record goes back to ready, with no `reason`
+    let moved = generation(&home);
+    let fine = endpoint(&home, "old", Meet::Answer);
+    let got = call(&home, "machine.get", &[("machine", "old")], true);
+    assert_eq!(got.get_text("state"), Some("ready"), "{got:?}");
+    let kept = record(&home, "old");
+    assert_eq!(kept.get("reason"), None, "{kept:?}");
+    assert_ne!(generation(&home), moved);
+    assert_eq!(
+        fine.join().unwrap(),
+        Some(false),
+        "the probe sent a request"
+    );
 
     // a dead start op never answers unresolved and is preserved by read-only checks;
     // the next machine write settles it into `last_op`.

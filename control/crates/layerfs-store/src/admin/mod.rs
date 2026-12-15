@@ -9,6 +9,7 @@ pub mod maintenance;
 pub mod open;
 pub mod record;
 pub mod route;
+pub mod stage;
 pub mod status;
 pub mod verify;
 pub mod with_users;

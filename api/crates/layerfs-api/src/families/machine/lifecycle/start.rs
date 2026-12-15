@@ -11,11 +11,14 @@ use layerfs_home::reply::outcome::Outcome;
 #[cfg(feature = "machine")]
 use layerfs_protocol::sdk::SdkValue;
 
-/// Its answer: `ok`, or `unchanged` when it was running already.
+/// Its answer: `ok`, or `unchanged` when its worker answered and is this
+/// build's; a start that started its worker from the bundle also names the
+/// Sandboxes it closed (`closed`), with a sentence of `left` for each it
+/// skipped or could not close.
 const FORM: Form = Form::of(
     &[],
-    &["ok", "unchanged"],
-    &["ok", "unchanged", "outcome", "machine"],
+    &["ok", "unchanged", "closed", "left"],
+    &["ok", "unchanged", "outcome", "machine", "closed", "left"],
 );
 
 /// Its table entry.

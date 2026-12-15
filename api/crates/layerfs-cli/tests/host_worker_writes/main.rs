@@ -1,4 +1,5 @@
 mod bounds;
+mod empty_guards;
 #[path = "../support/host_worker.rs"]
 mod fixture;
 #[path = "../../../layerfs-api/tests/support/postgres_url.rs"]

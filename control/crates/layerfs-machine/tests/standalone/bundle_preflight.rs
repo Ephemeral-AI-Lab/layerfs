@@ -5,9 +5,11 @@ use std::fs;
 
 #[test]
 fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
-    let dir = std::env::temp_dir().join(format!("lfs-bundle-preflight-{}", std::process::id()));
+    // a build folder whose bundle is `bundle/linux-<arch>/`
+    let build = std::env::temp_dir().join(format!("lfs-bundle-preflight-{}", std::process::id()));
+    let dir = (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH));
     fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("LAYERFS_BUNDLE", &dir);
+    std::env::set_var("LAYERFS_BUILD", &build);
     let write = |extra: &str| {
         fs::write(
             dir.join("bundle.json"),
@@ -29,60 +31,32 @@ fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
     write("");
     assert_eq!(bundle::bundle().unwrap().hash, "abcd");
     // a bundle sealed from another commit than this build's is refused;
-    // a build that names no commit cannot tell, and takes it
+    // a build that names no commit cannot tell, and takes it. No other
+    // place is looked in, so there is no fix
     let other = "0".repeat(40);
     write(&format!(r#","source":{{"head":"{other}","dirty":false}}"#));
     match option_env!("LAYERFS_BUILD_COMMIT").filter(|c| c.len() == 40) {
         Some(ours) => {
-            // no bundle of this build where LayerFS looks: no command fixes
-            // it, and the message says so (RT5 note 4)
-            let cache = dir.join("cache");
-            std::env::set_var("XDG_CACHE_HOME", &cache);
             let refusal = bundle::bundle().unwrap_err();
             assert_eq!(refusal.code, "Unavailable");
-            assert!(refusal.message.contains("was sealed from 0000000000"));
             assert!(
-                refusal.message.contains("no bundle of this build is where"),
+                refusal.message.contains("is build 0000000000"),
+                "{refusal:?}"
+            );
+            assert!(
+                refusal.message.contains("python3 tools/linux_bundle.py"),
                 "{}",
                 refusal.message
             );
             assert_eq!(refusal.detail.get("fix"), None, "{refusal:?}");
-            // this build's bundle in the cache: unsetting LAYERFS_BUNDLE
-            // reaches it
-            let own = (cache.join("layerfs/bundle"))
-                .join(env!("CARGO_PKG_VERSION"))
-                .join(format!("linux-{}", std::env::consts::ARCH));
-            fs::create_dir_all(&own).unwrap();
-            let sealed = |head: &str| {
-                let manifest = format!(r#"{{"hash":"own","source":{{"head":"{head}"}}}}"#);
-                fs::write(own.join("bundle.json"), manifest).unwrap();
-            };
-            sealed(ours);
-            let refusal = bundle::bundle().unwrap_err();
-            assert_eq!(refusal.code, "Unavailable");
-            assert_eq!(refusal.detail.get_text("fix"), Some("unset LAYERFS_BUNDLE"));
-            let at = own.display().to_string();
-            assert!(refusal.message.contains(&at), "{}", refusal.message);
-            // unset, the cache's own is taken
-            std::env::remove_var("LAYERFS_BUNDLE");
-            assert_eq!(bundle::bundle().unwrap().hash, "own");
-            // the cache's of another build, found with LAYERFS_BUNDLE unset:
-            // no other place holds this build's, so no fix
-            sealed(&other);
-            let refusal = bundle::bundle().unwrap_err();
-            assert_eq!(refusal.code, "Unavailable");
-            assert!(refusal.message.contains(&at), "{}", refusal.message);
-            assert_eq!(refusal.detail.get("fix"), None, "{refusal:?}");
-            std::env::set_var("LAYERFS_BUNDLE", &dir);
-            std::env::remove_var("XDG_CACHE_HOME");
             write(&format!(r#","source":{{"head":"{ours}","dirty":false}}"#));
             assert_eq!(bundle::bundle().unwrap().hash, "abcd");
         }
         None => assert_eq!(bundle::bundle().unwrap().hash, "abcd"),
     }
     assert_eq!(
-        layerfs_machine::bundle_place("linux").unwrap(),
-        (dir.clone(), "env:LAYERFS_BUNDLE")
+        layerfs_machine::bundle_place().unwrap(),
+        (dir.clone(), "env:LAYERFS_BUILD")
     );
     let cache = dir.join("cache");
     std::env::set_var("XDG_CACHE_HOME", &cache);
@@ -125,6 +99,6 @@ fn manifest_protocol_and_architecture_are_checked_while_legacy_is_readable() {
         Some(image.to_str().unwrap().to_owned())
     );
     std::env::remove_var("XDG_CACHE_HOME");
-    std::env::remove_var("LAYERFS_BUNDLE");
-    fs::remove_dir_all(dir).unwrap();
+    std::env::remove_var("LAYERFS_BUILD");
+    fs::remove_dir_all(build).unwrap();
 }

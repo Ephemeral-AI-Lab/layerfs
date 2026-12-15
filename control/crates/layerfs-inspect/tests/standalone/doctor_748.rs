@@ -39,8 +39,8 @@ fn a_removed_sandbox_s_holder_gives_store_mount_holders_and_others_are_a_notice(
     hold(&home.root, "s", 0x75, ("dk", "docker"), &healthy);
     assert_eq!(probe(&home.root, Kind::Store, "s"), Verdict::ok());
 
-    // `machine stop dev --force` ended sb's runtime with its VM, then
-    // `sandbox remove sb`: its records go, its mount admission stays
+    // `machine stop dev` stopped its VM and closed sb by its records: its
+    // records go, its mount admission stays
     machine(&home.root, "dev", "stopped");
     sandbox(&home.root, "sb", "dev", &ours, true);
     remove_sandbox(&home.root, "sb");

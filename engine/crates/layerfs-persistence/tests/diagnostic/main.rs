@@ -7,6 +7,7 @@ mod inventory;
 mod namespace;
 mod overwrite;
 mod schema;
+mod sidecars;
 mod snapshot;
 mod sqlite_structure;
 mod store;

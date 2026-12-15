@@ -402,3 +402,137 @@ fn more_than_64_holders_are_not_checked() {
     assert_eq!(verdict.check, Some("store.mount_holders"));
     assert_eq!(verdict.reason, Some(Reason::Incomplete));
 }
+
+/// Store `s`'s record with `op` and `leftovers` (stopfix J3).
+fn left_behind(home: &Path, op: Option<SdkValue>, leftovers: Vec<SdkValue>) {
+    use layerfs_store::admin::record::store::StoreRecord;
+    let mut record = StoreRecord::read(home, "s").unwrap().unwrap();
+    if let Some(op) = op {
+        record = record.with("op", op);
+    }
+    record = (record.with("leftovers", SdkValue::List(leftovers))).with(
+        "last_transfer",
+        SdkValue::map([
+            ("call", t("store.move")),
+            ("from", t("dev")),
+            ("to", t(layerfs_home::names::HOST_MACHINE)),
+            ("bytes", SdkValue::Int(4096)),
+        ]),
+    );
+    record.write(home).unwrap();
+}
+
+fn leftover(kind: &str, on: &str) -> SdkValue {
+    SdkValue::map([
+        ("kind", t(kind)),
+        ("on", t(on)),
+        ("by", t("op-dead")),
+        ("at", SdkValue::Int(1_700_000_000_000)),
+    ])
+}
+
+#[test]
+fn a_dead_operation_and_leftovers_are_a_warning_that_names_the_call_and_changes_nothing() {
+    use layerfs_home::record::intent::Op;
+    let home = Home::new("left");
+    if !native_store(&home.root, "s") {
+        return;
+    }
+    let here = (layerfs_store::admin::record::store::StoreRecord::read(&home.root, "s"))
+        .unwrap()
+        .unwrap()
+        .machine()
+        .unwrap();
+    let dead = Op::begin("store.upgrade", "convert", SdkValue::Null)
+        .unwrap()
+        .unowned()
+        .as_uncertain();
+    let rows = vec![
+        leftover("restore_staging", &here),
+        leftover("partial", &here),
+        leftover("store_copy", "dev"),
+    ];
+    left_behind(&home.root, Some(dead.to_record().clone()), rows);
+    let incoming = paths::store_file(&home.root, "s").with_file_name("store.sqlite.incoming");
+    std::fs::write(&incoming, b"partial").unwrap();
+    let record = paths::store_record(&home.root, "s");
+    let before = std::fs::read(&record).unwrap();
+
+    let verdict = store(&home.root, "s");
+    unfixed(&verdict, Status::Warning, "store.leftovers");
+    let op = verdict.evidence.get("op").cloned().unwrap_or_default();
+    assert_eq!(op.get_text("name"), Some("store.upgrade"), "{verdict:?}");
+    assert_eq!(op.get_text("phase"), Some("convert"), "{verdict:?}");
+    assert_eq!(op.get_text("id"), Some(dead.id()), "{verdict:?}");
+    assert_eq!(op.get_text("standing"), Some("unresolved"), "{verdict:?}");
+    assert_eq!(text(&verdict, "settled_by"), Some("store.compact"));
+    assert_eq!(text(&verdict, "cleaned_by"), Some("store.compact"));
+    // the rows and sizes `store get` shows: the move's bytes for its copy,
+    // the file's for a partial copy here, none for a restore folder
+    let Some(SdkValue::List(shown)) = verdict.evidence.get("leftovers") else {
+        panic!("{verdict:?}");
+    };
+    let sizes: Vec<(&str, &str, Option<i64>)> = (shown.iter())
+        .map(|row| {
+            let kind = row.get_text("kind").unwrap_or_default();
+            (
+                kind,
+                row.get_text("on").unwrap_or_default(),
+                row.get_int("size"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            ("restore_staging", here.as_str(), None),
+            ("partial", here.as_str(), Some(7)),
+            ("store_copy", "dev", Some(4096)),
+        ],
+        "{verdict:?}"
+    );
+    assert_eq!(verdict.evidence.get_int("leftover_bytes"), Some(4103));
+    let get = layerfs_store::admin::status::get::leftovers_shown(
+        &home.root,
+        &layerfs_store::admin::record::store::StoreRecord::read(&home.root, "s")
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(verdict.evidence.get("leftovers"), Some(&get.0));
+    let message = verdict.message.clone().unwrap_or_default();
+    assert!(message.contains("layerfs store compact s"), "{message}");
+    let why = verdict.no_fix_reason.clone().unwrap_or_default();
+    assert!(why.contains("layerfs store compact s"), "{why}");
+    // read-only: the record and the bytes are as they were
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert!(incoming.exists());
+}
+
+#[test]
+fn a_running_operation_and_a_settled_one_are_no_leftover_finding() {
+    use layerfs_home::record::intent::Op;
+    let home = Home::new("running");
+    if !native_store(&home.root, "s") {
+        return;
+    }
+    // this process runs it: not dead, and nothing is left
+    let mine = Op::begin("store.compact", "build", SdkValue::Null).unwrap();
+    left_behind(&home.root, Some(mine.to_record().clone()), Vec::new());
+    let verdict = store(&home.root, "s");
+    assert_ne!(verdict.check, Some("store.leftovers"), "{verdict:?}");
+    // a dead one settled into `last_op` is history, not a finding
+    let record = layerfs_store::admin::record::store::StoreRecord::read(&home.root, "s")
+        .unwrap()
+        .unwrap();
+    let settled = record.without("op").with(
+        "last_op",
+        SdkValue::map([
+            ("name", t("store.compact")),
+            ("phase", t("build")),
+            ("at", SdkValue::Int(1)),
+            ("outcome", t("stopped")),
+        ]),
+    );
+    settled.write(&home.root).unwrap();
+    assert_eq!(store(&home.root, "s"), Verdict::ok());
+}

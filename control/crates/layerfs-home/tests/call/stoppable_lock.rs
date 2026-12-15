@@ -1,3 +1,6 @@
+// Linux only: the waiter's thread id and its blocked state come from
+// `gettid` and `/proc/self/task/<tid>/{stat,wchan}`.
+#![cfg(target_os = "linux")]
 use layerfs_home::disk::layout;
 use layerfs_home::lock::flock::{try_lock, unlock};
 use layerfs_home::lock::{entity, home};
@@ -7,14 +10,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 fn thread_os_tid() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        0
-    }
+    u64::try_from(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap()
 }
 
 fn wait_until_blocked(tid: &AtomicU64, expect_wchan: &[&str]) {
@@ -25,33 +21,23 @@ fn wait_until_blocked(tid: &AtomicU64, expect_wchan: &[&str]) {
         std::thread::yield_now();
         os_tid = tid.load(Ordering::Acquire);
     }
-    #[cfg(target_os = "linux")]
-    {
-        let stat_path = format!("/proc/self/task/{os_tid}/stat");
-        let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "thread {os_tid} never blocked in {expect_wchan:?}"
-            );
-            let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
-            let state = stat
-                .rsplit_once(')')
-                .and_then(|(_, rest)| rest.split_whitespace().next())
-                .unwrap_or("");
-            let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
-            if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
-                return;
-            }
-            std::thread::yield_now();
+    let stat_path = format!("/proc/self/task/{os_tid}/stat");
+    let wchan_path = format!("/proc/self/task/{os_tid}/wchan");
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "thread {os_tid} never blocked in {expect_wchan:?}"
+        );
+        let stat = std::fs::read_to_string(&stat_path).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("");
+        let wchan = std::fs::read_to_string(&wchan_path).unwrap_or_default();
+        if state == "S" && expect_wchan.iter().any(|name| wchan.contains(name)) {
+            return;
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (os_tid, expect_wchan);
-        for _ in 0..1024 {
-            std::thread::yield_now();
-        }
+        std::thread::yield_now();
     }
 }
 

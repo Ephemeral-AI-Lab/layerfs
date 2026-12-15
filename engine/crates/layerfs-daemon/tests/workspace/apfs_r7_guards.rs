@@ -90,6 +90,7 @@ fn commit_ws(service: &Service, token: WorkspaceToken, msg: &str) {
             token,
             force: false,
             message: Some(msg.into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()

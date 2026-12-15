@@ -231,8 +231,7 @@ fn a_metadata_patch_keeps_every_other_key_and_its_value_root() {
         let keys = attributes(&b.fixture.store, new.metadata_root.root().unwrap()).len();
         assert_eq!(keys, 4, "serial {serial}: exactly the four stored keys");
     }
-    // Base inodes 2 and 3 are patched; serial 4's utimens is mtime-only and
-    // not a change; the new file is built. The root has no row: no name of it
+    // Base inodes 2 and 3 are patched; the new file is built. The root has no row: no name of it
     // changed. (I first counted it: W-attempt1.)
     assert_eq!(
         (built.work.metadata_patched, built.work.metadata_built),

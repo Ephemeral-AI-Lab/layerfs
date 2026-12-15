@@ -1,5 +1,5 @@
 //! `file.rm`: remove a path; one Commit.
-use super::write::{COMMITTED, EXPECTED};
+use super::write::{COMMITTED, EXPECTED, UNCHANGED_SINCE};
 use super::{guard, text};
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::table::Kind::{Bool, Name, Project, Text};
@@ -18,7 +18,7 @@ pub(crate) const CALL: Call = call(
         a("branch", Name),
         a("path", Text).redact_path(),
     ],
-    &[opt("recursive", Bool), EXPECTED, MESSAGE],
+    &[opt("recursive", Bool), EXPECTED, UNCHANGED_SINCE, MESSAGE],
     "remove a path; one Commit",
     run,
 )

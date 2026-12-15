@@ -423,3 +423,49 @@ fn a_publish_names_the_commit_it_publishes() {
     );
     fixture.cleanup();
 }
+
+/// A publication of main records no message of its own: `commit.get` and
+/// `commit.list` answer the message of the Commit it published, the one
+/// `at` names included, and no caller.
+#[test]
+fn a_publication_answers_the_message_of_the_commit_it_published() {
+    let fixture = seeded("history-publication-message");
+    fixture.fork("feat");
+    let say = |path: &str, message: &str| {
+        fixture.call(
+            "file.apply",
+            vec![
+                ("branch", t("feat")),
+                ("changes", SdkValue::List(vec![write(path, "x\n")])),
+                ("message", t(message)),
+                ("caller", t("agent-a")),
+            ],
+        );
+    };
+    say("/one.txt", "corpus: 12 files");
+    let one = head(&fixture, "feat");
+    say("/two.txt", "corpus: 13 files");
+    let publish = |fields: Vec<(&str, SdkValue)>| {
+        let mut fields = fields;
+        fields.push(("branch", t("feat")));
+        let published = fixture.call("branch.publish", fields);
+        let layer = published.get("publishedLayer").unwrap();
+        layer.get_text("id").unwrap().to_owned()
+    };
+    let older = publish(vec![("at", t(&one))]);
+    let read = fixture.call("commit.get", vec![("commit", t(&older))]);
+    assert_eq!(read.get_text("message"), Some("corpus: 12 files"));
+    assert_eq!(read.get_text("via"), Some("publish"));
+    assert_eq!(read.get("caller"), Some(&SdkValue::Null));
+    let newer = publish(vec![]);
+    let read = fixture.call("commit.get", vec![("commit", t(&newer))]);
+    assert_eq!(read.get_text("message"), Some("corpus: 13 files"));
+    // main's list: both publications, then the project's first Layer,
+    // which published no Commit
+    let listed = fixture.call("commit.list", vec![("branch", t("main"))]);
+    assert_eq!(
+        texts(&listed, "message"),
+        ["corpus: 13 files", "corpus: 12 files", "<none>"]
+    );
+    fixture.cleanup();
+}

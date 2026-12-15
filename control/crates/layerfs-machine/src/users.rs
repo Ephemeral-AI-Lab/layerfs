@@ -3,6 +3,7 @@
 //! pass these reads in (layerfs-project#104), and the steps a machine call
 //! takes on them ([`MachineUsers`]). A machine call runs each at the point
 //! it ran before, under the same locks.
+use layerfs_home::reply::events::Events;
 #[cfg(feature = "machine")]
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_protocol::sdk::SdkRefusal;
@@ -12,6 +13,68 @@ use std::path::Path;
 type Names = fn(home: &Path, name: &str) -> Result<Vec<String>, SdkRefusal>;
 /// An `InUse` check on machine `name` in home `home`.
 type Check = fn(home: &Path, name: &str) -> Result<(), SdkRefusal>;
+/// The close of the Sandboxes on machine `name` in home `home`, reached as
+/// `reach` says, its progress on `events` ([`Related::close_on`]).
+type Close = fn(
+    home: &Path,
+    name: &str,
+    reach: Reach,
+    events: &mut Events<'_>,
+) -> Result<Closed, SdkRefusal>;
+
+/// How a close of the Sandboxes on a machine reaches them (one root, one
+/// build, 2026-12-09: Sandboxes are ephemeral, and a machine start that
+/// replaces its worker, or a machine stop, closes them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The machine's worker answers and is this build's: each Sandbox is
+    /// closed through it, forced, once; one it closed (or no longer holds)
+    /// loses its home record, one it did not keeps it and is a sentence of
+    /// `left`.
+    Worker,
+    /// The machine's worker is confirmed gone (its provider stopped it):
+    /// what ran there ended with it, so each Sandbox's home record goes,
+    /// with its retired tombstone, and nothing is sent. The worker's own
+    /// records go at its next start (`worker_start`'s sweep).
+    Ended,
+    /// The machine's calls run in this process (the host machine): each
+    /// Sandbox's runtime is stopped here, forced, then its record goes.
+    Native,
+    /// The machine's worker answers and is this build's, and a
+    /// `machine.start` left it as it is (`unchanged`): only the Sandboxes
+    /// it no longer holds (it answers `NoSuchSandbox` to a read of one,
+    /// as after a VM or Engine restart that restarted the worker, whose
+    /// start closed them on its side) lose their home records, as for
+    /// [`Reach::Ended`]; every other Sandbox is left as it is, unnamed.
+    Lost,
+}
+
+/// What a close of the Sandboxes on a machine did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Closed {
+    /// The Sandboxes closed, whose home records went, in name order.
+    pub closed: Vec<String>,
+    /// Each sentence about what may be left: a Sandbox not closed and why,
+    /// a tombstone not written, a mount intent not ended.
+    pub left: Vec<String>,
+}
+
+impl Closed {
+    /// Adds what a second close did (a `machine stop` closes through its
+    /// worker, then by the records once it stopped): its Sandboxes, in name
+    /// order, and each sentence of `left` not already said, so a leftover
+    /// both closes skip is named once.
+    pub fn absorb(&mut self, more: Closed) {
+        self.closed.extend(more.closed);
+        self.closed.sort();
+        self.closed.dedup();
+        for sentence in more.left {
+            if !self.left.contains(&sentence) {
+                self.left.push(sentence);
+            }
+        }
+    }
+}
 
 /// What a machine call reads from and does to the Stores and Sandboxes on
 /// the machine, implemented by the crate that owns them (the Sandbox
@@ -31,16 +94,11 @@ pub trait MachineUsers {
     /// not stopped, and Stores another process or a call here holds), each
     /// named; this process's idle Store copies are closed first.
     fn host_holders(&self, home: &Path, name: &str) -> Result<Vec<String>, SdkRefusal>;
-    /// `machine.stop --force`: a forced stop of machine `name` and its
-    /// Sandboxes, its machine lock held, reporting on `phases`.
+    /// `machine.stop --force`: a forced stop of machine `name`, its machine
+    /// lock held, reporting on `phases`; the Sandboxes on it are closed
+    /// without asking its worker ([`Reach::Ended`], [`Reach::Native`]).
     #[cfg(feature = "machine")]
     fn force_stop(&self, home: &Path, name: &str, phases: crate::Phases<'_, '_>) -> Outcome;
-    /// Settles `machine_stop_unknown` Sandboxes on `machine` (and hosted child
-    /// machines) once a machine write observes the machine stopped or missing.
-    #[cfg(feature = "machine")]
-    fn settle_stop_unknown(&self, _home: &Path, _machine: &str) -> Result<(), SdkRefusal> {
-        Ok(())
-    }
 }
 
 /// The reads and `InUse` checks over a machine's Stores and Sandboxes.
@@ -57,8 +115,10 @@ pub struct Related {
     /// `machine.remove`: refused while the machine
     /// holds Stores or Sandboxes.
     pub can_remove: Check,
-    /// `machine.stop`: refused while Sandboxes run on it.
-    pub can_stop: Check,
+    /// `machine.start` that replaces the machine's worker, and
+    /// `machine.stop`: closes every Sandbox on it, never refused because
+    /// Sandboxes or Workspaces are there ([`Reach`], [`Closed`]).
+    pub close_on: Close,
     /// `machine.update`: refused while a running Sandbox uses its settings.
     pub can_change: Check,
 }

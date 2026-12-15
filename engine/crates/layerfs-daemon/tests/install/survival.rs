@@ -240,10 +240,8 @@ fn r5_5_access_time_is_the_modification_time_and_unchanged_by_reads_and_two_inst
     let (_, forced) = tables(mount, "the mounted base");
     times_of_the_model(&base, &forced, "the mounted base");
 
-    let base_inodes = model::inode_numbers(mount);
     passed(&bash_in(COMMAND, mount, FIRST), "first changes");
     let expected = host(mount);
-    let expected_inodes = model::inode_numbers(mount);
     assert_eq!(
         at(&expected, "node_modules/pkg/package.json").mtime,
         (1_000_000_000, 123_456_789)
@@ -275,14 +273,13 @@ fn r5_5_access_time_is_the_modification_time_and_unchanged_by_reads_and_two_inst
     let (read_cached, read_forced) = tables(mount, "after reading every file");
     same_table(&after_cached, &read_cached, "reads: lstat table");
     same_table(&after_forced, &read_forced, "reads: forced stat table");
-    // §4.8: history keeps the base's time for an mtime-only edit (`touch -d`
-    // of an unchanged file); the same mount keeps its own until unmount.
-    let one = model::committed_view(&expected, &expected_inodes, &rig.base, &base_inodes);
+    // History holds the live view, an mtime-only edit (`touch -d` of an
+    // unchanged file) included (layerfs-project#387).
+    let one = expected.clone();
     assert_same(&one, &rig.published(first.root), "the first root");
 
     passed(&bash_in(COMMAND, mount, SECOND), "second changes");
     let later = host(mount);
-    let later_inodes = model::inode_numbers(mount);
     assert_eq!(at(&later, "src/main.rs").mtime, (1_286_705_410, 1));
     let (before_cached, before_forced) = tables(mount, "before the second Commit");
     times_of_the_model(&later, &before_forced, "before the second Commit");
@@ -295,7 +292,7 @@ fn r5_5_access_time_is_the_modification_time_and_unchanged_by_reads_and_two_inst
         &after_forced,
         "second install: forced stat table",
     );
-    let two = model::committed_view(&later, &later_inodes, &one, &expected_inodes);
+    let two = later.clone();
     assert_same(&two, &rig.published(second.root), "the second root");
     rig.unmount(&ready);
 
@@ -304,8 +301,8 @@ fn r5_5_access_time_is_the_modification_time_and_unchanged_by_reads_and_two_inst
     assert_same(&two, &host(again), "the fresh mount");
     let (fresh_cached, fresh_forced) = tables(again, "the fresh mount");
     times_of_the_model(&two, &fresh_forced, "the fresh mount");
-    // The times a fresh mount reports are the times the first mount
-    // reported, except an mtime-only edit's, which is the committed time.
+    // The times a fresh mount reports are the committed times, and an
+    // access time equals its mtime unless the first mount's did.
     for (path, row) in &fresh_forced {
         let old = after_forced[path];
         let committed = two[path.as_os_str().as_bytes()].mtime;
@@ -373,12 +370,10 @@ fn r5_5_every_model_file_reads_exactly_with_o_direct_after_install_with_no_kept_
     let rig = Rig::new("r5-5-direct");
     let ready = rig.mount(1);
     let mount = root(&ready);
-    let base_inodes = model::inode_numbers(mount);
     passed(&bash_in(COMMAND, mount, FIRST), "first changes");
     // The model reads every file once through the page cache, so the cache
     // holds the bytes of before the install.
     let expected = host(mount);
-    let expected_inodes = model::inode_numbers(mount);
     let mut guide = pattern(10, 5_000);
     guide[2_000..2_007].copy_from_slice(b"CHANGED");
     same_bytes(
@@ -398,13 +393,12 @@ fn r5_5_every_model_file_reads_exactly_with_o_direct_after_install_with_no_kept_
     );
     let first = rig.committed(ready.token, "R5-5 direct first");
     let one = every_file_direct(&rig, &ready, &expected, "after the first install");
-    // §4.8: history keeps the base's time for an mtime-only edit.
-    let first_view = model::committed_view(&expected, &expected_inodes, &rig.base, &base_inodes);
+    // History holds the live view, times included (layerfs-project#387).
+    let first_view = expected.clone();
     assert_same(&first_view, &rig.published(first.root), "the first root");
 
     passed(&bash_in(COMMAND, mount, SECOND), "second changes");
     let later = host(mount);
-    let later_inodes = model::inode_numbers(mount);
     guide.resize(70_000, 0);
     same_bytes(file(&later, "docs/guide.md"), &guide, "extended file");
     same_bytes(
@@ -421,7 +415,7 @@ fn r5_5_every_model_file_reads_exactly_with_o_direct_after_install_with_no_kept_
     let second = rig.committed(ready.token, "R5-5 direct second");
     assert_eq!(second.parent, Some(first.id));
     let two = every_file_direct(&rig, &ready, &later, "after the second install");
-    let second_view = model::committed_view(&later, &later_inodes, &first_view, &expected_inodes);
+    let second_view = later.clone();
     assert_same(&second_view, &rig.published(second.root), "the second root");
     assert_same(&later, &host(mount), "the same mount");
     rig.unmount(&ready);
@@ -530,10 +524,8 @@ fn r5_5_shared_mappings_held_across_two_installs_keep_exact_content_and_coherenc
 
     // Before the first install: a store, written back, and changes beside.
     stored.store(3 * PAGE + 17, b"stored-before-the-first-install");
-    let base_inodes = model::inode_numbers(mount);
     passed(&bash_in(COMMAND, mount, FIRST), "first changes");
     let expected = host(mount);
-    let expected_inodes = model::inode_numbers(mount);
     same_bytes(
         file(&expected, "target/debug/app"),
         &stored.bytes,
@@ -547,9 +539,8 @@ fn r5_5_shared_mappings_held_across_two_installs_keep_exact_content_and_coherenc
     let first = rig.committed(ready.token, "R5-5 map first");
     untouched.coherent("after the first install");
     stored.coherent("after the first install");
-    // §4.8: history keeps the base's time for an mtime-only edit; the same
-    // mount keeps its own.
-    let first_view = model::committed_view(&expected, &expected_inodes, &rig.base, &base_inodes);
+    // History holds the live view, times included (layerfs-project#387).
+    let first_view = expected.clone();
     assert_same(&first_view, &rig.published(first.root), "the first root");
     assert_same(&expected, &host(mount), "the same mount, first install");
 
@@ -559,7 +550,6 @@ fn r5_5_shared_mappings_held_across_two_installs_keep_exact_content_and_coherenc
     stored.coherent("a store after the first install");
     passed(&bash_in(COMMAND, mount, SECOND), "second changes");
     let later = host(mount);
-    let later_inodes = model::inode_numbers(mount);
     same_bytes(
         file(&later, "target/debug/app"),
         &stored.bytes,
@@ -571,7 +561,7 @@ fn r5_5_shared_mappings_held_across_two_installs_keep_exact_content_and_coherenc
     untouched.coherent("after the second install");
     stored.coherent("after the second install");
     let published = rig.published(second.root);
-    let second_view = model::committed_view(&later, &later_inodes, &first_view, &expected_inodes);
+    let second_view = later.clone();
     assert_same(&second_view, &published, "the second root");
     same_bytes(
         file(&published, "target/debug/app"),
@@ -591,10 +581,9 @@ fn r5_5_shared_mappings_held_across_two_installs_keep_exact_content_and_coherenc
     stored.coherent("a store after the second install");
     untouched.coherent("at the end");
     let last = host(mount);
-    let last_inodes = model::inode_numbers(mount);
     let third = rig.committed(ready.token, "R5-5 map third");
     assert_eq!(third.parent, Some(second.id));
-    let third_view = model::committed_view(&last, &last_inodes, &second_view, &later_inodes);
+    let third_view = last.clone();
     assert_same(&third_view, &rig.published(third.root), "the third root");
     stored.coherent("after the third install");
     let Held {
@@ -791,7 +780,6 @@ fn r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fres
     let ready = rig.mount(1);
     let mount = root(&ready);
     let mut parent = rig.harness.status(ready.token).binding.branch.head_commit;
-    let mut inodes = model::inode_numbers(mount);
     passed(
         &bash_in(
             COMMAND,
@@ -801,8 +789,6 @@ fn r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fres
         "prepare",
     );
     let mut writer = Stepper::spawn(mount);
-    // What history holds after each Commit (§4.8), over the previous one.
-    let mut committed = rig.base.clone();
     let mut positions = Vec::new();
     let mut tag = 2;
     for round in 1..=ROUNDS {
@@ -811,7 +797,6 @@ fn r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fres
             writer.parked(&format!("{step}{round}"));
             // The tree at this position; the writer is blocked in `read`.
             let expected = host(mount);
-            let expected_inodes = model::inode_numbers(mount);
             let state = writer_state(&expected, &what);
             let wanted = match step {
                 // Created and still open in the writer, nothing written.
@@ -827,10 +812,9 @@ fn r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fres
             assert_eq!(record.parent, parent, "{what}: parent is the previous head");
             parent = Some(record.id);
             assert!(writer.alive(), "{what}: the writer outlived the Commit");
-            committed = model::committed_view(&expected, &expected_inodes, &committed, &inodes);
-            inodes = expected_inodes;
             let published = rig.published(record.root);
-            assert_same(&committed, &published, &format!("{what}: published root"));
+            // History holds the live view, times included.
+            assert_same(&expected, &published, &format!("{what}: published root"));
             assert_eq!(
                 writer_state(&published, &what),
                 wanted,
@@ -845,9 +829,9 @@ fn r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fres
                 record.root
             );
             let again = host(root(&fresh));
-            assert_same(&committed, &again, &format!("{what}: fresh mount"));
+            assert_same(&expected, &again, &format!("{what}: fresh mount"));
             assert_eq!(writer_state(&again, &what), wanted);
-            assert_kernel(&committed, &kernel(root(&fresh)), &what);
+            assert_kernel(&expected, &kernel(root(&fresh)), &what);
             rig.unmount(&fresh);
             println!(
                 "{what}: numbered_files={} log_lines={} pending={} paths={} oracles=published,same_mount,fresh_mount",

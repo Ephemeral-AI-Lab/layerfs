@@ -12,6 +12,9 @@ pub const USAGE: u8 = 2;
 pub const REFUSED: u8 = 125;
 /// The call stopped cleanly on a stop request before completing.
 pub const STOPPED: u8 = 130;
+/// A second `SIGINT` or `SIGTERM` ended the process before its answer was
+/// written in full: the call's outcome is unknown (owner decision I2).
+pub const UNKNOWN: u8 = 3;
 
 /// Runs `words` (the arguments after `layerfs`).
 pub fn main(words: Vec<String>) -> ExitCode {
@@ -69,6 +72,7 @@ pub fn main(words: Vec<String>) -> ExitCode {
                             "no call `{family} {name}`; `layerfs help {family}` lists them{suggestion}"
                         ))
                     }
+                    None if family.starts_with('-') => wrong(options_first(&words)),
                     None => {
                         let names = layerfs_api::families().iter().map(|f| f.name);
                         let suggestion = match closest(family, names, 2) {
@@ -82,6 +86,31 @@ pub fn main(words: Vec<String>) -> ExitCode {
                 },
             }
         }
+    }
+}
+
+/// The refusal of a command line that starts with an option (`layerfs
+/// --caller me machine list`): options go after the call, so it shows the
+/// same words in that order when a family and its call follow.
+fn options_first(words: &[String]) -> String {
+    let first = &words[0];
+    let call_at = (1..words.len().saturating_sub(1)).find(|&at| {
+        let name = format!("{}.{}", words[at], words[at + 1].replace('-', "_"));
+        layerfs_api::find(&name).is_some()
+    });
+    match call_at {
+        Some(at) => {
+            let line: Vec<String> = (words[at..].iter().chain(&words[..at]))
+                .map(|word| crate::view::quote(word))
+                .collect();
+            format!(
+                "no command `{first}`; options go after the call: `layerfs {}`",
+                line.join(" ")
+            )
+        }
+        None => format!(
+            "no command `{first}`; options go after the call: `layerfs <family> <call> [arguments] [options]`"
+        ),
     }
 }
 
@@ -156,22 +185,16 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     let write_test = call.name() == "backup.test_write";
     let verify = matches!(call.name().as_str(), "store.verify" | "project.verify");
     let stop = layerfs_api::Stop::new();
-    let signal_guard = if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test
-    {
-        match crate::signals::stop_on_signal(&stop) {
-            Ok(guard) => Some(guard),
-            Err(error) => {
-                let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
-                    code: "Failed".to_owned(),
-                    message: format!("the signal handler could not start: {error}"),
-                    detail: SdkValue::Null,
-                });
-                return output::refusal(&refusal, switches.detail, text);
-            }
+    if layerfs_api::is_stoppable(&call.name()) || doctor || verify || write_test {
+        if let Err(error) = crate::signals::stop_on_signal(&stop) {
+            let refusal = layerfs_api::refusal::public(layerfs_protocol::sdk::SdkRefusal {
+                code: "Failed".to_owned(),
+                message: format!("the signal handler could not start: {error}"),
+                detail: SdkValue::Null,
+            });
+            return output::refusal(&refusal, switches.detail, text);
         }
-    } else {
-        None
-    };
+    }
     let patch = call.name() == "commit.diff"
         && args
             .get_text(layerfs_api::WITH)
@@ -180,7 +203,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
     let mut last_progress_len = 0;
-    let mut progress_start: Option<std::time::Instant> = None;
+    let mut progress_clock = output::PhaseClock::default();
     let mut stdout_error = None;
     let mut send = |event: SdkValue| {
         if progress && event.get("progress").is_some() {
@@ -190,9 +213,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
                 let phase = p.get_text("phase").unwrap_or("");
                 let done = p.get_int("done");
                 let total = p.get_int("total");
-                let now = std::time::Instant::now();
-                let start = *progress_start.get_or_insert(now);
-                let elapsed = (now - start).as_secs_f64();
+                let elapsed = progress_clock.elapsed(phase, std::time::Instant::now());
                 let mut status = output::progress_line(phase, done, total, elapsed);
                 if let Some(alive_ms) = p.get_int("alive_ms") {
                     status.push_str(&format!("  ({:.1}s)", alive_ms as f64 / 1000.0));
@@ -219,7 +240,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
             };
             match event.get_text("stream") {
                 Some("stdout") if stdout_error.is_none() => {
-                    stdout_error = std::io::stdout().lock().write_all(bytes).err();
+                    // flushed per event: stdout holds a line back until its
+                    // newline, and live output (a prompt, a progress bar)
+                    // must not wait for one
+                    let mut out = std::io::stdout().lock();
+                    stdout_error = out.write_all(bytes).and_then(|()| out.flush()).err();
                 }
                 Some("stderr") => {
                     let _ = std::io::stderr().lock().write_all(bytes);
@@ -236,7 +261,6 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         &mut send,
         &stop,
     );
-    drop(signal_guard);
     if is_term && last_progress_len > 0 {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "\r{}\r", " ".repeat(last_progress_len));
@@ -250,7 +274,9 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // form is the command's own output, and `--stream` wrote that itself
     let exits = call.arg("stream").is_some();
     let value = match outcome {
-        Err(refusal) => return output::refusal(&refusal, switches.detail, text),
+        Err(refusal) => {
+            return crate::signals::answered(output::refusal(&refusal, switches.detail, text))
+        }
         Ok(value) => value,
     };
     let printed = match (exits, stream, text) {
@@ -263,7 +289,7 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();
     let fail = fails(&value, call, switches.fail_on);
-    output::completed(printed, text, command_exit, fail)
+    crate::signals::answered(output::completed(printed, text, command_exit, fail))
 }
 
 /// Whether the doctor's rollup matches `--fail-on` or the bucket write

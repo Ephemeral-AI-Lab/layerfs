@@ -142,10 +142,10 @@ impl ExtentBuilder {
     fn extend(&mut self, level: usize, entry: Entry, count: usize) -> ContentResult<()> {
         match (&mut self.levels[level], entry) {
             (Pending::Extents(entries), Entry::Extent(extent)) => {
-                entries.extend(std::iter::repeat(extent).take(count))
+                entries.extend(std::iter::repeat_n(extent, count))
             }
             (Pending::Children(entries), Entry::Child(child)) => {
-                entries.extend(std::iter::repeat(child).take(count))
+                entries.extend(std::iter::repeat_n(child, count))
             }
             _ => return Err(ContentError::InvalidRecord("repeated builder role")),
         }

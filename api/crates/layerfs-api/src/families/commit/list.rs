@@ -10,11 +10,12 @@ use layerfs_store::data::commit::{list, CommitList};
 /// One Commit; on main, one publication with the Branch it came from.
 const ROW: Form = Form::of(
     &["commit"],
-    &["message", "message_truncated", "source_branch"],
+    &["message", "message_truncated", "caller", "source_branch"],
     &[
         "commit",
         "message",
         "message_truncated",
+        "caller",
         "source_branch",
         "branch",
         "parent",
@@ -31,8 +32,15 @@ const ROW: Form = Form::of(
         "new_metadata_bytes",
     ],
 );
-const FORM: Form = Form::of(&["items"], &["next_cursor"], &["items", "next_cursor"])
-    .parts(&[("items", Part::Rows(&ROW))]);
+/// `forked_from`, on a Branch's last page: the node the Branch was forked
+/// at. The list holds only the Branch's own Commits, so a fresh fork lists
+/// none and its head is this node.
+const FORM: Form = Form::of(
+    &["items"],
+    &["next_cursor", "forked_from"],
+    &["items", "next_cursor", "forked_from"],
+)
+.parts(&[("items", Part::Rows(&ROW))]);
 
 /// Its table entry.
 pub(crate) const CALL: Call = call(
@@ -40,13 +48,14 @@ pub(crate) const CALL: Call = call(
     "list",
     &[a("project", Project), a("branch", Name)],
     &[
-        opt("at", Name),
+        opt("at", Name).commit_id(),
         opt("limit", Int),
         opt("cursor", Text).redact(),
     ],
     "a Branch's Commits, newest first",
     run,
 )
+.reads()
 .scoped(Rule::History)
 .form(&FORM)
 .paged(Paging::Cursor)

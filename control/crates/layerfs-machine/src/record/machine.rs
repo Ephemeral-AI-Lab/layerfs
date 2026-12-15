@@ -352,11 +352,6 @@ impl MachineRecord {
         self.fields.get_text("docker")
     }
 
-    /// The daemon a built-in machine's Sandboxes run (`machine update --daemon` writes it).
-    pub fn daemon(&self) -> Option<&str> {
-        self.fields.get_text("daemon")
-    }
-
     /// The docker machine's loaded default image, `(id, bundle hash)`.
     pub fn loaded_image(&self) -> Option<(&str, &str)> {
         let loaded = self.fields.get("loaded_image")?;

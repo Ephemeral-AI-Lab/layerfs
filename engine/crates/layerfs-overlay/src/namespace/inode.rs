@@ -83,51 +83,6 @@ pub(crate) fn check_name(parent: u64, name: &[u8]) -> OverlayResult<i64> {
     integer(parent)
 }
 impl Overlay {
-    /// The live half of an mtime-only capture (STORAGE_BATCH_SPEC §4.8):
-    /// construction kept the base row of `serial`, so its install alone
-    /// would show the base's stored time. When the active generation has no
-    /// row of the serial, its latest captured row is carried there with every
-    /// byte falling through to the lower view: the captured layer before the
-    /// install, the identical base after it. A serial the active generation
-    /// already changed keeps that newer row. One atomic job; sends nothing to
-    /// the kernel, whose view does not change. True when a row was written.
-    /// A carried row is not counted dirty: the serial is kept in
-    /// `kept_live` until a writer of its active row counts it (`unkeep`) or
-    /// the next Capture clears the set (#359 E10).
-    pub fn keep_live_row(&self, reader: crate::CapturedReader, serial: u64) -> OverlayResult<bool> {
-        self.atomic(|| {
-            self.check_captured_reader(reader)?;
-            let state = self.live()?;
-            let key = integer(serial)?;
-            let row = self
-                .local_row(key, state.active, state.installed)?
-                .ok_or(OverlayError::Invalid("kept live row"))?;
-            if row.gen == state.active.0 {
-                return Ok(false);
-            }
-            self.put_inode(&state, &row.inode)?;
-            let revision = state
-                .revision
-                .checked_add(1)
-                .ok_or(OverlayError::Invalid("revision exhausted"))?;
-            self.open.borrow_mut().kept_live.put(key, ());
-            self.change_state(|state| {
-                state.revision = revision;
-                Ok(())
-            })?;
-            Ok(true)
-        })
-    }
-    /// True when `serial`'s active row was kept live and not written since.
-    /// It is no longer kept: the caller writes that row and counts it dirty.
-    pub(crate) fn unkeep(&self, serial: i64) -> bool {
-        let mut open = self.open.borrow_mut();
-        let kept = open.kept_live.rows.contains_key(&serial);
-        if kept {
-            open.kept_live.remove(serial);
-        }
-        kept
-    }
     /// Latest local inode at the current view; None delegates to immutable base.
     pub fn inode(&self, serial: u64) -> OverlayResult<Option<Inode>> {
         let state = self.live()?;
@@ -323,9 +278,7 @@ impl Overlay {
         if changed != 1 {
             return Err(OverlayError::Invalid("inode row of the running job"));
         }
-        // A kept row is active but was never counted: this write counts it.
-        let kept = !orphan && self.unkeep(serial);
-        Ok(((!active && !orphan) || kept, layer))
+        Ok((!active && !orphan, layer))
     }
     /// The active row and the latest lower row of one name within
     /// `(floor, top]`, in one seek of the name's rows.

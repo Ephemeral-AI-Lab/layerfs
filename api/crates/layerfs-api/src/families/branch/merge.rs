@@ -42,7 +42,7 @@ pub(crate) const CALL: Call = call(
     &[
         opt("into", Name),
         opt("units", Json).redact(),
-        opt("expected", Name),
+        opt("expected", Name).commit_id(),
         MESSAGE,
     ],
     "merge one Branch into another, or into a new Branch",
@@ -64,6 +64,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         units: args.get("units").cloned(),
         expected: text("expected"),
         message: text("message"),
+        caller: text(crate::dispatch::CALLER),
     };
     let (home, events) = context.parts();
     merge(home, events, &request)

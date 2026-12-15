@@ -53,6 +53,35 @@ mounted read-only, entry script makes the folders and the log and writes
 Desktop, never on a Linux Engine, whose namespace is the host's);
 step 4 is shared ([Platforms](platforms.md#docker-platformsdocker)).
 
+### Where the bundle and the host daemon come from
+
+A build is one folder: `bin/layerfs`, beside it on macOS `bin/layerfs-daemon`,
+and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
+`layerfs-daemon`, `layerfs-sandbox-helper`, `sandbox-image.tar`,
+`bundle.json`). LayerFS reads both from beside the program it runs as, and
+from nowhere else: no cache folder, no record and no call chooses them
+([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
+
+| What | Where | When it is not there |
+| --- | --- | --- |
+| The Linux bundle (`bundle_place`, source `runtime`) | `<dir of the program, links resolved>/../bundle/linux-<arch>/`; a folder with a `bin/` and a `bundle/` anywhere is a build folder, `<home>/runtime/<id>/` included | `Unsupported`: "no sealed Linux bundle at <dir> (bundle.json with its hash)", naming how a build puts it there (`python3 tools/linux_bundle.py` seals one); detail `missing bundle:<dir>`. A bundle of another commit is `Unavailable`: put this build's bundle there, or run the `layerfs` of the build it was sealed from |
+| The host daemon (`host_daemon_place`, source `default`) | macOS: `layerfs-daemon` beside the program; Linux: the bundle's | a Sandbox call is refused `Unavailable`, naming the path and that the host daemon is the one of the build the CLI sits in; `home doctor` warns `machine.daemon` |
+
+`LAYERFS_BUILD` (source `env:LAYERFS_BUILD`) names another build folder
+of the same layout, for the bundle and the host daemon alike. It is an
+internal setting for tests and for programs that run LayerFS in their own
+process (the Node SDK runs as `node`, which has no build beside it); it is
+never refused, and a missing part is named as that folder's. A program
+that sits in a build folder (a sealed `bundle.json` beside it,
+`in_build_folder`) runs that build and ignores the setting, so a
+`LAYERFS_BUILD` left in a shell from an older build never makes a
+release's or sealed build's `layerfs` start that build's worker or daemon
+(dsh-layerfs#92); a cargo build with no bundle sealed beside it still reads
+it. A `daemon` an
+older home's machine record holds (written by the retired
+`machine update --daemon`) is ignored, and `machine update --daemon` is an
+unknown option.
+
 ### The start order and the ordered incarnation
 
 `machine.start` holds the machine's `start.lock` and, before launching a
@@ -130,9 +159,12 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 
 Every host-side address is loopback; the secret guards the worker on every
 bind address. `layerfs worker` reads its two settings, makes its root
-(`/layerfs/data`, or `LAYERFS_WORKER_ROOT` in tests) `0701`, sweeps its run
-root of what interrupted Sandbox starts and removals left (once, before it
-accepts; [Checks: leftovers](../doctor/checks.md#leftovers)), and once it
+(`/layerfs/data`, or `LAYERFS_WORKER_ROOT` in tests) `0701`, closes every
+Sandbox of the machine's previous worker whose record it reads (a process
+its records name that still runs is ended, then its run folder and record
+folder go; a folder it cannot tell is a Sandbox's is kept and logged) and
+sweeps its run root of what interrupted Sandbox starts and removals left
+(once, before it accepts; [Checks: leftovers](../doctor/checks.md#leftovers)), and once it
 has bound prepares its Sandboxes' networks (`prepare_network`): a listen
 address that is not loopback is closed to every Sandbox's commands at the
 machine's own addresses (its port published on the host is not: [Backends:
@@ -180,7 +212,7 @@ It serves until `machine.stop`: it never stops by itself
 | --- | --- | --- |
 | connect, secret or hello fails | `Unavailable` (`Unreached`) | no |
 | wrong secret | `Denied` (`Unreached`) | no |
-| worker of another build | `Unavailable`, `detail {worker, expected}`, naming `layerfs machine stop` then `start` | no |
+| worker of another build | `Unavailable`, "`<m>` runs build `<old>`, this CLI build `<new>`; `layerfs machine start <m>` with the CLI you mean to use replaces the worker and closes `<m>`'s Sandboxes" (`<old>` and `<new>`: the first 12 characters of the bundle hash the worker's hello names and of the bundle beside this CLI; `<old>` is the worker's protocol when it runs from no sealed bundle, and "this CLI has no sealed Linux bundle" replaces `this CLI build <new>` when there is none), `detail {worker, expected}`, no `fix` (review F5: a stray older CLI must not be handed a line that puts its build back) | no |
 | the worker closes before the hello (it had no thread for the connection) | `Unavailable` (`Unreached`) | no |
 | request write fails part way | `Unknown`, "it was not resent" | maybe |
 | answer lost (the connection closed: the operation panicked, or the caller read nothing for 30 s) | `Unknown`, "it may have run, and was not resent" | yes |
@@ -192,9 +224,24 @@ are distinct. Workspace listing reports `timeout`, `lost`, or the refusal
 (`busy` for `Busy`, otherwise `refused`) for each affected Sandbox. A
 worker-supplied message remains available verbatim.
 
-Only `Unreached` lets `machine start` (and `layerfs_machine::running`)
-start a machine, and then only when no worker is recorded or the provider
-reports the machine not running ([Lifecycle](#lifecycle)). A ping
+**A Store's daemon, beside the worker** (one-root §3.4, §3.4a). A daemon
+is reached on its own control channel (Noise handshake, then Hello), not
+through the worker protocol above. Whether it is gone or busy is one look
+at that channel, on the host or in a worker, by the rule stated once in
+[daemon liveness](../sandboxes/README.md) (gone only on a definitive answer,
+its Workspaces then closed; no answer in time is busy, refused `Busy`).
+Its Hello names its build after the Store session byte
+(`DaemonStatus.build`: the commit stamp and the identity of its executable,
+a trailing field an earlier reader refuses as trailing bytes): an earlier
+CLI refuses a newer daemon's Hello as unreadable, and a newer CLI reads an
+earlier daemon's as naming no build, another build. Only a host mount
+compares builds (with the daemon beside the CLI); a worker's Sandboxes run
+its bundle's daemon, which the worker build check above covers.
+
+Only `machine start` replaces a worker that does not answer or is of
+another build; `layerfs_machine::running` (what a call that needs the
+worker runs) starts a machine only when no worker is recorded or the
+provider reports the machine not running ([Lifecycle](#lifecycle)). A ping
 waits at most 10 s; other operations wait as long as they run
 ([`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs)).
 
@@ -204,9 +251,9 @@ waits at most 10 s; other operations wait as long as they run
 | --- | --- |
 | `worker.ping` | `{kind: "worker", version, pid}`; `args.capacity` adds `free_disk` of the root's filesystem |
 | `store.call` | one Store method on `store/<name>/store.sqlite` under the root, holding the Store's lease there |
-| `store.compact` | one sqlite Store's compaction on `store/<name>/store.sqlite` under the root, holding the Store's lease there; `{ store, store_record }`, each phase sent as a `progress` event; an event that cannot be written does not end the run (spec S6, #42 D5) |
+| `store.compact` | one sqlite Store's compaction on `store/<name>/store.sqlite` under the root, holding the Store's lease there; `{ store, store_record, op }`, each phase sent as a `progress` event; an event that cannot be written does not end the run (spec S6, #42 D5). Its cancel flag is registered under `op` until the run ends |
 | `store.upgrade` | one sqlite Store's format upgrade in place on `store/<name>/store.sqlite` under the root (#804): `{ store, store_record, op }`; it closes the worker's own open copy, is refused `InUse` while another process holds the Store's lease under the root and `Busy` while a compaction runs there, then holds the lease for the run; each phase (`check`, `convert`, `verify`, `commit`) is sent as a `progress` event as it starts, and an event that cannot be written does not end the run. Its cancel flag is registered under `op` until the run ends |
-| `store.cancel` | sets the cancel flag of the running `store.upgrade` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host sends it once on a second connection, after the run's first phase came back, while the first connection keeps reading the answer (no reliance on half-close through a port forwarder); a cancel at or after `commit` changes nothing |
+| `store.cancel` | sets the cancel flag of the running `store.upgrade` or `store.compact` named `{ op }` and answers `{}`; `NotFound` when none of that id runs there. The host sends it once on a second connection, after the run's first phase came back, from a thread nobody joins, bounded by `executor::READ`, while the first connection keeps reading the answer, which decides the outcome (no reliance on half-close through a port forwarder; a cancel never answered holds nothing of the call, stopfix C1); a cancel at or after `commit` (upgrade) or `install` (compaction) changes nothing |
 | `store.format` | read-only: `{ store }` → the `format` section (`version`, `latest`, `status`, `fix`) of the file under the root from its header on a raw read-only connection, `status: unknown` when it has no such file; for `store get/list --with format` |
 | `store.file` | one step of a `store.move` (either direction), `store.remove`, stat or backup, with `progress` events for hashing steps; `Create`, `Snapshot`, `Stage`, `Unstage`, `Write`, `Verify`, `Install`, `Retire` and `Remove` serialize per Store on `store/.<s>.steps.lock` (120 s wait, `Unavailable`; removed by `Remove` and `store.remove`), while `Stat`, `Heads`, `CompactOp` and `Read` run unlocked |
 | `store.reach` | the check of this machine's connection to a PostgreSQL Store with the address and login the host saved (or a new one `store.connect` checks before saving it), for `store.attach`, `store.connect` and `store.doctor`; a refusal names its connection `step` |
@@ -306,11 +353,11 @@ it in the worker server's files alone and refuses a manifest that enables it.
 
 | Event | Effect | Source |
 | --- | --- | --- |
-| `machine.start` | a recorded worker that answers its secret counts as running (one of another build is refused `Unavailable`, recorded `outdated`); else, under `start.lock`, a recorded worker whose hello failed makes the provider be asked of the VM alone (`provider_within`, 10 s): a machine it reports running is recorded `broken` `not_answering` and refused `Unavailable`, `fix: layerfs machine stop <m> && layerfs machine start <m>` (`--force` while Sandboxes are recorded on it, the message naming how many and `layerfs machine doctor <m>`), since a start would end that worker and every Sandbox on it; one it cannot say of is refused `Unavailable`, fix its doctor. With no worker recorded, or a machine stopped, failed or missing, the start runs and checks the new hello (a stale bundle is `Unavailable`, naming `python3 tools/linux_bundle.py`) | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
-| any other call | dials `worker.json` once; none recorded or no answer is `Unavailable` naming `layerfs machine start`; nothing is started; later steps of one operation reuse the endpoint | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs) |
-| `machine.stop` | refused `InUse` while Sandboxes are recorded; stops worker and VM, removes `worker.json` | [`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs) |
+| `machine.start` | one root, one build (2026-12-09): a recorded worker that answers its secret and is this CLI's build (the bundle beside this CLI) answers `unchanged: true`: its provider and worker are not touched; only the home's records of the Sandboxes that worker no longer holds (it answers `NoSuchSandbox` to a read of one, as after a VM or Engine restart that restarted it) are closed, as by the records, and named in `closed` when there are any (`Reach::Lost`). Any other (stopped, no worker recorded, a worker that does not answer, one of another build, a VM or Engine restarted) is replaced under `start.lock`: the old worker is stopped and confirmed gone (`stop_old`), every Sandbox this home records on the machine is closed by its records (its home record removed, the home's retired tombstone written; [Sandboxes](../sandboxes/README.md)), and the worker is started from the bundle; the new worker's start closes every Sandbox record of the previous incarnation in its own root ([`sweep.rs`](../../../../control/crates/layerfs-sandbox/src/record/sweep.rs) `worker_start`), so home and worker agree after any start. Answered `outcome: "started"` with `closed` (always) and `left` (a sentence for each Sandbox skipped or not closed). Never refused because Sandboxes or Workspaces are on the machine. What earlier builds left (a Sandbox folder with no record or an unreadable one, `sandbox-retired`, old images, a run-root folder no record owns) is skipped and reported, never removed. The new hello is checked (a stale bundle is `Unavailable`, naming `python3 tools/linux_bundle.py` then the start, with no `fix`). No other call starts a machine: one that needs a stopped machine's worker is refused `Unavailable`, the fix `layerfs machine start M` | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs), [`start.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/start.rs) |
+| any other call | dials `worker.json` once; none recorded or no answer is `Unavailable` naming `layerfs machine start`; a worker of another build is recorded `outdated` (a plain `reason`) and refused `Unavailable`, "`<m>` runs build `<old>`, this CLI build `<new>`; `layerfs machine start <m>` with the CLI you mean to use replaces the worker and closes `<m>`'s Sandboxes", no `fix`; a recorded worker whose hello failed on a machine its provider reports running is recorded `broken` `not_answering` and refused `Unavailable`, `fix: layerfs machine start <m>`; nothing is started over a worker; later steps of one operation reuse the endpoint | [`executor.rs`](../../../../control/crates/layerfs-store/src/admin/route/executor.rs), [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
+| `machine.stop` | closes every Sandbox on the machine (through its worker when that answers and is this CLI's build, then by their records), stops worker and VM, removes `worker.json`; disks and Stores stay; answers `closed` and `left`; never refused for Sandboxes. `--force` is for a worker that does not answer: a provider crash stop, then the Sandboxes' records dropped without asking anything | [`stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/stop.rs), [`machine_stop.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/machine_stop.rs) |
 | idle | nothing: a worker has no idle stop | [`route/mod.rs`](../../../../control/crates/layerfs-machine/src/route/mod.rs) |
-| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated`; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped`; a probe thread the OS refuses to start leaves that machine `unknown`, its message saying so | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
+| `machine.get --with live` (and `machine.list --with live`) | the provider is asked of the VM alone, then one hello to the recorded worker within 2 s: a running kernel whose worker does not answer (or with none recorded) is `broken` with `not_answering`, one of another build `outdated` (a plain `reason`; the legacy `outdated_by` is not read); a record is written again when that verdict comes or goes; a bare connect is not enough, since a forward accepts with no worker. The platform's own `status` (`setup/calls.rs`, hello `{"ready":true}` within 2 s) says the same for its other callers: `Status::reason` is `not_answering` for a running kernel whose worker does not answer, never `stopped`; a probe thread the OS refuses to start leaves that machine `unknown`, its message saying so | [`live.rs`](../../../../control/crates/layerfs-machine/src/status/live.rs), [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) `hello_within`, [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`platform/dispatch.rs`](../../../../control/crates/layerfs-machine/src/platform/dispatch.rs) |
 
 ## Reach (`reach.rs`)
 
@@ -407,7 +454,13 @@ queue. It is a plain bounded JSON frame with `ready: true`, `kind: "host"`,
 `protocol: 2`, `home_id` (the current home's record ID), `generation`
 (a fresh worker incarnation token), and `build`. The build combines the
 running CLI's embedded source identity and the executable's filesystem
-identity. The client validates the home, protocol and build before sending
+identity: device, inode, size and mtime, and on macOS its ctime. Linux
+holds a running executable on a local filesystem against writes, so there
+a ctime that moved (a hard link, `chmod` or `chown`, #1210) changes no code
+and does not set a caller apart from its worker. Kernels 6.11 and 6.12
+before the ETXTBSY revert, and network or shared filesystems (NFS, 9p,
+virtiofs, FUSE), lack that hold; size and mtime still tell an ordinary
+rewrite there. The client validates the home, protocol and build before sending
 a request, including when its install path has since been replaced.
 Each request uses the guest envelope's `op` and `args` keys and adds a
 `generation` echo and a `request_id` correlation token. A final answer
@@ -720,7 +773,7 @@ the call starts the worker in the background unless one is starting:
 | --- | --- | --- |
 | worker ready | the worker, as before | (none: a `worker.connection` line) |
 | host machine stopped (D7) | refused `Unavailable` (SQLite, as before); PostgreSQL calls stay direct, as before | `host machine stopped` (PostgreSQL direct) |
-| worker of another build or protocol | refused before the request, as before | (none) |
+| worker of another build or protocol | refused before the request: "`<m>` runs build `<old>`, this CLI build `<new>`; `layerfs machine start <m>` with the CLI you mean to use replaces the worker and closes `<m>`'s Sandboxes" | (none) |
 | record has no `login_revision` | direct (PostgreSQL connected before login revisions) | `no login_revision` |
 | method or arguments outside host-worker allowlist | direct | `method not allowlisted` / `arguments not allowlisted` / `missing project` |
 | request exceeds host envelope, materialized write input, spool failure or changes over worker budget | direct | `request exceeds host envelope` / `input already materialized` / `spool failed` / `changes exceed worker budget` |
@@ -769,13 +822,12 @@ lock. A worker that ends before that without a record (a signal) leaves
 the marker with the startup lock free, which reads as a failed start
 ("the worker ended before publishing its endpoints"); a held startup lock
 means the start is still in progress. `machine start` removes a leftover
-marker before it spawns the worker it waits for. While no worker listens,
-`machine.worker.endpoint` is a warning naming the failure by its cause
-(a stopped host machine: calls are refused until `layerfs machine start
-<host>`; a failed `machine start`; a failed background start: calls run
-directly), its evidence adding `start_failure`, with `layerfs machine
-start <host>` as the fix. A start that fails again is not backed off: each
-call that finds no worker tries once (an owner decision is pending).
+marker before it spawns the worker it waits for. No doctor check reports
+the record: the host machine has no worker node in the doctor's tree, so
+the host worker's endpoint check went with #900, and `machine get --with
+live` shows the worker's health, not the record. A start that fails again
+is not backed off: each call that finds no worker tries once (an owner
+decision is pending).
 
 Each such call adds one trace line, `{event: "worker.route", op, worker,
 route: "direct", reason}`, and the step `background_start` (the time from

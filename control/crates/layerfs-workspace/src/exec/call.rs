@@ -44,9 +44,15 @@ pub struct ExecRequest {
     /// The call's log tag, kept in the command's record while it runs
     /// (`sandbox.get` shows it under `running`).
     pub tag: Option<String>,
+    /// The call's caller, kept in the command's record while it runs.
+    pub caller: Option<String>,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
+    /// Whether its output goes to the caller as events while it runs
+    /// (#1193: `stream`, or a front end's output functions); otherwise
+    /// only once it ended.
+    pub live: bool,
 }
 
 /// `workspace.cancel(workspace, { exec })`.
@@ -62,7 +68,9 @@ pub struct CancelRequest {
 }
 
 /// `workspace.exec`: a command in the Workspace, always through the
-/// Sandbox's runtime in its machine; its output comes as events too. The
+/// Sandbox's runtime in its machine; its output comes as events too, while
+/// it runs for a live request (each stream in order, the rest of a stream
+/// its caller fell behind on once it ended), else once it ended. The
 /// answer is `{ exit_code, stdout, stderr, stdout_file, stderr_file,
 /// cancelled, output_held, exec, stop, stdout_bytes, stderr_bytes, duration_ms }`: a
 /// stream past 1 MiB is its last 1 MiB, with the file that holds all of it.
@@ -85,8 +93,11 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         Some(workspace) => {
             let wsid = workspace.id().unwrap_or_default();
             let command = request.command.as_deref().unwrap_or("");
-            let mut kept = ExecRecord::new(&id, wsid, (&at.path, workspace.name()))
-                .started_by(request.tag.as_deref(), command);
+            let mut kept = ExecRecord::new(&id, wsid, (&at.path, workspace.name())).started_by(
+                request.tag.as_deref(),
+                request.caller.as_deref(),
+                command,
+            );
             kept.route = Route::Machine(at.record.machine().to_owned());
             let mut remote = |found: &ExecRecord, grace| {
                 layerfs_sandbox::exec::remote::remote(events, (&at.home, &at.record), found, grace)
@@ -107,6 +118,8 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
         exec_id: Some(id.to_string()),
         workspace: (at.workspace.as_ref()).and_then(|w| w.id().map(str::to_owned)),
         tag: request.tag.clone(),
+        caller: request.caller.clone(),
+        live: request.live,
     };
     let asked = Asked {
         call,
@@ -152,8 +165,10 @@ pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answ
     };
     let out = out.map_err(|refusal| lost(refusal, &request.ws, &id))?;
     // the command's inline output as events too, for front ends that
-    // stream; a spilled stream was streamed whole by the side that ran it
-    for stream in ["stdout", "stderr"] {
+    // stream; a spilled stream was streamed whole by the side that ran it,
+    // and a live exec's side sent all of its output (#1193)
+    let sent = out.get_bool("live");
+    for stream in ["stdout", "stderr"].into_iter().filter(|_| !sent) {
         match out.get(stream) {
             Some(SdkValue::Text(text)) if !text.is_empty() => {
                 events.output(stream, text.as_bytes())

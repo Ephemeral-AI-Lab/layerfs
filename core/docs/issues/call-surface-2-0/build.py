@@ -1271,7 +1271,7 @@ def check_decisions(state, partial, totals):
         has(state, call, "options", ["mode"], "C2", "keeps mode")
     need(lambda r: [(p.get("name"), bool(p.get("optional"))) for p in r.get("positionals") or []] == [("machine", False), ("image", True)]
          and "unused" in names(r, "options"), "machine.prune", "C4", "is `machine prune <machine> [image] [--unused]`")
-    has(state, "machine.update", "options", ["cpus", "memory", "image", "docker", "wsl", "daemon"], "C5", "keeps its six options")
+    has(state, "machine.update", "options", ["cpus", "memory", "image", "docker", "wsl"], "C5", "keeps its five options (--daemon went with one root, builds beside their CLI)")
     need(lambda r: "disk" not in names(r, "options"), "machine.update", "C5", "takes no --disk; resizing is not in 2.0")
     need(lambda r: names(r, "positionals") == ["machine", "image"], "machine.load_image", "C6",
          "is `machine load-image <machine> <image>`")
@@ -1331,7 +1331,7 @@ def decision_totals(md):
 
 T = "2026-11-18T09:16:59Z"
 # an outdated worker's fix (review fix 5): the plain form when no Sandbox is recorded on the machine, --force when some are
-OUTDATED_FIX = "layerfs machine stop demo-build --force && layerfs machine start demo-build"
+OUTDATED_FIX = "layerfs machine start demo-build"
 OUTDATED_MESSAGE = "worker is from another build; 2 Sandboxes are on it"
 
 
@@ -1369,8 +1369,8 @@ def set_frame(lists):
         return [_check(n, outcome if n == stop else "pass") for n in names]
 
     no_link = ("store.backups",)  # a Store with no bucket link: the check does not apply and is left out
-    finding = {"machine": "demo-build", "check": OUTDATED_CHECK, "severity": "error", "message": OUTDATED_MESSAGE,
-               "fix": OUTDATED_FIX}
+    # an outdated worker's finding carries no runnable fix (review F5)
+    finding = {"machine": "demo-build", "check": OUTDATED_CHECK, "severity": "error", "message": OUTDATED_MESSAGE}
     listed = ids("project")[-1]
     DOCTOR_EXAMPLES.clear()
     DOCTOR_EXAMPLES.update({

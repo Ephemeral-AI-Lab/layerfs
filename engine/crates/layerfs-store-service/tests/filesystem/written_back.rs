@@ -47,6 +47,11 @@ fn fixture(label: &str) -> Start {
     let fixture = Fixture::new(label, move |source| {
         fs::create_dir(source.join("src")).unwrap();
         fs::write(source.join("src/catalog.bin"), &bytes).unwrap();
+        // the mode a save over gives the new file, whatever the umask: the
+        // same bytes and mode in a new inode read `identity` (#1233)
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::Permissions::from_mode(0o644);
+        fs::set_permissions(source.join("src/catalog.bin"), mode).unwrap();
         fs::write(source.join("other.txt"), b"0\n").unwrap();
         3
     });
@@ -103,7 +108,8 @@ fn a_file_written_away_and_back_through_the_store_is_no_content_change() {
     let changed = item(&fixture, &start, &away).expect("the edit is listed");
     assert!(changed.get_bool("content"), "{changed:?}");
     if let Some(listed) = item(&fixture, &start, &back) {
-        assert_eq!(listed.get_text("change"), Some("modified"), "{listed:?}");
+        // the same bytes and mode in the same inode: only the write's time
+        assert_eq!(listed.get_text("change"), Some("mtime"), "{listed:?}");
         assert!(!listed.get_bool("content"), "{listed:?}");
     }
 
@@ -133,11 +139,53 @@ fn a_file_saved_away_and_back_by_rename_over_is_no_content_change() {
 
     let changed = item(&fixture, &start, &away).expect("the edit is listed");
     assert!(changed.get_bool("content"), "{changed:?}");
-    // A rename gives the path a new inode: listed, but not as a content change.
+    // A rename gives the path a new inode: listed as `identity`, not as a
+    // content change (#1233).
     let listed = item(&fixture, &start, &back).expect("the new inode is listed");
+    assert_eq!(listed.get_text("change"), Some("identity"), "{listed:?}");
     assert!(listed.get_bool("identity"), "{listed:?}");
     assert!(!listed.get_bool("content"), "{listed:?}");
     assert!(content_equal(&fixture, &start, &back));
+    fixture.cleanup();
+}
+
+/// A file saved over with its own bytes and given back its time differs
+/// only in its inode: `identity`, with no metadata field. A `touch` of it
+/// afterwards keeps the inode: `mtime` (#1233).
+#[test]
+fn a_file_saved_over_with_its_own_bytes_lists_identity_and_a_touch_lists_mtime() {
+    let Start { fixture, bytes, .. } = fixture("sdk-written-back-identity");
+    const TIME: i64 = 1_700_000_000;
+    let pinned = committed(&fixture, &[Change::Mtime(PATH, TIME)], 43);
+    let replaced = committed(
+        &fixture,
+        &[Change::SaveOver(PATH, &bytes), Change::Mtime(PATH, TIME)],
+        44,
+    );
+    let touched = committed(&fixture, &[Change::Mtime(PATH, TIME + 60)], 45);
+
+    let listed = item(&fixture, &pinned, &replaced).expect("the new inode is listed");
+    assert_eq!(listed.get_text("change"), Some("identity"), "{listed:?}");
+    assert!(listed.get_bool("identity"), "{listed:?}");
+    assert!(!listed.get_bool("content"), "{listed:?}");
+    assert!(!listed.get_bool("metadata"), "{listed:?}");
+
+    let listed = item(&fixture, &replaced, &touched).expect("the touch is listed");
+    assert_eq!(listed.get_text("change"), Some("mtime"), "{listed:?}");
+    assert!(!listed.get_bool("identity"), "{listed:?}");
+
+    // Both at once against the first: a new inode and a new time.
+    let listed = item(&fixture, &pinned, &touched).expect("the new inode is listed");
+    assert_eq!(listed.get_text("change"), Some("identity"), "{listed:?}");
+    assert!(listed.get_bool("metadata"), "{listed:?}");
+
+    // A real edit in a new inode stays `modified`.
+    let mut edited = bytes.clone();
+    *edited.last_mut().unwrap() ^= 1;
+    let changed = committed(&fixture, &[Change::SaveOver(PATH, &edited)], 46);
+    let listed = item(&fixture, &touched, &changed).expect("the edit is listed");
+    assert_eq!(listed.get_text("change"), Some("modified"), "{listed:?}");
+    assert!(listed.get_bool("content"), "{listed:?}");
     fixture.cleanup();
 }
 

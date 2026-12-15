@@ -142,9 +142,14 @@ fn a_close_goes_on_without_an_old_format_store() {
         opened_for(Op::SandboxClose, Ok(path.clone())).unwrap(),
         Some(path)
     );
+    // nor does an unmount: it asks only the Workspace's daemon, and one
+    // whose daemon is gone is forgotten from records alone
+    assert_eq!(opened_for(Op::Unmount, Err(old())).unwrap(), None);
     let refused_for = |op| opened_for(op, Err(old())).unwrap_err().code;
     assert_eq!(refused_for(Op::SandboxCreate), "OldStore");
     assert_eq!(refused_for(Op::Status), "OldStore");
+    assert_eq!(refused_for(Op::Mount), "OldStore");
+    assert_eq!(refused_for(Op::Commit), "OldStore");
     let busy = opened_for(Op::SandboxClose, Err(refused("Busy", "held")));
     assert_eq!(busy.unwrap_err().code, "Busy");
 }

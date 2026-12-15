@@ -141,6 +141,7 @@ fn what_is_not_there_is_refused_and_no_home_is_made() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_sqlite_project_without_its_manifest_is_project_manifest() {
     let home = tempdir("missing-manifest");
     init(&home);

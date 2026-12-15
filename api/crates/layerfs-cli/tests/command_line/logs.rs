@@ -61,6 +61,7 @@ fn the_cli_logs_its_calls_and_reads_and_clears_them() {
     assert_eq!(all.len(), 2);
     assert_eq!(words(&all[0]), ["store", "create", "shop"]);
     assert_eq!(all[0].get_text("client"), Some("cli"));
+    assert_eq!(all[0].get_text("caller"), Some("cargo"));
     assert_eq!(all[0].get_text("outcome"), Some("ok"));
     assert!(all[0].get("tag").is_none());
     assert_eq!(words(&all[1]), ["store", "get", "nope"]);
@@ -80,7 +81,7 @@ fn the_cli_logs_its_calls_and_reads_and_clears_them() {
     }
     assert_eq!(lines(&home).len(), 2);
     // home log: newest first, filtered, as JSON; it writes no line. The
-    // short form is the row's three facts and what went wrong
+    // short form is the row's stable facts and what went wrong
     let (code, out) = cli(&home, &["home", "log", "--call", "store.get"], None);
     assert_eq!(code, Some(0), "{out}");
     let page = json::parse(out.trim()).unwrap();
@@ -90,6 +91,7 @@ fn the_cli_logs_its_calls_and_reads_and_clears_them() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].get_text("call"), Some("store.get"));
     assert_eq!(items[0].get_text("outcome"), Some("refused"));
+    assert_eq!(items[0].get_text("caller"), Some("cargo"));
     assert_eq!(items[0].get_text("error"), Some("NotFound"));
     assert!(items[0].get_text("logged_at").unwrap().ends_with('Z'));
     assert!(items[0].get("argv").is_none() && page.get("next_cursor").is_none());
@@ -105,9 +107,33 @@ fn the_cli_logs_its_calls_and_reads_and_clears_them() {
     };
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].get_text("tag"), Some("t:1"));
+    assert_eq!(items[0].get_text("caller"), Some("cargo"));
     assert_eq!(items[0].get_text("client"), Some("cli"));
     assert_eq!(words(&items[0]), ["store", "get", "nope"]);
     assert_eq!(lines(&home).len(), 2);
+    // the caller and Workspace filters are call options; a caller prefix ending
+    // in `_` matches its bare name too, and a filter that matches nothing pages empty
+    for filter in [
+        &["--by", "cargo"][..],
+        &["--by", "cargo_"][..],
+        &["--by", "other,cargo"][..],
+    ] {
+        let mut words = vec!["home", "log", "--call", "store.get"];
+        words.extend(filter);
+        let (code, out) = cli(&home, &words, None);
+        assert_eq!(code, Some(0), "{words:?}: {out}");
+        assert!(out.contains("\"caller\":\"cargo\""), "{words:?}: {out}");
+    }
+    for filter in [&["--by", "other"][..], &["--workspace", "host:nope"][..]] {
+        let mut words = vec!["home", "log", "--call", "store.get"];
+        words.extend(filter);
+        let (code, out) = cli(&home, &words, None);
+        assert_eq!(code, Some(0), "{words:?}: {out}");
+        assert!(
+            out.trim().starts_with(r#"{"items":[]}"#),
+            "{words:?}: {out}"
+        );
+    }
     // a section the call does not declare is a wrong command line
     let (code, out) = cli(&home, &["home", "log", "--with", "tree"], None);
     assert_eq!((code, out.as_str()), (Some(2), ""));

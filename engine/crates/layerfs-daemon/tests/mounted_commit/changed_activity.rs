@@ -200,3 +200,159 @@ fn filtered_changes_name_a_surviving_hard_link_in_the_selected_subtree() {
     drop(opened);
     fixture.cleanup();
 }
+
+/// One `list_changed` answer for `args`; a refusal or a lost answer panics.
+fn answered(harness: &Harness, args: SdkValue) -> SdkValue {
+    match harness
+        .service
+        .execute_control(&Request::Sdk(SdkCall {
+            method: "backend.daemon.workspace.list_changed".into(),
+            args,
+        }))
+        .unwrap()
+        .reply
+    {
+        Reply::Sdk(answer) => answer,
+        other => panic!("list_changed was not answered: {other:?}"),
+    }
+}
+
+/// The paths of `answer`'s entries.
+fn paths(answer: &SdkValue) -> Vec<String> {
+    let Some(SdkValue::List(entries)) = answer.get("entries") else {
+        panic!("{answer:?}")
+    };
+    (entries.iter())
+        .map(|entry| entry.get_text("path").unwrap().to_owned())
+        .collect()
+}
+
+/// #1145: an answer never passes one control record. With paths of about
+/// 600 bytes, a page asked for 1000 rows holds fewer and its `next` reads
+/// on to every change exactly once; the bounded read (no page) keeps the
+/// entries that fit and says `partial`. Before the fix both were lost.
+#[test]
+fn a_page_of_long_paths_fits_one_control_record() {
+    let fixture = installed::Fixture::new(0, "changed-long");
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        8 * 1024 * 1024,
+        layerfs_storage::ReservationBlocks::default(),
+    )
+    .unwrap();
+    let harness = Harness::new(opened.store.clone(), &fixture.directory, fixture.branch);
+    let ready = harness.mount(1);
+    let folder = format!("{}/{}", "a".repeat(200), "b".repeat(200));
+    std::fs::create_dir_all(Path::new(&ready.directory).join(&folder)).unwrap();
+    let files = 300;
+    for at in 0..files {
+        let name = format!("{folder}/{}_{at}", "c".repeat(200));
+        std::fs::write(Path::new(&ready.directory).join(name), b"x").unwrap();
+    }
+    let mount = SdkValue::text(&ready.directory);
+
+    let mut all = Vec::new();
+    let mut after: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let answer = answered(
+            &harness,
+            SdkValue::map([
+                ("path", mount.clone()),
+                ("limit", SdkValue::Int(1000)),
+                ("after", SdkValue::opt_text(after.take())),
+            ]),
+        );
+        let page = paths(&answer);
+        assert!(page.len() < files, "one page held {} entries", page.len());
+        all.extend(page);
+        pages += 1;
+        assert!(pages <= 64, "list_changed did not finish");
+        match answer.get_text("next") {
+            Some(next) => after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    let unique: std::collections::BTreeSet<_> = all.iter().cloned().collect();
+    assert_eq!(unique.len(), all.len(), "a change was listed twice");
+    let leaves = all.iter().filter(|path| path.contains("ccc")).count();
+    assert_eq!(leaves, files, "pages: {pages}");
+
+    let bounded = answered(&harness, SdkValue::map([("path", mount.clone())]));
+    assert!(!paths(&bounded).is_empty());
+    assert_eq!(bounded.get("partial"), Some(&SdkValue::Bool(true)));
+
+    harness.unmount(&ready);
+    harness.stop();
+    drop(opened);
+    fixture.cleanup();
+}
+
+/// #1146: under `under`, a page that holds nothing reads on, so a short
+/// run of changes outside the folder never answers an empty page that a
+/// `next` follows; the change under it is still found, and only once.
+#[test]
+fn an_empty_page_under_a_folder_reads_on() {
+    let fixture = installed::Fixture::new(0, "changed-empty");
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        8 * 1024 * 1024,
+        layerfs_storage::ReservationBlocks::default(),
+    )
+    .unwrap();
+    let harness = Harness::new(opened.store.clone(), &fixture.directory, fixture.branch);
+    let ready = harness.mount(1);
+    let root = Path::new(&ready.directory);
+    std::fs::create_dir(root.join("gen")).unwrap();
+    // few enough rows that even a folder with no change reads every page
+    // in one call (14 rows, under the 16 pages one call reads on)
+    for at in 0..3 {
+        std::fs::write(root.join(format!("gen/f{at}")), b"x").unwrap();
+    }
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/main.rs"), b"fn main() {}\n").unwrap();
+
+    for under in ["/src", "/none"] {
+        let mut found = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..64 {
+            let answer = answered(
+                &harness,
+                SdkValue::map([
+                    ("path", SdkValue::text(&ready.directory)),
+                    ("under", SdkValue::text(under)),
+                    ("limit", SdkValue::Int(1)),
+                    ("after", SdkValue::opt_text(after.take())),
+                ]),
+            );
+            let page = paths(&answer);
+            let next = answer.get_text("next").map(str::to_owned);
+            assert!(
+                !page.is_empty() || next.is_none(),
+                "an empty page under {under} with a next: {answer:?}"
+            );
+            found.extend(page);
+            match next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        let expected: Vec<String> = match under {
+            "/src" => vec!["/src".into(), "/src/main.rs".into()],
+            _ => Vec::new(),
+        };
+        found.sort();
+        assert_eq!(found, expected, "under {under}");
+    }
+
+    harness.unmount(&ready);
+    harness.stop();
+    drop(opened);
+    fixture.cleanup();
+}

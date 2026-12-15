@@ -466,3 +466,26 @@ fn comments_and_blank_lines_leave_reads_and_rules_unchanged() {
         Rules::of(&["*.txt", "!keep.txt", "keep.txt", "*.tmp", "last.txt"].map(str::to_owned));
     assert_eq!(rules, inlined);
 }
+
+/// #1149: a `#` after whitespace is part of a gitignore pattern; the rules
+/// name such patterns so a merge can say so, and a whole-line comment or a
+/// `#` inside a name is no such pattern.
+#[test]
+fn rules_name_the_patterns_that_hold_a_trailing_comment() {
+    let rules = Rules::load(&mut |path| {
+        Ok((path == "/.lww").then(|| {
+            "# a whole-line comment\n*.json # take newer\nissue#12/*\ndist/\t#x\n*.lock\n".into()
+        }))
+    })
+    .unwrap();
+    assert_eq!(
+        rules.trailing_comments(),
+        ["*.json # take newer", "dist/\t#x"]
+    );
+    assert!(
+        rules.matching("/a.json").is_none(),
+        "the note is part of the pattern"
+    );
+    assert!(rules.matching("/issue#12/a").is_some());
+    assert!(Rules::of(&["*.json".into()]).trailing_comments().is_empty());
+}

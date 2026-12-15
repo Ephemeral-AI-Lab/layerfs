@@ -126,8 +126,8 @@ pub fn stores_on(home: &Path, machine: &str) -> Result<Vec<String>> {
 }
 
 /// The Sandboxes whose record names machine `machine`; the host
-/// environment only while a daemon of it runs (H-5: one whose daemons all
-/// ended itself idle holds its machine no longer).
+/// environment only while a daemon of it answers (H-5, one-root §3.4a: one
+/// whose daemons all ended or are gone holds its machine no longer).
 pub fn sandboxes_on(home: &Path, machine: &str) -> Result<Vec<String>> {
     let on = sandboxes(home)?.into_iter();
     let on = on.filter(|sandbox| sandbox.machine() == machine);
@@ -148,7 +148,8 @@ pub fn hosted_on(home: &Path, machine: &str) -> Result<Vec<String>> {
 /// The Sandboxes, of any machine, in which a daemon of Store `store` runs
 /// or is starting (records layout 4: their home records' `daemons`, D6).
 pub fn sandboxes_of_store(home: &Path, store: &str) -> Result<Vec<String>> {
-    // a host daemon that ended itself idle holds its Store no longer (H-5)
+    // a gone host daemon (it ended itself idle, H-5, crashed or was
+    // killed) holds its Store no longer (one-root §3.4a); a busy one holds
     let of = (sandboxes(home)?.into_iter())
         .filter(|sandbox| crate::record::built_ins::holds(home, sandbox, store));
     Ok(of.map(|sandbox| sandbox.name().to_owned()).collect())
@@ -277,35 +278,6 @@ pub fn can_remove_machine(home: &Path, name: &str) -> Result<()> {
     Err(refusal)
 }
 
-/// `machine.stop`: refused `InUse` while a Sandbox is recorded on machine
-/// `name`; `detail.related` lists them as `{kind: "sandbox", name}`, the
-/// next field `sandboxes` names them, and the `fix` removes each (a
-/// `sandbox remove` refuses while Workspaces are mounted) and stops the
-/// machine. Under the home lock.
-pub fn can_stop_machine(home: &Path, name: &str) -> Result<()> {
-    let sandboxes = sandboxes_on(home, name)?;
-    if sandboxes.is_empty() {
-        return Ok(());
-    }
-    let message = format!(
-        "machine {name} runs {}: remove {} first, or stop it with --force",
-        sandboxes_named(&sandboxes),
-        if sandboxes.len() == 1 { "it" } else { "them" }
-    );
-    let refusal = in_use(message, related("sandbox", &sandboxes));
-    let refusal = with_next(refusal, "sandboxes", listed(&sandboxes));
-    let stop = format!("layerfs machine stop {}", shell_word(name));
-    Err(then(refusal, &sandboxes, &stop))
-}
-
-/// `Sandbox a` or `Sandboxes a, b`.
-fn sandboxes_named(sandboxes: &[String]) -> String {
-    match sandboxes {
-        [one] => format!("Sandbox {one}"),
-        many => format!("Sandboxes {}", many.join(", ")),
-    }
-}
-
 /// `names` as a list value.
 fn listed(names: &[String]) -> SdkValue {
     SdkValue::List(names.iter().map(SdkValue::text).collect())
@@ -313,26 +285,34 @@ fn listed(names: &[String]) -> SdkValue {
 
 /// `refusal` with a `fix`: one shell line, `layerfs sandbox remove` of
 /// each of `sandboxes`, then `last` when there is one, joined by `&&`. The
-/// host environment is never removed, so it has no step: when it holds the
-/// entity, the message says what frees it instead ([`HOST_NOTE`]), and a
-/// fix that would only have `last` is none (`last` would be refused too).
+/// host environment is never removed, so it has no remove step: it holds
+/// only through a daemon that answers (a gone one holds nothing, one-root
+/// §3.4a), so [`HOST_NOTE`] says what frees it and there is no `last` step
+/// (it would be refused too); a fix that would only have `last` then is
+/// none.
 fn then(refusal: SdkRefusal, sandboxes: &[String], last: &str) -> SdkRefusal {
     let host = sandboxes.iter().any(|s| is_host(s));
     let mut refusal = refusal;
     if host {
         refusal.message.push_str(HOST_NOTE);
     }
-    let removes: Vec<String> = (sandboxes.iter())
+    let removes = (sandboxes.iter())
         .filter(|s| !is_host(s))
-        .map(|s| remove_fix(s))
-        .collect();
-    if removes.is_empty() && (host || last.is_empty()) {
-        return refusal;
-    }
-    let steps: Vec<String> = (removes.into_iter())
+        .map(|s| remove_fix(s));
+    let steps: Vec<String> = removes
         .chain((!last.is_empty() && !host).then(|| last.to_owned()))
         .collect();
+    if steps.is_empty() {
+        return refusal;
+    }
     with_fix(refusal, steps.join(" && "))
+}
+
+/// `refusal` with the fix that frees each of `sandboxes` ([`then`] with
+/// no last step): each other Sandbox removed, and [`HOST_NOTE`] while a
+/// host daemon holds (the home move's).
+pub fn freed_by(_home: &Path, refusal: SdkRefusal, sandboxes: &[String]) -> SdkRefusal {
+    then(refusal, sandboxes, "")
 }
 
 /// What frees an entity the host environment holds: it is never removed,
@@ -385,7 +365,8 @@ pub fn can_change_machine(home: &Path, name: &str) -> Result<()> {
 /// project's Store rows. The `detail` is spec §10's `{entity: {kind:
 /// "project", name}, phase: null, op: null}`, and `related` lists the
 /// Sandboxes as `{kind, name}`; an unreachable Sandbox is still a live user
-/// and keeps holding.
+/// and keeps holding. The host environment holds only through a daemon of
+/// the project's Store that answers (one-root §3.4a).
 pub fn can_remove_project(home: &Path, project: &str) -> Result<()> {
     let sandboxes = sandboxes_of_project(home, project)?;
     if sandboxes.is_empty() {
@@ -443,8 +424,9 @@ pub(crate) fn store_idle_with(
         why.push(format!("Store {store} has running Sandboxes: {names}"));
     }
     if why.is_empty() {
-        // free: the host environment forgets a daemon of it that ended
-        return crate::record::built_ins::forget_held_by_none(home, store);
+        // free: the host environment forgets a daemon of it that is gone,
+        // closing its Workspaces
+        return crate::record::built_ins::forget_gone(home, store);
     }
     let pids: Vec<String> = holders.iter().map(u32::to_string).collect();
     let mut held = related("lease", &pids);

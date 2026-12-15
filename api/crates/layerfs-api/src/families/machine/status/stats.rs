@@ -62,6 +62,7 @@ pub(crate) const CALL: Call = call(
     "a machine's observed processors, memory and data disk, its Stores' sizes and live Sandboxes",
     run,
 )
+.reads()
 .quiet()
 .form(&FORM)
 .with(&[Section::own(

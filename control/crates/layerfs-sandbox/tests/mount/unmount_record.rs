@@ -213,9 +213,11 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
     }
 }
 
-/// A forced detach the kernel refused `EBUSY` (#538): its record is sent
-/// again by a later unmount or force instead of answered, while any other
-/// forced stop, or the same stop at another stage, keeps its answer.
+/// A forced detach the kernel refused `EBUSY` (#538), or one that failed
+/// otherwise (#1230): its record is sent again by a later unmount or force
+/// instead of answered, while a stop with no forced facts, or the same stop
+/// at another stage, keeps its answer. Every refusal keeps the custody's
+/// own words in its message.
 #[test]
 fn a_forced_detach_refused_busy_is_sent_again() {
     let token = WorkspaceToken {
@@ -254,7 +256,7 @@ fn a_forced_detach_refused_busy_is_sent_again() {
             "failed",
             TeardownStage::Detach,
             Some(DetachDisposition::Failed),
-            false,
+            true,
         ),
         (
             "join",
@@ -266,6 +268,10 @@ fn a_forced_detach_refused_busy_is_sent_again() {
     ];
     for (label, stage, detach, expected) in cases {
         let refusal = layerfs_sandbox::route::daemon::refusal::failure(failure(stage, detach));
+        assert!(
+            refusal.message.ends_with(": forced drain stopped"),
+            "{label}: {refusal:?}"
+        );
         let dir = fixture(&format!("retry-{label}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", true).unwrap();

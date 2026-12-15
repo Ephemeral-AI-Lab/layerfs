@@ -66,16 +66,24 @@ Node    await layerfs.commit.list(project, branch, { at, limit, cursor })
 
 | Answer | Keys |
 | --- | --- |
-| short | `items`; when set: `next_cursor` |
-| long | `items, next_cursor` |
-| `items[]` short | `commit`; when set: `message`, `message_truncated`, `source_branch` |
-| `items[]` long | `commit, message, message_truncated, source_branch, branch, parent, second_parent, base, root, via, created_at, merged_from, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
+| short | `items`; when set: `next_cursor`, `forked_from` |
+| long | `items, next_cursor, forked_from` |
+| `items[]` short | `commit`; when set: `message`, `message_truncated`, `caller`, `source_branch` |
+| `items[]` long | `commit, message, message_truncated, caller, source_branch, branch, parent, second_parent, base, root, via, created_at, merged_from, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Starts at the Branch's head, or at `--at` (`NotFound` when it is not in the
 Branch's history), and follows first parents; a merge's second parent is a
-field, not a row. On `main` the rows are its publications, each with the
-`source_branch` it came from. A message is cut at 128 characters in a list
+field, not a row. A Branch lists only its own Commits, the ones made since
+it was forked: its last page answers `forked_from`, the node it was forked
+at (a publication of `main`, else the Commit given to `fork --at`). A fresh
+fork lists no Commit while `branch get` names that node as its head; the
+text output then says `(none: no Commits since the Branch was forked at
+<forked_from>, its head; `commit list <project> main` lists the history
+before it)`. On `main` the rows are its publications, each with the
+`source_branch` it came from and the `message` of the Commit it published
+(a publication records no message or caller of its own; `branch publish
+--at` publishes an older Commit, whose message it then shows). A message is cut at 128 characters in a list
 (`message_truncated`); `commit get` answers it whole. `via` is how the
 Commit was made: `workspace`, `file` or `merge`, and on `main` `publish` or
 `init`. The long row always carries the byte counts the Commit's Save added
@@ -109,15 +117,15 @@ Node    await layerfs.commit.get(project, commit, { branch })
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `branch`, `parent`, `message` |
-| long | `branch, parent, message, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
+| short | each when set: `branch`, `parent`, `message`, `caller`, `root` (in the short form since call surface 31) |
+| long | `branch, parent, message, caller, commit, second_parent, base, root, via, created_at, merged_from, displaced, overwritten, overwritten_count, units, source_branch, source_commit, size, new_canonical_bytes, new_stored_bytes, new_metadata_bytes` |
 | call | writes one call-log line; MCP `admin` |
 
 Reads one Commit of the project in one Store call, without naming its
 Branch; `branch` in the answer is the Branch the Commit was made on.
 `--branch B` refuses `NotFound` unless the Commit is in `B`'s history. On
-`main` a publication's id is accepted, and it answers `source_branch` and
-`source_commit`. The long form has the list row's keys (no
+`main` a publication's id is accepted, and it answers `source_branch`,
+`source_commit` and that Commit's `message`. The long form has the list row's keys (no
 `message_truncated`) and `displaced` (the head a forced Commit replaced),
 `overwritten` (the paths a merge took from the side with the later write,
 the first 20), `overwritten_count` (only when that list was cut, by the 20
@@ -147,7 +155,7 @@ Node    await layerfs.commit.diff(project, ref, { from, path, limit, cursor, wit
 | long | `items, next_cursor, from, to, from_root, to_root` |
 | `items[]` short | `path`, `change` |
 | `items[]` long | `path, change, type, content, metadata, metadata_fields, identity` |
-| `--with patch` | adds `hunks`, `hunks_omitted` |
+| `--with patch` | adds `hunks`; when set: `hunks_omitted`, `no_text` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 Compares `from` to `ref`. Each is read as a Branch name first and, when no
@@ -156,18 +164,44 @@ is a Branch's fork point, a Commit's parent, the base of a Branch's first
 Commit, and for `main`'s first publication the empty tree (every path
 `added`); `main`, which has no fork, is compared as its head Commit is.
 `--path P` keeps only `P` and what is under it. A row's short form is
-`{ path, change }` (`added`, `removed`, `modified`); its long form adds
+`{ path, change }` (`added`, `removed`, `modified`, `mtime` when the
+same inode keeps its kind, content and mode and only its modification time
+differs, or `identity` when the same kind, content and mode are in a new
+inode, whatever its time; a folder's content is not compared, as its
+children are listed on their own); its long form adds
 `type`, `content`, `metadata` and `identity` (which of them differ), and
 `metadata_fields`, the saved metadata that differs: `mode`, `mtime` or both
 (empty when `metadata` is false). A file whose bytes were changed and then
-restored keeps the time of the edit, so it reads `content: false`,
-`metadata: true`, `metadata_fields: ["mtime"]` (layerfs-project#280). A
-folder whose only change is in its children is not listed.
+restored keeps the time of the edit, so it reads `change: "mtime"`,
+`content: false`, `metadata: true`, `metadata_fields: ["mtime"]`
+(layerfs-project#280). So does a time-only change a Commit saved
+(layerfs-project#387), and each file two merges of the same sides stamped
+with their own times ([Branch merge
+timestamps](../../core/compare-and-merge/merge.md#branch-merge-timestamps)). A
+file saved through a rename (git, an editor, `cp` then `mv`: the bytes go
+to a new file that replaces the old name) has a new inode; with the same
+bytes and mode it reads `change: "identity"`, `content: false`,
+`identity: true`, and `metadata_fields` names its time if that changed too
+(#1233). A checkout that leaves a file as it was is therefore not listed as
+`modified`; neither is a name hard-linked to another inode with the same
+bytes and mode, which reads `identity` too. A folder whose only change is
+in its children is not listed.
 
 `--with patch` adds each changed text file's lines as `hunks` (rows
 `{op, text}`, `op` one of `' '`, `-`, `+`; an added file's lines all `+`, a
 removed file's all `-`; every `\n` ends a line, so a blank line's `text` is
-empty) and `hunks_omitted` when they did not fit the page. The answer's
+empty) and `hunks_omitted` when they did not fit the page. A page has a
+48 KiB budget for its rows and lines, every line both sides share
+included; a page narrowed by `--path` has 128 KiB, so one file's lines
+fit up to about that size (a host-worker reply frame of 1 MiB still holds
+it with every byte escaped in JSON). A changed regular file with no lines
+to compare answers `no_text`: `binary` (not UTF-8 text, or it holds a NUL
+byte) or `too_large` (a side is larger than 1 MiB, the most a line diff
+compares). The CLI's patch view prints each file without lines on stderr
+with its reason, for example `layerfs: no text diff for /package-lock.json:
+its lines did not fit this answer beside the other files; read them alone
+with --path /package-lock.json`; with `--path` it names `file read --at`
+on both sides instead. The answer's
 long form adds `from`, `to`, `from_root` and `to_root` (`from` and
 `from_root` null for the empty tree). The `next_cursor` carries both
 Commits the first page compared and the filters, so a later page compares

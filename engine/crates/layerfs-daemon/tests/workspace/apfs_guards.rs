@@ -431,6 +431,7 @@ fn f3_open_fd_same_size_overwrite_detected_before_close() {
             token,
             force: false,
             message: Some("first".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
@@ -472,6 +473,7 @@ fn f3_open_fd_same_size_overwrite_detected_before_close() {
             token,
             force: false,
             message: Some("held".into()),
+            caller: None,
             expected: None,
         }))
         .unwrap()
