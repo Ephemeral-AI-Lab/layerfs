@@ -233,3 +233,43 @@ pub(crate) fn end_dead_intents(host: &Host, store: &str, bound: &[Bound]) -> Res
     }
     Ok(())
 }
+
+/// Whether `record` still holds an active Mount intent in SQLite Store
+/// `store` (when a Store record exists in `host.home`).
+pub(crate) fn has_active_mount_intent(
+    host: &Host,
+    store: &str,
+    record: &WorkspaceRecord,
+) -> Result<bool> {
+    let Some(store_record) = StoreRecord::read(&host.home, store)? else {
+        return Ok(false);
+    };
+    if store_record.kind()? == StoreKind::Postgresql {
+        return Ok(false);
+    }
+    let Some((ws_id, branch)) = recorded_bound(record) else {
+        return Err(refused(
+            "Failed",
+            format!(
+                "Workspace {}'s record is missing its id or Branch; its Store mount holder could not be checked",
+                record.path().unwrap_or("")
+            ),
+        ));
+    };
+    let open = OpenArgs::of_record(&host.home, store, &store_record)?;
+    let branch_id = match branch {
+        Branch::Id(id) => id,
+        Branch::Named(project, name) => {
+            match layerfs_store::data::branch::branch_named(&open, &project, &name) {
+                Ok(id) => id,
+                Err(refusal)
+                    if matches!(refusal.code.as_str(), "NoSuchBranch" | "NoSuchProject") =>
+                {
+                    return Ok(false);
+                }
+                Err(refusal) => return Err(refusal),
+            }
+        }
+    };
+    layerfs_store::admin::route::mount_intents::has_mount(&open, branch_id, ws_id)
+}

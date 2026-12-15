@@ -654,10 +654,18 @@ point is detached inside the environment, as that placement does. Then,
 under the Sandbox lock, its commands' output files, its overlay, the unmount record and lease beside its record
 (`workspace/<id>.unmount`, `.unmount-lock`), its folder `workspace/<id>/`
 with any command record, and last its record go, and it answers
-`unmounted`. The mount folder itself stays (a host `--path` folder is the
+`unmounted`. When a gone daemon is reclaimed on unmount (`reclaim_if_gone`), or
+when an orphan unmount runs with `--force`, `workspace/<id>.unmount` keeps the
+terminal `Unmounted` record (and its `name`, cleared if a new Workspace later
+mounts at the same path or name) so a repeated unmount by path, name, or id
+replays that terminal outcome while unknown handles still refuse `NotMounted`.
+The mount folder itself stays (a host `--path` folder is the
 caller's), and so does the gone daemon's own record: the next placement of
 its Store closes it with its other Workspaces, and in the host environment
 a Store call that finds the Store free does ([sandboxes](../../control/sandboxes/README.md)).
+An unreadable daemon record, or a missing daemon record while an active SQLite
+Store mount holder remains (`has_active_mount_intent`), refuses the cleanup and
+keeps the Workspace record and mount holder untouched.
 On a PostgreSQL Store the mount rows the dead daemon held stay until
 `layerfs store repair-mount-holders` clears them. It never removes a
 record of another Store, and nothing while the Store's daemon runs

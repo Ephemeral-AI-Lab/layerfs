@@ -108,7 +108,7 @@ pub fn call(
             discard,
             force,
         } => {
-            let path = serve::by_name(&host, path.as_deref())?;
+            let path = serve::by_name_or_unmounted(&host, path.as_deref())?;
             let (discard, force) = (discard.unwrap_or(false), force.unwrap_or(false));
             serve::unmount(&host, path.as_deref(), discard, force)
         }

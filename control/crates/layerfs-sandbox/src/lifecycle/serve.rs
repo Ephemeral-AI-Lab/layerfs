@@ -774,7 +774,12 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
 /// is to be closed, but its process could not be read (`refusal`), so it
 /// may still run: nothing is cleared, ended or deleted (review F2). No
 /// `fix`: a fix never closes Workspaces.
-fn unreadable_daemon(id: &str, store: &str, pid: Option<i64>, refusal: &SdkRefusal) -> SdkRefusal {
+pub(crate) fn unreadable_daemon(
+    id: &str,
+    store: &str,
+    pid: Option<i64>,
+    refusal: &SdkRefusal,
+) -> SdkRefusal {
     let named = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
     let mut busy = refused(
         "Busy",
@@ -840,20 +845,12 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
     // and only its records go below, so a daemon of this build replaces it;
     // a readable record of this build must belong to this deployment's run
     // root before any mount, Store holder, or file is touched.
-    let value = crate::record::discovery::daemon_record(&directory, store)
-        .ok()
-        .flatten();
-    let recorded = match value {
-        Some(value) if crate::record::reopen::unread(&value).is_none() => {
-            let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
-            Some((value, recorded))
-        }
-        _ => None,
-    };
-    let found = match recorded {
+    let value = crate::record::discovery::daemon_record(&directory, store)?;
+    let found = match value {
         None => None,
-        Some((value, recorded)) => {
+        Some(value) => {
             let pid = value.pid();
+            let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
             match recorded.clone().for_close() {
                 Ok(live) => Some((recorded, live)),
                 Err(refusal) => return Err(unreadable_daemon(id, store, pid, &refusal)),
@@ -864,6 +861,19 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect();
+    if found.is_none() {
+        for (_, workspace) in &workspaces {
+            if crate::lifecycle::dead_daemon::has_active_mount_intent(host, store, workspace)? {
+                return Err(refused(
+                    "Unavailable",
+                    format!(
+                        "Sandbox {id}'s daemon record of Store {store} is missing while a Store \
+                         mount holder is still active; nothing was cleared, ended or deleted"
+                    ),
+                ));
+            }
+        }
+    }
     let points: Vec<_> = workspaces
         .iter()
         .filter_map(|(_, workspace)| workspace.path().map(PathBuf::from))

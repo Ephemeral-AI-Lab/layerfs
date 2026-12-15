@@ -660,11 +660,61 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
     let Some((json, record)) = found else {
         return Ok(false);
     };
+    let daemon = daemon_record(&directory, &host.store)?;
+    let confirmed_dead = match daemon {
+        Some(value) => {
+            let pid = value.pid();
+            let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
+            match recorded.for_close() {
+                Ok(None) => true,
+                Ok(Some(_)) => {
+                    return Err(refused(
+                        "Busy",
+                        format!(
+                            "Sandbox {id}'s daemon of Store {} still runs; nothing was removed",
+                            host.store
+                        ),
+                    ));
+                }
+                Err(refusal) => {
+                    return Err(crate::lifecycle::serve::unreadable_daemon(
+                        id,
+                        &host.store,
+                        pid,
+                        &refusal,
+                    ));
+                }
+            }
+        }
+        None => {
+            if crate::lifecycle::dead_daemon::has_active_mount_intent(host, &host.store, &record)? {
+                return Err(refused(
+                    "Unavailable",
+                    format!(
+                        "Sandbox {id}'s Workspace still holds a Store mount holder in Store {}, and \
+                         no daemon record confirms its daemon has stopped; nothing was removed",
+                        host.store
+                    ),
+                ));
+            }
+            false
+        }
+    };
     forget_settled((id, &directory), (&json, &record), force)?;
     let overlay = overlay_file(&directory, &host.store, &record)?;
     if let Some(point) = record.path() {
         let name = record.name().or(record.id()).unwrap_or(point);
         clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
+    }
+    if confirmed_dead {
+        let bound = crate::lifecycle::mount_intents::Bound {
+            path: record
+                .path()
+                .map(str::to_owned)
+                .unwrap_or_else(|| json.display().to_string()),
+            bound: crate::lifecycle::dead_daemon::recorded_bound(&record),
+        };
+        crate::lifecycle::dead_daemon::end_dead_intents(host, &host.store, &[bound])?;
     }
     // its commands' output files, beside the environment's log
     let scratch = (crate::lifecycle::registry::environment(host).ok())
@@ -912,5 +962,6 @@ pub fn save_workspace(
         caller,
     );
     let _sandbox = crate::record::lock_in(&state.directory, &state.id)?;
+    crate::record::unmount_guard::clear_for_mount(&state.directory, &mount.ready.directory, name)?;
     record.write(&workspace_file(state, token))
 }

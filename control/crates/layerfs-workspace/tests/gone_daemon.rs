@@ -199,3 +199,26 @@ fn a_killed_daemon_s_workspace_unmount_closes_it() {
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
     closed(&fixture);
 }
+
+#[test]
+fn a_killed_daemon_s_repeated_forced_unmount_replays_terminal_and_rejects_unknown_path() {
+    let fixture = fixture("repeat-force");
+    let path = fixture.point.to_str().unwrap();
+    let first =
+        layerfs_workspace::machine::serve::unmount(&fixture.host, Some(path), true, true).unwrap();
+    let second =
+        layerfs_workspace::machine::serve::unmount(&fixture.host, Some(path), true, true).unwrap();
+    assert_eq!(first.get_text("kind"), Some("Unmounted"), "{first:?}");
+    assert_eq!(second, first, "{second:?}");
+    closed(&fixture);
+
+    let unknown_path = fixture.home.join("never-mounted");
+    let unknown = layerfs_workspace::machine::serve::unmount(
+        &fixture.host,
+        Some(unknown_path.to_str().unwrap()),
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(unknown.code, "NotMounted", "{unknown:?}");
+}

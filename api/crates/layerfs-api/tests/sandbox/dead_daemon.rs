@@ -441,3 +441,250 @@ fn sandbox_remove_without_force_leaves_no_dead_mount_holder() {
     layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// Sets up a real SQLite Store `demo`, project `p`, Branch `b1`, a Workspace
+/// record `<sandbox>:b1` with a real Store mount holder, and either no daemon
+/// `record.json` (`malformed = false`) or an unreadable `record.json`
+/// (`malformed = true`).
+fn missing_or_unreadable_fixture(tag: &str, malformed: bool) -> (PathBuf, PathBuf) {
+    let home = tempdir(tag);
+    home::open(&home).unwrap();
+    api_call(&home, "store.create", &[("name", t("demo"))], false).unwrap();
+    let source = home.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("hello.txt"), b"hello\n").unwrap();
+    api_call(
+        &home,
+        "project.init",
+        &[
+            ("project", t("demo/p")),
+            ("folder", t(&source.display().to_string())),
+        ],
+        false,
+    )
+    .unwrap();
+    api_call(
+        &home,
+        "branch.fork",
+        &[
+            ("project", t("demo/p")),
+            ("name", t("b1")),
+            ("from", t("main")),
+        ],
+        false,
+    )
+    .unwrap();
+
+    let sandbox_name = "reviewbox";
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home, sandbox_name).unwrap();
+    let given =
+        layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), sandbox_name).unwrap();
+    let env = paths::run_root(&home).join(&given);
+    std::fs::create_dir_all(env.join("daemon").join("demo")).unwrap();
+    let env_record = DaemonRecord::local(Local {
+        platform: "mac".to_owned(),
+        name: given.clone(),
+        container: "ab".repeat(32),
+        runtime: "process",
+        uid: layerfs_home::lock::flock::euid(),
+        gid: layerfs_home::lock::flock::egid(),
+        directory: env.display().to_string(),
+        port: None,
+        process: None,
+        image: "local".to_owned(),
+        labels: Vec::new(),
+        network: None,
+    });
+    write_record(
+        &paths::sandbox_record(&home, sandbox_name),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t(sandbox_name)),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t(sandbox_name)),
+            ("environment", env_record.to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", t("demo")),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    let folder = paths::sandbox_dir(&home, sandbox_name);
+    let daemon_dir = discovery::daemon_dir(&folder, "demo");
+    home::private_dir(daemon_dir.parent().unwrap()).unwrap();
+    home::private_dir(&daemon_dir).unwrap();
+    if malformed {
+        std::fs::write(daemon_dir.join("record.json"), b"{not-json").unwrap();
+    }
+
+    let ws_point = folder.join("workspaces").join("b1");
+    std::fs::create_dir_all(&ws_point).unwrap();
+    let ws_dir = folder.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_byte = 0x51u8;
+    let ws_id = format!("{ws_byte:02x}").repeat(32);
+    let ws_file = ws_dir.join(format!("{ws_id}.json"));
+    WorkspaceRecord::mounted(
+        ws_id,
+        Some("b1"),
+        ("p", "demo"),
+        ("b1", ws_point.to_str().unwrap()),
+        7,
+    )
+    .write(&ws_file)
+    .unwrap();
+
+    let store_rec = layerfs_store::admin::record::store::StoreRecord::read(&home, "demo")
+        .unwrap()
+        .unwrap();
+    let open =
+        layerfs_store::admin::open::args::OpenArgs::of_record(&home, "demo", &store_rec).unwrap();
+    let branch = layerfs_store::data::branch::branch_named(&open, "p", "b1").unwrap();
+    layerfs_store::admin::open::service::with_service(&open, |service| {
+        let project_id = layerfs_store_service::lookup::project(&service.store, "p")?.id;
+        let intent = GcIntent::shared(
+            [ws_byte; 16],
+            GcIntentKind::Mount,
+            GcScopeKind::Branch,
+            branch.as_slice().to_vec(),
+        )
+        .in_project(project_id.as_slice().to_vec())
+        .named(Some("p"), Some("b1"))
+        .placed(
+            Some([ws_byte; 32]),
+            Some(sandbox_name),
+            Some(layerfs_home::names::HOST_MACHINE),
+        );
+        service
+            .store
+            .history()
+            .gc_register(&intent)
+            .map_err(|e| layerfs_home::reply::outcome::refused("Failed", format!("{e:?}")))?;
+        Ok(())
+    })
+    .unwrap();
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+    assert_eq!(holder_count(&home), 1);
+    (home, ws_file)
+}
+
+fn check_missing_or_unreadable(tag: &str, malformed: bool) {
+    let _daemon = crate::stand_in_daemon();
+    for force in [false, true] {
+        let (home, ws_file) = missing_or_unreadable_fixture(&format!("{tag}-{force}"), malformed);
+        let outcome = api_call(
+            &home,
+            "workspace.unmount",
+            &[
+                ("workspace", t("reviewbox:b1")),
+                ("force", SdkValue::Bool(force)),
+            ],
+            false,
+        );
+        let holders = holder_count(&home);
+        let ws_exists = ws_file.exists();
+        let summary = format!(
+            "outcome={outcome:?} holders={holders} workspace_record_exists={ws_exists} malformed={malformed} force={force}"
+        );
+        layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(&home).unwrap();
+        assert!(holders == 0 || (outcome.is_err() && ws_exists), "{summary}");
+    }
+}
+
+#[test]
+fn missing_daemon_record_does_not_silently_leave_a_mount_holder() {
+    check_missing_or_unreadable("missing-daemon", false);
+}
+
+#[test]
+fn unreadable_daemon_record_does_not_silently_leave_a_mount_holder() {
+    check_missing_or_unreadable("unreadable-daemon", true);
+}
+
+#[test]
+fn repeated_forced_cleanup_is_idempotent_and_rejects_unknown_handles() {
+    let _daemon = crate::stand_in_daemon();
+    for (tag, sandbox_name, ws_byte) in [
+        ("repeat-named", "box9", 0x69),
+        ("repeat-host", "host", 0x6a),
+    ] {
+        let (home, ws_point) = fixture(tag, sandbox_name, ws_byte);
+        let handle = format!("{sandbox_name}:b1");
+        let args = [
+            ("workspace", t(&handle)),
+            ("discard", SdkValue::Bool(true)),
+            ("force", SdkValue::Bool(true)),
+        ];
+
+        let first = api_call(&home, "workspace.unmount", &args, true).unwrap();
+        assert_eq!(first.get("ok"), Some(&SdkValue::Bool(true)), "{first:?}");
+        assert!(!ws_point.exists());
+        assert_eq!(holder_count(&home), 0);
+
+        // Second identical cleanup returns the same terminal success without
+        // touching mounts or Store holders.
+        let second = api_call(&home, "workspace.unmount", &args, false).unwrap();
+        assert_eq!(second.get("ok"), Some(&SdkValue::Bool(true)), "{second:?}");
+        let second_detail = api_call(&home, "workspace.unmount", &args, true).unwrap();
+        assert_eq!(second_detail, first, "{second_detail:?}");
+        assert_eq!(holder_count(&home), 0);
+
+        // Non-unmount calls on the cleaned handle still report NotFound.
+        let status_err = api_call(
+            &home,
+            "workspace.status",
+            &[("workspace", t(&handle))],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(status_err.code, "NotFound", "{status_err:?}");
+
+        // Unknown / never-mounted handles are never treated as already cleaned.
+        let unknown_handle = format!("{sandbox_name}:nope");
+        let unknown_err = api_call(
+            &home,
+            "workspace.unmount",
+            &[
+                ("workspace", t(&unknown_handle)),
+                ("discard", SdkValue::Bool(true)),
+                ("force", SdkValue::Bool(true)),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(unknown_err.code, "NotFound", "{unknown_err:?}");
+        assert_eq!(unknown_err.detail.get_text("code"), Some("NotMounted"));
+
+        #[cfg(feature = "machine")]
+        {
+            let sb_after = api_call(
+                &home,
+                "sandbox.doctor",
+                &[("sandbox", t(sandbox_name)), ("full", SdkValue::Bool(true))],
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                sb_after.get("ok"),
+                Some(&SdkValue::Bool(true)),
+                "{sb_after:?}"
+            );
+            let store_after =
+                api_call(&home, "store.doctor", &[("store", t("demo"))], false).unwrap();
+            assert_eq!(
+                store_after.get("ok"),
+                Some(&SdkValue::Bool(true)),
+                "{store_after:?}"
+            );
+        }
+
+        layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+}

@@ -25,9 +25,10 @@ pub fn call(host: Host, call: Call) -> Outcome {
             )
         }
     }
-    let path = match call.path() {
-        Some(_) => workspace::by_name(&host, call.path())?,
-        None => None,
+    let path = match (&call, call.path()) {
+        (Call::Unmount { .. }, Some(p)) => workspace::by_name_or_unmounted(&host, Some(p))?,
+        (_, Some(p)) => workspace::by_name(&host, Some(p))?,
+        (_, None) => None,
     };
     layerfs_home::log::trace::step("by_name");
     // a call on a Workspace runs on its own Store (records layout 4)
