@@ -5,7 +5,8 @@
 //! volume it still records as mounted, so it lists the volume as dangling
 //! and `DiskArbitrationAgent` shows "Disk Not Ejected Properly".
 use super::{
-    darwin::{da_any_mounted, dkioc_eject, media_within},
+    darwin::dkioc_eject,
+    darwin_di2::{da_any_mounted, media_within},
     darwin_parse::{mount_table_fast, raw_disk_path},
 };
 use nix::libc;

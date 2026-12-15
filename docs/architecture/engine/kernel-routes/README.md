@@ -65,11 +65,16 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
 `LAYERFS_NFS_*` helper override is configured:
 
 - **In-process DiskImages2 attach & `mount(2)`/`MNT_UPDATE` (`image.rs`,
-  `pool.rs`, `layerfs-os/process/darwin.rs`):** Virtual disk images attach
-  in-process via `DiskImages2.framework` (`DIAttachParams`, `autoMount = NO`,
-  `setOnDiskCache:NO` on all targets, plus `setBlockSize:4096` and
-  `setCommandSize:4194304` for loopback HTTP targets; zero `hdiutil` subprocess)
-  and resolve their synthesized `AppleAPFSVolume` BSD node through IOKit
+  `pool.rs`, `layerfs-os/process/darwin_di2.rs`, `darwin.rs`):** Virtual disk
+  images attach in-process via `DiskImages2.framework` (`DIAttachParams`,
+  `autoMount = NO`, `setOnDiskCache:NO` on all targets, plus `setBlockSize:4096`
+  and `setCommandSize:4194304` for loopback HTTP targets; zero `hdiutil`
+  subprocess) after a cached one-time check (`di2_support` /
+  `DI2_REQUIRED_CLASSES`) verifies every required class (`DiskImages2`,
+  `DIAttachParams`, `DIDeviceHandle`, Foundation helpers) and selector via
+  `class_respondsToSelector` so missing private methods return a structured
+  error instead of throwing `NSInvalidArgumentException` (`SIGABRT`), and
+  resolve their synthesized `AppleAPFSVolume` BSD node through IOKit
   (`200 µs` initial polling, `~1–3 ms`), backed by macOS `diskimagesiod`
   shared-memory direct I/O instead of `CRawDiskImage` (`diskimages-helper`).
   Each Workspace mounts in-process via `libc::mount("apfs", ...)`

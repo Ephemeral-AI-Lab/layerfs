@@ -5,6 +5,8 @@
 //! identities enter a host mount (`share`).
 // unsafe only in process/darwin.rs (macOS process facts come from
 // proc_pidinfo, a system call: `ps` is setuid, which Seatbelt refuses),
+// process/darwin_di2.rs (DiskImages2.framework dlopen/objc_msgSend guarded
+// by class_respondsToSelector, plus IOKit/DiskArbitration queries),
 // process/inherit.rs (a spawned child's descriptors marked close-on-exec
 // between fork and exec, #833), process/exit_on.rs (a signal handler
 // that ends the process with a chosen code, layerfs-project#373) and

@@ -453,6 +453,8 @@ class ProductBoundaryTests(unittest.TestCase):
         # the driver's remaining darwin.rs (mount facts) is no allowance.
         darwin = Path("engine/crates/layerfs-os/src/process/darwin.rs")
         self.assertFalse(unsafe_violations(darwin, "fn f() { unsafe { libc::proc_listallpids(); } }"))
+        darwin_di2 = Path("engine/crates/layerfs-os/src/process/darwin_di2.rs")
+        self.assertFalse(unsafe_violations(darwin_di2, "fn f() { unsafe { libc::dlopen(p, 0); } }"))
         left = Path("control/crates/layerfs-sandbox/src/backend/process/macos/darwin.rs")
         self.assertTrue(unsafe_violations(left, "fn f() { unsafe { libc::proc_listallpids(); } }"))
         # #833 review: a spawned host worker's descriptors marked close-on-exec

@@ -103,7 +103,8 @@ AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 # FFI module (encoding/codec.rs); Persistence has the owner-authorized macOS
 # seal file-control module; layerfs-os reads macOS process facts through
 # proc_pidinfo in process/darwin.rs (moved with LocalProcess from the Sandbox
-# backend, layerfs-project#112, so the home and the drivers share it),
+# backend, layerfs-project#112, so the home and the drivers share it), guards
+# and calls DiskImages2.framework / IOKit / DiskArbitration in process/darwin_di2.rs,
 # marks a spawned child's descriptors close-on-exec in process/inherit.rs
 # (#833 review) and sets the CLI's handler for a signal taken after its
 # wait failed in process/exit_on.rs (layerfs-project#373 review 7) and gives
@@ -119,6 +120,7 @@ UNSAFE_AUDITED_MODULE = {
     "layerfs-persistence": ("src/backend/sqlite/lifecycle/file_control.rs",),
     "layerfs-os": (
         "src/process/darwin.rs",
+        "src/process/darwin_di2.rs",
         "src/process/inherit.rs",
         "src/process/exit_on.rs",
         "src/process/trim.rs",
