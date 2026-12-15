@@ -317,59 +317,45 @@ impl Checkpointer {
                         || -> Result<(), String> {
                             let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
                             // A held or awaited turn, or a held lane, means a
-                            // writer is in or entering its transaction, so the
-                            // probe is skipped. The turn comes first, so this
-                            // Session's writers queue behind the probe instead
-                            // of losing the lane to it.
-                            let probed = match admission.try_enter() {
-                                Ok(Some(turn)) => match injected!(
-                                    Writer::try_acquire(&path),
-                                    CheckpointProbeLaneError
-                                ) {
-                                    Ok(Some(lane)) => Some((turn, lane)),
-                                    Ok(None) => None,
-                                    Err(error) => {
-                                        return Err(format!("probe writer lane: {error:?}"))
-                                    }
-                                },
-                                Ok(None) => None,
+                            // writer is in or entering its transaction; the
+                            // next commit supplies a new probe. The turn comes
+                            // first, so this Session's writers queue behind
+                            // the probe instead of losing the lane to it.
+                            let turn = match admission.try_enter() {
+                                Ok(Some(turn)) => turn,
+                                Ok(None) => return Ok(()),
                                 Err(error) => return Err(format!("probe turn: {error:?}")),
                             };
-                            let due = match probed {
-                                Some((turn, lane)) => {
-                                    // NOOP reports the frame counts without
-                                    // copying, waiting or syncing. WAL length
-                                    // includes frames already copied and is not
-                                    // the work remaining.
-                                    let probe = checkpoint_result(
-                                        "NOOP",
-                                        query::run(
-                                            &connection,
-                                            "PRAGMA wal_checkpoint(NOOP)",
-                                            vec![],
-                                            &work,
-                                        ),
-                                    );
-                                    drop(lane);
-                                    drop(turn);
-                                    probe?
-                                        .uncopied_bytes(page_size)
-                                        .map_err(|error| format!("NOOP result: {error}"))?
-                                        .is_some_and(|uncopied| uncopied > *threshold)
-                                }
-                                // Writers that keep the queue occupied skip
-                                // every probe; the log's length decides then,
-                                // so their frames are still copied.
-                                None => {
-                                    injected!(
-                                        super::checkpoint::wal_bytes(&path),
-                                        CheckpointWalError
-                                    )
-                                    .map_err(|error| format!("WAL metadata: {error:?}"))?
-                                        > MAX_LOG_BYTES
-                                }
+                            let lane = match injected!(
+                                Writer::try_acquire(&path),
+                                CheckpointProbeLaneError
+                            ) {
+                                Ok(Some(writer)) => writer,
+                                Ok(None) => return Ok(()),
+                                Err(error) => return Err(format!("probe writer lane: {error:?}")),
                             };
-                            if !due {
+                            // NOOP reports the frame counts without copying,
+                            // waiting or syncing. WAL length includes frames
+                            // already copied and is not the work remaining.
+                            let probe = checkpoint_result(
+                                "NOOP",
+                                query::run(
+                                    &connection,
+                                    "PRAGMA wal_checkpoint(NOOP)",
+                                    vec![],
+                                    &work,
+                                ),
+                            );
+                            drop(lane);
+                            drop(turn);
+                            let probe = probe?;
+                            let Some(uncopied) = probe
+                                .uncopied_bytes(page_size)
+                                .map_err(|error| format!("NOOP result: {error}"))?
+                            else {
+                                return Ok(());
+                            };
+                            if uncopied <= *threshold {
                                 return Ok(());
                             }
                             #[cfg(feature = "store-fault")]
