@@ -222,6 +222,10 @@ enum Says {
 /// One connection of the stand-in: Hello answered as `says`, anything
 /// else refused.
 fn serve(stream: TcpStream, says: &Says) {
+    serve_counted(stream, says, None);
+}
+
+fn serve_counted(stream: TcpStream, says: &Says, hellos: Option<&std::sync::atomic::AtomicUsize>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(mut channel) = duplex::accept(
         stream,
@@ -232,6 +236,11 @@ fn serve(stream: TcpStream, says: &Says) {
     };
     while let Ok(bytes) = channel.receive.receive() {
         let Ok(call) = Call::decode(bytes) else { break };
+        if let Some(hellos) = hellos {
+            if matches!(&call.request, Request::Hello(_)) {
+                hellos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         let status = |instance, build: &DaemonBuild| DaemonStatus {
             instance,
             phase: DaemonPhase::ControlReady,
@@ -432,6 +441,30 @@ fn a_daemon_that_names_no_build_or_answers_unreadably_is_another_build() {
         );
         assert_eq!(left(&fixture.folder), ["w"]);
     }
+}
+
+/// A placement that finds this build's daemon answering takes its first
+/// Hello connection into reopen: one connection, one Hello, no second.
+#[test]
+fn a_used_daemon_takes_one_hello_on_the_placement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let fixture = fixture("one-hello", Some(endpoint));
+    let says = Says::Build(build('c', Some(&fixture.daemon)));
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let counted = hellos.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let says = says.clone();
+            let counted = counted.clone();
+            std::thread::spawn(move || serve_counted(stream, &says, Some(&counted)));
+        }
+    });
+    let _ = place(&fixture, false);
+    assert_eq!(hellos.load(Ordering::SeqCst), 1);
 }
 
 #[test]

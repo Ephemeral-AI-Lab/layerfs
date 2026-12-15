@@ -42,21 +42,20 @@ pub fn place(
 ) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
     let env = registry::environment(host)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let heard = crate::record::discovery::answer(&directory, &host.store, ANSWER_WAIT)?;
-    match heard {
+    match crate::record::discovery::answer_kept(&directory, &host.store, ANSWER_WAIT)? {
         // no daemon of that Store recorded
         None => {}
         // gone: its Workspaces are closed before another starts
-        Some(Heard::Gone(_)) => crate::lifecycle::serve::reclaim_daemon(host, &host.store)?,
+        Some((Heard::Gone(_), _)) => crate::lifecycle::serve::reclaim_daemon(host, &host.store)?,
         // busy, never gone: only `force` ends it, closing its Workspaces
-        Some(Heard::Busy(why)) => {
+        Some((Heard::Busy(why), _)) => {
             if !force {
                 return Err(no_answer(&directory, &host.store, &why));
             }
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
-        Some(heard) => match another_build(host, &heard) {
-            None => match registry::daemon_live(host, &host.store) {
+        Some((heard, kept)) => match another_build(host, &heard) {
+            None => match registry::daemon_live_with_control(host, &host.store, kept) {
                 Ok(state) => return Ok((state, false)),
                 // it ended between the two looks
                 Err(gone) if gone.detail.get_bool("containerGone") => {
@@ -65,6 +64,9 @@ pub fn place(
                 Err(refusal) => return Err(refusal),
             },
             Some(build) => {
+                if let Some(control) = kept {
+                    crate::route::daemon::channel::pool::end_session(control);
+                }
                 let serving = served(&directory, &host.store)?;
                 if !serving.is_empty() && !force {
                     return Err(busy(&host.store, &serving, &build));
