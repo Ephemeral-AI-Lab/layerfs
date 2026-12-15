@@ -275,7 +275,7 @@ impl Session {
         // another Session's or process's lane must block neither
         // `diagnostics()` nor this Session's reads. A held publication lane
         // already owns the writer for its nested work.
-        let (_turn, writer) = if writable && !turn.nested {
+        let (held_turn, writer) = if writable && !turn.nested {
             let (turn, writer) = self
                 .admit_writer(turn, |state| {
                     if state.quarantined {
@@ -300,6 +300,8 @@ impl Session {
         // kept the lane (or, nested, an open write transaction) for as long
         // as a caller that catches panics kept the Session.
         let mut panicked = None;
+        let wrote = Cell::new(false);
+        let probed = Cell::new(None);
         let result = super::thread_work::attributed(&mut s, |s| {
             // State owns the writer before BEGIN, including across a poisoned
             // unwind, and every exit below hands it to `finish_writer`. A
@@ -422,20 +424,33 @@ impl Session {
                     }
                 }
             };
+            // Counted before the lane goes, so no laned commit is writing the
+            // wal-index header (`checkpointer::probe`). A nested write holds
+            // no lane of its own and leaves the counting to a later write.
+            if committed && writable && s.writer_hold.is_some() && background.is_some() {
+                probed.set(Some(super::checkpointer::probe(&s.connection)));
+            }
             s.finish_writer(background).map_err(E::from)?;
             s.work.borrow_mut().transaction_ns += start.elapsed().as_nanos() as u64;
-            // Only a COMMIT can lengthen the log; a rolled-back body must not
-            // wake the checkpoint thread as if it had written.
-            if committed {
-                if let Some(background) = &self.background {
-                    background.committed(&self.path);
-                }
-            }
+            // A read-only COMMIT appends nothing; waking for it would keep
+            // postponing the quiet-period TRUNCATE.
+            wrote.set(committed && writable);
             result
         });
         if let Some(payload) = panicked {
             drop(s);
             std::panic::resume_unwind(payload);
+        }
+        drop(s);
+        drop(held_turn);
+        // Only a COMMIT can lengthen the log; a rolled-back body must not
+        // wake the checkpoint thread as if it had written. The wake follows
+        // the turn, so a pass the counts start does not hold up this
+        // Session's next caller.
+        if wrote.get() {
+            if let Some(background) = background {
+                background.committed(probed.take());
+            }
         }
         result
     }

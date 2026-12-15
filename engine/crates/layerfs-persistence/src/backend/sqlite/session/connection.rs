@@ -43,9 +43,10 @@ pub struct ConnectionProfile {
     pub checkpoint_fullfsync: i64,
     /// The same setting read back from the checkpoint thread's connection,
     /// which runs the routine PASSIVE passes of a Normal session: 0, plain
-    /// `fsync`; the idle and last-close checkpoints run on this session's
-    /// connection (`checkpoint_fullfsync` above). `None` when the session has
-    /// no checkpoint thread (read-only and diagnostic sessions).
+    /// `fsync`. Its automatic idle TRUNCATE temporarily selects 1 and attempts
+    /// restoration to 0 on every exit; explicit idle and last-close checkpoints use this
+    /// session's `checkpoint_fullfsync` above. `None` when the session has no
+    /// checkpoint thread (read-only and diagnostic sessions).
     pub checkpoint_thread_checkpoint_fullfsync: Option<i64>,
     /// Database page bytes.
     pub page_size: i64,

@@ -73,6 +73,16 @@ impl SqliteHandles {
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         self.storage.session.diagnostics().map_err(Into::into)
     }
+    /// Latest unexpected background-checkpoint failure, including its operation.
+    /// Expected writer-lane or reader contention is not a failure. An earlier
+    /// record does not change the outcome of any acknowledged Commit.
+    pub fn checkpoint_failure(&self) -> Option<String> {
+        self.storage
+            .session
+            .background
+            .as_ref()
+            .and_then(|checkpointer| checkpointer.last_failure())
+    }
 }
 
 // Explicit creation/open, binding validation and read-only authority.

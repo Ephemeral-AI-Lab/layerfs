@@ -33,12 +33,7 @@ pub use crate::upgrade::chain::{
 /// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
 #[cfg(feature = "store-fault")]
 pub fn checkpointer_failure(handles: &crate::SqliteHandles) -> Option<String> {
-    handles
-        .storage
-        .session
-        .background
-        .as_ref()
-        .and_then(|checkpointer| checkpointer.last_failure())
+    handles.checkpoint_failure()
 }
 
 /// One shipped upgrade step's data: `(from, to, raw encodings, variants)`.
