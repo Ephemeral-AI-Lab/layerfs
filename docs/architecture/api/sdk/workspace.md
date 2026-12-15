@@ -358,9 +358,9 @@ Node    await layerfs.workspace.exec(workspace, command, { cwd, env, stdin, stre
 | `cwd` option | text | the folder the command starts in, as a path from the Workspace's root; default: the root |
 | `env` option | json | one environment variable for the command, `K=V`; repeat the option for more (Node: one object of names to text) |
 | `stdin` option | content | the command's stdin: in the shell, this process's stdin read whole; in Node, text or bytes |
-| `stream` option | bool | write the command's output to this process's stdout and stderr instead of answering it; the shell prints no result |
-| `stdout` option | function | Node: a function given the command's stdout |
-| `stderr` option | function | Node: a function given the command's stderr |
+| `stream` option | bool | write the command's output to this process's stdout and stderr while it runs, instead of answering it; the shell prints no result |
+| `stdout` option | function | Node: a function given the command's stdout while it runs (it asks for `stream` unless `stream: false`) |
+| `stderr` option | function | Node: a function given the command's stderr while it runs (it asks for `stream` unless `stream: false`) |
 | `on_progress` option | function |  |
 
 | Answer | Keys |
@@ -419,11 +419,18 @@ replaces any of them
 the command this process's stdin, read whole before it starts (Node:
 text or bytes) and fed until EOF or the root process's exit (so stdin over
 64 KiB never blocks the answer on a lingering descendant); without it the command reads `/dev/null`.
-`--stream` writes the output to this process's stdout and stderr after the
-command ends and prints no result (Node: the `stdout` and
-`stderr` functions). The shell exits with the command's own code (0 when it
-has none, 1 for a code outside 0 to 255) and prints the result JSON on
-stdout; a refusal exits 125 with nothing on stdout.
+`--stream` writes the output to this process's stdout and stderr while the
+command runs and prints no result (Node: the `stdout` and `stderr`
+functions, which ask for it too). Each stream arrives in order, every byte
+once; stdout and stderr are not ordered against each other. The side that
+runs the command never waits on the caller: a caller slower than the
+command (more than about 512 KiB behind) gets the rest of that stream once
+the command's streams closed, after the part it already got. Partial output
+may already be written when the call then refuses, `Unknown` included.
+Without `stream` (and without the functions) the output comes as events
+only after the command ends. The shell exits with the command's own code (0
+when it has none, 1 for a code outside 0 to 255) and prints the result JSON
+on stdout; a refusal exits 125 with nothing on stdout.
 
 | Refusal | When | Next |
 | --- | --- | --- |

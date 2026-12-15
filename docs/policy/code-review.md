@@ -338,9 +338,13 @@ says (owner, 2026-12-12; blank issues are off).
 **Triage check.** The `triage` workflow
 ([.github/workflows/triage.yml](../../.github/workflows/triage.yml),
 [tools/triage.py](../../tools/triage.py)) runs on every new or edited issue,
-label change and `Implementation approval` comment, and every 15 minutes on
-the open pull requests updated in the last hour (GitHub blocks
-`pull_request_target` on public repositories by default). It
+label change and `Implementation approval` comment. A pull request is
+triaged after each run of the `pull request` workflow (opened, edited,
+reopened or pushed), by a `workflow_run` job that finds it by that run's head
+commit: GitHub restricts `pull_request_target` on public repositories, and a
+`pull_request` run gets no token that can label (#1261). Four times an hour a
+schedule also triages the open pull requests updated in the last hour, for
+runs GitHub drops or holds for a first-time contributor's approval. It
 reads only the body, labels, events and comments through the GitHub API and
 never runs contributed code; it gates nothing.
 

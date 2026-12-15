@@ -1,13 +1,17 @@
 # Issue and pull request triage: checks the body and labels, then labels and
 # comments (tools/triage.py). It never checks out, builds, tests or runs a
 # contribution and never gates a merge: there is still no CI (AGENTS.md §4).
-# Issues are triaged on their events. Pull requests have no event here:
-# GitHub blocks pull_request_target on public repositories by default, and
-# pull_request gets no token that can label. Every 15 minutes the schedule
-# triages the open pull requests updated in the last hour, so each change is
-# seen about four times and a late run still catches it. Every run uses the
-# default branch's copy of the scripts, so a pull request cannot change the
-# code that judges it.
+# Issues are triaged on their events. A pull request is triaged after each run
+# of the `pull request` workflow (pull-request.yml): GitHub restricts
+# pull_request_target on public repositories, and pull_request gets no token
+# that can label, so that run only marks the change and the workflow_run job
+# here finds the pull request by the run's head commit (#1261). GitHub runs a
+# schedule only when it can, and dropped nearly every one of the earlier
+# quarter-hour runs, so the schedule is now the fallback: four times an hour,
+# off the quarter-hour, it triages the open pull requests updated in the last
+# hour, which covers a run held for a first-time contributor's approval. Every
+# run uses the default branch's copy of the scripts, so a pull request cannot
+# change the code that judges it.
 name: triage
 
 on:
@@ -15,8 +19,11 @@ on:
     types: [opened, edited, reopened, labeled, unlabeled]
   issue_comment:
     types: [created, edited]
+  workflow_run:
+    workflows: ["pull request"]
+    types: [completed]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       number:
@@ -34,7 +41,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: triage-${{ github.event.issue.number || inputs.number || 'pulls' }}
+  group: triage-${{ github.event.issue.number || inputs.number || github.event.workflow_run.head_sha || 'pulls' }}
   cancel-in-progress: false
 
 jobs:
@@ -57,12 +64,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.issue.number || inputs.number }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
           # P0 on an issue is the owner's alone (docs/policy/code-review.md#labels).
           LAYERFS_P0_OWNERS: yifanxuaaa
         run: |
           if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
             python3 tools/triage.py --repo "$REPO" --pulls-updated-within 60
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_run" ]; then
+            python3 tools/triage.py --repo "$REPO" --pull-head "$HEAD_SHA"
           elif [ "$DRY_RUN" = "true" ]; then
             python3 tools/triage.py --repo "$REPO" --number "$NUMBER" --dry-run
           else

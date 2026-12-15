@@ -1,6 +1,9 @@
 """Focused tests for the issue check in evidence.py and the triage plan."""
 
+import contextlib
+import io
 import unittest
+from unittest import mock
 
 import triage
 
@@ -157,6 +160,43 @@ class PlanTests(unittest.TestCase):
         ]
         self.assertEqual(triage.recent(pulls, 60, now), [1, 2])
         self.assertEqual(triage.recent([], 60, now), [])
+
+    def test_the_event_run_takes_the_pull_requests_at_its_head_commit(self):
+        pulls = [
+            {"number": 1, "head": {"sha": "a" * 40}},
+            {"number": 2, "head": {"sha": "b" * 40}},
+            {"number": 3, "head": {"sha": "a" * 40}},
+            {"number": 4, "head": None},
+        ]
+        self.assertEqual(triage.headed(pulls, "a" * 40), [1, 3])
+        # a head that moved on since the event is left to its own, later run
+        self.assertEqual(triage.headed(pulls, "c" * 40), [])
+        self.assertEqual(triage.headed([], "a" * 40), [])
+
+    def test_the_event_run_triages_only_the_pull_requests_at_its_head(self):
+        pulls = [{"number": 5, "head": {"sha": "a" * 40}}, {"number": 6, "head": {"sha": "b" * 40}}]
+        seen = []
+
+        def triaged(repo, number, owners, dry_run):
+            seen.append((repo, number, dry_run))
+            return 0
+
+        out = io.StringIO()
+        with mock.patch.object(triage, "every", return_value=pulls), mock.patch.object(
+            triage, "triage", side_effect=triaged
+        ), contextlib.redirect_stdout(out):
+            self.assertEqual(triage.main(["--repo", "o/r", "--pull-head", "a" * 40, "--dry-run"]), 0)
+            # a head that moved on or closed: nothing triaged, said so, exit 0
+            self.assertEqual(triage.main(["--repo", "o/r", "--pull-head", "c" * 40]), 0)
+        self.assertEqual(seen, [("o/r", 5, True)])
+        self.assertIn(f"1 of 2 open pull requests at {'a' * 40}", out.getvalue())
+        self.assertIn(f"0 of 2 open pull requests at {'c' * 40}", out.getvalue())
+
+    def test_one_of_number_head_or_window_is_required(self):
+        with self.assertRaises(SystemExit):
+            triage.main(["--repo", "o/r", "--number", "1", "--pull-head", "a" * 40])
+        with self.assertRaises(SystemExit):
+            triage.main(["--repo", "o/r"])
 
     def test_proposed_labels_fill_only_empty_kinds(self):
         body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, bug, api/sdk, postgresql\n"

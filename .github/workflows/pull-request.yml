@@ -1,0 +1,22 @@
+# The event half of pull request triage (#1261). GitHub restricts
+# pull_request_target on public repositories, and a pull_request run gets no
+# token that can label, so this run only marks the change: triage.yml's
+# workflow_run job then triages the pull request at this run's head commit with
+# the default branch's scripts. It has no permissions, checks out nothing and
+# runs none of the pull request's code. A run GitHub holds for a first-time
+# contributor's approval waits for it; triage.yml's schedule covers that time.
+name: pull request
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Changed
+        run: echo "triage follows in the triage workflow"
