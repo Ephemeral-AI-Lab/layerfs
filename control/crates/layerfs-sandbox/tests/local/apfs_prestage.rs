@@ -4,7 +4,8 @@
 //! that mount path, so an application database there can use WAL; and that
 //! once the machine has it, the next Sandbox pre-stages one unified
 //! `pool-1.raw` (`pre-16k.meta`) up front so its first Empty or Tiny16k mount
-//! claims the pre-staged slice.
+//! claims the pre-staged slice; and that a cached root is pre-staged attached,
+//! never mounted.
 #![cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/installed_store.rs"]
@@ -893,6 +894,87 @@ fn mac_sandbox_prestaged_root_claimed_on_hit_and_ejected_on_miss() {
     drop(sb_hit);
     drop(sb_cached_miss);
     drop(sb_cold_miss);
+}
+
+#[test]
+fn mac_sandbox_create_prestages_cached_root_attached_not_mounted() {
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "layerfs-apfs-preroot-unmounted-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let machine_dir = base.join("machine/macos-host");
+    let run_dir = machine_dir.join("run");
+    let mount_home = base.join("mounts");
+    let roots_dir = machine_dir.join("apfs-cache/roots");
+    fs::create_dir_all(&run_dir).unwrap();
+    fs::create_dir_all(&mount_home).unwrap();
+    fs::create_dir_all(&roots_dir).unwrap();
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let hex = "c3".repeat(32);
+    let cached = roots_dir.join(format!("{hex}.raw"));
+    write_blank_apfsx_template(&cached, 4096, 64 * 1024 * 1024 * 1024).unwrap();
+    fs::write(roots_dir.join(format!("{hex}.manifest")), b"").unwrap();
+
+    let dummy_bin = base.join("dummy-daemon");
+    fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let provider = Runtime::Process(ProcessProvider::new(&run_dir).unwrap());
+    let mut sandbox = SandboxCleanup {
+        sandbox: Some(
+            provider
+                .launch(LaunchRequest {
+                    name: "sb-unmounted".into(),
+                    daemon_executable: dummy_bin.clone(),
+                    daemon_config: b"unused".to_vec(),
+                    labels: vec![],
+                    startup_timeout: Duration::from_secs(2),
+                    options: ProviderLaunchOptions::Local {
+                        command_identity: CommandIdentity {
+                            uid: nix::unistd::Uid::effective().as_raw(),
+                            gid: nix::unistd::Gid::effective().as_raw(),
+                        },
+                        environment: vec![],
+                        mount_home: Some(mount_home.clone()),
+                    },
+                })
+                .unwrap(),
+        ),
+        dir: base.clone(),
+    };
+    let pre_dir = run_dir.join("sb-unmounted/apfs-pre");
+    let meta = fs::read_to_string(pre_dir.join("pre-root.meta")).unwrap_or_default();
+    // A mount and unmount of the volume rewrites the image, so a pre-staged
+    // root still equal to its cached source was attached and never mounted.
+    let unmounted =
+        pre_dir.join("root.raw").is_file() && same_data(&pre_dir.join("root.raw"), &cached);
+    let mut sb = sandbox.sandbox.take().unwrap();
+    sb.stop(1).unwrap();
+    sb.delete().unwrap();
+    drop(sandbox);
+    assert_eq!(
+        meta.split_whitespace().nth(2),
+        Some(hex.as_str()),
+        "sandbox create must pre-stage the machine's cached root"
+    );
+    assert!(
+        unmounted,
+        "sandbox create must pre-stage the cached root attached but never mounted"
+    );
+}
+
+/// Whether `a` and `b` hold the same data extents with the same bytes.
+fn same_data(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::FileExt;
+    let (a, b) = (fs::File::open(a).unwrap(), fs::File::open(b).unwrap());
+    let extents = layerfs_os::process::sparse_data_extents(&a).unwrap();
+    extents == layerfs_os::process::sparse_data_extents(&b).unwrap()
+        && extents.iter().all(|&(offset, len)| {
+            let (mut x, mut y) = (vec![0; len as usize], vec![0; len as usize]);
+            a.read_exact_at(&mut x, offset).unwrap();
+            b.read_exact_at(&mut y, offset).unwrap();
+            x == y
+        })
 }
 
 /// The export serving a production daemon of `sb_dir` (folder `daemon/s0`,

@@ -365,3 +365,187 @@ fn r6fix_e1_post_commit_volume_never_promotes_xattr_acl_into_cache() {
     owner2.stop().unwrap();
     f.cleanup();
 }
+
+#[test]
+fn apfs_general_mount_clears_union_off_critical_path_preserving_stamp() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    let mount_flags = |path: &Path| -> u32 {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut st: nix::libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { nix::libc::statfs(c_path.as_ptr(), &mut st) }, 0);
+        st.f_flags
+    };
+    let union_bit = nix::libc::MNT_UNION as u32;
+    let auto_bit = nix::libc::MNT_AUTOMOUNTED as u32;
+
+    let f = crate::fixture::Fixture::new("apfs-async-union");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc1 = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        f.host.directory.join("apfs1"),
+    );
+    let (g0, p0) = mount_ws(&svc1, branch, 92);
+    fs::create_dir_all(p0.join("d")).unwrap();
+    fs::write(p0.join("d/inner.txt"), b"inner\n").unwrap();
+    commit_ws(&svc1, g0.token.unwrap(), "seed");
+    unmount_ws(g0, false);
+    let (g1, _p1) = mount_ws(&svc1, branch, 93);
+    unmount_ws(g1, false);
+    drop(svc1);
+
+    let owner2 = Owner::start(
+        &f.host.directory.join("overlay2.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc2 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner2,
+        f.host.directory.join("mounts2"),
+        apfs_cache.clone(),
+        f.host.directory.join("apfs2"),
+    );
+    let (g2, p2) = mount_ws(&svc2, branch, 94);
+    let flags_now = mount_flags(&p2);
+    let stamp_before = layerfs_os::process::volume_mod_stamp(&p2).unwrap();
+    assert_ne!(
+        flags_now & union_bit,
+        0,
+        "general attach must return without blocking on the 12 ms MNT_UNION clear window"
+    );
+    assert_eq!(flags_now & auto_bit, 0);
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        let fl = mount_flags(&p2);
+        assert_eq!(fl & auto_bit, 0);
+        if fl & union_bit == 0 {
+            cleared = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        cleared,
+        "background clearer must clear MNT_UNION after the fseventsd window"
+    );
+    let stamp_after = layerfs_os::process::volume_mod_stamp(&p2).unwrap();
+    assert_eq!(
+        stamp_before, stamp_after,
+        "async MNT_UPDATE must preserve volume_mod_stamp"
+    );
+    assert!(
+        !p2.join(".fseventsd").exists(),
+        "fseventsd must stay suppressed across async MNT_UNION clear"
+    );
+    unmount_ws(g2, false);
+    drop(svc2);
+    owner2.stop().unwrap();
+
+    let owner3 = Owner::start(
+        &f.host.directory.join("overlay3.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc3 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner3,
+        f.host.directory.join("mounts3"),
+        apfs_cache,
+        f.host.directory.join("apfs3"),
+    );
+    let (g3, p3) = mount_ws(&svc3, branch, 95);
+    assert_ne!(mount_flags(&p3) & union_bit, 0);
+    unmount_ws(g3, true);
+    drop(svc3);
+    owner3.stop().unwrap();
+    f.cleanup();
+}
+
+#[test]
+fn apfs_general_busy_unmount_does_not_strand_union() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let mount_flags = |path: &Path| -> u32 {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut st: nix::libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { nix::libc::statfs(c_path.as_ptr(), &mut st) }, 0);
+        st.f_flags
+    };
+    let union_bit = nix::libc::MNT_UNION as u32;
+    let f = crate::fixture::Fixture::new("apfs-busy-union-probe");
+    let apfs_cache = f.host.directory.join("apfs-cache");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+
+    let svc1 = start_apfs_service(
+        &f.installed.opened.store,
+        &f.owner,
+        f.host.directory.join("mounts1"),
+        apfs_cache.clone(),
+        f.host.directory.join("apfs1"),
+    );
+    let (g0, p0) = mount_ws(&svc1, branch, 96);
+    fs::create_dir_all(p0.join("d")).unwrap();
+    fs::write(p0.join("d/inner.txt"), b"inner\n").unwrap();
+    commit_ws(&svc1, g0.token.unwrap(), "seed");
+    unmount_ws(g0, false);
+    let (g1, _p1) = mount_ws(&svc1, branch, 97);
+    unmount_ws(g1, false);
+    drop(svc1);
+
+    let owner2 = Owner::start(
+        &f.host.directory.join("overlay2.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let svc2 = start_apfs_service(
+        &f.installed.opened.store,
+        &owner2,
+        f.host.directory.join("mounts2"),
+        apfs_cache,
+        f.host.directory.join("apfs2"),
+    );
+    let (g2, p2) = mount_ws(&svc2, branch, 98);
+    let flags_before = mount_flags(&p2);
+    let mut holder = Command::new("/bin/sleep")
+        .arg("30")
+        .current_dir(&p2)
+        .spawn()
+        .unwrap();
+    let refused = svc2.execute_control(&Request::Unmount(UnmountControl {
+        token: g2.token.unwrap(),
+        discard: true,
+    }));
+    match refused {
+        Err(layerfs_daemon::workspace::Failure::Kernel(failure)) => {
+            assert_eq!(failure.code, layerfs_protocol::daemon::ControlCode::Busy);
+        }
+        other => panic!("expected a real EBUSY from the held mount: {other:?}"),
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let flags_after = mount_flags(&p2);
+    println!("BUSY_UNION flags_before={flags_before:#x} flags_after={flags_after:#x}");
+    assert_eq!(
+        flags_after & union_bit,
+        0,
+        "a Busy unmount must not cancel the only pending MNT_UNION clear"
+    );
+    unmount_ws(g2, true);
+    drop(svc2);
+    owner2.stop().unwrap();
+    f.cleanup();
+}

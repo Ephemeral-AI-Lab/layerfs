@@ -28,9 +28,129 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
+
+const UNION_CLEAR_DELAY: Duration = Duration::from_millis(12);
+
+struct ClearState {
+    paused: bool,
+    done: bool,
+}
+
+pub(crate) struct UnionClearer {
+    real_mnt: PathBuf,
+    deadline: Instant,
+    shared: Arc<(Mutex<ClearState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn clear_after_deadline(real_mnt: &Path, deadline: Instant, shared: &(Mutex<ClearState>, Condvar)) {
+    let (lock, cv) = shared;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !state.paused && !state.done {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            state.done = true;
+            let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
+            return;
+        };
+        let (guard, res) = cv
+            .wait_timeout(state, left)
+            .unwrap_or_else(|e| e.into_inner());
+        state = guard;
+        if res.timed_out() && !state.paused && !state.done {
+            state.done = true;
+            let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
+            return;
+        }
+    }
+}
+
+fn start_union_worker(
+    real_mnt: PathBuf,
+    deadline: Instant,
+    shared: Arc<(Mutex<ClearState>, Condvar)>,
+) -> Option<JoinHandle<()>> {
+    let bg_mnt = real_mnt.clone();
+    let bg_shared = Arc::clone(&shared);
+    match std::thread::Builder::new()
+        .name("layerfs-apfs-clear-union".into())
+        .spawn(move || clear_after_deadline(&bg_mnt, deadline, &bg_shared))
+    {
+        Ok(handle) => Some(handle),
+        Err(_) => {
+            clear_after_deadline(&real_mnt, deadline, &shared);
+            None
+        }
+    }
+}
+
+impl UnionClearer {
+    pub(crate) fn spawn(mount_point: PathBuf) -> Self {
+        let real_mnt = fs::canonicalize(&mount_point).unwrap_or(mount_point);
+        let deadline = Instant::now() + UNION_CLEAR_DELAY;
+        let shared = Arc::new((
+            Mutex::new(ClearState {
+                paused: false,
+                done: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker = start_union_worker(real_mnt.clone(), deadline, Arc::clone(&shared));
+        Self {
+            real_mnt,
+            deadline,
+            shared,
+            worker: Mutex::new(worker),
+        }
+    }
+
+    pub(crate) fn pause(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cv) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.paused = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        let (lock, _) = &*self.shared;
+        {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if state.done {
+                return;
+            }
+            state.paused = false;
+        }
+        if Instant::now() >= self.deadline {
+            clear_after_deadline(&self.real_mnt, self.deadline, &self.shared);
+            return;
+        }
+        *worker = start_union_worker(
+            self.real_mnt.clone(),
+            self.deadline,
+            Arc::clone(&self.shared),
+        );
+    }
+}
+
+impl Drop for UnionClearer {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
 
 struct ApfsState {
     manifest: Arc<Manifest>,
@@ -87,6 +207,7 @@ pub(crate) struct ApfsExport {
     lazy_server: Option<Arc<LazyHttpServer>>,
     lazy_oracle: Option<Arc<LazyScanOracle>>,
     pooled: Option<PooledLease>,
+    union_clearer: Option<UnionClearer>,
     allow_park: bool,
     pristine_empty_pool: bool,
     state: Mutex<ApfsState>,
@@ -104,6 +225,7 @@ impl ApfsExport {
         lazy_server: Option<Arc<LazyHttpServer>>,
         lazy_oracle: Option<Arc<LazyScanOracle>>,
         pooled: Option<PooledLease>,
+        union_clearer: Option<UnionClearer>,
         allow_park: bool,
         pristine_empty_pool: bool,
         pristine_vol_stamp: Option<VolModStamp>,
@@ -121,6 +243,7 @@ impl ApfsExport {
             lazy_server,
             lazy_oracle,
             pooled,
+            union_clearer,
             allow_park,
             pristine_empty_pool,
             state: Mutex::new(ApfsState {
@@ -558,12 +681,21 @@ impl ApfsExport {
         self.pooled.is_some()
     }
 
+    pub(crate) fn resume_union_clear(&self) {
+        if let Some(ref uc) = self.union_clearer {
+            uc.resume();
+        }
+    }
+
     pub(crate) fn detach(
         &self,
         force: bool,
         keep_attached: bool,
         async_eject: bool,
     ) -> DetachOutcome {
+        if let Some(ref uc) = self.union_clearer {
+            uc.pause();
+        }
         let out = if self.pooled.is_some() || (!force && keep_attached) || async_eject {
             self.cache
                 .unmount_only_checked(&self.mount_point, Some(&self.vol_dev), force)

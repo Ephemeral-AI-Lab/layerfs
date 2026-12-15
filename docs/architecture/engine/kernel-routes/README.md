@@ -80,11 +80,16 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
   unmount/eject and aborts on `dev_t` reuse; when the directory is verified
   empty, `MNT_UNION` causes `fseventsd` and Spotlight to skip the volume with
   zero `.fseventsd` pollution) and — on freshly attached `General` volumes
-  (`!is_parked && pooled_lease.is_none() && !is_tiny16k`) — holds a 12 ms
-  `MNT_UNION` observation window before clearing `MNT_UNION` via in-process
-  `MNT_UPDATE` so cold directory tree lookups immediately run at full non-union
-  APFS speed; pooled empty slices, `Tiny16k` volumes, and warm parked volumes
-  keep `MNT_UNION` for zero-sleep readiness and fast `unmount(2)` teardown.
+  (`!is_parked && pooled_lease.is_none() && !is_tiny16k`) — returns as soon as
+  `mount(2)` succeeds while a cancellable per-export `UnionClearer` thread
+  holds the 12 ms `MNT_UNION` observation window off the mount critical path
+  and clears `MNT_UNION` via in-process `MNT_UPDATE` (`clear_apfs_union_at`,
+  preserving `volume_mod_stamp`, always paused and joined before `unmount(2)` or
+  error unwind, resumed if `unmount(2)` leaves the mount live via `Busy` or
+  non-detached `Failed`, and completed synchronously on thread-spawn failure)
+  so cold directory tree lookups run at full
+  non-union APFS speed; pooled empty slices, `Tiny16k` volumes, and warm parked
+  volumes keep `MNT_UNION` for fast `unmount(2)` teardown.
 - **16 KiB / 64 GiB sparse-raw templates, pre-staged Sandbox devices, warm
   parked clean volumes & synthetic APFSX (`synth_blank.rs`, `pool.rs`,
   `synth.rs`, `synth_walk.rs`, `synth_btree.rs`, `synth_template.rs`,
@@ -109,14 +114,14 @@ On macOS `host`, `ExportServing` defaults to a native Case-Sensitive APFS
     used one (newest `<root>.manifest` mtime, which every mount of it refreshes)
     as `<sandbox>/apfs-pre/root.raw` (`pre-root.meta`: whole disk, volume,
     content-key hex), so the Sandbox's first mount of that cached root skips the
-    clone-and-attach. That step also mounts the volume once at
-    `apfs-pre/pre-root.mnt` and unmounts it (`first_mount`): the first
-    `mount(2)` of a freshly attached device costs about 30 ms more than a
-    remount, wherever its image came from. Only when both the unmount and the
-    volume stamp taken just after mount and just before unmount agree does the
-    meta stay; a volume that stayed mounted or changed is ejected and not
-    offered. The daemon then mounts the claimed device as it mounts any
-    freshly attached volume (a `MNT_UNION` window, then `MNT_UPDATE`). Initial
+    clone-and-attach. The volume is attached, never mounted, at create: a
+    mount and unmount there (`first_mount`, removed 2026-12-14) took about
+    35 ms of every create that pre-stages a root, claimed or not, while saving
+    only about 2–4 ms inside the claiming `mount(2)` itself (the larger bimodal
+    spread in uninstrumented mounts came from cold-daemon startup CPU
+    scheduling rather than `mount(2)`). The daemon mounts the claimed device
+    with `MNT_UNION` and clears `MNT_UNION` asynchronously after the 12 ms
+    `fseventsd` window via `UnionClearer`. Initial
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
     for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
     ejecting any pre-staged 16 KiB image smaller than `64 GiB`;

@@ -161,12 +161,24 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Mounts `vol_dev` (`/dev/diskNsM`) at `mount_point` directly via `mount(2)`
-/// (`nobrowse,noatime,noowners,async[,union]`). When
-/// `union_first && clear_union`, holds the `MNT_UNION` window for 12 ms so
-/// `fseventsd` permanently skips the volume before clearing `MNT_UNION` via
-/// in-process `MNT_UPDATE`.
+const APFS_BASE_MOUNT_FLAGS: libc::c_int =
+    libc::MNT_DONTBROWSE | libc::MNT_NOATIME | libc::MNT_IGNORE_OWNERSHIP | libc::MNT_ASYNC;
+
 #[allow(unsafe_code)]
+fn apfs_mount_call(c_mnt: &CString, flags: libc::c_int, mut args: ApfsMountArgs) -> io::Result<()> {
+    // SAFETY: `"apfs\0"`, `c_mnt`, and `args` are valid and alive for `mount(2)`.
+    let rc = unsafe {
+        libc::mount(
+            c"apfs".as_ptr(),
+            c_mnt.as_ptr(),
+            flags,
+            (&mut args as *mut ApfsMountArgs).cast(),
+        )
+    };
+    (rc == 0).then_some(()).ok_or_else(io::Error::last_os_error)
+}
+
+/// Mounts `vol_dev` at `mount_point` via `mount(2)` without `MNT_AUTOMOUNTED`.
 pub fn mount_apfs_volume(
     vol_dev: &str,
     mount_point: &Path,
@@ -174,50 +186,29 @@ pub fn mount_apfs_volume(
     clear_union: bool,
 ) -> io::Result<()> {
     let real_mnt = std::fs::canonicalize(mount_point)?;
-    let c_mnt = cpath(&real_mnt)?;
     let c_vol = CString::new(vol_dev)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains NUL"))?;
-    // Never set MNT_AUTOMOUNTED: coreservicesd retains FileIDTree entries on unmount/eject and aborts on dev_t reuse.
-    let base_flags =
-        libc::MNT_DONTBROWSE | libc::MNT_NOATIME | libc::MNT_IGNORE_OWNERSHIP | libc::MNT_ASYNC;
-    let init_flags = if union_first {
-        base_flags | libc::MNT_UNION
-    } else {
-        base_flags
-    };
-    let mut args = ApfsMountArgs::new(c_vol.as_ptr(), init_flags, 1);
-    // SAFETY: `"apfs\0"`, `c_mnt`, `c_vol`, and `args` are valid and alive for `mount(2)`.
-    let rc = unsafe {
-        libc::mount(
-            c"apfs".as_ptr(),
-            c_mnt.as_ptr(),
-            init_flags,
-            (&mut args as *mut ApfsMountArgs).cast(),
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let flags = APFS_BASE_MOUNT_FLAGS | if union_first { libc::MNT_UNION } else { 0 };
+    apfs_mount_call(
+        &cpath(&real_mnt)?,
+        flags,
+        ApfsMountArgs::new(c_vol.as_ptr(), flags, 1),
+    )?;
     if union_first && clear_union {
         std::thread::sleep(std::time::Duration::from_millis(12));
-        clear_apfs_union(&c_mnt, base_flags);
+        let _ = clear_apfs_union_at(&real_mnt);
     }
     Ok(())
 }
 
-#[allow(unsafe_code)]
-fn clear_apfs_union(c_mnt: &CString, base_flags: libc::c_int) {
-    let upd_flags = libc::MNT_UPDATE | base_flags;
-    let mut upd = ApfsMountArgs::new(std::ptr::null(), upd_flags, 0);
-    // SAFETY: `c_mnt` and `upd` are valid for the in-place `MNT_UPDATE` `mount(2)`.
-    unsafe {
-        let _ = libc::mount(
-            c"apfs".as_ptr(),
-            c_mnt.as_ptr(),
-            upd_flags,
-            (&mut upd as *mut ApfsMountArgs).cast(),
-        );
-    }
+/// Clears `MNT_UNION` on a mounted APFS volume via in-place `MNT_UPDATE`.
+pub fn clear_apfs_union_at(mount_point: &Path) -> io::Result<()> {
+    let flags = libc::MNT_UPDATE | APFS_BASE_MOUNT_FLAGS;
+    apfs_mount_call(
+        &cpath(mount_point)?,
+        flags,
+        ApfsMountArgs::new(std::ptr::null(), flags, 0),
+    )
 }
 
 /// Mounts a file system of type `fstype` at `dir` with `flags` through

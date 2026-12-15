@@ -26,9 +26,9 @@ mod retained;
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
 pub use darwin::{
-    clonefile, di2_attach, enable_readahead, mount_apfs_volume, mount_entries, mount_with_data,
-    open_dir_at, open_dir_fd, processes, readlink_at, sparse_data_extents, stat, sync_volume_wait,
-    unmount_path, utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp,
+    clear_apfs_union_at, clonefile, di2_attach, enable_readahead, mount_apfs_volume, mount_entries,
+    mount_with_data, open_dir_at, open_dir_fd, processes, readlink_at, sparse_data_extents, stat,
+    sync_volume_wait, unmount_path, utility_qos_this_thread, visit_dir_bulk_fd, volume_mod_stamp,
 };
 #[cfg(target_os = "macos")]
 pub use darwin_eject::{detach_disk, eject_disk, run_command_bounded, set_da_probe_for_test};
