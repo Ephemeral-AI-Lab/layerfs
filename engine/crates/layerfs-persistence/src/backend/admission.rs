@@ -113,24 +113,6 @@ impl Admission {
         }
     }
 
-    /// Takes the turn only when it is free and nobody waits; never queues.
-    /// `None`: a caller holds or awaits the turn, or the Store was closed.
-    pub(crate) fn try_enter(&self) -> Result<Option<Turn<'_>>, BackendError> {
-        let mut queue = self.queue.lock().map_err(|_| BackendError::Unknown)?;
-        if queue.closed
-            || queue.active.is_some()
-            || queue.holder.is_some()
-            || !queue.pending.is_empty()
-        {
-            return Ok(None);
-        }
-        queue.active = Some(std::thread::current().id());
-        Ok(Some(Turn {
-            admission: self,
-            nested: false,
-        }))
-    }
-
     /// Refuses every queued and later entry with `Closed` and wakes the queue.
     /// The turn in progress, and its lane's nested work, run to completion.
     pub(crate) fn close(&self) {

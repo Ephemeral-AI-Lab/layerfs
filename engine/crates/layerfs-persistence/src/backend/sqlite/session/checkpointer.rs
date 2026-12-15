@@ -1,11 +1,10 @@
 //! A Normal Store's WAL checkpoints, off the commit path (owner
 //! approval, 2026-11-07). The writing connection runs with
-//! `wal_autocheckpoint=0`, so a COMMIT only appends its frames to the log and
-//! notifies this session's checkpoint thread once its turn ends. The thread
-//! takes this session's turn and then the writer lane, each without waiting,
-//! and only with both reads `log` and `checkpointed` with
-//! `PRAGMA wal_checkpoint(NOOP)`; a held or awaited turn or a held lane skips
-//! the probe. It then releases both and copies the log into the Store file with
+//! `wal_autocheckpoint=0`, so a COMMIT only appends its frames to the log.
+//! Before it lets the writer lane go, the committing writer reads `log` and
+//! `checkpointed` with `PRAGMA wal_checkpoint(NOOP)` on its own connection
+//! ([`probe`]) and hands them to this session's checkpoint thread once its
+//! turn ends. The thread copies the log into the Store file with
 //! `PRAGMA wal_checkpoint(PASSIVE)` on its own connection once the uncopied
 //! bytes pass an adaptive threshold between 512 KiB and 4 MiB. A passive
 //! checkpoint never waits and takes no lock a writer holds for its whole
@@ -14,10 +13,10 @@
 //! Any checkpoint, NOOP included, reads the wal-index header; when that read
 //! meets a commit's half-written header, SQLite takes the WAL write lock for
 //! the re-read, and a writer's `BEGIN IMMEDIATE` in that instant fails `Busy`
-//! (no busy handler). The probe runs after every commit, so it holds the turn
-//! and the lane to keep writers out of that instant. Taking the turn first
-//! queues this session's writers behind the probe; a writer that met the lane
-//! held would give up its turn and lose its place in the queue.
+//! (no busy handler). The probe runs after every write, so it runs where no
+//! laned commit can be writing that header: under the writer's own turn and
+//! lane. Counting there, not on the thread, also keeps the decision
+//! independent of how many of the session's writers are queued.
 //!
 //! After 250 ms without a committed write, the thread makes a PASSIVE attempt
 //! without the writer lane, then takes that lane without waiting for one
@@ -75,6 +74,8 @@ pub(crate) struct Checkpointer {
     quiet: Arc<AtomicBool>,
     /// Last panic/disconnect failure observed from the checkpoint thread.
     failure: Arc<Mutex<Option<String>>>,
+    /// The frame counts the latest write read under its turn and lane.
+    counted: Arc<Mutex<Option<CheckpointOutcome>>>,
     wake: Option<mpsc::SyncSender<()>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -95,7 +96,7 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[derive(Clone, Copy)]
-struct CheckpointOutcome {
+pub(crate) struct CheckpointOutcome {
     busy: i64,
     log: i64,
     checkpointed: i64,
@@ -163,6 +164,24 @@ fn checkpoint_result(
         0 | 1 => Ok(outcome),
         _ => Err(format!("{operation} result: invalid busy={}", outcome.busy)),
     }
+}
+
+/// Reads `log` and `checkpointed` with `PRAGMA wal_checkpoint(NOOP)` on a
+/// writable session's own connection, right after its COMMIT and before it
+/// lets the writer lane go (`Session::run_decided`). No laned commit can be
+/// writing the wal-index header then, so this read cannot make a later
+/// `BEGIN IMMEDIATE` fail `Busy`. NOOP copies, waits and syncs nothing. Its
+/// statement is maintenance, not the Commit's work: it is not counted in the
+/// session's `SqlWork`.
+pub(crate) fn probe(connection: &Connection) -> Result<CheckpointOutcome, String> {
+    let work = RefCell::new(super::connection::SqlWork::default());
+    checkpoint_result(
+        "NOOP",
+        injected!(
+            query::run(connection, "PRAGMA wal_checkpoint(NOOP)", vec![], &work),
+            CheckpointProbeError
+        ),
+    )
 }
 
 /// Restores the checkpoint connection's ordinary-pass sync mode before the
@@ -238,11 +257,7 @@ impl Checkpointer {
     /// last close on the session's own connection. The
     /// remaining macOS window is in `docs/architecture/engine/store/sqlite.md`.
     /// Returns the initial read-back value.
-    pub(crate) fn start(
-        path: &Path,
-        synchronous: i64,
-        admission: Arc<crate::backend::admission::Admission>,
-    ) -> Result<(Self, i64), BackendError> {
+    pub(crate) fn start(path: &Path, synchronous: i64) -> Result<(Self, i64), BackendError> {
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -297,10 +312,12 @@ impl Checkpointer {
         let pass = Arc::new(Mutex::new(()));
         let quiet = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let counted = Arc::new(Mutex::new(None::<CheckpointOutcome>));
         let (wake, woken) = mpsc::sync_channel::<()>(1);
         let held = pass.clone();
         let quietly = quiet.clone();
         let failed = failure.clone();
+        let latest = counted.clone();
         let thread = std::thread::Builder::new()
             .name("layerfs-store-checkpoint".to_owned())
             .spawn(move || {
@@ -316,39 +333,16 @@ impl Checkpointer {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Result<(), String> {
                             let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
-                            // A held or awaited turn, or a held lane, means a
-                            // writer is in or entering its transaction; the
-                            // next commit supplies a new probe. The turn comes
-                            // first, so this Session's writers queue behind
-                            // the probe instead of losing the lane to it.
-                            let turn = match admission.try_enter() {
-                                Ok(Some(turn)) => turn,
-                                Ok(None) => return Ok(()),
-                                Err(error) => return Err(format!("probe turn: {error:?}")),
+                            // The counts the latest write read; none when no
+                            // write since the last pass left any (a nested
+                            // write, a failed probe). WAL length includes
+                            // frames already copied and is not the work
+                            // remaining.
+                            let Some(probe) =
+                                latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            else {
+                                return Ok(());
                             };
-                            let lane = match injected!(
-                                Writer::try_acquire(&path),
-                                CheckpointProbeLaneError
-                            ) {
-                                Ok(Some(writer)) => writer,
-                                Ok(None) => return Ok(()),
-                                Err(error) => return Err(format!("probe writer lane: {error:?}")),
-                            };
-                            // NOOP reports the frame counts without copying,
-                            // waiting or syncing. WAL length includes frames
-                            // already copied and is not the work remaining.
-                            let probe = checkpoint_result(
-                                "NOOP",
-                                query::run(
-                                    &connection,
-                                    "PRAGMA wal_checkpoint(NOOP)",
-                                    vec![],
-                                    &work,
-                                ),
-                            );
-                            drop(lane);
-                            drop(turn);
-                            let probe = probe?;
                             let Some(uncopied) = probe
                                 .uncopied_bytes(page_size)
                                 .map_err(|error| format!("NOOP result: {error}"))?
@@ -513,6 +507,7 @@ impl Checkpointer {
                 pass,
                 quiet,
                 failure,
+                counted,
                 wake: Some(wake),
                 thread: Some(thread),
             },
@@ -535,10 +530,19 @@ impl Checkpointer {
         self.quiet.store(true, Ordering::Release);
     }
 
-    /// After a write commits: notifies the thread. One queued notification
-    /// covers intervening commits: receiving it starts a quiet period no
-    /// earlier than any notification coalesced behind it.
-    pub(crate) fn committed(&self) {
+    /// After a write commits: keeps the counts its [`probe`] read, or records
+    /// the probe's failure, and notifies the thread. One queued notification
+    /// covers intervening commits, whose latest counts the thread reads;
+    /// receiving it starts a quiet period no earlier than any notification
+    /// coalesced behind it.
+    pub(crate) fn committed(&self, probe: Option<Result<CheckpointOutcome, String>>) {
+        match probe {
+            Some(Ok(counts)) => {
+                *self.counted.lock().unwrap_or_else(|e| e.into_inner()) = Some(counts);
+            }
+            Some(Err(error)) => record_failure(&self.failure, error),
+            None => {}
+        }
         if let Some(wake) = &self.wake {
             if let Err(mpsc::TrySendError::Disconnected(())) = wake.try_send(()) {
                 record_failure(

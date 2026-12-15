@@ -263,11 +263,7 @@ fn sqlite_checkpointer_records_each_unexpected_operation_error() {
             "writer lane: Unknown",
             false,
         ),
-        (
-            FaultPoint::CheckpointProbeLaneError,
-            "probe writer lane: Unknown",
-            false,
-        ),
+        (FaultPoint::CheckpointProbeError, "NOOP: Unknown", false),
         (
             FaultPoint::CheckpointWalError,
             "WAL metadata: Unknown",

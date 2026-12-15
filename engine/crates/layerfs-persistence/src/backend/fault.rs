@@ -29,8 +29,8 @@ pub enum FaultPoint {
     CheckpointRestoreError = 9,
     /// A Store metadata error while selecting the adaptive threshold.
     CheckpointThresholdError = 10,
-    /// A routine NOOP probe's writer-lane error.
-    CheckpointProbeLaneError = 11,
+    /// A commit's NOOP log probe SQL error.
+    CheckpointProbeError = 11,
 }
 
 static ARMED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];

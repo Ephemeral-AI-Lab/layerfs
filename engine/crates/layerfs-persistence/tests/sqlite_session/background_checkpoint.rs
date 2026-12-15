@@ -177,10 +177,10 @@ fn a_small_store_uses_a_sub_four_mib_passive_threshold() {
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);
     let storage = Storage::new(handles.storage.clone()).unwrap();
-    // Keep the checkpoint thread's quiet period from expiring before the
-    // reader fixes a nonzero WAL mark. Heartbeat payloads stay far below the
-    // passive threshold; only the measured two-MiB save can make the main
-    // file grow while that reader prevents TRUNCATE.
+    // Heartbeat writes keep the quiet period from expiring, so neither idle
+    // pass runs, and their payloads stay far below the routine threshold.
+    // The reader begins after the measured save: it keeps the log from being
+    // truncated, not any of the save's frames from being copied.
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let heartbeat = {
@@ -200,21 +200,19 @@ fn a_small_store_uses_a_sub_four_mib_passive_threshold() {
         })
     };
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let reader = reader_in_the_log(&path);
+    let before = size(&path);
     let bytes = random(2 << 20);
     let root = save(&storage, &bytes);
-    // File length is not a copy counter: checkpointing can overwrite pages
-    // already present in the main file. Observe SQLite's frame counts instead.
-    // Keep the heartbeat alive through this assertion so the idle PASSIVE
-    // cannot satisfy it: only the routine pass can copy these frames.
-    let mut observed = (0, 0, 0);
+    let reader = reader_in_the_log(&path);
+    // A new Store has no free pages, so the save's pages can only reach the
+    // main file by extending it. With the fixed 4 MiB trigger they stayed in
+    // the log while the heartbeat ran; this Store's 512 KiB threshold copies
+    // them now. The file is polled by length only: a NOOP from another
+    // connection could itself make a heartbeat write fail `Busy`.
     assert!(
-        wait_until(Duration::from_secs(5), || {
-            observed = checkpoint_counts(&path);
-            let (busy, log, checkpointed) = observed;
-            busy == 0 && log > 0 && checkpointed > 0 && checkpointed <= log
-        }),
-        "NOOP must observe busy=0 and PASSIVE frame copying: {observed:?}"
+        wait_until(Duration::from_secs(5), || size(&path) >= before + (3 << 19)),
+        "the routine pass copies the save: {} bytes, {before} before it",
+        size(&path)
     );
     stop_tx.send(()).unwrap();
     heartbeat.join().unwrap();
@@ -277,12 +275,13 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
     }
 }
 
-/// Back-to-back writes each wake the checkpoint thread for a NOOP log probe.
-/// A probe that reads a half-written wal-index header takes SQLite's WAL write
-/// lock for the re-read, and the next `BEGIN IMMEDIATE`, which has no busy
-/// handler, would fail `Busy`. An 8 MiB Store sets the routine threshold to
-/// 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it, so
-/// no routine PASSIVE runs and only the probe meets the writes.
+/// Back-to-back writes each probe the log with NOOP. A probe that read a
+/// half-written wal-index header would take SQLite's WAL write lock for the
+/// re-read, and the next `BEGIN IMMEDIATE`, which has no busy handler, would
+/// fail `Busy`; each probe runs under its own writer's turn and lane, where no
+/// laned commit writes that header. An 8 MiB Store sets the routine threshold
+/// to 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it,
+/// so no routine PASSIVE runs and only the probes meet the writes.
 #[test]
 fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
     let temp = Temp::new("background-checkpoint-probe");
@@ -326,4 +325,45 @@ fn polling_reads_do_not_postpone_the_quiet_truncate() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(size(&wal), 0, "polling reads kept the log");
+}
+
+/// Writers that keep this Session's queue occupied still have the log copied
+/// while they write: each write counts the log under its own turn and lane,
+/// so the routine pass never waits for the queue to empty. `Busy` from a
+/// writer meeting that unlaned PASSIVE is the documented known limit and is
+/// not what this test checks.
+#[test]
+fn queued_writers_do_not_starve_routine_checkpoints() {
+    let temp = Temp::new("background-checkpoint-queued");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..5_000 {
+                    match handles.storage.reserve(Reserve {
+                        packs: 1,
+                        ordinals: 0,
+                    }) {
+                        Ok(_) | Err(layerfs_storage::port::PersistenceError::Busy) => {}
+                        Err(error) => panic!("reserve: {error:?}"),
+                    }
+                }
+            });
+        }
+    });
+    // Read at once, well inside the 250 ms quiet period, so only routine
+    // passes made while the writers queued can have copied these frames; no
+    // writer is left for this NOOP to meet. Starved, what is left uncopied is
+    // the whole burst, tens of MiB; copied, it stays near the threshold.
+    let (_, log, checkpointed) = checkpoint_counts(&path);
+    let page: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        (log - checkpointed) * page <= 8 << 20,
+        "{checkpointed} of {log} log frames copied while writers queued"
+    );
+    assert!(handles.checkpoint_failure().is_none());
 }
