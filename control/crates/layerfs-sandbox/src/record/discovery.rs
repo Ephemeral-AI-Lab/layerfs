@@ -128,8 +128,30 @@ pub fn answer(
     store: &str,
     within: std::time::Duration,
 ) -> Result<Option<crate::route::daemon::channel::pool::Heard>> {
+    let looked = answer_kept(directory, store, within)?;
+    Ok(looked.map(|(heard, kept)| {
+        if let Some(control) = kept {
+            crate::route::daemon::channel::pool::end_session(control);
+        }
+        heard
+    }))
+}
+
+/// [`answer`], keeping the daemon's control connection when Hello answered
+/// ready: the placement hands it to its reopen as the pool's first
+/// connection, with no second connection or Hello.
+pub(crate) fn answer_kept(
+    directory: &Path,
+    store: &str,
+    within: std::time::Duration,
+) -> Result<
+    Option<(
+        crate::route::daemon::channel::pool::Heard,
+        Option<crate::internal::Control>,
+    )>,
+> {
     use crate::route::daemon::channel::pool::{Dial, Heard};
-    let gone = |why: &str| Ok(Some(Heard::Gone(why.to_owned())));
+    let gone = |why: &str| Ok(Some((Heard::Gone(why.to_owned()), None)));
     // a record this build cannot read names no endpoint to dial
     let value = match daemon_record(directory, store) {
         Ok(Some(value)) => value,
@@ -161,7 +183,8 @@ pub fn answer(
         peer,
         instance,
     };
-    Ok(Some(busy_or_gone(&value, dial.hello_once(within))))
+    let (heard, kept) = dial.hello_kept(within);
+    Ok(Some((busy_or_gone(&value, heard), kept)))
 }
 
 /// `heard`, except that no definitive answer ([`Heard::Busy`]) from a
@@ -408,6 +431,29 @@ pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
 /// the ordinary admission wait for an operation, a read's short bound for
 /// a read.
 pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc<SandboxState>> {
+    reopen_with(host, store, wait, None)
+}
+
+/// Ends a kept control connection's session when it is not taken as a
+/// state's first pooled connection.
+struct Kept(Option<crate::internal::Control>);
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            crate::route::daemon::channel::pool::end_session(control);
+        }
+    }
+}
+
+/// [`reopen`], taking `kept` (from [`answer_kept`]) as its first pooled
+/// control connection when given instead of dialing and asking Hello again.
+pub(crate) fn reopen_with(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+    kept: Option<crate::internal::Control>,
+) -> Result<Arc<SandboxState>> {
+    let mut kept = Kept(kept);
     let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
     let Some(environment) = started(&directory)? else {
@@ -456,15 +502,18 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
     use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
     // its connection, when it answered ready, is the pool's first: a
     // reopen takes one control slot
-    let control = match dial.hello_kept(ANSWER_WAIT.min(wait)) {
-        (Heard::Answered(_), Some(control)) => control,
-        (Heard::Answered(_), None) => dial.open_waiting(wait)?,
-        (Heard::Unreadable, _) => return Err(crate::route::daemon::refusal::unreadable_hello()),
-        (heard, _) => match busy_or_gone(&value, heard) {
-            Heard::Busy(why) => {
-                return Err(crate::route::place::no_answer(&directory, store, &why))
-            }
-            _ => return Err(gone(id, container, true)),
+    let control = match kept.0.take() {
+        Some(control) => control,
+        None => match dial.hello_kept(ANSWER_WAIT.min(wait)) {
+            (Heard::Answered(_), Some(control)) => control,
+            (Heard::Answered(_), None) => dial.open_waiting(wait)?,
+            (Heard::Unreadable, _) => return Err(crate::route::daemon::refusal::unreadable_hello()),
+            (heard, _) => match busy_or_gone(&value, heard) {
+                Heard::Busy(why) => {
+                    return Err(crate::route::place::no_answer(&directory, store, &why))
+                }
+                _ => return Err(gone(id, container, true)),
+            },
         },
     };
     let state = Arc::new(SandboxState {

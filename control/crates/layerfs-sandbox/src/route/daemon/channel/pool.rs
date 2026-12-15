@@ -489,7 +489,7 @@ pub struct Lease<'a> {
 
 /// Ends `control`'s session when it is whole, sent once and not waited
 /// for again; its I/O waits (or a caller's fence) bound it.
-fn end_session(mut control: Control) {
+pub(crate) fn end_session(mut control: Control) {
     if !control.is_failed() {
         let _ = control.call(Request::EndSession);
     }
