@@ -128,13 +128,7 @@ pub fn answer(
     store: &str,
     within: std::time::Duration,
 ) -> Result<Option<crate::route::daemon::channel::pool::Heard>> {
-    let looked = answer_kept(directory, store, within)?;
-    Ok(looked.map(|(heard, kept)| {
-        if let Some(control) = kept {
-            crate::route::daemon::channel::pool::end_session(control);
-        }
-        heard
-    }))
+    Ok(answer_within(directory, store, within, false)?.map(|(heard, _)| heard))
 }
 
 /// [`answer`], keeping the daemon's control connection when Hello answered
@@ -144,6 +138,20 @@ pub(crate) fn answer_kept(
     directory: &Path,
     store: &str,
     within: std::time::Duration,
+) -> Result<
+    Option<(
+        crate::route::daemon::channel::pool::Heard,
+        Option<crate::internal::Control>,
+    )>,
+> {
+    answer_within(directory, store, within, true)
+}
+
+fn answer_within(
+    directory: &Path,
+    store: &str,
+    within: std::time::Duration,
+    keep: bool,
 ) -> Result<
     Option<(
         crate::route::daemon::channel::pool::Heard,
@@ -183,7 +191,11 @@ pub(crate) fn answer_kept(
         peer,
         instance,
     };
-    let (heard, kept) = dial.hello_kept(within);
+    let (heard, kept) = if keep {
+        dial.hello_kept(within)
+    } else {
+        (dial.hello_once(within), None)
+    };
     Ok(Some((busy_or_gone(&value, heard), kept)))
 }
 

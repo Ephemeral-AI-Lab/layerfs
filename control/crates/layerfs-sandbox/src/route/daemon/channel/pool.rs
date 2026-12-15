@@ -305,17 +305,17 @@ impl Dial {
     /// one is retained by the daemon as a connection failure,
     /// layerfs-project#181).
     pub fn hello_once(&self, within: Duration) -> Heard {
-        let (heard, kept) = self.hello_kept(within);
-        if let Some(control) = kept {
-            end_session(control);
-        }
-        heard
+        self.hello_within(within, false).0
     }
 
     /// [`Dial::hello_once`], with the connection kept when the daemon
     /// answered Hello ready (`ControlReady`): its I/O waits cleared, it is a
     /// pool's first connection, so a reopen takes no second control slot.
     pub fn hello_kept(&self, within: Duration) -> (Heard, Option<Control>) {
+        self.hello_within(within, true)
+    }
+
+    fn hello_within(&self, within: Duration, keep: bool) -> (Heard, Option<Control>) {
         let deadline = Instant::now() + within;
         let remaining = || {
             deadline
@@ -352,13 +352,15 @@ impl Dial {
             Ok(Reply::Hello(status)) => {
                 let ready = status.phase == DaemonPhase::ControlReady;
                 let heard = Heard::Answered(Some(Box::new(status)));
-                drop(fence);
-                if ready && control.clear_io_waits().is_ok() {
-                    return (heard, Some(control));
+                if keep && ready {
+                    drop(fence);
+                    if control.clear_io_waits().is_ok() {
+                        return (heard, Some(control));
+                    }
+                    // socket timeouts could not be cleared; drop without an unfenced EndSession
+                    return (heard, None);
                 }
-                // its session ended inside the same waits
-                end_session(control);
-                return (heard, None);
+                heard
             }
             // the daemon refuses a Hello naming another incarnation than
             // its own `Invalid`: another daemon took the recorded keys' place
@@ -395,7 +397,10 @@ impl Dial {
             // its time ran out, or the connection closed before an answer
             Err(failure) => Heard::Busy(format!("no answer to Hello ({:?})", failure.cause)),
         };
-        end_session(control);
+        if Instant::now() < deadline && fence.is_some() {
+            // its session ends inside the same waits and deadline fence
+            end_session(control);
+        }
         drop(fence);
         (heard, None)
     }
@@ -495,6 +500,25 @@ pub(crate) fn end_session(mut control: Control) {
     }
 }
 
+/// Ends `control`'s session within `deadline` when it is whole, fencing the
+/// channel so a connection without I/O waits cannot outlive `deadline`.
+pub(crate) fn end_session_within(mut control: Control, deadline: Instant) -> bool {
+    if control.is_failed() || Instant::now() >= deadline {
+        return false;
+    }
+    // a connection without I/O waits relies on the fence as its bound
+    let Ok(handle) = control.close_handle() else {
+        return false;
+    };
+    // one that cannot be armed closes the connection unfenced, unsent
+    let Ok(fence) = Fence::channel(handle, deadline) else {
+        return false;
+    };
+    let ended = matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded));
+    drop(fence);
+    ended
+}
+
 impl Controls {
     /// Whether this Sandbox's daemon answers on its recorded endpoint (one
     /// look, one-root §3.4a), taking no new control slot when it can: an
@@ -533,7 +557,7 @@ impl Controls {
                 _ => {
                     self.held().open -= 1;
                     self.freed.notify_all();
-                    end_session(control);
+                    end_session_within(control, deadline);
                 }
             }
         }
@@ -550,7 +574,7 @@ impl Controls {
                 self.freed.notify_one();
             } else {
                 drop(pool);
-                end_session(control);
+                end_session_within(control, deadline);
             }
         }
         heard
@@ -676,22 +700,10 @@ impl Controls {
         // the pool has room again: a waiting call may open its own
         self.freed.notify_all();
         let mut ended = 0;
-        for mut control in idle {
-            if control.is_failed() || Instant::now() >= deadline {
-                continue;
-            }
-            // an idle connection has no I/O waits, so the fence is its bound
-            let Ok(handle) = control.close_handle() else {
-                continue;
-            };
-            // one that cannot be armed closes the connection unfenced, unsent
-            let Ok(fence) = Fence::channel(handle, deadline) else {
-                continue;
-            };
-            if matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded)) {
+        for control in idle {
+            if end_session_within(control, deadline) {
                 ended += 1;
             }
-            drop(fence);
         }
         ended
     }

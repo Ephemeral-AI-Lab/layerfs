@@ -25,8 +25,7 @@ use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::{HOST_ENVIRONMENT, HOST_MACHINE};
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::daemon::{
-    Answer, Call, ControlCode, ControlRefusal, DaemonBuild, DaemonPhase, DaemonStatus, Reply,
-    Request, StoreSession,
+    Answer, Call, DaemonPhase, DaemonStatus, Reply, Request, StoreSession,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -34,9 +33,13 @@ use layerfs_sandbox::record::{built_ins, discovery, DaemonRecord, Local, Workspa
 use layerfs_sandbox::route::daemon::channel::pool::Heard;
 use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::status::inventory;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[path = "host_daemon_standin.rs"]
+mod standin;
+use standin::{build, closed, place, serve, serve_counted, stand_in, Says};
 
 const CLIENT_PRIVATE: [u8; 32] = [2; 32];
 const DAEMON_PRIVATE: [u8; 32] = [1; 32];
@@ -200,179 +203,6 @@ fn left(folder: &Path) -> Vec<String> {
     (discovery::workspaces(folder).unwrap().into_iter())
         .filter_map(|(_, record)| record.name().map(str::to_owned))
         .collect()
-}
-
-/// What the stand-in daemon answers Hello with.
-#[derive(Clone)]
-enum Says {
-    /// A daemon of this build answers its status.
-    Build(DaemonBuild),
-    /// A daemon of the build before one-root answers its status, which
-    /// names no build.
-    Earlier,
-    /// Bytes no build reads.
-    Garbage,
-    /// Another incarnation than recorded answers Hello with its status.
-    Instance([u8; 32]),
-    /// The daemon refuses the recorded incarnation, as a daemon does
-    /// (`Invalid`, "stale daemon incarnation").
-    Stale,
-}
-
-/// One connection of the stand-in: Hello answered as `says`, anything
-/// else refused.
-fn serve(stream: TcpStream, says: &Says) {
-    serve_counted(stream, says, None, false);
-}
-
-fn status_reply(token: layerfs_protocol::daemon::WorkspaceToken) -> Reply {
-    use layerfs_content::ObjectId;
-    use layerfs_history::{
-        BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
-    };
-    use layerfs_protocol::daemon::{Activity, WorkspaceStatus};
-    let root = ObjectId::for_bytes(b"host daemon stand-in root");
-    Reply::Status(Box::new(WorkspaceStatus {
-        token,
-        binding: BranchSnapshot {
-            branch: BranchRecord {
-                forked_from: None,
-                id: BranchId::from_authority([1; 16]),
-                stack: LayerStackId::from_authority([2; 16]),
-                name: HistoryName::new("main").unwrap(),
-                base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
-                head_commit: Some(CommitId::from_bytes([0x12; 33]).unwrap()),
-            },
-            head_root: Some(root),
-            base_root: root,
-            effective_root: root,
-            scope: ObjectId::for_bytes(b"scope"),
-            profile: layerfs_content::filesystem::profile_id(),
-        },
-        activity: Activity::Idle,
-        epoch: 1,
-        epoch_saturated: false,
-        published: None,
-        local: None,
-        local_failure: Some(ControlRefusal {
-            code: ControlCode::Failed,
-            phase: "observe".into(),
-            moved: None,
-            published: None,
-            detail: "engine row".into(),
-        }),
-        kernel: None,
-    }))
-}
-
-fn serve_counted(
-    stream: TcpStream,
-    says: &Says,
-    hellos: Option<&std::sync::atomic::AtomicUsize>,
-    answer_status: bool,
-) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let Ok(mut channel) = duplex::accept(
-        stream,
-        &DAEMON_PRIVATE,
-        duplex::public_key(&CLIENT_PRIVATE).unwrap(),
-    ) else {
-        return;
-    };
-    while let Ok(bytes) = channel.receive.receive() {
-        let Ok(call) = Call::decode(bytes) else { break };
-        if let Some(hellos) = hellos {
-            if matches!(&call.request, Request::Hello(_)) {
-                hellos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let status = |instance, build: &DaemonBuild| DaemonStatus {
-            instance,
-            phase: DaemonPhase::ControlReady,
-            overlay_sqlite: Some("3.51.0".into()),
-            store_sqlite: Some("3.51.0".into()),
-            store_session: StoreSession::Open,
-            build: build.clone(),
-        };
-        let reply = match (&call.request, says) {
-            (_, Says::Garbage) => {
-                if channel.send.send(&[0xff; 5]).is_err() {
-                    break;
-                }
-                continue;
-            }
-            (Request::Hello(_), Says::Build(build)) => Reply::Hello(status(DAEMON_INSTANCE, build)),
-            (Request::Hello(_), Says::Earlier) => {
-                // this build's answer less its trailing build blob
-                let built = build('e', None);
-                let reply = Reply::Hello(status(DAEMON_INSTANCE, &built));
-                let mut bytes = Answer { id: call.id, reply }.encode().unwrap();
-                bytes.truncate(bytes.len() - 2 - built.to_text().len());
-                if channel.send.send(&bytes).is_err() {
-                    break;
-                }
-                continue;
-            }
-            (Request::Hello(_), Says::Instance(other)) => {
-                Reply::Hello(status(*other, &build('7', None)))
-            }
-            (Request::Hello(_), Says::Stale) => Reply::Refused(ControlRefusal {
-                code: ControlCode::Invalid,
-                phase: "hello".into(),
-                moved: None,
-                published: None,
-                detail: "stale daemon incarnation".into(),
-            }),
-            (Request::Status(token), _) if answer_status => status_reply(*token),
-            (Request::EndSession, _) if answer_status => Reply::SessionEnded,
-            _ => break,
-        };
-        let answer = Answer { id: call.id, reply }.encode().unwrap();
-        if channel.send.send(&answer).is_err() {
-            break;
-        }
-    }
-}
-
-/// A stand-in daemon on a loopback port answering as `says`.
-fn stand_in(says: Says) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let says = says.clone();
-            std::thread::spawn(move || serve(stream, &says));
-        }
-    });
-    endpoint
-}
-
-/// A build stamped `commit` (a hex digit; clean): the sha256 of file
-/// `file` when given, else one no file has.
-fn build(commit: char, file: Option<&Path>) -> DaemonBuild {
-    use sha2::Digest;
-    DaemonBuild {
-        stamp: format!("{}:clean", commit.to_string().repeat(40)),
-        sha256: match file {
-            Some(file) => sha2::Sha256::digest(std::fs::read(file).unwrap()).into(),
-            None => [commit as u8; 32],
-        },
-    }
-}
-
-fn place(fixture: &Fixture, force: bool) -> Result<bool, SdkRefusal> {
-    layerfs_sandbox::route::place::place(&fixture.host, 4, force).map(|(_, started)| started)
-}
-
-/// Whether the daemon and its Workspaces were closed: no Workspace record,
-/// no overlay, no daemon record left.
-fn closed(fixture: &Fixture) -> bool {
-    left(&fixture.folder).is_empty()
-        && !fixture.run.join("overlay").join("1.sqlite").exists()
-        && discovery::daemon_record(&fixture.folder, "docs")
-            .unwrap()
-            .is_none()
 }
 
 #[test]
@@ -955,4 +785,138 @@ fn a_live_daemon_that_drops_status_after_hello_preserves_unknown_outcome() {
         .is_some());
     let _ = alive.kill();
     let _ = alive.wait();
+}
+
+#[derive(Clone, Copy)]
+enum SlowSecond {
+    Hello,
+    EndSession,
+}
+
+#[test]
+fn slow_second_hello_preserves_unknown_without_replaying_status() {
+    slow_second(SlowSecond::Hello);
+}
+
+#[test]
+fn slow_end_session_does_not_make_placement_outlive_its_bound() {
+    slow_second(SlowSecond::EndSession);
+}
+
+/// The first kept connection answers Hello, then drops one Status. A second
+/// connection is live but slow at the named stage. Placement must retain the
+/// original Status custody, send Status once, and stay inside its own bound.
+fn slow_second(slow: SlowSecond) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let fixture = fixture(
+        match slow {
+            SlowSecond::Hello => "slow-second-hello",
+            SlowSecond::EndSession => "slow-end-session",
+        },
+        Some(endpoint),
+    );
+    let build = build('c', Some(&fixture.daemon));
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let statuses = Arc::new(AtomicUsize::new(0));
+    let endings = Arc::new(AtomicUsize::new(0));
+    let (server_hellos, server_statuses, server_endings) =
+        (hellos.clone(), statuses.clone(), endings.clone());
+    std::thread::spawn(move || {
+        for (index, stream) in listener.incoming().enumerate() {
+            let Ok(stream) = stream else { continue };
+            let Ok(mut channel) = duplex::accept(
+                stream,
+                &DAEMON_PRIVATE,
+                duplex::public_key(&CLIENT_PRIVATE).unwrap(),
+            ) else {
+                return;
+            };
+            loop {
+                let Ok(bytes) = channel.receive.receive() else {
+                    break;
+                };
+                let Ok(call) = Call::decode(bytes) else {
+                    break;
+                };
+                match call.request {
+                    Request::Hello(_) => {
+                        server_hellos.fetch_add(1, Ordering::SeqCst);
+                        if index > 0 && matches!(slow, SlowSecond::Hello) {
+                            std::thread::sleep(Duration::from_secs(30));
+                            break;
+                        }
+                        let reply = Reply::Hello(DaemonStatus {
+                            instance: DAEMON_INSTANCE,
+                            phase: DaemonPhase::ControlReady,
+                            overlay_sqlite: Some("3.51.0".into()),
+                            store_sqlite: Some("3.51.0".into()),
+                            store_session: StoreSession::Open,
+                            build: build.clone(),
+                        });
+                        if channel
+                            .send
+                            .send(&Answer { id: call.id, reply }.encode().unwrap())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Request::Status(_) if index == 0 => {
+                        server_statuses.fetch_add(1, Ordering::SeqCst);
+                        drop(channel);
+                        break;
+                    }
+                    Request::EndSession if index > 0 => {
+                        server_endings.fetch_add(1, Ordering::SeqCst);
+                        if matches!(slow, SlowSecond::EndSession) {
+                            std::thread::sleep(Duration::from_secs(30));
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, endpoint);
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = place(&fixture, false);
+        let left = left(&fixture.folder);
+        let daemon_left = discovery::daemon_record(&fixture.folder, "docs")
+            .unwrap()
+            .is_some();
+        let _ = send.send((result, left, daemon_left));
+    });
+    let received = receive.recv_timeout(Duration::from_secs(8));
+    let _ = alive.kill();
+    let _ = alive.wait();
+    println!(
+        "returned={} hellos={} statuses={} end_sessions={}",
+        received.is_ok(),
+        hellos.load(Ordering::SeqCst),
+        statuses.load(Ordering::SeqCst),
+        endings.load(Ordering::SeqCst)
+    );
+    assert_eq!(statuses.load(Ordering::SeqCst), 1, "Status was replayed");
+    let (result, left, daemon_left) = received.unwrap_or_else(|_| {
+        panic!("placement did not return within 8 s after the second connection became slow")
+    });
+    assert_eq!(hellos.load(Ordering::SeqCst), 2, "expected two Hellos");
+    assert_eq!(
+        endings.load(Ordering::SeqCst),
+        usize::from(matches!(slow, SlowSecond::EndSession)),
+        "unexpected EndSession count"
+    );
+    let refusal = result.expect_err("a daemon with an unanswered Status cannot be reopened");
+    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+    assert_eq!(refusal.detail.get_text("outcome"), Some("unknown"));
+    assert!(refusal.detail.get_bool("attempted"));
+    assert_eq!(left, ["w"]);
+    assert!(daemon_left);
 }
