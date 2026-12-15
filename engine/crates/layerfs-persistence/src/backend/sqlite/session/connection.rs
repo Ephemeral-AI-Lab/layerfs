@@ -186,7 +186,7 @@ pub(crate) struct Session {
     /// A writable Normal session's checkpoint thread; dropped first, so
     /// it ends before the session's own connection closes.
     pub(crate) background: Option<super::checkpointer::Checkpointer>,
-    pub(crate) admission: crate::backend::admission::Admission,
+    pub(crate) admission: std::sync::Arc<crate::backend::admission::Admission>,
     pub(crate) state: Mutex<State>,
     pub(crate) writable: bool,
     pub(crate) profile: ConnectionProfile,
@@ -513,8 +513,15 @@ impl Session {
             profile::check(&profile)?;
         }
         super::thread_work::add(&work.borrow());
+        let admission = std::sync::Arc::new(crate::backend::admission::Admission::default());
         let background = match (writable && selected.background_checkpoint())
-            .then(|| super::checkpointer::Checkpointer::start(path, selected.synchronous()))
+            .then(|| {
+                super::checkpointer::Checkpointer::start(
+                    path,
+                    selected.synchronous(),
+                    admission.clone(),
+                )
+            })
             .transpose()?
         {
             Some((background, checkpoint_fullfsync)) => {
@@ -538,7 +545,7 @@ impl Session {
         Ok(Self {
             diagnostic,
             background,
-            admission: crate::backend::admission::Admission::default(),
+            admission,
             path: path.to_path_buf(),
             state: Mutex::new(State {
                 connection: super::close::ConnectionSlot::new(connection),

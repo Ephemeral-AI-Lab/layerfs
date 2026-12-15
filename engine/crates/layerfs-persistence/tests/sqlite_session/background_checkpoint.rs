@@ -11,6 +11,7 @@ use crate::support;
 use layerfs_content::{construct_bytes, read_range, ObjectId};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreFile};
+use layerfs_storage::port::{PackPersistence, Reserve};
 use layerfs_storage::{Storage, StoragePolicy};
 use layerfs_telemetry::timer::Timing;
 use std::path::{Path, PathBuf};
@@ -274,4 +275,32 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
             assert_eq!(read(&storage, id, expected.len()), expected);
         }
     }
+}
+
+/// Back-to-back writes each wake the checkpoint thread for a NOOP log probe.
+/// A probe that reads a half-written wal-index header takes SQLite's WAL write
+/// lock for the re-read, and the next `BEGIN IMMEDIATE`, which has no busy
+/// handler, would fail `Busy`. An 8 MiB Store sets the routine threshold to
+/// 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it, so
+/// no routine PASSIVE runs and only the probe meets the writes.
+#[test]
+fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
+    let temp = Temp::new("background-checkpoint-probe");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    save(&storage, &random(8 << 20));
+    for write in 0..100_000u32 {
+        if let Err(error) = handles.storage.reserve(Reserve {
+            packs: 1,
+            ordinals: 0,
+        }) {
+            panic!("write {write}: {error:?}");
+        }
+        if write % 64 == 63 {
+            // A held lane or a busy reader leaves the log; that is expected.
+            handles.storage.checkpoint().unwrap();
+        }
+    }
+    assert!(handles.checkpoint_failure().is_none());
 }

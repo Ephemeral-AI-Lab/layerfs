@@ -29,10 +29,12 @@ pub enum FaultPoint {
     CheckpointRestoreError = 9,
     /// A Store metadata error while selecting the adaptive threshold.
     CheckpointThresholdError = 10,
+    /// A routine NOOP probe's writer-lane error.
+    CheckpointProbeLaneError = 11,
 }
 
-static ARMED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
-static ERROR_ARMED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static ARMED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
+static ERROR_ARMED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 /// Keeps `point` armed until dropped (if not already consumed).
 pub struct FaultGuard {

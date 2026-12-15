@@ -1,12 +1,23 @@
 //! A Normal Store's WAL checkpoints, off the commit path (owner
 //! approval, 2026-11-07). The writing connection runs with
 //! `wal_autocheckpoint=0`, so a COMMIT only appends its frames to the log and
-//! notifies this session's checkpoint thread. The thread reads `log` and
-//! `checkpointed` with `PRAGMA wal_checkpoint(NOOP)`, then copies the log into
-//! the Store file with `PRAGMA wal_checkpoint(PASSIVE)` on its own connection
-//! once the uncopied bytes pass an adaptive threshold between 512 KiB and
-//! 4 MiB. A passive checkpoint never takes the WAL write lock and never waits,
-//! so no writer, reader or other process meets `Busy` from it.
+//! notifies this session's checkpoint thread once its turn ends. The thread
+//! takes this session's turn and then the writer lane, each without waiting,
+//! and only with both reads `log` and `checkpointed` with
+//! `PRAGMA wal_checkpoint(NOOP)`; a held or awaited turn or a held lane skips
+//! the probe. It then releases both and copies the log into the Store file with
+//! `PRAGMA wal_checkpoint(PASSIVE)` on its own connection once the uncopied
+//! bytes pass an adaptive threshold between 512 KiB and 4 MiB. A passive
+//! checkpoint never waits and takes no lock a writer holds for its whole
+//! transaction.
+//!
+//! Any checkpoint, NOOP included, reads the wal-index header; when that read
+//! meets a commit's half-written header, SQLite takes the WAL write lock for
+//! the re-read, and a writer's `BEGIN IMMEDIATE` in that instant fails `Busy`
+//! (no busy handler). The probe runs after every commit, so it holds the turn
+//! and the lane to keep writers out of that instant. Taking the turn first
+//! queues this session's writers behind the probe; a writer that met the lane
+//! held would give up its turn and lose its place in the queue.
 //!
 //! After 250 ms without a committed write, the thread makes a PASSIVE attempt
 //! without the writer lane, then takes that lane without waiting for one
@@ -227,7 +238,11 @@ impl Checkpointer {
     /// last close on the session's own connection. The
     /// remaining macOS window is in `docs/architecture/engine/store/sqlite.md`.
     /// Returns the initial read-back value.
-    pub(crate) fn start(path: &Path, synchronous: i64) -> Result<(Self, i64), BackendError> {
+    pub(crate) fn start(
+        path: &Path,
+        synchronous: i64,
+        admission: Arc<crate::backend::admission::Admission>,
+    ) -> Result<(Self, i64), BackendError> {
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -301,6 +316,24 @@ impl Checkpointer {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || -> Result<(), String> {
                             let _pass = held.lock().unwrap_or_else(|e| e.into_inner());
+                            // A held or awaited turn, or a held lane, means a
+                            // writer is in or entering its transaction; the
+                            // next commit supplies a new probe. The turn comes
+                            // first, so this Session's writers queue behind
+                            // the probe instead of losing the lane to it.
+                            let turn = match admission.try_enter() {
+                                Ok(Some(turn)) => turn,
+                                Ok(None) => return Ok(()),
+                                Err(error) => return Err(format!("probe turn: {error:?}")),
+                            };
+                            let lane = match injected!(
+                                Writer::try_acquire(&path),
+                                CheckpointProbeLaneError
+                            ) {
+                                Ok(Some(writer)) => writer,
+                                Ok(None) => return Ok(()),
+                                Err(error) => return Err(format!("probe writer lane: {error:?}")),
+                            };
                             // NOOP reports the frame counts without copying,
                             // waiting or syncing. WAL length includes frames
                             // already copied and is not the work remaining.
@@ -312,7 +345,10 @@ impl Checkpointer {
                                     vec![],
                                     &work,
                                 ),
-                            )?;
+                            );
+                            drop(lane);
+                            drop(turn);
+                            let probe = probe?;
                             let Some(uncopied) = probe
                                 .uncopied_bytes(page_size)
                                 .map_err(|error| format!("NOOP result: {error}"))?
