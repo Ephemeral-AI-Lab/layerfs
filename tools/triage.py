@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Label and comment on one LayerFS issue or pull request from its body and labels.
 
-The triage workflow (.github/workflows/triage.yml) runs it on every issue event
-and, every 15 minutes, on the open pull requests updated in the last hour
-(`--pulls-updated-within 60`): GitHub blocks `pull_request_target` on public
-repositories by default. A maintainer can run it by hand. It never builds or runs
+The triage workflow (.github/workflows/triage.yml) runs it on every issue event.
+A pull request is triaged after each run of the `pull request` workflow (opened,
+edited, reopened or pushed), found by that run's head commit (`--pull-head SHA`):
+GitHub restricts `pull_request_target` on public repositories, and a
+`pull_request` run gets no token that can label (#1224, #1261). Four times an
+hour it also takes the open pull requests updated in the last hour
+(`--pulls-updated-within 60`), for runs GitHub drops or holds for a first-time
+contributor's approval. A maintainer can run it by hand. It never builds or runs
 the contribution: it reads the body, labels, events and comments through the
 GitHub API and judges the body with the contribute-to-layerfs evidence check.
 
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --number 1234 [--dry-run]
+    python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --pull-head <sha> [--dry-run]
     python3 tools/triage.py --repo Ephemeral-AI-Lab/layerfs --pulls-updated-within 60 [--dry-run]
 
 What it does (docs/policy/code-review.md#issue-intake-and-planning):
@@ -204,6 +209,16 @@ def recent(pulls, minutes, now):
     ]
 
 
+def headed(pulls, sha):
+    """The numbers of the pull requests whose head commit is `sha`.
+
+    A `workflow_run` names the commit its `pull_request` run ran on, not the pull
+    request: a fork's run carries no pull request number. A head that has moved
+    on since was triaged by its own, later run.
+    """
+    return [pull["number"] for pull in pulls if (pull.get("head") or {}).get("sha") == sha]
+
+
 def triage(repo, number, owners, dry_run):
     """Triage one item; 0 when done, 2 when a call failed."""
     try:
@@ -230,6 +245,11 @@ def main(argv=None):
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--number", type=int, help="one issue or pull request")
     which.add_argument(
+        "--pull-head",
+        metavar="SHA",
+        help="the open pull requests whose head commit is SHA (after a pull request event)",
+    )
+    which.add_argument(
         "--pulls-updated-within",
         type=int,
         metavar="MINUTES",
@@ -245,8 +265,12 @@ def main(argv=None):
     except evidence.Refused as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    numbers = recent(pulls, args.pulls_updated_within, datetime.now(timezone.utc))
-    print(f"{len(numbers)} of {len(pulls)} open pull requests updated in the last {args.pulls_updated_within} min")
+    if args.pull_head is not None:
+        numbers = headed(pulls, args.pull_head)
+        print(f"{len(numbers)} of {len(pulls)} open pull requests at {args.pull_head}")
+    else:
+        numbers = recent(pulls, args.pulls_updated_within, datetime.now(timezone.utc))
+        print(f"{len(numbers)} of {len(pulls)} open pull requests updated in the last {args.pulls_updated_within} min")
     # every one is tried, so one failing call does not hold back the rest
     return max([triage(args.repo, number, owners, args.dry_run) for number in numbers], default=0)
 
