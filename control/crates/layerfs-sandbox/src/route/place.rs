@@ -3,7 +3,7 @@
 //! one mount request (no separate operation, no window between them). A
 //! Sandbox runs at most one daemon per Store (D9). What the recorded daemon
 //! of the call's Store (`host.store`) is comes from one look at its
-//! recorded endpoint (one-root §3.4a, `discovery::answer`):
+//! recorded endpoint (one-root §3.4a, `discovery::answer_kept`):
 //!
 //! - gone (a definitive answer: nothing listens there, or another daemon
 //!   answers; or no answer and its recorded process is proven gone): its

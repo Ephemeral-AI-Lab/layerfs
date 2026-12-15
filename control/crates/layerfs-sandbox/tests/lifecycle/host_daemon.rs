@@ -222,10 +222,55 @@ enum Says {
 /// One connection of the stand-in: Hello answered as `says`, anything
 /// else refused.
 fn serve(stream: TcpStream, says: &Says) {
-    serve_counted(stream, says, None);
+    serve_counted(stream, says, None, false);
 }
 
-fn serve_counted(stream: TcpStream, says: &Says, hellos: Option<&std::sync::atomic::AtomicUsize>) {
+fn status_reply(token: layerfs_protocol::daemon::WorkspaceToken) -> Reply {
+    use layerfs_content::ObjectId;
+    use layerfs_history::{
+        BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
+    };
+    use layerfs_protocol::daemon::{Activity, WorkspaceStatus};
+    let root = ObjectId::for_bytes(b"host daemon stand-in root");
+    Reply::Status(Box::new(WorkspaceStatus {
+        token,
+        binding: BranchSnapshot {
+            branch: BranchRecord {
+                forked_from: None,
+                id: BranchId::from_authority([1; 16]),
+                stack: LayerStackId::from_authority([2; 16]),
+                name: HistoryName::new("main").unwrap(),
+                base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
+                head_commit: Some(CommitId::from_bytes([0x12; 33]).unwrap()),
+            },
+            head_root: Some(root),
+            base_root: root,
+            effective_root: root,
+            scope: ObjectId::for_bytes(b"scope"),
+            profile: layerfs_content::filesystem::profile_id(),
+        },
+        activity: Activity::Idle,
+        epoch: 1,
+        epoch_saturated: false,
+        published: None,
+        local: None,
+        local_failure: Some(ControlRefusal {
+            code: ControlCode::Failed,
+            phase: "observe".into(),
+            moved: None,
+            published: None,
+            detail: "engine row".into(),
+        }),
+        kernel: None,
+    }))
+}
+
+fn serve_counted(
+    stream: TcpStream,
+    says: &Says,
+    hellos: Option<&std::sync::atomic::AtomicUsize>,
+    answer_status: bool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(mut channel) = duplex::accept(
         stream,
@@ -278,6 +323,8 @@ fn serve_counted(stream: TcpStream, says: &Says, hellos: Option<&std::sync::atom
                 published: None,
                 detail: "stale daemon incarnation".into(),
             }),
+            (Request::Status(token), _) if answer_status => status_reply(*token),
+            (Request::EndSession, _) if answer_status => Reply::SessionEnded,
             _ => break,
         };
         let answer = Answer { id: call.id, reply }.encode().unwrap();
@@ -460,11 +507,12 @@ fn a_used_daemon_takes_one_hello_on_the_placement() {
             let Ok(stream) = stream else { return };
             let says = says.clone();
             let counted = counted.clone();
-            std::thread::spawn(move || serve_counted(stream, &says, Some(&counted)));
+            std::thread::spawn(move || serve_counted(stream, &says, Some(&counted), true));
         }
     });
-    let _ = place(&fixture, false);
+    assert_eq!(place(&fixture, false), Ok(false));
     assert_eq!(hellos.load(Ordering::SeqCst), 1);
+    let _ = layerfs_sandbox::lifecycle::registry::forget(&fixture.folder);
 }
 
 #[test]
@@ -814,6 +862,97 @@ fn another_identity_on_the_endpoint_is_gone_and_replaced() {
     );
     let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
     assert!(matches!(heard, Some(Heard::Gone(_))), "{heard:?}");
+    let _ = alive.kill();
+    let _ = alive.wait();
+}
+
+#[test]
+fn a_daemon_that_exits_after_the_first_hello_is_gone_and_reclaimed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let fixture = fixture("exit-after-hello", Some(endpoint));
+    let build = build('c', Some(&fixture.daemon));
+    let hellos = Arc::new(AtomicUsize::new(0));
+    let counted = hellos.clone();
+    std::thread::spawn(move || {
+        let stream = listener.incoming().next().unwrap().unwrap();
+        let Ok(mut channel) = duplex::accept(
+            stream,
+            &DAEMON_PRIVATE,
+            duplex::public_key(&CLIENT_PRIVATE).unwrap(),
+        ) else {
+            return;
+        };
+        let Ok(bytes) = channel.receive.receive() else {
+            return;
+        };
+        let Ok(call) = Call::decode(bytes) else {
+            return;
+        };
+        assert!(matches!(call.request, Request::Hello(_)));
+        counted.fetch_add(1, Ordering::SeqCst);
+        let reply = Reply::Hello(DaemonStatus {
+            instance: DAEMON_INSTANCE,
+            phase: DaemonPhase::ControlReady,
+            overlay_sqlite: Some("3.51.0".into()),
+            store_sqlite: Some("3.51.0".into()),
+            store_session: StoreSession::Open,
+            build,
+        });
+        channel
+            .send
+            .send(&Answer { id: call.id, reply }.encode().unwrap())
+            .unwrap();
+        drop(channel);
+    });
+    let result = place(&fixture, false);
+    let left = left(&fixture.folder);
+    let daemon_left = discovery::daemon_record(&fixture.folder, "docs")
+        .unwrap()
+        .is_some();
+    println!(
+        "result={result:?} left={left:?} daemon_left={daemon_left} hellos={}",
+        hellos.load(Ordering::SeqCst)
+    );
+    let refusal = result.expect_err("this home has no Store to start a replacement from");
+    assert_eq!(
+        refusal.code, "NoSuchStore",
+        "a daemon gone after Hello must be reclaimed before replacement reaches the Store: {refusal:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "gone daemon's Workspace was retained: {left:?}"
+    );
+    assert!(!daemon_left, "gone daemon's record was retained");
+    assert_eq!(hellos.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_live_daemon_that_drops_status_after_hello_preserves_unknown_outcome() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let fixture = fixture("live-drop-status", Some(endpoint));
+    let says = Says::Build(build('c', Some(&fixture.daemon)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let says = says.clone();
+            std::thread::spawn(move || serve_counted(stream, &says, None, false));
+        }
+    });
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, endpoint);
+    let refusal = place(&fixture, false).unwrap_err();
+    assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+    assert_eq!(refusal.detail.get_text("outcome"), Some("unknown"));
+    assert!(refusal.detail.get_bool("attempted"));
+    assert_eq!(left(&fixture.folder), ["w"]);
+    assert!(discovery::daemon_record(&fixture.folder, "docs")
+        .unwrap()
+        .is_some());
     let _ = alive.kill();
     let _ = alive.wait();
 }
