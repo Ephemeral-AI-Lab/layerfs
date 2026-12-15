@@ -327,3 +327,44 @@ fn polling_reads_do_not_postpone_the_quiet_truncate() {
     }
     assert_eq!(size(&wal), 0, "polling reads kept the log");
 }
+
+/// Writers that keep this Session's queue occupied make every routine NOOP
+/// probe skip; the log's length then decides, so routine PASSIVE still copies
+/// the log while they write instead of leaving it to grow until they stop.
+/// `Busy` from a writer meeting that unlaned PASSIVE is the documented known
+/// limit and is not what this test checks.
+#[test]
+fn queued_writers_do_not_starve_routine_checkpoints() {
+    let temp = Temp::new("background-checkpoint-queued");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..5_000 {
+                    match handles.storage.reserve(Reserve {
+                        packs: 1,
+                        ordinals: 0,
+                    }) {
+                        Ok(_) | Err(layerfs_storage::port::PersistenceError::Busy) => {}
+                        Err(error) => panic!("reserve: {error:?}"),
+                    }
+                }
+            });
+        }
+    });
+    // Read at once, well inside the 250 ms quiet period, so only routine
+    // passes made while the writers queued can have copied these frames.
+    // What is left uncopied stays near the 4 MiB log length that triggers a
+    // pass when the probe is skipped; starved, it is the whole burst.
+    let (_, log, checkpointed) = checkpoint_counts(&path);
+    let page: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    assert!(
+        (log - checkpointed) * page <= 8 << 20,
+        "{checkpointed} of {log} log frames copied while writers queued"
+    );
+    assert!(handles.checkpoint_failure().is_none());
+}
