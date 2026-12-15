@@ -13,6 +13,7 @@
 // process/trim.rs (glibc's malloc_trim, layerfs-project#352)
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+pub mod macos_route;
 #[cfg(target_os = "macos")]
 pub(crate) mod mount_table;
 pub mod network;

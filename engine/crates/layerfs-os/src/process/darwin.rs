@@ -53,6 +53,27 @@ pub(super) fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(size.min(buffer.len()))
 }
 
+/// Cached `kern.osproductversion` string (for example `"27.2.1"`).
+pub(crate) fn product_version() -> io::Result<String> {
+    static VERSION: OnceLock<Result<String, String>> = OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let mut buf = [0u8; 64];
+            let n = sysctl("kern.osproductversion", &mut buf).map_err(|e| e.to_string())?;
+            let raw = buf[..n].split(|&b| b == 0).next().unwrap_or_default();
+            let version = std::str::from_utf8(raw)
+                .map_err(|_| "invalid UTF-8 in kern.osproductversion".to_owned())?
+                .trim()
+                .to_owned();
+            if version.is_empty() {
+                return Err("empty kern.osproductversion".to_owned());
+            }
+            Ok(version)
+        })
+        .clone()
+        .map_err(|e| io::Error::other(e.as_str()))
+}
+
 /// State, process group and start time of `pid` from the kernel
 /// (`proc_pidinfo`, `PROC_PIDTBSDINFO`); `NotFound` when no such process
 /// exists.

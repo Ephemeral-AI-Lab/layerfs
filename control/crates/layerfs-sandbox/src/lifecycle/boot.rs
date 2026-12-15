@@ -521,10 +521,29 @@ fn launch_options(
     _: &Host,
     mount_home: Option<PathBuf>,
 ) -> Result<ProviderLaunchOptions, SdkRefusal> {
+    #[cfg(target_os = "macos")]
+    {
+        layerfs_os::macos_route::macos_route_from_env().map_err(|err| {
+            let code = match err {
+                layerfs_os::macos_route::MacosRouteError::ApfsUnsupported { .. } => "Unsupported",
+                layerfs_os::macos_route::MacosRouteError::InvalidRoute { .. }
+                | layerfs_os::macos_route::MacosRouteError::Conflict => "InvalidInput",
+            };
+            refused(code, err.to_string())
+        })?;
+    }
     let mut environment = Vec::new();
-    if let Ok(route) = std::env::var("LAYERFS_MACOS_ROUTE") {
-        if !route.is_empty() && !route.contains('\0') {
-            environment.push(("LAYERFS_MACOS_ROUTE".to_owned(), route));
+    for key in [
+        layerfs_os::macos_route::MACOS_ROUTE_ENV,
+        layerfs_os::macos_route::NFS_MOUNT_ENV,
+        layerfs_os::macos_route::NFS_UNMOUNT_ENV,
+        layerfs_os::macos_route::NFS_FORCE_ENV,
+        layerfs_os::macos_route::NFS_FLUSH_ENV,
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() && !value.contains('\0') {
+                environment.push((key.to_owned(), value));
+            }
         }
     }
     Ok(ProviderLaunchOptions::Local {

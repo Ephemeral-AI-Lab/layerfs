@@ -197,6 +197,7 @@
    "machine.provider",
    "machine.daemon",
    "machine.allow_other",
+   "machine.macos_route",
    "machine.bundle",
    "machine.disk",
    "worker.answer",

@@ -403,7 +403,7 @@ impl Service {
         let port = server.local_addr().port();
         match serving.helpers.run(
             &config.mounter.mount,
-            !config.mounter.configured.mount,
+            config.nfs_direct && !config.mounter.configured.mount,
             port,
             &text,
         ) {
@@ -617,7 +617,7 @@ impl Service {
     ) -> (Option<Helper>, Ran) {
         let picked = self.export.as_ref().map(|s| {
             let (helper, in_process) = pick(&s.config.mounter);
-            (helper.clone(), in_process)
+            (helper.clone(), s.config.nfs_direct && in_process)
         });
         let port = match &exported.backend {
             ExportBackend::Nfs(server) => server.local_addr().port(),

@@ -33,6 +33,8 @@ mod trim;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
+pub(crate) use darwin::product_version;
+#[cfg(target_os = "macos")]
 pub use darwin::{
     clear_apfs_union_at, clonefile, enable_readahead, mount_apfs_volume, mount_entries,
     mount_with_data, open_dir_at, open_dir_fd, processes, readlink_at, sparse_data_extents, stat,

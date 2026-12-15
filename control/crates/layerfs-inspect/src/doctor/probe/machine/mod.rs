@@ -8,6 +8,9 @@
 //! - `machine.allow_other` on the host machine of WSL2 ([`share`]): a
 //!   notice that Windows programs cannot open its host mounts until
 //!   `/etc/fuse.conf` allows `--allow-other` (#1207);
+//! - `machine.macos_route` on the macOS host machine ([`macos_route`]):
+//!   whether APFSX is active (`ok`), NFSv3 is active (`notice`), or
+//!   route environment variables are invalid/conflicting/unsupported (`error`);
 //! - `machine.bundle` on a worker machine ([`install::bundle`]);
 //! - `machine.disk` on a running worker machine ([`disk`]): free space on
 //!   its data disk, from its provider or, when the provider does not say,
@@ -19,6 +22,7 @@
 pub mod disk;
 #[cfg(feature = "machine")]
 pub mod install;
+pub mod macos_route;
 #[cfg(feature = "machine")]
 pub mod provider;
 mod run;

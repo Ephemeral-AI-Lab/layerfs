@@ -1,7 +1,7 @@
 //! Runs the machine node's checks in probe order.
 use super::super::Probe;
 #[cfg(feature = "machine")]
-use super::{disk, install, provider, share};
+use super::{disk, install, macos_route, provider, share};
 use crate::doctor::verdict::Verdict;
 
 /// The data disk check.
@@ -26,7 +26,9 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
     };
     let later = if seen.in_process {
         match name == layerfs_home::names::HOST_MACHINE {
-            true => install::host_daemon(probe.options.build).or_else(share::check),
+            true => install::host_daemon(probe.options.build)
+                .or_else(share::check)
+                .or_else(macos_route::check),
             false => None,
         }
     } else {

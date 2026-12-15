@@ -26,10 +26,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const NEWFS_APFS: &str = "/sbin/newfs_apfs";
-const MOUNT_APFS: &str = "/sbin/mount_apfs";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
-const ROUTE_ENV: &str = "LAYERFS_MACOS_ROUTE";
 /// Sparse virtual capacity of 64 GiB APFSX images (~1-4 MiB physical when empty).
 const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
@@ -131,15 +128,11 @@ impl ApfsCache {
         self.primer.reap_retained();
     }
 
-    /// True when the macOS APFSX toolchain is present and not disabled via
-    /// `LAYERFS_MACOS_ROUTE=nfs`.
-    pub(crate) fn available() -> bool {
-        if std::env::var(ROUTE_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("nfs")) {
-            return false;
-        }
-        Path::new(NEWFS_APFS).is_file()
-            && Path::new(MOUNT_APFS).is_file()
-            && Path::new(HDIUTIL).is_file()
+    /// Resolves the macOS host mount route using the shared gate.
+    pub(crate) fn route(
+    ) -> Result<layerfs_os::macos_route::MacosRouteDecision, layerfs_os::macos_route::MacosRouteError>
+    {
+        layerfs_os::macos_route::macos_route_from_env()
     }
 
     /// A background priming image of `root_id` in this daemon's own work

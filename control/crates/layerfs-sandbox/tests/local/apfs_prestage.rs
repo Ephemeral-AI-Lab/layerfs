@@ -97,6 +97,17 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
     nfs_env.stop(1).unwrap();
     nfs_env.delete().unwrap();
 
+    let mut nfs_helper_env = provider
+        .launch(make_req(
+            "sb-nfs-helper",
+            vec![("LAYERFS_NFS_MOUNT".into(), "/sbin/mount_nfs".into())],
+        ))
+        .unwrap();
+    assert!(!tpl_16k.exists());
+    assert!(!run_dir.join("sb-nfs-helper/apfs-pre").exists());
+    nfs_helper_env.stop(1).unwrap();
+    nfs_helper_env.delete().unwrap();
+
     // 2. With the default APFS route and no `template-16k.raw`, `sandbox
     //    create` builds no template and pre-stages nothing.
     let mut first_env = SandboxCleanup {

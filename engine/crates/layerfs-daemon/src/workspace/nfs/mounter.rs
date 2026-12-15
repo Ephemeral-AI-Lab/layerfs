@@ -41,6 +41,9 @@ pub struct ExportServingConfig {
     /// Optional macOS APFSX ASIF CoW backend (`None` keeps loopback NFSv3).
     #[cfg(target_os = "macos")]
     pub(crate) apfs: Option<std::sync::Arc<super::super::apfs::ApfsCache>>,
+    /// Whether default macOS NFS mounts/unmounts use in-process `direct.rs`
+    /// (`false` runs `/sbin/mount_nfs` and `/sbin/umount` as helper subprocesses).
+    pub nfs_direct: bool,
 }
 impl ExportServingConfig {
     pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
@@ -57,6 +60,7 @@ impl ExportServingConfig {
             spill_root: mounts.join(".appledouble"),
             #[cfg(target_os = "macos")]
             apfs: None,
+            nfs_direct: true,
             mounts,
         }
     }

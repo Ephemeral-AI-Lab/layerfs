@@ -237,14 +237,17 @@ const APFS_VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[cfg(target_os = "macos")]
 fn prestage_apfs_devices(sandbox_dir: &Path, env_vars: &[(String, String)]) {
-    let route_is_nfs = env_vars
-        .iter()
-        .find(|(k, _)| k == "LAYERFS_MACOS_ROUTE")
-        .map(|(_, v)| v.eq_ignore_ascii_case("nfs"))
-        .unwrap_or_else(|| {
-            std::env::var("LAYERFS_MACOS_ROUTE").is_ok_and(|v| v.eq_ignore_ascii_case("nfs"))
-        });
-    if route_is_nfs {
+    let lookup = |name: &str| {
+        env_vars
+            .iter()
+            .rfind(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var(name).ok())
+    };
+    let Ok(decision) = layerfs_os::macos_route::macos_route_from_lookup(lookup) else {
+        return;
+    };
+    if !decision.is_apfs() {
         return;
     }
     let Some(run_dir) = sandbox_dir
