@@ -394,6 +394,42 @@ pub(crate) fn build_streaming_with_predecessor<R: Read>(
     if let Some(cursor) = predecessor.as_mut() {
         builder.set_page_hints(cursor.page_hints()?);
     }
+    #[cfg(target_os = "macos")]
+    if predecessor.is_none() {
+        const CHUNK_WAVE: usize = 64;
+        let mut pending: Vec<Vec<u8>> = Vec::with_capacity(CHUNK_WAVE);
+        let flush_wave = |pending: &mut Vec<Vec<u8>>,
+                          builder: &mut ExtentBuilder,
+                          consumer: &mut dyn FinalizedConsumer|
+         -> ContentResult<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let batch = std::mem::replace(pending, Vec::with_capacity(CHUNK_WAVE));
+            for (object, len) in finalize_chunks_parallel(batch)? {
+                let id = object.id();
+                consumer.accept(object)?;
+                builder.build.chunks = add(builder.build.chunks, 1)?;
+                builder.push_extent(ExtentSlice::new(id, 0, len)?, consumer)?;
+            }
+            Ok(())
+        };
+        let scanned = FastCdc::new().scan(source, |chunk| {
+            if builder.logical_len() == 0 && pending.is_empty() {
+                return builder.push_chunk(chunk, None, consumer).map(|_| ());
+            }
+            pending.push(chunk.to_vec());
+            if pending.len() >= CHUNK_WAVE {
+                flush_wave(&mut pending, &mut builder, consumer)?;
+            }
+            Ok(())
+        })?;
+        flush_wave(&mut pending, &mut builder, consumer)?;
+        if scanned.bytes_scanned != builder.logical_len() {
+            return Err(ContentError::InvalidRecord("chunk accounting"));
+        }
+        return builder.finish(consumer);
+    }
     let scanned = FastCdc::new().scan(source, |chunk| {
         let start = builder.logical_len();
         let hint = match predecessor.as_mut() {
@@ -406,6 +442,53 @@ pub(crate) fn build_streaming_with_predecessor<R: Read>(
         return Err(ContentError::InvalidRecord("chunk accounting"));
     }
     builder.finish(consumer)
+}
+
+#[cfg(target_os = "macos")]
+fn finalize_chunks_parallel(batch: Vec<Vec<u8>>) -> ContentResult<Vec<(FinalizedObject, u32)>> {
+    let finalize = |raw: &[u8]| -> ContentResult<(FinalizedObject, u32)> {
+        let len = u32::try_from(raw.len()).map_err(|_| ContentError::LengthOverflow)?;
+        Ok((
+            FinalizedObject::new(ObjectRole::Chunk, encode_chunk_object(raw)?)?,
+            len,
+        ))
+    };
+    if batch.len() < 8 {
+        return batch.iter().map(|c| finalize(c)).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 6)
+        .min(batch.len());
+    let stride = batch.len().div_ceil(workers);
+    let mut parts: Vec<&[Vec<u8>]> = batch.chunks(stride).collect();
+    let local = parts.pop().unwrap_or(&[]);
+    let (remote, local_res) = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .into_iter()
+            .map(|slice| {
+                s.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|c| finalize(c))
+                        .collect::<ContentResult<Vec<_>>>()
+                })
+            })
+            .collect();
+        let local_res: ContentResult<Vec<_>> = local.iter().map(|c| finalize(c)).collect();
+        let remote: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Err(ContentError::Io)))
+            .collect();
+        (remote, local_res)
+    });
+    let mut out = Vec::with_capacity(batch.len());
+    for part in remote {
+        out.extend(part?);
+    }
+    out.extend(local_res?);
+    Ok(out)
 }
 
 /// Emits the defined empty mapping page and returns its summary.

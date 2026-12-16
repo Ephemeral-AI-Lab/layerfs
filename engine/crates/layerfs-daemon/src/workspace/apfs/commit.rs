@@ -4,8 +4,11 @@
 //! and streaming large-file construction), with zero `overlay.sqlite` staging.
 use super::plan::{join_os_path, ChangePlan, InodeTask, SMALL_FILE_MAX};
 use crate::store::{CommitError, DirectConstruct};
+use blake3::hazmat::{
+    merge_subtrees_non_root, merge_subtrees_root, ChainingValue, HasherExt, Mode,
+};
 use layerfs_content::{
-    file::{construct_bytes_with_predecessor, construct_stream, PredecessorBase},
+    file::{construct_bytes_with_predecessor, construct_stream, ConstructedFile, PredecessorBase},
     filesystem::{
         construction::reference_count::FileBacking,
         name::symlink::emit_symlink,
@@ -25,14 +28,19 @@ use std::{
     collections::HashMap,
     fs::{self, File, Permissions},
     io::{self, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Mutex,
+    },
 };
 
 const WAVE_BATCH: usize = 512;
 const WAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const HASH_BUF_BYTES: usize = 1024 * 1024;
+const LARGE_HASH_BLOCK: usize = 2 * 1024 * 1024;
+const LARGE_HASH_WORKERS: usize = 6;
 static NEXT_ORD: AtomicU64 = AtomicU64::new(1);
 
 type SavedMeta = (u32, i64, u32);
@@ -464,19 +472,8 @@ fn construct_large_file(
 ) -> Result<ObjectId, CommitError> {
     with_readable_file(path, mode, |file| {
         layerfs_os::process::enable_readahead(file);
-        let (mut hasher, mut buf, mut actual_len) =
-            (blake3::Hasher::new(), vec![0u8; HASH_BUF_BYTES], 0u64);
-        loop {
-            let n = file
-                .read(&mut buf)
-                .map_err(|_| content_err(ContentError::Io))?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            actual_len += n as u64;
-        }
-        let digest = *hasher.finalize().as_bytes();
+        let (digest, actual_len) =
+            hash_file_pass1(file).map_err(|_| content_err(ContentError::Io))?;
         let existing = ctx
             .digests
             .file_roots(&[(digest, actual_len)])
@@ -486,9 +483,197 @@ fn construct_large_file(
         }
         file.seek(SeekFrom::Start(0))
             .map_err(|_| content_err(ContentError::Io))?;
-        let mut reader = HashingReader {
-            inner: BufReader::with_capacity(HASH_BUF_BYTES, file),
-            hasher: blake3::Hasher::new(),
+        let (built, digest2, read_len) = if actual_len >= LARGE_HASH_BLOCK as u64 {
+            construct_stream_overlapped(file, ctx, consumer)?
+        } else {
+            let mut reader = HashingReader {
+                inner: BufReader::with_capacity(HASH_BUF_BYTES, file),
+                hasher: blake3::Hasher::new(),
+                len: 0,
+            };
+            let built = Timing::disabled("apfs.commit.large", |scope| {
+                construct_stream(
+                    ctx.policy,
+                    ctx.capacities,
+                    &mut reader,
+                    consumer,
+                    scope.child("file"),
+                )
+            })
+            .0
+            .map_err(content_err)?;
+            (built, *reader.hasher.finalize().as_bytes(), reader.len)
+        };
+        if built.logical_len == read_len {
+            pending_digests.push(FileDigestRow {
+                root: built.root.to_bytes(),
+                length: built.logical_len,
+                digest: digest2,
+            });
+            if pending_digests.len() >= FILE_DIGEST_WINDOW {
+                flush_digests(ctx, pending_digests)?;
+            }
+        }
+        Ok(built.root)
+    })
+}
+
+fn hash_file_inline(file: &mut File) -> io::Result<([u8; 32], u64)> {
+    let (mut hasher, mut buf, mut len) = (blake3::Hasher::new(), vec![0u8; HASH_BUF_BYTES], 0u64);
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok((*hasher.finalize().as_bytes(), len));
+        }
+        hasher.update(&buf[..n]);
+        len += n as u64;
+    }
+}
+
+fn fold_blake3(cvs: &[ChainingValue], root: bool) -> (ChainingValue, [u8; 32]) {
+    if !root && cvs.len() == 1 {
+        return (cvs[0], [0; 32]);
+    }
+    let split = 1usize << (usize::BITS - 1 - (cvs.len() - 1).leading_zeros());
+    let left = fold_blake3(&cvs[..split], false).0;
+    let right = fold_blake3(&cvs[split..], false).0;
+    if root {
+        (
+            [0; 32],
+            *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes(),
+        )
+    } else {
+        (merge_subtrees_non_root(&left, &right, Mode::Hash), [0; 32])
+    }
+}
+
+fn read_at_full(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<usize> {
+    let mut total = 0;
+    while !buf.is_empty() {
+        match file.read_at(buf, offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset += n as u64;
+                buf = &mut buf[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn hash_file_pass1(file: &mut File) -> io::Result<([u8; 32], u64)> {
+    let actual_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if actual_len <= LARGE_HASH_BLOCK as u64 {
+        return hash_file_inline(file);
+    }
+    let num_blocks = actual_len.div_ceil(LARGE_HASH_BLOCK as u64) as usize;
+    let workers = num_blocks.min(LARGE_HASH_WORKERS);
+    let (next, abort) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let (slots, err) = (
+        Mutex::new(vec![None; num_blocks]),
+        Mutex::new(Option::<io::Error>::None),
+    );
+    let fref: &File = file;
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut buf = vec![0u8; LARGE_HASH_BLOCK];
+                while !abort.load(Ordering::Relaxed) {
+                    let blk = next.fetch_add(1, Ordering::Relaxed);
+                    if blk >= num_blocks {
+                        break;
+                    }
+                    let off = (blk as u64) * (LARGE_HASH_BLOCK as u64);
+                    let want = (actual_len - off).min(LARGE_HASH_BLOCK as u64) as usize;
+                    match read_at_full(fref, &mut buf[..want], off) {
+                        Ok(got) if got == want => {
+                            let mut h = blake3::Hasher::new();
+                            h.set_input_offset(off);
+                            h.update(&buf[..want]);
+                            if let Ok(mut g) = slots.lock() {
+                                g[blk] = Some(h.finalize_non_root());
+                            }
+                        }
+                        Ok(_) => abort.store(true, Ordering::Relaxed),
+                        Err(e) => {
+                            abort.store(true, Ordering::Relaxed);
+                            if let Ok(mut eg) = err.lock() {
+                                eg.get_or_insert(e);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = err.into_inner().unwrap_or(None) {
+        return Err(e);
+    }
+    let post_len = file.metadata().map(|m| m.len()).unwrap_or(actual_len);
+    if !abort.load(Ordering::Relaxed) && post_len == actual_len {
+        if let Some(cvs) = slots
+            .into_inner()
+            .ok()
+            .and_then(|v| v.into_iter().collect::<Option<Vec<_>>>())
+        {
+            return Ok((fold_blake3(&cvs, true).1, actual_len));
+        }
+    }
+    file.seek(SeekFrom::Start(0))?;
+    hash_file_inline(file)
+}
+
+fn fill_buf(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn construct_stream_overlapped(
+    file: &mut File,
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+) -> Result<(ConstructedFile, [u8; 32], u64), CommitError> {
+    let (data_tx, data_rx) = mpsc::sync_channel::<io::Result<(Vec<u8>, usize)>>(2);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(3);
+    for _ in 0..3 {
+        let _ = free_tx.send(vec![0u8; LARGE_HASH_BLOCK]);
+    }
+    std::thread::scope(|s| {
+        let io_handle = s.spawn(move || -> ([u8; 32], u64) {
+            let (mut hasher, mut hashed_len) = (blake3::Hasher::new(), 0u64);
+            while let Ok(mut buf) = free_rx.recv() {
+                match fill_buf(file, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        hashed_len += n as u64;
+                        if data_tx.send(Ok((buf, n))).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = data_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+            (*hasher.finalize().as_bytes(), hashed_len)
+        });
+        let mut reader = ChannelReader {
+            data_rx,
+            free_tx,
+            cur: None,
             len: 0,
         };
         let built = Timing::disabled("apfs.commit.large", |scope| {
@@ -501,19 +686,57 @@ fn construct_large_file(
             )
         })
         .0
-        .map_err(content_err)?;
-        if built.logical_len == reader.len {
-            pending_digests.push(FileDigestRow {
-                root: built.root.to_bytes(),
-                length: built.logical_len,
-                digest: *reader.hasher.finalize().as_bytes(),
-            });
-            if pending_digests.len() >= FILE_DIGEST_WINDOW {
-                flush_digests(ctx, pending_digests)?;
+        .map_err(content_err);
+        let read_len = reader.len;
+        drop(reader);
+        let (digest, hashed_len) = io_handle
+            .join()
+            .map_err(|_| content_err(ContentError::Io))?;
+        let verified = if read_len == hashed_len {
+            read_len
+        } else {
+            u64::MAX
+        };
+        built.map(|b| (b, digest, verified))
+    })
+}
+
+struct ChannelReader {
+    data_rx: mpsc::Receiver<io::Result<(Vec<u8>, usize)>>,
+    free_tx: mpsc::SyncSender<Vec<u8>>,
+    cur: Option<(Vec<u8>, usize, usize)>,
+    len: u64,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        if let Some((ref buf, ref mut pos, end)) = self.cur {
+            if *pos < end {
+                let take = (end - *pos).min(out.len());
+                out[..take].copy_from_slice(&buf[*pos..*pos + take]);
+                *pos += take;
+                self.len += take as u64;
+                return Ok(take);
             }
         }
-        Ok(built.root)
-    })
+        if let Some((old, _, _)) = self.cur.take() {
+            let _ = self.free_tx.send(old);
+        }
+        match self.data_rx.recv() {
+            Ok(Ok((buf, n))) => {
+                let take = n.min(out.len());
+                out[..take].copy_from_slice(&buf[..take]);
+                self.len += take as u64;
+                self.cur = Some((buf, take, n));
+                Ok(take)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(0),
+        }
+    }
 }
 
 struct HashingReader<R> {
