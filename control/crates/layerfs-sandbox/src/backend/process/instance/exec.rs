@@ -180,10 +180,9 @@ fn check(request: &ExecRequest) -> Result<(), RuntimeError> {
 }
 
 /// Parsed `store-dir` entry from an npm/pnpm ini rc file.
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum RcStoreDir {
     /// Kept as written (absolute or project-relative).
-    Literal(OsString),
+    Literal,
     /// A `~/...` path expanded against the caller's real `HOME`.
     Expanded(OsString),
 }
@@ -325,7 +324,7 @@ fn rewrite_rc_store_dir(
 ) -> String {
     let mut out = String::new();
     match parse_rc_store_dir(text, home) {
-        Some(RcStoreDir::Literal(_)) => {
+        Some(RcStoreDir::Literal) => {
             out.push_str(text);
             if !out.ends_with('\n') {
                 out.push('\n');
@@ -435,7 +434,7 @@ fn parse_rc_store_dir(text: &str, home: Option<&Path>) -> Option<RcStoreDir> {
         if !unquoted.is_empty() {
             found = Some(match (unquoted.strip_prefix("~/"), home) {
                 (Some(rest), Some(h)) => RcStoreDir::Expanded(h.join(rest).into_os_string()),
-                _ => RcStoreDir::Literal(OsString::from(unquoted)),
+                _ => RcStoreDir::Literal,
             });
         }
     }
@@ -461,125 +460,4 @@ fn npm_env(lower: &str, upper: &str) -> Option<OsString> {
 
 fn non_empty_env(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::CommandIdentity;
-    use std::sync::Mutex;
-
-    static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    fn dummy_request(dir: &Path, env: Vec<String>) -> ExecRequest {
-        ExecRequest {
-            identity: CommandIdentity { uid: 501, gid: 20 },
-            arguments: vec!["/bin/sh".into()],
-            environment: env,
-            directory: dir.display().to_string(),
-            stdin: None,
-        }
-    }
-
-    #[test]
-    fn rc_store_dir_distinguishes_literal_and_tilde_expanded_entries() {
-        let home = Path::new("/Users/tester");
-        assert_eq!(
-            parse_rc_store_dir("# comment\nstore-dir = ~/my-store\n", Some(home)),
-            Some(RcStoreDir::Expanded("/Users/tester/my-store".into()))
-        );
-        assert_eq!(
-            parse_rc_store_dir("store-dir=\"/abs/store\"\n", Some(home)),
-            Some(RcStoreDir::Literal("/abs/store".into()))
-        );
-        assert_eq!(
-            parse_rc_store_dir("store-dir=relative-store\n", Some(home)),
-            Some(RcStoreDir::Literal("relative-store".into()))
-        );
-        assert_eq!(
-            parse_rc_store_dir("; store-dir=/ignored\n", Some(home)),
-            None
-        );
-    }
-
-    #[test]
-    fn host_rc_and_store_env_precedence_rules() {
-        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved: Vec<(&str, Option<OsString>)> = [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "npm_config_userconfig",
-            "NPM_CONFIG_USERCONFIG",
-            "npm_config_store_dir",
-            "NPM_CONFIG_STORE_DIR",
-        ]
-        .into_iter()
-        .map(|k| (k, std::env::var_os(k)))
-        .collect();
-        for (k, _) in &saved {
-            std::env::remove_var(k);
-        }
-
-        let base = std::env::temp_dir().join(format!("layerfs-exec-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let home = base.join("home");
-        let xdg = base.join("xdg");
-        let proj = base.join("proj");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(xdg.join("pnpm")).unwrap();
-        fs::create_dir_all(&proj).unwrap();
-        std::env::set_var("HOME", &home);
-
-        // Without XDG_CONFIG_HOME, macOS selects Library/Preferences/pnpm/rc; with it, XDG wins.
-        #[cfg(target_os = "macos")]
-        assert_eq!(
-            host_pnpm_rc_path(Some(&home)),
-            Some(home.join("Library/Preferences/pnpm/rc"))
-        );
-        std::env::set_var("XDG_CONFIG_HOME", &xdg);
-        assert_eq!(host_pnpm_rc_path(Some(&home)), Some(xdg.join("pnpm/rc")));
-        fs::write(xdg.join("pnpm/rc"), "store-dir=/xdg/store\n").unwrap();
-        assert_eq!(
-            sandbox_pnpm_rc_content(Some(&home)),
-            Some("store-dir=/xdg/store\n".into())
-        );
-
-        // Global XDG rc does not emit npm_config_store_dir env var; project .npmrc stays intact.
-        let vars = user_environment(&dummy_request(&proj, Vec::new()));
-        assert!(
-            !vars.iter().any(|(k, _)| *k == "npm_config_store_dir"),
-            "unexpected env store_dir override: {vars:?}"
-        );
-
-        // User .npmrc with ~/... sets npm_config_store_dir only when project has no .npmrc.
-        fs::write(home.join(".npmrc"), "store-dir=~/tilde-store\n").unwrap();
-        let vars = user_environment(&dummy_request(&proj, Vec::new()));
-        assert!(vars.iter().any(|(k, v)| {
-            *k == "npm_config_store_dir" && v == &home.join("tilde-store").into_os_string()
-        }));
-
-        fs::write(proj.join(".npmrc"), "store-dir=/proj/store\n").unwrap();
-        let vars = user_environment(&dummy_request(&proj, Vec::new()));
-        assert!(!vars.iter().any(|(k, _)| *k == "npm_config_store_dir"));
-
-        // Explicit host env var overrides project .npmrc; request env suppresses injection.
-        std::env::set_var("NPM_CONFIG_STORE_DIR", "/host/env/store");
-        let vars = user_environment(&dummy_request(&proj, Vec::new()));
-        assert!(vars
-            .iter()
-            .any(|(k, v)| *k == "npm_config_store_dir" && v == "/host/env/store"));
-        let vars = user_environment(&dummy_request(
-            &proj,
-            vec!["Npm_Config_Store_Dir=/req/store".into()],
-        ));
-        assert!(!vars.iter().any(|(k, _)| *k == "npm_config_store_dir"));
-
-        let _ = fs::remove_dir_all(&base);
-        for (k, v) in saved {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
-    }
 }

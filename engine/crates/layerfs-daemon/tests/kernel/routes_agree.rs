@@ -114,6 +114,7 @@ fn a_file_shows_the_same_index_stat_data_through_both_routes() {
             uid: 501,
             gid: 20,
             fsid: 436_207_690,
+            fileid_offset: 0,
         };
         for value in [
             stat(root, InodeKind::Directory, 0o755),

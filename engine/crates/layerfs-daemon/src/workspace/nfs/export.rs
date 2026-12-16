@@ -103,7 +103,7 @@ impl ExportServing {
     /// mounts and folders a daemon that ended left are cleared by its
     /// launcher, which recorded them.
     pub fn reclaim(&self) -> Vec<String> {
-        let mut out = match std::fs::remove_dir_all(self.spill_root()) {
+        let out = match std::fs::remove_dir_all(self.spill_root()) {
             Ok(()) => vec![format!(
                 "removed leftovers under {}",
                 self.spill_root().display()
@@ -112,7 +112,9 @@ impl ExportServing {
         };
         #[cfg(target_os = "macos")]
         if let Some(apfs) = self.config.apfs.as_ref() {
+            let mut out = out;
             out.extend(apfs.reclaim_work());
+            return out;
         }
         out
     }
@@ -498,14 +500,12 @@ impl Service {
                 _ => return Ok(()),
             }
         };
-        #[cfg(target_os = "macos")]
-        if let ExportBackend::Apfs(_) = backend {
-            let _ = workspace;
-            return Ok(());
-        }
         let _ = workspace;
-        let ExportBackend::Nfs(server) = backend else {
-            unreachable!()
+        #[allow(clippy::infallible_destructuring_match)]
+        let server = match backend {
+            ExportBackend::Nfs(server) => server,
+            #[cfg(target_os = "macos")]
+            ExportBackend::Apfs(_) => return Ok(()),
         };
         let Some(serving) = self.export.as_ref() else {
             return Ok(());
@@ -564,16 +564,17 @@ impl Service {
                 _ => return Ok(false),
             }
         };
-        #[cfg(target_os = "macos")]
-        if let ExportBackend::Apfs(apfs) = backend {
-            apfs.apply_installed(workspace, shown, installed)
-                .map_err(|detail| {
-                    kernel_failure(ControlCode::Failed, "commit:invalidate", detail)
-                })?;
-            return Ok(true);
-        }
-        let ExportBackend::Nfs(server) = backend else {
-            unreachable!()
+        #[allow(clippy::infallible_destructuring_match)]
+        let server = match backend {
+            ExportBackend::Nfs(server) => server,
+            #[cfg(target_os = "macos")]
+            ExportBackend::Apfs(apfs) => {
+                apfs.apply_installed(workspace, shown, installed)
+                    .map_err(|detail| {
+                        kernel_failure(ControlCode::Failed, "commit:invalidate", detail)
+                    })?;
+                return Ok(true);
+            }
         };
         server.installed().map_err(|failure| {
             kernel_failure(
@@ -720,8 +721,11 @@ impl Service {
             tracked,
             adopted,
         } = exported;
-        let ExportBackend::Nfs(server) = backend else {
-            unreachable!("teardown_export called on non-nfs backend");
+        #[allow(clippy::infallible_destructuring_match)]
+        let server = match backend {
+            ExportBackend::Nfs(server) => server,
+            #[cfg(target_os = "macos")]
+            ExportBackend::Apfs(_) => unreachable!("teardown_export called on non-nfs backend"),
         };
         let (released, stopped) = match Arc::try_unwrap(server) {
             Ok(mut server) => {

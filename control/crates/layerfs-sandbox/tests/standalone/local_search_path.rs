@@ -806,3 +806,111 @@ fn a_native_command_respects_pnpm_store_dir_precedence() {
     sandbox.delete().unwrap();
     let _ = fs::remove_dir_all(base);
 }
+
+#[test]
+fn a_native_command_parses_rc_store_dir_and_respects_project_npmrc_without_pnpm() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env_names = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "npm_config_store_dir",
+        "NPM_CONFIG_STORE_DIR",
+    ];
+    let _saved = SavedEnv::capture(&env_names);
+    for name in &env_names[1..] {
+        std::env::remove_var(name);
+    }
+
+    let (root, daemon) = fixture();
+    let base = root.parent().unwrap().to_owned();
+    let user_home = base.join("home");
+    let xdg = base.join("xdg");
+    let proj = base.join("proj");
+    fs::create_dir_all(&user_home).unwrap();
+    fs::create_dir_all(xdg.join("pnpm")).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    std::env::set_var("HOME", &user_home);
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+
+    let mut sandbox = started(&root, &daemon, "layerfs-rc-parse-1");
+    let scratch_home = format!("HOME={}", sandbox.tmp().display());
+    let sandbox_pnpm_rc = sandbox.tmp().join("Library/Preferences/pnpm/rc");
+    let default_store = user_home.join("Library/pnpm/store");
+    let probe =
+        "printf '%s|%s' \"${npm_config_store_dir:-unset}\" \"${NPM_CONFIG_STORE_DIR:-unset}\"";
+
+    // `;` comment is ignored -> fallback store-dir appended to sandbox pnpm/rc
+    fs::write(xdg.join("pnpm/rc"), "; store-dir=/ignored\n").unwrap();
+    assert_eq!(
+        command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+        "unset|unset"
+    );
+    assert_eq!(
+        fs::read_to_string(&sandbox_pnpm_rc).unwrap(),
+        format!(
+            "; store-dir=/ignored\nstore-dir={}\n",
+            default_store.display()
+        )
+    );
+
+    // Quoted absolute and unquoted relative store-dir are kept literal (no fallback appended, no env var)
+    for rc_text in ["store-dir=\"/abs/store\"\n", "store-dir=relative-store\n"] {
+        fs::write(xdg.join("pnpm/rc"), rc_text).unwrap();
+        assert_eq!(
+            command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+            "unset|unset"
+        );
+        assert_eq!(fs::read_to_string(&sandbox_pnpm_rc).unwrap(), rc_text);
+    }
+
+    // `# comment` + `~/...` in pnpm/rc expands against HOME without setting npm_config_store_dir env
+    fs::write(xdg.join("pnpm/rc"), "# comment\nstore-dir = ~/my-store\n").unwrap();
+    assert_eq!(
+        command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+        "unset|unset"
+    );
+    assert_eq!(
+        fs::read_to_string(&sandbox_pnpm_rc).unwrap(),
+        format!(
+            "# comment\nstore-dir={}\n",
+            user_home.join("my-store").display()
+        )
+    );
+
+    // User .npmrc with ~/... injects npm_config_store_dir only when project has no .npmrc
+    fs::write(user_home.join(".npmrc"), "store-dir=~/tilde-store\n").unwrap();
+    assert_eq!(
+        command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+        format!("{}|unset", user_home.join("tilde-store").display())
+    );
+
+    fs::write(proj.join(".npmrc"), "store-dir=/proj/store\n").unwrap();
+    assert_eq!(
+        command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+        "unset|unset"
+    );
+
+    // Explicit host env var overrides project .npmrc; request env suppresses injection
+    std::env::set_var("NPM_CONFIG_STORE_DIR", "/host/env/store");
+    assert_eq!(
+        command_script_in(&sandbox, &proj, probe, &[&scratch_home]),
+        "/host/env/store|unset"
+    );
+    let upper_probe =
+        "printf '%s|%s' \"${Npm_Config_Store_Dir:-unset}\" \"${npm_config_store_dir:-unset}\"";
+    assert_eq!(
+        command_script_in(
+            &sandbox,
+            &proj,
+            upper_probe,
+            &[&scratch_home, "Npm_Config_Store_Dir=/req/store"]
+        ),
+        "/req/store|unset"
+    );
+
+    sandbox.stop(1).unwrap();
+    sandbox.delete().unwrap();
+    let _ = fs::remove_dir_all(base);
+}

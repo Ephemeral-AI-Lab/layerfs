@@ -1,7 +1,9 @@
 use layerfs_os::macos_route::{
     resolve_macos_route_with, MacosRoute, MacosRouteError, MacosRouteInput, MacosRouteMode,
-    MacosRouteReason, MacosVersion, MACOS_ROUTE_ENV, NFS_HELPER_ENVS,
+    MacosRouteReason, MacosVersion,
 };
+#[cfg(target_os = "macos")]
+use layerfs_os::macos_route::{MACOS_ROUTE_ENV, NFS_HELPER_ENVS};
 use std::io;
 
 #[test]
