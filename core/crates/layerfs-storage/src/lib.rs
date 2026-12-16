@@ -20,8 +20,6 @@ pub mod policy;
 pub mod port;
 pub mod read;
 pub mod save;
-#[cfg(target_os = "macos")]
-pub(crate) mod work_pool;
 pub(crate) use handle as storage;
 
 pub use error::{StorageError, StorageResult};

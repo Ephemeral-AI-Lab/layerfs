@@ -54,7 +54,6 @@ impl State<'_> {
                 break;
             }
         }
-        self.packer.seal_ready_parallel()?;
         let members: Members = self
             .packer
             .ready
@@ -147,11 +146,11 @@ impl State<'_> {
                 .packer
                 .ready
                 .iter()
-                .find(|p| p.pack_id() == location.pack_id)
+                .find(|p| p.pack.info().pack_id == location.pack_id)
                 .ok_or(StorageError::Integrity("registered pack missing"))?;
             let added_pack = !packs.contains(&location.pack_id);
             let (added_rows, body_bytes) = if added_pack {
-                self.pack_cost(sealed.published())?
+                self.pack_cost(&sealed.pack)?
             } else {
                 (0, 0)
             };
@@ -178,9 +177,9 @@ impl State<'_> {
                     .packer
                     .ready
                     .iter()
-                    .find(|p| p.pack_id() == location.pack_id)
+                    .find(|p| p.pack.info().pack_id == location.pack_id)
                     .ok_or(StorageError::Integrity("registered pack missing"))?;
-                batch.packs.push(sealed.published().clone());
+                batch.packs.push(sealed.pack.clone());
                 packs.insert(location.pack_id);
                 pack_rows += added_rows;
             }
@@ -254,10 +253,7 @@ impl State<'_> {
                     .packer
                     .ready
                     .iter()
-                    .map(|ready| {
-                        let info = ready.published().info();
-                        (info.pack_id, info)
-                    })
+                    .map(|ready| (ready.pack.info().pack_id, ready.pack.info()))
                     .collect();
                 self.storage.source.hold(&batch, &sealed)?;
                 held = Some(Held { batch, members });

@@ -26,7 +26,6 @@ struct Ahead {
     from: u64,
     next: u64,
     until: u64,
-    failed: bool,
 }
 
 /// A directory or inode serial in a particular immutable filesystem view.
@@ -92,15 +91,15 @@ pub(crate) struct Streams {
     sibling_epoch: u64,
 }
 impl Streams {
-    /// Records a read of `start..end` of `root` and returns `(until, failed)`
-    /// when it continues an existing stream.
+    /// Records a read of `start..end` of `root` and returns how far its
+    /// stream had fetched when it continues one.
     pub(crate) fn follow(
         &mut self,
         root: ObjectId,
         start: u64,
         end: u64,
         most: usize,
-    ) -> Option<(u64, bool)> {
+    ) -> Option<u64> {
         let found = self
             .ahead
             .iter()
@@ -116,60 +115,30 @@ impl Streams {
                     .position(|last| last.root == root && start == last.next)
             });
         let prior = found.map(|index| self.ahead.remove(index));
-        let (from, next, until, failed) = match prior {
-            Some(prev) => (
-                prev.from,
-                prev.next.max(end),
-                prev.until.max(end),
-                prev.failed && end <= prev.until,
-            ),
-            None => (end, end, end, false),
+        let (from, next, until) = match prior {
+            Some(prev) => (prev.from, prev.next.max(end), prev.until.max(end)),
+            None => (end, end, end),
         };
         self.ahead.push(Ahead {
             root,
             from,
             next,
             until,
-            failed,
         });
         let excess = self.ahead.len().saturating_sub(most.max(1));
         self.ahead.drain(..excess);
-        prior.map(|prev| (prev.until, prev.failed))
+        prior.map(|prev| prev.until)
     }
     /// The latest read's stream has fetched (or planned) `from..until`.
     pub(crate) fn fetched(&mut self, from: u64, until: u64) {
         if let Some(last) = self.ahead.last_mut() {
-            if last.from == last.until {
-                last.from = from;
+            last.from = if last.from == last.until {
+                from
             } else {
-                last.from = last.from.max(from);
-            }
+                last.from.max(from)
+            };
             last.until = last.until.max(until);
             last.from = last.from.min(last.until);
-        }
-    }
-    /// Marks the latest read's stream as having failed its read-ahead so no
-    /// background lookahead retries it before `until`.
-    pub(crate) fn mark_failed(&mut self, root: ObjectId, planned: u64) {
-        if let Some(ahead) = self
-            .ahead
-            .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned)
-        {
-            ahead.failed = true;
-        }
-    }
-    /// Rolls back a failed background read-ahead so the foreground read demands
-    /// the range synchronously and surfaces the exact error.
-    pub(crate) fn failed(&mut self, root: ObjectId, planned: u64, rollback: u64) {
-        if let Some(ahead) = self
-            .ahead
-            .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned)
-        {
-            ahead.until = ahead.until.min(rollback);
-            ahead.from = ahead.from.min(ahead.until);
-            ahead.failed = true;
         }
     }
     /// The stream that a read of `root` ending at `read` continued, with a

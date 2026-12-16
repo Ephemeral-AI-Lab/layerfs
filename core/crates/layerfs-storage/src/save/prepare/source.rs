@@ -35,9 +35,9 @@ impl Source for WaveSource<'_> {
             .packer
             .ready
             .iter()
-            .find(|sealed| sealed.pack_id() == id)
+            .find(|sealed| sealed.pack.info().pack_id == id)
         {
-            Some(sealed) => Ok(sealed.body().as_ref().clone()),
+            Some(sealed) => Ok(sealed.pack.body().as_ref().clone()),
             None => self.fetch.pack_bytes(id),
         }
     }
@@ -46,9 +46,9 @@ impl Source for WaveSource<'_> {
             .packer
             .ready
             .iter()
-            .find(|sealed| sealed.pack_id() == info.pack_id)
+            .find(|sealed| sealed.pack.info().pack_id == info.pack_id)
         {
-            if sealed.published().info() != info {
+            if sealed.pack.info() != info {
                 return Err(crate::StorageError::Integrity(
                     "private sealed descriptor changed",
                 ));
@@ -68,11 +68,11 @@ impl Source for WaveSource<'_> {
             .packer
             .ready
             .iter()
-            .find(|sealed| sealed.pack_id() == id)
+            .find(|sealed| sealed.pack.info().pack_id == id)
         {
             return Ok(crate::encoding::PackAcquisition::Whole {
-                info: Some(sealed.published().info()),
-                body: sealed.body().as_ref().clone(),
+                info: Some(sealed.pack.info()),
+                body: sealed.pack.body().as_ref().clone(),
             });
         }
         self.fetch.acquire_groups(id, groups, whole_for_reuse)

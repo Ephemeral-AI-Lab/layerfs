@@ -726,7 +726,6 @@ impl Service {
         let (released, stopped) = match Arc::try_unwrap(server) {
             Ok(mut server) => {
                 let released = server.shutdown();
-                super::profile::report(&self.owner, &self.store, &server, &released);
                 (released, work(&server))
             }
             Err(server) => {

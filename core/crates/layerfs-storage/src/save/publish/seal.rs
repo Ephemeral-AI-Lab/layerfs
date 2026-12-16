@@ -11,7 +11,6 @@ use crate::{
     port::PublishedPack,
 };
 use layerfs_content::{ObjectId, ObjectRole};
-use std::sync::{Arc, OnceLock};
 
 pub(crate) struct Member {
     pub(crate) id: ObjectId,
@@ -40,27 +39,8 @@ struct Queue {
     rows: usize,
 }
 pub(crate) struct Sealed {
-    pack_id: i64,
-    domain: PackDomain,
-    body: Arc<Vec<u8>>,
-    published: OnceLock<PublishedPack>,
+    pub(crate) pack: PublishedPack,
     pub(super) members: Vec<(ObjectLocation, Member)>,
-}
-
-impl Sealed {
-    pub(crate) const fn pack_id(&self) -> i64 {
-        self.pack_id
-    }
-
-    pub(crate) fn body(&self) -> &Arc<Vec<u8>> {
-        &self.body
-    }
-
-    /// Returns the SHA-256-sealed pack, sealing on demand if not yet sealed in batch.
-    pub(crate) fn published(&self) -> &PublishedPack {
-        self.published
-            .get_or_init(|| PublishedPack::seal(self.pack_id, self.domain, Arc::clone(&self.body)))
-    }
 }
 pub(crate) struct Packer {
     pub(crate) groups: [Group; 4],
@@ -277,13 +257,13 @@ impl Packer {
         *next = next
             .checked_add(1)
             .ok_or(StorageError::Integrity("pack id overflow"))?;
-        let body = Arc::new(assemble_consuming(lane, groups)?);
-        let domain = PackDomain::for_lane(lane);
-        let published = OnceLock::new();
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = published.set(PublishedPack::seal(pack_id, domain, Arc::clone(&body)));
-        }
+        let body = assemble_consuming(lane, groups)?;
+        // The one SHA-256 of these bytes; Persistence trusts it.
+        let pack = PublishedPack::seal(
+            pack_id,
+            PackDomain::for_lane(lane),
+            std::sync::Arc::new(body),
+        );
         let mut members = Vec::new();
         for (group_number, group) in member_groups.into_iter().enumerate() {
             for (record_number, member) in group.into_iter().enumerate() {
@@ -301,39 +281,7 @@ impl Packer {
                 ));
             }
         }
-        self.ready.push(Sealed {
-            pack_id,
-            domain,
-            body,
-            published,
-            members,
-        });
-        Ok(())
-    }
-
-    /// Seals all unhashed ready packs before publication. On macOS, seals batches
-    /// of >=2 packs in parallel on the reusable worker pool.
-    pub(crate) fn seal_ready_parallel(&self) -> StorageResult<()> {
-        #[cfg(target_os = "macos")]
-        {
-            let mut indices = Vec::new();
-            let mut inputs = Vec::new();
-            for (idx, sealed) in self.ready.iter().enumerate() {
-                if sealed.published.get().is_none() {
-                    indices.push(idx);
-                    inputs.push((sealed.pack_id, sealed.domain, Arc::clone(&sealed.body)));
-                }
-            }
-            if inputs.len() >= 2 {
-                let packs = crate::work_pool::seal_packs(inputs)?;
-                for (idx, pack) in indices.into_iter().zip(packs) {
-                    let _ = self.ready[idx].published.set(pack);
-                }
-            }
-        }
-        for sealed in &self.ready {
-            let _ = sealed.published();
-        }
+        self.ready.push(Sealed { pack, members });
         Ok(())
     }
 }

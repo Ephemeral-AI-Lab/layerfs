@@ -4,13 +4,11 @@ use crate::{
     encoding::{
         delta::read::{BodyCaches, ChainCounters, Resolver},
         pool::{program_page::is_program_role, read::PooledCaches, PoolReader},
-        EncodedRecord,
     },
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
     policy::READ_OBJECT_LIMIT,
     read::hint_failure,
-    save::SaveProfile,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,7 +94,7 @@ impl State<'_> {
             self.storage.source.locate(slice)?;
         }
         for (object, base) in &held {
-            self.place(object, Some(*base), None)?;
+            self.place(object, Some(*base))?;
         }
         Ok(())
     }
@@ -109,44 +107,19 @@ impl State<'_> {
         }
         self.storage.source.begin_demand(false);
         let mut prepared = BTreeMap::<ObjectId, usize>::new();
-        #[cfg(target_os = "macos")]
-        let mut slots: Vec<Option<FinalizedObject>> = objects.into_iter().map(Some).collect();
-        #[cfg(not(target_os = "macos"))]
-        let objects = objects;
-        let len = {
-            #[cfg(target_os = "macos")]
-            {
-                slots.len()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                objects.len()
-            }
-        };
         let mut start = 0;
-        while start < len {
+        while start < objects.len() {
+            // Membership is located a slice at a time, each slice's ids within
+            // the locator cache, so admission still finds every reference
+            // located: a wave of mapping pages can name far more payloads than
+            // the cache holds, and one demand for all of them would evict most
+            // before their pages are admitted, each then located alone.
             let membership = self.storage.work.span(super::super::Stage::Membership);
-            #[cfg(target_os = "macos")]
-            let (end, ids) = demand_slots(&slots, start);
-            #[cfg(not(target_os = "macos"))]
             let (end, ids) = demand(&objects, start);
             self.storage.source.locate(&ids)?;
+            // The stored bases, none of them private to the Save, of each
+            // object that is not stored itself (an exact reuse reads none).
             let fetch = &self.storage.source;
-            #[cfg(target_os = "macos")]
-            let bases: Vec<Vec<ObjectLocation>> = slots[start..end]
-                .iter()
-                .map(|slot| {
-                    let object = slot.as_ref().expect("slot present");
-                    match fetch.located(std::iter::once(object.id())).is_empty() {
-                        true => {
-                            let ids = object.predecessors().ids();
-                            fetch.located(ids.filter(|id| self.packer.location(*id).is_none()))
-                        }
-                        false => Vec::new(),
-                    }
-                })
-                .collect();
-            #[cfg(not(target_os = "macos"))]
             let bases: Vec<Vec<ObjectLocation>> = objects[start..end]
                 .iter()
                 .map(
@@ -160,6 +133,13 @@ impl State<'_> {
                 )
                 .collect();
             drop(membership);
+            // Exact reuse and representation selection walk and authenticate
+            // their own required chains. Consume those inputs with the object
+            // demand: a wave-wide physical prewalk can exceed retention and
+            // evict them before admission, or acquire candidates selection
+            // never needs. When the provider batches chains (#758), the
+            // objects are admitted a page at a time: one group read holds
+            // their bases' chains, consumed before the next.
             let mut index = start;
             while index < end {
                 let admission = self.storage.work.span(super::super::Stage::Admission);
@@ -169,24 +149,10 @@ impl State<'_> {
                     covered => index + covered,
                 };
                 let page = &bases[index - start..next - start];
-                #[cfg(target_os = "macos")]
-                {
-                    self.verify_bases_slots(&slots[index..next], page)?;
-                    let mut precomputed =
-                        self.precompute_full_slots(&mut slots, index, next, &prepared)?;
-                    for at in index..next {
-                        self.prepare_bases_slots(&slots[at..next], &page[at - index..])?;
-                        let pre = precomputed.get_mut(at - index).and_then(Option::take);
-                        self.admit_slot(&slots, at, &mut prepared, pre)?;
-                    }
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.verify_bases(&objects[index..next], page)?;
-                    for at in index..next {
-                        self.prepare_bases(&objects[at..next], &page[at - index..])?;
-                        self.admit(&objects, at, &mut prepared)?;
-                    }
+                self.verify_bases(&objects[index..next], page)?;
+                for at in index..next {
+                    self.prepare_bases(&objects[at..next], &page[at - index..])?;
+                    self.admit(&objects, at, &mut prepared)?;
                 }
                 drop(admission);
                 index = next;
@@ -195,84 +161,8 @@ impl State<'_> {
         }
         Ok(())
     }
-    #[cfg(target_os = "macos")]
-    fn precompute_full_slots(
-        &self,
-        slots: &mut [Option<FinalizedObject>],
-        index: usize,
-        next: usize,
-        prepared: &BTreeMap<ObjectId, usize>,
-    ) -> StorageResult<Vec<Option<crate::work_pool::PrecomputedFull>>> {
-        let mut results: Vec<Option<crate::work_pool::PrecomputedFull>> =
-            (0..next - index).map(|_| None).collect();
-        if next - index < 8 {
-            return Ok(results);
-        }
-        let mut seen = BTreeSet::new();
-        let mut batch_indices = Vec::new();
-        let mut bytes = 0usize;
-        for (at, slot) in slots.iter().enumerate().take(next).skip(index) {
-            let object = slot.as_ref().expect("slot present");
-            if !matches!(object.role(), ObjectRole::Chunk | ObjectRole::WholeFile) {
-                continue;
-            }
-            let id = object.id();
-            if prepared.contains_key(&id)
-                || !seen.insert(id)
-                || self.deferred.canonical(id).is_some()
-                || self.packer.pending(id)
-                || self.packer.location(id).is_some()
-                || !self.storage.source.located(std::iter::once(id)).is_empty()
-            {
-                continue;
-            }
-            bytes = bytes.saturating_add(object.canonical_len());
-            batch_indices.push(at);
-        }
-        if batch_indices.len() < 8 || bytes < 128 * 1024 {
-            return Ok(results);
-        }
-        let mut work = Vec::with_capacity(batch_indices.len());
-        for at in batch_indices {
-            work.push((at, slots[at].take().expect("slot present")));
-        }
-        let done = crate::work_pool::prepare_full_batch(work, self.storage.capacities())?;
-        for (at, object, res, profile) in done {
-            slots[at] = Some(object);
-            results[at - index] = Some((res, profile));
-        }
-        Ok(results)
-    }
-    #[cfg(target_os = "macos")]
-    fn admit_slot(
-        &mut self,
-        slots: &[Option<FinalizedObject>],
-        index: usize,
-        prepared: &mut BTreeMap<ObjectId, usize>,
-        precomputed: Option<(StorageResult<EncodedRecord>, SaveProfile)>,
-    ) -> StorageResult<()> {
-        let object = slots[index].as_ref().expect("slot present");
-        if let Some(prior) = prepared.get(&object.id()).copied() {
-            let prev = slots[prior].as_ref().expect("slot present");
-            if prev.canonical() != object.canonical() || prev.role() != object.role() {
-                return Err(StorageError::Collision(object.id()));
-            }
-            self.outcome.reused += 1;
-            return Ok(());
-        }
-        prepared.insert(object.id(), index);
-        if let Some(held) = self.deferred.canonical(object.id()) {
-            if held != object.canonical() {
-                return Err(StorageError::Collision(object.id()));
-            }
-            self.outcome.reused += 1;
-            return Ok(());
-        }
-        self.place(object, None, precomputed)
-    }
     /// Admits `objects[index]`: a duplicate in the wave, an exact reuse or a
     /// new object offered for selection.
-    #[cfg(not(target_os = "macos"))]
     fn admit(
         &mut self,
         objects: &[FinalizedObject],
@@ -300,16 +190,11 @@ impl State<'_> {
         }
         // Keep the allocation block, but check the operation that can consume
         // IDs rather than replacing a tail for an entire hypothetical wave.
-        self.place(object, None, None)
+        self.place(object, None)
     }
     /// Places `object`, not seen before in its wave: an exact reuse, or a new
     /// object offered for selection (with `base`, a held one: `offer`).
-    fn place(
-        &mut self,
-        object: &FinalizedObject,
-        base: Option<ObjectId>,
-        precomputed: Option<(StorageResult<EncodedRecord>, SaveProfile)>,
-    ) -> StorageResult<()> {
+    fn place(&mut self, object: &FinalizedObject, base: Option<ObjectId>) -> StorageResult<()> {
         if self.packer.pending(object.id()) {
             let required = self.packer.finish_pack_bound();
             self.reserve_packs(required)?;
@@ -327,12 +212,20 @@ impl State<'_> {
             values: &self.values,
         };
         if let Some(location) = view.location(object.id(), i64::MAX)? {
+            // Exact reuse trusts the content address (owner, 2026-10-19;
+            // #352 record 034 A-1): the id is the hash of the canonical
+            // bytes, so a stored object with this id, role and length is
+            // not read back. A role or length mismatch is still refused
+            // here. A corrupt stored copy fails later, at its first read,
+            // where every read authenticates bytes against the id.
             if location.role != object.role() || location.canonical_length != object.canonical_len()
             {
                 return Err(StorageError::Collision(object.id()));
             }
             self.outcome.reused += 1;
         } else {
+            // A held root has no pack yet. Place it before admitting a
+            // dependent or selecting against it as a declared predecessor.
             if !self.deferred.is_empty()
                 && object
                     .references()
@@ -343,9 +236,10 @@ impl State<'_> {
             {
                 self.publish_wave()?;
             }
+            // One new object group plus every currently unfinished group/queue.
             let required = self.packer.finish_pack_bound() + 1;
             self.reserve_packs(required)?;
-            self.offer(object, base, precomputed)?;
+            self.offer(object, base)?;
         }
         Ok(())
     }
@@ -361,7 +255,6 @@ impl State<'_> {
     /// rebuild, so a failure at an element a hint located drops every hint
     /// (counted) and selection walks that chain from authoritative locates,
     /// as it did before; any other failure is the Save's.
-    #[cfg(not(target_os = "macos"))]
     fn verify_bases(
         &mut self,
         objects: &[FinalizedObject],
@@ -376,27 +269,6 @@ impl State<'_> {
             .filter(|base| fetch.has_hint(base.object_id))
             .filter(|base| seen.insert(base.object_id))
             .collect();
-        self.verify_chained_bases(chained)
-    }
-    #[cfg(target_os = "macos")]
-    fn verify_bases_slots(
-        &mut self,
-        slots: &[Option<FinalizedObject>],
-        bases: &[Vec<ObjectLocation>],
-    ) -> StorageResult<()> {
-        let fetch = &self.storage.source;
-        let mut seen = BTreeSet::new();
-        let chained: Vec<ObjectLocation> = slots
-            .iter()
-            .zip(bases)
-            .filter_map(|(slot, stored)| self.walked_base(slot.as_ref().expect("slot"), stored))
-            .filter(|base| fetch.has_hint(base.object_id))
-            .filter(|base| seen.insert(base.object_id))
-            .collect();
-        self.verify_chained_bases(chained)
-    }
-    fn verify_chained_bases(&mut self, chained: Vec<ObjectLocation>) -> StorageResult<()> {
-        let fetch = &self.storage.source;
         if chained.is_empty() {
             return Ok(());
         }
@@ -501,7 +373,6 @@ impl State<'_> {
     /// ([`Self::prepare_leaves`]): selection (`pooled_bases`) then reads each
     /// base without a lookup of its own (#810 F4). Reads only; selection reads
     /// and checks the same bytes either way.
-    #[cfg(not(target_os = "macos"))]
     fn prepare_bases(
         &mut self,
         objects: &[FinalizedObject],
@@ -519,28 +390,6 @@ impl State<'_> {
                     .iter()
                     .zip(bases)
                     .filter(|(object, _)| leaf(object))
-                    .flat_map(|(_, bases)| bases.iter().map(|base| base.object_id))
-                    .collect();
-                self.prepare_leaves(&ahead, false)
-            }
-            _ => Ok(()),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    fn prepare_bases_slots(
-        &mut self,
-        slots: &[Option<FinalizedObject>],
-        bases: &[Vec<ObjectLocation>],
-    ) -> StorageResult<()> {
-        let leaf = |slot: &Option<FinalizedObject>| {
-            slot.as_ref().expect("slot").role() == ObjectRole::InodeLeaf
-        };
-        match (slots.first(), bases.first().and_then(|bases| bases.first())) {
-            (Some(slot), Some(base)) if leaf(slot) && !self.pool.is_prepared(&base.object_id) => {
-                let ahead: Vec<ObjectId> = slots
-                    .iter()
-                    .zip(bases)
-                    .filter(|(slot, _)| leaf(slot))
                     .flat_map(|(_, bases)| bases.iter().map(|base| base.object_id))
                     .collect();
                 self.prepare_leaves(&ahead, false)
@@ -671,32 +520,10 @@ impl State<'_> {
 /// The end of the slice of `objects` from `start` whose ids, direct
 /// references and predecessors fit the locator cache together, and those ids
 /// sorted. A slice holds at least one object, however many ids it names.
-#[cfg(not(target_os = "macos"))]
 fn demand(objects: &[FinalizedObject], start: usize) -> (usize, Vec<ObjectId>) {
     let mut ids = BTreeSet::new();
     let mut end = start;
     for object in &objects[start..] {
-        let named = || {
-            std::iter::once(object.id())
-                .chain(object.references().iter().copied())
-                .chain(object.predecessors().ids())
-        };
-        let added = named().filter(|id| !ids.contains(id)).count();
-        if end > start && ids.len() + added > READ_OBJECT_LIMIT {
-            break;
-        }
-        ids.extend(named());
-        end += 1;
-    }
-    (end, ids.into_iter().collect())
-}
-
-#[cfg(target_os = "macos")]
-fn demand_slots(slots: &[Option<FinalizedObject>], start: usize) -> (usize, Vec<ObjectId>) {
-    let mut ids = BTreeSet::new();
-    let mut end = start;
-    for slot in &slots[start..] {
-        let object = slot.as_ref().expect("slot");
         let named = || {
             std::iter::once(object.id())
                 .chain(object.references().iter().copied())

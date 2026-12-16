@@ -119,23 +119,16 @@ pub(crate) fn strict(
         input.read_at(tx, offset, bytes)
     })
 }
-pub(crate) fn whole_bytes(
+pub(crate) fn whole(
     tx: &Transaction<'_>,
     info: PackInfo,
-) -> Result<Vec<u8>, PersistenceError> {
+) -> Result<PersistedPack, PersistenceError> {
     let input = Input::load(tx, info.pack_id)?;
     if input.info != info {
         return Err(PersistenceError::Malformed);
     }
     let mut body = vec![0; info.length];
     input.read_at(tx, 0, &mut body)?;
-    Ok(body)
-}
-pub(crate) fn whole(
-    tx: &Transaction<'_>,
-    info: PackInfo,
-) -> Result<PersistedPack, PersistenceError> {
-    let body = whole_bytes(tx, info)?;
     PersistedPack::authenticate(info, body)
 }
 

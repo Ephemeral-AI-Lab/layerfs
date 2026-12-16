@@ -136,12 +136,6 @@ impl AuthenticatedObjects for NoUpstream {
 const NOT_RESIDENT: ContentError = ContentError::ProviderFailure {
     what: "base object not resident",
 };
-/// Next sequential read-ahead step: synchronous before reading, or background.
-pub(crate) enum ReadAheadPlan {
-    Sync(Range<u64>, crate::base::cache::SyncGuard),
-    Async(Range<u64>),
-}
-
 impl CanonicalClient {
     /// A client over objects already in `cache`, with no provider and no
     /// length provider: it answers a file length only when the cache
@@ -373,7 +367,7 @@ impl CanonicalClient {
         start: u64,
         end: u64,
         length: u64,
-    ) -> Option<ReadAheadPlan> {
+    ) -> Option<Range<u64>> {
         if self.resident {
             return None;
         }
@@ -382,65 +376,18 @@ impl CanonicalClient {
         if capacity < READ_AHEAD_CACHE {
             return None;
         }
-        let (until, failed) =
-            state
-                .streams
-                .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
-        if end > until {
-            let through = end.saturating_add(READ_AHEAD).min(length).max(end);
-            // At most one window of the read itself: a larger read fetches the
-            // rest of its own range on demand.
-            let range = until.max(start).max(end.saturating_sub(READ_AHEAD))..through;
-            state.streams.fetched(range.start, through);
-            let guard = self.cache.prefetcher.register_sync(root, range.clone());
-            return Some(ReadAheadPlan::Sync(range, guard));
+        let until = state
+            .streams
+            .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
+        if end <= until {
+            return None;
         }
-        // Double-buffer the next window once foreground enters the second half.
-        if !failed
-            && capacity >= 3 * READ_AHEAD as usize
-            && start >= READ_AHEAD
-            && until < length
-            && end.saturating_add(READ_AHEAD / 2) >= until
-        {
-            let through = until.saturating_add(READ_AHEAD).min(length);
-            if through > until {
-                return Some(ReadAheadPlan::Async(until..through));
-            }
-        }
-        None
-    }
-    pub(crate) fn read_ahead_failed(&self, root: ObjectId, planned: u64) {
-        if let Ok(mut state) = self.state() {
-            state.streams.mark_failed(root, planned);
-        }
-    }
-    pub(crate) fn schedule_read_ahead(
-        &self,
-        root: ObjectId,
-        file_state: FileState,
-        range: Range<u64>,
-    ) {
-        let Ok(mut state) = self.state() else { return };
-        let from = range.start.saturating_sub(READ_AHEAD);
-        let through = range.end;
-        if self
-            .cache
-            .prefetcher
-            .try_schedule(crate::base::cache::PrefetchJob {
-                source: self.source.clone(),
-                cache: Arc::downgrade(&self.cache),
-                root,
-                state: file_state,
-                range,
-            })
-        {
-            state.streams.fetched(from, through);
-        }
-    }
-    pub(crate) fn wait_read_ahead(&self, root: ObjectId, start: u64, end: u64) {
-        if !self.resident {
-            self.cache.prefetcher.wait_if_covering(root, start, end);
-        }
+        let through = end.saturating_add(READ_AHEAD).min(length).max(end);
+        // At most one window of the read itself: a larger read fetches the
+        // rest of its own range on demand.
+        let range = until.max(start).max(end.saturating_sub(READ_AHEAD))..through;
+        state.streams.fetched(range.start, through);
+        Some(range)
     }
     /// Places the chunks of `range` of chunked content `state` that the
     /// cache lacks in the cache, demanded in one upstream batch, and returns
@@ -590,16 +537,7 @@ impl CanonicalClient {
         let trusted = self.source.authenticates_upstream();
         let mut bytes = 0_usize;
         for (id, value) in wanted.iter().zip(&fetched) {
-            if trusted {
-                if value.len() > CANONICAL_BYTES {
-                    return Err(ContentError::ObjectLimitExceeded {
-                        limit: CANONICAL_BYTES,
-                        actual: value.len(),
-                    });
-                }
-            } else {
-                authenticate(*id, value)?;
-            }
+            authenticate_maybe(*id, value, trusted)?;
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
@@ -854,16 +792,7 @@ impl CanonicalClient {
             }
             let trusted = self.source.authenticates_upstream();
             for ((index, id), value) in misses.iter().zip(fetched) {
-                if trusted {
-                    if value.len() > CANONICAL_BYTES {
-                        return Err(ContentError::ObjectLimitExceeded {
-                            limit: CANONICAL_BYTES,
-                            actual: value.len(),
-                        });
-                    }
-                } else {
-                    authenticate(*id, &value)?;
-                }
+                authenticate_maybe(*id, &value, trusted)?;
                 values[*index] = Some(value);
             }
         }
@@ -904,17 +833,21 @@ impl CanonicalClient {
     }
 }
 
-fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
+fn authenticate_maybe(id: ObjectId, bytes: &[u8], trusted: bool) -> ContentResult<()> {
     if bytes.len() > CANONICAL_BYTES {
         return Err(ContentError::ObjectLimitExceeded {
             limit: CANONICAL_BYTES,
             actual: bytes.len(),
         });
     }
-    if ObjectId::for_bytes(bytes) != id {
+    if !trusted && ObjectId::for_bytes(bytes) != id {
         return Err(ContentError::IdentityMismatch);
     }
     Ok(())
+}
+
+fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
+    authenticate_maybe(id, bytes, false)
 }
 
 fn retain_probation(state: &mut crate::cache::State, id: ObjectId, value: &[u8], used: bool) {
