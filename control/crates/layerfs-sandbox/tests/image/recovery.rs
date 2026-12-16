@@ -426,7 +426,13 @@ fn real_docker_tag_move_leaves_enumerable_part_and_clears_stale_ref_on_publish()
     assert_eq!(v2_part.get_text("reason"), Some("partial"));
     assert_eq!(
         v2_part.get_text("fix"),
-        Some(format!("layerfs machine load-image native {v2_id}").as_str())
+        Some(
+            format!(
+                "layerfs machine load-image {} {v2_id}",
+                layerfs_home::names::HOST_MACHINE
+            )
+            .as_str()
+        )
     );
     for gone in ["staged", "stranded", "resumable", "age"] {
         assert_eq!(v2_part.get(gone), None, "{gone} stays out of the item");

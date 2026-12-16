@@ -9219,11 +9219,14 @@
        "file",
        "size"
       ],
-      "sometimes": []
+      "sometimes": [
+       "unchanged"
+      ]
      },
      "long": [
       "file",
       "size",
+      "unchanged",
       "outcome",
       "store",
       "bucket",

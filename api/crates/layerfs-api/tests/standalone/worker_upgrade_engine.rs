@@ -448,8 +448,17 @@ fn needs_w1_a_schema_2_backup_restores_through_the_chain() {
     std::fs::create_dir_all(&restored).unwrap();
     std::fs::set_permissions(&restored, std::fs::Permissions::from_mode(0o700)).unwrap();
     let destination = restored.join("store.sqlite");
-    let loaded = layerfs_store::backup::copy::load(&driver, "fx", &destination, [5; 32])
-        .unwrap_or_else(|failure| panic!("{failure}"));
+    let loaded = match layerfs_store::backup::copy::load(&driver, "fx", &destination, [5; 32]) {
+        Ok(loaded) => loaded,
+        // A load installs as the daemons' user (uid 0 on Linux) and checks that
+        // before it runs the restore chain: under another user it never reaches it.
+        Err(failure) if failure.cause.contains("must run as user") => {
+            eprintln!("NOT_RUN: {}", failure.cause);
+            assert!(!destination.exists());
+            return;
+        }
+        Err(failure) => panic!("{failure}"),
+    };
     assert_eq!(loaded.upgrade.outcome.word(), "upgraded");
     assert_eq!(loaded.upgrade.steps, ["2->3", "3->4", "4->5"]);
     assert!(loaded.heads.is_some());

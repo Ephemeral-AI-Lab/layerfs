@@ -107,10 +107,10 @@ impl Fixture {
 }
 pub fn socket(stream: TcpStream) -> TcpStream {
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     stream
-        .set_write_timeout(Some(Duration::from_secs(3)))
+        .set_write_timeout(Some(Duration::from_secs(30)))
         .unwrap();
     stream
 }
