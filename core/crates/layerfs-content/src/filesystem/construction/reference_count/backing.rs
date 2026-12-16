@@ -396,6 +396,8 @@ pub struct LazyFileBacking {
     capacity: u64,
     inner: Option<FileBacking>,
     created_dir: bool,
+    release_attempted: bool,
+    cleanup_failed: bool,
 }
 
 impl LazyFileBacking {
@@ -411,6 +413,8 @@ impl LazyFileBacking {
             capacity: capacity_bytes,
             inner: None,
             created_dir: false,
+            release_attempted: false,
+            cleanup_failed: false,
         }
     }
 }
@@ -444,32 +448,43 @@ impl OrderingBacking for LazyFileBacking {
     }
 
     fn cleanup_failed(&self) -> bool {
-        self.inner
-            .as_ref()
-            .is_some_and(OrderingBacking::cleanup_failed)
+        self.cleanup_failed
+            || self
+                .inner
+                .as_ref()
+                .is_some_and(OrderingBacking::cleanup_failed)
     }
 
     fn release(&mut self) -> ContentResult<()> {
-        let outcome = match self.inner.as_mut() {
-            Some(inner) => inner.release(),
-            None => Ok(()),
-        };
-        if outcome.is_ok() && self.created_dir {
-            let _ = std::fs::remove_dir_all(&self.directory);
-            self.created_dir = false;
+        self.release_attempted = true;
+        if let Some(inner) = self.inner.as_mut() {
+            if let Err(error) = inner.release() {
+                self.cleanup_failed = true;
+                return Err(error);
+            }
         }
-        outcome
+        if self.created_dir {
+            match std::fs::remove_dir_all(&self.directory) {
+                Ok(()) => self.created_dir = false,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.created_dir = false;
+                }
+                Err(_) => {
+                    self.cleanup_failed = true;
+                    return Err(ContentError::ResourceUnavailable {
+                        what: "ordering run cleanup",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for LazyFileBacking {
     fn drop(&mut self) {
-        let keep_dir = self
-            .inner
-            .as_ref()
-            .is_some_and(OrderingBacking::cleanup_failed);
         self.inner.take();
-        if self.created_dir && !keep_dir {
+        if !self.release_attempted && self.created_dir {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
