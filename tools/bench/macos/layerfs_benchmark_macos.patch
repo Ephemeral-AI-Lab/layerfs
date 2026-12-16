@@ -1,0 +1,2220 @@
+diff --git a/fs-basic/fio/src/cases.py b/fs-basic/fio/src/cases.py
+index 6fe1d4d..c9e3deb 100644
+--- a/fs-basic/fio/src/cases.py
++++ b/fs-basic/fio/src/cases.py
+@@ -4,6 +4,9 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ import json
++import shlex
++
++DEFAULT_FIO_BIN = "/opt/layerfs-bench/bin/fio"
+ 
+ COMMON_FLAGS = (
+     "--name=bench --output-format=json --eta=never --filename=fio.data "
+@@ -24,16 +27,17 @@ class FioCase:
+     budget_s: float = 15.0
+ 
+ 
+-def build_cases() -> list[FioCase]:
++def build_cases(fio_bin: str = DEFAULT_FIO_BIN) -> list[FioCase]:
+     specs = (
+         ("F01", "1M write 64M", "write", "1M", "64M", 0),
+         ("F02", "1M read 64M", "read", "1M", "64M", 64 * 1024 * 1024),
+         ("F03", "4k randwrite 8M", "randwrite", "4k", "8M", 0),
+         ("F04", "4k randread 8M", "randread", "4k", "8M", 8 * 1024 * 1024),
+     )
++    quoted_bin = shlex.quote(fio_bin)
+     rows: list[FioCase] = []
+     for cid, label, rw, bs, sz, seed_b in specs:
+-        cmd = f"/opt/layerfs-bench/bin/fio {COMMON_FLAGS} --rw={rw} --bs={bs} --size={sz} --io_size={sz}"
++        cmd = f"{quoted_bin} {COMMON_FLAGS} --rw={rw} --bs={bs} --size={sz} --io_size={sz}"
+         rows.append(FioCase(cid, label, rw, bs, sz, seed_b, cmd, budget_s=15.0))
+     return rows
+ 
+diff --git a/fs-basic/fio/src/run.py b/fs-basic/fio/src/run.py
+index ff50c3f..4c69171 100755
+--- a/fs-basic/fio/src/run.py
++++ b/fs-basic/fio/src/run.py
+@@ -6,14 +6,15 @@ from __future__ import annotations
+ import argparse
+ from datetime import date
+ from pathlib import Path
++import shutil
+ import sys
+ 
+ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from cases import build_cases, parse_fio_figures
+-from shared.src.cli import capture_host_metrics
++from cases import DEFAULT_FIO_BIN, build_cases, parse_fio_figures
++from shared.src.cli import RunIdentity, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     BIG_IV_HEX,
+@@ -21,7 +22,13 @@ from shared.src.generators import (
+     generate_openssl_random_file,
+     prepare_store_on_host,
+ )
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import (
++    fmt_ms,
++    format_machine_limitation,
++    render_workspace_speed_report,
++    save_local_evidence,
++    write_report,
++)
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import WorkspaceRowResult, run_workspace_one_shot
+ 
+@@ -39,23 +46,40 @@ def _ensure_fio_input(cache_root: Path, seed_bytes: int) -> Path:
+     return dest
+ 
+ 
++def _resolve_fio_bin(identity: RunIdentity, cli_override: str | None) -> str:
++    if cli_override:
++        return cli_override
++    if identity.fio_path:
++        return identity.fio_path
++    if identity.is_host_machine:
++        found = shutil.which("fio")
++        if found:
++            return found
++        raise FileNotFoundError("fio binary not found on PATH; pass --fio-bin or set fio_path in env.json")
++    return DEFAULT_FIO_BIN
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-basic/fio")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
++    parser.add_argument("--fio-bin", default=None, help="Override path to `fio` binary")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    fio_bin = _resolve_fio_bin(identity, args.fio_bin)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[WorkspaceRowResult] = []
+ 
+-    for c in build_cases():
++    for c in build_cases(fio_bin):
+         src_dir = _ensure_fio_input(cache_root, c.seed_bytes)
+         print(f"[fio] running {c.case} ({c.size_label})...", flush=True)
+         row = run_workspace_one_shot(
+@@ -82,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs = [
+         f"{r.case} ({r.size}): Exec {fmt_ms(r.exec_ms)} ms, Commit {fmt_ms(r.commit_ms)} ms"
+         + ("; " + ", ".join(f"{k}: {v}" for k, v in r.tool_figures) + "." if r.tool_figures else ".")
+@@ -90,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
+         if r.ok
+     ] or ["No rows succeeded; see Failed and unrun rows."]
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "F02 and F04 start from committed 64 MiB / 8 MiB `fio.data` files imported into each row's own fresh Store.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-basic/mdtest/src/cases.py b/fs-basic/mdtest/src/cases.py
+index 198c81a..2da8ec7 100644
+--- a/fs-basic/mdtest/src/cases.py
++++ b/fs-basic/mdtest/src/cases.py
+@@ -4,6 +4,9 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ import re
++import shlex
++
++DEFAULT_MDTEST_BIN = "/opt/layerfs-bench/bin/mdtest"
+ 
+ 
+ @dataclass(frozen=True)
+@@ -14,11 +17,16 @@ class MdtestCase:
+     budget_s: float = 15.0
+ 
+ 
+-def build_cases() -> list[MdtestCase]:
++def build_cases(
++    mdtest_bin: str = DEFAULT_MDTEST_BIN,
++    *,
++    mpirun_bin: str = "mpirun",
++    allow_run_as_root: bool = True,
++) -> list[MdtestCase]:
++    prefix = "OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 " if allow_run_as_root else ""
+     base = (
+-        "OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 "
+-        "mpirun --host localhost:1 --map-by slot --bind-to none -np 1 "
+-        "/opt/layerfs-bench/bin/mdtest -a POSIX {flag} -n 512 -i 1 -C -T -r -w 0 -e 0 -z 0 -b 1 -d mdtest-data"
++        f"{prefix}{shlex.quote(mpirun_bin)} --host localhost:1 --map-by slot --bind-to none -np 1 "
++        f"{shlex.quote(mdtest_bin)} -a POSIX {{flag}} -n 512 -i 1 -C -T -r -w 0 -e 0 -z 0 -b 1 -d mdtest-data"
+     )
+     return [
+         MdtestCase("M01", "512 files", base.format(flag="-F"), budget_s=15.0),
+diff --git a/fs-basic/mdtest/src/run.py b/fs-basic/mdtest/src/run.py
+index 9a338d6..3d35645 100755
+--- a/fs-basic/mdtest/src/run.py
++++ b/fs-basic/mdtest/src/run.py
+@@ -6,38 +6,76 @@ from __future__ import annotations
+ import argparse
+ from datetime import date
+ from pathlib import Path
++import shutil
+ import sys
+ 
+ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from cases import build_cases, parse_mdtest_figures
+-from shared.src.cli import capture_host_metrics
++from cases import DEFAULT_MDTEST_BIN, build_cases, parse_mdtest_figures
++from shared.src.cli import RunIdentity, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import prepare_store_on_host
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import (
++    fmt_ms,
++    format_machine_limitation,
++    render_workspace_speed_report,
++    save_local_evidence,
++    write_report,
++)
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import WorkspaceRowResult, run_workspace_one_shot
+ 
+ 
++def _resolve_mdtest_bins(
++    identity: RunIdentity,
++    mdtest_override: str | None,
++    mpirun_override: str | None,
++) -> tuple[str, str]:
++    mdtest_bin = mdtest_override or identity.mdtest_path
++    if not mdtest_bin:
++        if identity.is_host_machine:
++            found = shutil.which("mdtest")
++            if not found:
++                raise FileNotFoundError("mdtest binary not found; pass --mdtest-bin or set mdtest_path in env.json")
++            mdtest_bin = found
++        else:
++            mdtest_bin = DEFAULT_MDTEST_BIN
++
++    mpirun_bin = mpirun_override or identity.mpirun_path
++    if not mpirun_bin:
++        mpirun_bin = (shutil.which("mpirun") or "mpirun") if identity.is_host_machine else "mpirun"
++    return mdtest_bin, mpirun_bin
++
++
+ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-basic/mdtest")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
++    parser.add_argument("--mdtest-bin", default=None, help="Override path to `mdtest` binary")
++    parser.add_argument("--mpirun-bin", default=None, help="Override path to `mpirun` binary")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    empty_dir = Path(args.input_cache) / "empty-dir"
++    ensure_home_initialized(cli)
++    mdtest_bin, mpirun_bin = _resolve_mdtest_bins(identity, args.mdtest_bin, args.mpirun_bin)
++    empty_dir = resolve_input_cache(args.input_cache, identity) / "empty-dir"
+     empty_dir.mkdir(parents=True, exist_ok=True)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[WorkspaceRowResult] = []
+ 
+-    for c in build_cases():
++    cases = build_cases(
++        mdtest_bin,
++        mpirun_bin=mpirun_bin,
++        allow_run_as_root=not identity.is_host_machine,
++    )
++    for c in cases:
+         print(f"[mdtest] running {c.case} ({c.size_label})...", flush=True)
+         row = run_workspace_one_shot(
+             cli,
+@@ -63,16 +101,21 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs = [
+         f"{r.case} ({r.size}): Exec {fmt_ms(r.exec_ms)} ms, Commit {fmt_ms(r.commit_ms)} ms"
+         + ("; " + ", ".join(f"{k}: {v}" for k, v in r.tool_figures) + "." if r.tool_figures else ".")
+         for r in rows
+         if r.ok
+     ] or ["No rows succeeded; see Failed and unrun rows."]
++    mpi_note = (
++        "OpenMPI single-rank (`-np 1`) execution on native host."
++        if identity.is_host_machine
++        else "`OMPI_ALLOW_RUN_AS_ROOT=1` set for OpenMPI single-rank execution inside the Sandbox container."
++    )
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
+-        "`OMPI_ALLOW_RUN_AS_ROOT=1` set for OpenMPI single-rank execution inside the Sandbox container.",
++        format_machine_limitation(identity),
++        mpi_note,
+     ]
+     md = render_workspace_speed_report(
+         batch="fs-basic",
+diff --git a/fs-basic/smallfile/src/cases.py b/fs-basic/smallfile/src/cases.py
+index b0782ba..80c76bd 100644
+--- a/fs-basic/smallfile/src/cases.py
++++ b/fs-basic/smallfile/src/cases.py
+@@ -4,6 +4,9 @@ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+ import re
++import shlex
++
++DEFAULT_SMALLFILE_CLI = "/opt/layerfs-bench/smallfile/smallfile_cli.py"
+ 
+ COMMON_FLAGS = (
+     "--threads 2 --files 256 --file-size 4 --record-size 4 "
+@@ -23,8 +26,16 @@ class SmallfileCase:
+     budget_s: float = 15.0
+ 
+ 
+-def build_cases() -> list[SmallfileCase]:
++def build_cases(
++    smallfile_cli: str = DEFAULT_SMALLFILE_CLI,
++    *,
++    python_bin: str = "python3",
++    pythonpath: str | None = None,
++) -> list[SmallfileCase]:
+     rows: list[SmallfileCase] = []
++    env_prefix = f"PYTHONPATH={shlex.quote(pythonpath)}${{PYTHONPATH:+:$PYTHONPATH}} " if pythonpath else ""
++    py_quoted = shlex.quote(python_bin)
++    cli_quoted = shlex.quote(smallfile_cli)
+     for cid, op, empty in (
+         ("L01", "create", True),
+         ("L02", "read", False),
+@@ -32,9 +43,9 @@ def build_cases() -> list[SmallfileCase]:
+         ("L04", "rename", False),
+         ("L05", "delete", False),
+     ):
+-        prefix = "mkdir -p \"$PWD/smallfile-data\" && " if empty else ""
++        prefix = 'mkdir -p "$PWD/smallfile-data" && ' if empty else ""
+         cmd = (
+-            f"{prefix}python3 /opt/layerfs-bench/smallfile/smallfile_cli.py "
++            f"{prefix}{env_prefix}{py_quoted} {cli_quoted} "
+             f"--operation {op} {COMMON_FLAGS} --top \"$PWD/smallfile-data\""
+         )
+         rows.append(SmallfileCase(cid, op, empty, cmd, budget_s=15.0))
+diff --git a/fs-basic/smallfile/src/run.py b/fs-basic/smallfile/src/run.py
+index a95cfae..ee9c0b7 100755
+--- a/fs-basic/smallfile/src/run.py
++++ b/fs-basic/smallfile/src/run.py
+@@ -5,7 +5,10 @@ from __future__ import annotations
+ 
+ import argparse
+ from datetime import date
++import os
+ from pathlib import Path
++import shlex
++import shutil
+ import socket
+ import subprocess
+ import sys
+@@ -14,30 +17,96 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from cases import COMMON_FLAGS, build_cases, parse_smallfile_figures
+-from shared.src.cli import capture_host_metrics
++from cases import COMMON_FLAGS, DEFAULT_SMALLFILE_CLI, build_cases, parse_smallfile_figures
++from shared.src.cli import RunIdentity, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import prepare_store_on_host
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import (
++    fmt_ms,
++    format_machine_limitation,
++    render_workspace_speed_report,
++    save_local_evidence,
++    write_report,
++)
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import WorkspaceRowResult, run_workspace_one_shot
+ 
+ 
+-def _ensure_l01_input(cache_root: Path, image_tag: str) -> Path:
++def _resolve_smallfile_tools(
++    identity: RunIdentity,
++    cli_override: str | None,
++    python_override: str | None,
++) -> tuple[str, str, str | None]:
++    sf_cli = cli_override or identity.smallfile_path
++    if not sf_cli:
++        if identity.is_host_machine:
++            found_cli = shutil.which("smallfile_cli.py")
++            if not found_cli:
++                raise FileNotFoundError(
++                    "smallfile_cli.py not found; pass --smallfile-cli or set smallfile_path in env.json"
++                )
++            sf_cli = found_cli
++        else:
++            sf_cli = DEFAULT_SMALLFILE_CLI
++
++    py_bin = python_override or identity.python_path
++    if not py_bin:
++        py_bin = (shutil.which("python3") or sys.executable) if identity.is_host_machine else "python3"
++    return sf_cli, py_bin, identity.python_deps_dir
++
++
++def _ensure_l01_input(
++    cache_root: Path,
++    identity: RunIdentity,
++    *,
++    smallfile_cli: str = DEFAULT_SMALLFILE_CLI,
++    python_bin: str = "python3",
++    pythonpath: str | None = None,
++) -> Path:
+     host = socket.gethostname()
+     dest = cache_root / f"smallfile-l01-{host}"
+     marker = cache_root / f".smallfile-l01-{host}.ready"
+     if not (marker.is_file() and (dest / "smallfile-data").is_dir()):
+-        (dest / "smallfile-data").mkdir(parents=True, exist_ok=True)
+-        cmd = (
+-            f"python3 /opt/layerfs-bench/smallfile/smallfile_cli.py "
+-            f"--operation create {COMMON_FLAGS} --top /out/smallfile-data"
+-        )
+-        subprocess.run(
+-            ["docker", "run", "--rm", "--network=none", "--hostname", host, "-v", f"{dest}:/out", image_tag, "sh", "-c", cmd],
+-            check=True,
+-            capture_output=True,
+-        )
++        top_dir = dest / "smallfile-data"
++        top_dir.mkdir(parents=True, exist_ok=True)
++        if identity.has_image:
++            cmd = (
++                f"python3 {shlex.quote(smallfile_cli)} "
++                f"--operation create {COMMON_FLAGS} --top /out/smallfile-data"
++            )
++            subprocess.run(
++                [
++                    "docker",
++                    "run",
++                    "--rm",
++                    "--network=none",
++                    "--hostname",
++                    host,
++                    "-v",
++                    f"{dest}:/out",
++                    identity.image_tag,
++                    "sh",
++                    "-c",
++                    cmd,
++                ],
++                check=True,
++                capture_output=True,
++            )
++        else:
++            argv = [
++                python_bin,
++                smallfile_cli,
++                "--operation",
++                "create",
++                *shlex.split(COMMON_FLAGS),
++                "--top",
++                str(top_dir),
++            ]
++            env = os.environ.copy()
++            if pythonpath:
++                prev = env.get("PYTHONPATH", "")
++                env["PYTHONPATH"] = f"{pythonpath}:{prev}" if prev else pythonpath
++            subprocess.run(argv, check=True, capture_output=True, env=env)
+         marker.write_text("ready\n", encoding="utf-8")
+     return dest
+ 
+@@ -46,22 +115,33 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-basic/smallfile")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
++    parser.add_argument("--smallfile-cli", default=None, help="Override path to `smallfile_cli.py`")
++    parser.add_argument("--python-bin", default=None, help="Override python3 binary for smallfile")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    sf_cli, py_bin, py_deps = _resolve_smallfile_tools(identity, args.smallfile_cli, args.python_bin)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     empty_dir = cache_root / "empty-dir"
+     empty_dir.mkdir(parents=True, exist_ok=True)
+-    l01_dir = _ensure_l01_input(cache_root, identity.image_tag)
++    l01_dir = _ensure_l01_input(
++        cache_root,
++        identity,
++        smallfile_cli=sf_cli,
++        python_bin=py_bin,
++        pythonpath=py_deps,
++    )
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[WorkspaceRowResult] = []
+ 
+-    for c in build_cases():
++    for c in build_cases(sf_cli, python_bin=py_bin, pythonpath=py_deps):
+         src_dir = empty_dir if c.starts_empty else l01_dir
+         print(f"[smallfile] running {c.case} ({c.operation})...", flush=True)
+         row = run_workspace_one_shot(
+@@ -88,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs = [
+         f"{r.case} ({r.size}): Exec {fmt_ms(r.exec_ms)} ms, Commit {fmt_ms(r.commit_ms)} ms"
+         + (f", {r.tool_figures[0][1]}." if r.tool_figures else ".")
+@@ -96,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
+         if r.ok
+     ] or ["No rows succeeded; see Failed and unrun rows."]
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "L02–L05 starting state generated once with the exact L01 `smallfile` create parameters and imported into each row's own fresh Store.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-storage/compact/src/run.py b/fs-storage/compact/src/run.py
+index b0a40e1..08392bc 100755
+--- a/fs-storage/compact/src/run.py
++++ b/fs-storage/compact/src/run.py
+@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import CompactCase, build_cases
+-from shared.src.cli import LayerFSCLI, capture_host_metrics
++from shared.src.cli import LayerFSCLI, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.generators import (
+     PseudoTreeState,
+     SeededEditGenerator,
+@@ -192,12 +192,13 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-storage/compact")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     base_state = generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+@@ -205,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
+     wfu.add_directory(base_dir)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[StorageRowResult] = []
+     for c in build_cases():
+@@ -221,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
+         else:
+             print(f"[compact] {c.case}: ok={r.ok} reason={r.reason}", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs: list[str] = []
+     for r in rows:
+         if r.ok and r.compact:
+diff --git a/fs-storage/compression/src/run.py b/fs-storage/compression/src/run.py
+index b3018e1..6d1fa35 100755
+--- a/fs-storage/compression/src/run.py
++++ b/fs-storage/compression/src/run.py
+@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from shared.src.cli import LayerFSCLI, capture_host_metrics
++from shared.src.cli import LayerFSCLI, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.generators import (
+     ALT_IV_HEX,
+     ALT_KEY_HEX,
+@@ -309,20 +309,22 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-storage/compression")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     env_raw = json.loads(Path(args.env).read_text(encoding="utf-8"))
+-    bench_data = Path(env_raw["bench_data_dir"])
+-    click_dir = bench_data / "click"
+-    s1_dir = bench_data / "s1"
++    bench_data = Path(env_raw["bench_data_dir"]).expanduser() if env_raw.get("bench_data_dir") else None
++    click_dir = (bench_data / "click") if bench_data else None
++    s1_dir = (bench_data / "s1") if bench_data else None
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[StorageRowResult] = []
+     print("[compression] running M01...", flush=True)
+@@ -344,29 +346,42 @@ def main(argv: list[str] | None = None) -> int:
+ 
+     # M10: 7 data types, ~32 MiB each
+     print("[compression] running M10...", flush=True)
+-    sz32 = 32 * 1024 * 1024
+-    rand32 = cache_root / "m10-rand32.bin"
+-    if not (rand32.is_file() and rand32.stat().st_size == sz32):
+-        generate_openssl_random_file(rand32, sz32, key_hex=ALT_KEY_HEX, iv_hex=ALT_IV_HEX)
+-    click_py = _repeat_to_size(_collect_ext_bytes(click_dir, (".py",)), sz32)
+-    min_js = _repeat_to_size(_collect_ext_bytes(s1_dir, (".min.js", ".js")), sz32)
+-    s1_json = _repeat_to_size(_collect_ext_bytes(s1_dir, (".json",)), sz32)
+-    jsonl_b = _generate_jsonl_bytes(sz32, seed=1)
+-    sqlite_b = _generate_sqlite_bytes(sz32)
+-    zip_b = _generate_zip_bytes(sz32, click_py)
+-    m10_payloads = [
+-        ("01_source_click.py", click_py),
+-        ("02_minified_s1.js", min_js),
+-        ("03_s1_data.json", s1_json),
+-        ("04_logs.jsonl", jsonl_b),
+-        ("05_app.sqlite", sqlite_b),
+-        ("06_archive.zip", zip_b),
+-        ("07_random.bin", rand32.read_bytes()),
+-    ]
+-    rows.append(_run_file_write_series(cli, cleanup, "M10", m10_payloads, backend))
+-    print(f"[compression] M10: ok={rows[-1].ok} stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
+-
+-    host_end = capture_host_metrics()
++    if not (click_dir and click_dir.is_dir() and s1_dir and (s1_dir / "node_modules").is_dir()):
++        rows.append(
++            StorageRowResult(
++                case="M10",
++                route="file",
++                commits=7,
++                ok=False,
++                outcome="NOT_RUN",
++                reason="bench_data_dir missing click/ and s1/node_modules/ (prepare with tools/mac_env.py --prepare-bench-data)",
++            )
++        )
++        print(f"[compression] M10: skipped ({rows[-1].reason})", flush=True)
++    else:
++        sz32 = 32 * 1024 * 1024
++        rand32 = cache_root / "m10-rand32.bin"
++        if not (rand32.is_file() and rand32.stat().st_size == sz32):
++            generate_openssl_random_file(rand32, sz32, key_hex=ALT_KEY_HEX, iv_hex=ALT_IV_HEX)
++        click_py = _repeat_to_size(_collect_ext_bytes(click_dir, (".py",)), sz32)
++        min_js = _repeat_to_size(_collect_ext_bytes(s1_dir, (".min.js", ".js")), sz32)
++        s1_json = _repeat_to_size(_collect_ext_bytes(s1_dir, (".json",)), sz32)
++        jsonl_b = _generate_jsonl_bytes(sz32, seed=1)
++        sqlite_b = _generate_sqlite_bytes(sz32)
++        zip_b = _generate_zip_bytes(sz32, click_py)
++        m10_payloads = [
++            ("01_source_click.py", click_py),
++            ("02_minified_s1.js", min_js),
++            ("03_s1_data.json", s1_json),
++            ("04_logs.jsonl", jsonl_b),
++            ("05_app.sqlite", sqlite_b),
++            ("06_archive.zip", zip_b),
++            ("07_random.bin", rand32.read_bytes()),
++        ]
++        rows.append(_run_file_write_series(cli, cleanup, "M10", m10_payloads, backend))
++        print(f"[compression] M10: ok={rows[-1].ok} stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
++
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+     obs: list[str] = []
+     if "M01" in by_case:
+diff --git a/fs-storage/dedupe/src/run.py b/fs-storage/dedupe/src/run.py
+index 9203c6d..de71cff 100755
+--- a/fs-storage/dedupe/src/run.py
++++ b/fs-storage/dedupe/src/run.py
+@@ -13,7 +13,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from shared.src.cli import LayerFSCLI, capture_host_metrics
++from shared.src.cli import (
++    LayerFSCLI,
++    capture_host_metrics,
++    ensure_home_initialized,
++    resolve_input_cache,
++    sandbox_create_args,
++)
+ from shared.src.generators import WholeFileUniqueTracker, generate_openssl_random_file
+ from shared.src.report import fmt_mb, fmt_ratio, render_storage_report, save_local_evidence, write_report
+ from shared.src.resources import CampaignCleanup, ResourceTracker, make_row_names
+@@ -80,7 +86,7 @@ def _run_m02(
+         if not res.ok:
+             return StorageRowResult("M02", "workspace", 2, False, outcome="failed", reason=f"place store: {res.error}")
+         res = cli.call(
+-            ["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag],
++            sandbox_create_args(sandbox, identity),
+             timeout_s=60.0,
+         )
+         if not res.ok:
+@@ -248,37 +254,45 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-storage/dedupe")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     env_raw = json.loads(Path(args.env).read_text(encoding="utf-8"))
+-    bench_data = Path(env_raw["bench_data_dir"])
+-    s1_dir = bench_data / "s1"
++    bench_data = Path(env_raw["bench_data_dir"]).expanduser() if env_raw.get("bench_data_dir") else None
++    s1_dir = (bench_data / "s1") if bench_data else None
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
+-
+-    s1_wfu = WholeFileUniqueTracker()
+-    s1_wfu.add_directory(s1_dir)
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[StorageRowResult] = []
+     print("[dedupe] running M02...", flush=True)
+     rows.append(_run_m02(cli, identity, cleanup, cache_root, backend))
+     print(f"[dedupe] M02: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
+ 
+-    print("[dedupe] running M09-10p...", flush=True)
+-    rows.append(_run_m09(cli, cleanup, "M09-10p", 10, s1_dir, s1_wfu.total_bytes, backend))
+-    print(f"[dedupe] M09-10p: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
++    if not (s1_dir and (s1_dir / "node_modules").is_dir()):
++        reason = "bench_data_dir missing s1/node_modules/ (prepare with tools/mac_env.py --prepare-bench-data)"
++        for cid, commits_n in (("M09-10p", 10), ("M09-1p", 1)):
++            rows.append(StorageRowResult(cid, "init", commits_n, False, outcome="NOT_RUN", reason=reason))
++            print(f"[dedupe] {cid}: skipped ({reason})", flush=True)
++    else:
++        s1_wfu = WholeFileUniqueTracker()
++        s1_wfu.add_directory(s1_dir)
++
++        print("[dedupe] running M09-10p...", flush=True)
++        rows.append(_run_m09(cli, cleanup, "M09-10p", 10, s1_dir, s1_wfu.total_bytes, backend))
++        print(f"[dedupe] M09-10p: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
+ 
+-    print("[dedupe] running M09-1p...", flush=True)
+-    rows.append(_run_m09(cli, cleanup, "M09-1p", 1, s1_dir, s1_wfu.total_bytes, backend))
+-    print(f"[dedupe] M09-1p: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
++        print("[dedupe] running M09-1p...", flush=True)
++        rows.append(_run_m09(cli, cleanup, "M09-1p", 1, s1_dir, s1_wfu.total_bytes, backend))
++        print(f"[dedupe] M09-1p: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+     obs: list[str] = []
+     if "M02" in by_case:
+diff --git a/fs-storage/deltas/src/run.py b/fs-storage/deltas/src/run.py
+index b717d36..6e5a9dc 100755
+--- a/fs-storage/deltas/src/run.py
++++ b/fs-storage/deltas/src/run.py
+@@ -16,7 +16,13 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
+ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+-from shared.src.cli import LayerFSCLI, capture_host_metrics
++from shared.src.cli import (
++    LayerFSCLI,
++    capture_host_metrics,
++    ensure_home_initialized,
++    resolve_input_cache,
++    sandbox_create_args,
++)
+ from shared.src.generators import (
+     ALT_IV_HEX,
+     ALT_KEY_HEX,
+@@ -154,7 +160,7 @@ def _run_text_delta_case(
+                 if not res.ok:
+                     return StorageRowResult(case_id, route, 21, False, outcome="failed", reason=f"place store: {res.error}")
+                 res = cli.call(
+-                    ["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag],
++                    sandbox_create_args(sandbox, identity),
+                     timeout_s=60.0,
+                 )
+                 if not res.ok:
+@@ -300,7 +306,7 @@ def _run_m06(
+             return StorageRowResult("M06", "workspace", 6, False, outcome="failed", reason="branch fork failed")
+         if not backend.place_on_machine(cli, store, identity.machine, timeout_s=180.0).ok:
+             return StorageRowResult("M06", "workspace", 6, False, outcome="failed", reason="place store failed")
+-        if not cli.call(["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag], timeout_s=60.0).ok:
++        if not cli.call(sandbox_create_args(sandbox, identity), timeout_s=60.0).ok:
+             return StorageRowResult("M06", "workspace", 6, False, outcome="failed", reason="sandbox create failed")
+         tracker.add_sandbox(sandbox)
+ 
+@@ -316,16 +322,18 @@ def _run_m06(
+             "python3 -c \"d=open('big','rb').read(); open('big','wb').write(b'A'+d)\"",
+             "python3 -c \"d=open('big','rb').read(); m=len(d)//2; open('big','wb').write(d[:m]+b'B'+d[m:])\"",
+             (
++                f"p4k=\"${{TMPDIR:-/tmp}}/lfs-m06-patch4k-$$\"; "
+                 f"dd if=/dev/zero bs=4096 count=1 status=none "
+-                f"| openssl enc -aes-128-ctr -K {PATCH_KEY_HEX} -iv {PATCH_IV_HEX} -nosalt -out /tmp/patch4k "
+-                f"&& dd if=/tmp/patch4k of=big bs=4096 seek=8192 count=1 conv=notrunc status=none "
+-                f"&& rm -f /tmp/patch4k"
++                f"| openssl enc -aes-128-ctr -K {PATCH_KEY_HEX} -iv {PATCH_IV_HEX} -nosalt -out \"$p4k\" "
++                f"&& dd if=\"$p4k\" of=big bs=4096 seek=8192 count=1 conv=notrunc status=none "
++                f"&& rm -f \"$p4k\""
+             ),
+             (
++                f"a1m=\"${{TMPDIR:-/tmp}}/lfs-m06-append1m-$$\"; "
+                 f"dd if=/dev/zero bs=1048576 count=1 status=none "
+-                f"| openssl enc -aes-128-ctr -K {ALT_KEY_HEX} -iv {ALT_IV_HEX} -nosalt -out /tmp/append1m "
+-                f"&& cat /tmp/append1m >> big "
+-                f"&& rm -f /tmp/append1m"
++                f"| openssl enc -aes-128-ctr -K {ALT_KEY_HEX} -iv {ALT_IV_HEX} -nosalt -out \"$a1m\" "
++                f"&& cat \"$a1m\" >> big "
++                f"&& rm -f \"$a1m\""
+             ),
+             "python3 -c \"d=open('big','rb').read(); open('big','wb').write(d[1:])\"",
+         ]
+@@ -461,7 +469,7 @@ def _run_m08(
+             return StorageRowResult("M08", "workspace", 12, False, outcome="failed", reason="branch fork failed")
+         if not backend.place_on_machine(cli, store, identity.machine, timeout_s=120.0).ok:
+             return StorageRowResult("M08", "workspace", 12, False, outcome="failed", reason="place store failed")
+-        if not cli.call(["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag], timeout_s=60.0).ok:
++        if not cli.call(sandbox_create_args(sandbox, identity), timeout_s=60.0).ok:
+             return StorageRowResult("M08", "workspace", 12, False, outcome="failed", reason="sandbox create failed")
+         tracker.add_sandbox(sandbox)
+ 
+@@ -555,15 +563,17 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-storage/deltas")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     initial_files = _generate_text_corpus(seed=1)
+     versions = _mutate_1pct_versions(initial_files, steps=20, seed=1)
+@@ -605,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
+     rows.append(_run_m08(cli, identity, cleanup, cache_root, backend))
+     print(f"[deltas] M08: ok={rows[-1].ok} raw={fmt_mb(rows[-1].raw_mb)}MB stored={fmt_mb(rows[-1].stored_mb)}MB", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+     obs = [precheck_note, m04_note]
+     for cid in ("M03", "M04", "M05"):
+diff --git a/fs-storage/history-growth/src/run.py b/fs-storage/history-growth/src/run.py
+index f24f7dc..c41da1e 100755
+--- a/fs-storage/history-growth/src/run.py
++++ b/fs-storage/history-growth/src/run.py
+@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import HistoryGrowthCase, build_cases
+-from shared.src.cli import LayerFSCLI, capture_host_metrics
++from shared.src.cli import LayerFSCLI, capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.generators import (
+     PseudoTreeState,
+     SeededEditGenerator,
+@@ -158,12 +158,13 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-storage/history-growth")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     base_state = generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+@@ -171,7 +172,8 @@ def main(argv: list[str] | None = None) -> int:
+     wfu.add_directory(base_dir)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[StorageRowResult] = []
+     for c in build_cases():
+@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
+         rows.append(r)
+         print(f"[history-growth] {c.case}: ok={r.ok} raw={fmt_mb(r.raw_mb)}MB stored={fmt_mb(r.stored_mb)}MB", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+     obs: list[str] = []
+     for cid in ("H01", "H02", "H03"):
+diff --git a/fs-store-calls/branch-calls/src/run.py b/fs-store-calls/branch-calls/src/run.py
+index 88acff7..62b1346 100755
+--- a/fs-store-calls/branch-calls/src/run.py
++++ b/fs-store-calls/branch-calls/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import BranchCallCase, EXPECTED_BY_CASE, build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     SeededEditGenerator,
+@@ -35,18 +35,20 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-store-calls/branch-calls")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     base_state = generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[StoreCallRowResult] = []
+ 
+     for c in build_cases():
+@@ -96,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
+         rows.append(row)
+         print(f"[branch-calls] {c.case} ({c.size_label}): ok={row.ok} ms={fmt_ms(row.call_ms)} pages={row.pages}", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case: dict[str, dict[str, StoreCallRowResult]] = {}
+     for r in rows:
+         if r.ok:
+diff --git a/fs-store-calls/file-reads/src/run.py b/fs-store-calls/file-reads/src/run.py
+index 62b114d..4df1884 100755
+--- a/fs-store-calls/file-reads/src/run.py
++++ b/fs-store-calls/file-reads/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import EXPECTED_BY_CASE, FileReadCase, build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import GREP_WORD, generate_pseudo_code_tree, prepare_store_on_host
+ from shared.src.report import (
+@@ -41,15 +41,17 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-store-calls/file-reads")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[StoreCallRowResult] = []
+ 
+     for c in build_cases():
+@@ -96,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
+         rows.append(row)
+         print(f"[file-reads] {c.case} ({c.size_label}): ok={row.ok} ms={fmt_ms(row.call_ms)} pages={row.pages}", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_key = {(r.case, r.size): r for r in rows if r.ok}
+     fr1 = by_key.get(("FR1", "10k"))
+     fr2 = by_key.get(("FR2", "10k"))
+diff --git a/fs-store-calls/file-writes/src/run.py b/fs-store-calls/file-writes/src/run.py
+index a1b5277..9b6b7bc 100755
+--- a/fs-store-calls/file-writes/src/run.py
++++ b/fs-store-calls/file-writes/src/run.py
+@@ -15,7 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import FileWriteCase, build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import PseudoTreeState, generate_pseudo_code_tree, prepare_store_on_host
+ from shared.src.report import fmt_ms, render_call_speed_report, save_local_evidence, write_report
+@@ -74,12 +74,13 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-store-calls/file-writes")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     src_dir, state = _ensure_fw_tree(cache_root)
+     small_info = state.files[state.sample_small_file]
+@@ -92,7 +93,8 @@ def main(argv: list[str] | None = None) -> int:
+     fw10_changes = _build_fw10_changes(state)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[StoreCallRowResult] = []
+ 
+     with tempfile.TemporaryDirectory(prefix="lfs-fw10-") as td:
+@@ -171,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
+             rows.append(row)
+             print(f"[file-writes] {c.case}: ok={row.ok} ms={fmt_ms(row.call_ms)}", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+ 
+     def _ms(cid: str) -> float | None:
+diff --git a/fs-store-calls/history-reads/src/run.py b/fs-store-calls/history-reads/src/run.py
+index 13b6441..999a9b2 100755
+--- a/fs-store-calls/history-reads/src/run.py
++++ b/fs-store-calls/history-reads/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import EXPECTED_BY_CASE, HistoryReadCase, build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     SeededEditGenerator,
+@@ -35,18 +35,20 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-store-calls/history-reads")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     base_state = generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+ 
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+     rows: list[StoreCallRowResult] = []
+ 
+     for c in build_cases():
+@@ -105,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
+         rows.append(row)
+         print(f"[history-reads] {c.case} ({c.size_label}): ok={row.ok} ms={fmt_ms(row.call_ms)} pages={row.pages}", flush=True)
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case: dict[str, dict[str, StoreCallRowResult]] = {}
+     for r in rows:
+         if r.ok:
+diff --git a/fs-workspace-lifecycle/branch-count/src/run.py b/fs-workspace-lifecycle/branch-count/src/run.py
+index 448039c..a8e2195 100755
+--- a/fs-workspace-lifecycle/branch-count/src/run.py
++++ b/fs-workspace-lifecycle/branch-count/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     SeededEditGenerator,
+@@ -23,6 +23,7 @@ from shared.src.generators import (
+ )
+ from shared.src.report import (
+     fmt_ms,
++    format_machine_limitation,
+     grows_with_size,
+     render_workspace_speed_report,
+     save_local_evidence,
+@@ -36,17 +37,19 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-lifecycle/branch-count")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     base_state = generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[WorkspaceRowResult] = []
+     prep_times: list[str] = []
+@@ -95,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case: dict[str, dict[str, WorkspaceRowResult]] = {}
+     for r in rows:
+         if r.ok:
+@@ -112,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
+     obs.append("Preparation times (outside timers): " + ", ".join(prep_times) + ".")
+ 
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "N=1000 rows declare up to 300 s Store preparation budget.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-lifecycle/concurrent-commits/src/run.py b/fs-workspace-lifecycle/concurrent-commits/src/run.py
+index 5bde302..258f73e 100755
+--- a/fs-workspace-lifecycle/concurrent-commits/src/run.py
++++ b/fs-workspace-lifecycle/concurrent-commits/src/run.py
+@@ -13,10 +13,10 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_pseudo_code_tree, prepare_store_on_host
+-from shared.src.report import fmt_ms, fmt_ratio, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import fmt_ms, fmt_ratio, format_machine_limitation, render_workspace_speed_report, save_local_evidence, write_report
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import ConcurrentCommitsRowResult, run_concurrent_commits
+ 
+@@ -25,17 +25,19 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-lifecycle/concurrent-commits")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     conc_rows: list[ConcurrentCommitsRowResult] = []
+     for c in build_cases():
+@@ -65,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs: list[str] = []
+     for cr in conc_rows:
+         if cr.ok:
+@@ -77,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
+         obs.append("No rows succeeded; see Failed and unrun rows.")
+ 
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "Each K value runs on its own Store and Sandbox; K commit CLI calls are launched simultaneously behind a thread barrier.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-lifecycle/history-depth/src/run.py b/fs-workspace-lifecycle/history-depth/src/run.py
+index f0dd3e8..abe968c 100755
+--- a/fs-workspace-lifecycle/history-depth/src/run.py
++++ b/fs-workspace-lifecycle/history-depth/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     PseudoTreeState,
+@@ -24,6 +24,7 @@ from shared.src.generators import (
+ )
+ from shared.src.report import (
+     fmt_ms,
++    format_machine_limitation,
+     grows_with_size,
+     render_workspace_speed_report,
+     save_local_evidence,
+@@ -43,16 +44,18 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-lifecycle/history-depth")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir, base_state = _ensure_pseudo_tree(cache_root)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[WorkspaceRowResult] = []
+     prep_times: list[str] = []
+@@ -93,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case: dict[str, dict[str, WorkspaceRowResult]] = {}
+     for r in rows:
+         if r.ok:
+@@ -110,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
+     obs.append("Preparation times (outside timers): " + ", ".join(prep_times) + ".")
+ 
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "D=1000 rows declare up to 300 s Store preparation budget.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-lifecycle/repeat-cycles/src/run.py b/fs-workspace-lifecycle/repeat-cycles/src/run.py
+index d9c85f2..69df07a 100755
+--- a/fs-workspace-lifecycle/repeat-cycles/src/run.py
++++ b/fs-workspace-lifecycle/repeat-cycles/src/run.py
+@@ -13,10 +13,10 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_pseudo_code_tree, prepare_store_on_host
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import fmt_ms, format_machine_limitation, render_workspace_speed_report, save_local_evidence, write_report
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import RepeatCyclesRowResult, run_repeat_cycles
+ 
+@@ -25,17 +25,19 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-lifecycle/repeat-cycles")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     base_dir = cache_root / "pseudo-tree-10k"
+     generate_pseudo_code_tree(base_dir, file_count=10_000, seed=1)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     repeat_rows: list[RepeatCyclesRowResult] = []
+     for c in build_cases():
+@@ -63,7 +65,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     obs: list[str] = []
+     for rr in repeat_rows:
+         if rr.ok and len(rr.cycles) >= 20:
+@@ -82,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
+         obs.append("No rows completed all 20 cycles; see Failed and unrun rows.")
+ 
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "W1 declares a 25 s total budget for 20 open/edit/commit/close cycles; W2 uses a 15 s budget.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-one-shot/directory-ops/src/run.py b/fs-workspace-one-shot/directory-ops/src/run.py
+index f7c1a2c..ad540aa 100755
+--- a/fs-workspace-one-shot/directory-ops/src/run.py
++++ b/fs-workspace-one-shot/directory-ops/src/run.py
+@@ -13,10 +13,10 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_tiny_files_tree, prepare_store_on_host
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import fmt_ms, format_machine_limitation, render_workspace_speed_report, save_local_evidence, write_report
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import WorkspaceRowResult, run_workspace_one_shot
+ 
+@@ -38,15 +38,17 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-one-shot/directory-ops")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[WorkspaceRowResult] = []
+     for c in build_cases():
+@@ -74,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     by_case = {r.case: r for r in rows if r.ok}
+     obs: list[str] = []
+     if "N1" in by_case:
+@@ -90,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
+         obs.append("No rows succeeded; see Failed and unrun rows.")
+ 
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "One sample per row on independent Stores; no plain-directory reference rows per #219.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-one-shot/git-status/src/run.py b/fs-workspace-one-shot/git-status/src/run.py
+index e872726..6cdb661 100755
+--- a/fs-workspace-one-shot/git-status/src/run.py
++++ b/fs-workspace-one-shot/git-status/src/run.py
+@@ -13,11 +13,12 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_tiny_files_tree, prepare_store_on_host
+ from shared.src.report import (
+     fmt_ms,
++    format_machine_limitation,
+     grows_with_size,
+     render_workspace_speed_report,
+     save_local_evidence,
+@@ -40,15 +41,17 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-one-shot/git-status")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[WorkspaceRowResult] = []
+     for c in build_cases():
+@@ -76,7 +79,7 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     mounts = [r.mount_ms if r.ok else None for r in rows]
+     execs = [r.exec_ms if r.ok else None for r in rows]
+     obs = [
+@@ -84,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
+         f"T7 `git status --porcelain` Exec across 1k/10k/100k: {' / '.join(fmt_ms(v) for v in execs)} ms (grows with size: {'yes' if grows_with_size(execs) else 'no'}).",
+     ]
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "100k row declares up to 300 s Store preparation budget and 25 s execution budget.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-one-shot/large-file-edit/src/run.py b/fs-workspace-one-shot/large-file-edit/src/run.py
+index 016e3b4..741fe49 100755
+--- a/fs-workspace-one-shot/large-file-edit/src/run.py
++++ b/fs-workspace-one-shot/large-file-edit/src/run.py
+@@ -13,7 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import (
+     BIG_IV_HEX,
+@@ -23,7 +23,7 @@ from shared.src.generators import (
+     generate_openssl_random_file,
+     prepare_store_on_host,
+ )
+-from shared.src.report import fmt_ms, render_workspace_speed_report, save_local_evidence, write_report
++from shared.src.report import fmt_ms, format_machine_limitation, render_workspace_speed_report, save_local_evidence, write_report
+ from shared.src.resources import CampaignCleanup
+ from shared.src.runner import WorkspaceRowResult, run_workspace_one_shot
+ 
+@@ -67,14 +67,16 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-one-shot/large-file-edit")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     cases = build_cases()
+     rows: list[WorkspaceRowResult] = []
+@@ -103,9 +105,9 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "One sample per row, executed serially on independent per-row Stores; read-only input folders (`big` + `patch`) reused before `project init`.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-one-shot/tiny-files-read/src/run.py b/fs-workspace-one-shot/tiny-files-read/src/run.py
+index 7820714..311aa45 100755
+--- a/fs-workspace-one-shot/tiny-files-read/src/run.py
++++ b/fs-workspace-one-shot/tiny-files-read/src/run.py
+@@ -13,11 +13,12 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_tiny_files_tree, prepare_store_on_host
+ from shared.src.report import (
+     fmt_ms,
++    format_machine_limitation,
+     grows_with_size,
+     render_workspace_speed_report,
+     save_local_evidence,
+@@ -61,18 +62,29 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-one-shot/tiny-files-read")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
++    parser.add_argument("--case", action="append", default=None, help="Filter case ID(s) (e.g. T1)")
++    parser.add_argument("--size", action="append", default=None, help="Filter size label(s) (e.g. 1k)")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
++    wanted_cases = set(args.case or [])
++    wanted_sizes = set(args.size or [])
++    cases = [
++        c
++        for c in build_cases()
++        if (not wanted_cases or c.case in wanted_cases) and (not wanted_sizes or c.size_label in wanted_sizes)
++    ]
+     rows: list[WorkspaceRowResult] = []
+-    for c in build_cases():
++    for c in cases:
+         input_dir = _ensure_clean_tiny_tree(cache_root, c.file_count)
+         print(f"[tiny-files-read] running {c.case} ({c.size_label})...", flush=True)
+         row = run_workspace_one_shot(
+@@ -97,9 +109,9 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "100k rows declare up to 300 s Store preparation budget and 25 s row execution budget; read-only host input trees reused across independent per-row Stores.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/fs-workspace-one-shot/tiny-files-write/src/run.py b/fs-workspace-one-shot/tiny-files-write/src/run.py
+index ad31418..ae6b0f3 100755
+--- a/fs-workspace-one-shot/tiny-files-write/src/run.py
++++ b/fs-workspace-one-shot/tiny-files-write/src/run.py
+@@ -13,11 +13,12 @@ sys.path.insert(0, str(REPO_ROOT))
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+ 
+ from cases import build_cases
+-from shared.src.cli import capture_host_metrics
++from shared.src.cli import capture_host_metrics, ensure_home_initialized, resolve_input_cache
+ from shared.src.store import add_store_arg, format_run_command, resolve_store_context
+ from shared.src.generators import generate_tiny_files_tree, prepare_store_on_host
+ from shared.src.report import (
+     fmt_ms,
++    format_machine_limitation,
+     grows_with_size,
+     render_workspace_speed_report,
+     save_local_evidence,
+@@ -75,15 +76,17 @@ def main(argv: list[str] | None = None) -> int:
+     parser = argparse.ArgumentParser(description="Run fs-workspace-one-shot/tiny-files-write")
+     parser.add_argument("--env", required=True, help="Path to campaign env.json")
+     parser.add_argument("--date", default=date.today().isoformat(), help="Report date YYYY-MM-DD")
+-    parser.add_argument("--input-cache", default="/tmp/layerfs-bench-inputs", help="Read-only closed input cache dir")
++    parser.add_argument("--input-cache", default=None, help="Read-only closed input cache dir")
+     add_store_arg(parser)
+     args = parser.parse_args(argv)
+ 
+     cli, identity, backend = resolve_store_context(args.env, args.store)
+-    cache_root = Path(args.input_cache)
++    ensure_home_initialized(cli)
++    cache_root = resolve_input_cache(args.input_cache, identity)
+     cache_root.mkdir(parents=True, exist_ok=True)
+     cleanup = CampaignCleanup()
+-    host_start = capture_host_metrics()
++    host_probe = cli.layerfs_root if identity.is_host_machine else "/"
++    host_start = capture_host_metrics(host_path=host_probe, identity=identity)
+ 
+     rows: list[WorkspaceRowResult] = []
+     for c in build_cases():
+@@ -111,9 +114,9 @@ def main(argv: list[str] | None = None) -> int:
+             flush=True,
+         )
+ 
+-    host_end = capture_host_metrics()
++    host_end = capture_host_metrics(host_path=host_probe, identity=identity)
+     limitations = [
+-        f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); timings are diagnostics with uncontrolled caches (INELIGIBLE).",
++        format_machine_limitation(identity),
+         "T5 10k and all 100k rows declare a 25 s row budget; 100k rows declare up to 300 s Store preparation budget.",
+     ]
+     md = render_workspace_speed_report(
+diff --git a/shared/src/__init__.py b/shared/src/__init__.py
+index b2c6598..faa415a 100644
+--- a/shared/src/__init__.py
++++ b/shared/src/__init__.py
+@@ -1,6 +1,17 @@
+ """Shared runner for the LayerFS 2.0 benchmark campaign (#218, #228)."""
+ 
+-from .cli import CallResult, ExecResult, LayerFSCLI, PagedResult, RunIdentity, capture_host_metrics, load_env_metadata
++from .cli import (
++    CallResult,
++    ExecResult,
++    LayerFSCLI,
++    PagedResult,
++    RunIdentity,
++    capture_host_metrics,
++    ensure_home_initialized,
++    load_env_metadata,
++    resolve_input_cache,
++    sandbox_create_args,
++)
+ from .resources import CampaignCleanup, ResourceTracker
+ from .store import (
+     PostgresConfig,
+@@ -26,7 +37,10 @@ __all__ = [
+     "StoreBackend",
+     "add_store_arg",
+     "capture_host_metrics",
++    "ensure_home_initialized",
+     "format_run_command",
+     "load_env_metadata",
++    "resolve_input_cache",
+     "resolve_store_context",
++    "sandbox_create_args",
+ ]
+diff --git a/shared/src/cli.py b/shared/src/cli.py
+index 6676d35..f63d5a4 100644
+--- a/shared/src/cli.py
++++ b/shared/src/cli.py
+@@ -18,6 +18,14 @@ import time
+ from typing import Any
+ 
+ 
++HOST_MACHINES: frozenset[str] = frozenset({"macos-host", "linux-host", "host"})
++
++
++def is_host_machine(machine: str) -> bool:
++    """Return True when `machine` runs Sandboxes directly on this host OS."""
++    return machine in HOST_MACHINES
++
++
+ @dataclass(frozen=True)
+ class RunIdentity:
+     """Pinned product, image, and runner metadata for a benchmark report."""
+@@ -25,11 +33,11 @@ class RunIdentity:
+     layerfs_commit: str
+     cli_sha256: str
+     daemon_sha256: str
+-    bundle_sha256: str
+-    build_profile: str
+-    image_tag: str
+-    image_id: str
+-    benchmark_commit: str
++    bundle_sha256: str = ""
++    build_profile: str = "release"
++    image_tag: str = ""
++    image_id: str = ""
++    benchmark_commit: str = ""
+     runner_commit: str = ""
+     image_fio_sha256: str = ""
+     image_mdtest_sha256: str = ""
+@@ -41,6 +49,44 @@ class RunIdentity:
+     host_arch: str = "x86_64"
+     store_backend: str = "sqlite"
+     campaign: str | None = None
++    macos_route: str | None = None
++    os_version: str = ""
++    cpu_model: str = ""
++    host_cpus: int | None = None
++    host_memory_gb: float | None = None
++    cli_json: bool = True
++    input_cache_dir: str | None = None
++    fio_path: str | None = None
++    mdtest_path: str | None = None
++    mpirun_path: str | None = None
++    smallfile_path: str | None = None
++    python_path: str | None = None
++    python_deps_dir: str | None = None
++
++    @property
++    def is_host_machine(self) -> bool:
++        return is_host_machine(self.machine)
++
++    @property
++    def has_image(self) -> bool:
++        return bool(self.image_tag) and not self.is_host_machine
++
++
++def sandbox_create_args(sandbox: str, identity: RunIdentity) -> list[str]:
++    """Build `sandbox create` args, omitting `--image` on host-process machines."""
++    args = ["sandbox", "create", sandbox, "--machine", identity.machine]
++    if identity.has_image:
++        args.extend(["--image", identity.image_tag])
++    return args
++
++
++def resolve_input_cache(cli_arg: str | None, identity: RunIdentity | None = None) -> Path:
++    """Resolve input cache directory from CLI flag, `env.json`, or `/tmp/layerfs-bench-inputs`."""
++    if cli_arg:
++        return Path(cli_arg)
++    if identity is not None and identity.input_cache_dir:
++        return Path(identity.input_cache_dir)
++    return Path("/tmp/layerfs-bench-inputs")
+ 
+ 
+ @dataclass
+@@ -104,35 +150,47 @@ def _parse_json_stdout(text: str) -> Any:
+         return None
+ 
+ 
+-def capture_host_metrics(host_path: str | Path = "/", docker_path: str | Path | None = None) -> HostMetrics:
++def capture_host_metrics(
++    host_path: str | Path = "/",
++    docker_path: str | Path | None = None,
++    *,
++    include_docker: bool | None = None,
++    identity: RunIdentity | None = None,
++) -> HostMetrics:
+     """Record 1-minute load average and free disk space."""
++    if include_docker is None:
++        include_docker = not identity.is_host_machine if identity is not None else True
+     try:
+         load_1m = os.getloadavg()[0]
+     except (AttributeError, OSError):
+         load_1m = 0.0
+-    usage = shutil.disk_usage(str(host_path))
++    probe_path = Path(host_path)
++    if not probe_path.exists():
++        probe_path = probe_path.parent if probe_path.parent.exists() else Path("/")
++    usage = shutil.disk_usage(str(probe_path))
+     host_free_gb = usage.free / (1000 ** 3)
+     docker_free_gib: float | None = None
+-    if docker_path and Path(docker_path).exists():
+-        d_usage = shutil.disk_usage(str(docker_path))
+-        docker_free_gib = d_usage.free / (1024 ** 3)
+-    else:
+-        # Query docker machine root filesystem if docker is available
+-        try:
+-            proc = subprocess.run(
+-                ["docker", "info", "--format", "{{.DockerRootDir}}"],
+-                capture_output=True,
+-                text=True,
+-                timeout=10,
+-            )
+-            root_dir = proc.stdout.strip()
+-            if proc.returncode == 0 and root_dir and Path(root_dir).exists():
+-                docker_free_gib = shutil.disk_usage(root_dir).free / (1024 ** 3)
+-            else:
+-                # Fallback: WSL root disk holds Docker Desktop / local ext4 data
++    if include_docker:
++        if docker_path and Path(docker_path).exists():
++            d_usage = shutil.disk_usage(str(docker_path))
++            docker_free_gib = d_usage.free / (1024 ** 3)
++        else:
++            # Query docker machine root filesystem if docker is available
++            try:
++                proc = subprocess.run(
++                    ["docker", "info", "--format", "{{.DockerRootDir}}"],
++                    capture_output=True,
++                    text=True,
++                    timeout=10,
++                )
++                root_dir = proc.stdout.strip()
++                if proc.returncode == 0 and root_dir and Path(root_dir).exists():
++                    docker_free_gib = shutil.disk_usage(root_dir).free / (1024 ** 3)
++                else:
++                    # Fallback: WSL root disk holds Docker Desktop / local ext4 data
++                    docker_free_gib = usage.free / (1024 ** 3)
++            except (OSError, subprocess.SubprocessError):
+                 docker_free_gib = usage.free / (1024 ** 3)
+-        except (OSError, subprocess.SubprocessError):
+-            docker_free_gib = usage.free / (1024 ** 3)
+     return HostMetrics(
+         load_1m=round(load_1m, 2),
+         host_free_gb=round(host_free_gb, 1),
+@@ -144,27 +202,53 @@ def capture_host_metrics(host_path: str | Path = "/", docker_path: str | Path |
+ def load_env_metadata(path: str | Path) -> tuple[Path, Path, Path | None, RunIdentity]:
+     """Load pinned campaign environment metadata written by Phase 0 setup."""
+     raw = json.loads(Path(path).read_text(encoding="utf-8"))
+-    cli_path = Path(raw["cli_path"]).resolve()
+-    layerfs_root = Path(raw["layerfs_root"]).resolve()
+-    bundle_dir = Path(raw["bundle_dir"]).resolve() if raw.get("bundle_dir") else None
++    cli_path = Path(raw["cli_path"]).expanduser().resolve()
++    layerfs_root = Path(raw["layerfs_root"]).expanduser().resolve()
++    bundle_dir = Path(raw["bundle_dir"]).expanduser().resolve() if raw.get("bundle_dir") else None
++    machine = raw.get("machine", "docker")
++    default_image_tag = "" if is_host_machine(machine) else "layerfs-bench:v2"
++    default_machine_spec = (
++        f"native `{machine}`"
++        if is_host_machine(machine)
++        else "built-in `docker`, 8 CPUs / 8 GB"
++    )
++    default_store_spec = (
++        f"SQLite, `normal` profile, on `{machine}`"
++        if is_host_machine(machine)
++        else "SQLite, `normal` profile, on the `docker` machine"
++    )
+     identity = RunIdentity(
+         layerfs_commit=raw["layerfs_commit"],
+         cli_sha256=raw["cli_sha256"],
+         daemon_sha256=raw["daemon_sha256"],
+-        bundle_sha256=raw["bundle_sha256"],
++        bundle_sha256=raw.get("bundle_sha256", ""),
+         build_profile=raw.get("build_profile", "release"),
+-        image_tag=raw.get("image_tag", "layerfs-bench:v2"),
+-        image_id=raw["image_id"],
+-        benchmark_commit=raw["benchmark_commit"],
+-        runner_commit=raw.get("runner_commit") or raw["benchmark_commit"],
++        image_tag=raw.get("image_tag", default_image_tag),
++        image_id=raw.get("image_id", ""),
++        benchmark_commit=raw.get("benchmark_commit", ""),
++        runner_commit=raw.get("runner_commit") or raw.get("benchmark_commit", ""),
+         image_fio_sha256=raw.get("image_fio_sha256", ""),
+         image_mdtest_sha256=raw.get("image_mdtest_sha256", ""),
+         image_packages_count=raw.get("image_packages_count"),
+         image_s1_bytes=raw.get("image_s1_bytes"),
+-        machine=raw.get("machine", "docker"),
+-        machine_spec=raw.get("machine_spec", "built-in `docker`, 8 CPUs / 8 GB"),
+-        store_spec=raw.get("store_spec", "SQLite, `normal` profile, on the `docker` machine"),
++        machine=machine,
++        machine_spec=raw.get("machine_spec", default_machine_spec),
++        store_spec=raw.get("store_spec", default_store_spec),
+         host_arch=raw.get("host_arch", "x86_64"),
++        campaign=raw.get("campaign"),
++        macos_route=raw.get("macos_route"),
++        os_version=raw.get("os_version", ""),
++        cpu_model=raw.get("cpu_model", ""),
++        host_cpus=raw.get("host_cpus"),
++        host_memory_gb=raw.get("host_memory_gb"),
++        cli_json=bool(raw.get("cli_json", True)),
++        input_cache_dir=raw.get("input_cache_dir"),
++        fio_path=raw.get("fio_path"),
++        mdtest_path=raw.get("mdtest_path"),
++        mpirun_path=raw.get("mpirun_path"),
++        smallfile_path=raw.get("smallfile_path"),
++        python_path=raw.get("python_path"),
++        python_deps_dir=raw.get("python_deps_dir"),
+     )
+     return cli_path, layerfs_root, bundle_dir, identity
+ 
+@@ -179,6 +263,8 @@ class LayerFSCLI:
+         *,
+         bundle_dir: str | Path | None = None,
+         extra_env: dict[str, str] | None = None,
++        unset_env: tuple[str, ...] | list[str] = (),
++        json_output: bool = True,
+     ) -> None:
+         self.cli_path = Path(cli_path)
+         if not self.cli_path.is_absolute():
+@@ -186,10 +272,15 @@ class LayerFSCLI:
+         self.layerfs_root = Path(layerfs_root)
+         self.bundle_dir = Path(bundle_dir) if bundle_dir is not None else None
+         self.extra_env = dict(extra_env or {})
++        self.unset_env = tuple(unset_env)
++        self.json_output = json_output
+ 
+     def _env(self) -> dict[str, str]:
+         env = os.environ.copy()
++        for key in self.unset_env:
++            env.pop(key, None)
+         env["LAYERFS_ROOT"] = str(self.layerfs_root)
++        env.setdefault("LAYERFS_CALLER", "layerfs-bench")
+         if self.bundle_dir is not None:
+             env["LAYERFS_BUNDLE"] = str(self.bundle_dir)
+         env.update(self.extra_env)
+@@ -203,7 +294,10 @@ class LayerFSCLI:
+         timeout_s: float = 15.0,
+     ) -> CallResult:
+         """Execute one public CLI call with no retries and measure wall time in ms."""
+-        argv = [str(self.cli_path), *args]
++        effective_args = list(args)
++        if self.json_output and "--json" not in effective_args and "--text" not in effective_args:
++            effective_args.append("--json")
++        argv = [str(self.cli_path), *effective_args]
+         start_ns = time.perf_counter_ns()
+         try:
+             proc = subprocess.run(
+@@ -382,3 +476,14 @@ class LayerFSCLI:
+             duration_ms=res.duration_ms,
+             error=error,
+         )
++
++
++def ensure_home_initialized(cli: LayerFSCLI, *, timeout_s: float = 30.0) -> CallResult | None:
++    """Initialize `<LAYERFS_ROOT>/home` once if it does not exist yet."""
++    if (cli.layerfs_root / "home").exists():
++        return None
++    cli.layerfs_root.mkdir(parents=True, exist_ok=True)
++    res = cli.call(["home", "init"], timeout_s=timeout_s)
++    if not res.ok:
++        raise RuntimeError(f"layerfs home init failed under {cli.layerfs_root}: {res.error}")
++    return res
+diff --git a/shared/src/report.py b/shared/src/report.py
+index 84cd5a3..eb445d6 100644
+--- a/shared/src/report.py
++++ b/shared/src/report.py
+@@ -84,9 +84,12 @@ def _with_pg_notes(identity: RunIdentity, limitations: list[str], *, kind: str)
+ 
+ 
+ def _fmt_disk(start: HostMetrics, end: HostMetrics) -> str:
++    base = f"host {start.host_free_gb:.1f} GB → {end.host_free_gb:.1f} GB"
++    if start.docker_free_gib is None and end.docker_free_gib is None:
++        return base
+     d_start = f"{start.docker_free_gib:.1f}" if start.docker_free_gib is not None else "n/a"
+     d_end = f"{end.docker_free_gib:.1f}" if end.docker_free_gib is not None else "n/a"
+-    return f"host {start.host_free_gb:.1f} GB → {end.host_free_gb:.1f} GB; Docker {d_start} GiB → {d_end} GiB"
++    return f"{base}; Docker {d_start} GiB → {d_end} GiB"
+ 
+ 
+ def _fmt_wall(start: HostMetrics, end: HostMetrics) -> str:
+@@ -99,14 +102,19 @@ def _fmt_wall(start: HostMetrics, end: HostMetrics) -> str:
+ 
+ 
+ def _fmt_layerfs_row(identity: RunIdentity) -> str:
+-    return (
+-        f"`{identity.layerfs_commit}`; CLI `{identity.cli_sha256}`; "
+-        f"daemon `{identity.daemon_sha256}`; bundle `{identity.bundle_sha256}`; "
+-        f"`{identity.build_profile}` build"
+-    )
++    parts = [
++        f"`{identity.layerfs_commit}`",
++        f"CLI `{identity.cli_sha256}`",
++        f"daemon `{identity.daemon_sha256}`",
++    ]
++    if identity.bundle_sha256:
++        parts.append(f"bundle `{identity.bundle_sha256}`")
++    return f"{parts[0]}; {', '.join(parts[1:])}; `{identity.build_profile}` build"
+ 
+ 
+ def _fmt_image_row(identity: RunIdentity) -> str:
++    if not identity.has_image:
++        return f"none (native `{identity.machine}` host-process Sandbox; no container image)"
+     base = f"`{identity.image_tag}`, Id `{identity.image_id}`, recipe at `{identity.benchmark_commit}`"
+     extras: list[str] = []
+     if identity.image_fio_sha256:
+@@ -120,6 +128,16 @@ def _fmt_image_row(identity: RunIdentity) -> str:
+     return f"{base}; " + "; ".join(extras) if extras else base
+ 
+ 
++def format_machine_limitation(identity: RunIdentity) -> str:
++    """Format the standard machine + cache limitation bullet for Workspace speed reports."""
++    if identity.has_image:
++        return (
++            f"Machine: {identity.machine_spec} (`{identity.image_tag}` image); "
++            "timings are diagnostics with uncontrolled caches (INELIGIBLE)."
++        )
++    return f"Machine: {identity.machine_spec}; timings are diagnostics with uncontrolled caches (INELIGIBLE)."
++
++
+ def _fmt_machine_row(identity: RunIdentity) -> str:
+     return identity.machine_spec
+ 
+@@ -514,7 +532,7 @@ def render_storage_report(
+     is_pg = identity.store_backend == "postgresql"
+     store_line = (
+         identity.store_spec
+-        if is_pg
++        if (is_pg or identity.is_host_machine)
+         else "SQLite, `normal` profile, on this computer (file and init routes) or the `docker` machine (Workspace route), per the Route column"
+     )
+     size_source_note = (
+diff --git a/shared/src/runner.py b/shared/src/runner.py
+index bf6af39..7de0a79 100644
+--- a/shared/src/runner.py
++++ b/shared/src/runner.py
+@@ -15,7 +15,7 @@ import threading
+ import time
+ from typing import Any, Callable
+ 
+-from .cli import CallResult, LayerFSCLI, RunIdentity
++from .cli import CallResult, LayerFSCLI, RunIdentity, sandbox_create_args
+ from .generators import PrepResult
+ from .resources import CampaignCleanup, ResourceTracker, make_row_names
+ from .store import StoreBackend
+@@ -194,7 +194,7 @@ def run_workspace_one_shot(
+             )
+ 
+         sb_res = cli.call(
+-            ["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag],
++            sandbox_create_args(sandbox, identity),
+             timeout_s=60.0,
+         )
+         if not sb_res.ok:
+@@ -332,7 +332,7 @@ def run_repeat_cycles(
+             )
+ 
+         sb_res = cli.call(
+-            ["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag],
++            sandbox_create_args(sandbox, identity),
+             timeout_s=60.0,
+         )
+         if not sb_res.ok:
+@@ -576,7 +576,7 @@ def run_concurrent_commits(
+             )
+ 
+         sb_res = cli.call(
+-            ["sandbox", "create", sandbox, "--machine", identity.machine, "--image", identity.image_tag],
++            sandbox_create_args(sandbox, identity),
+             timeout_s=60.0,
+         )
+         if not sb_res.ok:
+diff --git a/shared/src/store.py b/shared/src/store.py
+index 582af32..ab9afd0 100644
+--- a/shared/src/store.py
++++ b/shared/src/store.py
+@@ -18,7 +18,7 @@ import subprocess
+ import time
+ from typing import Any, Callable, TYPE_CHECKING
+ 
+-from .cli import CallResult, LayerFSCLI, RunIdentity, load_env_metadata
++from .cli import CallResult, LayerFSCLI, RunIdentity, is_host_machine, load_env_metadata
+ 
+ if TYPE_CHECKING:
+     from .resources import ResourceTracker
+@@ -206,6 +206,14 @@ class SqliteStoreBackend(StoreBackend):
+         *,
+         timeout_s: float = 180.0,
+     ) -> CallResult:
++        if is_host_machine(machine):
++            return CallResult(
++                argv=[str(cli.cli_path), "store", "move", store, machine],
++                ok=True,
++                returncode=0,
++                duration_ms=0.0,
++                data={"moved_bytes": 0},
++            )
+         return cli.call(["store", "move", store, machine], timeout_s=timeout_s)
+ 
+     def remove(
+@@ -405,9 +413,27 @@ def resolve_store_context(
+     if store_kind not in VALID_STORES:
+         raise ValueError(f"unsupported store backend {store_kind!r}; expected one of {VALID_STORES}")
+     cli_path, layerfs_root, bundle_dir, identity = load_env_metadata(env_path)
+-    cli = LayerFSCLI(cli_path, layerfs_root, bundle_dir=bundle_dir)
++    extra_env: dict[str, str] = {}
++    unset_env: list[str] = []
++    if identity.macos_route == "nfs":
++        extra_env["LAYERFS_MACOS_ROUTE"] = "nfs"
++    elif identity.macos_route == "apfs":
++        extra_env["LAYERFS_MACOS_ROUTE"] = "apfs"
++    elif identity.macos_route == "auto":
++        unset_env.append("LAYERFS_MACOS_ROUTE")
++    cli = LayerFSCLI(
++        cli_path,
++        layerfs_root,
++        bundle_dir=bundle_dir,
++        extra_env=extra_env or None,
++        unset_env=unset_env,
++        json_output=identity.cli_json,
++    )
+     if store_kind == "sqlite":
+-        return cli, identity, SqliteStoreBackend()
++        sqlite_backend = SqliteStoreBackend()
++        if identity.campaign:
++            sqlite_backend.campaign = identity.campaign
++        return cli, identity, sqlite_backend
+ 
+     raw = json.loads(Path(env_path).read_text(encoding="utf-8"))
+     pg_raw = raw.get("postgresql")
+@@ -416,10 +442,13 @@ def resolve_store_context(
+     pg_cfg = PostgresConfig.from_dict(pg_raw)
+     if psql_runner is None and not pg_cfg.password_file.is_file():
+         raise FileNotFoundError(f"PostgreSQL password_file not found: {pg_cfg.password_file}")
++    pg_campaign = f"{identity.campaign}-postgresql" if identity.campaign else "postgresql"
+     pg_identity = replace(
+         identity,
+         store_spec=pg_cfg.format_store_spec(),
+         store_backend="postgresql",
+-        campaign="postgresql",
++        campaign=pg_campaign,
+     )
+-    return cli, pg_identity, PostgresStoreBackend(pg_cfg, psql_runner=psql_runner)
++    pg_backend = PostgresStoreBackend(pg_cfg, psql_runner=psql_runner)
++    pg_backend.campaign = pg_campaign
++    return cli, pg_identity, pg_backend
+diff --git a/shared/tests/test_shared.py b/shared/tests/test_shared.py
+index 2043ca7..b967cbd 100644
+--- a/shared/tests/test_shared.py
++++ b/shared/tests/test_shared.py
+@@ -12,7 +12,14 @@ import unittest
+ ROOT = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(ROOT))
+ 
+-from shared.src.cli import HostMetrics, LayerFSCLI, RunIdentity
++from shared.src.cli import (
++    HostMetrics,
++    LayerFSCLI,
++    RunIdentity,
++    capture_host_metrics,
++    resolve_input_cache,
++    sandbox_create_args,
++)
+ from shared.src.generators import (
+     SeededEditGenerator,
+     WholeFileUniqueTracker,
+@@ -20,6 +27,7 @@ from shared.src.generators import (
+     generate_tiny_files_tree,
+ )
+ from shared.src.report import (
++    format_machine_limitation,
+     grows_with_size,
+     render_call_speed_report,
+     render_storage_report,
+@@ -485,7 +493,7 @@ class SharedRunnerTests(unittest.TestCase):
+         self.assertTrue(all(r.ok for r in recs))
+         self.assertEqual(tr.leftovers, [])
+         calls = [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
+-        self.assertIn(["workspace", "cancel", "sb1:lane"], calls)
++        self.assertIn(["workspace", "cancel", "sb1:lane", "--json"], calls)
+ 
+     def test_store_arg_default_and_resolve_sqlite_ignores_pg_block(self) -> None:
+         import argparse
+@@ -719,6 +727,91 @@ class SharedRunnerTests(unittest.TestCase):
+         dest_sq = write_report(self.tmp, "2026-12-03", "compact", "a" * 40, st_md)
+         self.assertEqual(dest_sq, self.tmp / "result" / "2026-12-03" / "compact" / ("a" * 40) / "report.md")
+ 
++    def test_macos_host_cli_json_route_sandbox_and_reports(self) -> None:
++        import os
++        from unittest.mock import patch
++
++        env_path = self.tmp / "mac-env.json"
++        env_path.write_text(
++            json.dumps(
++                {
++                    "cli_path": str(self.cli_path),
++                    "layerfs_root": str(self.tmp / "mac-root"),
++                    "input_cache_dir": str(self.tmp / "mac-inputs"),
++                    "layerfs_commit": "335e32825" + "0" * 31,
++                    "cli_sha256": "a" * 64,
++                    "daemon_sha256": "b" * 64,
++                    "machine": "macos-host",
++                    "macos_route": "nfs",
++                    "machine_spec": "native `macos-host` (Apple M2, 8 CPUs / 16 GiB, NFS fallback route)",
++                    "store_spec": "SQLite, `normal` profile, on `macos-host` (NFS fallback route)",
++                    "host_arch": "arm64",
++                    "campaign": "macos-nfs",
++                }
++            ),
++            encoding="utf-8",
++        )
++        cli_nfs, ident_nfs, backend_nfs = resolve_store_context(env_path, "sqlite")
++        self.assertTrue(ident_nfs.is_host_machine)
++        self.assertFalse(ident_nfs.has_image)
++        self.assertEqual(backend_nfs.campaign, "macos-nfs")
++        self.assertEqual(cli_nfs._env().get("LAYERFS_MACOS_ROUTE"), "nfs")
++        self.assertEqual(resolve_input_cache(None, ident_nfs), self.tmp / "mac-inputs")
++        self.assertEqual(resolve_input_cache("/custom/cache", ident_nfs), Path("/custom/cache"))
++
++        sb_args = sandbox_create_args("sb_mac", ident_nfs)
++        self.assertEqual(sb_args, ["sandbox", "create", "sb_mac", "--machine", "macos-host"])
++        self.assertNotIn("--image", sb_args)
++        self.assertIn("--image", sandbox_create_args("sb_dk", self.identity))
++
++        # Auto route unsets LAYERFS_MACOS_ROUTE; apfs route pins LAYERFS_MACOS_ROUTE=apfs
++        env_auto = json.loads(env_path.read_text(encoding="utf-8"))
++        env_auto["macos_route"] = "auto"
++        env_auto["campaign"] = "macos-apfs"
++        env_auto_path = self.tmp / "mac-auto-env.json"
++        env_auto_path.write_text(json.dumps(env_auto), encoding="utf-8")
++        with patch.dict(os.environ, {"LAYERFS_MACOS_ROUTE": "nfs"}):
++            cli_auto, _, _ = resolve_store_context(env_auto_path, "sqlite")
++            self.assertNotIn("LAYERFS_MACOS_ROUTE", cli_auto._env())
++            self.assertEqual(cli_auto._env().get("LAYERFS_CALLER"), "layerfs-bench")
++
++        env_apfs = json.loads(env_path.read_text(encoding="utf-8"))
++        env_apfs["macos_route"] = "apfs"
++        env_apfs["campaign"] = "macos-apfs"
++        env_apfs_path = self.tmp / "mac-apfs-env.json"
++        env_apfs_path.write_text(json.dumps(env_apfs), encoding="utf-8")
++        cli_apfs, _, _ = resolve_store_context(env_apfs_path, "sqlite")
++        self.assertEqual(cli_apfs._env().get("LAYERFS_MACOS_ROUTE"), "apfs")
++
++        # SqliteStoreBackend.place_on_machine is a no-op on host machines
++        cli_apfs.extra_env = {"FAKE_LOG": str(self.log_path)}
++        move_res = backend_nfs.place_on_machine(cli_apfs, "s1", "macos-host")
++        self.assertTrue(move_res.ok)
++        self.assertEqual(move_res.data, {"moved_bytes": 0})
++        self.assertFalse(self.log_path.exists() and "store" in self.log_path.read_text(encoding="utf-8"))
++
++        # Host metrics skip Docker probe when include_docker=False
++        hm = capture_host_metrics(host_path=self.tmp, identity=ident_nfs)
++        self.assertIsNone(hm.docker_free_gib)
++
++        md = render_workspace_speed_report(
++            batch="fs-workspace-one-shot",
++            suite="large-file-edit",
++            issue=219,
++            date_str="2026-12-08",
++            identity=ident_nfs,
++            host_start=hm,
++            host_end=hm,
++            command_str="python3 fs-workspace-one-shot/large-file-edit/src/run.py --env mac-env.json",
++            rows=[WorkspaceRowResult("E1", "1 MiB", True, 10.0, 5.0, 12.0, 4.0)],
++            observations=["Obs"],
++            limitations=[format_machine_limitation(ident_nfs)],
++            cleanup=CampaignCleanup(),
++        )
++        self.assertIn("none (native `macos-host` host-process Sandbox; no container image)", md)
++        self.assertNotIn("Docker n/a", md)
++        self.assertNotIn("`` image", md)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
