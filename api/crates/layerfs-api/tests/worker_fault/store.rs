@@ -89,10 +89,7 @@ fn a_stalled_export_ends_and_gives_up_the_store() {
             branch: None,
             at: None,
             path: None,
-            build: layerfs_protocol::daemon::DaemonBuild {
-                stamp: "unknown".to_owned(),
-                sha256: [0; 32],
-            },
+            build: None,
             store_record: Some(worker_store::store_record(&placed.home)),
         }
         .encode()
@@ -333,7 +330,7 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
     layerfs_home::disk::write_record(
         &paths::worker_record(&home, "box"),
         &SdkValue::map([
-            ("address", SdkValue::text(&address.to_string())),
+            ("address", SdkValue::text(address.to_string())),
             ("secret", SdkValue::text(SECRET)),
         ]),
     )
@@ -352,7 +349,7 @@ fn a_move_install_lost_reply_returns_unknown_and_settles_without_resending() {
         "project.init",
         SdkValue::map([
             ("project", SdkValue::text("shop/api")),
-            ("folder", SdkValue::text(&folder.display().to_string())),
+            ("folder", SdkValue::text(folder.display().to_string())),
         ]),
     )
     .unwrap();

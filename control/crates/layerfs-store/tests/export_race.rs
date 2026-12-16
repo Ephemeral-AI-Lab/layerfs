@@ -71,6 +71,7 @@ fn export_to(home: &Path, dest: &Path) -> Result<SdkValue, String> {
             branch: None,
             at: None,
             build_against: None,
+            path: None,
         },
     )
     .map_err(|r| format!("{}: {}", r.code, r.message))
