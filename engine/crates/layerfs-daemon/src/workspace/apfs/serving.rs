@@ -8,7 +8,7 @@ use super::{
         OverlayDirtyContext,
     },
     lazy_http::LazyHttpServer,
-    manifest::{EntryKind, Manifest},
+    manifest::{EntryKind, Manifest, ManifestEntry},
     materialize::reset_to_installed,
     oracle::LazyScanOracle,
     plan::{join_os_path, plan_direct_commit_fast, DirectPlan, ManifestDelta},
@@ -36,24 +36,23 @@ use std::{
 
 const UNION_CLEAR_DELAY: Duration = Duration::from_millis(12);
 
-struct ClearState {
-    paused: bool,
-    done: bool,
-}
-
 pub(crate) struct UnionClearer {
     real_mnt: PathBuf,
     deadline: Instant,
-    shared: Arc<(Mutex<ClearState>, Condvar)>,
+    shared: Arc<(Mutex<(bool, bool)>, Condvar)>, // (paused, done)
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-fn clear_after_deadline(real_mnt: &Path, deadline: Instant, shared: &(Mutex<ClearState>, Condvar)) {
+fn clear_after_deadline(
+    real_mnt: &Path,
+    deadline: Instant,
+    shared: &(Mutex<(bool, bool)>, Condvar),
+) {
     let (lock, cv) = shared;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while !state.paused && !state.done {
+    while !state.0 && !state.1 {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-            state.done = true;
+            state.1 = true;
             let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
             return;
         };
@@ -61,8 +60,8 @@ fn clear_after_deadline(real_mnt: &Path, deadline: Instant, shared: &(Mutex<Clea
             .wait_timeout(state, left)
             .unwrap_or_else(|e| e.into_inner());
         state = guard;
-        if res.timed_out() && !state.paused && !state.done {
-            state.done = true;
+        if res.timed_out() && !state.0 && !state.1 {
+            state.1 = true;
             let _ = layerfs_os::process::clear_apfs_union_at(real_mnt);
             return;
         }
@@ -72,33 +71,24 @@ fn clear_after_deadline(real_mnt: &Path, deadline: Instant, shared: &(Mutex<Clea
 fn start_union_worker(
     real_mnt: PathBuf,
     deadline: Instant,
-    shared: Arc<(Mutex<ClearState>, Condvar)>,
+    shared: Arc<(Mutex<(bool, bool)>, Condvar)>,
 ) -> Option<JoinHandle<()>> {
-    let bg_mnt = real_mnt.clone();
-    let bg_shared = Arc::clone(&shared);
-    match std::thread::Builder::new()
+    let (bg_mnt, bg_shared) = (real_mnt.clone(), Arc::clone(&shared));
+    std::thread::Builder::new()
         .name("layerfs-apfs-clear-union".into())
         .spawn(move || clear_after_deadline(&bg_mnt, deadline, &bg_shared))
-    {
-        Ok(handle) => Some(handle),
-        Err(_) => {
+        .ok()
+        .or_else(|| {
             clear_after_deadline(&real_mnt, deadline, &shared);
             None
-        }
-    }
+        })
 }
 
 impl UnionClearer {
     pub(crate) fn spawn(mount_point: PathBuf) -> Self {
         let real_mnt = fs::canonicalize(&mount_point).unwrap_or(mount_point);
         let deadline = Instant::now() + UNION_CLEAR_DELAY;
-        let shared = Arc::new((
-            Mutex::new(ClearState {
-                paused: false,
-                done: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let worker = start_union_worker(real_mnt.clone(), deadline, Arc::clone(&shared));
         Self {
             real_mnt,
@@ -110,12 +100,8 @@ impl UnionClearer {
 
     pub(crate) fn pause(&self) {
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        let (lock, cv) = &*self.shared;
-        {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            state.paused = true;
-            cv.notify_all();
-        }
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).0 = true;
+        self.shared.1.notify_all();
         if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
@@ -126,23 +112,22 @@ impl UnionClearer {
         if worker.is_some() {
             return;
         }
-        let (lock, _) = &*self.shared;
         {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if state.done {
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.1 {
                 return;
             }
-            state.paused = false;
+            state.0 = false;
         }
         if Instant::now() >= self.deadline {
             clear_after_deadline(&self.real_mnt, self.deadline, &self.shared);
-            return;
+        } else {
+            *worker = start_union_worker(
+                self.real_mnt.clone(),
+                self.deadline,
+                Arc::clone(&self.shared),
+            );
         }
-        *worker = start_union_worker(
-            self.real_mnt.clone(),
-            self.deadline,
-            Arc::clone(&self.shared),
-        );
     }
 }
 
@@ -188,8 +173,21 @@ impl ApfsState {
         }
         &self.manifest
     }
+
+    fn apply_toggled(&mut self, work_dir: &Path, temp_dirs: &[Vec<u8>], toggled_files: &[Vec<u8>]) {
+        if !temp_dirs.is_empty() || !toggled_files.is_empty() {
+            let _ = self.ensure_manifest();
+            refresh_toggled_entries(
+                work_dir,
+                temp_dirs,
+                toggled_files,
+                Arc::make_mut(&mut self.manifest),
+            );
+        }
+    }
 }
 
+#[derive(Default)]
 pub(crate) struct DetachPlan {
     pub(crate) manifest: Option<Arc<Manifest>>,
     pub(crate) promote_root: Option<ObjectId>,
@@ -197,7 +195,25 @@ pub(crate) struct DetachPlan {
     pub(crate) clean_empty_pool: bool,
 }
 
-/// One mounted macOS APFSX Workspace owned by `Exported`.
+pub(crate) struct ApfsExportInit {
+    pub(crate) dev_node: String,
+    pub(crate) vol_dev: String,
+    pub(crate) mount_point: PathBuf,
+    pub(crate) image_path: PathBuf,
+    pub(crate) cache: Arc<ApfsCache>,
+    pub(crate) lazy_server: Option<Arc<LazyHttpServer>>,
+    pub(crate) lazy_oracle: Option<Arc<LazyScanOracle>>,
+    pub(crate) pooled: Option<PooledLease>,
+    pub(crate) union_clearer: Option<UnionClearer>,
+    pub(crate) allow_park: bool,
+    pub(crate) pristine_empty_pool: bool,
+    pub(crate) pristine_vol_stamp: Option<VolModStamp>,
+    pub(crate) base_root: ObjectId,
+    pub(crate) active_wal_pin: ActiveWalPin,
+    pub(crate) manifest: Arc<Manifest>,
+    pub(crate) promote_on_clean: Option<ObjectId>,
+}
+
 pub(crate) struct ApfsExport {
     dev_node: String,
     vol_dev: String,
@@ -215,45 +231,27 @@ pub(crate) struct ApfsExport {
 }
 
 impl ApfsExport {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        dev_node: String,
-        vol_dev: String,
-        mount_point: PathBuf,
-        image_path: PathBuf,
-        cache: Arc<ApfsCache>,
-        lazy_server: Option<Arc<LazyHttpServer>>,
-        lazy_oracle: Option<Arc<LazyScanOracle>>,
-        pooled: Option<PooledLease>,
-        union_clearer: Option<UnionClearer>,
-        allow_park: bool,
-        pristine_empty_pool: bool,
-        pristine_vol_stamp: Option<VolModStamp>,
-        base_root: ObjectId,
-        active_wal_pin: ActiveWalPin,
-        manifest: Arc<Manifest>,
-        promote_on_clean: Option<ObjectId>,
-    ) -> Self {
+    pub(crate) fn new(init: ApfsExportInit) -> Self {
         Self {
-            dev_node,
-            vol_dev,
-            mount_point,
-            image_path,
-            cache,
-            lazy_server,
-            lazy_oracle,
-            pooled,
-            union_clearer,
-            allow_park,
-            pristine_empty_pool,
+            dev_node: init.dev_node,
+            vol_dev: init.vol_dev,
+            mount_point: init.mount_point,
+            image_path: init.image_path,
+            cache: init.cache,
+            lazy_server: init.lazy_server,
+            lazy_oracle: init.lazy_oracle,
+            pooled: init.pooled,
+            union_clearer: init.union_clearer,
+            allow_park: init.allow_park,
+            pristine_empty_pool: init.pristine_empty_pool,
             state: Mutex::new(ApfsState {
-                manifest,
+                manifest: init.manifest,
                 pending_deltas: Vec::new(),
-                base_root,
-                active_wal_pin: Some(active_wal_pin),
+                base_root: init.base_root,
+                active_wal_pin: Some(init.active_wal_pin),
                 base_has_wal: None,
-                clean_commit_root: promote_on_clean,
-                pristine_vol_stamp,
+                clean_commit_root: init.promote_on_clean,
+                pristine_vol_stamp: init.pristine_vol_stamp,
                 desynced: None,
             }),
             syncs: AtomicU64::new(0),
@@ -261,22 +259,21 @@ impl ApfsExport {
     }
 
     fn replace_active_wal_pin(&self, new_key: Option<ObjectId>) {
-        let new_pin = new_key.map(|key| ActiveWalPin::new(self.cache.clone(), key));
+        let new_pin = new_key.map(|k| ActiveWalPin::new(self.cache.clone(), k));
         let old_pin = self
             .state
             .lock()
             .ok()
-            .and_then(|mut state| std::mem::replace(&mut state.active_wal_pin, new_pin));
+            .and_then(|mut s| std::mem::replace(&mut s.active_wal_pin, new_pin));
         if let Some(old) = old_pin {
             old.supersede();
         }
     }
 
     fn is_pristine_clean(&self, state: &ApfsState) -> bool {
-        let Some(initial_stamp) = state.pristine_vol_stamp else {
-            return false;
-        };
-        volume_mod_stamp(&self.mount_point).ok() == Some(initial_stamp)
+        state
+            .pristine_vol_stamp
+            .is_some_and(|stamp| volume_mod_stamp(&self.mount_point).ok() == Some(stamp))
     }
 
     pub(crate) fn work(&self) -> MountWork {
@@ -297,8 +294,6 @@ impl ApfsExport {
         }
     }
 
-    /// Scans `mount_point` against `Manifest` and prepares a direct-commit
-    /// plan while holding no overlay write locks.
     pub(crate) fn prepare_commit(&self, workspace: &BoundWorkspace) -> Result<DirectPlan, String> {
         let mut state = self
             .state
@@ -323,8 +318,6 @@ impl ApfsExport {
         )
     }
 
-    /// Runs a prepared direct-from-APFSX Commit without staging payloads into
-    /// the Workspace overlay. Updates `Manifest` only after publication succeeds.
     pub(crate) fn execute_commit(
         &self,
         workspace: &BoundWorkspace,
@@ -332,190 +325,152 @@ impl ApfsExport {
         plan: DirectPlan,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let work_dir = self.mount_point.clone();
-        match plan {
-            DirectPlan::Unchanged => workspace.commit_direct(options, false, |ctx, _| {
-                let local_root = ObjectId::from_bytes(&ctx.capture.base_root).map_err(|error| {
-                    crate::store::CommitError::Content {
+        let DirectPlan::Changed(mut change_plan) = plan else {
+            return workspace.commit_direct(options, false, |ctx, _| {
+                ObjectId::from_bytes(&ctx.capture.base_root)
+                    .map(FilesystemRootId)
+                    .map_err(|error| crate::store::CommitError::Content {
                         error,
                         provider: None,
-                    }
-                })?;
-                Ok(FilesystemRootId(local_root))
-            }),
-            DirectPlan::Changed(mut change_plan) => {
-                let manifest_delta = change_plan.manifest_delta.take();
-                let next_full = if manifest_delta.is_none() {
-                    let full = std::mem::replace(
-                        &mut change_plan.next_manifest,
-                        Manifest {
-                            root_serial: 0,
-                            root_mode: 0,
-                            root_mtime_sec: 0,
-                            root_mtime_nsec: 0,
-                            entries: BTreeMap::new(),
-                        },
-                    );
-                    let has_wal = manifest_has_wal(&full);
-                    Some((full, has_wal))
-                } else {
-                    None
-                };
-                let temp_dirs = change_plan.temp_dirs.clone();
-                let toggled_files = change_plan.toggled_files.clone();
-                let delta_has_wal = manifest_delta.as_ref().is_some_and(|delta| {
-                    delta
-                        .upserted
-                        .iter()
-                        .any(|(rel, entry)| is_wal_file_entry(rel, entry.kind))
-                });
-                let init_base_has_wal = if manifest_delta.is_some() && !delta_has_wal {
-                    self.state
-                        .lock()
-                        .ok()
-                        .and_then(|state| {
-                            state
-                                .base_has_wal
-                                .is_none()
-                                .then(|| Arc::clone(&state.manifest))
-                        })
-                        .map(|manifest| manifest_has_wal(&manifest))
-                } else {
-                    None
-                };
-                let scratch_root = self
-                    .image_path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(std::env::temp_dir);
-                let res = workspace.commit_direct(options, true, move |ctx, consumer| {
-                    produce_direct_root(&work_dir, &scratch_root, &change_plan, ctx, consumer)
-                })?;
+                    })
+            });
+        };
 
-                if res.replaced.is_none() {
-                    if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) =
-                        res.history
-                    {
-                        let mut committed_has_wal = false;
-                        let mut rescan_manifest: Option<Arc<Manifest>> = None;
-                        if let Ok(mut state) = self.state.lock() {
-                            if let Some(delta) = manifest_delta {
-                                let mut need_rescan = false;
-                                let prior_has_wal = if delta_has_wal {
-                                    true
-                                } else {
-                                    match (state.base_has_wal, init_base_has_wal) {
-                                        (Some(has), _) => has,
-                                        (None, Some(has)) => {
-                                            has || state.pending_deltas.iter().any(|d| {
-                                                d.upserted.iter().any(|(rel, entry)| {
-                                                    is_wal_file_entry(rel, entry.kind)
-                                                })
-                                            })
-                                        }
-                                        (None, None) => {
-                                            need_rescan = true;
-                                            false
-                                        }
-                                    }
-                                };
-                                let delta_clears_wal = !delta_has_wal
-                                    && prior_has_wal
-                                    && delta.upserted.iter().any(|(rel, entry)| {
-                                        entry.kind != EntryKind::File
-                                            && is_wal_file_entry(rel, EntryKind::File)
-                                    });
-                                state.pending_deltas.push(delta);
-                                if !temp_dirs.is_empty() || !toggled_files.is_empty() {
-                                    let _ = state.ensure_manifest();
-                                    refresh_toggled_entries(
-                                        &self.mount_point,
-                                        &temp_dirs,
-                                        &toggled_files,
-                                        Arc::make_mut(&mut state.manifest),
-                                    );
-                                }
-                                if delta_clears_wal || need_rescan {
-                                    let _ = state.ensure_manifest();
-                                    rescan_manifest = Some(Arc::clone(&state.manifest));
-                                } else {
-                                    committed_has_wal = delta_has_wal || prior_has_wal;
-                                }
-                            } else if let Some((full, has_wal)) = next_full {
-                                if let Some(ref oracle) = self.lazy_oracle {
-                                    oracle.disable();
-                                }
-                                state.pending_deltas.clear();
-                                state.manifest = Arc::new(full);
-                                if !temp_dirs.is_empty() || !toggled_files.is_empty() {
-                                    refresh_toggled_entries(
-                                        &self.mount_point,
-                                        &temp_dirs,
-                                        &toggled_files,
-                                        Arc::make_mut(&mut state.manifest),
-                                    );
-                                }
-                                committed_has_wal = has_wal;
-                            }
-                            state.base_root = record.root;
-                            if rescan_manifest.is_none() {
-                                state.base_has_wal = Some(committed_has_wal);
-                            }
-                            // Any committed live mutation may leave host-only APFS
-                            // state (xattrs, ACLs, BSD flags) on root/dirs/files;
-                            // never park, recycle, or promote a mutated volume.
-                            state.clean_commit_root = None;
-                            state.pristine_vol_stamp = None;
-                        }
-                        if let Some(man) = rescan_manifest {
-                            committed_has_wal = manifest_has_wal(&man);
-                            if let Ok(mut state) = self.state.lock() {
-                                state.base_has_wal = Some(committed_has_wal);
-                            }
-                        }
-                        let new_wal_key = committed_has_wal
-                            .then(|| {
-                                workspace
-                                    .operation()
-                                    .ok()
-                                    .and_then(|op| op.workspace().base().ok())
-                                    .map(|base| content_cache_key(&base))
-                            })
-                            .flatten();
-                        self.replace_active_wal_pin(new_wal_key);
-                        if let Some(key) = new_wal_key {
-                            self.cache.mark_wal_root(key);
-                        }
-                    }
-                } else if let (Some((shown, _)), Ok(mut state)) = (res.replaced, self.state.lock())
-                {
-                    // The live tree is the constructed root; `apply_installed`
-                    // patches it from there to the installed one, and only its
-                    // full reset disables the lazy oracle.
-                    if let Some(delta) = manifest_delta {
-                        state.pending_deltas.push(delta);
-                    } else if let Some((full, _)) = next_full {
-                        state.pending_deltas.clear();
-                        state.manifest = Arc::new(full);
-                    }
-                    let _ = state.ensure_manifest();
-                    if !temp_dirs.is_empty() || !toggled_files.is_empty() {
-                        refresh_toggled_entries(
-                            &self.mount_point,
-                            &temp_dirs,
-                            &toggled_files,
-                            Arc::make_mut(&mut state.manifest),
-                        );
-                    }
-                    state.base_root = shown;
-                    state.clean_commit_root = None;
-                    state.pristine_vol_stamp = None;
+        let manifest_delta = change_plan.manifest_delta.take();
+        let next_full = manifest_delta.is_none().then(|| {
+            let full = std::mem::replace(
+                &mut change_plan.next_manifest,
+                Manifest {
+                    root_serial: 0,
+                    root_mode: 0,
+                    root_mtime_sec: 0,
+                    root_mtime_nsec: 0,
+                    entries: BTreeMap::new(),
+                },
+            );
+            let has_wal = manifest_has_wal(&full);
+            (full, has_wal)
+        });
+        let (temp_dirs, toggled_files) = (
+            change_plan.temp_dirs.clone(),
+            change_plan.toggled_files.clone(),
+        );
+        let delta_has_wal = manifest_delta.as_ref().is_some_and(|d| {
+            d.upserted
+                .iter()
+                .any(|(rel, e)| is_wal_file_entry(rel, e.kind))
+        });
+        let init_base_has_wal = (manifest_delta.is_some() && !delta_has_wal)
+            .then(|| {
+                self.state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.base_has_wal.is_none().then(|| Arc::clone(&s.manifest)))
+                    .map(|m| manifest_has_wal(&m))
+            })
+            .flatten();
+
+        let scratch_root = self
+            .image_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let res = workspace.commit_direct(options, true, move |ctx, consumer| {
+            produce_direct_root(&work_dir, &scratch_root, &change_plan, ctx, consumer)
+        })?;
+
+        if let Some((shown, _)) = res.replaced {
+            if let Ok(mut state) = self.state.lock() {
+                if let Some(delta) = manifest_delta {
+                    state.pending_deltas.push(delta);
+                } else if let Some((full, _)) = next_full {
+                    state.pending_deltas.clear();
+                    state.manifest = Arc::new(full);
                 }
-                Ok(res)
+                let _ = state.ensure_manifest();
+                state.apply_toggled(&self.mount_point, &temp_dirs, &toggled_files);
+                state.base_root = shown;
+                state.clean_commit_root = None;
+                state.pristine_vol_stamp = None;
+            }
+            return Ok(res);
+        }
+
+        if let Some(layerfs_history::CommitOutcome::Committed { ref record, .. }) = res.history {
+            let (mut committed_has_wal, mut rescan_manifest) = (false, None);
+            if let Ok(mut state) = self.state.lock() {
+                if let Some(delta) = manifest_delta {
+                    let mut need_rescan = false;
+                    let prior_has_wal = if delta_has_wal {
+                        true
+                    } else {
+                        match (state.base_has_wal, init_base_has_wal) {
+                            (Some(has), _) => has,
+                            (None, Some(has)) => {
+                                has || state.pending_deltas.iter().any(|d| {
+                                    d.upserted
+                                        .iter()
+                                        .any(|(rel, e)| is_wal_file_entry(rel, e.kind))
+                                })
+                            }
+                            (None, None) => {
+                                need_rescan = true;
+                                false
+                            }
+                        }
+                    };
+                    let clears_wal = !delta_has_wal
+                        && prior_has_wal
+                        && delta.upserted.iter().any(|(rel, e)| {
+                            e.kind != EntryKind::File && is_wal_file_entry(rel, EntryKind::File)
+                        });
+                    state.pending_deltas.push(delta);
+                    state.apply_toggled(&self.mount_point, &temp_dirs, &toggled_files);
+                    if clears_wal || need_rescan {
+                        let _ = state.ensure_manifest();
+                        rescan_manifest = Some(Arc::clone(&state.manifest));
+                    } else {
+                        committed_has_wal = delta_has_wal || prior_has_wal;
+                    }
+                } else if let Some((full, has_wal)) = next_full {
+                    if let Some(ref oracle) = self.lazy_oracle {
+                        oracle.disable();
+                    }
+                    state.pending_deltas.clear();
+                    state.manifest = Arc::new(full);
+                    state.apply_toggled(&self.mount_point, &temp_dirs, &toggled_files);
+                    committed_has_wal = has_wal;
+                }
+                state.base_root = record.root;
+                if rescan_manifest.is_none() {
+                    state.base_has_wal = Some(committed_has_wal);
+                }
+                state.clean_commit_root = None;
+                state.pristine_vol_stamp = None;
+            }
+            if let Some(man) = rescan_manifest {
+                committed_has_wal = manifest_has_wal(&man);
+                if let Ok(mut state) = self.state.lock() {
+                    state.base_has_wal = Some(committed_has_wal);
+                }
+            }
+            let new_wal_key = committed_has_wal
+                .then(|| {
+                    workspace
+                        .operation()
+                        .ok()
+                        .and_then(|op| op.workspace().base().ok())
+                        .map(|base| content_cache_key(&base))
+                })
+                .flatten();
+            self.replace_active_wal_pin(new_wal_key);
+            if let Some(key) = new_wal_key {
+                self.cache.mark_wal_root(key);
             }
         }
+        Ok(res)
     }
 
-    /// Computes live APFSX uncommitted diffs without touching `overlay.sqlite`.
     pub(crate) fn diff_summary(&self) -> Result<ApfsDiffSummary, String> {
         let mut state = self
             .state
@@ -529,7 +484,6 @@ impl ApfsExport {
         diff_live_with_oracle(&self.mount_point, man, self.lazy_oracle.as_deref())
     }
 
-    /// Builds a `DirtyReport` directly from APFSX state without overlay staging.
     pub(crate) fn dirty_report(
         &self,
         token: WorkspaceToken,
@@ -559,7 +513,6 @@ impl ApfsExport {
         )
     }
 
-    /// Whether the lazy scan oracle still prunes; `None` without one.
     pub(crate) fn lazy_oracle_enabled(&self) -> Option<bool> {
         Some(self.lazy_oracle.as_ref()?.enabled())
     }
@@ -568,8 +521,6 @@ impl ApfsExport {
         has_conflict_markers(&self.mount_point, rel_slash_path)
     }
 
-    /// Reconciles the live APFSX tree when a merged Commit installed a root
-    /// different from what the Workspace previously showed.
     pub(crate) fn apply_installed(
         &self,
         workspace: &BoundWorkspace,
@@ -629,37 +580,19 @@ impl ApfsExport {
         Ok(())
     }
 
-    /// Decides right before a normal detach whether this volume can be promoted
-    /// into `apfs-cache`, parked in the daemon's warm volume cache, or returned
-    /// cleanly to the empty pool.
-    ///
-    /// All three reuse/caching channels share one O(1) volume-pristine gate:
-    /// `ATTR_VOL_INFO | ATTR_CMN_MODTIME` (~15 µs) must still equal the stamp
-    /// recorded immediately after pristine mount setup, and no committed or
-    /// installed live mutation may have occurred on the volume. Any host-only
-    /// metadata write (xattr, ACL, BSD flags, root/dir metadata) advances the
-    /// APFS volume modification clock and disqualifies reuse/promotion.
     pub(crate) fn prepare_detach_plan(&self, discard: bool) -> DetachPlan {
-        let empty = || DetachPlan {
-            manifest: None,
-            promote_root: None,
-            park_root: None,
-            clean_empty_pool: false,
-        };
         let Ok(state) = self.state.lock() else {
-            return empty();
+            return DetachPlan::default();
         };
         if self.lazy_server.is_some() || !self.is_pristine_clean(&state) {
-            return empty();
+            return DetachPlan::default();
         }
         if self.pooled.is_some() {
-            let clean_empty_pool =
-                !discard && self.pristine_empty_pool && state.manifest.entries.is_empty();
             return DetachPlan {
-                manifest: None,
-                promote_root: None,
-                park_root: None,
-                clean_empty_pool,
+                clean_empty_pool: !discard
+                    && self.pristine_empty_pool
+                    && state.manifest.entries.is_empty(),
+                ..DetachPlan::default()
             };
         }
         let promote_root = state
@@ -667,7 +600,7 @@ impl ApfsExport {
             .filter(|root| !self.cache.has_cached_root(*root));
         let park_root = (!discard && self.allow_park).then_some(state.base_root);
         if promote_root.is_none() && park_root.is_none() {
-            return empty();
+            return DetachPlan::default();
         }
         DetachPlan {
             manifest: Some(state.manifest.clone()),
@@ -715,8 +648,6 @@ impl ApfsExport {
         out
     }
 
-    /// Disposes, parks, releases, or promotes the detached image and removes
-    /// the mount dir unless it was an explicit adopted `--path` target.
     pub(crate) fn finish_after_detach(
         &self,
         plan: Option<DetachPlan>,
@@ -727,16 +658,16 @@ impl ApfsExport {
             .state
             .lock()
             .ok()
-            .and_then(|mut state| state.active_wal_pin.take());
+            .and_then(|mut s| s.active_wal_pin.take());
         drop(old_pin);
         if !adopted {
             let _ = fs::remove_dir(&self.mount_point);
         }
         if let Some(lease) = &self.pooled {
-            let clean_empty = plan.as_ref().is_some_and(|p| p.clean_empty_pool);
+            let clean = plan.as_ref().is_some_and(|p| p.clean_empty_pool);
             self.cache
                 .pool()
-                .release_empty(lease.clone(), clean_empty, &self.cache);
+                .release_empty(lease.clone(), clean, &self.cache);
             return;
         }
         if let Some(force) = async_eject_force {
@@ -748,47 +679,58 @@ impl ApfsExport {
             });
             return;
         }
-        let Some(plan) = plan else {
-            self.cache.unlink_async(self.image_path.clone());
-            return;
-        };
-        let DetachPlan {
-            manifest,
+        let Some(DetachPlan {
+            manifest: Some(manifest),
             promote_root,
             park_root,
             ..
-        } = plan;
-        match (park_root, promote_root, manifest) {
-            (Some(park_root), prom_opt, Some(manifest)) => {
-                if let Some(prom_root) = prom_opt {
-                    self.cache
-                        .promote_clean_image_cloned(&self.image_path, &manifest, prom_root);
-                }
-                self.cache.pool().park_clean(
-                    ParkedVolume {
-                        root_id: park_root,
-                        dev_node: self.dev_node.clone(),
-                        vol_dev: self.vol_dev.clone(),
-                        image_path: self.image_path.clone(),
-                        manifest,
-                    },
-                    &self.cache,
-                );
-            }
-            (None, Some(root), Some(manifest)) => {
+        }) = plan
+        else {
+            self.cache.unlink_async(self.image_path.clone());
+            return;
+        };
+        if let Some(park_root) = park_root {
+            if let Some(prom) = promote_root {
                 self.cache
-                    .promote_clean_image(&self.image_path, &manifest, root);
+                    .promote_clean_image(&self.image_path, &manifest, prom, true);
             }
-            _ => {
-                self.cache.unlink_async(self.image_path.clone());
-            }
+            self.cache.pool().park_clean(
+                ParkedVolume {
+                    root_id: park_root,
+                    dev_node: self.dev_node.clone(),
+                    vol_dev: self.vol_dev.clone(),
+                    image_path: self.image_path.clone(),
+                    manifest,
+                },
+                &self.cache,
+            );
+        } else if let Some(root) = promote_root {
+            self.cache
+                .promote_clean_image(&self.image_path, &manifest, root, false);
+        } else {
+            self.cache.unlink_async(self.image_path.clone());
         }
     }
 }
 
-/// Refreshes `ctime` only on entries whose permissions commit actually toggled,
-/// and only while live `(ino, mode, size, mtime)` still match the committed plan
-/// so concurrent writes to unreadable files are never swallowed.
+fn try_refresh_file_ctime(work_dir: &Path, rel: &[u8], entry: &mut ManifestEntry) -> bool {
+    let Ok(meta) = fs::symlink_metadata(join_os_path(work_dir, rel)) else {
+        return false;
+    };
+    if meta.is_file()
+        && meta.ino() == entry.apfs_ino
+        && (meta.mode() & 0o777) == entry.mode
+        && meta.size() == entry.size
+        && meta.mtime() == entry.mtime_sec
+        && u32::try_from(meta.mtime_nsec()).unwrap_or(0) == entry.mtime_nsec
+    {
+        entry.ctime_sec = meta.ctime();
+        entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+        return true;
+    }
+    false
+}
+
 pub fn refresh_toggled_entries(
     work_dir: &Path,
     temp_dirs: &[Vec<u8>],
@@ -796,62 +738,38 @@ pub fn refresh_toggled_entries(
     manifest: &mut Manifest,
 ) {
     for rel in temp_dirs {
-        if let Some(entry) = manifest.entries.get_mut(rel) {
-            if entry.kind == EntryKind::Dir && entry.mode & 0o100 == 0 {
-                let full = join_os_path(work_dir, rel);
-                if let Ok(meta) = fs::symlink_metadata(&full) {
-                    if meta.is_dir()
-                        && meta.ino() == entry.apfs_ino
-                        && (meta.mode() & 0o1777) == entry.mode
-                    {
-                        entry.ctime_sec = meta.ctime();
-                        entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
-                    }
+        if let Some(entry) = manifest
+            .entries
+            .get_mut(rel)
+            .filter(|e| e.kind == EntryKind::Dir && e.mode & 0o100 == 0)
+        {
+            if let Ok(meta) = fs::symlink_metadata(join_os_path(work_dir, rel)) {
+                if meta.is_dir()
+                    && meta.ino() == entry.apfs_ino
+                    && (meta.mode() & 0o1777) == entry.mode
+                {
+                    entry.ctime_sec = meta.ctime();
+                    entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
                 }
             }
         }
     }
-
     let mut refreshed_inos: HashSet<u64> = HashSet::new();
     for rel in toggled_files {
-        let Some(entry) = manifest.entries.get_mut(rel) else {
-            continue;
-        };
-        if entry.kind != EntryKind::File || entry.mode & 0o400 != 0 {
-            continue;
-        }
-        let full = join_os_path(work_dir, rel);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
-        };
-        if meta.is_file()
-            && meta.ino() == entry.apfs_ino
-            && (meta.mode() & 0o777) == entry.mode
-            && meta.size() == entry.size
-            && meta.mtime() == entry.mtime_sec
-            && u32::try_from(meta.mtime_nsec()).unwrap_or(0) == entry.mtime_nsec
+        if let Some(entry) = manifest
+            .entries
+            .get_mut(rel)
+            .filter(|e| e.kind == EntryKind::File && e.mode & 0o400 == 0)
         {
-            entry.ctime_sec = meta.ctime();
-            entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
-            refreshed_inos.insert(entry.apfs_ino);
+            if try_refresh_file_ctime(work_dir, rel, entry) {
+                refreshed_inos.insert(entry.apfs_ino);
+            }
         }
     }
     if !refreshed_inos.is_empty() {
         for (rel, entry) in manifest.entries.iter_mut() {
             if entry.kind == EntryKind::File && refreshed_inos.contains(&entry.apfs_ino) {
-                let full = join_os_path(work_dir, rel);
-                if let Ok(meta) = fs::symlink_metadata(&full) {
-                    if meta.is_file()
-                        && meta.ino() == entry.apfs_ino
-                        && (meta.mode() & 0o777) == entry.mode
-                        && meta.size() == entry.size
-                        && meta.mtime() == entry.mtime_sec
-                        && u32::try_from(meta.mtime_nsec()).unwrap_or(0) == entry.mtime_nsec
-                    {
-                        entry.ctime_sec = meta.ctime();
-                        entry.ctime_nsec = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
-                    }
-                }
+                try_refresh_file_ctime(work_dir, rel, entry);
             }
         }
     }

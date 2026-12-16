@@ -125,7 +125,7 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
 - **16 KiB / 64 GiB sparse-raw templates, pre-staged Sandbox devices, warm
   parked clean volumes & synthetic APFSX (`synth_blank.rs`, `pool.rs`,
   `synth.rs`, `synth_walk.rs`, `synth_btree.rs`, `synth_template.rs`,
-  `lazy_http.rs`, `lazy_cache.rs`, `oracle.rs`, `ejector.rs`, `service.rs`):**
+  `lazy_http.rs`, `oracle.rs`, `ejector.rs`, `service.rs`):**
   - **Pure-Rust blank APFSX templates (`synth_blank.rs`, `image.rs`):** Blank
     Case-Sensitive APFS (`APFSX`) sparse raw templates (`template-16k.raw`:
     64 GiB / 16 KiB blocks, atomically upgrading older 16 GiB files on disk;
@@ -155,14 +155,14 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
     with `MNT_UNION` and clears `MNT_UNION` asynchronously after the 12 ms
     `fseventsd` window via `UnionClearer`. Initial
     Workspace mounts atomically claim the matching slot (`take_prestaged_16k`
-    for `Empty` and `take_prestaged_tiny16k` for `Tiny16k`, both rejecting and
+    for `Empty` and `Tiny16k`, rejecting and
     ejecting any pre-staged 16 KiB image smaller than `64 GiB`;
     `take_prestaged_root` for that cached root only); when a mount does not
     claim `pre-root.meta` (cached miss, cold/General miss, `Empty`/`Tiny16k`,
     or `ColdNfs`), `try_attach_apfs` / `attach_apfs` promptly ejects and
     unlinks `pre-root.meta` / `root.raw` (`discard_prestaged_root`, overlapped
     in `attach_apfs`'s attach scope), and any remaining unclaimed slots are
-    ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown_idle`), and
+    ejected on `ApfsPool::drop`, `SIGTERM` (`shutdown(true)`), and
     `layerfs-sandbox` `macos/mounts.rs::detach`.
   - **Content-keyed warm cache, parked clean volumes & `Arc<Manifest>` LRU
     (`pool.rs`, `image.rs`):** Cached root images, parked volumes, pre-staged
@@ -189,8 +189,7 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
     size `<= 1 MiB`, no subdirectories):** Empty roots (`0` entries) are served
     from a 64 GiB / 16 KiB-block sparse-raw container pool (`template-16k.raw`,
     adopting `pre-16k.meta` when available, adding fresh APFS slices via
-    `newfs_apfs -A -e` synchronously in `acquire_empty` when no pre-created
-    slice is ready, pre-provisioning after retired slices once idle, and
+    `newfs_apfs -A -e` in `acquire_empty` when no ready slice is available, and
     rotating off-path after 12 retired slices or `> 64 MiB` physical usage).
     Tiny flat non-empty roots (`1..=16` entries whose regular-file lengths sum
     to `<= 1 MiB`, no subdirectories) check the warm parked volume and
@@ -267,38 +266,30 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
     Workspaces) and the `SIGTERM` hook cancel any unstarted debounced prime
     immediately and wait at most 3 s (`EXIT_WAIT`) for an already-running
     priming.
-  - **Cold non-empty roots** load the cached sparse blocks of 64 GiB
-    `template.raw` via `SEEK_DATA`/`SEEK_HOLE` (advancing the latest checkpoint
-    — `NXSB` copies, checkpoint map, and ephemeral objects listed in it — `16`
-    xids ahead of `template.xid` so kernel APFS skips walking the entire tree
-    as recently changed state on mount), open a reusable pool of up to 8
-    read-only SQLite `AuxStoreReader` connections (`open_aux_pool`), walk the
-    base tree with parallel BFS frontier waves (`synth_walk.rs`) and parallel
-    batched `AuxStoreReader::file_lengths`, and synthesize valid
-    Fletcher-64-sealed multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF`
-    B-trees using a flat byte arena (`KvArena` + inline `sort_key` + parallel
-    leaf sealing in `synth_btree.rs`, `st_ino = 16 + serial`,
+  - **Cold non-empty roots** ensure 64 GiB `template.raw` exists on disk and
+    build a matching blank `ApfsTemplate` layout in RAM (`ApfsTemplate::from_capacity`,
+    advancing the checkpoint `16` xids ahead of `XID_INIT` so kernel APFS skips
+    walking the entire tree as recently changed state on mount), open a reusable
+    pool of up to 8 read-only SQLite `AuxStoreReader` connections (`open_aux_pool`),
+    walk the base tree with parallel BFS frontier waves (`synth_walk.rs`) and
+    batched `file_lengths`, and synthesize valid Fletcher-64-sealed multi-level
+    `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees using a flat byte arena
+    (`KvArena` + inline `sort_key` in `synth_btree.rs`, `st_ino = 16 + serial`,
     `change_time = min(mtime, now - 2s)`), allocating file data extents in BFS
     lexicographic order for Git repositories (top-level `.git/`) and DFS APFS
     `readdir` hash order (`order_files_for_apfs_readdir`) for plain directory
     trees so kernel read-ahead streams sequentially over HTTP. Trees `<= 160 MiB`
-    (`LOCAL_SYNTH_MAX_BYTES`) clone 64 GiB `template.raw` into `ws-<ns>.raw`, write
+    (`LOCAL_SYNTH_MAX_BYTES`) write a fresh sparse `ws-<ns>.raw` directly with
     metadata blocks and multi-reader data extents (direct `whole_file_bytes` slice
     copy or `RangeCursor`), and overlap in-process `di2_attach` with
     `prepare_serials` + `kernel_mount`, promoting into
     `<machine>/apfs-cache/roots/` on clean unmount. Trees `> 160 MiB` (e.g.
-    100k-file repos or 1 GiB+ files) overlap `LazyHttpServer::start_pending` +
-    `attach_lazy_http` concurrently with `synthesize_root` (`try_overlapped_lazy_attach`,
-    answering `HEAD /image.raw` immediately and unblocking `GET` the instant
-    `publish_backing` finishes), serving synthesized metadata blocks directly
-    with zero-copy vectored writes (`try_write_direct_meta`) and serving file
-    extents with **zero eager materialization** via a dual cache (`lazy_cache.rs`:
-    64 MiB byte-budgeted `SmallFileCache` for files `<= 256 KiB` with forward
-    32-file (`<= 256 KiB`) batch coalescing over `read_canonical_batch`
-    and stride-gated 2-wave disk-order prefetch across 2–4 `AuxStoreReader`
-    workers, and 128 MiB `16 × 8 MiB` single-flight `WindowCache` with proactive
-    32 MiB startup prefetch for large files) paired with a local DiskImages2 CoW
-    `.shadow` file (never promoted as a standalone base image).
+    100k-file repos or 1 GiB+ files) serve synthesized metadata blocks and file
+    extents with **zero eager materialization** over a loopback HTTP/1.1 Keep-Alive
+    Range server (`lazy_http.rs`) backed by a unified 128 MiB single-flight
+    `WindowCache` (`8 MiB` windows, fast whole-file reads for small files) paired
+    with a local DiskImages2 CoW `.shadow` file (never promoted as a standalone
+    base image).
   - Filename hashing (`apfs_utf8_name_hash` in `synth_btree.rs`) takes an
     ASCII fast path and applies standard Unicode NFD (`unicode-normalization`)
     over UTF-32LE codepoints for all valid APFSX UTF-8 names (`<= 255` bytes,
@@ -308,10 +299,10 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
     synthetic subset (such as negative mtimes, hardlinked symlinks, oversized
     symlink targets, or metadata capacity limits) return
     `SynthOutcome::Unsupported` without retrying the 64 GiB template and fall
-    back cleanly to pipelined batched POSIX extraction (`materialize.rs`).
+    back cleanly to batched POSIX extraction (`materialize.rs`).
 - **Parallel `openat(2)` / `getattrlistbulk(2)` diff, Lazy Block-Access Oracle
   & direct Commit (`oracle.rs`, `scan.rs`, `plan.rs`, `commit.rs`,
-  `commit_large.rs`, `inspect.rs`, `reconcile.rs`, `serving.rs`, `service.rs`):**
+  `inspect.rs`, `reconcile.rs`, `serving.rs`, `service.rs`):**
   Untouched volumes short-circuit `status`, `dirty`, and `commit` in `~15 µs`
   via `is_pristine_clean` (`volume_mod_stamp`). Modified lazy HTTP mounts pass
   a sound `LazyScanOracle` (`oracle.rs`) bound to `LazyHttpServer`'s lock-free
@@ -353,11 +344,10 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
   regular file or symbolic link named `/.fseventsd` or `/.Trashes`, a
   `/.fseventsd` holding anything else (such as `/.fseventsd/no_log`), or any
   user file/symlink/non-UID entry under `/.Trashes/` stays a change like any
-  other entry. `commit_large.rs` enables `F_RDAHEAD`
-  and runs parallel multi-core Pass-1 BLAKE3 Merkle-subtree hashing (up to 8
-  `pread` workers over aligned 4 MiB subtrees via `blake3::hazmat`) for Guard-F1
-  `file_roots` deduplication followed on miss by pipelined Pass-2 streaming
-  construction (`construct_stream_pipelined`, `4 × 4 MiB` readahead ring) so
+  other entry. `commit.rs` enables `F_RDAHEAD`
+  and runs two-pass large-file construction (Pass-1 streaming BLAKE3 for Guard-F1
+  `file_roots` deduplication followed on miss by Pass-2 `BufReader` streaming
+  construction via `construct_stream` with inline BLAKE3 hashing) so
   concurrent overwrites never pair a stale Pass-1 digest with new chunks. Small
   updates (`<= 256`
   items) run `update_filesystem` with in-memory ordering (`None`), while larger
@@ -390,8 +380,7 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
   does `hdiutil detach` ask `diskarbitrationd` to eject it; `-force` is kept
   for explicit forced teardown (forced unmount, startup reclaim of an ended
   daemon's images, Sandbox stop/delete after `umount -f`). Non-promoted detached workspace images
-  (`.raw`, `.asif`, `.shadow`) are unlinked by `DiskEjector` or an RAII
-  `FileReaper` joined on `ApfsCache::drop` after `rmdir(mount_point)` completes
+  (`.raw`, `.shadow`) are unlinked by `DiskEjector` after `rmdir(mount_point)` completes
   synchronously.
   Mount-table checks use non-blocking `getfsstat(MNT_NOWAIT)`. Startup reclaim
   (`reclaim_work`) and `layerfs-sandbox` crash cleanup eject any leftover

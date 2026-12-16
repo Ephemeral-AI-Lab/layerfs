@@ -6,9 +6,10 @@ use super::{
     manifest::Manifest,
     materialize::{join_rel, materialize_root},
     oracle::LazyScanOracle,
+    plan::join_os_path,
     pool::PooledLease,
     prime::{classify_flat_root, ColdNfsRoute, FlatRootKind},
-    serving::{ApfsExport, UnionClearer},
+    serving::{ApfsExport, ApfsExportInit, UnionClearer},
     synth::{open_aux_pool, synthesize_root, SynthOutcome, LOCAL_SYNTH_MAX_BYTES},
     wal_roots::ActiveWalPin,
 };
@@ -30,9 +31,7 @@ use layerfs_protocol::daemon::{
 };
 use std::{
     collections::HashMap,
-    ffi::OsStr,
     fs,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -43,6 +42,8 @@ pub(in crate::workspace) enum ApfsAttach {
     Exported(Exported),
     ColdNfs(Option<(layerfs_content::ObjectId, Option<u64>)>, u64),
 }
+
+type AttachedTarget = (String, String, Option<PooledLease>);
 
 impl Service {
     pub(in crate::workspace) fn try_attach_apfs(
@@ -72,14 +73,6 @@ impl Service {
         }
     }
 
-    /// Attaches a macOS Workspace as a CoW-cloned Case-Sensitive APFS (`APFSX`)
-    /// sparse raw volume directly at the selected mount point (default or `--path`).
-    ///
-    /// - Cache hit: overlaps `clonefile + hdiutil attach` with Manifest load,
-    ///   serial preparation and `kernel_mount`, then mounts via `mount_apfs`.
-    /// - Cache miss (cold first mount): attaches `template.raw` ONCE and
-    ///   materializes directly into `mount_point` (hot UBC, zero double-attach),
-    ///   promoting the image into `apfs-cache` upon clean unmount.
     pub(in crate::workspace) fn attach_apfs(
         &self,
         serving: &ExportServing,
@@ -100,7 +93,7 @@ impl Service {
         };
         let Some(text) = directory
             .to_str()
-            .filter(|text| text.len() <= MOUNT_DIRECTORY_LIMIT)
+            .filter(|t| t.len() <= MOUNT_DIRECTORY_LIMIT)
             .map(str::to_owned)
         else {
             return Err(Stop::Unattached(kernel_failure(
@@ -109,21 +102,21 @@ impl Service {
                 "mount directory exceeds the control record bound",
             )));
         };
-        let unknown = |failure: Failure| {
-            if failure.uncertain() {
-                Stop::Unknown(failure)
+        let unknown = |f: Failure| {
+            if f.uncertain() {
+                Stop::Unknown(f)
             } else {
-                Stop::Unattached(failure)
+                Stop::Unattached(f)
             }
         };
 
         let operation = workspace
             .operation()
-            .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
+            .map_err(|e| Stop::Unattached(Failure::Workspace(e)))?;
         let base = operation
             .workspace()
             .base()
-            .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
+            .map_err(|e| Stop::Unattached(Failure::Workspace(e)))?;
         let root_serial = base.root().root_inode().serial();
         let root_id = content_cache_key(&base);
         let active_wal_pin = ActiveWalPin::new(cache.clone(), root_id);
@@ -141,32 +134,21 @@ impl Service {
         let mut prebuilt_manifest: Option<Arc<Manifest>> = None;
         let mut lazy_server: Option<Arc<LazyHttpServer>> = None;
         let mut lazy_oracle: Option<Arc<LazyScanOracle>> = None;
-        let mut is_warm = false;
-        let mut is_parked = false;
-        let mut is_tiny16k = false;
-        let mut claimed_prestaged_root = false;
+        let (mut is_warm, mut is_parked, mut is_tiny16k, mut claimed_root) =
+            (false, false, false, false);
 
         let attach_job = if let Some(parked) = cache.pool().take_parked(root_id) {
             ws_img = parked.image_path;
             prebuilt_manifest = Some(parked.manifest);
-            is_warm = true;
-            is_parked = true;
+            (is_warm, is_parked) = (true, true);
             AttachJob::Immediate((parked.dev_node, parked.vol_dev, None))
         } else if let Some((base_img, man_path)) = cache.cached_base_paths(root_id) {
-            let ext = if base_img.extension().and_then(|e| e.to_str()) == Some("asif") {
-                "asif"
-            } else {
-                "raw"
-            };
-            ws_img = cache.workspace_image_path(token.namespace, ext);
+            ws_img = cache.workspace_image_path(token.namespace, "raw");
             warm_man_path = Some(man_path);
             is_warm = true;
-            match (ext == "raw")
-                .then(|| cache.take_prestaged_root(root_id, &ws_img))
-                .flatten()
-            {
+            match cache.take_prestaged_root(root_id, &ws_img) {
                 Some((whole, vol)) => {
-                    claimed_prestaged_root = true;
+                    claimed_root = true;
                     AttachJob::Immediate((whole, vol, None))
                 }
                 None => AttachJob::CloneLocal(base_img),
@@ -174,8 +156,8 @@ impl Service {
         } else if let Some(primed) = cache.get_primed_lazy(root_id) {
             ws_img = cache.workspace_image_path(token.namespace, "shadow");
             let (server, tracker) = LazyHttpServer::start(primed.backing, workspace.clone())
-                .map_err(|detail| {
-                    Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", detail))
+                .map_err(|d| {
+                    Stop::Unattached(kernel_failure(ControlCode::Failed, "attach:apfs", d))
                 })?;
             let url = server.url();
             lazy_server = Some(Arc::new(server));
@@ -190,12 +172,12 @@ impl Service {
                 FlatRootKind::Tiny16k => {
                     is_tiny16k = true;
                     ws_img = cache.workspace_image_path(token.namespace, "raw");
-                    if let Some((whole, vol)) = cache.take_prestaged_tiny16k(&ws_img) {
+                    if let Some((whole, vol)) = cache.take_prestaged_16k(&ws_img) {
                         AttachJob::Immediate((whole, vol, None))
                     } else {
-                        let tpl_16k = cache.ensure_16k_raw_template().map_err(|detail| {
-                            Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
-                        })?;
+                        let tpl_16k = cache
+                            .ensure_16k_raw_template()
+                            .map_err(|d| Stop::Unattached(attach_apfs_failure("attach:apfs", d)))?;
                         AttachJob::CloneLocal(tpl_16k)
                     }
                 }
@@ -215,34 +197,32 @@ impl Service {
                         )
                     });
                     match synth_try {
+                        Ok(SynthOutcome::Synthesized(img)) if img.prefers_local_raw() => {
+                            ws_img = cache.workspace_image_path(token.namespace, "raw");
+                            img.write_local_raw(&ws_img, &aux_pool, operation.ports())
+                                .map_err(|d| {
+                                    let _ = fs::remove_file(&ws_img);
+                                    Stop::Unattached(attach_apfs_failure("attach:apfs", d))
+                                })?;
+                            prebuilt_manifest = Some(Arc::new(img.manifest));
+                            AttachJob::ExistingLocal
+                        }
                         Ok(SynthOutcome::Synthesized(img)) => {
-                            if img.prefers_local_raw() {
-                                ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                img.write_local_raw(&ws_img, &aux_pool, operation.ports())
-                                    .map_err(|detail| {
-                                        let _ = fs::remove_file(&ws_img);
-                                        Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
+                            ws_img = cache.workspace_image_path(token.namespace, "shadow");
+                            let (server, tracker) =
+                                LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
+                                    .map_err(|d| {
+                                        Stop::Unattached(kernel_failure(
+                                            ControlCode::Failed,
+                                            "attach:apfs",
+                                            d,
+                                        ))
                                     })?;
-                                prebuilt_manifest = Some(Arc::new(img.manifest));
-                                AttachJob::ExistingLocal
-                            } else {
-                                ws_img = cache.workspace_image_path(token.namespace, "shadow");
-                                let (server, tracker) =
-                                    LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
-                                        .map_err(|detail| {
-                                            Stop::Unattached(kernel_failure(
-                                                ControlCode::Failed,
-                                                "attach:apfs",
-                                                detail,
-                                            ))
-                                        })?;
-                                let url = server.url();
-                                lazy_server = Some(Arc::new(server));
-                                lazy_oracle =
-                                    img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
-                                prebuilt_manifest = Some(Arc::new(img.manifest));
-                                AttachJob::LazyUrl(url)
-                            }
+                            let url = server.url();
+                            lazy_server = Some(Arc::new(server));
+                            lazy_oracle = img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
+                            prebuilt_manifest = Some(Arc::new(img.manifest));
+                            AttachJob::LazyUrl(url)
                         }
                         Ok(SynthOutcome::Unsupported(reason)) if !reason.can_materialize() => {
                             cache.discard_prestaged_root();
@@ -251,10 +231,9 @@ impl Service {
                             let _ = self.hold_target(token, None);
                             return Ok(ApfsAttach::ColdNfs(None, root_serial));
                         }
-                        Ok(SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_))
-                        | Err(_) => {
-                            let tpl_raw = cache.ensure_64g_template().map_err(|detail| {
-                                Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
+                        _ => {
+                            let tpl_raw = cache.ensure_64g_template().map_err(|d| {
+                                Stop::Unattached(attach_apfs_failure("attach:apfs", d))
                             })?;
                             ws_img = cache.workspace_image_path(token.namespace, "raw");
                             AttachJob::CloneLocal(tpl_raw)
@@ -264,77 +243,67 @@ impl Service {
             }
         };
 
-        // Overlap in-process `DiskImages2` attach with Manifest load, serial
-        // preparation, overlay `kernel_mount`, and ejection of any unclaimed
-        // pre-staged cached root.
         let (attach_res, prep_res) = std::thread::scope(|scope| {
             let cache_ref = cache.as_ref();
-            let discard_handle =
-                (!claimed_prestaged_root && cache_ref.has_prestaged_root()).then(|| {
-                    std::thread::Builder::new()
-                        .name("layerfs-apfs-discard-root".into())
-                        .spawn_scoped(scope, move || cache_ref.discard_prestaged_root())
-                });
-            if matches!(discard_handle, Some(Err(_))) {
+            let discard = (!claimed_root && cache_ref.has_prestaged_root()).then(|| {
+                std::thread::Builder::new()
+                    .name("layerfs-apfs-discard-root".into())
+                    .spawn_scoped(scope, move || cache_ref.discard_prestaged_root())
+            });
+            if matches!(discard, Some(Err(_))) {
                 cache_ref.discard_prestaged_root();
             }
             let ws_ref = &ws_img;
-            let attach_handle = match attach_job {
-                AttachJob::Immediate(ready) => Ok(EitherAttach::Immediate(ready)),
-                job => std::thread::Builder::new()
-                    .name("layerfs-apfs-attach".into())
-                    .spawn_scoped(
-                        scope,
-                        move || -> Result<(String, String, Option<PooledLease>), String> {
-                            match job {
-                                AttachJob::PoolEmpty => {
-                                    let lease = cache_ref.pool().acquire_empty(cache_ref)?;
-                                    Ok((lease.dev_node.clone(), lease.vol_dev.clone(), Some(lease)))
+            let (imm, spawned) = match attach_job {
+                AttachJob::Immediate(ready) => (Some(ready), None),
+                job => (
+                    None,
+                    Some(
+                        std::thread::Builder::new()
+                            .name("layerfs-apfs-attach".into())
+                            .spawn_scoped(scope, move || -> Result<AttachedTarget, String> {
+                                match job {
+                                    AttachJob::PoolEmpty => {
+                                        let l = cache_ref.pool().acquire_empty(cache_ref)?;
+                                        Ok((l.dev_node.clone(), l.vol_dev.clone(), Some(l)))
+                                    }
+                                    AttachJob::CloneLocal(src) => cache_ref
+                                        .attach_local(&src, ws_ref)
+                                        .map(|(d, v)| (d, v, None)),
+                                    AttachJob::ExistingLocal => {
+                                        cache_ref.attach_existing(ws_ref).map(|(d, v)| (d, v, None))
+                                    }
+                                    AttachJob::LazyUrl(url) => cache_ref
+                                        .attach_lazy_http(&url, ws_ref)
+                                        .map(|(d, v)| (d, v, None)),
+                                    AttachJob::Immediate(_) => unreachable!(),
                                 }
-                                AttachJob::CloneLocal(src) => {
-                                    let (d, v) = cache_ref.attach_local(&src, ws_ref)?;
-                                    Ok((d, v, None))
-                                }
-                                AttachJob::ExistingLocal => {
-                                    let (d, v) = cache_ref.attach_existing(ws_ref)?;
-                                    Ok((d, v, None))
-                                }
-                                AttachJob::LazyUrl(url) => {
-                                    let (d, v) = cache_ref.attach_lazy_http(&url, ws_ref)?;
-                                    Ok((d, v, None))
-                                }
-                                AttachJob::Immediate(_) => unreachable!(),
-                            }
-                        },
-                    )
-                    .map(EitherAttach::Spawned),
+                            }),
+                    ),
+                ),
             };
 
             let prep =
                 (|| -> Result<(Option<Arc<Manifest>>, layerfs_overlay::KernelMount), Stop> {
-                    let cached_manifest = match warm_man_path.as_deref() {
-                        Some(man_path) => {
-                            Some(cache_ref.load_cached_manifest(root_id, man_path).map_err(
-                                |e| {
-                                    Stop::Unattached(kernel_failure(
-                                        ControlCode::Failed,
-                                        "attach:apfs",
-                                        format!("read apfs manifest: {e}"),
-                                    ))
-                                },
-                            )?)
-                        }
-                        None => None,
-                    };
+                    let cached_manifest = warm_man_path
+                        .as_deref()
+                        .map(|p| {
+                            cache_ref.load_cached_manifest(root_id, p).map_err(|e| {
+                                Stop::Unattached(kernel_failure(
+                                    ControlCode::Failed,
+                                    "attach:apfs",
+                                    format!("read apfs manifest: {e}"),
+                                ))
+                            })
+                        })
+                        .transpose()?;
                     if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
                         let failure = match operation.ports().failure() {
                             Ok(Some(cause)) => match cause.as_ref() {
-                                crate::store::PortError::History(error) => {
-                                    Failure::History(error.clone())
-                                }
+                                crate::store::PortError::History(h) => Failure::History(h.clone()),
                                 _ => Failure::Workspace(error),
                             },
-                            Ok(None) | Err(_) => Failure::Workspace(error),
+                            _ => Failure::Workspace(error),
                         };
                         return Err(unknown(failure));
                     }
@@ -345,58 +314,68 @@ impl Service {
                             format!("mount directory {text}: {error}"),
                         )));
                     }
-                    let mount =
-                        match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+                    let mount = self
+                        .job(workspace.route(), |client: &crate::OwnerClient, route| {
                             client.kernel_mount(route, root_serial)
-                        }) {
-                            Ok(mount) => mount,
-                            Err(failure) => {
-                                remove(&directory);
-                                return Err(unknown(failure));
-                            }
-                        };
+                        })
+                        .map_err(|failure| {
+                            remove(&directory);
+                            unknown(failure)
+                        })?;
                     Ok((cached_manifest, mount))
                 })();
 
-            let attach_out = match attach_handle {
-                Ok(EitherAttach::Immediate(ready)) => Ok(ready),
-                Ok(EitherAttach::Spawned(h)) => h
+            let attach_out = match (imm, spawned) {
+                (Some(ready), _) => Ok(ready),
+                (_, Some(Ok(h))) => h
                     .join()
                     .unwrap_or_else(|_| Err("apfs attach thread panicked".to_owned())),
-                Err(e) => Err(format!("spawn apfs attach thread: {e}")),
+                (_, Some(Err(e))) => Err(format!("spawn apfs attach thread: {e}")),
+                (None, None) => unreachable!(),
             };
             (attach_out, prep)
         });
 
-        let (cached_manifest, mount) = match prep_res {
-            Ok(pair) => pair,
-            Err(stop) => {
-                if let Ok((dev, _, pooled)) = attach_res {
-                    if let Some(lease) = pooled {
-                        cache.pool().release_empty(lease, true, cache);
+        let cleanup_device = |attached: Option<(String, Option<PooledLease>)>,
+                              mounted: bool,
+                              img: &Path,
+                              srv: &Option<Arc<LazyHttpServer>>| {
+            if let Some((dev, pooled)) = attached {
+                if let Some(lease) = pooled {
+                    if mounted {
+                        let _ = cache.unmount_only_checked(&directory, None, true);
+                    }
+                    cache.pool().release_empty(lease, !mounted, cache);
+                } else {
+                    if mounted {
+                        let _ = cache.detach_image_checked(&directory, None, &dev, true);
                     } else {
                         let _ = cache.eject_device(&dev, false);
                     }
+                    if !img.as_os_str().is_empty() {
+                        let _ = fs::remove_file(img);
+                    }
                 }
-                if let Some(ref srv) = lazy_server {
-                    srv.stop();
-                }
-                if !ws_img.as_os_str().is_empty() {
-                    let _ = fs::remove_file(&ws_img);
-                }
-                return Err(stop);
+            } else if !img.as_os_str().is_empty() {
+                let _ = fs::remove_file(img);
+            }
+            if let Some(ref s) = srv {
+                s.stop();
             }
         };
 
+        let (cached_manifest, mount) = match prep_res {
+            Ok(pair) => pair,
+            Err(stop) => {
+                let attached = attach_res.ok().map(|(d, _, p)| (d, p));
+                cleanup_device(attached, false, &ws_img, &lazy_server);
+                return Err(stop);
+            }
+        };
         let (dev_node, vol_dev, pooled_lease) = match attach_res {
             Ok(triple) => triple,
             Err(detail) => {
-                if let Some(ref srv) = lazy_server {
-                    srv.stop();
-                }
-                if !ws_img.as_os_str().is_empty() {
-                    let _ = fs::remove_file(&ws_img);
-                }
+                cleanup_device(None, false, &ws_img, &lazy_server);
                 remove(&directory);
                 return Err(self.unwind_export(
                     workspace,
@@ -410,20 +389,11 @@ impl Service {
             ws_img = lease.image_path.clone();
         }
 
-        let known_manifest = prebuilt_manifest.or(cached_manifest);
         let clear_union = !is_parked && pooled_lease.is_none() && !is_tiny16k;
         let mounted_union = match cache.mount_volume(&vol_dev, &directory, false) {
-            Ok(mounted_union) => mounted_union,
+            Ok(u) => u,
             Err(detail) => {
-                if let Some(lease) = pooled_lease {
-                    cache.pool().release_empty(lease, true, cache);
-                } else {
-                    let _ = cache.eject_device(&dev_node, false);
-                    let _ = fs::remove_file(&ws_img);
-                }
-                if let Some(ref srv) = lazy_server {
-                    srv.stop();
-                }
+                cleanup_device(Some((dev_node, pooled_lease)), false, &ws_img, &lazy_server);
                 remove(&directory);
                 return Err(self.unwind_export(
                     workspace,
@@ -436,87 +406,57 @@ impl Service {
         let union_clearer =
             (clear_union && mounted_union).then(|| UnionClearer::spawn(directory.clone()));
 
-        let mut manifest = match known_manifest {
-            Some(m) => m,
-            None => match materialize_root(&base, operation.ports(), &directory) {
-                Ok(m) => Arc::new(m),
-                Err(detail) => {
-                    drop(union_clearer);
-                    if let Some(lease) = pooled_lease {
-                        let _ = cache.unmount_only(&directory, true);
-                        cache.pool().release_empty(lease, false, cache);
-                    } else {
-                        let _ = cache.detach_image(&directory, &dev_node, true);
-                        let _ = fs::remove_file(&ws_img);
-                    }
-                    if let Some(ref srv) = lazy_server {
-                        srv.stop();
-                    }
-                    remove(&directory);
-                    return Err(self.unwind_export(
-                        workspace,
-                        mount,
-                        None,
-                        attach_apfs_failure("attach:apfs", detail),
-                    ));
-                }
-            },
-        };
-        drop(operation);
+        let setup_res = (|| -> Result<(Arc<Manifest>, bool), Failure> {
+            let mut manifest = match prebuilt_manifest.or(cached_manifest) {
+                Some(m) => m,
+                None => Arc::new(
+                    materialize_root(&base, operation.ports(), &directory)
+                        .map_err(|d| attach_apfs_failure("attach:apfs", d))?,
+                ),
+            };
+            drop(operation);
+            let had_whiteouts = self
+                .apply_bind_whiteouts(workspace, &directory, &mut manifest)
+                .map_err(|d| kernel_failure(ControlCode::Failed, "attach:apfs", d))?;
+            Ok((manifest, had_whiteouts))
+        })();
 
-        let had_whiteouts = match self.apply_bind_whiteouts(workspace, &directory, &mut manifest) {
-            Ok(had) => had,
-            Err(detail) => {
+        let (manifest, had_whiteouts) = match setup_res {
+            Ok(pair) => pair,
+            Err(failure) => {
                 drop(union_clearer);
-                if let Some(lease) = pooled_lease {
-                    let _ = cache.unmount_only(&directory, true);
-                    cache.pool().release_empty(lease, false, cache);
-                } else {
-                    let _ = cache.detach_image(&directory, &dev_node, true);
-                    let _ = fs::remove_file(&ws_img);
-                }
-                if let Some(ref srv) = lazy_server {
-                    srv.stop();
-                }
+                cleanup_device(Some((dev_node, pooled_lease)), true, &ws_img, &lazy_server);
                 remove(&directory);
-                return Err(self.unwind_export(
-                    workspace,
-                    mount,
-                    None,
-                    kernel_failure(ControlCode::Failed, "attach:apfs", detail),
-                ));
+                return Err(self.unwind_export(workspace, mount, None, failure));
             }
         };
+
         let allow_park = !had_whiteouts && lazy_server.is_none() && pooled_lease.is_none();
         let pristine_empty_pool =
             !had_whiteouts && pooled_lease.is_some() && manifest.entries.is_empty();
-        let promote_on_clean = if !is_warm && allow_park {
-            Some(root_id)
-        } else {
-            None
-        };
+        let promote_on_clean = (!is_warm && allow_park).then_some(root_id);
         let pristine_vol_stamp = (!had_whiteouts)
             .then(|| layerfs_os::process::volume_mod_stamp(&directory).ok())
             .flatten();
 
-        let apfs = Arc::new(ApfsExport::new(
+        let apfs = Arc::new(ApfsExport::new(ApfsExportInit {
             dev_node,
             vol_dev,
-            directory,
-            ws_img,
-            cache.clone(),
+            mount_point: directory,
+            image_path: ws_img,
+            cache: cache.clone(),
             lazy_server,
             lazy_oracle,
-            pooled_lease,
+            pooled: pooled_lease,
             union_clearer,
             allow_park,
             pristine_empty_pool,
             pristine_vol_stamp,
-            root_id,
+            base_root: root_id,
             active_wal_pin,
             manifest,
             promote_on_clean,
-        ));
+        }));
         Ok(ApfsAttach::Exported(Exported {
             backend: ExportBackend::Apfs(apfs),
             mount,
@@ -527,9 +467,6 @@ impl Service {
         }))
     }
 
-    /// Removes from the freshly mounted APFSX volume any base paths hidden by
-    /// `remove_file` marker whiteouts that `bind` wrote into the overlay.
-    /// Returns `Ok(true)` if any whiteout was applied.
     fn apply_bind_whiteouts(
         &self,
         workspace: &BoundWorkspace,
@@ -543,15 +480,13 @@ impl Service {
         if state.dirty_directory_entries == 0 {
             return Ok(false);
         }
-        let mut dir_paths: HashMap<u64, Vec<u8>> = HashMap::new();
-        dir_paths.insert(manifest.root_serial, Vec::new());
+        let mut dir_paths: HashMap<u64, Vec<u8>> = HashMap::from([(manifest.root_serial, vec![])]);
         for (rel, entry) in &manifest.entries {
             if entry.kind == super::manifest::EntryKind::Dir {
                 dir_paths.insert(entry.serial, rel.clone());
             }
         }
-        let mut hidden: Vec<Vec<u8>> = Vec::new();
-        let mut after: Option<(u64, Vec<u8>)> = None;
+        let (mut hidden, mut after) = (Vec::new(), None);
         loop {
             let window = self
                 .job(route, |client, route| {
@@ -573,15 +508,14 @@ impl Service {
         }
         let manifest_mut = Arc::make_mut(manifest);
         for rel in hidden {
-            let full = join_rel_path(mount_point, &rel);
+            let full = join_os_path(mount_point, &rel);
             if let Ok(meta) = fs::symlink_metadata(&full) {
-                if meta.is_dir() {
+                let res = if meta.is_dir() {
                     fs::remove_dir_all(&full)
-                        .map_err(|e| format!("whiteout remove_dir_all {}: {e}", full.display()))?;
                 } else {
                     fs::remove_file(&full)
-                        .map_err(|e| format!("whiteout remove_file {}: {e}", full.display()))?;
-                }
+                };
+                res.map_err(|e| format!("whiteout remove {}: {e}", full.display()))?;
             }
             manifest_mut.entries.retain(|k, _| {
                 k != &rel
@@ -593,14 +527,12 @@ impl Service {
         Ok(true)
     }
 
-    /// Returns the `ApfsExport` attached to `token`, if any.
     pub(crate) fn apfs_export(
         &self,
         token: WorkspaceToken,
     ) -> Result<Option<Arc<ApfsExport>>, Failure> {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-        let value = bound(&entries, token)?;
-        Ok(match &value.kernel {
+        Ok(match &bound(&entries, token)?.kernel {
             Kernel::Exported(exported) => match &exported.backend {
                 ExportBackend::Apfs(apfs) => Some(apfs.clone()),
                 ExportBackend::Nfs(_) => None,
@@ -609,7 +541,6 @@ impl Service {
         })
     }
 
-    /// Returns the `(ApfsExport, BoundWorkspace)` mounted at `directory`, if any.
     pub(crate) fn apfs_export_by_directory(
         &self,
         directory: &str,
@@ -617,16 +548,21 @@ impl Service {
         let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         Ok(entries.values().find_map(|entry| match entry {
             Entry::Bound(value) => match &value.kernel {
-                Kernel::Exported(exported) if exported.ready.directory == directory => {
-                    match &exported.backend {
-                        ExportBackend::Apfs(apfs) => Some((apfs.clone(), value.workspace.clone())),
-                        ExportBackend::Nfs(_) => None,
-                    }
-                }
+                Kernel::Exported(exp) if exp.ready.directory == directory => match &exp.backend {
+                    ExportBackend::Apfs(apfs) => Some((apfs.clone(), value.workspace.clone())),
+                    ExportBackend::Nfs(_) => None,
+                },
                 _ => None,
             },
             Entry::Binding => None,
         }))
+    }
+
+    fn export_already_unmounted(&self, guard: &ExportGuard<'_>) -> bool {
+        guard.exported().tracked
+            && self.export.as_ref().is_some_and(|s| {
+                matches!(s.is_mounted(&guard.exported().ready.directory), Ok(false))
+            })
     }
 
     pub(crate) fn unmount_apfs(
@@ -656,27 +592,19 @@ impl Service {
                     format!("client reported the mount busy; no terminal effect: {detail}"),
                 ));
             }
-            DetachOutcome::Failed(detail) => {
-                let gone = export_guard.exported().tracked
-                    && self.export.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.is_mounted(&export_guard.exported().ready.directory),
-                            Ok(false)
-                        )
-                    });
-                if !gone {
-                    apfs.resume_union_clear();
-                    let exported = export_guard.disarm();
-                    return Err(self.keep_export(
-                        token,
-                        TeardownStage::Detach,
-                        format!("client unmount: {detail}"),
-                        exported,
-                        None,
-                        true,
-                    ));
-                }
+            DetachOutcome::Failed(detail) if !self.export_already_unmounted(&export_guard) => {
+                apfs.resume_union_clear();
+                let exported = export_guard.disarm();
+                return Err(self.keep_export(
+                    token,
+                    TeardownStage::Detach,
+                    format!("client unmount: {detail}"),
+                    exported,
+                    None,
+                    true,
+                ));
             }
+            DetachOutcome::Failed(_) => {}
         }
         let exported = export_guard.disarm();
         let adopted = exported.adopted;
@@ -699,33 +627,25 @@ impl Service {
         let async_eject = !apfs.is_pooled();
         match apfs.detach(true, false, async_eject) {
             DetachOutcome::Detached => {}
-            other => {
-                let gone = export_guard.exported().tracked
-                    && self.export.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.is_mounted(&export_guard.exported().ready.directory),
-                            Ok(false)
-                        )
-                    });
-                if !gone {
-                    apfs.resume_union_clear();
-                    let (detach, detail) = match other {
-                        DetachOutcome::Busy(detail) => (DetachDisposition::Busy, detail),
-                        DetachOutcome::Failed(detail) => (DetachDisposition::Failed, detail),
-                        DetachOutcome::Detached => unreachable!(),
-                    };
-                    facts.detach = detach;
-                    let exported = export_guard.disarm();
-                    return Err(self.keep_export(
-                        token,
-                        TeardownStage::Detach,
-                        format!("forced client unmount: {detail}"),
-                        exported,
-                        Some(facts),
-                        true,
-                    ));
-                }
+            other if !self.export_already_unmounted(&export_guard) => {
+                apfs.resume_union_clear();
+                let (detach, detail) = match other {
+                    DetachOutcome::Busy(d) => (DetachDisposition::Busy, d),
+                    DetachOutcome::Failed(d) => (DetachDisposition::Failed, d),
+                    DetachOutcome::Detached => unreachable!(),
+                };
+                facts.detach = detach;
+                let exported = export_guard.disarm();
+                return Err(self.keep_export(
+                    token,
+                    TeardownStage::Detach,
+                    format!("forced client unmount: {detail}"),
+                    exported,
+                    Some(facts),
+                    true,
+                ));
             }
+            _ => {}
         }
         facts.detach = DetachDisposition::Detached;
         let exported = export_guard.disarm();
@@ -815,13 +735,6 @@ impl Service {
     }
 }
 
-type AttachedTarget = (String, String, Option<PooledLease>);
-
-enum EitherAttach<'scope> {
-    Immediate(AttachedTarget),
-    Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
-}
-
 fn attach_apfs_failure(stage: &'static str, detail: String) -> Failure {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("no space left on device") || lower.contains("os error 28") {
@@ -835,12 +748,4 @@ fn attach_apfs_failure(stage: &'static str, detail: String) -> Failure {
     } else {
         kernel_failure(ControlCode::Failed, stage, detail)
     }
-}
-
-fn join_rel_path(root: &Path, rel: &[u8]) -> PathBuf {
-    let mut p = root.to_path_buf();
-    for part in rel.split(|b| *b == b'/') {
-        p.push(OsStr::from_bytes(part));
-    }
-    p
 }

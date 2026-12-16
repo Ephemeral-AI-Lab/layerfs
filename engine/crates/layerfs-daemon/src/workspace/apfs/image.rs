@@ -4,15 +4,17 @@ use super::{
     ejector::{DiskEjector, EjectJob},
     manifest::Manifest,
     oracle::LazyDirOracleSpec,
-    pool::{ApfsPool, FileReaper},
+    pool::{reclaim_prestaged_entry, ApfsPool},
     prime::Primer,
     synth_blank::write_blank_apfsx_template,
     synth_template::{ApfsTemplate, LazyImageBacking},
     wal_roots::WalRoots,
 };
 use layerfs_content::ObjectId;
-use nix::fcntl::{Flock, FlockArg};
-use nix::libc;
+use nix::{
+    fcntl::{Flock, FlockArg},
+    libc,
+};
 use std::{
     collections::VecDeque,
     fmt,
@@ -27,10 +29,8 @@ use std::{
 };
 
 const HDIUTIL: &str = "/usr/bin/hdiutil";
-/// Sparse virtual capacity of 64 GiB APFSX images (~1-4 MiB physical when empty).
 const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
-
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -38,11 +38,6 @@ pub(crate) enum DetachOutcome {
     Detached,
     Busy(String),
     Failed(String),
-}
-
-struct CmdOut {
-    success: bool,
-    text: String,
 }
 
 type MemManifestEntry = (ObjectId, SystemTime, Arc<Manifest>);
@@ -59,7 +54,6 @@ pub(crate) struct ApfsCache {
     pub(super) cache_root: PathBuf,
     work_root: PathBuf,
     pub(super) helper_wait: Duration,
-    reaper: Arc<FileReaper>,
     ejector: Arc<DiskEjector>,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
@@ -89,7 +83,6 @@ impl ApfsCache {
             cache_root,
             work_root,
             helper_wait,
-            reaper: Arc::new(FileReaper::new()),
             ejector: Arc::new(DiskEjector::new(helper_wait)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
@@ -103,71 +96,56 @@ impl ApfsCache {
         &self.pool
     }
 
-    pub(crate) fn pool_image_path(&self, id: u64, ext: &str) -> PathBuf {
-        self.work_root.join(format!("pool-{id}.{ext}"))
-    }
-
-    /// Queues an already-detached per-Workspace sparse raw image for deletion
-    /// off the unmount reply path; joined cleanly on `ApfsCache::drop`.
-    pub(crate) fn unlink_async(&self, path: PathBuf) {
-        self.reaper.unlink(path);
-    }
-
-    /// Queues an already-unmounted backing device for confirmed asynchronous
-    /// `detach_disk`, `LazyHttpServer::stop()`, and backing-file deletion.
-    pub(crate) fn eject_async(&self, job: EjectJob) {
-        self.ejector.enqueue(job);
-    }
-
-    /// Waits for all queued asynchronous ejects to finish cleanly.
-    pub(crate) fn drain_ejects(&self) {
-        self.ejector.drain();
-        self.primer.reap_retained();
-    }
-
-    /// Resolves the macOS host mount route using the shared gate.
-    pub(crate) fn route(
-    ) -> Result<layerfs_os::macos_route::MacosRouteDecision, layerfs_os::macos_route::MacosRouteError>
-    {
-        layerfs_os::macos_route::macos_route_from_env()
-    }
-
-    /// A background priming image of `root_id` in this daemon's own work
-    /// directory (its parent made here), which `reclaim_work` clears.
-    pub(super) fn prime_image_path(&self, root_id: ObjectId) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.work_root)?;
-        Ok(self
-            .work_root
-            .join(format!("prime-{}.raw", hex_id(root_id))))
-    }
-
-    pub(super) fn prime_mount_path(&self, root_id: ObjectId) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.work_root)?;
-        Ok(self
-            .work_root
-            .join(format!("prime-mnt-{}", hex_id(root_id))))
+    pub(crate) fn pool_image_path(&self, id: u64) -> PathBuf {
+        self.work_root.join(format!("pool-{id}.raw"))
     }
 
     pub(crate) fn workspace_image_path(&self, namespace: i64, ext: &str) -> PathBuf {
         self.work_root.join(format!("ws-{namespace}.{ext}"))
     }
 
-    /// Reclaims stale per-daemon workspace images left by a previous crashed
-    /// daemon of this exact directory, ejecting any attached disk devices
-    /// before removing backing files.
+    pub(crate) fn unlink_async(&self, image_path: PathBuf) {
+        self.ejector.enqueue(EjectJob {
+            dev_node: String::new(),
+            force: false,
+            image_path,
+            lazy_server: None,
+        });
+    }
+
+    pub(crate) fn eject_async(&self, job: EjectJob) {
+        self.ejector.enqueue(job);
+    }
+
+    pub(crate) fn drain_ejects(&self) {
+        self.ejector.drain();
+        self.primer.reap_retained();
+    }
+
+    pub(crate) fn route(
+    ) -> Result<layerfs_os::macos_route::MacosRouteDecision, layerfs_os::macos_route::MacosRouteError>
+    {
+        layerfs_os::macos_route::macos_route_from_env()
+    }
+
+    pub(super) fn prime_path(&self, prefix: &str, root_id: ObjectId) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.work_root)?;
+        Ok(self.work_root.join(format!("{prefix}{}", hex_id(root_id))))
+    }
+
     pub(crate) fn reclaim_work(&self) -> Vec<String> {
-        let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
         if !self.work_root.exists() {
             return Vec::new();
         }
         eject_images_under(&self.work_root, self.helper_wait);
-        match fs::remove_dir_all(&self.work_root) {
-            Ok(()) => vec![format!(
-                "removed apfs leftovers under {}",
-                self.work_root.display()
-            )],
-            Err(_) => Vec::new(),
-        }
+        fs::remove_dir_all(&self.work_root)
+            .map(|()| {
+                vec![format!(
+                    "removed apfs leftovers under {}",
+                    self.work_root.display()
+                )]
+            })
+            .unwrap_or_default()
     }
 
     fn roots_dir(&self) -> PathBuf {
@@ -179,45 +157,25 @@ impl ApfsCache {
     }
 
     fn root_paths(&self, root_id: ObjectId) -> (PathBuf, PathBuf) {
-        let hex = hex_id(root_id);
-        let dir = self.roots_dir();
-        let asif = dir.join(format!("{hex}.asif"));
-        let man = dir.join(format!("{hex}.manifest"));
-        if asif.is_file() {
-            (asif, man)
-        } else {
-            (dir.join(format!("{hex}.raw")), man)
-        }
-    }
-
-    fn root_paths_with_ext(&self, root_id: ObjectId, ext: &str) -> (PathBuf, PathBuf) {
-        let hex = hex_id(root_id);
-        let dir = self.roots_dir();
+        let (hex, dir) = (hex_id(root_id), self.roots_dir());
         (
-            dir.join(format!("{hex}.{ext}")),
+            dir.join(format!("{hex}.raw")),
             dir.join(format!("{hex}.manifest")),
         )
     }
 
-    /// Fast lock-free check whether `root_id` already has a cached base image.
     pub(crate) fn has_cached_root(&self, root_id: ObjectId) -> bool {
         let (img, man) = self.root_paths(root_id);
         img.is_file() && man.is_file()
     }
 
-    pub(crate) fn has_primed_lazy(&self, root_id: ObjectId) -> bool {
+    pub(crate) fn get_primed_lazy(&self, root_id: ObjectId) -> Option<PrimedLazy> {
         self.primed_lazy
             .lock()
-            .ok()
-            .is_some_and(|g| g.as_ref().is_some_and(|(id, _)| *id == root_id))
-    }
-
-    pub(crate) fn get_primed_lazy(&self, root_id: ObjectId) -> Option<PrimedLazy> {
-        self.primed_lazy.lock().ok().and_then(|g| {
-            g.as_ref()
-                .filter(|(id, _)| *id == root_id)
-                .map(|(_, p)| p.clone())
-        })
+            .ok()?
+            .as_ref()
+            .filter(|(id, _)| *id == root_id)
+            .map(|(_, p)| p.clone())
     }
 
     pub(crate) fn remember_primed_lazy(&self, root_id: ObjectId, entry: PrimedLazy) {
@@ -226,27 +184,20 @@ impl ApfsCache {
         }
     }
 
-    /// Returns `(image_path, manifest_path)` if `root_id` is already cached.
     pub(crate) fn cached_base_paths(&self, root_id: ObjectId) -> Option<(PathBuf, PathBuf)> {
         let (img, man) = self.root_paths(root_id);
-        if img.is_file() && man.is_file() {
+        (img.is_file() && man.is_file()).then(|| {
             touch_lru(&man);
-            Some((img, man))
-        } else {
-            None
-        }
+            (img, man)
+        })
     }
 
-    /// Loads `man_path` from the in-memory `Arc<Manifest>` cache when `mtime`
-    /// matches, else parses it from disk once and caches it.
     pub(crate) fn load_cached_manifest(
         &self,
         root_id: ObjectId,
         man_path: &Path,
     ) -> io::Result<Arc<Manifest>> {
-        let mtime = fs::metadata(man_path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = file_mtime(man_path);
         if let Ok(mut guard) = self.manifests_mem.lock() {
             if let Some(pos) = guard
                 .iter()
@@ -264,9 +215,7 @@ impl ApfsCache {
     }
 
     fn remember_manifest(&self, root_id: ObjectId, man_path: &Path, manifest: Arc<Manifest>) {
-        let mtime = fs::metadata(man_path)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mtime = file_mtime(man_path);
         if let Ok(mut guard) = self.manifests_mem.lock() {
             guard.retain(|(id, _, _)| *id != root_id);
             if guard.len() >= MAX_CACHED_ROOTS {
@@ -276,61 +225,35 @@ impl ApfsCache {
         }
     }
 
-    /// Claims the unified pre-staged 16 KiB image from `<sandbox>/apfs-pre/`
-    /// for either an `Empty` pool container or a `Tiny16k` Workspace mount.
-    pub(crate) fn take_prestaged_16k(&self, dst_pool_img: &Path) -> Option<(String, String)> {
-        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_pool_img, VIRTUAL_BYTES)
+    pub(crate) fn take_prestaged_16k(&self, dst_img: &Path) -> Option<(String, String)> {
+        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_img, VIRTUAL_BYTES)
     }
 
-    /// Claims the unified pre-staged 16 KiB image for `Tiny16k` mounts
-    /// (falling back to any legacy `pre-tiny16k.meta` if present).
-    pub(crate) fn take_prestaged_tiny16k(&self, dst_ws_img: &Path) -> Option<(String, String)> {
-        self.take_prestaged_ready("pre-16k.meta", "pool-1.raw", dst_ws_img, VIRTUAL_BYTES)
-            .or_else(|| {
-                self.take_prestaged_ready("pre-tiny16k.meta", "ws-0.raw", dst_ws_img, VIRTUAL_BYTES)
-            })
-    }
-
-    /// Claims the cached root image the Sandbox pre-staged (`root.raw`,
-    /// `pre-root.meta`: whole disk, volume, root hex) when it is `root_id`'s.
     pub(crate) fn take_prestaged_root(
         &self,
         root_id: ObjectId,
-        dst_ws_img: &Path,
+        dst_img: &Path,
     ) -> Option<(String, String)> {
-        let pre_dir = self.pool.pre_dir()?;
-        let text = fs::read_to_string(pre_dir.join("pre-root.meta")).ok()?;
+        let text = fs::read_to_string(self.pool.pre_dir()?.join("pre-root.meta")).ok()?;
         (text.split_whitespace().nth(2)? == hex_id(root_id))
-            .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_ws_img, 0))?
+            .then(|| self.take_prestaged_ready("pre-root.meta", "root.raw", dst_img, 0))?
     }
 
     pub(crate) fn has_prestaged_root(&self) -> bool {
         self.pool
             .pre_dir()
-            .is_some_and(|pre_dir| pre_dir.join("pre-root.meta").exists())
+            .is_some_and(|d| d.join("pre-root.meta").exists())
     }
 
-    /// Ejects and removes any unclaimed pre-staged cached root image
-    /// (`pre-root.meta` / `root.raw`) so a non-matching mount does not hold
-    /// an unused `diskimagesiod` slot until Sandbox removal.
     pub(crate) fn discard_prestaged_root(&self) {
-        let Some(pre_dir) = self.pool.pre_dir() else {
-            return;
-        };
-        let src_meta = pre_dir.join("pre-root.meta");
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let claimed = pre_dir.join(format!("discard-{}-{seq}.meta", std::process::id()));
-        if fs::rename(&src_meta, &claimed).is_err() {
-            return;
-        }
-        let whole = fs::read_to_string(&claimed)
-            .ok()
-            .and_then(|s| s.split_whitespace().next().map(str::to_owned));
-        let _ = fs::remove_file(&claimed);
-        if let Some(dev) = whole {
-            if self.eject_device(&dev, false).is_ok() {
-                let _ = fs::remove_file(pre_dir.join("root.raw"));
-            }
+        if let Some(pre_dir) = self.pool.pre_dir() {
+            reclaim_prestaged_entry(
+                pre_dir,
+                "pre-root.meta",
+                "root.raw",
+                false,
+                self.helper_wait,
+            );
         }
     }
 
@@ -349,8 +272,7 @@ impl ApfsCache {
         let _ = fs::remove_file(&claimed);
         let text = text?;
         let mut parts = text.split_whitespace();
-        let whole = parts.next()?.to_owned();
-        let vol = parts.next()?.to_owned();
+        let (whole, vol) = (parts.next()?.to_owned(), parts.next()?.to_owned());
         let src_raw = pre_dir.join(raw_name);
         if min_bytes > 0 && !fs::metadata(&src_raw).is_ok_and(|m| m.len() >= min_bytes) {
             let _ = self.eject_device(&whole, false);
@@ -368,7 +290,6 @@ impl ApfsCache {
     }
 
     fn ensure_dirs(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.cache_root)?;
         fs::create_dir_all(self.roots_dir())?;
         fs::create_dir_all(self.locks_dir())?;
         let marker = self.cache_root.join(".metadata_never_index");
@@ -378,104 +299,64 @@ impl ApfsCache {
         Ok(())
     }
 
-    /// Ensures a formatted 4 KiB Case-Sensitive APFS sparse raw template of
-    /// 64 GiB capacity (`template.raw`) exists.
-    pub(crate) fn ensure_64g_template(&self) -> Result<PathBuf, String> {
-        self.ensure_4k_template("template.raw", "template.lock", VIRTUAL_BYTES)
-    }
-
-    fn ensure_4k_template(
+    fn ensure_template(
         &self,
         file_name: &str,
         lock_name: &str,
-        virtual_bytes: u64,
+        block_size: usize,
+        min_bytes: u64,
     ) -> Result<PathBuf, String> {
         self.ensure_dirs()
             .map_err(|e| format!("apfs cache dirs: {e}"))?;
         let template = self.cache_root.join(file_name);
-        if template.is_file() {
+        let valid = |p: &Path| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && (min_bytes == 0 || m.len() >= min_bytes))
+        };
+        if valid(&template) {
             return Ok(template);
         }
         let _lock = lock_file(&self.locks_dir().join(lock_name))
-            .map_err(|e| format!("lock template: {e}"))?;
-        if template.is_file() {
+            .map_err(|e| format!("lock {file_name}: {e}"))?;
+        if valid(&template) {
             return Ok(template);
         }
-        // Synthesize the blank 4 KiB APFSX container purely in Rust (~0.3 ms,
-        // zero DiskImages2 attach / newfs_apfs / eject) into a sibling temp
-        // file and rename atomically into `cache_root`.
         let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_img = self
+        let tmp = self
             .cache_root
-            .join(format!("{file_name}-{pid}-{seq}.tmp.raw"));
-        let _ = fs::remove_file(&tmp_img);
-
-        let build = (|| -> Result<(), String> {
-            write_blank_apfsx_template(&tmp_img, 4096, virtual_bytes)?;
-            fs::rename(&tmp_img, &template).map_err(|e| format!("rename template: {e}"))?;
-            Ok(())
-        })();
-
+            .join(format!("{file_name}-{}-{seq}.tmp.raw", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let build = write_blank_apfsx_template(&tmp, block_size, VIRTUAL_BYTES).and_then(|()| {
+            fs::rename(&tmp, &template).map_err(|e| format!("rename template: {e}"))
+        });
         if build.is_err() {
-            let _ = fs::remove_file(&tmp_img);
+            let _ = fs::remove_file(&tmp);
         }
         build?;
         Ok(template)
     }
 
-    /// Ensures `template.raw` exists and builds a fresh in-memory APFSX
-    /// template layout matching its capacity.
+    pub(crate) fn ensure_64g_template(&self) -> Result<PathBuf, String> {
+        self.ensure_template("template.raw", "template.lock", 4096, 0)
+    }
+
     pub(crate) fn load_64g_template(&self) -> Result<ApfsTemplate, String> {
         let path = self.ensure_64g_template()?;
-        let total_bytes = fs::metadata(&path)
+        let len = fs::metadata(&path)
             .map_err(|e| format!("stat template: {e}"))?
             .len();
-        ApfsTemplate::from_capacity(total_bytes)
+        ApfsTemplate::from_capacity(len)
     }
 
-    /// Ensures the blank formatted Case-Sensitive 16 KiB Apple-Silicon-aligned
-    /// APFS sparse raw template (`template-16k.raw`) exists once per machine
-    /// cache, combining 16 KiB sequential write speed (~2x native APFS) with
-    /// fast sparse-raw `cp -R` metadata speed and ~130 ms `DiskImages2` attach.
     pub(crate) fn ensure_16k_raw_template(&self) -> Result<PathBuf, String> {
-        self.ensure_dirs()
-            .map_err(|e| format!("apfs cache dirs: {e}"))?;
-        let template = self.cache_root.join("template-16k.raw");
-        let _ = fs::remove_file(self.cache_root.join("template-16k.asif"));
-        // Upgrade older 16 GiB 16 KiB templates atomically to 64 GiB.
-        let is_64g =
-            |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() >= VIRTUAL_BYTES);
-        if is_64g(&template) {
-            return Ok(template);
-        }
-        let _lock = lock_file(&self.locks_dir().join("template-16k-raw.lock"))
-            .map_err(|e| format!("lock 16k raw template: {e}"))?;
-        if is_64g(&template) {
-            return Ok(template);
-        }
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_img = self
-            .cache_root
-            .join(format!("template-16k-{pid}-{seq}.tmp.raw"));
-        let _ = fs::remove_file(&tmp_img);
-
-        let build = (|| -> Result<(), String> {
-            write_blank_apfsx_template(&tmp_img, 16_384, VIRTUAL_BYTES)?;
-            fs::rename(&tmp_img, &template).map_err(|e| format!("rename 16k raw template: {e}"))?;
-            Ok(())
-        })();
-
-        if build.is_err() {
-            let _ = fs::remove_file(&tmp_img);
-            return self.ensure_64g_template();
-        }
-        Ok(template)
+        self.ensure_template(
+            "template-16k.raw",
+            "template-16k-raw.lock",
+            16_384,
+            VIRTUAL_BYTES,
+        )
+        .or_else(|_| self.ensure_64g_template())
     }
 
-    /// CoW-clones `src_img` to `ws_img` via `clonefile(2)` and attaches it
-    /// in-process via `DiskImages2` (`autoMount = NO`).
     pub(crate) fn attach_local(
         &self,
         src_img: &Path,
@@ -490,26 +371,13 @@ impl ApfsCache {
         self.attach_existing(ws_img)
     }
 
-    /// Attaches an already-prepared local `.raw` or `.asif` image in-process via
-    /// `DiskImages2`. Cleans up `ws_img` on attach failure.
     pub(crate) fn attach_existing(&self, ws_img: &Path) -> Result<(String, String), String> {
-        self.drain_ejects();
-        match layerfs_os::process::di2_attach(path_str(ws_img)?, None, true) {
-            Ok((whole, Some(vol))) => Ok((whole, vol)),
-            Ok((whole, None)) => {
-                let _ = self.eject_device(&whole, false);
-                let _ = fs::remove_file(ws_img);
-                Err(format!("no APFS volume found for {whole}"))
-            }
-            Err(err) => {
-                let _ = fs::remove_file(ws_img);
-                Err(format!("di2 attach {}: {err}", ws_img.display()))
-            }
-        }
+        let src = ws_img
+            .to_str()
+            .ok_or_else(|| format!("non-utf8 path {}", ws_img.display()))?;
+        self.attach_di2(src, None, ws_img)
     }
 
-    /// Attaches a virtual loopback HTTP/1.1 raw image with a local `DiskImages2`
-    /// CoW `.shadow` file for zero-materialization cold mounts.
     pub(crate) fn attach_lazy_http(
         &self,
         url: &str,
@@ -519,29 +387,30 @@ impl ApfsCache {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir apfs work: {e}"))?;
         }
         let _ = fs::remove_file(ws_shadow);
+        self.attach_di2(url, Some(ws_shadow), ws_shadow)
+    }
+
+    fn attach_di2(
+        &self,
+        source: &str,
+        shadow: Option<&Path>,
+        cleanup: &Path,
+    ) -> Result<(String, String), String> {
         self.drain_ejects();
-        match layerfs_os::process::di2_attach(url, Some(ws_shadow), true) {
+        match layerfs_os::process::di2_attach(source, shadow, true) {
             Ok((whole, Some(vol))) => Ok((whole, vol)),
             Ok((whole, None)) => {
                 let _ = self.eject_device(&whole, false);
-                let _ = fs::remove_file(ws_shadow);
+                let _ = fs::remove_file(cleanup);
                 Err(format!("no APFS volume found for {whole}"))
             }
             Err(err) => {
-                let _ = fs::remove_file(ws_shadow);
-                Err(format!("di2 lazy attach {url}: {err}"))
+                let _ = fs::remove_file(cleanup);
+                Err(format!("di2 attach {source}: {err}"))
             }
         }
     }
 
-    /// Mounts an already-attached APFS volume device at `mount_point` directly
-    /// in-process via `mount(2)` (`~3.5–7 ms`, zero `/sbin/mount_apfs` subprocess).
-    /// When `mount_point` is empty, mounts with `MNT_UNION` so macOS `fseventsd`
-    /// skips the volume (zero `.fseventsd` pollution). When `clear_union` is
-    /// true (freshly attached volumes), immediately issues an in-process
-    /// `MNT_UPDATE` `mount(2)` to clear `MNT_UNION` and restore 1.00x non-union
-    /// APFS metadata speed; reused/parked volumes keep `MNT_UNION` so fast
-    /// remounts never race `fseventsd`.
     pub(crate) fn mount_volume(
         &self,
         vol_dev: &str,
@@ -554,17 +423,6 @@ impl ApfsCache {
         Ok(empty_dir)
     }
 
-    /// Unmounts `mount_point` via `unmount(2)` without ejecting the backing
-    /// virtual disk device (used for pooled container slices and clean parked
-    /// volumes).
-    pub(crate) fn unmount_only(&self, mount_point: &Path, force: bool) -> DetachOutcome {
-        self.unmount_only_checked(mount_point, None, force)
-    }
-
-    /// Like [`Self::unmount_only`], verifying in `getfsstat(MNT_NOWAIT)` that
-    /// `mount_point` still names an `apfs` mount (and `expected_vol_dev` when
-    /// supplied) before calling `unmount(2)`: a replaced mount returns
-    /// `Detached` and a covered mount returns `Busy`.
     pub(crate) fn unmount_only_checked(
         &self,
         mount_point: &Path,
@@ -596,7 +454,7 @@ impl ApfsCache {
         match res {
             Ok(()) => DetachOutcome::Detached,
             Err(err) => match err.raw_os_error() {
-                Some(libc::EINVAL) | Some(libc::ENOENT) => DetachOutcome::Detached,
+                Some(libc::EINVAL | libc::ENOENT) => DetachOutcome::Detached,
                 Some(libc::EBUSY) => {
                     DetachOutcome::Busy(format!("unmount({}): {err}", mount_point.display()))
                 }
@@ -605,20 +463,6 @@ impl ApfsCache {
         }
     }
 
-    /// Unmounts `mount_point` via `unmount(2)` and ejects `dev_node` through
-    /// [`Self::eject_device`], which waits for `diskarbitrationd` to see the
-    /// unmount before `DKIOCEJECT`.
-    /// A busy normal `unmount(2)` leaves the mount and disk untouched.
-    pub(crate) fn detach_image(
-        &self,
-        mount_point: &Path,
-        dev_node: &str,
-        force: bool,
-    ) -> DetachOutcome {
-        self.detach_image_checked(mount_point, None, dev_node, force)
-    }
-
-    /// Like [`Self::detach_image`], checking `expected_vol_dev` before unmounting.
     pub(crate) fn detach_image_checked(
         &self,
         mount_point: &Path,
@@ -644,38 +488,12 @@ impl ApfsCache {
         }
     }
 
-    /// Ejects an unmounted virtual disk device through
-    /// [`layerfs_os::process::detach_disk`]: `DKIOCEJECT` once nothing of it
-    /// is mounted and `diskarbitrationd` saw the unmount, else `hdiutil
-    /// detach` while nothing of it is mounted. `force` (`-force`) is only for
-    /// an explicit forced teardown; a mounted volume is never ejected.
     pub(crate) fn eject_device(&self, dev_node: &str, force: bool) -> Result<(), String> {
         layerfs_os::process::detach_disk(dev_node, force, self.helper_wait)
             .map_err(|err| format!("eject {dev_node}: {err}"))
     }
 
-    /// Promotes an unmounted clean Workspace image into `apfs-cache/roots/` via
-    /// `clonefile(2)`, keeping `ws_img` intact so the caller can also park it in
-    /// the daemon's warm volume cache.
-    pub(crate) fn promote_clean_image_cloned(
-        &self,
-        ws_img: &Path,
-        manifest: &Arc<Manifest>,
-        root_id: ObjectId,
-    ) {
-        self.promote_inner(ws_img, manifest, root_id, true);
-    }
-
     pub(crate) fn promote_clean_image(
-        &self,
-        ws_img: &Path,
-        manifest: &Arc<Manifest>,
-        root_id: ObjectId,
-    ) {
-        self.promote_inner(ws_img, manifest, root_id, false);
-    }
-
-    fn promote_inner(
         &self,
         ws_img: &Path,
         manifest: &Arc<Manifest>,
@@ -687,12 +505,10 @@ impl ApfsCache {
                 let _ = fs::remove_file(ws_img);
             }
         };
-        let ext = match ws_img.extension().and_then(|e| e.to_str()) {
-            Some("asif") => "asif",
-            Some("raw") => "raw",
-            _ => return cleanup_src(),
-        };
-        if self.ensure_dirs().is_err() || self.has_cached_root(root_id) {
+        if ws_img.extension().and_then(|e| e.to_str()) != Some("raw")
+            || self.ensure_dirs().is_err()
+            || self.has_cached_root(root_id)
+        {
             return cleanup_src();
         }
         let hex = hex_id(root_id);
@@ -702,16 +518,13 @@ impl ApfsCache {
         if self.has_cached_root(root_id) {
             return cleanup_src();
         }
-        let (img_path, man_path) = self.root_paths_with_ext(root_id, ext);
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
+        let (img_path, man_path) = self.root_paths(root_id);
+        let (pid, seq) = (std::process::id(), NEXT_TMP.fetch_add(1, Ordering::Relaxed));
         let tmp_man = self
             .roots_dir()
             .join(format!("{hex}-{pid}-{seq}.promote.manifest"));
-        let placed_img = if keep_source {
-            let tmp_img = self
-                .roots_dir()
-                .join(format!("{hex}-{pid}-{seq}.tmp.{ext}"));
+        let placed = if keep_source {
+            let tmp_img = self.roots_dir().join(format!("{hex}-{pid}-{seq}.tmp.raw"));
             let _ = fs::remove_file(&tmp_img);
             let ok = layerfs_os::process::clonefile(ws_img, &tmp_img).is_ok()
                 && manifest.write_file(&tmp_man).is_ok()
@@ -723,7 +536,7 @@ impl ApfsCache {
         } else {
             manifest.write_file(&tmp_man).is_ok() && fs::rename(ws_img, &img_path).is_ok()
         };
-        if placed_img && fs::rename(&tmp_man, &man_path).is_ok() {
+        if placed && fs::rename(&tmp_man, &man_path).is_ok() {
             self.remember_manifest(root_id, &man_path, manifest.clone());
             self.evict_lru();
         } else {
@@ -736,26 +549,25 @@ impl ApfsCache {
         let Ok(rd) = fs::read_dir(self.roots_dir()) else {
             return;
         };
-        let mut items: Vec<(SystemTime, PathBuf, PathBuf)> = Vec::new();
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str());
-            if !matches!(ext, Some("raw") | Some("asif")) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem.contains(".tmp") {
-                continue;
-            }
-            let man = self.roots_dir().join(format!("{stem}.manifest"));
-            let mtime = fs::metadata(&man)
-                .or_else(|_| fs::metadata(&path))
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            items.push((mtime, path, man));
-        }
+        let mut items: Vec<(SystemTime, PathBuf, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if path.extension().and_then(|x| x.to_str()) != Some("raw") {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?;
+                if stem.contains(".tmp") {
+                    return None;
+                }
+                let man = self.roots_dir().join(format!("{stem}.manifest"));
+                let mtime = fs::metadata(&man)
+                    .or_else(|_| fs::metadata(&path))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                Some((mtime, path, man))
+            })
+            .collect();
         if items.len() <= MAX_CACHED_ROOTS {
             return;
         }
@@ -768,15 +580,8 @@ impl ApfsCache {
     }
 }
 
-/// Detaches any disk image still attached in `hdiutil info` whose backing path
-/// lies under `dir`, before deleting `dir`.
 fn eject_images_under(dir: &Path, limit: Duration) {
-    let Ok(CmdOut {
-        success: true,
-        text,
-        ..
-    }) = run_bounded(HDIUTIL, &["info"], limit)
-    else {
+    let Ok(text) = run_checked_pub(HDIUTIL, &["info"], limit) else {
         return;
     };
     let mut prefixes = vec![dir.to_path_buf()];
@@ -786,9 +591,7 @@ fn eject_images_under(dir: &Path, limit: Duration) {
         }
     }
     for block in text.split("================================================") {
-        let mut matched = false;
-        let mut whole: Option<String> = None;
-        let mut mounts: Vec<PathBuf> = Vec::new();
+        let (mut matched, mut whole, mut mounts) = (false, None, Vec::new());
         for line in block.lines() {
             if let Some(rest) = line
                 .strip_prefix("image-path")
@@ -796,18 +599,16 @@ fn eject_images_under(dir: &Path, limit: Duration) {
             {
                 if let Some((_, val)) = rest.split_once(':') {
                     let p = Path::new(val.trim());
-                    if prefixes.iter().any(|pre| p.starts_with(pre)) {
-                        matched = true;
-                    }
+                    matched |= prefixes.iter().any(|pre| p.starts_with(pre));
                 }
             }
             let trimmed = line.trim();
             if trimmed.starts_with("/dev/disk") {
                 let mut parts = trimmed.split('\t');
-                if let Some(dev) = parts.next().map(str::trim) {
-                    if whole.is_none() {
-                        whole = Some(dev.to_owned());
-                    }
+                if whole.is_none() {
+                    whole = parts.next().map(|s| s.trim().to_owned());
+                } else {
+                    parts.next();
                 }
                 if let Some(mp) = parts.nth(1).map(str::trim).filter(|s| !s.is_empty()) {
                     mounts.push(PathBuf::from(mp));
@@ -818,8 +619,6 @@ fn eject_images_under(dir: &Path, limit: Duration) {
             for mp in mounts {
                 let _ = layerfs_os::process::unmount_path(&mp, true);
             }
-            // An earlier daemon's leftovers, its mounts just forced off:
-            // forced teardown, still never past a volume left mounted.
             if let Some(dev) = whole {
                 let _ = layerfs_os::process::detach_disk(&dev, true, limit);
             }
@@ -830,11 +629,16 @@ fn eject_images_under(dir: &Path, limit: Duration) {
 fn lock_file(path: &Path) -> io::Result<Flock<File>> {
     let file = OpenOptions::new()
         .create(true)
-        .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
     Flock::lock(file, FlockArg::LockExclusive).map_err(|(_, errno)| io::Error::from(errno))
+}
+
+fn file_mtime(path: &Path) -> SystemTime {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
 pub(super) fn touch_lru_checked(path: &Path) -> io::Result<()> {
@@ -848,14 +652,6 @@ pub(super) fn touch_lru(path: &Path) {
     let _ = touch_lru_checked(path);
 }
 
-fn path_str(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("non-utf8 path {}", path.display()))
-}
-
-/// Content-addressed APFSX cache key derived solely from `(inode_table, root_serial)`
-/// so identical committed trees share cached APFSX images and parked volumes even
-/// across distinct Stores with independent `InodeScope`s.
 pub(crate) fn content_cache_key(base: &layerfs_vfs::BaseView) -> ObjectId {
     let mut stream = ObjectId::stream();
     stream.update(b"layerfs-apfs-content-v1\0");
@@ -865,35 +661,21 @@ pub(crate) fn content_cache_key(base: &layerfs_vfs::BaseView) -> ObjectId {
 }
 
 pub(super) fn hex_id(id: ObjectId) -> String {
+    use std::fmt::Write;
     let mut s = String::with_capacity(64);
     for byte in id.to_bytes() {
-        use std::fmt::Write;
         let _ = write!(&mut s, "{byte:02x}");
     }
     s
 }
 
 pub(crate) fn run_checked_pub(bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-    run_checked(bin, args, limit)
-}
-
-fn run_checked(bin: &str, args: &[&str], limit: Duration) -> Result<String, String> {
-    let out = run_bounded(bin, args, limit)?;
-    if out.success {
-        Ok(out.text)
-    } else {
-        Err(format!("{bin} {}: {}", args.join(" "), out.text.trim()))
-    }
-}
-
-fn run_bounded(bin: &str, args: &[&str], limit: Duration) -> Result<CmdOut, String> {
     let (code, out, err) = layerfs_os::process::run_command_bounded(bin, args, limit)
         .map_err(|e| format!("{bin}: {e}"))?;
-    let success = code == Some(0);
-    let text = if success || err.trim().is_empty() {
-        out
+    if code == Some(0) {
+        Ok(out)
     } else {
-        err
-    };
-    Ok(CmdOut { success, text })
+        let text = if err.trim().is_empty() { out } else { err };
+        Err(format!("{bin} {}: {}", args.join(" "), text.trim()))
+    }
 }

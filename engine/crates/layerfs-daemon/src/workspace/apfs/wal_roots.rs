@@ -11,15 +11,8 @@ use std::{
 
 const MAX_WAL_ROOTS: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DirStamp {
-    ino: u64,
-    mtime: SystemTime,
-    size: u64,
-}
-
 pub(super) struct WalRoots {
-    dir_stamp: Option<DirStamp>,
+    dir_stamp: Option<(u64, SystemTime, u64)>,
     lru: VecDeque<ObjectId>,
     active: HashMap<ObjectId, usize>,
 }
@@ -31,6 +24,17 @@ impl WalRoots {
             lru: VecDeque::with_capacity(MAX_WAL_ROOTS),
             active: HashMap::new(),
         }
+    }
+
+    fn promote(&mut self, id: ObjectId, evict_active_aware: bool) {
+        if let Some(pos) = self.lru.iter().position(|&k| k == id) {
+            self.lru.remove(pos);
+        } else if evict_active_aware && self.lru.len() >= MAX_WAL_ROOTS {
+            if let Some(pos) = self.lru.iter().position(|k| !self.active.contains_key(k)) {
+                self.lru.remove(pos);
+            }
+        }
+        self.lru.push_back(id);
     }
 }
 
@@ -62,27 +66,10 @@ impl Drop for ActiveWalPin {
     }
 }
 
-fn read_dir_stamp(dir: &Path) -> Option<DirStamp> {
+fn read_dir_stamp(dir: &Path) -> Option<(u64, SystemTime, u64)> {
     let meta = fs::metadata(dir).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    Some(DirStamp {
-        ino: meta.ino(),
-        mtime: meta.modified().ok()?,
-        size: meta.size(),
-    })
-}
-
-fn touch_in_lru(lru: &mut VecDeque<ObjectId>, active: &HashMap<ObjectId, usize>, id: ObjectId) {
-    if let Some(pos) = lru.iter().position(|&kept| kept == id) {
-        lru.remove(pos);
-    } else if lru.len() >= MAX_WAL_ROOTS {
-        if let Some(evict_pos) = lru.iter().position(|kept| !active.contains_key(kept)) {
-            lru.remove(evict_pos);
-        }
-    }
-    lru.push_back(id);
+    meta.is_dir()
+        .then(|| Some((meta.ino(), meta.modified().ok()?, meta.size())))?
 }
 
 fn sync_wal_roots_from_disk(dir: &Path, state: &mut WalRoots) {
@@ -91,27 +78,19 @@ fn sync_wal_roots_from_disk(dir: &Path, state: &mut WalRoots) {
             state.lru.clear();
             return Ok(());
         };
-        let mut items: Vec<(SystemTime, usize, ObjectId)> = Vec::new();
-        for entry in rd.flatten() {
-            let path = entry.path();
-            let Some(id) = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| s.parse::<ObjectId>().ok())
-            else {
-                continue;
-            };
-            let mtime = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            let mem_pos = state
-                .lru
-                .iter()
-                .position(|&kept| kept == id)
-                .map_or(0, |p| p + 1);
-            items.push((mtime, mem_pos, id));
-        }
-        items.sort_by_key(|&(mtime, mem_pos, _)| (mtime, mem_pos));
+        let mut items: Vec<(SystemTime, usize, ObjectId)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let id = path.file_name()?.to_str()?.parse::<ObjectId>().ok()?;
+                let mtime = fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let pos = state.lru.iter().position(|&k| k == id).map_or(0, |p| p + 1);
+                Some((mtime, pos, id))
+            })
+            .collect();
+        items.sort_by_key(|&(mtime, pos, _)| (mtime, pos));
         state.lru.clear();
         state.lru.extend(items.into_iter().map(|(_, _, id)| id));
         Ok(())
@@ -121,10 +100,6 @@ fn sync_wal_roots_from_disk(dir: &Path, state: &mut WalRoots) {
 impl ApfsCache {
     fn wal_roots_dir(&self) -> PathBuf {
         self.cache_root.join("wal-roots")
-    }
-
-    fn wal_root_path(&self, root_id: ObjectId) -> PathBuf {
-        self.wal_roots_dir().join(hex_id(root_id))
     }
 
     pub(crate) fn pin_wal_root(&self, root_id: ObjectId) {
@@ -142,16 +117,13 @@ impl ApfsCache {
                     state.active.remove(&root_id);
                 }
             }
-            if refresh_lru {
-                if let Some(pos) = state.lru.iter().position(|&kept| kept == root_id) {
-                    state.lru.remove(pos);
-                    state.lru.push_back(root_id);
-                    should_touch = true;
-                }
+            if refresh_lru && state.lru.contains(&root_id) {
+                state.promote(root_id, false);
+                should_touch = true;
             }
         }
         if should_touch {
-            touch_lru(&self.wal_root_path(root_id));
+            touch_lru(&self.wal_roots_dir().join(hex_id(root_id)));
         }
     }
 
@@ -162,9 +134,7 @@ impl ApfsCache {
             return path.is_file();
         };
         if !path.is_file() {
-            if let Some(pos) = state.lru.iter().position(|&kept| kept == root_id) {
-                state.lru.remove(pos);
-            }
+            state.lru.retain(|&k| k != root_id);
             if !state.lru.is_empty() && !dir.is_dir() {
                 state.lru.clear();
                 state.dir_stamp = None;
@@ -172,8 +142,7 @@ impl ApfsCache {
             return false;
         }
         touch_lru(&path);
-        let state = &mut *state;
-        touch_in_lru(&mut state.lru, &state.active, root_id);
+        state.promote(root_id, true);
         true
     }
 
@@ -183,8 +152,7 @@ impl ApfsCache {
         let Ok(mut state) = self.wal_roots.lock() else {
             return;
         };
-        let disk_stamp = read_dir_stamp(&dir);
-        match (state.dir_stamp, disk_stamp) {
+        match (state.dir_stamp, read_dir_stamp(&dir)) {
             (Some(saved), Some(cur)) if saved == cur => {}
             (_, Some(cur)) => {
                 sync_wal_roots_from_disk(&dir, &mut state);
@@ -198,32 +166,15 @@ impl ApfsCache {
                 }
             }
         }
-
         let mut dir_changed = state.dir_stamp.is_none();
-        let marked = if state.lru.contains(&root_id) && touch_lru_checked(&path).is_ok() {
-            true
-        } else if OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .is_ok()
-        {
+        if !(state.lru.contains(&root_id) && touch_lru_checked(&path).is_ok()) {
+            let Ok(_) = OpenOptions::new().create(true).write(true).open(&path) else {
+                return;
+            };
             touch_lru(&path);
             dir_changed = true;
-            true
-        } else {
-            false
-        };
-        if !marked {
-            return;
         }
-
-        if let Some(pos) = state.lru.iter().position(|&kept| kept == root_id) {
-            state.lru.remove(pos);
-        }
-        state.lru.push_back(root_id);
-
+        state.promote(root_id, false);
         let mut idx = 0;
         while state.lru.len() > MAX_WAL_ROOTS && idx < state.lru.len() {
             let victim = state.lru[idx];

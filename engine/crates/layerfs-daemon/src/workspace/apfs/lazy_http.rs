@@ -1,4 +1,4 @@
-//! Loopback HTTP/1.1 Keep-Alive Range server and bounded Store reader caches
+//! Loopback HTTP/1.1 Keep-Alive Range server and bounded Store window cache
 //! backing zero-materialization `DiskImages2` APFSX mounts.
 use super::{
     oracle::LazyBlockTracker,
@@ -27,12 +27,8 @@ use std::{
 
 const STREAM_CHUNK: usize = 4 * 1024 * 1024;
 const WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_WINDOWS: usize = 16;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_VIEWS: usize = 16;
-const SMALL_FILE_MAX: u64 = 256 * 1024;
-const SMALL_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const SMALL_TILE_FILES: usize = 32;
-const SMALL_TILE_BYTES: u64 = 256 * 1024;
 
 struct WorkerIo {
     aux: Option<AuxStoreReader>,
@@ -61,22 +57,18 @@ impl WorkerIo {
     }
 }
 
+#[derive(Default)]
 struct WindowCache {
-    entries: VecDeque<((ObjectId, u64), Arc<Vec<u8>>)>,
-    in_flight: HashSet<(ObjectId, u64)>,
-}
-
-struct SmallCache {
-    map: HashMap<ObjectId, Arc<[u8]>>,
-    fifo: VecDeque<(ObjectId, usize)>,
+    entries: HashMap<(ObjectId, u64), Arc<Vec<u8>>>,
+    fifo: VecDeque<((ObjectId, u64), usize)>,
     bytes: usize,
+    in_flight: HashSet<(ObjectId, u64)>,
 }
 
 struct LazyStoreReader {
     workspace: Arc<BoundWorkspace>,
     views: Mutex<VecDeque<(ObjectId, Arc<FileView>)>>,
     windows: (Mutex<WindowCache>, Condvar),
-    small: Mutex<SmallCache>,
 }
 
 impl LazyStoreReader {
@@ -84,144 +76,8 @@ impl LazyStoreReader {
         Self {
             workspace,
             views: Mutex::new(VecDeque::with_capacity(MAX_VIEWS)),
-            windows: (
-                Mutex::new(WindowCache {
-                    entries: VecDeque::with_capacity(MAX_WINDOWS),
-                    in_flight: HashSet::new(),
-                }),
-                Condvar::new(),
-            ),
-            small: Mutex::new(SmallCache {
-                map: HashMap::with_capacity(1024),
-                fifo: VecDeque::with_capacity(1024),
-                bytes: 0,
-            }),
+            windows: (Mutex::new(WindowCache::default()), Condvar::new()),
         }
-    }
-
-    fn load_small_objects(
-        &self,
-        ids: &[ObjectId],
-        worker: &mut WorkerIo,
-    ) -> io::Result<Vec<(ObjectId, Arc<[u8]>)>> {
-        let op_fallback;
-        let (aux_opt, _) = worker.ensure_aux(&self.workspace);
-        let objects: &dyn AuthenticatedObjects = match aux_opt {
-            Some(aux) => aux,
-            None => {
-                op_fallback = self
-                    .workspace
-                    .operation()
-                    .map_err(|e| io::Error::other(format!("lazy small operation: {e}")))?;
-                op_fallback.ports()
-            }
-        };
-        let raws = objects
-            .read_canonical_batch(ids)
-            .map_err(|e| io::Error::other(format!("lazy small batch read: {e}")))?;
-        let mut out = Vec::with_capacity(ids.len());
-        for (&root, canonical) in ids.iter().zip(raws) {
-            let view = FileView::from_canonical(root, canonical)
-                .map_err(|e| io::Error::other(format!("lazy small classify: {e}")))?;
-            if let Ok(Some(whole)) = view.whole_file_bytes() {
-                out.push((root, Arc::from(whole)));
-            } else {
-                let len = view.logical_len();
-                let mut buf = Vec::with_capacity(len as usize);
-                Timing::disabled("apfs.lazy.small", |scope| {
-                    view.read_range(objects, 0..len, &mut buf, scope)
-                })
-                .0
-                .map_err(|e| io::Error::other(format!("lazy small read_range: {e}")))?;
-                out.push((root, Arc::from(buf)));
-            }
-        }
-        Ok(out)
-    }
-
-    fn ensure_small_range(
-        &self,
-        backing: &LazyImageBacking,
-        first_idx: usize,
-        end_idx: usize,
-        worker: &mut WorkerIo,
-    ) -> io::Result<()> {
-        let extents = &backing.extents;
-        let mut to_fetch = Vec::new();
-        {
-            let guard = self
-                .small
-                .lock()
-                .map_err(|_| io::Error::other("small cache poisoned"))?;
-            let mut missing_req = false;
-            for ext in &extents[first_idx..end_idx] {
-                if ext.file_size <= SMALL_FILE_MAX {
-                    let LazyFileSource::StoreRoot(root) = ext.source;
-                    if !guard.map.contains_key(&root) {
-                        missing_req = true;
-                        to_fetch.push(root);
-                    }
-                }
-            }
-            if !missing_req {
-                return Ok(());
-            }
-            if end_idx - first_idx < SMALL_TILE_FILES {
-                let tile_hi = (first_idx + SMALL_TILE_FILES).min(extents.len());
-                let mut tile_bytes = 0u64;
-                for ext in &extents[end_idx..tile_hi] {
-                    if ext.file_size > SMALL_FILE_MAX
-                        || tile_bytes.saturating_add(ext.file_size) > SMALL_TILE_BYTES
-                    {
-                        continue;
-                    }
-                    let LazyFileSource::StoreRoot(root) = ext.source;
-                    if !guard.map.contains_key(&root) {
-                        tile_bytes = tile_bytes.saturating_add(ext.file_size);
-                        to_fetch.push(root);
-                    }
-                }
-            }
-        }
-        to_fetch.sort_unstable();
-        to_fetch.dedup();
-        if to_fetch.is_empty() {
-            return Ok(());
-        }
-        let fetched = self.load_small_objects(&to_fetch, worker)?;
-        let mut guard = self
-            .small
-            .lock()
-            .map_err(|_| io::Error::other("small cache poisoned"))?;
-        for (id, bytes) in fetched {
-            if let std::collections::hash_map::Entry::Vacant(e) = guard.map.entry(id) {
-                let sz = bytes.len().max(64);
-                e.insert(bytes);
-                guard.fifo.push_back((id, sz));
-                guard.bytes = guard.bytes.saturating_add(sz);
-            }
-        }
-        while guard.bytes > SMALL_CACHE_BYTES {
-            let Some((old_id, old_sz)) = guard.fifo.pop_front() else {
-                break;
-            };
-            guard.map.remove(&old_id);
-            guard.bytes = guard.bytes.saturating_sub(old_sz);
-        }
-        Ok(())
-    }
-
-    fn get_small(&self, root: ObjectId, worker: &mut WorkerIo) -> io::Result<Arc<[u8]>> {
-        if let Ok(guard) = self.small.lock() {
-            if let Some(bytes) = guard.map.get(&root) {
-                return Ok(bytes.clone());
-            }
-        }
-        let mut one = self.load_small_objects(&[root], worker)?;
-        Ok(one
-            .pop()
-            .map(|(_, b)| b)
-            .unwrap_or_else(|| Arc::from(&[][..])))
     }
 
     fn get_view(
@@ -269,11 +125,8 @@ impl LazyStoreReader {
                 .lock()
                 .map_err(|_| io::Error::other("cache poisoned"))?;
             loop {
-                if let Some(pos) = guard.entries.iter().position(|(k, _)| *k == key) {
-                    let item = guard.entries.remove(pos).unwrap();
-                    let data = item.1.clone();
-                    guard.entries.push_back(item);
-                    return Ok(data);
+                if let Some(data) = guard.entries.get(&key) {
+                    return Ok(data.clone());
                 }
                 if guard.in_flight.insert(key) {
                     break;
@@ -283,52 +136,86 @@ impl LazyStoreReader {
                     .map_err(|_| io::Error::other("cache poisoned"))?;
             }
         }
-        let fetched = (|| -> io::Result<Arc<Vec<u8>>> {
-            let start = win_idx * WINDOW_BYTES;
-            let end = (start + WINDOW_BYTES).min(file_size);
-            let mut buf = Vec::with_capacity((end - start) as usize);
-            let op_fallback;
-            let (aux_opt, pages) = worker.ensure_aux(&self.workspace);
-            let objects: &dyn AuthenticatedObjects = match aux_opt {
-                Some(aux) => aux,
-                None => {
-                    op_fallback = self
-                        .workspace
-                        .operation()
-                        .map_err(|e| io::Error::other(format!("lazy store operation: {e}")))?;
-                    op_fallback.ports()
-                }
-            };
-            let view = self.get_view(root, objects)?;
-            if let Ok(Some(state)) = view.file_state() {
-                Timing::disabled("apfs.lazy.read", |scope| {
-                    let mut cursor = RangeCursor::new(objects, state, pages, scope)?;
-                    cursor.read_ahead_to(file_size);
-                    cursor.read_segment(start..end, &mut buf, pages)?;
-                    Ok::<(), layerfs_content::ContentError>(())
-                })
-                .0
-                .map_err(|e| io::Error::other(format!("lazy read_segment: {e}")))?;
-            } else {
-                Timing::disabled("apfs.lazy.read", |scope| {
-                    view.read_range(objects, start..end, &mut buf, scope)
-                })
-                .0
-                .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
-            }
-            Ok(Arc::new(buf))
-        })();
+        let fetched = self.fetch_window(root, file_size, win_idx, worker);
         if let Ok(mut guard) = lock.lock() {
             guard.in_flight.remove(&key);
             if let Ok(ref data) = fetched {
-                if guard.entries.len() >= MAX_WINDOWS {
-                    guard.entries.pop_front();
+                if let std::collections::hash_map::Entry::Vacant(e) = guard.entries.entry(key) {
+                    let sz = data.len().max(64);
+                    e.insert(data.clone());
+                    guard.fifo.push_back((key, sz));
+                    guard.bytes = guard.bytes.saturating_add(sz);
                 }
-                guard.entries.push_back((key, data.clone()));
+                while guard.bytes > MAX_CACHE_BYTES {
+                    let Some((old_key, old_sz)) = guard.fifo.pop_front() else {
+                        break;
+                    };
+                    guard.entries.remove(&old_key);
+                    guard.bytes = guard.bytes.saturating_sub(old_sz);
+                }
             }
             cv.notify_all();
         }
         fetched
+    }
+
+    fn fetch_window(
+        &self,
+        root: ObjectId,
+        file_size: u64,
+        win_idx: u64,
+        worker: &mut WorkerIo,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        let start = win_idx * WINDOW_BYTES;
+        let end = (start + WINDOW_BYTES).min(file_size);
+        let op_fallback;
+        let (aux_opt, pages) = worker.ensure_aux(&self.workspace);
+        let objects: &dyn AuthenticatedObjects = match aux_opt {
+            Some(aux) => aux,
+            None => {
+                op_fallback = self
+                    .workspace
+                    .operation()
+                    .map_err(|e| io::Error::other(format!("lazy store operation: {e}")))?;
+                op_fallback.ports()
+            }
+        };
+        if win_idx == 0 && file_size <= WINDOW_BYTES {
+            let canonical = objects
+                .read_canonical(root)
+                .map_err(|e| io::Error::other(format!("lazy read root: {e}")))?;
+            let view = FileView::from_canonical(root, canonical)
+                .map_err(|e| io::Error::other(format!("lazy classify root: {e}")))?;
+            if let Ok(Some(whole)) = view.whole_file_bytes() {
+                return Ok(Arc::new(whole.to_vec()));
+            }
+            let mut buf = Vec::with_capacity((end - start) as usize);
+            Timing::disabled("apfs.lazy.read", |scope| {
+                view.read_range(objects, start..end, &mut buf, scope)
+            })
+            .0
+            .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
+            return Ok(Arc::new(buf));
+        }
+        let mut buf = Vec::with_capacity((end - start) as usize);
+        let view = self.get_view(root, objects)?;
+        if let Ok(Some(state)) = view.file_state() {
+            Timing::disabled("apfs.lazy.read", |scope| {
+                let mut cursor = RangeCursor::new(objects, state, pages, scope)?;
+                cursor.read_ahead_to(file_size);
+                cursor.read_segment(start..end, &mut buf, pages)?;
+                Ok::<(), layerfs_content::ContentError>(())
+            })
+            .0
+            .map_err(|e| io::Error::other(format!("lazy read_segment: {e}")))?;
+        } else {
+            Timing::disabled("apfs.lazy.read", |scope| {
+                view.read_range(objects, start..end, &mut buf, scope)
+            })
+            .0
+            .map_err(|e| io::Error::other(format!("lazy read_range: {e}")))?;
+        }
+        Ok(Arc::new(buf))
     }
 
     fn copy_file_range(
@@ -339,16 +226,6 @@ impl LazyStoreReader {
         dst: &mut [u8],
         worker: &mut WorkerIo,
     ) -> io::Result<()> {
-        if file_size <= SMALL_FILE_MAX {
-            let bytes = self.get_small(root, worker)?;
-            let start = usize::try_from(file_off)
-                .unwrap_or(bytes.len())
-                .min(bytes.len());
-            let take = (bytes.len() - start).min(dst.len());
-            dst[..take].copy_from_slice(&bytes[start..start + take]);
-            dst[take..].fill(0);
-            return Ok(());
-        }
         let mut written = 0usize;
         while written < dst.len() {
             let win = self.read_window(root, file_size, file_off / WINDOW_BYTES, worker)?;
@@ -383,8 +260,7 @@ impl SharedState {
         }
         let bs = BLK_SIZE as u64;
         let end = start.saturating_add(dst.len() as u64);
-        let start_blk = start / bs;
-        let end_blk = end.div_ceil(bs);
+        let (start_blk, end_blk) = (start / bs, end.div_ceil(bs));
 
         let meta = &self.backing.meta_blocks;
         let mut m_idx = meta.partition_point(|&(b, _)| b < start_blk);
@@ -392,12 +268,10 @@ impl SharedState {
             let (blk, ref data) = meta[m_idx];
             self.tracker.mark_idx(m_idx);
             let blk_start = blk * bs;
-            let ov_start = start.max(blk_start);
-            let ov_end = end.min(blk_start + bs);
+            let (ov_start, ov_end) = (start.max(blk_start), end.min(blk_start + bs));
             if ov_start < ov_end {
                 let n = (ov_end - ov_start) as usize;
-                let s = (ov_start - blk_start) as usize;
-                let d = (ov_start - start) as usize;
+                let (s, d) = ((ov_start - blk_start) as usize, (ov_start - start) as usize);
                 dst[d..d + n].copy_from_slice(&data[s..s + n]);
             }
             m_idx += 1;
@@ -405,27 +279,18 @@ impl SharedState {
 
         let extents = &self.backing.extents;
         let first_idx = extents.partition_point(|e| e.start_block + e.num_blocks <= start_blk);
-        let mut end_idx = first_idx;
-        let mut has_small = false;
-        while end_idx < extents.len() && extents[end_idx].start_block < end_blk {
-            has_small |= extents[end_idx].file_size <= SMALL_FILE_MAX;
-            end_idx += 1;
-        }
-        if has_small {
-            self.reader
-                .ensure_small_range(&self.backing, first_idx, end_idx, worker)?;
-        }
-        for ext in &extents[first_idx..end_idx] {
+        for ext in &extents[first_idx..] {
+            if ext.start_block >= end_blk {
+                break;
+            }
             let ext_start = ext.start_block * bs;
             let valid = ext
                 .file_size
                 .saturating_sub(ext.file_offset)
                 .min(ext.num_blocks * bs);
-            let ov_start = start.max(ext_start);
-            let ov_end = end.min(ext_start + valid);
+            let (ov_start, ov_end) = (start.max(ext_start), end.min(ext_start + valid));
             if ov_start < ov_end {
-                let d = (ov_start - start) as usize;
-                let n = (ov_end - ov_start) as usize;
+                let (d, n) = ((ov_start - start) as usize, (ov_end - ov_start) as usize);
                 let LazyFileSource::StoreRoot(root) = ext.source;
                 self.reader.copy_file_range(
                     root,
@@ -500,24 +365,10 @@ impl LazyHttpServer {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
-        let mut pending = Vec::new();
         if let Ok(mut workers) = self.state.workers.lock() {
             for h in workers.drain(..) {
-                if h.is_finished() {
-                    let _ = h.join();
-                } else {
-                    pending.push(h);
-                }
+                let _ = h.join();
             }
-        }
-        if !pending.is_empty() {
-            let _ = std::thread::Builder::new()
-                .name("layerfs-apfs-http-reap".into())
-                .spawn(move || {
-                    for h in pending {
-                        let _ = h.join();
-                    }
-                });
         }
     }
 }
@@ -556,9 +407,7 @@ fn accept_loop(listener: TcpListener, state: Arc<SharedState>) {
 }
 
 fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
-    let mut req_buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let mut out_buf = Vec::new();
+    let (mut req_buf, mut tmp, mut out_buf) = (Vec::with_capacity(4096), [0u8; 4096], Vec::new());
     let mut worker = WorkerIo::new();
     let total = state.backing.total_bytes;
 
