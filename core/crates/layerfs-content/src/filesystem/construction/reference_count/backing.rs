@@ -389,6 +389,92 @@ impl Drop for FileBacking {
     }
 }
 
+/// File-backed runs whose scratch directory is created only on the first spill
+/// and removed once its runs are released.
+pub struct LazyFileBacking {
+    directory: PathBuf,
+    capacity: u64,
+    inner: Option<FileBacking>,
+    created_dir: bool,
+}
+
+impl LazyFileBacking {
+    /// A lazy backing with the default capacity using `directory` if spilled.
+    pub fn new(directory: impl AsRef<Path>) -> Self {
+        Self::with_capacity(directory, DEFAULT_BACKING_CAPACITY_BYTES)
+    }
+
+    /// A lazy backing that may own at most `capacity_bytes` at once.
+    pub fn with_capacity(directory: impl AsRef<Path>, capacity_bytes: u64) -> Self {
+        Self {
+            directory: directory.as_ref().to_path_buf(),
+            capacity: capacity_bytes,
+            inner: None,
+            created_dir: false,
+        }
+    }
+}
+
+impl OrderingBacking for LazyFileBacking {
+    fn create_run(&mut self) -> ContentResult<Box<dyn OrderingRun>> {
+        if self.inner.is_none() {
+            if !self.directory.exists() {
+                std::fs::create_dir_all(&self.directory).map_err(|_| {
+                    ContentError::ResourceUnavailable {
+                        what: "ordering run file",
+                    }
+                })?;
+                self.created_dir = true;
+            }
+            self.inner = Some(FileBacking::with_capacity(&self.directory, self.capacity));
+        }
+        self.inner.as_mut().expect("initialized").create_run()
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.inner.as_ref().map_or(0, OrderingBacking::held_bytes)
+    }
+
+    fn peak_bytes(&self) -> u64 {
+        self.inner.as_ref().map_or(0, OrderingBacking::peak_bytes)
+    }
+
+    fn capacity_bytes(&self) -> Option<u64> {
+        Some(self.capacity)
+    }
+
+    fn cleanup_failed(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(OrderingBacking::cleanup_failed)
+    }
+
+    fn release(&mut self) -> ContentResult<()> {
+        let outcome = match self.inner.as_mut() {
+            Some(inner) => inner.release(),
+            None => Ok(()),
+        };
+        if outcome.is_ok() && self.created_dir {
+            let _ = std::fs::remove_dir_all(&self.directory);
+            self.created_dir = false;
+        }
+        outcome
+    }
+}
+
+impl Drop for LazyFileBacking {
+    fn drop(&mut self) {
+        let keep_dir = self
+            .inner
+            .as_ref()
+            .is_some_and(OrderingBacking::cleanup_failed);
+        self.inner.take();
+        if self.created_dir && !keep_dir {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+}
+
 struct FileRun {
     file: std::fs::File,
     path: PathBuf,

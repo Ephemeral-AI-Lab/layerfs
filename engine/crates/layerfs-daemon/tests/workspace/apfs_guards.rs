@@ -1068,3 +1068,228 @@ fn r6_parallel_small_file_wave_commit_preserves_bytes_and_0200_mode() {
     owner.stop().unwrap();
     drop(opened);
 }
+
+#[test]
+fn apfs_many_removals_in_few_dirs_spill_and_clean_ord() {
+    let fixture = installed::Fixture::built("apfs-many-removals", |src| {
+        for d in 0..50usize {
+            let dir = src.join(format!("d{d}"));
+            fs::create_dir(&dir).unwrap();
+            for f in 0..100usize {
+                fs::write(dir.join(format!("f{f}")), b"v\n").unwrap();
+            }
+        }
+        fs::write(src.join("d0/keep.txt"), b"kept-payload\n").unwrap();
+        50 * 100 + 50 + 1
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let bound = opened
+        .store
+        .bind(
+            owner.client(),
+            BindRequest {
+                branch: fixture.branch,
+                workspace: WorkspaceId::from_authority([77; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+
+    let work_dir = fixture.directory.join("work");
+    let scratch = fixture.directory.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    for d in 0..50usize {
+        let dir = work_dir.join(format!("d{d}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..100usize {
+            fs::write(dir.join(format!("f{f}")), b"v\n").unwrap();
+        }
+    }
+    fs::write(work_dir.join("d0/keep.txt"), b"kept-payload\n").unwrap();
+
+    let op = bound.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let live0 = scan_live(&work_dir).unwrap();
+    let manifest = manifest_from_live(base.root().root_inode().serial(), &live0, &base);
+    drop(op);
+
+    for d in 0..50usize {
+        let dir = work_dir.join(format!("d{d}"));
+        for f in 0..100usize {
+            fs::remove_file(dir.join(format!("f{f}"))).unwrap();
+        }
+    }
+
+    let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan");
+    };
+    assert_eq!(plan.directories.len(), 50);
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    let res = bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("many-removals".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+        )
+        .unwrap();
+    assert!(matches!(res.history, Some(CommitOutcome::Committed { .. })));
+
+    let leftovers: Vec<_> = fs::read_dir(&scratch)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ord-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover ord dirs: {leftovers:?}");
+
+    let op = bound.operation().unwrap();
+    let base2 = op.workspace().base().unwrap();
+    let root2 = base2.root().root_inode().serial();
+    assert!(lookup_serial(&base2, root2, b"d0/f0").is_none());
+    assert!(lookup_serial(&base2, root2, b"d49/f99").is_none());
+    let kept_serial = lookup_serial(&base2, root2, b"d0/keep.txt").unwrap();
+    let kept_inode = base2.inode(kept_serial).unwrap().value;
+    let mut out = Vec::new();
+    Timing::disabled("apfs.many.removals", |scope| {
+        read_all(
+            op.ports(),
+            kept_inode.content_root,
+            &mut out,
+            scope.child("file"),
+        )
+    })
+    .0
+    .unwrap();
+    assert_eq!(out, b"kept-payload\n");
+
+    drop(op);
+    bound.close().unwrap();
+    owner.stop().unwrap();
+    drop(opened);
+    fixture.cleanup();
+}
+
+#[test]
+fn apfs_subtree_removal_over_pending_limit_spills_and_cleans_ord() {
+    let fixture = installed::Fixture::built("apfs-subtree-removal", |src| {
+        let dir = src.join("big_dir");
+        fs::create_dir(&dir).unwrap();
+        for f in 0..4_500usize {
+            fs::write(dir.join(format!("f{f}")), b"v\n").unwrap();
+        }
+        fs::write(src.join("keep.txt"), b"root-kept\n").unwrap();
+        4_500 + 2
+    });
+    let opened = open_store_observed(
+        fixture.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        64,
+        64 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &fixture.directory.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig::default(),
+    )
+    .unwrap();
+    let bound = opened
+        .store
+        .bind(
+            owner.client(),
+            BindRequest {
+                branch: fixture.branch,
+                workspace: WorkspaceId::from_authority([78; 32]).unwrap(),
+            },
+        )
+        .unwrap()
+        .workspace;
+
+    let work_dir = fixture.directory.join("work");
+    let scratch = fixture.directory.join("scratch");
+    fs::create_dir_all(work_dir.join("big_dir")).unwrap();
+    fs::create_dir_all(&scratch).unwrap();
+    for f in 0..4_500usize {
+        fs::write(work_dir.join(format!("big_dir/f{f}")), b"v\n").unwrap();
+    }
+    fs::write(work_dir.join("keep.txt"), b"root-kept\n").unwrap();
+
+    let op = bound.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let live0 = scan_live(&work_dir).unwrap();
+    let manifest = manifest_from_live(base.root().root_inode().serial(), &live0, &base);
+    drop(op);
+
+    fs::remove_dir_all(work_dir.join("big_dir")).unwrap();
+
+    let DirectPlan::Changed(plan) = plan_direct_commit(&work_dir, &manifest, &bound).unwrap()
+    else {
+        panic!("expected changed plan");
+    };
+    assert_eq!(plan.directories.len(), 1);
+    let work_c = work_dir.clone();
+    let scratch_c = scratch.clone();
+    let res = bound
+        .commit_direct(
+            &CommitOptions {
+                message: Some("subtree-removal".to_owned()),
+                ..Default::default()
+            },
+            true,
+            move |ctx, consumer| produce_direct_root(&work_c, &scratch_c, &plan, ctx, consumer),
+        )
+        .unwrap();
+    assert!(matches!(res.history, Some(CommitOutcome::Committed { .. })));
+
+    let leftovers: Vec<_> = fs::read_dir(&scratch)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("ord-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover ord dirs: {leftovers:?}");
+
+    let op = bound.operation().unwrap();
+    let base2 = op.workspace().base().unwrap();
+    let root2 = base2.root().root_inode().serial();
+    assert!(lookup_serial(&base2, root2, b"big_dir").is_none());
+    let kept_serial = lookup_serial(&base2, root2, b"keep.txt").unwrap();
+    let kept_inode = base2.inode(kept_serial).unwrap().value;
+    let mut out = Vec::new();
+    Timing::disabled("apfs.subtree.removal", |scope| {
+        read_all(
+            op.ports(),
+            kept_inode.content_root,
+            &mut out,
+            scope.child("file"),
+        )
+    })
+    .0
+    .unwrap();
+    assert_eq!(out, b"root-kept\n");
+
+    drop(op);
+    bound.close().unwrap();
+    owner.stop().unwrap();
+    drop(opened);
+    fixture.cleanup();
+}

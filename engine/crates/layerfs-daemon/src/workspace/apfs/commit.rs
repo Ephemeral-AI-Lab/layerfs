@@ -10,7 +10,7 @@ use blake3::hazmat::{
 use layerfs_content::{
     file::{construct_bytes_with_predecessor, construct_stream, ConstructedFile, PredecessorBase},
     filesystem::{
-        construction::reference_count::FileBacking,
+        construction::reference_count::LazyFileBacking,
         name::symlink::emit_symlink,
         tree::attribute::{
             patch::{visit_keys_counted, AttributePatchWork},
@@ -312,24 +312,15 @@ pub fn produce_direct_root(
             new_inodes: &plan.new_inodes,
             resources: FilesystemResources::default(),
         };
-        let total_items = plan.directories.len() + updates.len() + plan.new_inodes.len();
-        let built = if total_items <= 256 {
-            let mut fs_objs = FilesystemObjects::new(ctx.objects, consumer);
-            update_filesystem(&mut fs_objs, &input, None)
-        } else {
-            let ord_dir = scratch_root.join(format!(
-                "ord-{}-{}",
-                std::process::id(),
-                NEXT_ORD.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&ord_dir).map_err(|_| content_err(ContentError::Io))?;
-            let mut backing = FileBacking::new(&ord_dir);
-            let mut fs_objs = FilesystemObjects::new(ctx.objects, consumer);
-            let res = update_filesystem(&mut fs_objs, &input, Some(&mut backing));
-            drop(backing);
-            let _ = fs::remove_dir_all(&ord_dir);
-            res
-        };
+        let ord_dir = scratch_root.join(format!(
+            "ord-{}-{}",
+            std::process::id(),
+            NEXT_ORD.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut backing = LazyFileBacking::new(&ord_dir);
+        let mut fs_objs = FilesystemObjects::new(ctx.objects, consumer);
+        let built = update_filesystem(&mut fs_objs, &input, Some(&mut backing));
+        drop(backing);
         Ok(built.map_err(content_err)?.root)
     })();
 

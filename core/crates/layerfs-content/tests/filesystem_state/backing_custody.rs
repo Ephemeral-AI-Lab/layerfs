@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use layerfs_content::filesystem::construction::reference_count::backing::{
-    FileBacking, OrderingBacking,
+    FileBacking, LazyFileBacking, OrderingBacking,
 };
 use layerfs_content::ContentError;
 use support::filesystem::TempDir;
@@ -219,4 +219,46 @@ fn a_released_run_takes_no_further_rows() {
     assert_eq!(backing.held_bytes(), 0);
     assert!(!backing.owns_storage());
     assert!(!backing.cleanup_failed());
+}
+
+#[test]
+fn lazy_file_backing_defers_dir_until_spill_and_cleans_up() {
+    let parent = TempDir::new("lazy-backing-parent");
+    let unused_dir = parent.path().join("ord-unused");
+    let mut unused = LazyFileBacking::new(&unused_dir);
+    assert_eq!(unused.held_bytes(), 0);
+    assert!(unused.capacity_bytes().is_some());
+    unused.release().expect("unused release");
+    assert!(
+        !unused_dir.exists(),
+        "unused lazy backing must not create scratch dir"
+    );
+    drop(unused);
+    assert!(!unused_dir.exists());
+
+    let spilled_dir = parent.path().join("ord-spilled");
+    let mut spilled = LazyFileBacking::new(&spilled_dir);
+    let mut run = spilled.create_run().expect("spilled run");
+    assert!(spilled_dir.is_dir(), "spill creates scratch dir lazily");
+    run.append(&[9; 64]).expect("append");
+    run.flush().expect("flush");
+    assert_eq!(spilled.held_bytes(), 64);
+    drop(run);
+    spilled.release().expect("spilled release");
+    assert_eq!(spilled.held_bytes(), 0);
+    assert!(
+        !spilled_dir.exists(),
+        "released lazy backing must remove its scratch dir"
+    );
+
+    let dropped_dir = parent.path().join("ord-dropped");
+    let mut dropped = LazyFileBacking::new(&dropped_dir);
+    let run = dropped.create_run().expect("dropped run");
+    assert!(dropped_dir.is_dir());
+    drop(run);
+    drop(dropped);
+    assert!(
+        !dropped_dir.exists(),
+        "dropping un-released lazy backing must remove its scratch dir"
+    );
 }

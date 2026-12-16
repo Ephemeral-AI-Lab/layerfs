@@ -432,3 +432,45 @@ fn a_mount_keeps_its_markers_for_every_commit_it_makes() {
     workspace.close().unwrap();
     fixture.cleanup();
 }
+
+#[test]
+fn a_whiteout_over_4096_entries_spills_and_cleans_temp_dir() {
+    let fixture = Fixture::new("t55-whiteout-over-4096", |source| {
+        let dir = source.join("big_dir");
+        fs::create_dir(&dir).unwrap();
+        for f in 0..4_500usize {
+            fs::write(dir.join(format!("f{f}")), "v\n").unwrap();
+        }
+        fs::write(source.join("keep.txt"), "keep\n").unwrap();
+        4_500 + 2
+    });
+    fixture.fork("left");
+    fixture.fork("right");
+    fixture.apply("left", vec![write("/left.txt", "l\n")]);
+    fixture.apply("right", vec![write("/right.txt", "r\n")]);
+    remove(&fixture, "/big_dir");
+    fixture.call(
+        "branch.merge",
+        vec![
+            ("branch", text("left")),
+            ("with", text("right")),
+            ("name", text("merged")),
+        ],
+    );
+    absent(&fixture, "merged", "/big_dir");
+    absent(&fixture, "merged", "/big_dir/f0");
+    assert_eq!(visible(&fixture, "merged", "/keep.txt"), "keep\n");
+    assert_eq!(visible(&fixture, "merged", "/left.txt"), "l\n");
+    assert_eq!(visible(&fixture, "merged", "/right.txt"), "r\n");
+    let pid_prefix = format!("layerfs-whiteout-ord-{}-", std::process::id());
+    let leftovers: Vec<_> = fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover whiteout ord dirs: {leftovers:?}"
+    );
+    fixture.cleanup();
+}
