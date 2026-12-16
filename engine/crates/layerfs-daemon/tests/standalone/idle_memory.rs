@@ -5,10 +5,15 @@
 //! three such rounds. The test reads the process's anonymous resident
 //! memory before, after, and after `layerfs_os::process::trim` (what the
 //! daemon's `layerfs-trim` watcher calls once quiet), and times the trim
-//! and the Commits after it. Run it with the daemon's allocator settings,
-//! `GLIBC_TUNABLES=glibc.malloc.arena_max=<CPUs, at least 8>` and
-//! `:glibc.malloc.mmap_threshold=8388608`, to see the daemon's numbers; it
-//! prints them in one `IDLE_MEMORY` line.
+//! and the Commits after it, and prints them in one `IDLE_MEMORY` line.
+//!
+//! It measures with the daemon's allocator settings, which a Sandbox starts
+//! the daemon with: `GLIBC_TUNABLES=glibc.malloc.arena_max=<CPUs, at least
+//! 8>:glibc.malloc.mmap_threshold=8388608`. glibc reads them only when a
+//! process starts, so the test runs itself again as a child with them set
+//! and measures there. With glibc's defaults (eight arenas per CPU, a moving
+//! `mmap` threshold) what a trim cannot give back after three rounds varied
+//! from 108 to 187 MiB between runs, around this test's bound (#1269).
 //!
 //! It reads the whole process's memory, so it is its own test binary: no
 //! other test runs beside it, whatever runs it (`cargo test` runs the tests
@@ -44,6 +49,20 @@ mod linux {
     const FILES: usize = 96;
     const FILE_BYTES: usize = 256 * 1024;
     const MIB: u64 = 1024 * 1024;
+    /// Set in the child that measures (#1269).
+    const CHILD: &str = "LAYERFS_IDLE_MEMORY_CHILD";
+    /// This test's name, for the child's filter.
+    const NAME: &str = "linux::freed_commit_memory_goes_back_with_a_trim";
+
+    /// The daemon's allocator settings (`layerfs-sandbox`'s
+    /// `allocator_limits`): one arena per processor and at least eight, and
+    /// an 8 MiB `mmap` threshold.
+    fn daemon_limits() -> String {
+        let arenas = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .max(8);
+        format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608")
+    }
 
     /// Anonymous resident bytes of this process (`RssAnon`).
     fn anonymous() -> u64 {
@@ -184,6 +203,29 @@ mod linux {
     /// times show what the pages given back cost the next Commits.
     #[test]
     fn freed_commit_memory_goes_back_with_a_trim() {
+        if std::env::var_os(CHILD).is_some() {
+            return measure();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env("GLIBC_TUNABLES", daemon_limits())
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        print!("{out}");
+        eprint!("{err}");
+        assert!(
+            child.status.success(),
+            "the measuring child failed: {}",
+            child.status
+        );
+        assert!(out.contains("IDLE_MEMORY "), "the child ran no measurement");
+    }
+
+    /// The measurement, in a process started with [`daemon_limits`].
+    fn measure() {
         let sdk = support::Fixture::new("idle-memory", |source| {
             fs::write(source.join("seed.txt"), b"seed\n").unwrap();
             1
