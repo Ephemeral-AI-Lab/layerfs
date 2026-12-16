@@ -16,8 +16,9 @@ pub const TRIMS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 /// answers whether any was given. It never fails. It takes each arena's own
 /// lock in turn for that arena's walk, so an allocation in another thread
 /// waits at most for one arena's walk; the walk costs time in proportion to
-/// the free memory (the whole trim took 6 to 18 ms after eight 24 MiB
-/// Commits, as printed by the daemon's `idle_memory` test on 14 processors).
+/// the free memory (the whole trim took 11 to 21 ms after eight 24 MiB
+/// Commits, as printed by the daemon's `idle_memory` test on 14 processors
+/// with the daemon's allocator settings).
 /// A page given back is a page fault the next time it is used.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
