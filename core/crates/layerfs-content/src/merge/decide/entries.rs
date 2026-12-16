@@ -9,7 +9,9 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::text::{deletion_markers, merge3, Hunk};
 use crate::compare::bytes::same_content;
-use crate::compare::text::{as_text, MAXIMUM_TEXT_BYTES};
+use crate::compare::text::{
+    as_text, MAXIMUM_MERGE_TEXT_BYTES, MAXIMUM_MERGE_TEXT_LINES, MAXIMUM_TEXT_BYTES,
+};
 use crate::compare::tree::{EntryFacts, TreeTable};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
@@ -25,6 +27,10 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// Paths one side's resolution cache holds before it starts again: a cache,
 /// so its bound changes work, never an answer.
 const RESOLVED: usize = 1 << 16;
+
+/// The bytes a side too large to read whole is judged text by: git's
+/// `FIRST_FEW_BYTES` (#1265).
+const TEXT_HEAD_BYTES: u64 = 8000;
 
 /// Base, ours and theirs, in that order.
 pub(crate) const BASE: usize = 0;
@@ -130,10 +136,21 @@ pub(crate) struct Decider<'a> {
     /// differ: unbounded before the lane; in the publication lane the text
     /// bound, which the lane's text merge already reads per side.
     pub(crate) compared: u64,
+    /// True in the publication lane: a file both sides changed is merged
+    /// line by line only within [`MAXIMUM_TEXT_BYTES`] there
+    /// ([`Self::merge_texts`]).
+    pub(crate) lane: bool,
 }
 
 fn is_file(entry: Option<EntryFacts>) -> bool {
     entry.is_some_and(|entry| entry.value.kind == InodeKind::RegularFile)
+}
+
+/// Whether the first bytes of a file can begin text: no NUL, and UTF-8 but
+/// for a character the cut splits at the end.
+fn text_head(head: &[u8]) -> bool {
+    !head.contains(&0)
+        && std::str::from_utf8(head).map_or_else(|error| error.error_len().is_none(), |_| true)
 }
 
 impl Decider<'_> {
@@ -188,6 +205,93 @@ impl Decider<'_> {
         // them whole.
         let text = as_text(&bytes).is_some();
         Ok(text.then(|| String::from_utf8(bytes).ok()).flatten())
+    }
+
+    /// The base, ours and theirs texts of a file both sides changed, for the
+    /// line merge, or the kind of the first that is not one: `binary` for
+    /// bytes that are not text, `too_large` past the bounds (#1265). An
+    /// absent base is empty text. A side past the bound is judged text by
+    /// its first [`TEXT_HEAD_BYTES`]. Sides are read base, ours, theirs:
+    /// the first that is not text decides the kind.
+    ///
+    /// Before the lane a side may hold [`MAXIMUM_MERGE_TEXT_BYTES`], and one
+    /// past [`MAXIMUM_TEXT_BYTES`] at most [`MAXIMUM_MERGE_TEXT_LINES`]
+    /// lines. In the publication lane, whose hold
+    /// must not grow with a file's size, it may hold [`MAXIMUM_TEXT_BYTES`];
+    /// a text side past that but within the merge's byte bound is refused
+    /// `BoundedCapacityExceeded { what: "merge.lane.text" }`: nothing is
+    /// published, and the next Commit decides it before the lane: it merges
+    /// the file, or reports its conflict (`binary`, `too_large`).
+    fn merge_texts(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        sides: [Option<EntryFacts>; 3],
+    ) -> ContentResult<Result<[String; 3], ConflictKind>> {
+        let limit = if self.lane {
+            MAXIMUM_TEXT_BYTES
+        } else {
+            MAXIMUM_MERGE_TEXT_BYTES
+        };
+        let mut texts: [String; 3] = Default::default();
+        for (text, side) in texts.iter_mut().zip(sides) {
+            let Some(entry) = side else {
+                continue;
+            };
+            if entry.value.kind != InodeKind::RegularFile {
+                return Ok(Err(ConflictKind::Binary));
+            }
+            let mut bytes = Vec::new();
+            match crate::file::read_all_bounded(
+                reader,
+                entry.value.content_root,
+                limit,
+                &mut bytes,
+                self.timing.child("merge.read"),
+            ) {
+                Err(ContentError::BoundedCapacityExceeded { actual, .. }) => {
+                    // A side too large to read whole is judged by its head,
+                    // as git does: a large binary stays `binary`, and the
+                    // lane does not refuse it.
+                    let mut head = Vec::new();
+                    crate::file::read_range(
+                        reader,
+                        entry.value.content_root,
+                        0..TEXT_HEAD_BYTES,
+                        &mut head,
+                        self.timing.child("merge.read"),
+                    )?;
+                    if !text_head(&head) {
+                        return Ok(Err(ConflictKind::Binary));
+                    }
+                    if self.lane && actual <= MAXIMUM_MERGE_TEXT_BYTES {
+                        return Err(ContentError::BoundedCapacityExceeded {
+                            what: "merge.lane.text",
+                            limit,
+                            actual,
+                        });
+                    }
+                    return Ok(Err(ConflictKind::TooLarge));
+                }
+                other => {
+                    other?;
+                }
+            }
+            if as_text(&bytes).is_none() {
+                return Ok(Err(ConflictKind::Binary));
+            }
+            if bytes.len() as u64 > MAXIMUM_TEXT_BYTES
+                && bytes.iter().filter(|&&byte| byte == b'\n').count() >= MAXIMUM_MERGE_TEXT_LINES
+            {
+                return Ok(Err(ConflictKind::TooLarge));
+            }
+            // The bytes become the text without a copy (#273): `as_text`
+            // checked them whole.
+            *text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => return Ok(Err(ConflictKind::Binary)),
+            };
+        }
+        Ok(Ok(texts))
     }
 
     /// Modification time of the path's entry on one side; a deletion takes
@@ -248,17 +352,16 @@ impl Decider<'_> {
             hunks,
         };
         if let (true, true, Some(like)) = (is_file(o), is_file(t), o) {
-            let base_text = match b {
-                Some(_) => self.text(reader, b)?,
-                None => Some(String::new()),
-            };
-            let (ot, tt) = (self.text(reader, o)?, self.text(reader, t)?);
-            let (Some(base_text), Some(ot), Some(tt)) = (base_text, ot, tt) else {
-                self.conflicts
-                    .push(conflict(ConflictKind::Binary, Vec::new()));
-                return Ok(Pick::Take(like));
+            let [base_text, ot, tt] = match self.merge_texts(reader, [b, o, t])? {
+                Ok(texts) => texts,
+                Err(kind) => {
+                    self.conflicts.push(conflict(kind, Vec::new()));
+                    return Ok(Pick::Take(like));
+                }
             };
             let merged = merge3(&base_text, &ot, &tt, self.labels);
+            // The inputs are freed before the merged bytes are written.
+            drop((base_text, ot, tt));
             if !merged.hunks.is_empty() {
                 let kind = if b.is_some() {
                     ConflictKind::Content

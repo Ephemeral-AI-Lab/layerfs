@@ -232,6 +232,8 @@ fn commit(error: &CommitError) -> (ControlCode, Option<MovedState>, String) {
             // The live view changed what the merge changed: nothing was
             // published and the next Commit takes it.
             CommitError::LiveConflict { .. } => ControlCode::Busy,
+            // The next Commit decides the file before the lane.
+            CommitError::LaneText { .. } => ControlCode::Busy,
             _ => ControlCode::Failed,
         }
     };
@@ -256,6 +258,11 @@ fn commit(error: &CommitError) -> (ControlCode, Option<MovedState>, String) {
         CommitError::LaneMerge { paths, limit } => {
             format!("the head moved again by more than {limit} paths ({paths}) after the merge")
         }
+        CommitError::LaneText { bytes, limit } => format!(
+            "the head moved again after the merge and changed a file this Commit changed too, \
+             with a version of {bytes} bytes, more than the {limit} the publication lane merges line by line; \
+             nothing was published, commit again and the merge before the lane decides it"
+        ),
     };
     (code, None, detail)
 }

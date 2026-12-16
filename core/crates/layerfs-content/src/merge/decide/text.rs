@@ -40,10 +40,16 @@ pub const CLOSE: &str = ">>>>>>> ";
 pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMerge {
     let (b, o, t) = (lines(base), lines(ours), lines(theirs));
     let (mo, mt) = (match_lines(&b, &o), match_lines(&b, &t));
-    let mut out: Vec<String> = Vec::new();
+    // The merged text is written as it is decided: no line is copied twice,
+    // so a large file costs the merge its bytes once more, not a string per
+    // line (#1265).
+    let mut out = Output {
+        text: String::with_capacity(ours.len().max(theirs.len())),
+        lines: 0,
+    };
     let mut hunks = Vec::new();
     let (mut bi, mut oi, mut ti) = (0, 0, 0);
-    let mut chunk = |out: &mut Vec<String>, (bi, oi, ti): (usize, usize, usize), (be, oe, te)| {
+    let mut chunk = |out: &mut Output, (bi, oi, ti): (usize, usize, usize), (be, oe, te)| {
         let (cb, co, ct): (&[&str], &[&str], &[&str]) = (&b[bi..be], &o[oi..oe], &t[ti..te]);
         let owned = |side: &[&str]| {
             side.iter()
@@ -51,20 +57,20 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMe
                 .collect::<Vec<_>>()
         };
         if co == cb {
-            out.extend(owned(ct));
+            out.extend(ct);
         } else if ct == cb || co == ct {
-            out.extend(owned(co));
+            out.extend(co);
         } else {
             hunks.push(Hunk {
-                line: out.len() + 1,
+                line: out.lines + 1,
                 ours: owned(co),
                 theirs: owned(ct),
             });
-            out.push(format!("{OPEN}{}", labels[0]));
-            out.extend(owned(co));
-            out.push(SEPARATOR.to_owned());
-            out.extend(owned(ct));
-            out.push(format!("{CLOSE}{}", labels[1]));
+            out.push(&[OPEN, labels[0]]);
+            out.extend(co);
+            out.push(&[SEPARATOR]);
+            out.extend(ct);
+            out.push(&[CLOSE, labels[1]]);
         }
     };
     for k in 0..b.len() {
@@ -75,13 +81,38 @@ pub fn merge3(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextMe
             continue;
         }
         chunk(&mut out, (bi, oi, ti), (k, at_o, at_t));
-        out.push(b[k].to_owned());
+        out.push(&[b[k]]);
         (bi, oi, ti) = (k + 1, at_o + 1, at_t + 1);
     }
     chunk(&mut out, (bi, oi, ti), (b.len(), o.len(), t.len()));
     TextMerge {
-        text: out.join("\n"),
+        text: out.text,
         hunks,
+    }
+}
+
+/// The merged text and the number of lines written to it.
+struct Output {
+    text: String,
+    lines: usize,
+}
+
+impl Output {
+    /// Writes one line, made of `parts`.
+    fn push(&mut self, parts: &[&str]) {
+        if self.lines > 0 {
+            self.text.push('\n');
+        }
+        for part in parts {
+            self.text.push_str(part);
+        }
+        self.lines += 1;
+    }
+
+    fn extend(&mut self, lines: &[&str]) {
+        for line in lines {
+            self.push(&[line]);
+        }
     }
 }
 

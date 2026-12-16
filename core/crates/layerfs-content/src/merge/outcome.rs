@@ -22,13 +22,19 @@ pub enum ConflictKind {
     DeleteModify,
     /// The sides disagree on the entry's kind.
     Type,
-    /// Both changed a file that is not bounded text; ours is kept unmarked.
+    /// Both changed a file that is not text (not UTF-8, or it holds a NUL
+    /// byte; a version too large to merge is judged by its first 8,000
+    /// bytes); ours is kept unmarked.
     Binary,
     /// A file still holds an unresolved marker block.
     Markers,
     /// Both changed a file's mode, to different modes; the decided entry's
     /// mode is kept (#352 F-052).
     Mode,
+    /// Both changed a file one of whose versions is larger than a merge
+    /// compares line by line, and whose first 8,000 bytes are text; ours
+    /// is kept unmarked (#1265).
+    TooLarge,
 }
 
 impl ConflictKind {
@@ -43,6 +49,7 @@ impl ConflictKind {
             Self::Binary => "binary",
             Self::Markers => "markers",
             Self::Mode => "mode",
+            Self::TooLarge => "too_large",
         }
     }
 }
@@ -146,7 +153,9 @@ pub struct MergeInput<'a> {
     /// The decision at each path follows the same rules either way.
     pub decide_from: Side,
     /// When set, a merge with more paths to decide is refused
-    /// `BoundedCapacityExceeded { what: "merge.bound" }` before any decision.
+    /// `BoundedCapacityExceeded { what: "merge.bound" }` before any decision;
+    /// set, the merge runs in the publication lane and merges text line by
+    /// line only within `MAXIMUM_TEXT_BYTES` (#1265).
     pub bound: Option<usize>,
 }
 

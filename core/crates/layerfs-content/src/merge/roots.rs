@@ -79,6 +79,7 @@ pub fn merge_roots(
             Some(_) => crate::compare::MAXIMUM_TEXT_BYTES,
             None => u64::MAX,
         },
+        lane: input.bound.is_some(),
     };
     // A previous merge's rules are reused when every file their load read
     // has the same identity on this merge's rules side; one mismatch, an

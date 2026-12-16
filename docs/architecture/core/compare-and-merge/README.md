@@ -57,8 +57,8 @@ qualifies a differing Layer root against its source Commit by allowing only
 file and symlink mtime changes ([`branch_time.rs`](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)).
 | Commit onto a moved head | `merge_roots`, `paths_with_markers`, `root_changes` | merged root; a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
-A conflict is decided, not left open: text files get marker blocks, binary or
-type conflicts keep one side, and each path is listed with a `ConflictKind`.
+A conflict is decided, not left open: text files get marker blocks, binary,
+too-large or type conflicts keep one side, and each path is listed with a `ConflictKind`.
 `branch.merge` refuses a conflicted result; merge-on-commit installs it as the
 Workspace's base and refuses the next Commit while a listed file still holds a
 complete marker block ([Merge](merge.md)). The Workspace's view changes where
@@ -224,7 +224,8 @@ lines to the newer version.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| Largest file compared or merged line by line | `MAXIMUM_TEXT_BYTES` 1 MiB; larger is binary | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
+| Largest file compared line by line (diff, blame, patch) and merged line by line in the publication lane | `MAXIMUM_TEXT_BYTES` 1 MiB; a larger diff has no text (`too_large`) | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
+| Largest file merged line by line before the lane (`branch.merge`, a Commit onto a moved head) | `MAXIMUM_MERGE_TEXT_BYTES` 8 MiB a side, and for a side past 1 MiB `MAXIMUM_MERGE_TEXT_LINES` 2^18 + 1 lines; past either a `too_large` conflict, ours kept unmarked (#1265). With the line bound, which caps the per-line part of the merge's memory, no merge holds more than the costliest one before #1265 (180 MiB, 1 MiB of empty lines; after #1265 the costliest is a whole-file conflict between a base of 1 MiB of empty lines and two 8 MiB sides, 157 MiB; `merge_text_cost`). A side within 1 MiB merges at any line count, as before. In the lane a side past 1 MiB but within 8 MiB refuses the Commit `LaneText` (nothing published; the next Commit decides it before the lane) | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs), [`entries.rs`](../../../../core/crates/layerfs-content/src/merge/decide/entries.rs) |
 | Marker check above the text merge limit | Pending conflict paths are read in 1 MiB windows on one mapping walk per file, whose pages are fetched ahead to the end of the file in calls of up to 32, with bounded mapping and parser state; a scan stops after the window holding the first NUL or invalid UTF-8 byte, having read no payload past it | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 | Line-diff table | `MAXIMUM_DIFF_CELLS` 2^20 cells, then unique-line matching | same |
 | Changed inodes a plan accepts | `MAXIMUM_CHANGED` 65,536; past it `Plan::make` is `None` and the caller walks fully | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |

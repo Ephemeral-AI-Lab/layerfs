@@ -530,7 +530,8 @@ fn more_than_the_lane_bound_is_refused_and_counted() {
 /// Workspace and the Commit that landed hold 64 MiB files of the same length
 /// that differ only in their last bytes, and the base differs from both at
 /// the first byte. Above the bound the roots decide, as before F-073: a
-/// binary conflict.
+/// conflict. The file holds NUL bytes, so since #1265 its first 8,000 bytes
+/// make it `binary`, and the lane does not refuse it.
 #[test]
 fn the_lane_does_not_compare_a_large_file_byte_by_byte() {
     const LENGTH: usize = 64 * 1024 * 1024;
@@ -549,11 +550,15 @@ fn the_lane_does_not_compare_a_large_file_byte_by_byte() {
             .sdk
             .apply(LANE, vec![support::write("/big.bin", theirs)]);
     });
-    assert!(
-        matches!(held.reply, Ok(Reply::Conflict(_))),
-        "{:?}",
-        held.reply
-    );
+    let Ok(Reply::Conflict(report)) = &held.reply else {
+        panic!("{:?}", held.reply);
+    };
+    let kinds: Vec<_> = report
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.kind)
+        .collect();
+    assert_eq!(kinds, [layerfs_content::merge::ConflictKind::Binary]);
     let (ms, statements) = fixture.last_hold();
     assert_eq!(fixture.store.save_counters().merge.lane_steps, 1);
     println!(
@@ -561,5 +566,161 @@ fn the_lane_does_not_compare_a_large_file_byte_by_byte() {
          release_to_reply_ms={:.1} samples=1",
         held.ms
     );
+    fixture.sdk.cleanup();
+}
+
+/// A text past the merge's byte bound is `too_large` in the lane too: the
+/// merge before the lane could not merge it either, so the lane does not
+/// refuse it `LaneText` (#1265).
+#[test]
+fn a_text_past_the_merge_bound_is_too_large_in_the_lane() {
+    let fixture = fixture("lane-merge-too-large");
+    let count = layerfs_content::compare::text::MAXIMUM_MERGE_TEXT_BYTES as usize / 64 + 1;
+    let base = (1..=count)
+        .map(|n| format!("line {n:06} {n:051}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    fixture
+        .sdk
+        .apply(LANE, vec![support::write("/huge.txt", base.clone())]);
+    let ours = base.replacen("line 000001 ", "LINE 000001 ", 1);
+    let last = format!("line {count:06} ");
+    let theirs = base.replacen(&last, &last.to_uppercase(), 1);
+    let token = mounted_write(&fixture, 88, "huge.txt", ours.as_bytes());
+    let held = commit_held(&fixture, token, || {
+        fixture
+            .sdk
+            .apply(LANE, vec![support::write("/huge.txt", theirs)]);
+    });
+    let Ok(Reply::Conflict(report)) = &held.reply else {
+        panic!("{:?}", held.reply);
+    };
+    let kinds: Vec<_> = report
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.kind)
+        .collect();
+    assert_eq!(kinds, [layerfs_content::merge::ConflictKind::TooLarge]);
+    assert_eq!(fixture.store.save_counters().merge.lane_refused, 0);
+    fixture.sdk.cleanup();
+}
+
+/// A file past 1 MiB whose first 8,000 bytes are not text is `binary` in
+/// the lane, not refused `LaneText`: the head is judged before the size
+/// (#1265).
+#[test]
+fn a_binary_past_the_lane_bound_is_binary_not_refused() {
+    let fixture = fixture("lane-merge-binary-head");
+    let mut base = (1..=32_768)
+        .map(|n| format!("line {n:06} {n:051}\n"))
+        .collect::<Vec<_>>()
+        .concat()
+        .into_bytes();
+    base[10] = 0;
+    assert!(base.len() as u64 > layerfs_content::compare::MAXIMUM_TEXT_BYTES);
+    fixture
+        .sdk
+        .apply(LANE, vec![support::write("/mixed.dat", base.clone())]);
+    let mut ours = base.clone();
+    ours[100] = b'O';
+    let mut theirs = base;
+    let end = theirs.len() - 2;
+    theirs[end] = b'T';
+    let token = mounted_write(&fixture, 89, "mixed.dat", &ours);
+    let held = commit_held(&fixture, token, || {
+        fixture
+            .sdk
+            .apply(LANE, vec![support::write("/mixed.dat", theirs)]);
+    });
+    let Ok(Reply::Conflict(report)) = &held.reply else {
+        panic!("{:?}", held.reply);
+    };
+    let kinds: Vec<_> = report
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.kind)
+        .collect();
+    assert_eq!(kinds, [layerfs_content::merge::ConflictKind::Binary]);
+    assert_eq!(fixture.store.save_counters().merge.lane_refused, 0);
+    fixture.sdk.cleanup();
+}
+
+fn commit(
+    fixture: &Fixture,
+    token: layerfs_protocol::daemon::WorkspaceToken,
+) -> Result<Reply, String> {
+    fixture
+        .service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .map(|done| done.reply)
+        .map_err(|failure| format!("{failure:?}"))
+}
+
+/// #1265: in the lane a file both sides changed is merged line by line only
+/// within `MAXIMUM_TEXT_BYTES`, so the hold does not grow with its size. A
+/// larger text that the merge before the lane merges is refused `LaneText`:
+/// nothing is published, the lane counts a refusal, and the next Commit of
+/// the same Workspace merges both changes.
+#[test]
+fn a_text_past_the_lane_bound_is_refused_and_the_next_commit_merges_it() {
+    let fixture = fixture("lane-merge-text");
+    let base = (1..=17_000)
+        .map(|n| format!("line {n:06} {n:051}\n"))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(base.len() as u64 > layerfs_content::compare::MAXIMUM_TEXT_BYTES);
+    fixture
+        .sdk
+        .apply(LANE, vec![support::write("/big.txt", base.clone())]);
+    let ours = base.replacen("line 000001 ", "LINE 000001 ", 1);
+    let theirs = base.replacen("line 017000 ", "LINE 017000 ", 1);
+    let token = mounted_write(&fixture, 87, "big.txt", ours.as_bytes());
+    fixture.gate.arm();
+    let first = thread::scope(|scope| {
+        let worker = scope.spawn(|| commit(&fixture, token));
+        assert!(
+            fixture.gate.wait(|state| state.entered),
+            "the Commit reached the lane"
+        );
+        fixture
+            .sdk
+            .apply(LANE, vec![support::write("/big.txt", theirs)]);
+        fixture.gate.release();
+        worker.join().unwrap()
+    });
+    let refusal = first.expect_err("refused in the lane");
+    assert!(refusal.contains("LaneText"), "{refusal}");
+    let counters = fixture.store.save_counters().merge;
+    assert_eq!((counters.lane_steps, counters.lane_refused), (0, 1));
+    let line = |n: i64| {
+        let reply = fixture.sdk.call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text(LANE)),
+                ("path", SdkValue::text("/big.txt")),
+                ("startLine", SdkValue::Int(n)),
+                ("endLine", SdkValue::Int(n)),
+            ],
+        );
+        reply.get_text("text").unwrap()[..12].to_owned()
+    };
+    assert_eq!(line(1), "line 000001 ", "nothing was published");
+    let second = commit(&fixture, token);
+    assert!(published(&second), "{second:?}");
+    assert_eq!(line(1), "LINE 000001 ");
+    assert_eq!(line(17_000), "LINE 017000 ");
+    fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .unwrap();
     fixture.sdk.cleanup();
 }

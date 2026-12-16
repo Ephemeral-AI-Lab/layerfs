@@ -184,8 +184,8 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
 
 /// The conflicts of `report` the merge wrote marker blocks into: a text
 /// file both sides changed or added, and the kept side of a text file one
-/// side deleted (its hunk is the whole file). A binary, type or mode
-/// conflict keeps one side's entry unmarked.
+/// side deleted (its hunk is the whole file). A binary, too-large, type or
+/// mode conflict keeps one side's entry unmarked.
 fn marked(report: &ConflictReport) -> usize {
     (report.conflicts.iter())
         .filter(|conflict| match conflict.kind.as_str() {

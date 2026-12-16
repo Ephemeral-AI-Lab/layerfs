@@ -142,7 +142,10 @@ impl BoundWorkspace {
     /// The in-lane step (#355): the head moved from `merged_with` to
     /// `current` after the merge, so only the changes between those two heads
     /// are merged into `result`, in memory and without merge records. More
-    /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`.
+    /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`;
+    /// a text file both sides changed past the lane's text bound but within
+    /// the merge's is refused `LaneText` (#1265): the next Commit decides it
+    /// before the lane.
     /// `rules` are what the merge before the lane loaded: the step reuses
     /// them when every rule file still carries the same identity at the
     /// head, and loads again otherwise (#341).
@@ -167,7 +170,9 @@ impl BoundWorkspace {
         );
         match &merged {
             Ok((_, report, _)) => self.store.note_lane(report.lane_paths),
-            Err(CommitError::LaneMerge { .. }) => self.store.note_lane(None),
+            Err(CommitError::LaneMerge { .. } | CommitError::LaneText { .. }) => {
+                self.store.note_lane(None)
+            }
             Err(_) => {}
         }
         merged.map(|(root, report, _)| (root, report))
@@ -303,6 +308,19 @@ impl BoundWorkspace {
             ) => {
                 return Err(CommitError::LaneMerge {
                     paths: actual,
+                    limit,
+                })
+            }
+            (
+                Err(ContentError::BoundedCapacityExceeded {
+                    what: "merge.lane.text",
+                    limit,
+                    actual,
+                }),
+                None,
+            ) => {
+                return Err(CommitError::LaneText {
+                    bytes: actual,
                     limit,
                 })
             }

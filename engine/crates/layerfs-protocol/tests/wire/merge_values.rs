@@ -241,6 +241,40 @@ fn many_conflicting_files_with_hunks_fit_one_record() {
     }
 }
 
+/// Each kind keeps its value on the wire; `too_large` (#1265) is the ninth.
+/// A reader older than #1265 refuses a report holding it (`conflict kind`).
+#[test]
+fn every_conflict_kind_round_trips_too_large_included() {
+    let kinds = [
+        ConflictKind::Content,
+        ConflictKind::AddAdd,
+        ConflictKind::ModifyDelete,
+        ConflictKind::DeleteModify,
+        ConflictKind::Type,
+        ConflictKind::Binary,
+        ConflictKind::Markers,
+        ConflictKind::Mode,
+        ConflictKind::TooLarge,
+    ];
+    let conflicts: Vec<_> = kinds
+        .iter()
+        .enumerate()
+        .map(|(index, &kind)| Conflict {
+            path: format!("/kind/{index}"),
+            kind,
+            hunks: Vec::new(),
+        })
+        .collect();
+    let report = round_trip(&conflict_answer(conflicts, Vec::new()));
+    assert!(!report.truncated);
+    let read: Vec<_> = report
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.kind)
+        .collect();
+    assert_eq!(read, kinds);
+}
+
 #[test]
 fn many_files_of_ten_hunks_and_paths_without_hunks_fit_one_record() {
     for (files, hunks, kind) in [

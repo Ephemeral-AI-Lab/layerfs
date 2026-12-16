@@ -12,10 +12,27 @@
 
 use std::collections::HashMap;
 
+/// The most cells a table compares lines in directly; a larger table
+/// compares the lines' numbers (#1265).
+const NUMBERED_CELLS: usize = 1 << 12;
+
 /// Largest file, in bytes, that is compared or merged line by line.
 pub const MAXIMUM_TEXT_BYTES: u64 = 1 << 20;
 /// Largest `(lines + 1) * (lines + 1)` table one difference may hold.
 pub const MAXIMUM_DIFF_CELLS: usize = 1 << 20;
+/// Largest file, in bytes, that a merge before the publication lane merges
+/// line by line (#1265). The lane keeps [`MAXIMUM_TEXT_BYTES`], so its hold
+/// does not grow with a file's size. A conflict across the whole file holds
+/// the three sides, both sides again in its hunk and both in the merged
+/// text, so this bound keeps that merge within the costliest one before
+/// #1265 (`merge_text_cost`).
+pub const MAXIMUM_MERGE_TEXT_BYTES: u64 = 8 << 20;
+/// Most lines a side past [`MAXIMUM_TEXT_BYTES`] may hold for that merge; a
+/// side within it merges at any line count, as before #1265. The merge's
+/// memory has a part per byte and a larger part per line, so with the byte
+/// bound this keeps every merge within the costliest one before #1265
+/// (`merge_text_cost`). 8 MiB of 32-byte lines fits.
+pub const MAXIMUM_MERGE_TEXT_LINES: usize = (1 << 18) + 1;
 
 /// One line of a difference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +74,24 @@ pub fn line_diff(left: &str, right: &str) -> Vec<DiffLine> {
 
 /// Line difference of two already split texts.
 pub fn diff_lines(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
+    let (mut i, mut j) = (0, 0);
+    diff_ops(x, y)
+        .into_iter()
+        .map(|op| {
+            let text = match op {
+                LineOp::Same | LineOp::Removed => x[i],
+                LineOp::Added => y[j],
+            };
+            i += usize::from(op != LineOp::Added);
+            j += usize::from(op != LineOp::Removed);
+            line(op, text)
+        })
+        .collect()
+}
+
+/// The operations of [`diff_lines`], one a line, without the lines' text: a
+/// merge matches its inputs' lines without copying them (#1265).
+fn diff_ops(x: &[&str], y: &[&str]) -> Vec<LineOp> {
     if cells(x.len(), y.len()) <= MAXIMUM_DIFF_CELLS {
         return table_diff(x, y);
     }
@@ -64,6 +99,25 @@ pub fn diff_lines(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
     let mut budget = MAXIMUM_DIFF_CELLS;
     trimmed_diff(x, y, &mut budget, true, &mut out);
     out
+}
+
+/// Each line as a number, equal lines the same number: a table compares
+/// the numbers, so it costs one hash of each of its lines plus its cells,
+/// however long the lines are. Comparing the lines themselves, a table of
+/// 2^20 cells over lines of 8 KiB would read 8 GiB (#1265).
+fn numbered<'a>(x: &[&'a str], y: &[&'a str]) -> (Vec<usize>, Vec<usize>) {
+    let mut numbers: HashMap<&'a str, usize> = HashMap::new();
+    let mut number = |text: &&'a str| {
+        let next = numbers.len();
+        *numbers.entry(*text).or_insert(next)
+    };
+    let x = x.iter().map(&mut number).collect();
+    let y = y.iter().map(&mut number).collect();
+    (x, y)
+}
+
+fn repeat(out: &mut Vec<LineOp>, op: LineOp, count: usize) {
+    out.resize(out.len() + count, op);
 }
 
 fn cells(m: usize, n: usize) -> usize {
@@ -81,7 +135,7 @@ fn line(op: LineOp, text: &str) -> DiffLine {
 /// while `budget` holds its cells; past it, with `anchor`, between unique
 /// lines, else as one removed-then-added block. A middle with one empty side
 /// is that block exactly and spends nothing.
-fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &mut Vec<DiffLine>) {
+fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &mut Vec<LineOp>) {
     let prefix = x.iter().zip(y).take_while(|(a, b)| a == b).count();
     let suffix = x[prefix..]
         .iter()
@@ -90,7 +144,7 @@ fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &
         .take_while(|(a, b)| a == b)
         .count();
     let (mx, my) = (&x[prefix..x.len() - suffix], &y[prefix..y.len() - suffix]);
-    out.extend(x[..prefix].iter().map(|t| line(LineOp::Same, t)));
+    repeat(out, LineOp::Same, prefix);
     let both = !mx.is_empty() && !my.is_empty();
     let need = cells(mx.len(), my.len());
     if both && need <= *budget {
@@ -99,21 +153,21 @@ fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &
     } else if both && anchor {
         anchored_diff(mx, my, budget, out);
     } else {
-        out.extend(mx.iter().map(|t| line(LineOp::Removed, t)));
-        out.extend(my.iter().map(|t| line(LineOp::Added, t)));
+        repeat(out, LineOp::Removed, mx.len());
+        repeat(out, LineOp::Added, my.len());
     }
-    out.extend(x[x.len() - suffix..].iter().map(|t| line(LineOp::Same, t)));
+    repeat(out, LineOp::Same, suffix);
 }
 
 /// A middle too large for one table: the lines that occur once on each side
 /// and keep their order are matched, and each gap between them is compared
 /// alone.
-fn anchored_diff(x: &[&str], y: &[&str], budget: &mut usize, out: &mut Vec<DiffLine>) {
+fn anchored_diff(x: &[&str], y: &[&str], budget: &mut usize, out: &mut Vec<LineOp>) {
     let (mut i, mut j) = (0, 0);
     for (ai, aj) in unique_anchors(x, y).into_iter().chain([(x.len(), y.len())]) {
         trimmed_diff(&x[i..ai], &y[j..aj], budget, false, out);
-        if let Some(text) = x.get(ai) {
-            out.push(line(LineOp::Same, text));
+        if ai < x.len() {
+            out.push(LineOp::Same);
         }
         (i, j) = (ai + 1, aj + 1);
     }
@@ -205,8 +259,22 @@ fn anchored_exact(x: &[&str], y: &[&str], budget: &mut usize) -> bool {
     true
 }
 
+/// [`table_ops`] over the lines, or over their numbers ([`numbered`]) past
+/// [`NUMBERED_CELLS`]. A smaller table has a side of at most 63 lines, so
+/// each line of its other side is compared at most 64 times: the small
+/// tables of one diff together compare at most 64 times the bytes of its
+/// two inputs, as one table of 1 MiB lines could before #1265, and no map
+/// is built for each.
+fn table_diff(x: &[&str], y: &[&str]) -> Vec<LineOp> {
+    if cells(x.len(), y.len()) <= NUMBERED_CELLS {
+        return table_ops(x, y);
+    }
+    let (x, y) = numbered(x, y);
+    table_ops(&x, &y)
+}
+
 /// The simulator's longest-common-subsequence walk, line for line.
-fn table_diff(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
+fn table_ops<T: Eq>(x: &[T], y: &[T]) -> Vec<LineOp> {
     let (m, n) = (x.len(), y.len());
     let width = n + 1;
     let mut table = vec![0u32; (m + 1) * width];
@@ -221,31 +289,21 @@ fn table_diff(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
     }
     let mut out = Vec::with_capacity(m + n);
     let (mut i, mut j) = (0, 0);
-    let push = |out: &mut Vec<DiffLine>, op, text: &str| {
-        out.push(DiffLine {
-            op,
-            text: text.to_owned(),
-        })
-    };
     while i < m && j < n {
         if x[i] == y[j] {
-            push(&mut out, LineOp::Same, x[i]);
+            out.push(LineOp::Same);
             i += 1;
             j += 1;
         } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
-            push(&mut out, LineOp::Removed, x[i]);
+            out.push(LineOp::Removed);
             i += 1;
         } else {
-            push(&mut out, LineOp::Added, y[j]);
+            out.push(LineOp::Added);
             j += 1;
         }
     }
-    for text in &x[i..] {
-        push(&mut out, LineOp::Removed, text);
-    }
-    for text in &y[j..] {
-        push(&mut out, LineOp::Added, text);
-    }
+    repeat(&mut out, LineOp::Removed, m - i);
+    repeat(&mut out, LineOp::Added, n - j);
     out
 }
 
@@ -253,8 +311,8 @@ fn table_diff(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
 pub fn match_lines(a: &[&str], b: &[&str]) -> Vec<Option<usize>> {
     let mut matched = vec![None; a.len()];
     let (mut i, mut j) = (0, 0);
-    for line in diff_lines(a, b) {
-        match line.op {
+    for op in diff_ops(a, b) {
+        match op {
             LineOp::Same => {
                 matched[i] = Some(j);
                 i += 1;

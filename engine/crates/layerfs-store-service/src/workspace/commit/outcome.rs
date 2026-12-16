@@ -68,6 +68,15 @@ pub enum CommitError {
         paths: u64,
         limit: u64,
     },
+    /// The head moved again after the merge and changed a file this Commit
+    /// changed too, larger than the in-lane merge reads (`limit` bytes) but
+    /// within what the merge before the lane merges line by line; nothing
+    /// is published, and the next Commit decides it before the lane: it
+    /// merges the file, or reports its conflict (#1265).
+    LaneText {
+        bytes: u64,
+        limit: u64,
+    },
     /// A merge would install a root other than the Workspace's own while
     /// rows written after the capture change what the merge changed: those
     /// rows were computed against the old base (`live.rs`). Nothing is
