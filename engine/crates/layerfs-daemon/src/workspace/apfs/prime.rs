@@ -474,7 +474,7 @@ impl ApfsCache {
         }
         let aux = open_aux_pool(workspace, PRIME_READERS);
         let base_logical = base_logical.or_else(|| workspace.base_logical());
-        let (template_path, template) = self.load_64g_template().map_err(PrimeError::Transient)?;
+        let template = self.load_64g_template().map_err(PrimeError::Transient)?;
         let outcome = synthesize_root(
             &template,
             &base,
@@ -513,7 +513,7 @@ impl ApfsCache {
         let path = self
             .prime_image_path(cache_key)
             .map_err(|error| PrimeError::Transient(format!("work directory: {error}")))?;
-        if let Err(detail) = image.write_local_raw(&template_path, &path, &aux, operation.ports()) {
+        if let Err(detail) = image.write_local_raw(&path, &aux, operation.ports()) {
             let _ = fs::remove_file(&path);
             return Err(PrimeError::Transient(detail));
         }

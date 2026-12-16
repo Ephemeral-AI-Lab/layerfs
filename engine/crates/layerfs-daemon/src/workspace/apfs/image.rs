@@ -45,7 +45,6 @@ struct CmdOut {
     text: String,
 }
 
-type CachedTemplate = Arc<Mutex<Option<(PathBuf, Arc<ApfsTemplate>)>>>;
 type MemManifestEntry = (ObjectId, SystemTime, Arc<Manifest>);
 
 #[derive(Clone)]
@@ -62,7 +61,6 @@ pub(crate) struct ApfsCache {
     pub(super) helper_wait: Duration,
     reaper: Arc<FileReaper>,
     ejector: Arc<DiskEjector>,
-    template_64g_parsed: CachedTemplate,
     manifests_mem: Arc<Mutex<VecDeque<MemManifestEntry>>>,
     primed_lazy: Arc<Mutex<Option<(ObjectId, PrimedLazy)>>>,
     pub(super) wal_roots: Arc<Mutex<WalRoots>>,
@@ -93,7 +91,6 @@ impl ApfsCache {
             helper_wait,
             reaper: Arc::new(FileReaper::new()),
             ejector: Arc::new(DiskEjector::new(helper_wait)),
-            template_64g_parsed: Arc::new(Mutex::new(None)),
             manifests_mem: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_CACHED_ROOTS))),
             primed_lazy: Arc::new(Mutex::new(None)),
             wal_roots: Arc::new(Mutex::new(WalRoots::new())),
@@ -427,28 +424,14 @@ impl ApfsCache {
         Ok(template)
     }
 
-    /// Loads and caches the parsed sparse blocks of 64 GiB `template.raw`.
-    pub(crate) fn load_64g_template(&self) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
-        Self::load_cached_tpl(&self.template_64g_parsed, || self.ensure_64g_template())
-    }
-
-    fn load_cached_tpl(
-        slot: &CachedTemplate,
-        ensure: impl FnOnce() -> Result<PathBuf, String>,
-    ) -> Result<(PathBuf, Arc<ApfsTemplate>), String> {
-        if let Ok(guard) = slot.lock() {
-            if let Some((path, tpl)) = guard.as_ref() {
-                if path.is_file() {
-                    return Ok((path.clone(), tpl.clone()));
-                }
-            }
-        }
-        let path = ensure()?;
-        let tpl = Arc::new(ApfsTemplate::load(&path)?);
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some((path.clone(), tpl.clone()));
-        }
-        Ok((path, tpl))
+    /// Ensures `template.raw` exists and builds a fresh in-memory APFSX
+    /// template layout matching its capacity.
+    pub(crate) fn load_64g_template(&self) -> Result<ApfsTemplate, String> {
+        let path = self.ensure_64g_template()?;
+        let total_bytes = fs::metadata(&path)
+            .map_err(|e| format!("stat template: {e}"))?
+            .len();
+        ApfsTemplate::from_capacity(total_bytes)
     }
 
     /// Ensures the blank formatted Case-Sensitive 16 KiB Apple-Silicon-aligned

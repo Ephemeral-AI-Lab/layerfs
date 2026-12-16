@@ -205,7 +205,7 @@ impl Service {
                         .unwrap_or(4)
                         .clamp(4, 8);
                     let aux_pool = open_aux_pool(workspace, max_aux);
-                    let synth_try = cache.load_64g_template().and_then(|(tpl_path, tpl)| {
+                    let synth_try = cache.load_64g_template().and_then(|tpl| {
                         synthesize_root(
                             &tpl,
                             &base,
@@ -213,22 +213,16 @@ impl Service {
                             operation.ports(),
                             LOCAL_SYNTH_MAX_BYTES,
                         )
-                        .map(|out| (tpl_path, out))
                     });
                     match synth_try {
-                        Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
+                        Ok(SynthOutcome::Synthesized(img)) => {
                             if img.prefers_local_raw() {
                                 ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                img.write_local_raw(
-                                    &tpl_path,
-                                    &ws_img,
-                                    &aux_pool,
-                                    operation.ports(),
-                                )
-                                .map_err(|detail| {
-                                    let _ = fs::remove_file(&ws_img);
-                                    Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
-                                })?;
+                                img.write_local_raw(&ws_img, &aux_pool, operation.ports())
+                                    .map_err(|detail| {
+                                        let _ = fs::remove_file(&ws_img);
+                                        Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
+                                    })?;
                                 prebuilt_manifest = Some(Arc::new(img.manifest));
                                 AttachJob::ExistingLocal
                             } else {
@@ -250,17 +244,14 @@ impl Service {
                                 AttachJob::LazyUrl(url)
                             }
                         }
-                        Ok((_, SynthOutcome::Unsupported(reason))) if !reason.can_materialize() => {
+                        Ok(SynthOutcome::Unsupported(reason)) if !reason.can_materialize() => {
                             cache.discard_prestaged_root();
                             cache.mark_prime_failed(root_id);
                             drop(operation);
                             let _ = self.hold_target(token, None);
                             return Ok(ApfsAttach::ColdNfs(None, root_serial));
                         }
-                        Ok((
-                            _,
-                            SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_),
-                        ))
+                        Ok(SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_))
                         | Err(_) => {
                             let tpl_raw = cache.ensure_64g_template().map_err(|detail| {
                                 Stop::Unattached(attach_apfs_failure("attach:apfs", detail))

@@ -1,27 +1,27 @@
-//! Synthetic Case-Sensitive APFS (`APFSX`) filesystem tree builder over blank
-//! `template.raw` / `template-16g.raw`.
+//! Synthetic Case-Sensitive APFS (`APFSX`) filesystem tree builder.
 //!
 //! Builds valid multi-level `FSROOT`, `Volume OMAP`, and `EXTENTREF` B-trees
 //! directly from a committed LayerFS `BaseView` without POSIX materialization,
-//! using a flat byte arena (`KvArena`), parallel Store readers, parallel leaf
-//! Fletcher-64 sealing, and a per-directory `LazyDirOracleSpec`.
+//! using a flat byte arena (`KvArena`), parallel Store readers, and a
+//! per-directory `LazyDirOracleSpec` for lazy HTTP mounts.
 pub(crate) use super::synth_template::{
     open_aux_pool, LazyExtent, LazyFileSource, LazyImageBacking, SynthesizedImage,
     LOCAL_SYNTH_MAX_BYTES,
 };
 use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
-    materialize::join_rel,
+    materialize::{join_rel, portable_of},
     oracle::{compact_intervals, DirOracleEntry, LazyDirOracleSpec},
+    synth_blank::set_leading_bits,
     synth_btree::{
-        apfs_utf8_name_hash, build_fixed_omap_btree, build_var_btree_arena,
-        has_canonical_drec_collision, push_xfields_into, seal_block, sort_fsroot_arena, KvArena,
-        VarBtreeSpec, BLK_SIZE, SUBTYPE_EXTENTREF, SUBTYPE_FSROOT,
+        build_fixed_omap_btree, build_var_btree_arena, fsroot_sort_key,
+        has_canonical_drec_collision, push_drec, push_inode, put_u32, put_u64, seal_block,
+        sort_fsroot_arena, KvArena, VarBtreeSpec, BLK_SIZE, SUBTYPE_EXTENTREF, SUBTYPE_FSROOT,
     },
-    synth_template::{w_u32, w_u64, ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK},
+    synth_template::{ApfsTemplate, BLOCKS_PER_CHUNK, DATA_START_CHUNK},
     synth_walk::{
-        expand_frontier_wave, order_files_for_apfs_readdir, portable_of, resolve_file_lengths,
-        SynthUnsupported, WaveOutcome, ROOT_BATCH,
+        expand_frontier_wave, order_files_for_apfs_readdir, resolve_file_lengths, SynthUnsupported,
+        WaveOutcome, ROOT_BATCH,
     },
 };
 use crate::store::{AuxStoreReader, StorePorts};
@@ -42,11 +42,8 @@ use std::{
 const DIR_FRONTIER_WAVE: usize = 512;
 const MAX_SYMLINK_BYTES: usize = 2048;
 const MAX_META_BLOCKS: u64 = 32_000;
-/// A synthesized non-root inode's number is `APFS_INO_OFFSET + serial`
-/// (APFS reserves the numbers below 16).
 pub(crate) const APFS_INO_OFFSET: u64 = 16;
 
-/// Result of [`synthesize_root`].
 pub(crate) enum SynthOutcome {
     Synthesized(Box<SynthesizedImage>),
     NeedsLargerTemplate,
@@ -96,8 +93,7 @@ struct SymNode {
 }
 
 /// Synthesizes a complete Case-Sensitive APFS (`APFSX`) image directly from
-/// `base` + `template`. Returns `NeedsLargerTemplate` when data/bitmap capacity
-/// exceeds `template`, or `Unsupported` for entries outside the synthetic subset.
+/// `base` + `template`.
 pub(crate) fn synthesize_root(
     template: &ApfsTemplate,
     base: &BaseView,
@@ -125,20 +121,14 @@ pub(crate) fn synthesize_root(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let build_sec = (now_dur.as_secs() as i64).saturating_sub(2).max(1);
-    let build_nsec = now_dur.subsec_nanos();
-    let build_ns = (build_sec as u64) * 1_000_000_000 + u64::from(build_nsec);
+    let build_ns = (build_sec as u64) * 1_000_000_000 + u64::from(now_dur.subsec_nanos());
+    let (uid, gid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
 
-    let uid = nix::unistd::geteuid().as_raw();
-    let gid = nix::unistd::getegid().as_raw();
-
-    let mut next_ino: u64 = 16;
-    let mut dirs: Vec<DirNode> = Vec::new();
-    let mut files: Vec<FileNode> = Vec::new();
-    let mut symlinks: Vec<SymNode> = Vec::new();
-    let mut file_idx_by_serial: HashMap<u64, usize> = HashMap::new();
-    let mut seen_sym_serials: HashMap<u64, u64> = HashMap::new();
-
-    dirs.push(DirNode {
+    let mut next_ino = APFS_INO_OFFSET;
+    let mut dirs = vec![DirNode {
         serial: root_serial,
         apfs_ino: 2,
         parent_ino: 1,
@@ -149,13 +139,16 @@ pub(crate) fn synthesize_root(
         mtime_sec: root_meta.mtime_seconds,
         mtime_nsec: root_meta.mtime_nanoseconds,
         children: 0,
-    });
+    }];
+    let mut files: Vec<FileNode> = Vec::new();
+    let mut symlinks: Vec<SymNode> = Vec::new();
+    let mut file_idx_by_serial: HashMap<u64, usize> = HashMap::new();
+    let mut seen_sym_serials: HashMap<u64, u64> = HashMap::new();
 
-    // 1. Walk BaseView metadata in BFS level-batched parallel waves.
-    let mut frontier: Vec<(usize, ObjectId, Vec<u8>)> =
-        vec![(0, root_val.content_root, Vec::new())];
+    // 1. Walk BaseView metadata in BFS level-batched waves.
+    let mut frontier = vec![(0usize, root_val.content_root, Vec::new())];
     while !frontier.is_empty() {
-        let mut next_frontier: Vec<(usize, ObjectId, Vec<u8>)> = Vec::new();
+        let mut next_frontier = Vec::new();
         for wave in frontier.chunks(DIR_FRONTIER_WAVE) {
             let expanded = match expand_frontier_wave(wave, table, aux_pool, objects)? {
                 WaveOutcome::Entries(entries) => entries,
@@ -189,16 +182,16 @@ pub(crate) fn synthesize_root(
                             next_frontier.push((idx, entry.value.content_root, child_rel));
                         }
                         InodeKind::RegularFile => {
+                            let link = FileLink {
+                                parent_ino,
+                                parent_dir_idx: dir_idx,
+                                name: entry.name,
+                                rel: child_rel,
+                            };
                             if let Some(&fidx) = file_idx_by_serial.get(&entry.serial) {
-                                files[fidx].links.push(FileLink {
-                                    parent_ino,
-                                    parent_dir_idx: dir_idx,
-                                    name: entry.name,
-                                    rel: child_rel,
-                                });
+                                files[fidx].links.push(link);
                             } else {
-                                let fidx = files.len();
-                                file_idx_by_serial.insert(entry.serial, fidx);
+                                file_idx_by_serial.insert(entry.serial, files.len());
                                 files.push(FileNode {
                                     serial: entry.serial,
                                     apfs_ino: ino,
@@ -206,12 +199,7 @@ pub(crate) fn synthesize_root(
                                     mode: entry.meta.mode & 0o777,
                                     mtime_sec: entry.meta.mtime_seconds,
                                     mtime_nsec: entry.meta.mtime_nanoseconds,
-                                    links: vec![FileLink {
-                                        parent_ino,
-                                        parent_dir_idx: dir_idx,
-                                        name: entry.name,
-                                        rel: child_rel,
-                                    }],
+                                    links: vec![link],
                                 });
                             }
                         }
@@ -240,17 +228,18 @@ pub(crate) fn synthesize_root(
         frontier = next_frontier;
     }
 
-    // 2. Read all symlink targets in batched waves.
-    let mut sym_targets: Vec<Vec<u8>> = Vec::with_capacity(symlinks.len());
+    // 2. Read symlink targets in batched waves.
+    let mut sym_targets = Vec::with_capacity(symlinks.len());
     for wave in symlinks.chunks(ROOT_BATCH) {
         let ids: Vec<ObjectId> = wave.iter().map(|s| s.content_root).collect();
         let raws = objects
             .read_canonical_batch(&ids)
             .map_err(|e| format!("synth readlink batch: {e}"))?;
         for canonical in raws {
-            let target =
-                SymlinkTarget::decode(&canonical).map_err(|e| format!("decode symlink: {e}"))?;
-            let tb = target.as_bytes().to_vec();
+            let tb = SymlinkTarget::decode(&canonical)
+                .map_err(|e| format!("decode symlink: {e}"))?
+                .as_bytes()
+                .to_vec();
             if tb.contains(&0) {
                 return Ok(SynthOutcome::Unsupported(
                     SynthUnsupported::ApfsIncompatible,
@@ -263,27 +252,27 @@ pub(crate) fn synthesize_root(
         }
     }
 
-    // 3. Resolve logical lengths of every unique file `content_root` in parallel
-    //    across `aux_pool` (zero `WholeFile` pack reads, decompression, or BLAKE3).
-    let mut unique_roots: Vec<ObjectId> = Vec::with_capacity(files.len());
-    let mut root_sizes: HashMap<ObjectId, u64> = HashMap::with_capacity(files.len());
+    // 3. Resolve logical lengths of every unique file content root.
+    let mut unique_roots = Vec::with_capacity(files.len());
+    let mut root_sizes = HashMap::with_capacity(files.len());
     for f in &files {
         if root_sizes.insert(f.content_root, 0).is_none() {
             unique_roots.push(f.content_root);
         }
     }
-    let resolved_lens = resolve_file_lengths(&unique_roots, aux_pool, ports)?;
-    for (&oid, len) in unique_roots.iter().zip(resolved_lens) {
+    for (&oid, len) in unique_roots
+        .iter()
+        .zip(resolve_file_lengths(&unique_roots, ports)?)
+    {
         root_sizes.insert(oid, len);
     }
 
-    // 4. Emit FSROOT records, EXTENTREF records, LazyExtents, and exact Manifest
-    //    into flat `KvArena` buffers (zero per-record heap allocations).
-    let est_fsr_recs = dirs.len() * 2 + files.len() * 4 + symlinks.len() * 3 + 4;
-    let mut fsr_arena = KvArena::with_capacity(est_fsr_recs, est_fsr_recs * 72);
+    // 4. Emit FSROOT, EXTENTREF, LazyExtents, and exact Manifest into KvArenas.
+    let est = dirs.len() * 2 + files.len() * 4 + symlinks.len() * 3 + 4;
+    let mut fsr_arena = KvArena::with_capacity(est, est * 72);
     let mut ext_arena = KvArena::with_capacity(files.len(), files.len() * 32);
-    let mut lazy_extents: Vec<LazyExtent> = Vec::with_capacity(files.len());
-    let mut manifest_entries: BTreeMap<Vec<u8>, ManifestEntry> = BTreeMap::new();
+    let mut lazy_extents = Vec::with_capacity(files.len());
+    let mut manifest_entries = BTreeMap::new();
 
     push_drec(&mut fsr_arena, 1, b"root", 2, 4, build_ns, None);
     push_drec(&mut fsr_arena, 1, b"private-dir", 3, 4, build_ns, None);
@@ -299,6 +288,7 @@ pub(crate) fn synthesize_root(
         build_ns,
         0,
         0,
+        1,
     );
 
     for dir in &dirs {
@@ -317,6 +307,7 @@ pub(crate) fn synthesize_root(
             chg_ns,
             uid,
             gid,
+            1,
         );
         if dir.apfs_ino != 2 {
             push_drec(
@@ -383,6 +374,7 @@ pub(crate) fn synthesize_root(
             chg_ns,
             uid,
             gid,
+            1,
         );
         if size > 0 {
             let mut rem_blks = size.div_ceil(BLK_SIZE as u64);
@@ -397,13 +389,11 @@ pub(crate) fn synthesize_root(
             );
             let mut logical_off = 0u64;
             while rem_blks > 0 {
-                let chunk = next_data_blk / BLOCKS_PER_CHUNK;
-                let chunk_end = (chunk + 1) * BLOCKS_PER_CHUNK;
+                let chunk_end = (next_data_blk / BLOCKS_PER_CHUNK + 1) * BLOCKS_PER_CHUNK;
                 let take = rem_blks.min(chunk_end - next_data_blk);
                 let paddr = next_data_blk;
                 next_data_blk += take;
                 rem_blks -= take;
-
                 fsr_arena.push_with(
                     fsroot_sort_key(dstream_id, 8),
                     |k| {
@@ -459,9 +449,7 @@ pub(crate) fn synthesize_root(
                     build_ns,
                     Some(sib_id),
                 );
-                let fino = f.apfs_ino;
-                let pino = lk.parent_ino;
-                let nm = &lk.name;
+                let (fino, pino, nm) = (f.apfs_ino, lk.parent_ino, &lk.name);
                 fsr_arena.push_with(
                     fsroot_sort_key(fino, 5),
                     |k| {
@@ -526,6 +514,7 @@ pub(crate) fn synthesize_root(
             chg_ns,
             uid,
             gid,
+            1,
         );
         const XATTR_SYM: &[u8] = b"com.apple.fs.symlink\0";
         let sino = sym.apfs_ino;
@@ -560,7 +549,7 @@ pub(crate) fn synthesize_root(
         );
     }
 
-    // 5. Sort arena records using inline `sort_key` and build B-trees.
+    // 5. Sort arenas and build FSROOT, Volume OMAP, and EXTENTREF B-trees.
     sort_fsroot_arena(&mut fsr_arena);
     if has_canonical_drec_collision(&fsr_arena) {
         return Ok(SynthOutcome::Unsupported(
@@ -593,15 +582,14 @@ pub(crate) fn synthesize_root(
         bt_flags: 66,
         is_virtual: true,
     };
-    let fsr = match build_var_btree_arena(&fsr_spec, &fsr_arena, &mut alloc_meta, &mut alloc_void) {
-        Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
+    let Ok(fsr) = build_var_btree_arena(&fsr_spec, &fsr_arena, &mut alloc_meta, &mut alloc_void)
+    else {
+        return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
     };
     let mut vom_pairs: Vec<(u64, u64)> = fsr.nodes.iter().map(|&(pa, oid, _)| (oid, pa)).collect();
     vom_pairs.sort_unstable_by_key(|&(oid, _)| oid);
-    let vom = match build_fixed_omap_btree(template.xid, &vom_pairs, &mut alloc_meta) {
-        Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
+    let Ok(vom) = build_fixed_omap_btree(template.xid, &vom_pairs, &mut alloc_meta) else {
+        return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
     };
     let ext_spec = VarBtreeSpec {
         xid: template.xid,
@@ -609,13 +597,12 @@ pub(crate) fn synthesize_root(
         bt_flags: 82,
         is_virtual: false,
     };
-    let ext = match build_var_btree_arena(&ext_spec, &ext_arena, &mut alloc_meta, &mut alloc_void) {
-        Ok(b) => b,
-        Err(_) => return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable)),
+    let Ok(ext) = build_var_btree_arena(&ext_spec, &ext_arena, &mut alloc_meta, &mut alloc_void)
+    else {
+        return Ok(SynthOutcome::Unsupported(SynthUnsupported::Materializable));
     };
 
-    // 6. Patch template header/bitmap/CIB/SPACEMAN blocks, then merge into a
-    //    single sorted contiguous `Vec<(u64, [u8; BLK_SIZE])>` (zero BTree copy).
+    // 6. Patch template headers, bitmaps, CIBs, and SPACEMAN.
     let mut patched = template.blocks.clone();
     for &old_p in &template.freed_meta_paddrs {
         patched.remove(&old_p);
@@ -624,33 +611,28 @@ pub(crate) fn synthesize_root(
     let vom_hdr = patched
         .get_mut(&template.vom_hdr_paddr)
         .ok_or("missing VOM hdr")?;
-    w_u64(vom_hdr, 48, vom.root_paddr);
+    put_u64(vom_hdr, 48, vom.root_paddr);
     seal_block(vom_hdr);
 
     let data_blks = next_data_blk - DATA_START_CHUNK * BLOCKS_PER_CHUNK;
     let meta_added = next_meta_blk - template.meta_alloc_start;
-    let fs_alloc_cnt = 1
-        + (vom.nodes.len() as u64)
-        + (ext.nodes.len() as u64)
-        + 1
-        + (fsr.nodes.len() as u64)
-        + data_blks;
+    let fs_alloc_cnt = 2 + (vom.nodes.len() + ext.nodes.len() + fsr.nodes.len()) as u64 + data_blks;
     let apsb = patched
         .get_mut(&template.apsb_paddr)
         .ok_or("missing APSB")?;
-    w_u64(apsb, 88, fs_alloc_cnt);
-    w_u64(apsb, 136, fsr.root_oid);
-    w_u64(apsb, 144, ext.root_paddr);
-    w_u64(apsb, 152, template.snap_paddr);
-    w_u64(apsb, 176, next_ino);
-    w_u64(apsb, 184, files.len() as u64);
-    w_u64(apsb, 192, dirs.len().saturating_sub(1) as u64);
-    w_u64(apsb, 200, symlinks.len() as u64);
+    put_u64(apsb, 88, fs_alloc_cnt);
+    put_u64(apsb, 136, fsr.root_oid);
+    put_u64(apsb, 144, ext.root_paddr);
+    put_u64(apsb, 152, template.snap_paddr);
+    put_u64(apsb, 176, next_ino);
+    put_u64(apsb, 184, files.len() as u64);
+    put_u64(apsb, 192, dirs.len().saturating_sub(1) as u64);
+    put_u64(apsb, 200, symlinks.len() as u64);
     seal_block(apsb);
 
     for nb in [0u64, template.nxsb_cp_paddr] {
         let nxb = patched.get_mut(&nb).ok_or("missing NXSB")?;
-        w_u64(nxb, 88, next_void);
+        put_u64(nxb, 88, next_void);
         seal_block(nxb);
     }
 
@@ -666,12 +648,12 @@ pub(crate) fn synthesize_root(
         bmp_meta[bit / 8] |= 1 << (bit % 8);
     }
     let meta_chunk_used = template.meta_kept_used + meta_added;
-    let mut dirty_cibs: Vec<usize> = vec![0];
+    let mut dirty_cibs = vec![0usize];
     {
         let cib0 = patched
             .get_mut(&template.cib_addrs[0])
             .ok_or("missing CIB0")?;
-        w_u32(
+        put_u32(
             cib0,
             40 + (template.meta_chunk as usize) * 32 + 20,
             (BLOCKS_PER_CHUNK - meta_chunk_used) as u32,
@@ -699,12 +681,7 @@ pub(crate) fn synthesize_root(
             next_ip += 1;
 
             let mut cbmp = [0u8; BLK_SIZE];
-            let full_bytes = (c_used / 8) as usize;
-            cbmp[..full_bytes].fill(0xFF);
-            let rem_bits = (c_used % 8) as usize;
-            if rem_bits > 0 {
-                cbmp[full_bytes] = (1u8 << rem_bits) - 1;
-            }
+            set_leading_bits(&mut cbmp, c_used as usize);
             patched.insert(bmp_paddr, cbmp);
 
             let cib_i = (c_idx / template.chunks_per_cib) as usize;
@@ -715,11 +692,11 @@ pub(crate) fn synthesize_root(
                 .ok_or("CIB index out of range")?;
             let cib = patched.get_mut(&cib_addr).ok_or("missing CIB block")?;
             let off = 40 + slot * 32;
-            w_u64(cib, off, template.xid);
-            w_u64(cib, off + 8, c_start);
-            w_u32(cib, off + 16, BLOCKS_PER_CHUNK as u32);
-            w_u32(cib, off + 20, (BLOCKS_PER_CHUNK - c_used) as u32);
-            w_u64(cib, off + 24, bmp_paddr);
+            put_u64(cib, off, template.xid);
+            put_u64(cib, off + 8, c_start);
+            put_u32(cib, off + 16, BLOCKS_PER_CHUNK as u32);
+            put_u32(cib, off + 20, (BLOCKS_PER_CHUNK - c_used) as u32);
+            put_u64(cib, off + 24, bmp_paddr);
             if !dirty_cibs.contains(&cib_i) {
                 dirty_cibs.push(cib_i);
             }
@@ -727,46 +704,42 @@ pub(crate) fn synthesize_root(
         patched.insert(template.sm_ip_bm_paddr, ip_bm);
     }
     for cib_i in dirty_cibs {
-        let cib = patched
-            .get_mut(&template.cib_addrs[cib_i])
-            .ok_or("missing dirty CIB")?;
-        seal_block(cib);
+        seal_block(
+            patched
+                .get_mut(&template.cib_addrs[cib_i])
+                .ok_or("missing dirty CIB")?,
+        );
     }
 
-    let freed_cnt = template.freed_meta_paddrs.len() as u64;
     let new_free = template
         .sm_free_count
-        .saturating_add(freed_cnt)
+        .saturating_add(template.freed_meta_paddrs.len() as u64)
         .saturating_sub(meta_added + data_blks);
     let sm = patched
         .get_mut(&template.sm_paddr)
         .ok_or("missing SPACEMAN")?;
-    w_u64(sm, 72, new_free);
+    put_u64(sm, 72, new_free);
     seal_block(sm);
 
-    let total_meta = patched.len() + fsr.nodes.len() + vom.nodes.len() + ext.nodes.len();
-    let mut meta_blocks: Vec<(u64, [u8; BLK_SIZE])> = Vec::with_capacity(total_meta);
+    let mut meta_blocks =
+        Vec::with_capacity(patched.len() + fsr.nodes.len() + vom.nodes.len() + ext.nodes.len());
     meta_blocks.extend(patched);
     meta_blocks.extend(fsr.nodes.into_iter().map(|(pa, _, blk)| (pa, blk)));
     meta_blocks.extend(vom.nodes.into_iter().map(|(pa, _, blk)| (pa, blk)));
     meta_blocks.extend(ext.nodes.into_iter().map(|(pa, _, blk)| (pa, blk)));
     meta_blocks.sort_unstable_by_key(|&(pa, _)| pa);
 
-    // 7. Build Lazy Block-Access Oracle spec mapping each non-root directory
-    //    to the exact `meta_blocks` index ranges of all FSROOT leaf blocks
-    //    covering its subtree (including cross-directory hardlinked inodes).
-    let lazy_oracle = if dirs.len() > 1 {
-        Some(build_lazy_oracle_spec(
+    // 7. Build Lazy Block-Access Oracle spec only for lazy HTTP mounts.
+    let lazy_oracle = (total_data_bytes > LOCAL_SYNTH_MAX_BYTES && dirs.len() > 1).then(|| {
+        build_lazy_oracle_spec(
             &meta_blocks,
             &fsr.leaf_spans,
             &fsr_arena,
             &dirs,
             &files,
             &symlinks,
-        ))
-    } else {
-        None
-    };
+        )
+    });
 
     Ok(SynthOutcome::Synthesized(Box::new(SynthesizedImage {
         manifest: Manifest {
@@ -802,16 +775,11 @@ fn build_lazy_oracle_spec(
         };
         let idx = idx as u32;
         for rec in &fsr_arena.recs[rec_start..rec_end] {
-            let oid = rec.sort_key >> 4;
             ino_range
-                .entry(oid)
+                .entry(rec.sort_key >> 4)
                 .and_modify(|(lo, hi)| {
-                    if idx < *lo {
-                        *lo = idx;
-                    }
-                    if idx > *hi {
-                        *hi = idx;
-                    }
+                    *lo = (*lo).min(idx);
+                    *hi = (*hi).max(idx);
                 })
                 .or_insert((idx, idx));
         }
@@ -819,14 +787,12 @@ fn build_lazy_oracle_spec(
 
     let mut dir_ranges: Vec<Option<Vec<(u32, u32)>>> =
         (0..dirs.len()).map(|_| Some(Vec::new())).collect();
-    let mut dir_counts: Vec<usize> = vec![0; dirs.len()];
+    let mut dir_counts = vec![0usize; dirs.len()];
     let push_ino = |slot: &mut Option<Vec<(u32, u32)>>, ino: u64| {
         if let Some(vec) = slot.as_mut() {
-            if let Some(&rng) = ino_range.get(&ino) {
-                vec.push(rng);
-            } else {
-                // Unknown inode leaf -> conservative always-scan.
-                *slot = None;
+            match ino_range.get(&ino) {
+                Some(&rng) => vec.push(rng),
+                None => *slot = None,
             }
         }
     };
@@ -844,12 +810,12 @@ fn build_lazy_oracle_spec(
         dir_counts[s.parent_dir_idx] += 1;
     }
 
-    // `dirs` is in BFS order, so reverse iteration is exact bottom-up post-order.
     for idx in (1..dirs.len()).rev() {
-        if let Some(ref mut v) = dir_ranges[idx] {
-            if !compact_intervals(v) {
-                dir_ranges[idx] = None;
-            }
+        if dir_ranges[idx]
+            .as_mut()
+            .is_some_and(|v| !compact_intervals(v))
+        {
+            dir_ranges[idx] = None;
         }
         let pidx = dirs[idx].parent_dir_idx;
         dir_counts[pidx] += 1 + dir_counts[idx];
@@ -864,26 +830,19 @@ fn build_lazy_oracle_spec(
         }
     }
 
-    let mut map: HashMap<Vec<u8>, DirOracleEntry> = HashMap::with_capacity(dirs.len());
+    let mut map = HashMap::with_capacity(dirs.len());
     for (idx, d) in dirs.iter().enumerate().skip(1) {
-        if let Some(ranges) = dir_ranges[idx].take() {
-            if !ranges.is_empty() {
-                map.insert(
-                    d.rel.clone(),
-                    DirOracleEntry {
-                        subtree_manifest_count: dir_counts[idx],
-                        meta_idx_ranges: ranges,
-                    },
-                );
-            }
+        if let Some(ranges) = dir_ranges[idx].take().filter(|r| !r.is_empty()) {
+            map.insert(
+                d.rel.clone(),
+                DirOracleEntry {
+                    subtree_manifest_count: dir_counts[idx],
+                    meta_idx_ranges: ranges,
+                },
+            );
         }
     }
     LazyDirOracleSpec::new(map)
-}
-
-#[inline]
-fn fsroot_sort_key(oid: u64, rtype: u64) -> u64 {
-    (oid << 4) | (rtype & 0xf)
 }
 
 fn ts_ns(sec: i64, nsec: u32) -> u64 {
@@ -894,90 +853,4 @@ fn ts_ns(sec: i64, nsec: u32) -> u64 {
 
 fn ns_to_ts(ns: u64) -> (i64, u32) {
     ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_inode(
-    arena: &mut KvArena,
-    oid: u64,
-    parent_oid: u64,
-    name: &[u8],
-    mode: u16,
-    nlink_or_children: u32,
-    size: u64,
-    mod_ns: u64,
-    change_ns: u64,
-    uid: u32,
-    gid: u32,
-) {
-    let mut name_buf = [0u8; 256];
-    let nlen = name.len().min(255);
-    name_buf[..nlen].copy_from_slice(&name[..nlen]);
-    name_buf[nlen] = 0;
-    let name_nul = &name_buf[..nlen + 1];
-
-    arena.push_with(
-        fsroot_sort_key(oid, 3),
-        |k| k.extend_from_slice(&(oid | (3u64 << 60)).to_le_bytes()),
-        |val| {
-            val.extend_from_slice(&parent_oid.to_le_bytes());
-            val.extend_from_slice(&oid.to_le_bytes());
-            val.extend_from_slice(&mod_ns.to_le_bytes());
-            val.extend_from_slice(&mod_ns.to_le_bytes());
-            val.extend_from_slice(&change_ns.to_le_bytes());
-            val.extend_from_slice(&mod_ns.to_le_bytes());
-            val.extend_from_slice(&0x8000u64.to_le_bytes());
-            val.extend_from_slice(&nlink_or_children.to_le_bytes());
-            val.extend_from_slice(&0u32.to_le_bytes());
-            val.extend_from_slice(&1u32.to_le_bytes());
-            val.extend_from_slice(&0u32.to_le_bytes());
-            val.extend_from_slice(&uid.to_le_bytes());
-            val.extend_from_slice(&gid.to_le_bytes());
-            val.extend_from_slice(&mode.to_le_bytes());
-            val.extend_from_slice(&0u16.to_le_bytes());
-            val.extend_from_slice(&0u64.to_le_bytes());
-            if (mode & 0o170000) == 0o100000 && size > 0 {
-                let alloc_sz = size.div_ceil(BLK_SIZE as u64) * (BLK_SIZE as u64);
-                let mut ds = [0u8; 40];
-                ds[0..8].copy_from_slice(&size.to_le_bytes());
-                ds[8..16].copy_from_slice(&alloc_sz.to_le_bytes());
-                ds[24..32].copy_from_slice(&size.to_le_bytes());
-                push_xfields_into(val, &[(4, 2, name_nul), (8, 0x20, &ds)]);
-            } else {
-                push_xfields_into(val, &[(4, 2, name_nul)]);
-            }
-        },
-    );
-}
-
-fn push_drec(
-    arena: &mut KvArena,
-    parent_oid: u64,
-    name: &[u8],
-    child_oid: u64,
-    dtype: u16,
-    date_added: u64,
-    sibling_id: Option<u64>,
-) {
-    let name_str = std::str::from_utf8(name).unwrap_or("");
-    let nlen = name.len() + 1;
-    let len_hash = ((nlen as u32) & 0x3FF) | (apfs_utf8_name_hash(name_str) << 10);
-    arena.push_with(
-        fsroot_sort_key(parent_oid, 9),
-        |key| {
-            key.extend_from_slice(&(parent_oid | (9u64 << 60)).to_le_bytes());
-            key.extend_from_slice(&len_hash.to_le_bytes());
-            key.extend_from_slice(name);
-            key.push(0);
-        },
-        |val| {
-            val.extend_from_slice(&child_oid.to_le_bytes());
-            val.extend_from_slice(&date_added.to_le_bytes());
-            val.extend_from_slice(&dtype.to_le_bytes());
-            if let Some(sib) = sibling_id {
-                let sb = sib.to_le_bytes();
-                push_xfields_into(val, &[(1, 2, &sb)]);
-            }
-        },
-    );
 }
