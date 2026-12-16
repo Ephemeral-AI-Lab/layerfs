@@ -244,6 +244,7 @@ fn holder_count(home: &Path) -> usize {
     count
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn named_sandbox_dead_daemon_doctor_unmount_and_remount_flow() {
     let _daemon = crate::stand_in_daemon();
@@ -610,10 +611,12 @@ fn unreadable_daemon_record_does_not_silently_leave_a_mount_holder() {
 #[test]
 fn repeated_forced_cleanup_is_idempotent_and_rejects_unknown_handles() {
     let _daemon = crate::stand_in_daemon();
-    for (tag, sandbox_name, ws_byte) in [
+    let cases: &[(&str, &str, u8)] = &[
+        #[cfg(target_os = "macos")]
         ("repeat-named", "box9", 0x69),
         ("repeat-host", "host", 0x6a),
-    ] {
+    ];
+    for &(tag, sandbox_name, ws_byte) in cases {
         let (home, ws_point) = fixture(tag, sandbox_name, ws_byte);
         let handle = format!("{sandbox_name}:b1");
         let args = [

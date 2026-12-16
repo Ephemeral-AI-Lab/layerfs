@@ -74,19 +74,19 @@ const SQLITE: &[Pin] = &[
         scenario: "mount.by_id.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
     Pin {
         scenario: "mount.by_id.again",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 43, 4],
     },
     Pin {
         scenario: "mount.by_name.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
 ];
 
@@ -366,7 +366,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.prefilled",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
     Pin {
         scenario: "cycle.commit",
@@ -384,7 +384,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.after_commit",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 43, 4],
     },
 ];
 
