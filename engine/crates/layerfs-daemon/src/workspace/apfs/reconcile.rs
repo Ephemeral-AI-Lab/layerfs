@@ -174,7 +174,7 @@ pub(crate) fn reconcile_installed(
     let (mut dirs, mut right_dirs) = (BTreeSet::new(), HashMap::new());
     let is_dir = |f: &Option<EntryFacts>| f.is_some_and(|x| x.value.kind == InodeKind::Directory);
     for c in &changes {
-        if !c.rel.is_empty() && !(is_dir(&c.disk) && is_dir(&c.right)) {
+        if !(c.rel.is_empty() || (is_dir(&c.disk) && is_dir(&c.right))) {
             let parent = c
                 .rel
                 .iter()
@@ -460,10 +460,10 @@ fn reconcile_symlinks(
             .map_err(|e| format!("decode symlink {}: {e}", path.display()))?
             .as_bytes()
             .to_vec();
-        if !change
+        if change
             .disk
             .as_ref()
-            .is_some_and(|d| !replaces(d, Some(right)))
+            .is_none_or(|d| replaces(d, Some(right)))
         {
             symlink(OsStr::from_bytes(&target), &path)
                 .map_err(|e| format!("symlink {}: {e}", path.display()))?;

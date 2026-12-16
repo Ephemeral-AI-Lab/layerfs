@@ -197,7 +197,7 @@ pub(super) fn order_files_for_apfs_readdir<'a>(
     file_edges: impl Iterator<Item = (usize, usize, &'a [u8])>,
     file_count: usize,
 ) -> Vec<usize> {
-    let mut children: Vec<Vec<(u32, &'a [u8], bool, usize)>> = vec![Vec::new(); dir_count];
+    let mut children = vec![Vec::new(); dir_count];
     for (pidx, cidx, name) in dir_edges {
         if pidx == 0 && name == b".git" {
             return (0..file_count).collect();

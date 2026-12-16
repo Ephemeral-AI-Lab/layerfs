@@ -670,7 +670,7 @@ pub(super) fn encode_var_node_into(
     };
     write_obj_hdr(blk, oid, spec.xid, otype, spec.subtype);
 
-    let flags = u16::from(is_root) * BTNODE_ROOT | u16::from(level == 0) * BTNODE_LEAF;
+    let flags = (u16::from(is_root) * BTNODE_ROOT) | (u16::from(level == 0) * BTNODE_LEAF);
     let toc_len = var_toc_len(records.len());
     let key_base = NODE_HDR_LEN + toc_len;
     let avail = end_off - key_base;
@@ -735,8 +735,8 @@ fn encode_fixed_node(
     write_obj_hdr(&mut blk, paddr, xid, otype, SUBTYPE_OMAP);
 
     let flags = BTNODE_FIXED_KV_SIZE
-        | u16::from(is_root) * BTNODE_ROOT
-        | u16::from(level == 0) * BTNODE_LEAF;
+        | (u16::from(is_root) * BTNODE_ROOT)
+        | (u16::from(level == 0) * BTNODE_LEAF);
     let toc_len = fixed_toc_len(16, val_w);
     let key_base = NODE_HDR_LEN + toc_len;
     let avail = end_off - key_base;

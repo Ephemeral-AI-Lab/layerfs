@@ -582,6 +582,7 @@ impl ApfsCache {
 fn lock_file(path: &Path) -> io::Result<Flock<File>> {
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;

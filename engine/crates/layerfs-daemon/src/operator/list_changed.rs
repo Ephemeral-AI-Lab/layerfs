@@ -223,7 +223,7 @@ fn apfs_changed(
                 .map(|c| (c.path.clone(), c.lower_kind(), c.is_dir))
                 .collect(),
             partial: has_more && page.is_none(),
-            next: has_more.then(|| Position::Inode(end as u64)),
+            next: has_more.then_some(Position::Inode(end as u64)),
         };
         if let Some(res) = fit_or_halve(answer(found, activity), &mut page) {
             return res;

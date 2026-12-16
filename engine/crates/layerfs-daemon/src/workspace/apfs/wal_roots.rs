@@ -168,7 +168,12 @@ impl ApfsCache {
         }
         let mut dir_changed = state.dir_stamp.is_none();
         if !(state.lru.contains(&root_id) && touch_lru_checked(&path).is_ok()) {
-            let Ok(_) = OpenOptions::new().create(true).write(true).open(&path) else {
+            let Ok(_) = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+            else {
                 return;
             };
             touch_lru(&path);

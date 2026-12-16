@@ -568,7 +568,7 @@ fn subdirs_have_wal(
     start_dirs: &[u64],
     ports: &crate::store::StorePorts,
 ) -> bool {
-    if !inode_table_count(base, ports).is_some_and(|c| c <= SUBDIR_WAL_SCAN_MAX_INODES) {
+    if inode_table_count(base, ports).is_none_or(|c| c > SUBDIR_WAL_SCAN_MAX_INODES) {
         return false;
     }
     let mut queue: VecDeque<u64> = start_dirs.iter().copied().collect();
