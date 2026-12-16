@@ -29,9 +29,15 @@ pub fn finding(decision: Result<MacosRouteDecision, MacosRouteError>) -> Option<
         Ok(decision) => {
             let (message, detail) = match &decision.reason {
                 MacosRouteReason::VersionBelow27 { version } => (
+                    format!(
+                        "macOS host mount route fell back to NFSv3: macOS version {version} is below 27 (uses /sbin/mount_nfs)"
+                    ),
+                    None,
+                ),
+                MacosRouteReason::VersionUnknown { version } => (
                     match version.as_deref() {
                         Some(v) => format!(
-                            "macOS host mount route fell back to NFSv3: macOS version {v} is below 27 (uses /sbin/mount_nfs)"
+                            "macOS host mount route fell back to NFSv3: macOS version {v:?} could not be parsed (uses /sbin/mount_nfs)"
                         ),
                         None => "macOS host mount route fell back to NFSv3: macOS version could not be determined (uses /sbin/mount_nfs)".to_owned(),
                     },

@@ -97,17 +97,6 @@ fn mac_sandbox_create_builds_no_template_and_prestages_pool_once_the_machine_has
     nfs_env.stop(1).unwrap();
     nfs_env.delete().unwrap();
 
-    let mut nfs_helper_env = provider
-        .launch(make_req(
-            "sb-nfs-helper",
-            vec![("LAYERFS_NFS_MOUNT".into(), "/sbin/mount_nfs".into())],
-        ))
-        .unwrap();
-    assert!(!tpl_16k.exists());
-    assert!(!run_dir.join("sb-nfs-helper/apfs-pre").exists());
-    nfs_helper_env.stop(1).unwrap();
-    nfs_helper_env.delete().unwrap();
-
     // 2. With the default APFS route and no `template-16k.raw`, `sandbox
     //    create` builds no template and pre-stages nothing.
     let mut first_env = SandboxCleanup {
@@ -919,6 +908,10 @@ fn mac_sandbox_create_prestages_cached_root_attached_not_mounted() {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&base);
+    let _dir_guard = SandboxCleanup {
+        sandbox: None,
+        dir: base.clone(),
+    };
     let machine_dir = base.join("machine/macos-host");
     let run_dir = machine_dir.join("run");
     let mount_home = base.join("mounts");
@@ -928,6 +921,8 @@ fn mac_sandbox_create_prestages_cached_root_attached_not_mounted() {
     fs::create_dir_all(&roots_dir).unwrap();
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
     let hex = "c3".repeat(32);
+    let tpl_16k = machine_dir.join("apfs-cache/template-16k.raw");
+    write_blank_apfsx_template(&tpl_16k, 16_384, 64 * 1024 * 1024 * 1024).unwrap();
     let cached = roots_dir.join(format!("{hex}.raw"));
     write_blank_apfsx_template(&cached, 4096, 64 * 1024 * 1024 * 1024).unwrap();
     fs::write(roots_dir.join(format!("{hex}.manifest")), b"").unwrap();
@@ -936,29 +931,72 @@ fn mac_sandbox_create_prestages_cached_root_attached_not_mounted() {
     fs::write(&dummy_bin, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
     let provider = Runtime::Process(ProcessProvider::new(&run_dir).unwrap());
-    let mut sandbox = SandboxCleanup {
-        sandbox: Some(
-            provider
-                .launch(LaunchRequest {
-                    name: "sb-unmounted".into(),
-                    daemon_executable: dummy_bin.clone(),
-                    daemon_config: b"unused".to_vec(),
-                    labels: vec![],
-                    startup_timeout: Duration::from_secs(2),
-                    options: ProviderLaunchOptions::Local {
-                        command_identity: CommandIdentity {
-                            uid: nix::unistd::Uid::effective().as_raw(),
-                            gid: nix::unistd::Gid::effective().as_raw(),
-                        },
-                        environment: vec![],
-                        mount_home: Some(mount_home.clone()),
-                    },
-                })
-                .unwrap(),
+    let hdiutil_contains = |needle: &std::path::Path| {
+        let out = Command::new("/usr/bin/hdiutil")
+            .arg("info")
+            .output()
+            .unwrap();
+        let needle_s = needle.to_string_lossy();
+        String::from_utf8_lossy(&out.stdout).contains(needle_s.as_ref())
+    };
+    let make_req = |name: &str, environment: Vec<(String, String)>| LaunchRequest {
+        name: name.into(),
+        daemon_executable: dummy_bin.clone(),
+        daemon_config: b"unused".to_vec(),
+        labels: vec![],
+        startup_timeout: Duration::from_secs(2),
+        options: ProviderLaunchOptions::Local {
+            command_identity: CommandIdentity {
+                uid: nix::unistd::Uid::effective().as_raw(),
+                gid: nix::unistd::Gid::effective().as_raw(),
+            },
+            environment,
+            mount_home: Some(mount_home.clone()),
+        },
+    };
+
+    // With both a valid 64 GiB template-16k.raw and a cached root present,
+    // `LAYERFS_MACOS_ROUTE=nfs` and `LAYERFS_NFS_MOUNT` must skip cloning,
+    // attaching, and creating `apfs-pre/`.
+    for (sb_name, env) in [
+        (
+            "sb-nfs-with-cache",
+            vec![("LAYERFS_MACOS_ROUTE".into(), "nfs".into())],
         ),
+        (
+            "sb-nfs-helper-with-cache",
+            vec![("LAYERFS_NFS_MOUNT".into(), "/sbin/mount_nfs".into())],
+        ),
+    ] {
+        let mut sb = provider.launch(make_req(sb_name, env)).unwrap();
+        let pre = run_dir.join(sb_name).join("apfs-pre");
+        let dir_exists = pre.exists();
+        let pool_cloned = pre.join("pool-1.raw").exists();
+        let root_cloned = pre.join("root.raw").exists();
+        let attached = hdiutil_contains(&run_dir.join(sb_name));
+        sb.stop(1).unwrap();
+        sb.delete().unwrap();
+        assert!(
+            !dir_exists,
+            "{sb_name}: must not create apfs-pre/ when route is nfs"
+        );
+        assert!(
+            !pool_cloned && !root_cloned,
+            "{sb_name}: must not clone template or cached root on nfs"
+        );
+        assert!(
+            !attached,
+            "{sb_name}: must not attach any DiskImages2 device on nfs"
+        );
+    }
+
+    let mut sandbox = SandboxCleanup {
+        sandbox: Some(provider.launch(make_req("sb-unmounted", vec![])).unwrap()),
         dir: base.clone(),
     };
     let pre_dir = run_dir.join("sb-unmounted/apfs-pre");
+    let pool_staged =
+        pre_dir.join("pre-16k.meta").is_file() && pre_dir.join("pool-1.raw").is_file();
     let meta = fs::read_to_string(pre_dir.join("pre-root.meta")).unwrap_or_default();
     // A mount and unmount of the volume rewrites the image, so a pre-staged
     // root still equal to its cached source was attached and never mounted.
@@ -968,6 +1006,10 @@ fn mac_sandbox_create_prestages_cached_root_attached_not_mounted() {
     sb.stop(1).unwrap();
     sb.delete().unwrap();
     drop(sandbox);
+    assert!(
+        pool_staged,
+        "expected sandbox create with default route to pre-stage pool-1.raw"
+    );
     assert_eq!(
         meta.split_whitespace().nth(2),
         Some(hex.as_str()),

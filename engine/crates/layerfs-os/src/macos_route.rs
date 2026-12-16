@@ -115,9 +115,14 @@ impl MacosVersion {
 pub enum MacosRouteReason {
     /// `auto` selected APFSX (macOS major >= 27 and DiskImages2 supported).
     AutoSupported,
-    /// `auto` fell back to NFSv3 because macOS major version is below 27 (or unreadable).
+    /// `auto` fell back to NFSv3 because macOS major version is below 27.
     VersionBelow27 {
-        /// Observed `kern.osproductversion` string, if readable.
+        /// Observed `kern.osproductversion` string.
+        version: String,
+    },
+    /// `auto` fell back to NFSv3 because macOS version could not be read or parsed.
+    VersionUnknown {
+        /// Raw `kern.osproductversion` string, if any was read.
         version: Option<String>,
     },
     /// `auto` fell back to NFSv3 because DiskImages2 support check failed.
@@ -139,6 +144,7 @@ impl MacosRouteReason {
         match self {
             Self::AutoSupported => "auto_supported",
             Self::VersionBelow27 { .. } => "version_below_27",
+            Self::VersionUnknown { .. } => "version_unknown",
             Self::Di2Unsupported { .. } => "di2_unsupported",
             Self::PinnedApfs => "pinned_apfs",
             Self::PinnedNfs => "pinned_nfs",
@@ -280,12 +286,18 @@ pub fn resolve_macos_route_with(
         },
         MacosRouteMode::Auto => {
             if !is_27_plus {
+                let reason = match parsed_version {
+                    Some(_) => MacosRouteReason::VersionBelow27 {
+                        version: os_version.clone().unwrap_or_default(),
+                    },
+                    None => MacosRouteReason::VersionUnknown {
+                        version: os_version.clone(),
+                    },
+                };
                 return Ok(MacosRouteDecision {
                     mode,
                     route: MacosRoute::Nfs,
-                    reason: MacosRouteReason::VersionBelow27 {
-                        version: os_version.clone(),
-                    },
+                    reason,
                     os_version,
                     nfs_direct: false,
                 });

@@ -42,6 +42,42 @@ fn macos_route_doctor_reports_ok_notice_and_error() {
         Some("version_below_27")
     );
 
+    // 2b. Unparseable / missing version -> Notice with version_unknown (never claims "< 27")
+    let unparseable = finding(resolve_macos_route_with(MacosRouteInput {
+        route_env: None,
+        nfs_helper_set: false,
+        os_version: Some("not-a-number"),
+        di2_supported: Ok(()),
+    }))
+    .unwrap();
+    assert_eq!(unparseable.status, Status::Notice);
+    assert_eq!(unparseable.check, Some(MACOS_ROUTE));
+    let unparseable_msg = unparseable.message.as_deref().unwrap();
+    assert!(!unparseable_msg.contains("below 27"), "{unparseable_msg}");
+    assert!(
+        unparseable_msg.contains("could not be parsed"),
+        "{unparseable_msg}"
+    );
+    assert_eq!(
+        unparseable.evidence.get_text("reason"),
+        Some("version_unknown")
+    );
+
+    let unknown = finding(resolve_macos_route_with(MacosRouteInput {
+        route_env: None,
+        nfs_helper_set: false,
+        os_version: None,
+        di2_supported: Ok(()),
+    }))
+    .unwrap();
+    assert_eq!(unknown.status, Status::Notice);
+    assert_eq!(unknown.evidence.get_text("reason"), Some("version_unknown"));
+    assert!(unknown
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("could not be determined"));
+
     // 3. Pinned nfs -> Notice
     let pinned_nfs = finding(resolve_macos_route_with(MacosRouteInput {
         route_env: Some("nfs"),

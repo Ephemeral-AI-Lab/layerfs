@@ -39,7 +39,7 @@ fn macos_route_matrix_covers_versions_envs_nfs_helpers_and_di2() {
                     assert_eq!(
                         got.reason,
                         MacosRouteReason::VersionBelow27 {
-                            version: Some(ver.to_owned())
+                            version: ver.to_owned()
                         }
                     );
                     assert!(!got.nfs_direct, "macOS {ver} must disable XDR direct.rs");
@@ -149,7 +149,13 @@ fn macos_route_rejects_invalid_values_and_handles_missing_version() {
         }
     }
 
-    for missing in [None, Some(""), Some("invalid")] {
+    for (missing, expected_raw) in [
+        (None, None),
+        (Some(""), None),
+        (Some("invalid"), Some("invalid")),
+        (Some("not-a-number"), Some("not-a-number")),
+        (Some("27.0.0.1"), Some("27.0.0.1")),
+    ] {
         let got = resolve_macos_route_with(MacosRouteInput {
             route_env: None,
             nfs_helper_set: false,
@@ -159,10 +165,12 @@ fn macos_route_rejects_invalid_values_and_handles_missing_version() {
         .unwrap();
         assert_eq!(got.route, MacosRoute::Nfs);
         assert!(!got.nfs_direct);
-        assert!(matches!(
+        assert_eq!(
             got.reason,
-            MacosRouteReason::VersionBelow27 { .. }
-        ));
+            MacosRouteReason::VersionUnknown {
+                version: expected_raw.map(str::to_owned)
+            }
+        );
     }
 
     assert_eq!(

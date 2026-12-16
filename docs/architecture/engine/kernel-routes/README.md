@@ -64,7 +64,7 @@ user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 On macOS `host`, the shared route gate
 ([`macos_route.rs`](../../../../engine/crates/layerfs-os/src/macos_route.rs))
 selects between APFSX (`apfs`) and loopback NFSv3 (`nfs`) for the daemon
-(`assemble_export`), `ApfsCache::available`, Sandbox pre-staging
+(`assemble_export`), `ApfsCache::route`, Sandbox pre-staging
 (`prestage_apfs_devices`), `launch_options` forwarding, and `doctor`
 (`machine.macos_route`):
 
