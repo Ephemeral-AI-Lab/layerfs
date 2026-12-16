@@ -4,9 +4,9 @@ use crate::{
     workspace::{ExportServing, ExportServingConfig, Helper, KernelServing, Mounter, Service},
     Owner,
 };
-use layerfs_os::macos_route::{
-    macos_route_from_env, NFS_FLUSH_ENV, NFS_FORCE_ENV, NFS_MOUNT_ENV, NFS_UNMOUNT_ENV,
-};
+#[cfg(target_os = "macos")]
+use layerfs_os::macos_route::macos_route_from_env;
+use layerfs_os::macos_route::{NFS_FLUSH_ENV, NFS_FORCE_ENV, NFS_MOUNT_ENV, NFS_UNMOUNT_ENV};
 use layerfs_protocol::provision::daemon_setup::DaemonSetup;
 use layerfs_protocol::KernelRoute;
 use std::{path::Path, sync::Arc};

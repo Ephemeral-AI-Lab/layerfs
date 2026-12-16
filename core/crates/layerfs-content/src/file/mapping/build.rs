@@ -486,8 +486,15 @@ fn finalize_chunks_parallel(batch: Vec<Vec<u8>>) -> ContentResult<Vec<(Finalized
         }
         let local_res: ContentResult<Vec<_>> = local.iter().map(|c| finalize(c)).collect();
         let mut remote = Vec::with_capacity(handles.len());
+        let mut join_err = false;
         for h in handles {
-            remote.push(h.join().map_err(|_| ContentError::Io)?);
+            match h.join() {
+                Ok(res) => remote.push(res),
+                Err(_) => join_err = true,
+            }
+        }
+        if join_err {
+            return Err(ContentError::Io);
         }
         Ok((remote, local_res))
     })?;
