@@ -175,8 +175,10 @@ struct Di2Base {
     da_volume_path: CPtr,
 }
 
+// SAFETY: loaded dynamic library symbols and constant keys are immutable process-wide addresses.
 #[allow(unsafe_code)]
 unsafe impl Send for Di2Base {}
+// SAFETY: loaded dynamic library symbols and constant keys are immutable process-wide addresses.
 #[allow(unsafe_code)]
 unsafe impl Sync for Di2Base {}
 
@@ -206,14 +208,19 @@ struct Di2Runtime {
     sel_bsd_name: Ptr,
 }
 
+// SAFETY: Objective-C Class and SEL handles resolved from loaded system
+// frameworks are immutable process-wide addresses.
 #[allow(unsafe_code)]
 unsafe impl Send for Di2Runtime {}
+// SAFETY: Objective-C Class and SEL handles resolved from loaded system
+// frameworks are immutable process-wide addresses.
 #[allow(unsafe_code)]
 unsafe impl Sync for Di2Runtime {}
 
 #[allow(unsafe_code)]
 fn open_lib(path: &str) -> Result<Ptr, String> {
     let c = CString::new(path).map_err(|_| path.to_owned())?;
+    // SAFETY: `c` is NUL-terminated and alive for `dlopen`; system library handles are kept open for the process lifetime.
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     (!h.is_null())
         .then_some(h)
@@ -223,6 +230,7 @@ fn open_lib(path: &str) -> Result<Ptr, String> {
 #[allow(unsafe_code)]
 fn sym(handle: Ptr, name: &str) -> Result<Ptr, String> {
     let c = CString::new(name).map_err(|_| name.to_owned())?;
+    // SAFETY: `handle` came from `open_lib` and `c` is NUL-terminated.
     let p = unsafe { libc::dlsym(handle, c.as_ptr()) };
     (!p.is_null())
         .then_some(p)
@@ -232,6 +240,9 @@ fn sym(handle: Ptr, name: &str) -> Result<Ptr, String> {
 #[allow(unsafe_code, clippy::missing_transmute_annotations)]
 fn di2_base() -> Result<&'static Di2Base, &'static String> {
     static BASE: OnceLock<Result<Di2Base, String>> = OnceLock::new();
+    // SAFETY: each symbol is resolved via `sym` from the loaded Apple system libraries and
+    // transmuted to its documented C ABI signature; `kDADiskDescriptionVolumePathKey` is a
+    // pointer-sized global `CFStringRef`.
     BASE.get_or_init(|| unsafe {
         let objc = open_lib("/usr/lib/libobjc.A.dylib")?;
         let _ = open_lib("/System/Library/Frameworks/Foundation.framework/Foundation")?;
@@ -284,6 +295,7 @@ fn verify_requirements(
             class: req.class.to_owned(),
         };
         let c_class = CString::new(req.class).map_err(|_| missing_cls())?;
+        // SAFETY: `c_class` is NUL-terminated; `objc_getClass` returns a Class or NULL.
         let cls = unsafe { (base.objc_get_class)(c_class.as_ptr()) };
         if cls.is_null() {
             return Err(missing_cls());
@@ -298,6 +310,7 @@ fn verify_requirements(
             let target_cls = match kind {
                 ObjcMethodKind::Class => {
                     if meta.is_null() {
+                        // SAFETY: `cls` is a non-null Objective-C Class object.
                         meta = unsafe { (base.object_get_class)(cls) };
                         if meta.is_null() {
                             return Err(missing_cls());
@@ -308,6 +321,8 @@ fn verify_requirements(
                 ObjcMethodKind::Instance => cls,
             };
             let c_sel = CString::new(selector).map_err(|_| missing_m())?;
+            // SAFETY: `c_sel` is NUL-terminated and `target_cls` is non-null;
+            // `class_respondsToSelector` inspects the method list in C without throwing.
             let ok = unsafe {
                 let sel = (base.sel_register)(c_sel.as_ptr());
                 !sel.is_null() && (base.class_responds)(target_cls, sel) != 0
@@ -328,6 +343,7 @@ fn di2_runtime() -> Result<&'static Di2Runtime, &'static Di2Missing> {
             let base = di2_base().map_err(|e| Di2Missing::Runtime(e.clone()))?;
             ensure_di2_framework().map_err(|e| Di2Missing::Runtime(e.clone()))?;
             verify_requirements(base, DI2_REQUIRED_CLASSES)?;
+            // SAFETY: `verify_requirements` just proved every named class and selector exists.
             unsafe {
                 let cls = |n: &std::ffi::CStr| (base.objc_get_class)(n.as_ptr());
                 let sel = |n: &std::ffi::CStr| (base.sel_register)(n.as_ptr());
@@ -385,6 +401,7 @@ pub fn di2_support_for(requirements: &[ObjcClassRequirement<'_>]) -> Di2Support 
     }
 }
 
+// SAFETY: when `obj` is non-null, it must be a valid live Objective-C object pointer and `sel` a registered selector.
 #[allow(unsafe_code)]
 #[inline]
 unsafe fn obj_responds(s: &Di2Base, obj: Ptr, sel: Ptr) -> bool {
@@ -409,6 +426,10 @@ pub fn di2_attach(
     let c_shadow = shadow.map(cpath).transpose()?;
     let is_http = target.starts_with("http://") || target.starts_with("https://");
 
+    // SAFETY: All Objective-C classes, selectors, and `objc_msgSend` signatures were verified
+    // by `di2_runtime()` and match the macOS DiskImages2.framework / Foundation ABI; the
+    // autorelease pool pushed here is popped before returning, and `ns_utf8` only reads
+    // C strings returned by `UTF8String` while the pool is alive.
     let whole_bsd = unsafe {
         let s = rt.base;
         let pool = (s.pool_push)();
@@ -516,6 +537,8 @@ pub fn di2_attach(
     }
 }
 
+// SAFETY: `class` is NUL-terminated; `IOServiceGetMatchingServices` consumes `matching`,
+// and both `iter` and every yielded service `entry` are released once via `io_release`.
 #[allow(unsafe_code)]
 unsafe fn for_each_io_service(
     s: &Di2Base,
@@ -544,6 +567,8 @@ unsafe fn for_each_io_service(
 
 #[allow(unsafe_code)]
 fn iokit_find_apfs_volume(s: &Di2Base, whole_bsd: &str) -> Option<String> {
+    // SAFETY: `key` is created via `CFStringCreateWithCString` and released once via `cf_release`;
+    // `for_each_io_service` releases the iterator and every `AppleAPFSVolume` entry.
     unsafe {
         let key = (s.cf_str_create)(std::ptr::null(), c"BSD Name".as_ptr(), CF_UTF8);
         if key.is_null() {
@@ -572,6 +597,9 @@ fn iokit_find_apfs_volume(s: &Di2Base, whole_bsd: &str) -> Option<String> {
     }
 }
 
+// SAFETY: `entry` is a valid live `io_object_t` and `key` is a valid `CFStringRef`;
+// the initial `io_retain` balances the final `io_release(cur)` and each parent step
+// releases the previous `cur`.
 #[allow(unsafe_code)]
 unsafe fn io_within(s: &Di2Base, entry: u32, key: CPtr, whole_bsd: &str) -> bool {
     let (mut cur, mut matched) = (entry, false);
@@ -596,6 +624,8 @@ unsafe fn io_within(s: &Di2Base, entry: u32, key: CPtr, whole_bsd: &str) -> bool
 pub(super) fn media_within(whole_bsd: &str) -> io::Result<Vec<String>> {
     let s = di2_base().map_err(|e| io::Error::other(e.clone()))?;
     let mut names = vec![whole_bsd.to_owned()];
+    // SAFETY: `key` is created via `CFStringCreateWithCString` and released once via `cf_release`;
+    // `for_each_io_service` releases the iterator and every `IOMedia` entry.
     unsafe {
         let key = (s.cf_str_create)(std::ptr::null(), c"BSD Name".as_ptr(), CF_UTF8);
         if key.is_null() {
@@ -622,6 +652,9 @@ pub(super) fn media_within(whole_bsd: &str) -> io::Result<Vec<String>> {
 #[allow(unsafe_code)]
 pub(super) fn da_any_mounted(names: &[String]) -> io::Result<bool> {
     let s = di2_base().map_err(|e| io::Error::other(e.clone()))?;
+    // SAFETY: a NULL allocator selects the default allocator, `c_name` is NUL-terminated, and
+    // every non-null DiskArbitration/CF object (`session`, `disk`, `desc`) is released once via
+    // `cf_release` before returning.
     unsafe {
         let session = (s.da_session)(std::ptr::null());
         if session.is_null() {
@@ -651,6 +684,9 @@ pub(super) fn da_any_mounted(names: &[String]) -> io::Result<bool> {
     }
 }
 
+// SAFETY: `entry` is a valid `io_registry_entry_t` and `key` is a valid `CFStringRef`;
+// if `IORegistryEntryCreateCFProperty` returns non-null, `CFStringGetCString` writes at most
+// `buf.len()` bytes into `buf` and `prop` is released once via `cf_release`.
 #[allow(unsafe_code)]
 unsafe fn io_bsd_name(s: &Di2Base, entry: u32, key: CPtr) -> Option<String> {
     let prop = (s.io_create_prop)(entry, key, std::ptr::null(), 0);

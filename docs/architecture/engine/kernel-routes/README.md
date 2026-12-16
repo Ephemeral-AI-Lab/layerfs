@@ -50,9 +50,10 @@ chooses it, attaches it and tears it down. The route per platform is the
 generated from [`support.rs`](../../../../control/crates/layerfs-machine/src/table/support.rs):
 `"nfs"` for the macOS `host` platform only (served in-kernel via the native
 Case-Sensitive APFS sparse-raw CoW backend by default on macOS `>= 27` when
-`di2_support()` passes, or loopback NFSv3 on macOS `< 27`, when `di2_support()`
-is unsupported, or when `LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper
-overrides are set); `"fuse"`
+`di2_support()` passes, or loopback NFSv3 on macOS `< 27` (`version_below_27`),
+when `kern.osproductversion` cannot be read or parsed (`version_unknown`), when
+`di2_support()` is unsupported (`di2_unsupported`), or when
+`LAYERFS_MACOS_ROUTE=nfs` or `LAYERFS_NFS_*` helper overrides are set); `"fuse"`
 for macOS docker, apple-container and lima and for Linux `host` and docker;
 `null` (unsupported) for every other row, Windows included
 ([Control: Machines](../../control/machines/README.md)). A daemon launched for
@@ -64,30 +65,33 @@ user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 On macOS `host`, the shared route gate
 ([`macos_route.rs`](../../../../engine/crates/layerfs-os/src/macos_route.rs))
 selects between APFSX (`apfs`) and loopback NFSv3 (`nfs`) for the daemon
-(`assemble_export`), `ApfsCache::route`, Sandbox pre-staging
+(`assemble_export`), Sandbox pre-staging
 (`prestage_apfs_devices`), `launch_options` forwarding, and `doctor`
 (`machine.macos_route`):
 
 - **`LAYERFS_NFS_MOUNT` / `LAYERFS_NFS_UNMOUNT` / `LAYERFS_NFS_FORCE` /
   `LAYERFS_NFS_FLUSH`:** when any non-empty helper override is set, selects
-  `nfs` (combining it with `LAYERFS_MACOS_ROUTE=apfs` is refused as
-  `InvalidInput`).
+  `nfs` (`nfs_helper_env`; combining it with `LAYERFS_MACOS_ROUTE=apfs` is
+  refused as `InvalidInput`).
 - **`LAYERFS_MACOS_ROUTE`:** `auto` (default), `apfs`, or `nfs`
   (case-insensitive; any other non-empty value fails with `InvalidInput`;
   `boot.rs::launch_options` forwards `LAYERFS_MACOS_ROUTE` and
   `LAYERFS_NFS_*` to the managed daemon).
-  - **`auto`:** chooses `apfs` only when macOS product major version (`sysctl`
-    `kern.osproductversion`, cached once per process) is `>= 27` and
-    `di2_support()` reports `Supported`; otherwise falls back to `nfs`. When
-    `auto` falls back to `nfs` because macOS is `< 27` (or version cannot be
-    read), `ExportServingConfig::nfs_direct` is `false` so mounts and unmounts
-    use `/sbin/mount_nfs` and `/sbin/umount` subprocesses rather than
+  - **`auto`:** chooses `apfs` (`auto_supported`) only when macOS product major
+    version (`sysctl` `kern.osproductversion`, cached once per process) is
+    `>= 27` and `di2_support()` reports `Supported`; otherwise falls back to
+    `nfs` (`version_below_27`, `version_unknown`, or `di2_unsupported`). When
+    `auto` falls back to `nfs` because macOS is `< 27` (`version_below_27`)
+    or `kern.osproductversion` cannot be read or parsed (`version_unknown`),
+    `ExportServingConfig::nfs_direct` is `false` so mounts and unmounts use
+    `/sbin/mount_nfs` and `/sbin/umount` subprocesses rather than
     `workspace/nfs/direct.rs`'s in-process XDR call; manual `nfs` or
     `di2_support()` fallback on macOS `>= 27` keeps `direct.rs` enabled.
-  - **`apfs`:** forces APFSX on any macOS version (for testing older systems),
-    failing explicitly when `di2_support()` is unsupported (`Unsupported`) or
-    when attach/mount fails without falling back to NFSv3.
-  - **`nfs`:** forces loopback NFSv3 and skips `apfs-pre/` pre-staging.
+  - **`apfs`:** forces APFSX (`pinned_apfs`) on any macOS version (for testing
+    older systems), failing explicitly when `di2_support()` is unsupported
+    (`Unsupported`) or when attach/mount fails without falling back to NFSv3.
+  - **`nfs`:** forces loopback NFSv3 (`pinned_nfs`) and skips `apfs-pre/`
+    pre-staging.
 
 When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
 
@@ -344,13 +348,23 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
   regular file or symbolic link named `/.fseventsd` or `/.Trashes`, a
   `/.fseventsd` holding anything else (such as `/.fseventsd/no_log`), or any
   user file/symlink/non-UID entry under `/.Trashes/` stays a change like any
-  other entry. `commit.rs` enables `F_RDAHEAD`
-  and runs two-pass large-file construction (Pass-1 streaming BLAKE3 for Guard-F1
-  `file_roots` deduplication followed on miss by Pass-2 `BufReader` streaming
-  construction via `construct_stream` with inline BLAKE3 hashing) so
-  concurrent overwrites never pair a stale Pass-1 digest with new chunks. Small
-  updates (`<= 256`
-  items) run `update_filesystem` with in-memory ordering (`None`), while larger
+  other entry. `commit.rs` enables `F_RDAHEAD` and runs two-pass large-file
+  construction: Pass-1 (`hash_file_pass1`, for files `> 2 MiB`) hashes 2 MiB
+  chunks in parallel via `read_at` across up to 6 `std::thread::scope` workers
+  using `blake3::hazmat` (`set_input_offset`, `finalize_non_root`, binary-tree
+  `merge_subtrees_*`) for Guard-F1 `file_roots` deduplication (falling back to
+  sequential `hash_file_inline` only when concurrent length change or short
+  read occurs; smaller files run `hash_file_inline`), followed on miss by Pass-2
+  overlapped streaming construction (`construct_stream_overlapped` for files
+  `>= 2 MiB`, overlapping a scoped reader/BLAKE3-hashing thread over a `3 × 2 MiB`
+  ring channel with `construct_stream`, or inline `BufReader` + `HashingReader`
+  below 2 MiB) so concurrent overwrites never pair a stale Pass-1 digest with
+  new chunks. On macOS, `layerfs-content` predecessor-free streaming
+  construction (`build_streaming_with_predecessor` in
+  [`build.rs`](../../../../core/crates/layerfs-content/src/file/mapping/build.rs))
+  also parallelizes chunk encoding/hashing across 64-chunk waves (`>= 8` chunks,
+  up to 6 `std::thread::scope` threads) while preserving sequential order and
+  object IDs. Small updates (`<= 256` items) run `update_filesystem` with in-memory ordering (`None`), while larger
   updates spill to `FileBacking`. Commit runs directly through
   `BoundWorkspace::commit_direct` without staging payloads through
   `overlay.sqlite`.
@@ -504,7 +518,7 @@ stable media.
 | STATFS / FSSTAT | Fixed declared values (2^30 blocks and files), not capacity | [`inline.rs`](../../../../engine/crates/layerfs-fuse/src/request/inline.rs), [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
 | NFS record and WRITE | `RECORD_LIMIT` 2 MiB per RPC record; `WRITE_LIMIT` 1 MiB per WRITE call | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`mutation.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mutation.rs) |
 | NFS synthetic kernel | 65,536 lookup references (default), 1,024 file and 256 directory descriptors | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
-| Application WAL SQLite database in an NFS Workspace (macOS) | Supported natively on the macOS APFSX route; on the loopback NFS route (`LAYERFS_MACOS_ROUTE=nfs` or automatic fallback on macOS `< 27` / unsupported `DiskImages2`), first query fails `SQLITE_CANTOPEN` (14) — convert to `journal_mode=DELETE` before import | [NFS](nfs.md) |
+| Application WAL SQLite database in an NFS Workspace (macOS) | Supported natively on the macOS APFSX route; on the loopback NFS route (`LAYERFS_MACOS_ROUTE=nfs` or automatic fallback on macOS `< 27`, `version_unknown`, or unsupported `DiskImages2`), first query fails `SQLITE_CANTOPEN` (14) — convert to `journal_mode=DELETE` before import | [NFS](nfs.md) |
 | FUSE route outside Linux | `attributes`, `mount`, `request` and `session` build on Linux only | [`lib.rs`](../../../../engine/crates/layerfs-fuse/src/lib.rs) |
 
 ## Demonstration

@@ -1,10 +1,6 @@
 //! Loopback HTTP/1.1 Keep-Alive Range server and bounded Store window cache
 //! backing zero-materialization `DiskImages2` APFSX mounts.
-use super::{
-    oracle::LazyBlockTracker,
-    synth::{LazyFileSource, LazyImageBacking},
-    synth_btree::BLK_SIZE,
-};
+use super::{oracle::LazyBlockTracker, synth::LazyImageBacking, synth_btree::BLK_SIZE};
 use crate::store::{AuxStoreReader, BoundWorkspace};
 use layerfs_content::{
     file::{
@@ -291,9 +287,8 @@ impl SharedState {
             let (ov_start, ov_end) = (start.max(ext_start), end.min(ext_start + valid));
             if ov_start < ov_end {
                 let (d, n) = ((ov_start - start) as usize, (ov_end - ov_start) as usize);
-                let LazyFileSource::StoreRoot(root) = ext.source;
                 self.reader.copy_file_range(
-                    root,
+                    ext.source,
                     ext.file_size,
                     ext.file_offset + (ov_start - ext_start),
                     &mut dst[d..d + n],

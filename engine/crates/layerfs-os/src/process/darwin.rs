@@ -37,6 +37,9 @@ fn errno_ok(rc: libc::c_int) -> io::Result<()> {
 pub(super) fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
     let name = CString::new(name).map_err(|_| invalid("sysctl name"))?;
     let mut size: libc::size_t = buffer.len();
+    // SAFETY: `name` is NUL-terminated and alive for the call; the kernel
+    // writes at most `size` bytes into `buffer` and stores the count in
+    // `size`; no new value is set (null pointer, length 0).
     let rc = unsafe {
         libc::sysctlbyname(
             name.as_ptr(),
@@ -77,6 +80,7 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
     let id = i32::try_from(pid).map_err(|_| invalid("process id width"))?;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the buffer is a `proc_bsdinfo` of exactly `size` bytes.
     let got = unsafe {
         libc::proc_pidinfo(
             id,
@@ -96,6 +100,7 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
     if got != size {
         return Err(invalid("proc_bsdinfo size"));
     }
+    // SAFETY: `proc_pidinfo` returned `size`, so all bytes of `info` were initialized by the kernel.
     let info = unsafe { info.assume_init() };
     if info.pbi_pid != pid {
         return Err(invalid("proc_bsdinfo pid"));
@@ -106,12 +111,14 @@ pub fn stat(pid: u32) -> io::Result<Stat> {
 /// Every process now, with its stat (`proc_listallpids`).
 #[allow(unsafe_code)]
 pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
+    // SAFETY: a null buffer with size 0 asks only for the current PID count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if count < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut pids = vec![0 as libc::pid_t; count as usize + 64];
     let bytes = (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: `pids` holds `bytes` bytes of `libc::pid_t`.
     let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
     if listed < 0 {
         return Err(io::Error::last_os_error());
@@ -131,6 +138,8 @@ pub fn sync_volume_wait(path: &Path) -> io::Result<()> {
         fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
     }
     let c_path = cpath(path)?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string alive for the call,
+    // and `SYNC_VOLUME_WAIT` is the documented wait flag for `sync_volume_np`.
     match unsafe { sync_volume_np(c_path.as_ptr(), SYNC_VOLUME_WAIT) } {
         0 => Ok(()),
         rc @ 1.. => Err(io::Error::from_raw_os_error(rc)),
@@ -141,6 +150,8 @@ pub fn sync_volume_wait(path: &Path) -> io::Result<()> {
 /// Moves the calling thread to the `utility` QoS class.
 #[allow(unsafe_code)]
 pub fn utility_qos_this_thread() {
+    // SAFETY: `pthread_set_qos_class_self_np` changes only the calling
+    // thread's scheduling class and takes a valid class and a zero offset.
     let _ = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
 }
 
@@ -152,11 +163,13 @@ pub fn clonefile(src: &Path, dst: &Path) -> io::Result<()> {
             -> libc::c_int;
     }
     let (c_src, c_dst) = (cpath(src)?, cpath(dst)?);
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated C strings alive for the call.
     errno_ok(unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) })
 }
 
 #[allow(unsafe_code)]
 fn apfs_mount_call(c_mnt: &CString, flags: libc::c_int, mut args: ApfsMountArgs) -> io::Result<()> {
+    // SAFETY: `"apfs\0"`, `c_mnt`, and `args` are valid and alive for `mount(2)`.
     errno_ok(unsafe {
         libc::mount(
             c"apfs".as_ptr(),
@@ -211,6 +224,9 @@ pub fn mount_with_data(
     let c_type = CString::new(fstype)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "type contains NUL"))?;
     let c_dir = cpath(dir)?;
+    // SAFETY: `c_type` and `c_dir` are valid NUL-terminated strings and
+    // `data` is a live, writable buffer, all alive for the call; the kernel
+    // reads the argument block within the length it declares.
     errno_ok(unsafe {
         libc::mount(
             c_type.as_ptr(),
@@ -225,6 +241,7 @@ pub fn mount_with_data(
 #[allow(unsafe_code)]
 pub fn unmount_path(path: &Path, force: bool) -> io::Result<()> {
     let c_path = cpath(path)?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string alive for the call.
     errno_ok(unsafe { libc::unmount(c_path.as_ptr(), if force { libc::MNT_FORCE } else { 0 }) })
 }
 
@@ -233,11 +250,14 @@ pub(super) fn dkioc_eject(raw: &str) -> io::Result<()> {
     const DKIOCEJECT: libc::c_ulong = 0x2000_6415;
     let c_raw = CString::new(raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "device contains interior NUL"))?;
+    // SAFETY: `c_raw` is a valid NUL-terminated C string alive for `open(2)`.
     let fd = unsafe { libc::open(c_raw.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd` is an open raw-device descriptor and `DKIOCEJECT` takes no extra argument.
     let res = errno_ok(unsafe { libc::ioctl(fd, DKIOCEJECT) });
+    // SAFETY: `fd` is owned exclusively here and closed once before returning.
     unsafe { libc::close(fd) };
     res
 }
@@ -247,6 +267,7 @@ pub(super) fn dkioc_eject(raw: &str) -> io::Result<()> {
 pub fn mount_entries() -> io::Result<Vec<MountEntry>> {
     let mut spare = 16usize;
     loop {
+        // SAFETY: a null buffer with size 0 queries the current mount count without waiting.
         let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
         if count < 0 {
             return Err(io::Error::last_os_error());
@@ -255,6 +276,7 @@ pub fn mount_entries() -> io::Result<Vec<MountEntry>> {
         let mut entries = vec![std::mem::MaybeUninit::<libc::statfs>::zeroed(); cap];
         let bufsize = i32::try_from(cap.saturating_mul(std::mem::size_of::<libc::statfs>()))
             .map_err(|_| invalid("getfsstat buffer size"))?;
+        // SAFETY: `entries` holds `bufsize` bytes of `libc::statfs`.
         let got =
             unsafe { libc::getfsstat(entries.as_mut_ptr().cast(), bufsize, libc::MNT_NOWAIT) };
         if got < 0 {
@@ -265,7 +287,9 @@ pub fn mount_entries() -> io::Result<Vec<MountEntry>> {
             return Ok(entries[..got.min(cap)]
                 .iter()
                 .map(|slot| {
+                    // SAFETY: `getfsstat` initialized the first `got` entries.
                     let st = unsafe { slot.assume_init_ref() };
+                    // SAFETY: Darwin `libc::fsid_t` (`struct fsid { int32_t val[2]; }`) has the same layout as `[i32; 2]`.
                     mount_entry(st, unsafe {
                         std::mem::transmute::<libc::fsid_t, [i32; 2]>(st.f_fsid)
                     })
@@ -285,6 +309,7 @@ pub fn open_dir_fd(dir: &Path) -> io::Result<OwnedFd> {
 #[allow(unsafe_code)]
 pub fn open_dir_at(parent_fd: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
     let c_name = CString::new(name).map_err(|_| invalid("directory name contains NUL"))?;
+    // SAFETY: `c_name` is NUL-terminated and alive for the call; `parent_fd` is `AT_FDCWD` or an open directory fd.
     let fd = unsafe {
         libc::openat(
             parent_fd,
@@ -295,6 +320,7 @@ pub fn open_dir_at(parent_fd: RawFd, name: &[u8]) -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a newly opened descriptor owned exclusively here.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
@@ -305,6 +331,7 @@ pub fn readlink_at(parent_fd: RawFd, name: &[u8]) -> io::Result<Vec<u8>> {
     let mut cap = 256usize;
     loop {
         let mut buf = vec![0u8; cap];
+        // SAFETY: `c_name` is NUL-terminated, `parent_fd` is an open directory fd, and `buf` is writable for `cap` bytes.
         let n =
             unsafe { libc::readlinkat(parent_fd, c_name.as_ptr(), buf.as_mut_ptr().cast(), cap) };
         if n < 0 {
@@ -325,6 +352,7 @@ pub fn readlink_at(parent_fd: RawFd, name: &[u8]) -> io::Result<Vec<u8>> {
 /// Enables kernel sequential read-ahead (`F_RDAHEAD`) on `file`.
 #[allow(unsafe_code)]
 pub fn enable_readahead(file: &std::fs::File) {
+    // SAFETY: `file` owns a valid open descriptor; `F_RDAHEAD` takes an integer flag.
     let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1) };
 }
 
@@ -359,6 +387,8 @@ pub fn visit_dir_bulk_fd<E>(
         ATTR_FILE_DATALENGTH,
     );
     loop {
+        // SAFETY: `al` matches Darwin `struct attrlist` (24 bytes); `buf` is
+        // writable for `buf.len()` bytes; `fd` is a valid open directory fd.
         let count = unsafe {
             getattrlistbulk(
                 fd,
@@ -400,6 +430,7 @@ pub fn volume_mod_stamp(path: &Path) -> io::Result<VolModStamp> {
         0,
     );
     let mut buf = [0u8; 32];
+    // SAFETY: `c_path`, `al`, and `buf` (32 writable bytes) are valid and alive for `getattrlist(2)`.
     errno_ok(unsafe {
         getattrlist(
             c_path.as_ptr(),
@@ -418,6 +449,7 @@ pub fn sparse_data_extents(file: &std::fs::File) -> io::Result<Vec<(u64, u64)>> 
     let (fd, total) = (file.as_raw_fd(), file.metadata()?.len() as libc::off_t);
     let (mut extents, mut cur) = (Vec::new(), 0 as libc::off_t);
     while cur < total {
+        // SAFETY: `fd` is an open descriptor owned by `file`.
         let data = unsafe { libc::lseek(fd, cur, libc::SEEK_DATA) };
         if data < 0 {
             let err = io::Error::last_os_error();
@@ -426,6 +458,7 @@ pub fn sparse_data_extents(file: &std::fs::File) -> io::Result<Vec<(u64, u64)>> 
             }
             return Err(err);
         }
+        // SAFETY: `fd` is an open descriptor owned by `file` and `data` is a valid non-negative offset.
         let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
         let end = if hole < 0 { total } else { hole.min(total) };
         if end > data {
@@ -444,6 +477,7 @@ extern "C" fn term_signal_handler(_sig: libc::c_int) {
     let fd = TERM_PIPE_WR.load(Ordering::Relaxed);
     if fd >= 0 {
         let byte = 1u8;
+        // SAFETY: `write(2)` on a valid non-blocking pipe fd with a 1-byte stack buffer is async-signal-safe.
         unsafe {
             let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
         }
@@ -454,9 +488,11 @@ extern "C" fn term_signal_handler(_sig: libc::c_int) {
 pub(super) fn ensure_term_handler() {
     TERM_INSTALLED.get_or_init(|| {
         let mut fds = [-1 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
             return;
         }
+        // SAFETY: both pipe fds came from `pipe(2)` and are open; setting `FD_CLOEXEC` and `O_NONBLOCK` is valid.
         unsafe {
             libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
             libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
@@ -472,6 +508,7 @@ pub(super) fn ensure_term_handler() {
             .spawn(move || {
                 let mut byte = 0u8;
                 loop {
+                    // SAFETY: `read_fd` stays open for the lifetime of the process and `byte` is a 1-byte writable stack buffer.
                     let n = unsafe { libc::read(read_fd, (&mut byte as *mut u8).cast(), 1) };
                     if n > 0 {
                         break;
@@ -482,11 +519,13 @@ pub(super) fn ensure_term_handler() {
                     return;
                 }
                 run_term_hooks();
+                // SAFETY: cleanup hooks finished; restoring `SIG_DFL` and re-raising `SIGTERM` exits with the default disposition.
                 unsafe {
                     libc::signal(libc::SIGTERM, libc::SIG_DFL);
                     libc::raise(libc::SIGTERM);
                 }
             });
+        // SAFETY: `prev` and `act` are zeroed C `sigaction` structs (giving an empty `sa_mask`); `term_signal_handler` is `extern "C"` and async-signal-safe, installed only when `SIGTERM` is `SIG_DFL`.
         unsafe {
             let mut prev: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGTERM, std::ptr::null(), &mut prev) == 0

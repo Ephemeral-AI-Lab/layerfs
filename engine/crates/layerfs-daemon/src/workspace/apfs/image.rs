@@ -121,12 +121,6 @@ impl ApfsCache {
         self.primer.reap_retained();
     }
 
-    pub(crate) fn route(
-    ) -> Result<layerfs_os::macos_route::MacosRouteDecision, layerfs_os::macos_route::MacosRouteError>
-    {
-        layerfs_os::macos_route::macos_route_from_env()
-    }
-
     pub(super) fn prime_path(&self, prefix: &str, root_id: ObjectId) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.work_root)?;
         Ok(self.work_root.join(format!("{prefix}{}", hex_id(root_id))))

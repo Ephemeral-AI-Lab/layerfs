@@ -464,25 +464,33 @@ fn finalize_chunks_parallel(batch: Vec<Vec<u8>>) -> ContentResult<Vec<(Finalized
     let stride = batch.len().div_ceil(workers);
     let mut parts: Vec<&[Vec<u8>]> = batch.chunks(stride).collect();
     let local = parts.pop().unwrap_or(&[]);
-    let (remote, local_res) = std::thread::scope(|s| {
-        let handles: Vec<_> = parts
-            .into_iter()
-            .map(|slice| {
-                s.spawn(move || {
+    let (remote, local_res) = std::thread::scope(|s| -> ContentResult<_> {
+        let mut handles = Vec::with_capacity(parts.len());
+        for (idx, slice) in parts.into_iter().enumerate() {
+            match std::thread::Builder::new()
+                .name(format!("layerfs-chunk-{idx}"))
+                .spawn_scoped(s, move || {
                     slice
                         .iter()
                         .map(|c| finalize(c))
                         .collect::<ContentResult<Vec<_>>>()
-                })
-            })
-            .collect();
+                }) {
+                Ok(h) => handles.push(h),
+                Err(_) => {
+                    for prev in handles {
+                        let _ = prev.join();
+                    }
+                    return Err(ContentError::Io);
+                }
+            }
+        }
         let local_res: ContentResult<Vec<_>> = local.iter().map(|c| finalize(c)).collect();
-        let remote: Vec<_> = handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or(Err(ContentError::Io)))
-            .collect();
-        (remote, local_res)
-    });
+        let mut remote = Vec::with_capacity(handles.len());
+        for h in handles {
+            remote.push(h.join().map_err(|_| ContentError::Io)?);
+        }
+        Ok((remote, local_res))
+    })?;
     let mut out = Vec::with_capacity(batch.len());
     for part in remote {
         out.extend(part?);

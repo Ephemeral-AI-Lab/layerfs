@@ -117,17 +117,12 @@ impl ApfsTemplate {
 }
 
 #[derive(Clone)]
-pub(crate) enum LazyFileSource {
-    StoreRoot(ObjectId),
-}
-
-#[derive(Clone)]
 pub(crate) struct LazyExtent {
     pub(crate) start_block: u64,
     pub(crate) num_blocks: u64,
     pub(crate) file_offset: u64,
     pub(crate) file_size: u64,
-    pub(crate) source: LazyFileSource,
+    pub(crate) source: ObjectId,
 }
 
 pub(crate) struct LazyImageBacking {
@@ -281,14 +276,13 @@ fn write_extent_slice(
         let (mut wave_bytes, mut end) = (0u64, pos);
         while end < extents.len() && wave_ids.len() < ROOT_WAVE_MAX {
             let ext = &extents[end];
-            let LazyFileSource::StoreRoot(root) = ext.source;
-            if let std::collections::hash_map::Entry::Vacant(e) = wave_seen.entry(root) {
+            if let std::collections::hash_map::Entry::Vacant(e) = wave_seen.entry(ext.source) {
                 let est = ext.file_size.min(256 * 1024);
                 if !wave_ids.is_empty() && wave_bytes.saturating_add(est) > ROOT_WAVE_BYTES {
                     break;
                 }
                 e.insert(wave_ids.len());
-                wave_ids.push(root);
+                wave_ids.push(ext.source);
                 wave_bytes = wave_bytes.saturating_add(est);
             }
             end += 1;
@@ -319,8 +313,7 @@ fn write_extent_slice(
                 .saturating_sub(ext.file_offset)
                 .min(ext_bytes as u64) as usize;
             let before = data_buf.len();
-            let LazyFileSource::StoreRoot(root) = ext.source;
-            let view = &views[wave_seen[&root]];
+            let view = &views[wave_seen[&ext.source]];
             if let Ok(Some(whole)) = view.whole_file_bytes() {
                 let s = usize::try_from(ext.file_offset)
                     .unwrap_or(whole.len())

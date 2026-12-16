@@ -577,38 +577,60 @@ fn hash_file_pass1(file: &mut File) -> io::Result<([u8; 32], u64)> {
         Mutex::new(Option::<io::Error>::None),
     );
     let fref: &File = file;
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                let mut buf = vec![0u8; LARGE_HASH_BLOCK];
-                while !abort.load(Ordering::Relaxed) {
-                    let blk = next.fetch_add(1, Ordering::Relaxed);
-                    if blk >= num_blocks {
-                        break;
-                    }
-                    let off = (blk as u64) * (LARGE_HASH_BLOCK as u64);
-                    let want = (actual_len - off).min(LARGE_HASH_BLOCK as u64) as usize;
-                    match read_at_full(fref, &mut buf[..want], off) {
-                        Ok(got) if got == want => {
-                            let mut h = blake3::Hasher::new();
-                            h.set_input_offset(off);
-                            h.update(&buf[..want]);
-                            if let Ok(mut g) = slots.lock() {
-                                g[blk] = Some(h.finalize_non_root());
+    std::thread::scope(|s| -> io::Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            match std::thread::Builder::new()
+                .name(format!("layerfs-apfs-hash-{idx}"))
+                .spawn_scoped(s, || {
+                    let mut buf = vec![0u8; LARGE_HASH_BLOCK];
+                    while !abort.load(Ordering::Relaxed) {
+                        let blk = next.fetch_add(1, Ordering::Relaxed);
+                        if blk >= num_blocks {
+                            break;
+                        }
+                        let off = (blk as u64) * (LARGE_HASH_BLOCK as u64);
+                        let want = (actual_len - off).min(LARGE_HASH_BLOCK as u64) as usize;
+                        match read_at_full(fref, &mut buf[..want], off) {
+                            Ok(got) if got == want => {
+                                let mut h = blake3::Hasher::new();
+                                h.set_input_offset(off);
+                                h.update(&buf[..want]);
+                                if let Ok(mut g) = slots.lock() {
+                                    g[blk] = Some(h.finalize_non_root());
+                                }
+                            }
+                            Ok(_) => abort.store(true, Ordering::Relaxed),
+                            Err(e) => {
+                                abort.store(true, Ordering::Relaxed);
+                                if let Ok(mut eg) = err.lock() {
+                                    eg.get_or_insert(e);
+                                }
                             }
                         }
-                        Ok(_) => abort.store(true, Ordering::Relaxed),
-                        Err(e) => {
-                            abort.store(true, Ordering::Relaxed);
-                            if let Ok(mut eg) = err.lock() {
-                                eg.get_or_insert(e);
-                            }
-                        }
                     }
+                }) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    abort.store(true, Ordering::Relaxed);
+                    for prev in handles {
+                        let _ = prev.join();
+                    }
+                    return Err(e);
                 }
-            });
+            }
         }
-    });
+        let mut join_err = false;
+        for h in handles {
+            if h.join().is_err() {
+                join_err = true;
+            }
+        }
+        if join_err {
+            return Err(io::Error::other("apfs pass1 hash worker panicked"));
+        }
+        Ok(())
+    })?;
     if let Some(e) = err.into_inner().unwrap_or(None) {
         return Err(e);
     }
@@ -650,26 +672,29 @@ fn construct_stream_overlapped(
         let _ = free_tx.send(vec![0u8; LARGE_HASH_BLOCK]);
     }
     std::thread::scope(|s| {
-        let io_handle = s.spawn(move || -> ([u8; 32], u64) {
-            let (mut hasher, mut hashed_len) = (blake3::Hasher::new(), 0u64);
-            while let Ok(mut buf) = free_rx.recv() {
-                match fill_buf(file, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        hasher.update(&buf[..n]);
-                        hashed_len += n as u64;
-                        if data_tx.send(Ok((buf, n))).is_err() {
+        let io_handle = std::thread::Builder::new()
+            .name("layerfs-apfs-large-io".into())
+            .spawn_scoped(s, move || -> ([u8; 32], u64) {
+                let (mut hasher, mut hashed_len) = (blake3::Hasher::new(), 0u64);
+                while let Ok(mut buf) = free_rx.recv() {
+                    match fill_buf(file, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            hasher.update(&buf[..n]);
+                            hashed_len += n as u64;
+                            if data_tx.send(Ok((buf, n))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = data_tx.send(Err(e));
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = data_tx.send(Err(e));
-                        break;
-                    }
                 }
-            }
-            (*hasher.finalize().as_bytes(), hashed_len)
-        });
+                (*hasher.finalize().as_bytes(), hashed_len)
+            })
+            .map_err(|_| content_err(ContentError::Io))?;
         let mut reader = ChannelReader {
             data_rx,
             free_tx,

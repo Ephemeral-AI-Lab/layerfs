@@ -4,16 +4,13 @@ use crate::{
     workspace::{ExportServing, ExportServingConfig, Helper, KernelServing, Mounter, Service},
     Owner,
 };
+use layerfs_os::macos_route::{
+    macos_route_from_env, NFS_FLUSH_ENV, NFS_FORCE_ENV, NFS_MOUNT_ENV, NFS_UNMOUNT_ENV,
+};
 use layerfs_protocol::provision::daemon_setup::DaemonSetup;
 use layerfs_protocol::KernelRoute;
 use std::{path::Path, sync::Arc};
 
-/// Optional helper command lines (`{port}`, `{dir}` replaced) overriding the
-/// host client's defaults for the NFS route.
-pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
-pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
-pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";
-pub const NFS_FLUSH: &str = "LAYERFS_NFS_FLUSH";
 /// The NFS companions' scratch folder in the daemon's own directory.
 pub const SPILL: &str = "appledouble";
 
@@ -65,19 +62,19 @@ pub fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<Export
             .ok()
             .and_then(|line| Helper::words(&line))
     };
-    if let Some(mount) = helper(NFS_MOUNT) {
+    if let Some(mount) = helper(NFS_MOUNT_ENV) {
         mounter.mount = mount;
         mounter.configured.mount = true;
     }
-    if let Some(unmount) = helper(NFS_UNMOUNT) {
+    if let Some(unmount) = helper(NFS_UNMOUNT_ENV) {
         mounter.unmount = unmount;
         mounter.configured.unmount = true;
     }
-    if let Some(force) = helper(NFS_FORCE) {
+    if let Some(force) = helper(NFS_FORCE_ENV) {
         mounter.force = force;
         mounter.configured.force = true;
     }
-    if let Some(flush) = helper(NFS_FLUSH) {
+    if let Some(flush) = helper(NFS_FLUSH_ENV) {
         mounter.flush = Some(flush);
     }
     let mut config = ExportServingConfig::new(
@@ -96,8 +93,7 @@ pub fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<Export
     config.spill_root = own.join(SPILL);
     #[cfg(target_os = "macos")]
     {
-        let decision =
-            crate::workspace::apfs::ApfsCache::route().map_err(|err| err.to_io_error())?;
+        let decision = macos_route_from_env().map_err(|err| err.to_io_error())?;
         if decision.is_apfs() {
             // Share immutable per-root APFSX base images across Sandboxes under
             // `<machine>/apfs-cache` when `own` lives under `.../run/...`; fall

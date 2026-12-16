@@ -5,8 +5,7 @@
 //! using a flat byte arena (`KvArena`), parallel Store readers, and a
 //! per-directory `LazyDirOracleSpec` for lazy HTTP mounts.
 pub(crate) use super::synth_template::{
-    open_aux_pool, LazyExtent, LazyFileSource, LazyImageBacking, SynthesizedImage,
-    LOCAL_SYNTH_MAX_BYTES,
+    open_aux_pool, LazyExtent, LazyImageBacking, SynthesizedImage, LOCAL_SYNTH_MAX_BYTES,
 };
 use super::{
     manifest::{EntryKind, Manifest, ManifestEntry},
@@ -356,7 +355,6 @@ pub(crate) fn synthesize_root(
     for &fi in &file_order {
         let f = &files[fi];
         let size = root_sizes[&f.content_root];
-        let source = LazyFileSource::StoreRoot(f.content_root);
         total_data_bytes = total_data_bytes.saturating_add(size);
         let mod_ns = ts_ns(f.mtime_sec, f.mtime_nsec);
         let chg_ns = mod_ns.min(build_ns);
@@ -420,7 +418,7 @@ pub(crate) fn synthesize_root(
                     num_blocks: take,
                     file_offset: logical_off,
                     file_size: size,
-                    source: source.clone(),
+                    source: f.content_root,
                 });
                 logical_off += take * (BLK_SIZE as u64);
             }
