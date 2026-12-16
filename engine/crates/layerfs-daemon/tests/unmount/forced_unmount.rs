@@ -406,6 +406,7 @@ fn aborted_and_mounted(custody: &TeardownCustody, token: WorkspaceToken) -> bool
     custody.token == token
         && custody.stage == TeardownStage::Detach
         && !custody.detached
+        && custody.force_admitted
         && custody.forced.as_ref().is_some_and(|facts| {
             facts.abort == AbortDisposition::Written
                 && facts.detach == DetachDisposition::Busy

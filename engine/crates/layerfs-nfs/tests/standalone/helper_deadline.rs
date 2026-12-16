@@ -1018,6 +1018,7 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
             Failure::Retained(custody) => {
                 assert_eq!(custody.stage, TeardownStage::Detach);
                 assert!(custody.forced.is_none());
+                assert!(custody.force_admitted, "{custody:?}");
                 assert!(custody.detail.contains("Permission denied"), "{custody:?}");
             }
             other => panic!("expected Retained, got {other:?}"),
@@ -1030,6 +1031,7 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
                 let facts = custody.forced.as_ref().expect("forced facts");
                 assert_eq!(facts.abort, AbortDisposition::Written);
                 assert_eq!(facts.detach, DetachDisposition::Failed);
+                assert!(custody.force_admitted, "{custody:?}");
                 assert!(custody.detail.contains("Permission denied"), "{custody:?}");
             }
             other => panic!("expected Retained, got {other:?}"),
@@ -1065,15 +1067,34 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
 /// never runs a second helper over it (#1230).
 #[test]
 fn a_forced_detach_still_running_is_never_asked_again() {
-    killed_force_helper("force-running", 41, Duration::ZERO);
+    killed_force_helper("force-running", 41, Kill::Running);
 }
 
 #[test]
 fn a_forced_detach_killed_and_reaped_is_never_asked_again() {
-    killed_force_helper("force-reaped", 42, Duration::from_secs(5));
+    killed_force_helper("force-reaped", 42, Kill::Reaped);
 }
 
-fn killed_force_helper(label: &'static str, seed: u8, reap_wait: Duration) {
+/// A forced client unmount that another process ended by a signal gave no
+/// exit status of its own, and a child it started may outlive it: kept the
+/// same way, never asked again (#1242).
+#[test]
+fn a_forced_detach_ended_by_a_signal_is_never_asked_again() {
+    killed_force_helper("force-signaled", 43, Kill::Signaled);
+}
+
+/// How the forced client unmount ends.
+#[derive(Clone, Copy, Debug)]
+enum Kill {
+    /// Killed at its deadline; its exit is not waited for.
+    Running,
+    /// Killed at its deadline; its exit is waited for and recorded.
+    Reaped,
+    /// Ended by a signal before its deadline, with no exit status.
+    Signaled,
+}
+
+fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let base = base(label);
@@ -1083,11 +1104,16 @@ fn killed_force_helper(label: &'static str, seed: u8, reap_wait: Duration) {
         fs::write(base.join("src/file"), b"fixture").unwrap();
         let table = base.join("mount.table");
         let count = base.join("force.count");
+        let pidfile = base.join("force.pid");
         let rig = rig::Rig::new(
             &base.join("src"),
             &base.join("work"),
             Duration::from_secs(5),
         );
+        let ending = match kill {
+            Kill::Running | Kill::Reaped => "sleep 5",
+            Kill::Signaled => "kill -KILL $$",
+        };
         let mut config = ExportServingConfig::new(
             base.join("mounts"),
             501,
@@ -1102,15 +1128,23 @@ fn killed_force_helper(label: &'static str, seed: u8, reap_wait: Duration) {
                 force: Helper(vec![
                     "sh".into(),
                     "-c".into(),
-                    format!("echo x >> {}; sleep 5", count.display()),
+                    format!(
+                        "echo $$ > {}; echo x >> {}; {ending}",
+                        pidfile.display(),
+                        count.display()
+                    ),
                 ]),
                 flush: None,
             },
         );
-        config.helper_wait = Duration::from_millis(100);
-        config.reap_wait = reap_wait;
+        (config.helper_wait, config.reap_wait) = match kill {
+            Kill::Running => (Duration::from_millis(100), Duration::ZERO),
+            Kill::Reaped => (Duration::from_millis(100), Duration::from_secs(5)),
+            Kill::Signaled => (Duration::from_secs(5), Duration::ZERO),
+        };
         config.mount_table = Some(table.clone());
-        let service = rig.service(Arc::new(ExportServing::start(config)));
+        let export = Arc::new(ExportServing::start(config));
+        let service = rig.service(export.clone());
         let (token, _) = attached(&service, rig.branch, seed);
         assert!(matches!(
             service.execute_control(&Request::Unmount(UnmountControl {
@@ -1123,6 +1157,28 @@ fn killed_force_helper(label: &'static str, seed: u8, reap_wait: Duration) {
             Failure::Retained(custody) => {
                 let facts = custody.forced.clone().expect("forced facts");
                 assert_eq!(facts.detach, DetachDisposition::Failed);
+                assert!(!custody.force_admitted, "{kill:?}: {custody:?}");
+                let pid: u32 = fs::read_to_string(&pidfile)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let reaped = || export.reaped_helpers().iter().any(|(p, _)| *p == pid);
+                let said = |words: &str| custody.detail.contains(words);
+                match kill {
+                    Kill::Running => {
+                        assert!(said("exit not observed"), "{custody:?}");
+                        assert!(!said("exit reaped"), "{custody:?}");
+                    }
+                    Kill::Reaped => {
+                        assert!(said("exit reaped"), "{custody:?}");
+                        assert!(reaped(), "helper {pid} recorded as reaped");
+                    }
+                    Kill::Signaled => {
+                        assert!(said("signal"), "{custody:?}");
+                        assert!(!said("did not finish"), "{custody:?}");
+                    }
+                }
                 format!("{custody:?}")
             }
             other => panic!("expected Retained, got {other:?}"),

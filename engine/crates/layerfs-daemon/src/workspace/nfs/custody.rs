@@ -45,8 +45,9 @@ pub(crate) struct ExportKept {
     pub forced: Option<ForcedFacts>,
     /// Whether the client unmount this custody stopped at answered with its
     /// own exit status (busy or failed), so asking for it again cannot
-    /// overlap it (#1230). A helper killed at its deadline never counts, even
-    /// once reaped: on Linux `umount` leaves its `umount.nfs` child running.
+    /// overlap it (#1230, `Ran::answered`). A helper killed at its deadline
+    /// never counts, even once reaped, nor one ended by a signal (#1242): on
+    /// Linux `umount` leaves its `umount.nfs` child running.
     pub helper_ended: bool,
 }
 impl ExportKept {
@@ -75,8 +76,8 @@ impl ExportKept {
     /// whatever stopped `umount -f` (a mount point it could not reach, a
     /// refused unmount) can pass, and nothing else ends this custody before
     /// the daemon exits. A helper killed at its deadline does not qualify,
-    /// reaped or not: it, or a child it started, may still be inside the
-    /// kernel's unmount.
+    /// reaped or not, nor one ended by a signal: it, or a child it started,
+    /// may still be inside the kernel's unmount.
     pub(crate) fn restartable(&self) -> bool {
         self.exported.is_some()
             && self.ready.is_some()
@@ -98,6 +99,8 @@ impl ExportKept {
             work: self.work,
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
+            // What `teardown::forced::guard` admits.
+            force_admitted: self.forceable() || self.restartable(),
         }
     }
 }

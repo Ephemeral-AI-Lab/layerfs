@@ -136,8 +136,9 @@ impl Answer {
                 }
             }
             Reply::Retained(value) => {
-                // As for status: the original record keeps its tag and bytes,
-                // and forced facts follow the same body under their own tag.
+                // As for status: the original record keeps its tag, and forced
+                // facts follow the same body (which ends in `force_admitted`,
+                // #1242) under their own tag.
                 out.byte(if value.forced.is_some() { 15 } else { 12 })?;
                 put_custody(&mut out, value)?;
                 if let Some(facts) = &value.forced {

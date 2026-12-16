@@ -190,6 +190,7 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
                 work: None,
                 detail: "client unmount failed".into(),
                 forced: None,
+                force_admitted: true,
             })),
         })
     };
@@ -242,6 +243,7 @@ fn a_forced_detach_refused_busy_is_sent_again() {
                     commit: CommitKnowledge::Absent,
                     fenced: 0,
                 }),
+                force_admitted: detach.is_some() && stage == TeardownStage::Detach,
             })),
         })
     };
@@ -285,6 +287,62 @@ fn a_forced_detach_refused_busy_is_sent_again() {
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// The advice names a later `--force` only when the daemon admits one
+/// (#1242). The same forced facts describe custody the daemon keeps until it
+/// exits (an NFS client unmount killed at its deadline, a FUSE detach that
+/// failed, a teardown that panicked): there the advice is not to resend.
+#[test]
+fn the_advice_names_a_later_force_only_when_the_daemon_admits_one() {
+    let token = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
+        namespace: 3,
+    };
+    let message = |stage: TeardownStage, detach: Option<DetachDisposition>, admitted: bool| {
+        layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
+            request: Request::ForceUnmount {
+                token,
+                relinquish_unknown: false,
+            },
+            cause: OperationCause::Retained(Box::new(TeardownCustody {
+                token,
+                stage,
+                detached: false,
+                work: None,
+                detail: "why".into(),
+                forced: detach.map(|detach| ForcedFacts {
+                    abort: AbortDisposition::Written,
+                    detach,
+                    commit: CommitKnowledge::Absent,
+                    fenced: 0,
+                }),
+                force_admitted: admitted,
+            })),
+        }))
+        .message
+    };
+    for detach in [
+        None,
+        Some(DetachDisposition::Busy),
+        Some(DetachDisposition::Failed),
+    ] {
+        let admitted = message(TeardownStage::Detach, detach, true);
+        assert!(
+            admitted.contains("`--force`") && !admitted.contains("do not resend"),
+            "{detach:?}: {admitted}"
+        );
+        assert_eq!(
+            message(TeardownStage::Detach, detach, false),
+            "teardown custody retained at Detach; do not resend: why",
+            "{detach:?}"
+        );
+    }
+    // Only a custody at `Detach` is advised a later force.
+    assert_eq!(
+        message(TeardownStage::Join, Some(DetachDisposition::Busy), true),
+        "teardown custody retained at Join; do not resend: why"
+    );
 }
 
 /// The refusal shape `daemon::values::failure` builds from a daemon `Retained`

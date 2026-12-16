@@ -140,6 +140,8 @@ impl Kept {
             work: facts.as_ref().map(work),
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
+            // What `teardown::forced::guard` and `take_retryable` admit.
+            force_admitted: self.forceable() || self.retryable(),
         }
     }
 }

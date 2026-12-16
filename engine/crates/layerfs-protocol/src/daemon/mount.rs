@@ -162,6 +162,11 @@ pub struct TeardownCustody {
     /// Abort effects, including a normal unmount's stalled connection; absent
     /// when no abort was attempted.
     pub forced: Option<crate::daemon::forced::ForcedFacts>,
+    /// Whether the daemon admits a later forced unmount of this custody: one
+    /// that may still finish it, or ask once more for the one detach that did
+    /// not happen. When false every later unmount or force answers this same
+    /// custody, so a caller is told not to resend (#1242).
+    pub force_admitted: bool,
 }
 fn put_receipt(out: &mut Writer, value: &MountReceipt) -> Result<(), ControlError> {
     out.put(&value.mount.to_be_bytes())?;
@@ -326,7 +331,8 @@ pub(crate) fn put_custody(out: &mut Writer, value: &TeardownCustody) -> Result<(
     out.byte(value.stage as u8)?;
     out.byte(u8::from(value.detached))?;
     put_optional_work(out, &value.work)?;
-    out.blob(value.detail.as_bytes())
+    out.blob(value.detail.as_bytes())?;
+    out.byte(u8::from(value.force_admitted))
 }
 /// Reads the custody body. `forced` says the record carries forced facts after
 /// it, which alone admits the Abort stage; the caller attaches those facts.
@@ -354,5 +360,6 @@ pub(crate) fn custody(
         work: optional_work(input)?,
         detail: input.text(2048)?,
         forced: None,
+        force_admitted: boolean(input)?,
     })
 }

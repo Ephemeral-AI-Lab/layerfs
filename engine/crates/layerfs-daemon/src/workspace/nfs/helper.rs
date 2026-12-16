@@ -47,8 +47,15 @@ impl Helper {
 
 pub(super) enum Ran {
     Done,
+    /// The helper exited with its own failure status and said `busy`.
     Busy(String),
+    /// The helper exited with its own failure status, or never started.
     Failed(String),
+    /// The helper ended on a signal it did not exit with: another process's
+    /// kill (an OOM kill, an external `kill`) or a crash. Its effects are
+    /// failed as for `Failed`, but a child it started (Linux `umount.nfs`)
+    /// may outlive it.
+    Signaled(String),
     /// Timeout or observation failure after spawn: effects are not known.
     /// The flag says whether the killed helper's exit was then observed: a
     /// helper still running may still be inside the kernel's unmount.
@@ -62,6 +69,14 @@ impl Ran {
     /// the mount's end.
     pub fn ended(&self) -> bool {
         !matches!(self, Ran::Interrupted(_, false))
+    }
+    /// Whether the helper answered with its own exit status (busy or failed),
+    /// or never started, so nothing it began can still be in the kernel's
+    /// unmount and asking for it again cannot overlap it (#1230). A helper
+    /// that ended on a signal never counts, nor one killed at its deadline,
+    /// reaped or not ([`ended`](Self::ended) may still be true for both).
+    pub fn answered(&self) -> bool {
+        matches!(self, Ran::Busy(_) | Ran::Failed(_))
     }
 }
 
@@ -181,7 +196,9 @@ impl Helpers {
                     without_advice(output.trim()),
                     refused_cause(&output)
                 );
-                if output.to_ascii_lowercase().contains("busy") {
+                if status.code().is_none() {
+                    Ran::Signaled(detail)
+                } else if output.to_ascii_lowercase().contains("busy") {
                     Ran::Busy(detail)
                 } else {
                     Ran::Failed(detail)
