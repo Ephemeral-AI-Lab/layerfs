@@ -176,6 +176,64 @@ fn differences_past_the_bound_rebuild_both_sides() {
     }
 }
 
+/// A table of more than 4,096 cells compares the lines' numbers, a smaller
+/// one the lines (#1265). On both sides of that size, and at it, the diff
+/// rebuilds both inputs and keeps as many lines as their longest common
+/// subsequence. Lines from four long values give many equal choices.
+#[test]
+fn a_table_is_minimal_whether_it_compares_lines_or_numbers() {
+    let mut seed = 0x1265_u64;
+    let mut below = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    // (m + 1) * (n + 1) cells: 3,968 and 3,920 compare lines, 4,096 is the
+    // last that does, 4,160, 4,224 and 4,200 compare numbers.
+    for (m, n) in [(61, 63), (39, 97), (63, 63), (64, 63), (63, 65), (99, 41)] {
+        for round in 0..20 {
+            let mut text = |count: usize| -> Vec<String> {
+                (0..count)
+                    .map(|_| format!("{}{}", "line ".repeat(40), below(4)))
+                    .collect()
+            };
+            let (x, y) = (text(m), text(n));
+            let diff = diff_lines(&refs(&x), &refs(&y));
+            assert_eq!(
+                side(&diff, LineOp::Added),
+                refs(&x),
+                "{m}x{n} round {round}"
+            );
+            assert_eq!(
+                side(&diff, LineOp::Removed),
+                refs(&y),
+                "{m}x{n} round {round}"
+            );
+            let same = diff.iter().filter(|l| l.op == LineOp::Same).count();
+            assert_eq!(same, common(&x, &y), "{m}x{n} round {round}: not minimal");
+        }
+    }
+}
+
+/// The length of the longest common subsequence of `x` and `y`.
+fn common(x: &[String], y: &[String]) -> usize {
+    let mut row = vec![0usize; y.len() + 1];
+    for a in x {
+        let mut diagonal = 0;
+        for (j, b) in y.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if a == b {
+                diagonal + 1
+            } else {
+                above.max(row[j])
+            };
+            diagonal = above;
+        }
+    }
+    row[y.len()]
+}
+
 #[test]
 fn diff_exact_discloses_only_a_true_coarse_fallback() {
     // A middle of distinct numbered lines resolves on its unique lines: exact.

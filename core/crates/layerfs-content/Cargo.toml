@@ -21,3 +21,7 @@ path = "tests/standalone/filesystem_pages_localized.rs"
 [[test]]
 name = "inode_decode_cost"
 path = "tests/standalone/inode_decode_cost.rs"
+
+[[test]]
+name = "merge_text_cost"
+path = "tests/standalone/merge_text_cost.rs"

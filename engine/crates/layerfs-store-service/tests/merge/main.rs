@@ -4,6 +4,7 @@ mod forms_fixture;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
+mod large_text;
 mod merged_twice;
 mod metadata_only;
 mod mixed_forms;

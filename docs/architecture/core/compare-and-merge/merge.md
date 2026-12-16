@@ -47,8 +47,8 @@ are the same entry and their children decide
 | 1 | `o` same as `t`, or `o` same as `b` | theirs | — |
 | 2 | `t` same as `b` | ours (or absent) | — |
 | 3 | a `/.lww` rule matches the path | side with newer mtime, ours on a tie | — (`LwwDecision`) |
-| 4 | `o`, `t` regular files; base, ours, theirs all bounded text | `merge3` text | `content` (base present) or `add/add` (no base) when a hunk remains |
-| 5 | `o`, `t` regular files; base, ours or theirs not bounded text | ours | `binary` |
+| 4 | `o`, `t` regular files; base, ours, theirs all text within the merge's bounds | `merge3` text | `content` (base present) or `add/add` (no base) when a hunk remains |
+| 5 | `o`, `t` regular files; the first of base, ours, theirs that is not text within the bounds | ours | `binary` (not UTF-8, a NUL byte, or a base that is not a regular file) or `too_large` (past the bounds) |
 | 6 | one side a non-directory, the other absent | the kept side, with deletion markers if text | `modify/delete` (ours kept) or `delete/modify` |
 | 7 | anything else (kinds disagree) | ours if present, else theirs | `type` |
 
@@ -56,6 +56,24 @@ are the same entry and their children decide
 root. In a bounded merge (the publication lane) bytes are compared only up
 to `MAXIMUM_TEXT_BYTES`; larger files compare by root, so the lane's hold
 does not grow with file size.
+
+The merge's bounds (#1265): before the lane a side may hold
+`MAXIMUM_MERGE_TEXT_BYTES` (8 MiB), and a side past 1 MiB at most
+`MAXIMUM_MERGE_TEXT_LINES` (2^18 + 1 lines); in the lane,
+`MAXIMUM_TEXT_BYTES` (1 MiB). A side the lane
+cannot merge but the merge before it could is not a conflict: the Commit is
+refused `LaneText`, nothing is published, and the next Commit decides it
+before the lane: it merges the file, or reports its conflict (`binary`,
+`too_large`). A table of more than 4,096 cells compares lines by number,
+one hash of each line, so its time grows with its cells, not with how long
+the lines are; a smaller table compares lines directly, and its other
+side's lines at most 64 times each. A side too large to read whole is
+judged text by its first 8,000 bytes, as git does: a large binary stays
+`binary`. `merge3` matches lines by their operations alone and writes the
+merged text once, so its memory is the three inputs, the merged text, the
+lines a conflict copies into its hunk, and a few dozen bytes a line. With
+both bounds no merge holds more than the costliest one before #1265: `merge_text_cost` measures every shape at both
+bounds and holds them to the 180 MiB that 1 MiB of empty lines took then.
 
 ## Last writer wins
 
