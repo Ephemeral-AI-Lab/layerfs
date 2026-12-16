@@ -205,97 +205,68 @@ impl Service {
                         .unwrap_or(4)
                         .clamp(4, 8);
                     let aux_pool = open_aux_pool(workspace, max_aux);
-                    let base_logical = workspace.base_logical();
-                    // Overlapped fast path for known lazy roots (> 160 MiB):
-                    // launch `diskimagesiod` + `HEAD /image.raw` concurrently
-                    // with `synthesize_root`, then unblock `GET blk 0` the
-                    // instant synthesis completes.
-                    let overlapped = if base_logical.is_some_and(|n| n > LOCAL_SYNTH_MAX_BYTES) {
-                        try_overlapped_lazy_attach(
-                            cache,
-                            workspace,
+                    let synth_try = cache.load_64g_template().and_then(|(tpl_path, tpl)| {
+                        synthesize_root(
+                            &tpl,
                             &base,
                             &aux_pool,
                             operation.ports(),
-                            token.namespace,
+                            LOCAL_SYNTH_MAX_BYTES,
                         )
-                    } else {
-                        None
-                    };
-                    if let Some((shadow_path, srv, oracle, manifest, dev, vol)) = overlapped {
-                        ws_img = shadow_path;
-                        lazy_server = Some(srv);
-                        lazy_oracle = oracle;
-                        prebuilt_manifest = Some(manifest);
-                        AttachJob::Immediate((dev, vol, None))
-                    } else {
-                        let synth_try = cache.load_64g_template().and_then(|(tpl_path, tpl)| {
-                            synthesize_root(
-                                &tpl,
-                                &base,
-                                &aux_pool,
-                                operation.ports(),
-                                LOCAL_SYNTH_MAX_BYTES,
-                            )
-                            .map(|out| (tpl_path, out))
-                        });
-                        match synth_try {
-                            Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
-                                if img.prefers_local_raw() {
-                                    ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                    img.write_local_raw(
-                                        &tpl_path,
-                                        &ws_img,
-                                        &aux_pool,
-                                        operation.ports(),
-                                    )
-                                    .map_err(|detail| {
-                                        let _ = fs::remove_file(&ws_img);
-                                        Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
-                                    })?;
-                                    prebuilt_manifest = Some(Arc::new(img.manifest));
-                                    AttachJob::ExistingLocal
-                                } else {
-                                    ws_img = cache.workspace_image_path(token.namespace, "shadow");
-                                    let (server, tracker) = LazyHttpServer::start(
-                                        Arc::new(img.backing),
-                                        workspace.clone(),
-                                    )
-                                    .map_err(|detail| {
-                                        Stop::Unattached(kernel_failure(
-                                            ControlCode::Failed,
-                                            "attach:apfs",
-                                            detail,
-                                        ))
-                                    })?;
-                                    let url = server.url();
-                                    lazy_server = Some(Arc::new(server));
-                                    lazy_oracle =
-                                        img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
-                                    prebuilt_manifest = Some(Arc::new(img.manifest));
-                                    AttachJob::LazyUrl(url)
-                                }
-                            }
-                            Ok((_, SynthOutcome::Unsupported(reason)))
-                                if !reason.can_materialize() =>
-                            {
-                                cache.discard_prestaged_root();
-                                cache.mark_prime_failed(root_id);
-                                drop(operation);
-                                let _ = self.hold_target(token, None);
-                                return Ok(ApfsAttach::ColdNfs(None, root_serial));
-                            }
-                            Ok((
-                                _,
-                                SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_),
-                            ))
-                            | Err(_) => {
-                                let tpl_raw = cache.ensure_64g_template().map_err(|detail| {
+                        .map(|out| (tpl_path, out))
+                    });
+                    match synth_try {
+                        Ok((tpl_path, SynthOutcome::Synthesized(img))) => {
+                            if img.prefers_local_raw() {
+                                ws_img = cache.workspace_image_path(token.namespace, "raw");
+                                img.write_local_raw(
+                                    &tpl_path,
+                                    &ws_img,
+                                    &aux_pool,
+                                    operation.ports(),
+                                )
+                                .map_err(|detail| {
+                                    let _ = fs::remove_file(&ws_img);
                                     Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
                                 })?;
-                                ws_img = cache.workspace_image_path(token.namespace, "raw");
-                                AttachJob::CloneLocal(tpl_raw)
+                                prebuilt_manifest = Some(Arc::new(img.manifest));
+                                AttachJob::ExistingLocal
+                            } else {
+                                ws_img = cache.workspace_image_path(token.namespace, "shadow");
+                                let (server, tracker) =
+                                    LazyHttpServer::start(Arc::new(img.backing), workspace.clone())
+                                        .map_err(|detail| {
+                                            Stop::Unattached(kernel_failure(
+                                                ControlCode::Failed,
+                                                "attach:apfs",
+                                                detail,
+                                            ))
+                                        })?;
+                                let url = server.url();
+                                lazy_server = Some(Arc::new(server));
+                                lazy_oracle =
+                                    img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
+                                prebuilt_manifest = Some(Arc::new(img.manifest));
+                                AttachJob::LazyUrl(url)
                             }
+                        }
+                        Ok((_, SynthOutcome::Unsupported(reason))) if !reason.can_materialize() => {
+                            cache.discard_prestaged_root();
+                            cache.mark_prime_failed(root_id);
+                            drop(operation);
+                            let _ = self.hold_target(token, None);
+                            return Ok(ApfsAttach::ColdNfs(None, root_serial));
+                        }
+                        Ok((
+                            _,
+                            SynthOutcome::NeedsLargerTemplate | SynthOutcome::Unsupported(_),
+                        ))
+                        | Err(_) => {
+                            let tpl_raw = cache.ensure_64g_template().map_err(|detail| {
+                                Stop::Unattached(attach_apfs_failure("attach:apfs", detail))
+                            })?;
+                            ws_img = cache.workspace_image_path(token.namespace, "raw");
+                            AttachJob::CloneLocal(tpl_raw)
                         }
                     }
                 }
@@ -858,78 +829,6 @@ type AttachedTarget = (String, String, Option<PooledLease>);
 enum EitherAttach<'scope> {
     Immediate(AttachedTarget),
     Spawned(std::thread::ScopedJoinHandle<'scope, Result<AttachedTarget, String>>),
-}
-
-type OverlappedLazy = (
-    PathBuf,
-    Arc<LazyHttpServer>,
-    Option<Arc<LazyScanOracle>>,
-    Arc<Manifest>,
-    String,
-    String,
-);
-
-/// Starts `LazyHttpServer` in `Pending` state and launches `attach_lazy_http`
-/// concurrently with `synthesize_root` for roots known to exceed
-/// `LOCAL_SYNTH_MAX_BYTES`, overlapping `diskimagesiod` XPC launch and `HEAD`
-/// with B-tree synthesis. Returns `None` on fallback or error after full cleanup.
-fn try_overlapped_lazy_attach(
-    cache: &ApfsCache,
-    workspace: &Arc<BoundWorkspace>,
-    base: &layerfs_vfs::BaseView,
-    aux_pool: &[crate::store::AuxStoreReader],
-    ports: &crate::store::StorePorts,
-    namespace: i64,
-) -> Option<OverlappedLazy> {
-    let (_, tpl) = cache.load_64g_template().ok()?;
-    let server = Arc::new(LazyHttpServer::start_pending(tpl.total_bytes, workspace.clone()).ok()?);
-    let url = server.url();
-    let shadow_path = cache.workspace_image_path(namespace, "shadow");
-
-    let (attach_res, synth_out) = std::thread::scope(|scope| {
-        let shadow_ref = &shadow_path;
-        let url_ref = &url;
-        let attach_handle = std::thread::Builder::new()
-            .name("layerfs-apfs-lazy-attach".into())
-            .spawn_scoped(scope, move || cache.attach_lazy_http(url_ref, shadow_ref))
-            .ok();
-        let Some(handle) = attach_handle else {
-            server.fail_pending();
-            return (Err("spawn lazy attach".to_owned()), None);
-        };
-        let synth = match synthesize_root(&tpl, base, aux_pool, ports, LOCAL_SYNTH_MAX_BYTES) {
-            Ok(SynthOutcome::Synthesized(img)) if !img.prefers_local_raw() => {
-                let tracker = server.publish_backing(Arc::new(img.backing));
-                let oracle = img.lazy_oracle.map(|spec| Arc::new(spec.bind(tracker)));
-                Some((oracle, Arc::new(img.manifest)))
-            }
-            _ => {
-                server.fail_pending();
-                None
-            }
-        };
-        let attach = handle
-            .join()
-            .unwrap_or_else(|_| Err("lazy attach panicked".to_owned()));
-        (attach, synth)
-    });
-
-    match (attach_res, synth_out) {
-        (Ok((dev, vol)), Some((oracle, manifest))) => {
-            Some((shadow_path, server, oracle, manifest, dev, vol))
-        }
-        (Ok((dev, _)), None) => {
-            let _ = cache.eject_device(&dev, false);
-            server.stop();
-            let _ = fs::remove_file(&shadow_path);
-            None
-        }
-        (Err(_), _) => {
-            server.stop();
-            let _ = fs::remove_file(&shadow_path);
-            None
-        }
-    }
 }
 
 fn attach_apfs_failure(stage: &'static str, detail: String) -> Failure {

@@ -1,15 +1,11 @@
 //! Direct-from-APFSX Commit construction: constructs only changed/new files
 //! directly from the mounted APFSX volume into the Store `Save` via
-//! `BoundWorkspace::commit_direct` (using BLAKE3 whole-file `file_roots` reuse
-//! and single-pass streaming for large files), with zero `overlay.sqlite`
-//! payload staging.
-use super::{
-    commit_large::construct_large_file,
-    plan::{join_os_path, ChangePlan, InodeTask, SMALL_FILE_MAX},
-};
+//! `BoundWorkspace::commit_direct` (with BLAKE3 whole-file `file_roots` reuse
+//! and streaming large-file construction), with zero `overlay.sqlite` staging.
+use super::plan::{join_os_path, ChangePlan, InodeTask, SMALL_FILE_MAX};
 use crate::store::{CommitError, DirectConstruct};
 use layerfs_content::{
-    file::{construct_bytes_with_predecessor, PredecessorBase},
+    file::{construct_bytes_with_predecessor, construct_stream, PredecessorBase},
     filesystem::{
         construction::reference_count::FileBacking,
         name::symlink::emit_symlink,
@@ -28,7 +24,7 @@ use layerfs_vfs::{FileDigestRow, FILE_DIGEST_WINDOW};
 use std::{
     collections::HashMap,
     fs::{self, File, Permissions},
-    io::{self, Read},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -37,7 +33,11 @@ use std::{
 const SMALL_BATCH: usize = 512;
 const MEDIUM_BATCH: usize = 128;
 const WAVE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const HASH_BUF_BYTES: usize = 1024 * 1024;
 static NEXT_ORD: AtomicU64 = AtomicU64::new(1);
+
+type SavedMeta = (u32, i64, u32);
+type FileSpec<'a> = (&'a [u8], u32, u64, Option<ObjectId>);
 
 /// Runs inside `BoundWorkspace::commit_direct`'s single producer thread to
 /// construct all new/changed objects and produce the new `FilesystemRootId`.
@@ -54,19 +54,20 @@ pub fn produce_direct_root(
     let scope = base_fs.root().scope();
     let root_serial = base_fs.root().root_inode().serial();
 
-    let mut lookup_serials: Vec<u64> = Vec::new();
-    for task in &plan.tasks {
-        match task {
+    let mut lookup_serials: Vec<u64> = plan
+        .tasks
+        .iter()
+        .filter_map(|task| match task {
             InodeTask::ExistingDir { serial, .. } | InodeTask::ModifiedFile { serial, .. } => {
-                lookup_serials.push(*serial);
+                Some(*serial)
             }
             InodeTask::NewFile {
                 predecessor_serial: Some(pred),
                 ..
-            } => lookup_serials.push(*pred),
-            _ => {}
-        }
-    }
+            } => Some(*pred),
+            _ => None,
+        })
+        .collect();
     lookup_serials.sort_unstable();
     lookup_serials.dedup();
     let base_map: HashMap<u64, InodeValue> = if lookup_serials.is_empty() {
@@ -83,20 +84,9 @@ pub fn produce_direct_root(
     };
 
     let mut restored_dirs: Vec<(PathBuf, SavedMeta)> = Vec::new();
-    if let Ok(root_meta) = fs::symlink_metadata(work_dir) {
-        let orig_mode = root_meta.mode() & 0o1777;
-        if orig_mode & 0o100 == 0 {
-            let saved = (
-                orig_mode,
-                root_meta.mtime(),
-                u32::try_from(root_meta.mtime_nsec()).unwrap_or(0),
-            );
-            let _ = fs::set_permissions(work_dir, Permissions::from_mode(orig_mode | 0o500));
-            restored_dirs.push((work_dir.to_path_buf(), saved));
-        }
-    }
-    for dir_rel in &plan.temp_dirs {
-        let dir_path = join_os_path(work_dir, dir_rel);
+    for dir_path in std::iter::once(work_dir.to_path_buf())
+        .chain(plan.temp_dirs.iter().map(|r| join_os_path(work_dir, r)))
+    {
         if let Ok(meta) = fs::symlink_metadata(&dir_path) {
             let orig_mode = meta.mode() & 0o1777;
             if orig_mode & 0o100 == 0 {
@@ -116,200 +106,48 @@ pub fn produce_direct_root(
         let mut pending_digests: Vec<FileDigestRow> = Vec::with_capacity(FILE_DIGEST_WINDOW);
         let digest_floor = ctx.policy.small_file_threshold_bytes();
 
-        // Partition small (< digest_floor) and medium (digest_floor..=SMALL_FILE_MAX)
-        // file tasks for bounded parallel wave reading.
-        let mut small_indices: Vec<usize> = Vec::new();
-        let mut digest_indices: Vec<usize> = Vec::new();
+        let (mut small_indices, mut digest_indices) = (Vec::new(), Vec::new());
         for (idx, task) in plan.tasks.iter().enumerate() {
-            match task {
-                InodeTask::NewFile { size, .. }
-                | InodeTask::ModifiedFile {
-                    size,
-                    mode_only: false,
-                    ..
-                } => {
-                    if *size < digest_floor {
-                        small_indices.push(idx);
-                    } else if *size <= SMALL_FILE_MAX {
-                        digest_indices.push(idx);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut medium_roots: HashMap<usize, ObjectId> =
-            HashMap::with_capacity(digest_indices.len());
-        let mut offset = 0usize;
-        while offset < digest_indices.len() {
-            let mut end = offset;
-            let mut wave_bytes = 0u64;
-            while end < digest_indices.len() && end - offset < MEDIUM_BATCH {
-                let sz = task_file_size(&plan.tasks[digest_indices[end]]);
-                if end > offset && wave_bytes + sz > WAVE_MAX_BYTES {
-                    break;
-                }
-                wave_bytes += sz;
-                end += 1;
-            }
-            let wave = &digest_indices[offset..end];
-            offset = end;
-
-            let mut specs: Vec<(&[u8], u32, u64, Option<ObjectId>)> =
-                Vec::with_capacity(wave.len());
-            for &idx in wave {
-                let (rel, mode, size, pred_id) = match &plan.tasks[idx] {
-                    InodeTask::NewFile {
-                        rel,
-                        mode,
-                        size,
-                        predecessor_serial,
-                        ..
-                    } => (
-                        rel.as_slice(),
-                        *mode,
-                        *size,
-                        predecessor_serial
-                            .and_then(|s| base_map.get(&s))
-                            .map(|v| v.content_root),
-                    ),
-                    InodeTask::ModifiedFile {
-                        serial,
-                        rel,
-                        mode,
-                        size,
-                        ..
-                    } => (
-                        rel.as_slice(),
-                        *mode,
-                        *size,
-                        base_map.get(serial).map(|v| v.content_root),
-                    ),
-                    _ => unreachable!(),
-                };
-                specs.push((rel, mode, size, pred_id));
-            }
-            let loaded = read_wave_parallel(work_dir, &specs, true, 4)
-                .map_err(|_| content_err(ContentError::Io))?;
-            let keys: Vec<([u8; 32], u64)> = loaded
-                .iter()
-                .map(|(bytes, digest)| (digest.unwrap_or([0; 32]), bytes.len() as u64))
-                .collect();
-            let found_roots = ctx
-                .digests
-                .file_roots(&keys)
-                .map_err(CommitError::Workspace)?;
-            for ((&idx, (_, _, _, pred_id)), ((bytes, digest), existing)) in wave
-                .iter()
-                .zip(specs.into_iter())
-                .zip(loaded.into_iter().zip(found_roots))
+            if let InodeTask::NewFile { size, .. }
+            | InodeTask::ModifiedFile {
+                size,
+                mode_only: false,
+                ..
+            } = task
             {
-                let root = if let Some(raw) = existing {
-                    ObjectId::from_bytes(&raw).map_err(content_err)?
-                } else {
-                    let pred = pred_id.map(|id| PredecessorBase::new(ctx.objects, id));
-                    let built = Timing::disabled("apfs.commit.small", |scope| {
-                        construct_bytes_with_predecessor(
-                            ctx.policy,
-                            ctx.capacities,
-                            &bytes,
-                            pred,
-                            consumer,
-                            scope.child("file"),
-                        )
-                    })
-                    .0
-                    .map_err(content_err)?;
-                    pending_digests.push(FileDigestRow {
-                        root: built.root.to_bytes(),
-                        length: built.logical_len,
-                        digest: digest.unwrap_or([0; 32]),
-                    });
-                    if pending_digests.len() >= FILE_DIGEST_WINDOW {
-                        flush_digests(ctx, &mut pending_digests)?;
-                    }
-                    built.root
-                };
-                medium_roots.insert(idx, root);
+                if *size < digest_floor {
+                    small_indices.push(idx);
+                } else if *size <= SMALL_FILE_MAX {
+                    digest_indices.push(idx);
+                }
             }
         }
 
-        let mut small_roots: HashMap<usize, ObjectId> = if small_indices.len() >= 16 {
-            HashMap::with_capacity(small_indices.len())
-        } else {
-            HashMap::new()
-        };
+        let mut prebuilt_roots: HashMap<usize, ObjectId> =
+            HashMap::with_capacity(digest_indices.len() + small_indices.len());
+        construct_batched_waves(
+            work_dir,
+            &plan.tasks,
+            &digest_indices,
+            &base_map,
+            (MEDIUM_BATCH, 4, true),
+            ctx,
+            consumer,
+            &mut pending_digests,
+            &mut prebuilt_roots,
+        )?;
         if small_indices.len() >= 16 {
-            let mut s_off = 0usize;
-            while s_off < small_indices.len() {
-                let mut end = s_off;
-                let mut wave_bytes = 0u64;
-                while end < small_indices.len() && end - s_off < SMALL_BATCH {
-                    let sz = task_file_size(&plan.tasks[small_indices[end]]);
-                    if end > s_off && wave_bytes + sz > WAVE_MAX_BYTES {
-                        break;
-                    }
-                    wave_bytes += sz;
-                    end += 1;
-                }
-                let wave = &small_indices[s_off..end];
-                s_off = end;
-
-                let mut specs: Vec<(&[u8], u32, u64, Option<ObjectId>)> =
-                    Vec::with_capacity(wave.len());
-                for &idx in wave {
-                    let (rel, mode, size, pred_id) = match &plan.tasks[idx] {
-                        InodeTask::NewFile {
-                            rel,
-                            mode,
-                            size,
-                            predecessor_serial,
-                            ..
-                        } => (
-                            rel.as_slice(),
-                            *mode,
-                            *size,
-                            predecessor_serial
-                                .and_then(|s| base_map.get(&s))
-                                .map(|v| v.content_root),
-                        ),
-                        InodeTask::ModifiedFile {
-                            serial,
-                            rel,
-                            mode,
-                            size,
-                            ..
-                        } => (
-                            rel.as_slice(),
-                            *mode,
-                            *size,
-                            base_map.get(serial).map(|v| v.content_root),
-                        ),
-                        _ => unreachable!(),
-                    };
-                    specs.push((rel, mode, size, pred_id));
-                }
-                let loaded = read_wave_parallel(work_dir, &specs, false, 16)
-                    .map_err(|_| content_err(ContentError::Io))?;
-                for ((&idx, (_, _, _, pred_id)), (bytes, _)) in
-                    wave.iter().zip(specs.into_iter()).zip(loaded.into_iter())
-                {
-                    let pred = pred_id.map(|id| PredecessorBase::new(ctx.objects, id));
-                    let built = Timing::disabled("apfs.commit.small", |scope| {
-                        construct_bytes_with_predecessor(
-                            ctx.policy,
-                            ctx.capacities,
-                            &bytes,
-                            pred,
-                            consumer,
-                            scope.child("file"),
-                        )
-                    })
-                    .0
-                    .map_err(content_err)?;
-                    small_roots.insert(idx, built.root);
-                }
-            }
+            construct_batched_waves(
+                work_dir,
+                &plan.tasks,
+                &small_indices,
+                &base_map,
+                (SMALL_BATCH, 16, false),
+                ctx,
+                consumer,
+                &mut pending_digests,
+                &mut prebuilt_roots,
+            )?;
         }
 
         let zero_id = ObjectId::from_bytes(&[0; 32]).map_err(content_err)?;
@@ -320,22 +158,19 @@ pub fn produce_direct_root(
                     mode,
                     mtime_sec,
                     mtime_nsec,
-                } => {
-                    let meta = PortableMetadata {
-                        mode: *mode & 0o1777,
-                        mtime_seconds: *mtime_sec,
-                        mtime_nanoseconds: *mtime_nsec,
-                    };
-                    updates.push(InodeUpdate {
-                        serial: *serial,
-                        value: InodeValue {
-                            kind: InodeKind::Directory,
-                            namespace_ref_count: 1,
-                            content_root: zero_id,
-                            metadata_root: InodeMetadata::Inline(meta),
-                        },
-                    });
-                }
+                } => updates.push(InodeUpdate {
+                    serial: *serial,
+                    value: InodeValue {
+                        kind: InodeKind::Directory,
+                        namespace_ref_count: 1,
+                        content_root: zero_id,
+                        metadata_root: InodeMetadata::Inline(PortableMetadata {
+                            mode: *mode & 0o1777,
+                            mtime_seconds: *mtime_sec,
+                            mtime_nanoseconds: *mtime_nsec,
+                        }),
+                    },
+                }),
                 InodeTask::ExistingDir {
                     serial,
                     mode,
@@ -380,18 +215,17 @@ pub fn produce_direct_root(
                     let sym = SymlinkTarget::new(target.clone()).map_err(content_err)?;
                     let mut fs_objs = FilesystemObjects::new(ctx.objects, consumer);
                     let content_root = emit_symlink(&mut fs_objs, sym).map_err(content_err)?;
-                    let meta = PortableMetadata {
-                        mode: 0o777,
-                        mtime_seconds: *mtime_sec,
-                        mtime_nanoseconds: *mtime_nsec,
-                    };
                     updates.push(InodeUpdate {
                         serial: *serial,
                         value: InodeValue {
                             kind: InodeKind::Symlink,
                             namespace_ref_count: 1,
                             content_root,
-                            metadata_root: InodeMetadata::Inline(meta),
+                            metadata_root: InodeMetadata::Inline(PortableMetadata {
+                                mode: 0o777,
+                                mtime_seconds: *mtime_sec,
+                                mtime_nanoseconds: *mtime_nsec,
+                            }),
                         },
                     });
                 }
@@ -404,53 +238,33 @@ pub fn produce_direct_root(
                     mtime_nsec,
                     predecessor_serial,
                 } => {
-                    let content_root = if let Some(&root) = small_roots.get(&idx) {
-                        root
-                    } else if let Some(&root) = medium_roots.get(&idx) {
-                        root
-                    } else if *size < digest_floor {
-                        let full_path = join_os_path(work_dir, rel);
-                        let bytes = read_file_bytes(&full_path, *mode, *size)
-                            .map_err(|_| content_err(ContentError::Io))?;
-                        let pred = predecessor_serial
-                            .and_then(|s| base_map.get(&s))
-                            .map(|v| PredecessorBase::new(ctx.objects, v.content_root));
-                        Timing::disabled("apfs.commit.small", |scope| {
-                            construct_bytes_with_predecessor(
-                                ctx.policy,
-                                ctx.capacities,
-                                &bytes,
-                                pred,
-                                consumer,
-                                scope.child("file"),
-                            )
-                        })
-                        .0
-                        .map_err(content_err)?
-                        .root
-                    } else {
-                        let full_path = join_os_path(work_dir, rel);
-                        construct_large_file(
-                            &full_path,
-                            *mode,
-                            *size,
-                            ctx,
-                            consumer,
-                            &mut pending_digests,
-                        )?
-                    };
-                    let meta = PortableMetadata {
-                        mode: *mode & 0o777,
-                        mtime_seconds: *mtime_sec,
-                        mtime_nanoseconds: *mtime_nsec,
-                    };
+                    let pred_id = predecessor_serial
+                        .and_then(|s| base_map.get(&s))
+                        .map(|v| v.content_root);
+                    let content_root = resolve_file_content(
+                        work_dir,
+                        idx,
+                        rel,
+                        *mode,
+                        *size,
+                        pred_id,
+                        digest_floor,
+                        &prebuilt_roots,
+                        ctx,
+                        consumer,
+                        &mut pending_digests,
+                    )?;
                     updates.push(InodeUpdate {
                         serial: *serial,
                         value: InodeValue {
                             kind: InodeKind::RegularFile,
                             namespace_ref_count: 1,
                             content_root,
-                            metadata_root: InodeMetadata::Inline(meta),
+                            metadata_root: InodeMetadata::Inline(PortableMetadata {
+                                mode: *mode & 0o777,
+                                mtime_seconds: *mtime_sec,
+                                mtime_nanoseconds: *mtime_nsec,
+                            }),
                         },
                     });
                 }
@@ -468,34 +282,16 @@ pub fn produce_direct_root(
                     ))?;
                     let content_root = if *mode_only {
                         stored.content_root
-                    } else if let Some(&root) = small_roots.get(&idx) {
-                        root
-                    } else if let Some(&root) = medium_roots.get(&idx) {
-                        root
-                    } else if *size < digest_floor {
-                        let full_path = join_os_path(work_dir, rel);
-                        let bytes = read_file_bytes(&full_path, *mode, *size)
-                            .map_err(|_| content_err(ContentError::Io))?;
-                        let pred = Some(PredecessorBase::new(ctx.objects, stored.content_root));
-                        Timing::disabled("apfs.commit.small", |scope| {
-                            construct_bytes_with_predecessor(
-                                ctx.policy,
-                                ctx.capacities,
-                                &bytes,
-                                pred,
-                                consumer,
-                                scope.child("file"),
-                            )
-                        })
-                        .0
-                        .map_err(content_err)?
-                        .root
                     } else {
-                        let full_path = join_os_path(work_dir, rel);
-                        construct_large_file(
-                            &full_path,
+                        resolve_file_content(
+                            work_dir,
+                            idx,
+                            rel,
                             *mode,
                             *size,
+                            Some(stored.content_root),
+                            digest_floor,
+                            &prebuilt_roots,
                             ctx,
                             consumer,
                             &mut pending_digests,
@@ -555,8 +351,7 @@ pub fn produce_direct_root(
             let _ = fs::remove_dir_all(&ord_dir);
             res
         };
-        let built = built.map_err(content_err)?;
-        Ok(built.root)
+        Ok(built.map_err(content_err)?.root)
     })();
 
     for (dir_path, (orig_mode, m_s, m_ns)) in restored_dirs.into_iter().rev() {
@@ -564,6 +359,245 @@ pub fn produce_direct_root(
         let _ = layerfs_os::process::set_mtime_nofollow(&dir_path, m_s, m_ns);
     }
     build_res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn construct_batched_waves(
+    work_dir: &Path,
+    tasks: &[InodeTask],
+    indices: &[usize],
+    base_map: &HashMap<u64, InodeValue>,
+    (batch_limit, min_parallel, dedup_digests): (usize, usize, bool),
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+    pending_digests: &mut Vec<FileDigestRow>,
+    out_roots: &mut HashMap<usize, ObjectId>,
+) -> Result<(), CommitError> {
+    let mut offset = 0usize;
+    while offset < indices.len() {
+        let (mut end, mut wave_bytes) = (offset, 0u64);
+        while end < indices.len() && end - offset < batch_limit {
+            let sz = task_file_size(&tasks[indices[end]]);
+            if end > offset && wave_bytes + sz > WAVE_MAX_BYTES {
+                break;
+            }
+            wave_bytes += sz;
+            end += 1;
+        }
+        let wave = &indices[offset..end];
+        offset = end;
+
+        let specs: Vec<FileSpec<'_>> = wave
+            .iter()
+            .map(|&idx| match &tasks[idx] {
+                InodeTask::NewFile {
+                    rel,
+                    mode,
+                    size,
+                    predecessor_serial,
+                    ..
+                } => (
+                    rel.as_slice(),
+                    *mode,
+                    *size,
+                    predecessor_serial
+                        .and_then(|s| base_map.get(&s))
+                        .map(|v| v.content_root),
+                ),
+                InodeTask::ModifiedFile {
+                    serial,
+                    rel,
+                    mode,
+                    size,
+                    ..
+                } => (
+                    rel.as_slice(),
+                    *mode,
+                    *size,
+                    base_map.get(serial).map(|v| v.content_root),
+                ),
+                _ => unreachable!(),
+            })
+            .collect();
+        let loaded = read_wave_parallel(work_dir, &specs, dedup_digests, min_parallel)
+            .map_err(|_| content_err(ContentError::Io))?;
+        let existing_roots = if dedup_digests {
+            let keys: Vec<([u8; 32], u64)> = loaded
+                .iter()
+                .map(|(bytes, digest)| (digest.unwrap_or([0; 32]), bytes.len() as u64))
+                .collect();
+            ctx.digests
+                .file_roots(&keys)
+                .map_err(CommitError::Workspace)?
+        } else {
+            vec![None; loaded.len()]
+        };
+        for ((&idx, (_, _, _, pred_id)), ((bytes, digest), existing)) in wave
+            .iter()
+            .zip(specs)
+            .zip(loaded.into_iter().zip(existing_roots))
+        {
+            let root = if let Some(raw) = existing {
+                ObjectId::from_bytes(&raw).map_err(content_err)?
+            } else {
+                let pred = pred_id.map(|id| PredecessorBase::new(ctx.objects, id));
+                let built = Timing::disabled("apfs.commit.small", |scope| {
+                    construct_bytes_with_predecessor(
+                        ctx.policy,
+                        ctx.capacities,
+                        &bytes,
+                        pred,
+                        consumer,
+                        scope.child("file"),
+                    )
+                })
+                .0
+                .map_err(content_err)?;
+                if dedup_digests {
+                    pending_digests.push(FileDigestRow {
+                        root: built.root.to_bytes(),
+                        length: built.logical_len,
+                        digest: digest.unwrap_or([0; 32]),
+                    });
+                    if pending_digests.len() >= FILE_DIGEST_WINDOW {
+                        flush_digests(ctx, pending_digests)?;
+                    }
+                }
+                built.root
+            };
+            out_roots.insert(idx, root);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_file_content(
+    work_dir: &Path,
+    idx: usize,
+    rel: &[u8],
+    mode: u32,
+    size: u64,
+    pred_id: Option<ObjectId>,
+    digest_floor: u64,
+    prebuilt: &HashMap<usize, ObjectId>,
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+    pending_digests: &mut Vec<FileDigestRow>,
+) -> Result<ObjectId, CommitError> {
+    if let Some(&root) = prebuilt.get(&idx) {
+        return Ok(root);
+    }
+    let full_path = join_os_path(work_dir, rel);
+    if size < digest_floor {
+        let bytes =
+            read_file_bytes(&full_path, mode, size).map_err(|_| content_err(ContentError::Io))?;
+        let pred = pred_id.map(|id| PredecessorBase::new(ctx.objects, id));
+        return Ok(Timing::disabled("apfs.commit.small", |scope| {
+            construct_bytes_with_predecessor(
+                ctx.policy,
+                ctx.capacities,
+                &bytes,
+                pred,
+                consumer,
+                scope.child("file"),
+            )
+        })
+        .0
+        .map_err(content_err)?
+        .root);
+    }
+    construct_large_file(&full_path, mode, ctx, consumer, pending_digests)
+}
+
+fn construct_large_file(
+    path: &Path,
+    mode: u32,
+    ctx: &DirectConstruct<'_>,
+    consumer: &mut dyn FinalizedConsumer,
+    pending_digests: &mut Vec<FileDigestRow>,
+) -> Result<ObjectId, CommitError> {
+    let (mut file, restore) =
+        open_read_file(path, mode).map_err(|_| content_err(ContentError::Io))?;
+    layerfs_os::process::enable_readahead(&file);
+    let res = (|| -> Result<ObjectId, CommitError> {
+        let (digest, actual_len) =
+            hash_file_pass1(&mut file).map_err(|_| content_err(ContentError::Io))?;
+        let existing = ctx
+            .digests
+            .file_roots(&[(digest, actual_len)])
+            .map_err(CommitError::Workspace)?;
+        if let Some(Some(raw)) = existing.into_iter().next() {
+            return ObjectId::from_bytes(&raw).map_err(content_err);
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| content_err(ContentError::Io))?;
+        let mut reader = HashingReader {
+            inner: BufReader::with_capacity(HASH_BUF_BYTES, &mut file),
+            hasher: blake3::Hasher::new(),
+            len: 0,
+        };
+        let built = Timing::disabled("apfs.commit.large", |scope| {
+            construct_stream(
+                ctx.policy,
+                ctx.capacities,
+                &mut reader,
+                consumer,
+                scope.child("file"),
+            )
+        })
+        .0
+        .map_err(content_err)?;
+        if built.logical_len == reader.len {
+            pending_digests.push(FileDigestRow {
+                root: built.root.to_bytes(),
+                length: built.logical_len,
+                digest: *reader.hasher.finalize().as_bytes(),
+            });
+            if pending_digests.len() >= FILE_DIGEST_WINDOW {
+                flush_digests(ctx, pending_digests)?;
+            }
+        }
+        Ok(built.root)
+    })();
+    drop(file);
+    if let Some((orig_mode, m_s, m_ns)) = restore {
+        let _ = fs::set_permissions(path, Permissions::from_mode(orig_mode));
+        let _ = layerfs_os::process::set_mtime_nofollow(path, m_s, m_ns);
+    }
+    res
+}
+
+fn hash_file_pass1(file: &mut File) -> io::Result<([u8; 32], u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; HASH_BUF_BYTES];
+    let mut actual_len = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        actual_len += n as u64;
+    }
+    Ok((*hasher.finalize().as_bytes(), actual_len))
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    len: u64,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.len += n as u64;
+        }
+        Ok(n)
+    }
 }
 
 fn task_file_size(task: &InodeTask) -> u64 {
@@ -576,19 +610,17 @@ fn task_file_size(task: &InodeTask) -> u64 {
 #[allow(clippy::type_complexity)]
 fn read_wave_parallel(
     work_dir: &Path,
-    specs: &[(&[u8], u32, u64, Option<ObjectId>)],
+    specs: &[FileSpec<'_>],
     compute_hash: bool,
     min_parallel: usize,
 ) -> io::Result<Vec<(Vec<u8>, Option<[u8; 32]>)>> {
+    let read_one = |(rel, mode, size, _): FileSpec<'_>| -> io::Result<(Vec<u8>, Option<[u8; 32]>)> {
+        let bytes = read_file_bytes(&join_os_path(work_dir, rel), mode, size)?;
+        let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
+        Ok((bytes, digest))
+    };
     if specs.len() < min_parallel {
-        let mut out = Vec::with_capacity(specs.len());
-        for &(rel, mode, size, _) in specs {
-            let full = join_os_path(work_dir, rel);
-            let bytes = read_file_bytes(&full, mode, size)?;
-            let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
-            out.push((bytes, digest));
-        }
-        return Ok(out);
+        return specs.iter().copied().map(read_one).collect();
     }
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -607,36 +639,21 @@ fn read_wave_parallel(
             let _ = std::thread::Builder::new()
                 .name(format!("layerfs-apfs-read-{idx}"))
                 .spawn_scoped(s, move || {
-                    for (&(rel, mode, size, _), slot) in spec_chunk.iter().zip(out_chunk.iter_mut())
-                    {
-                        let full = join_os_path(work_dir, rel);
-                        let res = read_file_bytes(&full, mode, size).map(|bytes| {
-                            let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
-                            (bytes, digest)
-                        });
-                        *slot = Some(res);
+                    for (&spec, slot) in spec_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = Some(read_one(spec));
                     }
                 });
         }
     });
-    let mut out = Vec::with_capacity(specs.len());
-    for (idx, slot) in slots.into_iter().enumerate() {
-        let item = match slot {
-            Some(res) => res?,
-            None => {
-                let (rel, mode, size, _) = specs[idx];
-                let full = join_os_path(work_dir, rel);
-                let bytes = read_file_bytes(&full, mode, size)?;
-                let digest = compute_hash.then(|| *blake3::hash(&bytes).as_bytes());
-                (bytes, digest)
-            }
-        };
-        out.push(item);
-    }
-    Ok(out)
+    specs
+        .iter()
+        .copied()
+        .zip(slots)
+        .map(|(spec, slot)| slot.unwrap_or_else(|| read_one(spec)))
+        .collect()
 }
 
-pub(super) fn flush_digests(
+fn flush_digests(
     ctx: &DirectConstruct<'_>,
     pending: &mut Vec<FileDigestRow>,
 ) -> Result<(), CommitError> {
@@ -680,14 +697,12 @@ fn patch_metadata(
     Ok(InodeMetadata::Root(root))
 }
 
-pub(super) fn content_err(error: ContentError) -> CommitError {
+fn content_err(error: ContentError) -> CommitError {
     CommitError::Content {
         error,
         provider: None,
     }
 }
-
-pub(super) type SavedMeta = (u32, i64, u32);
 
 fn read_file_bytes(path: &Path, mode: u32, size_hint: u64) -> io::Result<Vec<u8>> {
     let (mut file, restore) = open_read_file(path, mode)?;
@@ -705,19 +720,22 @@ fn read_file_bytes(path: &Path, mode: u32, size_hint: u64) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
-pub(super) fn open_read_file(path: &Path, mode: u32) -> io::Result<(File, Option<SavedMeta>)> {
+fn open_read_file(path: &Path, mode: u32) -> io::Result<(File, Option<SavedMeta>)> {
     match File::open(path) {
         Ok(f) => Ok((f, None)),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && (mode & 0o400 == 0) => {
             let meta = fs::symlink_metadata(path)?;
             let orig_mode = meta.mode() & 0o777;
-            let m_s = meta.mtime();
-            let m_ns = u32::try_from(meta.mtime_nsec()).unwrap_or(0);
+            let saved = (
+                orig_mode,
+                meta.mtime(),
+                u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            );
             fs::set_permissions(path, Permissions::from_mode(orig_mode | 0o400))?;
             let f = File::open(path).inspect_err(|_| {
                 let _ = fs::set_permissions(path, Permissions::from_mode(orig_mode));
             })?;
-            Ok((f, Some((orig_mode, m_s, m_ns))))
+            Ok((f, Some(saved)))
         }
         Err(e) => Err(e),
     }

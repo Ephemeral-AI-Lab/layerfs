@@ -125,9 +125,7 @@ pub fn plan_direct_commit(
     }
 }
 
-/// Streaming zero-allocation fast path used by `ApfsExport`: uses [`scan_diff`]
-/// to avoid building a full `LiveScan` or cloning `Manifest` when no entries
-/// were removed or directories replaced.
+/// Streaming zero-allocation fast path used by `ApfsExport`.
 pub(crate) fn plan_direct_commit_fast(
     work_dir: &Path,
     manifest: &Manifest,
@@ -135,7 +133,7 @@ pub(crate) fn plan_direct_commit_fast(
     workspace: &BoundWorkspace,
 ) -> Result<DirectPlan, String> {
     match scan_diff_with_oracle(work_dir, manifest, oracle)? {
-        ScanDiffOutcome::Clean => Ok(DirectPlan::Unchanged),
+        ScanDiffOutcome::Clean => return Ok(DirectPlan::Unchanged),
         ScanDiffOutcome::Delta {
             root_mode,
             root_mtime_sec,
@@ -143,105 +141,94 @@ pub(crate) fn plan_direct_commit_fast(
             upserted,
         } => {
             if let Some(plan) = build_delta_plan(
-                root_mode,
-                root_mtime_sec,
-                root_mtime_nsec,
+                (root_mode, root_mtime_sec, root_mtime_nsec),
                 upserted,
                 manifest,
                 workspace,
             )? {
                 return Ok(plan);
             }
-            let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
-            if matches_manifest(&live, manifest) {
-                return Ok(DirectPlan::Unchanged);
-            }
-            build_plan(live, manifest, workspace)
         }
-        ScanDiffOutcome::HasRemovals => {
-            let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
-            if matches_manifest(&live, manifest) {
-                return Ok(DirectPlan::Unchanged);
-            }
-            build_plan(live, manifest, workspace)
+        ScanDiffOutcome::HasRemovals => {}
+    }
+    let live = scan_live_with_oracle(work_dir, Some(manifest), oracle)?;
+    if matches_manifest(&live, manifest) {
+        return Ok(DirectPlan::Unchanged);
+    }
+    build_full_plan(live, manifest, workspace)
+}
+
+struct SerialAssignment {
+    new_inodes: Vec<u64>,
+    dir_serials: HashMap<Vec<u8>, u64>,
+    new_dir_set: HashSet<u64>,
+    sym_serials: HashMap<Vec<u8>, u64>,
+    new_file_serial_by_ino: HashMap<u64, u64>,
+}
+
+impl SerialAssignment {
+    fn serial_for(
+        &self,
+        rel: &[u8],
+        cur: &ManifestEntry,
+        reusable_file_ino: &HashMap<u64, (u64, ManifestEntry)>,
+    ) -> u64 {
+        match cur.kind {
+            EntryKind::Dir => self.dir_serials[rel],
+            EntryKind::Symlink => self.sym_serials[rel],
+            EntryKind::File => reusable_file_ino
+                .get(&cur.apfs_ino)
+                .map(|(s, _)| *s)
+                .unwrap_or_else(|| self.new_file_serial_by_ino[&cur.apfs_ino]),
         }
     }
 }
 
-fn build_delta_plan(
-    root_mode: u32,
-    root_mtime_sec: i64,
-    root_mtime_nsec: u32,
-    mut upserted: Vec<(Vec<u8>, ManifestEntry)>,
+fn assign_serials<'a>(
+    items: impl Iterator<Item = (&'a Vec<u8>, &'a ManifestEntry)>,
+    removed_dirs: &HashSet<Vec<u8>>,
+    reusable_file_ino: &HashMap<u64, (u64, ManifestEntry)>,
     manifest: &Manifest,
+    validate_delta_parents: bool,
     workspace: &BoundWorkspace,
-) -> Result<Option<DirectPlan>, String> {
-    let has_replaced_dir = upserted.iter().any(|(rel, cur)| {
-        manifest.entries.get(rel).is_some_and(|old| {
-            old.kind == EntryKind::Dir
-                && (cur.kind != EntryKind::Dir || cur.apfs_ino != old.apfs_ino)
-        })
-    });
-    if has_replaced_dir {
-        return Ok(None);
-    }
-
-    upserted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let mut reusable_file_ino: HashMap<u64, (u64, ManifestEntry)> = HashMap::new();
-    let mut unknown_file_inos: HashSet<u64> = HashSet::new();
-    for (rel, cur) in &upserted {
-        if cur.kind != EntryKind::File {
-            continue;
-        }
-        if let Some(old) = manifest.entries.get(rel) {
-            if old.kind == EntryKind::File && old.apfs_ino == cur.apfs_ino {
-                reusable_file_ino
-                    .entry(old.apfs_ino)
-                    .or_insert_with(|| (old.serial, old.clone()));
-                continue;
-            }
-        }
-        unknown_file_inos.insert(cur.apfs_ino);
-    }
-    if !unknown_file_inos.is_empty() {
-        for old in manifest.entries.values() {
-            if old.kind == EntryKind::File && unknown_file_inos.contains(&old.apfs_ino) {
-                reusable_file_ino
-                    .entry(old.apfs_ino)
-                    .or_insert_with(|| (old.serial, old.clone()));
-            }
-        }
-    }
-
+) -> Result<Option<SerialAssignment>, String> {
     let mut new_dir_rels: Vec<Vec<u8>> = Vec::new();
     let mut new_sym_rels: Vec<Vec<u8>> = Vec::new();
     let mut new_file_inos: BTreeSet<u64> = BTreeSet::new();
-    let mut surviving_dir_serial: HashMap<Vec<u8>, u64> = HashMap::new();
-    let mut surviving_sym_serial: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut dir_serials: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut sym_serials: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut rels_for_parent_check: Vec<&[u8]> = Vec::new();
 
-    for (rel, cur) in &upserted {
+    for (rel, cur) in items {
+        if validate_delta_parents {
+            rels_for_parent_check.push(rel.as_slice());
+        }
+        let under_removed = ancestor_in(rel, removed_dirs);
         match cur.kind {
             EntryKind::Dir => {
-                if let Some(old) = manifest.entries.get(rel) {
-                    if old.kind == EntryKind::Dir && old.apfs_ino == cur.apfs_ino {
-                        surviving_dir_serial.insert(rel.clone(), old.serial);
-                        continue;
-                    }
+                if !under_removed
+                    && manifest
+                        .entries
+                        .get(rel)
+                        .is_some_and(|o| o.kind == EntryKind::Dir && o.apfs_ino == cur.apfs_ino)
+                {
+                    dir_serials.insert(rel.clone(), manifest.entries[rel].serial);
+                } else {
+                    new_dir_rels.push(rel.clone());
                 }
-                new_dir_rels.push(rel.clone());
             }
             EntryKind::Symlink => {
-                if let Some(old) = manifest.entries.get(rel) {
-                    if old.kind == EntryKind::Symlink
-                        && old.apfs_ino == cur.apfs_ino
-                        && old.link_target == cur.link_target
-                    {
-                        surviving_sym_serial.insert(rel.clone(), old.serial);
-                        continue;
-                    }
+                if !under_removed
+                    && manifest.entries.get(rel).is_some_and(|o| {
+                        o.kind == EntryKind::Symlink
+                            && o.apfs_ino == cur.apfs_ino
+                            && o.link_target == cur.link_target
+                    })
+                {
+                    sym_serials.insert(rel.clone(), manifest.entries[rel].serial);
+                } else {
+                    new_sym_rels.push(rel.clone());
                 }
-                new_sym_rels.push(rel.clone());
             }
             EntryKind::File => {
                 if !reusable_file_ino.contains_key(&cur.apfs_ino) {
@@ -251,94 +238,96 @@ fn build_delta_plan(
         }
     }
 
-    // Verify every upserted entry's parent resolves to root, a new dir, or an
-    // existing manifest dir before reserving serials.
-    let new_dir_rel_set: HashSet<&[u8]> = new_dir_rels.iter().map(|r| r.as_slice()).collect();
-    for (rel, _) in &upserted {
-        let (parent_rel, _) = split_parent(rel);
-        if parent_rel.is_empty() || new_dir_rel_set.contains(parent_rel) {
-            continue;
-        }
-        let ok = manifest
-            .entries
-            .get(parent_rel)
-            .is_some_and(|e| e.kind == EntryKind::Dir);
-        if !ok {
-            return Ok(None);
+    if validate_delta_parents {
+        let new_dir_rel_set: HashSet<&[u8]> = new_dir_rels.iter().map(Vec::as_slice).collect();
+        for rel in rels_for_parent_check {
+            let (parent_rel, _) = split_parent(rel);
+            if parent_rel.is_empty() || new_dir_rel_set.contains(parent_rel) {
+                continue;
+            }
+            if !manifest
+                .entries
+                .get(parent_rel)
+                .is_some_and(|e| e.kind == EntryKind::Dir)
+            {
+                return Ok(None);
+            }
         }
     }
 
     let needed = new_dir_rels.len() + new_sym_rels.len() + new_file_inos.len();
     let mut alloc = SerialPool::reserve(workspace, needed)?;
-
-    let mut new_inodes: Vec<u64> = Vec::with_capacity(needed);
-    let mut dir_serials: HashMap<Vec<u8>, u64> = surviving_dir_serial;
-    let mut new_dir_set: HashSet<u64> = HashSet::with_capacity(new_dir_rels.len());
-    for rel in &new_dir_rels {
+    let mut new_inodes = Vec::with_capacity(needed);
+    let mut new_dir_set = HashSet::with_capacity(new_dir_rels.len());
+    for rel in new_dir_rels {
         let s = alloc.next()?;
         new_inodes.push(s);
-        dir_serials.insert(rel.clone(), s);
+        dir_serials.insert(rel, s);
         new_dir_set.insert(s);
     }
-
-    let mut sym_serials: HashMap<Vec<u8>, u64> = surviving_sym_serial;
-    for rel in &new_sym_rels {
+    for rel in new_sym_rels {
         let s = alloc.next()?;
         new_inodes.push(s);
-        sym_serials.insert(rel.clone(), s);
+        sym_serials.insert(rel, s);
     }
-
-    let mut new_file_serial_by_ino: HashMap<u64, u64> = HashMap::with_capacity(new_file_inos.len());
+    let mut new_file_serial_by_ino = HashMap::with_capacity(new_file_inos.len());
     for ino in new_file_inos {
         let s = alloc.next()?;
         new_inodes.push(s);
         new_file_serial_by_ino.insert(ino, s);
     }
     new_inodes.sort_unstable();
+    Ok(Some(SerialAssignment {
+        new_inodes,
+        dir_serials,
+        new_dir_set,
+        sym_serials,
+        new_file_serial_by_ino,
+    }))
+}
 
-    let mut next_upserted: Vec<(Vec<u8>, ManifestEntry)> = Vec::with_capacity(upserted.len());
-    for (rel, mut cur) in upserted {
-        let serial = match cur.kind {
-            EntryKind::Dir => dir_serials[&rel],
-            EntryKind::Symlink => sym_serials[&rel],
-            EntryKind::File => reusable_file_ino
-                .get(&cur.apfs_ino)
-                .map(|(s, _)| *s)
-                .unwrap_or_else(|| new_file_serial_by_ino[&cur.apfs_ino]),
-        };
-        cur.serial = serial;
-        next_upserted.push((rel, cur));
-    }
-
-    let mut dir_changes: BTreeMap<u64, BTreeMap<PathName, Option<u64>>> = BTreeMap::new();
-    for &s in &new_dir_set {
+#[allow(clippy::type_complexity)]
+fn assemble_updates_and_tasks<'a>(
+    root_info: (u32, i64, u32),
+    next_items: impl Iterator<Item = (&'a Vec<u8>, &'a ManifestEntry)> + Clone,
+    dir_changes: &mut BTreeMap<u64, BTreeMap<PathName, Option<u64>>>,
+    assigned: &SerialAssignment,
+    reusable_file_ino: &HashMap<u64, (u64, ManifestEntry)>,
+    manifest: &Manifest,
+) -> Result<
+    (
+        Vec<DirectoryUpdate>,
+        Vec<InodeTask>,
+        Vec<Vec<u8>>,
+        Vec<Vec<u8>>,
+    ),
+    String,
+> {
+    for &s in &assigned.new_dir_set {
         dir_changes.entry(s).or_default();
     }
-
-    for (rel, next) in &next_upserted {
+    for (rel, next) in next_items.clone() {
         let (parent_rel, leaf) = split_parent(rel);
         let parent_serial = if parent_rel.is_empty() {
             manifest.root_serial
-        } else if let Some(&s) = dir_serials.get(parent_rel) {
+        } else if let Some(&s) = assigned.dir_serials.get(parent_rel) {
             s
         } else {
             manifest.entries[parent_rel].serial
         };
-        let is_new_parent = new_dir_set.contains(&parent_serial);
-        let changed_binding = is_new_parent
-            || match manifest.entries.get(rel) {
-                None => true,
-                Some(old) => old.serial != next.serial,
-            };
-        if changed_binding {
+        let changed = assigned.new_dir_set.contains(&parent_serial)
+            || manifest
+                .entries
+                .get(rel)
+                .is_none_or(|old| old.serial != next.serial);
+        if changed {
             dir_changes
                 .entry(parent_serial)
                 .or_default()
                 .insert(path_name(leaf)?, Some(next.serial));
         }
     }
-
-    let directories: Vec<DirectoryUpdate> = dir_changes
+    let directories: Vec<DirectoryUpdate> = std::mem::take(dir_changes)
         .into_iter()
         .map(|(parent, map)| DirectoryUpdate {
             parent,
@@ -346,7 +335,8 @@ fn build_delta_plan(
         })
         .collect();
 
-    let mut tasks: Vec<InodeTask> = Vec::new();
+    let mut tasks = Vec::new();
+    let (root_mode, root_mtime_sec, root_mtime_nsec) = root_info;
     if root_mode != manifest.root_mode {
         tasks.push(InodeTask::ExistingDir {
             serial: manifest.root_serial,
@@ -356,33 +346,34 @@ fn build_delta_plan(
         });
     }
 
-    let mut seen_file_serials: HashSet<u64> = HashSet::new();
-    let mut need_readable_dirs: HashSet<Vec<u8>> = HashSet::new();
-    let mut toggled_files: Vec<Vec<u8>> = Vec::new();
-
-    for (rel, next) in &next_upserted {
+    let mut seen_file_serials = HashSet::new();
+    let mut need_readable_dirs = HashSet::new();
+    let mut toggled_files = Vec::new();
+    for (rel, next) in next_items {
         match next.kind {
             EntryKind::Dir => {
-                if new_dir_set.contains(&next.serial) {
+                if assigned.new_dir_set.contains(&next.serial) {
                     tasks.push(InodeTask::NewDir {
                         serial: next.serial,
                         mode: next.mode & 0o1777,
                         mtime_sec: next.mtime_sec,
                         mtime_nsec: next.mtime_nsec,
                     });
-                } else if let Some(old) = manifest.entries.get(rel) {
-                    if old.mode != next.mode {
-                        tasks.push(InodeTask::ExistingDir {
-                            serial: next.serial,
-                            mode: next.mode & 0o1777,
-                            mtime_sec: next.mtime_sec,
-                            mtime_nsec: next.mtime_nsec,
-                        });
-                    }
+                } else if manifest
+                    .entries
+                    .get(rel)
+                    .is_some_and(|old| old.mode != next.mode)
+                {
+                    tasks.push(InodeTask::ExistingDir {
+                        serial: next.serial,
+                        mode: next.mode & 0o1777,
+                        mtime_sec: next.mtime_sec,
+                        mtime_nsec: next.mtime_nsec,
+                    });
                 }
             }
             EntryKind::Symlink => {
-                if new_inodes.binary_search(&next.serial).is_ok() {
+                if assigned.new_inodes.binary_search(&next.serial).is_ok() {
                     tasks.push(InodeTask::NewSymlink {
                         serial: next.serial,
                         target: next.link_target.clone().unwrap_or_default(),
@@ -395,7 +386,7 @@ fn build_delta_plan(
                 if !seen_file_serials.insert(next.serial) {
                     continue;
                 }
-                if new_inodes.binary_search(&next.serial).is_ok() {
+                if assigned.new_inodes.binary_search(&next.serial).is_ok() {
                     let predecessor_serial = manifest
                         .entries
                         .get(rel)
@@ -442,55 +433,125 @@ fn build_delta_plan(
             }
         }
     }
-
-    if directories.is_empty() && tasks.is_empty() && new_inodes.is_empty() {
-        return Ok(Some(DirectPlan::Unchanged));
-    }
-
     tasks.sort_by_key(InodeTask::serial);
     let mut temp_dirs: Vec<Vec<u8>> = need_readable_dirs.into_iter().collect();
     temp_dirs.sort_by_key(|p| depth(p));
+    Ok((directories, tasks, temp_dirs, toggled_files))
+}
 
-    let placeholder = Manifest {
-        root_serial: manifest.root_serial,
-        root_mode,
-        root_mtime_sec,
-        root_mtime_nsec,
-        entries: BTreeMap::new(),
+fn build_delta_plan(
+    root_info: (u32, i64, u32),
+    mut upserted: Vec<(Vec<u8>, ManifestEntry)>,
+    manifest: &Manifest,
+    workspace: &BoundWorkspace,
+) -> Result<Option<DirectPlan>, String> {
+    let has_replaced_dir = upserted.iter().any(|(rel, cur)| {
+        manifest.entries.get(rel).is_some_and(|old| {
+            old.kind == EntryKind::Dir
+                && (cur.kind != EntryKind::Dir || cur.apfs_ino != old.apfs_ino)
+        })
+    });
+    if has_replaced_dir {
+        return Ok(None);
+    }
+    upserted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut reusable_file_ino: HashMap<u64, (u64, ManifestEntry)> = HashMap::new();
+    let mut unknown_inos: HashSet<u64> = HashSet::new();
+    for (rel, cur) in &upserted {
+        if cur.kind != EntryKind::File {
+            continue;
+        }
+        if let Some(old) = manifest
+            .entries
+            .get(rel)
+            .filter(|o| o.kind == EntryKind::File && o.apfs_ino == cur.apfs_ino)
+        {
+            reusable_file_ino
+                .entry(old.apfs_ino)
+                .or_insert_with(|| (old.serial, old.clone()));
+        } else {
+            unknown_inos.insert(cur.apfs_ino);
+        }
+    }
+    if !unknown_inos.is_empty() {
+        for old in manifest.entries.values() {
+            if old.kind == EntryKind::File && unknown_inos.contains(&old.apfs_ino) {
+                reusable_file_ino
+                    .entry(old.apfs_ino)
+                    .or_insert_with(|| (old.serial, old.clone()));
+            }
+        }
+    }
+
+    let empty_removed = HashSet::new();
+    let Some(assigned) = assign_serials(
+        upserted.iter().map(|(r, e)| (r, e)),
+        &empty_removed,
+        &reusable_file_ino,
+        manifest,
+        true,
+        workspace,
+    )?
+    else {
+        return Ok(None);
     };
+
+    for (rel, cur) in &mut upserted {
+        cur.serial = assigned.serial_for(rel, cur, &reusable_file_ino);
+    }
+    let mut dir_changes = BTreeMap::new();
+    let (directories, tasks, temp_dirs, toggled_files) = assemble_updates_and_tasks(
+        root_info,
+        upserted.iter().map(|(r, e)| (r, e)),
+        &mut dir_changes,
+        &assigned,
+        &reusable_file_ino,
+        manifest,
+    )?;
+    if directories.is_empty() && tasks.is_empty() && assigned.new_inodes.is_empty() {
+        return Ok(Some(DirectPlan::Unchanged));
+    }
+    let (root_mode, root_mtime_sec, root_mtime_nsec) = root_info;
     Ok(Some(DirectPlan::Changed(Box::new(ChangePlan {
-        next_manifest: placeholder,
+        next_manifest: Manifest {
+            root_serial: manifest.root_serial,
+            root_mode,
+            root_mtime_sec,
+            root_mtime_nsec,
+            entries: BTreeMap::new(),
+        },
         manifest_delta: Some(ManifestDelta {
             root_mode,
             root_mtime_sec,
             root_mtime_nsec,
-            upserted: next_upserted,
+            upserted,
         }),
         directories,
-        new_inodes,
+        new_inodes: assigned.new_inodes,
         tasks,
         temp_dirs,
         toggled_files,
     }))))
 }
 
-fn build_plan(
+fn build_full_plan(
     live: LiveScan,
     manifest: &Manifest,
     workspace: &BoundWorkspace,
 ) -> Result<DirectPlan, String> {
-    let mut removed_dirs: HashSet<Vec<u8>> = HashSet::new();
-    for (rel, old) in &manifest.entries {
-        if old.kind == EntryKind::Dir {
-            let replaced = match live.entries.get(rel) {
-                None => true,
-                Some(cur) => cur.kind != EntryKind::Dir || cur.apfs_ino != old.apfs_ino,
-            };
-            if replaced {
-                removed_dirs.insert(rel.clone());
-            }
-        }
-    }
+    let removed_dirs: HashSet<Vec<u8>> = manifest
+        .entries
+        .iter()
+        .filter(|(rel, old)| {
+            old.kind == EntryKind::Dir
+                && live
+                    .entries
+                    .get(*rel)
+                    .is_none_or(|cur| cur.kind != EntryKind::Dir || cur.apfs_ino != old.apfs_ino)
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect();
 
     let mut reusable_file_ino: HashMap<u64, (u64, ManifestEntry)> = HashMap::new();
     for (rel, old) in &manifest.entries {
@@ -501,96 +562,24 @@ fn build_plan(
         }
     }
 
-    let mut new_dir_rels: Vec<Vec<u8>> = Vec::new();
-    let mut new_sym_rels: Vec<Vec<u8>> = Vec::new();
-    let mut new_file_inos: BTreeSet<u64> = BTreeSet::new();
-    let mut surviving_dir_serial: HashMap<Vec<u8>, u64> = HashMap::new();
-    let mut surviving_sym_serial: HashMap<Vec<u8>, u64> = HashMap::new();
+    let assigned = assign_serials(
+        live.entries.iter(),
+        &removed_dirs,
+        &reusable_file_ino,
+        manifest,
+        false,
+        workspace,
+    )?
+    .expect("full plan validates no delta parents");
 
+    let mut next_entries = BTreeMap::new();
     for (rel, cur) in &live.entries {
-        let under_removed = ancestor_in(rel, &removed_dirs);
-        match cur.kind {
-            EntryKind::Dir => {
-                if !under_removed {
-                    if let Some(old) = manifest.entries.get(rel) {
-                        if old.kind == EntryKind::Dir && old.apfs_ino == cur.apfs_ino {
-                            surviving_dir_serial.insert(rel.clone(), old.serial);
-                            continue;
-                        }
-                    }
-                }
-                new_dir_rels.push(rel.clone());
-            }
-            EntryKind::Symlink => {
-                if !under_removed {
-                    if let Some(old) = manifest.entries.get(rel) {
-                        if old.kind == EntryKind::Symlink
-                            && old.apfs_ino == cur.apfs_ino
-                            && old.link_target == cur.link_target
-                        {
-                            surviving_sym_serial.insert(rel.clone(), old.serial);
-                            continue;
-                        }
-                    }
-                }
-                new_sym_rels.push(rel.clone());
-            }
-            EntryKind::File => {
-                if !reusable_file_ino.contains_key(&cur.apfs_ino) {
-                    new_file_inos.insert(cur.apfs_ino);
-                }
-            }
-        }
-    }
-
-    let needed = new_dir_rels.len() + new_sym_rels.len() + new_file_inos.len();
-    let mut alloc = SerialPool::reserve(workspace, needed)?;
-
-    let mut new_inodes: Vec<u64> = Vec::with_capacity(needed);
-    let mut dir_serials: HashMap<Vec<u8>, u64> = surviving_dir_serial;
-    let mut new_dir_set: HashSet<u64> = HashSet::new();
-    for rel in &new_dir_rels {
-        let s = alloc.next()?;
-        new_inodes.push(s);
-        dir_serials.insert(rel.clone(), s);
-        new_dir_set.insert(s);
-    }
-
-    let mut sym_serials: HashMap<Vec<u8>, u64> = surviving_sym_serial;
-    for rel in &new_sym_rels {
-        let s = alloc.next()?;
-        new_inodes.push(s);
-        sym_serials.insert(rel.clone(), s);
-    }
-
-    let mut new_file_serial_by_ino: HashMap<u64, u64> = HashMap::with_capacity(new_file_inos.len());
-    for ino in new_file_inos {
-        let s = alloc.next()?;
-        new_inodes.push(s);
-        new_file_serial_by_ino.insert(ino, s);
-    }
-    new_inodes.sort_unstable();
-
-    let mut next_entries: BTreeMap<Vec<u8>, ManifestEntry> = BTreeMap::new();
-    for (rel, cur) in &live.entries {
-        let serial = match cur.kind {
-            EntryKind::Dir => dir_serials[rel],
-            EntryKind::Symlink => sym_serials[rel],
-            EntryKind::File => reusable_file_ino
-                .get(&cur.apfs_ino)
-                .map(|(s, _)| *s)
-                .unwrap_or_else(|| new_file_serial_by_ino[&cur.apfs_ino]),
-        };
         let mut entry = cur.clone();
-        entry.serial = serial;
+        entry.serial = assigned.serial_for(rel, cur, &reusable_file_ino);
         next_entries.insert(rel.clone(), entry);
     }
 
     let mut dir_changes: BTreeMap<u64, BTreeMap<PathName, Option<u64>>> = BTreeMap::new();
-    for &s in &new_dir_set {
-        dir_changes.entry(s).or_default();
-    }
-
     for (rel, old) in &manifest.entries {
         if ancestor_in(rel, &removed_dirs) {
             continue;
@@ -599,8 +588,8 @@ fn build_plan(
         let parent_serial = if parent_rel.is_empty() {
             manifest.root_serial
         } else {
-            match dir_serials.get(parent_rel) {
-                Some(&s) if !new_dir_set.contains(&s) => s,
+            match assigned.dir_serials.get(parent_rel) {
+                Some(&s) if !assigned.new_dir_set.contains(&s) => s,
                 _ => continue,
             }
         };
@@ -621,153 +610,29 @@ fn build_plan(
         }
     }
 
-    for (rel, next) in &next_entries {
-        let (parent_rel, leaf) = split_parent(rel);
-        let parent_serial = if parent_rel.is_empty() {
-            manifest.root_serial
-        } else {
-            dir_serials[parent_rel]
-        };
-        let is_new_parent = new_dir_set.contains(&parent_serial);
-        let changed_binding = is_new_parent
-            || match manifest.entries.get(rel) {
-                None => true,
-                Some(old) => old.serial != next.serial,
-            };
-        if changed_binding {
-            dir_changes
-                .entry(parent_serial)
-                .or_default()
-                .insert(path_name(leaf)?, Some(next.serial));
-        }
-    }
-
-    let directories: Vec<DirectoryUpdate> = dir_changes
-        .into_iter()
-        .map(|(parent, map)| DirectoryUpdate {
-            parent,
-            changes: map.into_iter().collect(),
-        })
-        .collect();
-
-    let mut tasks: Vec<InodeTask> = Vec::new();
-    if live.root_mode != manifest.root_mode {
-        tasks.push(InodeTask::ExistingDir {
-            serial: manifest.root_serial,
-            mode: live.root_mode & 0o1777,
-            mtime_sec: live.root_mtime_sec,
-            mtime_nsec: live.root_mtime_nsec,
-        });
-    }
-
-    let mut seen_file_serials: HashSet<u64> = HashSet::new();
-    let mut need_readable_dirs: HashSet<Vec<u8>> = HashSet::new();
-    let mut toggled_files: Vec<Vec<u8>> = Vec::new();
-
-    for (rel, next) in &next_entries {
-        match next.kind {
-            EntryKind::Dir => {
-                if new_dir_set.contains(&next.serial) {
-                    tasks.push(InodeTask::NewDir {
-                        serial: next.serial,
-                        mode: next.mode & 0o1777,
-                        mtime_sec: next.mtime_sec,
-                        mtime_nsec: next.mtime_nsec,
-                    });
-                } else if let Some(old) = manifest.entries.get(rel) {
-                    if old.mode != next.mode {
-                        tasks.push(InodeTask::ExistingDir {
-                            serial: next.serial,
-                            mode: next.mode & 0o1777,
-                            mtime_sec: next.mtime_sec,
-                            mtime_nsec: next.mtime_nsec,
-                        });
-                    }
-                }
-            }
-            EntryKind::Symlink => {
-                if new_inodes.binary_search(&next.serial).is_ok() {
-                    tasks.push(InodeTask::NewSymlink {
-                        serial: next.serial,
-                        target: next.link_target.clone().unwrap_or_default(),
-                        mtime_sec: next.mtime_sec,
-                        mtime_nsec: next.mtime_nsec,
-                    });
-                }
-            }
-            EntryKind::File => {
-                if !seen_file_serials.insert(next.serial) {
-                    continue;
-                }
-                if new_inodes.binary_search(&next.serial).is_ok() {
-                    let predecessor_serial = manifest
-                        .entries
-                        .get(rel)
-                        .filter(|old| old.kind == EntryKind::File)
-                        .map(|old| old.serial);
-                    collect_ancestors(rel, &mut need_readable_dirs);
-                    if next.mode & 0o400 == 0 {
-                        toggled_files.push(rel.clone());
-                    }
-                    tasks.push(InodeTask::NewFile {
-                        serial: next.serial,
-                        rel: rel.clone(),
-                        mode: next.mode & 0o777,
-                        size: next.size,
-                        mtime_sec: next.mtime_sec,
-                        mtime_nsec: next.mtime_nsec,
-                        predecessor_serial,
-                    });
-                } else if let Some((_, prev)) = reusable_file_ino.get(&next.apfs_ino) {
-                    if prev.matches_live(next) {
-                        continue;
-                    }
-                    let mode_only = next.size > SMALL_FILE_MAX
-                        && next.size == prev.size
-                        && next.mtime_sec == prev.mtime_sec
-                        && next.mtime_nsec == prev.mtime_nsec
-                        && next.mode != prev.mode;
-                    if !mode_only {
-                        collect_ancestors(rel, &mut need_readable_dirs);
-                        if next.mode & 0o400 == 0 {
-                            toggled_files.push(rel.clone());
-                        }
-                    }
-                    tasks.push(InodeTask::ModifiedFile {
-                        serial: next.serial,
-                        rel: rel.clone(),
-                        mode: next.mode & 0o777,
-                        size: next.size,
-                        mtime_sec: next.mtime_sec,
-                        mtime_nsec: next.mtime_nsec,
-                        mode_only,
-                    });
-                }
-            }
-        }
-    }
-
-    if directories.is_empty() && tasks.is_empty() && new_inodes.is_empty() {
+    let root_info = (live.root_mode, live.root_mtime_sec, live.root_mtime_nsec);
+    let (directories, tasks, temp_dirs, toggled_files) = assemble_updates_and_tasks(
+        root_info,
+        next_entries.iter(),
+        &mut dir_changes,
+        &assigned,
+        &reusable_file_ino,
+        manifest,
+    )?;
+    if directories.is_empty() && tasks.is_empty() && assigned.new_inodes.is_empty() {
         return Ok(DirectPlan::Unchanged);
     }
-
-    tasks.sort_by_key(InodeTask::serial);
-    let mut temp_dirs: Vec<Vec<u8>> = need_readable_dirs.into_iter().collect();
-    temp_dirs.sort_by_key(|p| depth(p));
-
-    let next_manifest = Manifest {
-        root_serial: manifest.root_serial,
-        root_mode: live.root_mode,
-        root_mtime_sec: live.root_mtime_sec,
-        root_mtime_nsec: live.root_mtime_nsec,
-        entries: next_entries,
-    };
-
     Ok(DirectPlan::Changed(Box::new(ChangePlan {
-        next_manifest,
+        next_manifest: Manifest {
+            root_serial: manifest.root_serial,
+            root_mode: live.root_mode,
+            root_mtime_sec: live.root_mtime_sec,
+            root_mtime_nsec: live.root_mtime_nsec,
+            entries: next_entries,
+        },
         manifest_delta: None,
         directories,
-        new_inodes,
+        new_inodes: assigned.new_inodes,
         tasks,
         temp_dirs,
         toggled_files,
@@ -854,8 +719,10 @@ fn path_name(bytes: &[u8]) -> Result<PathName, String> {
 
 pub(crate) fn join_os_path(root: &Path, rel: &[u8]) -> PathBuf {
     let mut p = root.to_path_buf();
-    for part in rel.split(|b| *b == b'/') {
-        p.push(OsStr::from_bytes(part));
+    if !rel.is_empty() {
+        for part in rel.split(|b| *b == b'/') {
+            p.push(OsStr::from_bytes(part));
+        }
     }
     p
 }

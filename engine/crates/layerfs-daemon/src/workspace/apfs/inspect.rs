@@ -1,8 +1,7 @@
 //! Direct APFSX live inspection (`dirty`, `status` counts, and `list_changes`)
-//! computed straight from `getattrlistbulk(2)` against `Manifest`, without
-//! staging file payloads into `overlay.sqlite`.
+//! computed straight from `getattrlistbulk(2)` against `Manifest`.
 use super::{
-    manifest::{EntryKind, Manifest},
+    manifest::{EntryKind, Manifest, ManifestEntry},
     oracle::LazyScanOracle,
     plan::join_os_path,
     scan::{matches_manifest, scan_diff_with_oracle, scan_live_with_oracle, ScanDiffOutcome},
@@ -42,6 +41,76 @@ pub struct ApfsDiffSummary {
     pub paths: Vec<ApfsChange>,
 }
 
+impl ApfsDiffSummary {
+    pub(crate) fn empty() -> Self {
+        Self {
+            dirty_inodes: 0,
+            dirty_entries: 0,
+            dirty_payload_bytes: 0,
+            paths: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiffAcc {
+    dirty_inodes: u64,
+    dirty_entries: u64,
+    dirty_payload_bytes: u64,
+    changes: BTreeMap<String, (&'static str, bool)>,
+}
+
+impl DiffAcc {
+    fn root_modified(&mut self) {
+        self.dirty_inodes += 1;
+        self.changes.insert("/".to_owned(), ("Modified", true));
+    }
+
+    fn record_upsert(&mut self, rel: &[u8], cur: &ManifestEntry, old: Option<&ManifestEntry>) {
+        let path = format!("/{}", String::from_utf8_lossy(rel));
+        self.dirty_inodes += 1;
+        if cur.kind == EntryKind::File {
+            self.dirty_payload_bytes = self.dirty_payload_bytes.saturating_add(cur.size);
+        }
+        let kind = match old {
+            None => {
+                self.dirty_entries += 1;
+                "Added"
+            }
+            Some(prev) => {
+                if cur.kind != prev.kind || cur.apfs_ino != prev.apfs_ino {
+                    self.dirty_entries += 1;
+                }
+                "Modified"
+            }
+        };
+        self.changes
+            .insert(path, (kind, cur.kind == EntryKind::Dir));
+    }
+
+    fn record_removed(&mut self, rel: &[u8], old: &ManifestEntry) {
+        self.dirty_entries += 1;
+        let path = format!("/{}", String::from_utf8_lossy(rel));
+        self.changes
+            .insert(path, ("Removed", old.kind == EntryKind::Dir));
+    }
+
+    fn finish(self) -> ApfsDiffSummary {
+        let mut paths: Vec<ApfsChange> = self
+            .changes
+            .into_iter()
+            .map(|(path, (kind, is_dir))| ApfsChange { path, kind, is_dir })
+            .collect();
+        paths.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+        ApfsDiffSummary {
+            dirty_inodes: self.dirty_inodes,
+            dirty_entries: self.dirty_entries,
+            dirty_payload_bytes: self.dirty_payload_bytes,
+            paths,
+        }
+    }
+}
+
 /// Computes all path-level changes between `manifest` and the live APFSX tree.
 pub fn diff_live(work_dir: &Path, manifest: &Manifest) -> Result<ApfsDiffSummary, String> {
     diff_live_with_oracle(work_dir, manifest, None)
@@ -60,49 +129,14 @@ pub(crate) fn diff_live_with_oracle(
             upserted,
             ..
         } => {
-            let mut dirty_inodes = 0u64;
-            let mut dirty_entries = 0u64;
-            let mut dirty_payload_bytes = 0u64;
-            let mut changes: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
-
+            let mut acc = DiffAcc::default();
             if root_mode != manifest.root_mode {
-                dirty_inodes += 1;
-                changes.insert("/".to_owned(), ("Modified", true));
+                acc.root_modified();
             }
-            for (rel, cur) in upserted {
-                let path = format!("/{}", String::from_utf8_lossy(&rel));
-                match manifest.entries.get(&rel) {
-                    None => {
-                        dirty_inodes += 1;
-                        dirty_entries += 1;
-                        if cur.kind == EntryKind::File {
-                            dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
-                        }
-                        changes.insert(path, ("Added", cur.kind == EntryKind::Dir));
-                    }
-                    Some(old) => {
-                        dirty_inodes += 1;
-                        if cur.kind != old.kind || cur.apfs_ino != old.apfs_ino {
-                            dirty_entries += 1;
-                        }
-                        if cur.kind == EntryKind::File {
-                            dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
-                        }
-                        changes.insert(path, ("Modified", cur.kind == EntryKind::Dir));
-                    }
-                }
+            for (rel, cur) in &upserted {
+                acc.record_upsert(rel, cur, manifest.entries.get(rel));
             }
-            let mut paths: Vec<ApfsChange> = changes
-                .into_iter()
-                .map(|(path, (kind, is_dir))| ApfsChange { path, kind, is_dir })
-                .collect();
-            paths.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
-            return Ok(ApfsDiffSummary {
-                dirty_inodes,
-                dirty_entries,
-                dirty_payload_bytes,
-                paths,
-            });
+            return Ok(acc.finish());
         }
         ScanDiffOutcome::HasRemovals => {}
     }
@@ -111,73 +145,23 @@ pub(crate) fn diff_live_with_oracle(
     if matches_manifest(&live, manifest) {
         return Ok(ApfsDiffSummary::empty());
     }
-
-    let mut dirty_inodes = 0u64;
-    let mut dirty_entries = 0u64;
-    let mut dirty_payload_bytes = 0u64;
-    let mut changes: BTreeMap<String, (&'static str, bool)> = BTreeMap::new();
-
+    let mut acc = DiffAcc::default();
     if live.root_mode != manifest.root_mode {
-        dirty_inodes += 1;
-        changes.insert("/".to_owned(), ("Modified", true));
+        acc.root_modified();
     }
-
     for (rel, old) in &manifest.entries {
-        let path = format!("/{}", String::from_utf8_lossy(rel));
         match live.entries.get(rel) {
-            None => {
-                dirty_entries += 1;
-                changes.insert(path, ("Removed", old.kind == EntryKind::Dir));
-            }
-            Some(cur) => {
-                if !old.matches_live(cur) {
-                    dirty_inodes += 1;
-                    if cur.kind != old.kind || cur.apfs_ino != old.apfs_ino {
-                        dirty_entries += 1;
-                    }
-                    if cur.kind == EntryKind::File {
-                        dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
-                    }
-                    changes.insert(path, ("Modified", cur.kind == EntryKind::Dir));
-                }
-            }
+            None => acc.record_removed(rel, old),
+            Some(cur) if !old.matches_live(cur) => acc.record_upsert(rel, cur, Some(old)),
+            Some(_) => {}
         }
     }
-
     for (rel, cur) in &live.entries {
         if !manifest.entries.contains_key(rel) {
-            dirty_inodes += 1;
-            dirty_entries += 1;
-            if cur.kind == EntryKind::File {
-                dirty_payload_bytes = dirty_payload_bytes.saturating_add(cur.size);
-            }
-            let path = format!("/{}", String::from_utf8_lossy(rel));
-            changes.insert(path, ("Added", cur.kind == EntryKind::Dir));
+            acc.record_upsert(rel, cur, None);
         }
     }
-
-    let mut paths: Vec<ApfsChange> = changes
-        .into_iter()
-        .map(|(path, (kind, is_dir))| ApfsChange { path, kind, is_dir })
-        .collect();
-    paths.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
-    Ok(ApfsDiffSummary {
-        dirty_inodes,
-        dirty_entries,
-        dirty_payload_bytes,
-        paths,
-    })
-}
-
-impl ApfsDiffSummary {
-    pub(crate) fn empty() -> Self {
-        Self {
-            dirty_inodes: 0,
-            dirty_entries: 0,
-            dirty_payload_bytes: 0,
-            paths: Vec::new(),
-        }
-    }
+    Ok(acc.finish())
 }
 
 /// Overlay-side dirty counts & flags combined with the APFSX diff.
@@ -199,8 +183,6 @@ pub(crate) fn build_dirty_report(
     overlay: OverlayDirtyContext<'_>,
 ) -> Result<Option<DirtyReport>, String> {
     let diff = diff_live_with_oracle(work_dir, manifest, oracle)?;
-    let total_inodes = overlay.dirty_inodes.saturating_add(diff.dirty_inodes);
-    let total_entries = overlay.dirty_entries.saturating_add(diff.dirty_entries);
     if diff.paths.is_empty()
         && !overlay.has_capture_or_consolidating
         && !overlay.moved
@@ -208,7 +190,6 @@ pub(crate) fn build_dirty_report(
     {
         return Ok(None);
     }
-
     let mut path_set: BTreeSet<String> = diff.paths.into_iter().map(|c| c.path).collect();
     if let Some(pending_paths) = overlay.pending {
         path_set.extend(pending_paths.iter().cloned());
@@ -217,8 +198,8 @@ pub(crate) fn build_dirty_report(
     Ok(Some(DirtyReport {
         token,
         paths: path_set.into_iter().take(DIRTY_PATHS_LIMIT).collect(),
-        inodes: total_inodes,
-        entries: total_entries,
+        inodes: overlay.dirty_inodes.saturating_add(diff.dirty_inodes),
+        entries: overlay.dirty_entries.saturating_add(diff.dirty_entries),
         pending_merge: overlay.pending.is_some() || overlay.moved,
         truncated,
     }))
@@ -234,10 +215,10 @@ pub(crate) fn has_conflict_markers(work_dir: &Path, rel_slash_path: &str) -> boo
     let Ok(meta) = std::fs::symlink_metadata(&full) else {
         return false;
     };
-    if !meta.is_file() {
+    let Ok(file) = meta.is_file().then(|| File::open(&full)).transpose() else {
         return false;
-    }
-    let Ok(file) = File::open(&full) else {
+    };
+    let Some(file) = file else {
         return false;
     };
     let mut reader = BufReader::new(file);

@@ -30,6 +30,22 @@ impl EntryKind {
             )),
         }
     }
+
+    fn from_bulk(kind: BulkEntryKind) -> Option<Self> {
+        match kind {
+            BulkEntryKind::File => Some(Self::File),
+            BulkEntryKind::Dir => Some(Self::Dir),
+            BulkEntryKind::Symlink => Some(Self::Symlink),
+            BulkEntryKind::Other => None,
+        }
+    }
+
+    const fn mode_mask(self) -> u32 {
+        match self {
+            Self::Dir => 0o1777,
+            Self::File | Self::Symlink => 0o777,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,15 +69,10 @@ impl ManifestEntry {
         meta: &Metadata,
         link_target: Option<Vec<u8>>,
     ) -> Self {
-        let mode_mask = match kind {
-            EntryKind::Dir => 0o1777,
-            EntryKind::File => 0o777,
-            EntryKind::Symlink => 0o777,
-        };
         Self {
             serial,
             kind,
-            mode: meta.mode() & mode_mask,
+            mode: meta.mode() & kind.mode_mask(),
             size: if kind == EntryKind::File {
                 meta.size()
             } else {
@@ -81,20 +92,11 @@ impl ManifestEntry {
         entry: BulkEntryRef<'_>,
         link_target: Option<Vec<u8>>,
     ) -> Option<Self> {
-        let kind = match entry.kind {
-            BulkEntryKind::File => EntryKind::File,
-            BulkEntryKind::Dir => EntryKind::Dir,
-            BulkEntryKind::Symlink => EntryKind::Symlink,
-            BulkEntryKind::Other => return None,
-        };
-        let mode_mask = match kind {
-            EntryKind::Dir => 0o1777,
-            EntryKind::File | EntryKind::Symlink => 0o777,
-        };
+        let kind = EntryKind::from_bulk(entry.kind)?;
         Some(Self {
             serial,
             kind,
-            mode: entry.mode & mode_mask,
+            mode: entry.mode & kind.mode_mask(),
             size: if kind == EntryKind::File {
                 entry.size
             } else {
@@ -109,48 +111,60 @@ impl ManifestEntry {
         })
     }
 
-    /// Zero-allocation comparison against a borrowed `BulkEntryRef` (for non-symlinks).
-    pub(crate) fn matches_bulk_ref(&self, entry: BulkEntryRef<'_>) -> bool {
-        let kind = match entry.kind {
-            BulkEntryKind::File => EntryKind::File,
-            BulkEntryKind::Dir => EntryKind::Dir,
-            BulkEntryKind::Symlink => EntryKind::Symlink,
-            BulkEntryKind::Other => return false,
-        };
-        let mode_mask = match kind {
-            EntryKind::Dir => 0o1777,
-            EntryKind::File | EntryKind::Symlink => 0o777,
-        };
-        if self.kind != kind || self.apfs_ino != entry.ino || self.mode != (entry.mode & mode_mask)
-        {
+    fn matches_fields(
+        &self,
+        kind: EntryKind,
+        ino: u64,
+        mode: u32,
+        size: u64,
+        times: (i64, u32, i64, u32),
+    ) -> bool {
+        if self.kind != kind || self.apfs_ino != ino || self.mode != mode {
             return false;
         }
-        if kind == EntryKind::Dir {
-            return true;
-        }
-        self.size == entry.size
-            && self.mtime_sec == entry.mtime_sec
-            && self.mtime_nsec == entry.mtime_nsec
-            && self.ctime_sec == entry.ctime_sec
-            && self.ctime_nsec == entry.ctime_nsec
+        kind == EntryKind::Dir
+            || (
+                self.size,
+                self.mtime_sec,
+                self.mtime_nsec,
+                self.ctime_sec,
+                self.ctime_nsec,
+            ) == (size, times.0, times.1, times.2, times.3)
+    }
+
+    /// Zero-allocation comparison against a borrowed `BulkEntryRef` (for non-symlinks).
+    pub(crate) fn matches_bulk_ref(&self, entry: BulkEntryRef<'_>) -> bool {
+        let Some(kind) = EntryKind::from_bulk(entry.kind) else {
+            return false;
+        };
+        self.matches_fields(
+            kind,
+            entry.ino,
+            entry.mode & kind.mode_mask(),
+            entry.size,
+            (
+                entry.mtime_sec,
+                entry.mtime_nsec,
+                entry.ctime_sec,
+                entry.ctime_nsec,
+            ),
+        )
     }
 
     /// True when the on-disk stat matches this manifest fingerprint.
-    /// Directories compare identity and permission bits only (Commit ignores
-    /// directory mtime/ctime).
     pub(crate) fn matches_live(&self, live: &Self) -> bool {
-        if self.kind != live.kind || self.apfs_ino != live.apfs_ino || self.mode != live.mode {
-            return false;
-        }
-        if self.kind == EntryKind::Dir {
-            return true;
-        }
-        self.size == live.size
-            && self.mtime_sec == live.mtime_sec
-            && self.mtime_nsec == live.mtime_nsec
-            && self.ctime_sec == live.ctime_sec
-            && self.ctime_nsec == live.ctime_nsec
-            && self.link_target == live.link_target
+        self.matches_fields(
+            live.kind,
+            live.apfs_ino,
+            live.mode,
+            live.size,
+            (
+                live.mtime_sec,
+                live.mtime_nsec,
+                live.ctime_sec,
+                live.ctime_nsec,
+            ),
+        ) && (self.kind == EntryKind::Dir || self.link_target == live.link_target)
     }
 }
 
@@ -174,42 +188,30 @@ impl Manifest {
         let count = u64::try_from(self.entries.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many entries"))?;
         buf.extend_from_slice(&count.to_le_bytes());
-        for (rel, entry) in &self.entries {
-            let rel_len = u32::try_from(rel.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path too long"))?;
-            buf.extend_from_slice(&rel_len.to_le_bytes());
-            buf.extend_from_slice(rel);
-            buf.push(entry.kind as u8);
-            buf.extend_from_slice(&entry.serial.to_le_bytes());
-            buf.extend_from_slice(&entry.mode.to_le_bytes());
-            buf.extend_from_slice(&entry.size.to_le_bytes());
-            buf.extend_from_slice(&entry.mtime_sec.to_le_bytes());
-            buf.extend_from_slice(&entry.mtime_nsec.to_le_bytes());
-            buf.extend_from_slice(&entry.ctime_sec.to_le_bytes());
-            buf.extend_from_slice(&entry.ctime_nsec.to_le_bytes());
-            buf.extend_from_slice(&entry.apfs_ino.to_le_bytes());
-            match &entry.link_target {
-                Some(target) => {
-                    let tlen = u32::try_from(target.len()).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "target too long")
-                    })?;
-                    buf.extend_from_slice(&tlen.to_le_bytes());
-                    buf.extend_from_slice(target);
-                }
+        for (rel, e) in &self.entries {
+            put_bytes(&mut buf, rel, "path too long")?;
+            buf.push(e.kind as u8);
+            buf.extend_from_slice(&e.serial.to_le_bytes());
+            buf.extend_from_slice(&e.mode.to_le_bytes());
+            buf.extend_from_slice(&e.size.to_le_bytes());
+            buf.extend_from_slice(&e.mtime_sec.to_le_bytes());
+            buf.extend_from_slice(&e.mtime_nsec.to_le_bytes());
+            buf.extend_from_slice(&e.ctime_sec.to_le_bytes());
+            buf.extend_from_slice(&e.ctime_nsec.to_le_bytes());
+            buf.extend_from_slice(&e.apfs_ino.to_le_bytes());
+            match &e.link_target {
+                Some(t) => put_bytes(&mut buf, t, "target too long")?,
                 None => buf.extend_from_slice(&u32::MAX.to_le_bytes()),
             }
         }
-        let mut file = fs::File::create(path)?;
-        file.write_all(&buf)?;
-        Ok(())
+        fs::File::create(path)?.write_all(&buf)
     }
 
     pub(crate) fn read_file(path: &Path) -> io::Result<Self> {
         let mut raw = Vec::new();
         fs::File::open(path)?.read_to_end(&mut raw)?;
         let mut cur = raw.as_slice();
-        let magic = take(&mut cur, 8)?;
-        if magic != MAGIC {
+        if take(&mut cur, 8)? != MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "bad manifest magic",
@@ -235,11 +237,9 @@ impl Manifest {
             let ctime_nsec = read_u32(&mut cur)?;
             let apfs_ino = read_u64(&mut cur)?;
             let tlen = read_u32(&mut cur)?;
-            let link_target = if tlen == u32::MAX {
-                None
-            } else {
-                Some(take(&mut cur, tlen as usize)?.to_vec())
-            };
+            let link_target = (tlen != u32::MAX)
+                .then(|| take(&mut cur, tlen as usize).map(<[u8]>::to_vec))
+                .transpose()?;
             entries.insert(
                 rel,
                 ManifestEntry {
@@ -270,6 +270,14 @@ impl Manifest {
             entries,
         })
     }
+}
+
+fn put_bytes(buf: &mut Vec<u8>, bytes: &[u8], msg: &str) -> io::Result<()> {
+    let len =
+        u32::try_from(bytes.len()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn take<'a>(cur: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {

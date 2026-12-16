@@ -7,11 +7,9 @@
 //! `getattrlistbulk(2)` live Commit construction and inspection without staging
 //! payloads through `overlay.sqlite`, and tears down via `unmount(2)` + `DKIOCEJECT`.
 pub(crate) mod commit;
-pub(crate) mod commit_large;
 pub(crate) mod ejector;
 pub(crate) mod image;
 pub(crate) mod inspect;
-pub(crate) mod lazy_cache;
 pub(crate) mod lazy_http;
 pub(crate) mod manifest;
 pub(crate) mod materialize;
