@@ -323,9 +323,8 @@ fn rewrite_rc_store_dir(
     home: Option<&Path>,
     fallback_store: Option<OsString>,
 ) -> String {
-    let parsed = parse_rc_store_dir(text, home);
     let mut out = String::new();
-    match parsed {
+    match parse_rc_store_dir(text, home) {
         Some(RcStoreDir::Literal(_)) => {
             out.push_str(text);
             if !out.ends_with('\n') {
@@ -334,7 +333,7 @@ fn rewrite_rc_store_dir(
         }
         Some(RcStoreDir::Expanded(expanded)) => {
             for line in text.lines() {
-                if !is_store_dir_line(line) {
+                if store_dir_rhs(line).is_none() {
                     out.push_str(line);
                     out.push('\n');
                 }
@@ -354,33 +353,21 @@ fn rewrite_rc_store_dir(
     out
 }
 
-/// Resolves pnpm's host global rc path with the same priority as pnpm itself:
-/// `$XDG_CONFIG_HOME/pnpm/rc` when `XDG_CONFIG_HOME` is non-empty, otherwise
-/// the OS default (`~/Library/Preferences/pnpm/rc` on macOS, `~/.config/pnpm/rc`
-/// elsewhere).
 fn host_pnpm_rc_path(home: Option<&Path>) -> Option<PathBuf> {
     if let Some(xdg) = non_empty_env("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(xdg).join("pnpm/rc"));
     }
-    let h = home?;
-    #[cfg(target_os = "macos")]
-    {
-        Some(h.join("Library/Preferences/pnpm/rc"))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Some(h.join(".config/pnpm/rc"))
-    }
+    Some(sandbox_pnpm_rc_path(home?))
 }
 
-fn sandbox_pnpm_rc_path(sandbox_tmp: &Path) -> PathBuf {
+fn sandbox_pnpm_rc_path(root: &Path) -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        sandbox_tmp.join("Library/Preferences/pnpm/rc")
+        root.join("Library/Preferences/pnpm/rc")
     }
     #[cfg(not(target_os = "macos"))]
     {
-        sandbox_tmp.join(".config/pnpm/rc")
+        root.join(".config/pnpm/rc")
     }
 }
 
@@ -413,50 +400,31 @@ fn pnpm_cache_dir(home: &Path) -> PathBuf {
     }
 }
 
-/// Checks whether the command's directory (or its `pnpm-workspace.yaml`
-/// workspace root) sets `store-dir` in `.npmrc`.
 fn project_sets_store_dir(dir: &Path) -> bool {
-    if rc_store_dir(&dir.join(".npmrc"), None).is_some() {
-        return true;
-    }
-    for ancestor in dir.ancestors().skip(1) {
-        if ancestor.join("pnpm-workspace.yaml").is_file() {
-            return rc_store_dir(&ancestor.join(".npmrc"), None).is_some();
-        }
-    }
-    false
+    rc_store_dir(&dir.join(".npmrc"), None).is_some()
+        || dir
+            .ancestors()
+            .skip(1)
+            .find(|a| a.join("pnpm-workspace.yaml").is_file())
+            .is_some_and(|a| rc_store_dir(&a.join(".npmrc"), None).is_some())
 }
 
-/// Reads `store-dir` from an npm/pnpm ini rc file, expanding a leading `~/`.
 fn rc_store_dir(path: &Path, home: Option<&Path>) -> Option<RcStoreDir> {
-    let text = fs::read_to_string(path).ok()?;
-    parse_rc_store_dir(&text, home)
+    parse_rc_store_dir(&fs::read_to_string(path).ok()?, home)
 }
 
-fn is_store_dir_line(line: &str) -> bool {
+fn store_dir_rhs(line: &str) -> Option<&str> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
-        return false;
+        return None;
     }
-    trimmed
-        .split_once('=')
-        .is_some_and(|(key, _)| matches!(key.trim(), "store-dir" | "store_dir"))
+    let (key, value) = trimmed.split_once('=')?;
+    matches!(key.trim(), "store-dir" | "store_dir").then_some(value.trim())
 }
 
 fn parse_rc_store_dir(text: &str, home: Option<&Path>) -> Option<RcStoreDir> {
     let mut found = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(['#', ';']) {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        if !matches!(key.trim(), "store-dir" | "store_dir") {
-            continue;
-        }
-        let value = value.trim();
+    for value in text.lines().filter_map(store_dir_rhs) {
         let unquoted = if (value.starts_with('"') && value.ends_with('"'))
             || (value.starts_with('\'') && value.ends_with('\''))
         {
@@ -465,11 +433,10 @@ fn parse_rc_store_dir(text: &str, home: Option<&Path>) -> Option<RcStoreDir> {
             value
         };
         if !unquoted.is_empty() {
-            let parsed = match (unquoted.strip_prefix("~/"), home) {
+            found = Some(match (unquoted.strip_prefix("~/"), home) {
                 (Some(rest), Some(h)) => RcStoreDir::Expanded(h.join(rest).into_os_string()),
                 _ => RcStoreDir::Literal(OsString::from(unquoted)),
-            };
-            found = Some(parsed);
+            });
         }
     }
     found

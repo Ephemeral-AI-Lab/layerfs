@@ -85,24 +85,11 @@ pub struct MacosVersion {
 impl MacosVersion {
     /// Parses `kern.osproductversion` text (`major`, `major.minor`, or `major.minor.patch`).
     pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        if text.is_empty() {
-            return None;
-        }
-        let mut parts = text.split('.');
-        let major = parts.next()?.parse::<u32>().ok()?;
-        let minor = match parts.next() {
-            Some(p) => p.parse::<u32>().ok()?,
-            None => 0,
-        };
-        let patch = match parts.next() {
-            Some(p) => p.parse::<u32>().ok()?,
-            None => 0,
-        };
-        if parts.next().is_some() {
-            return None;
-        }
-        Some(Self {
+        let mut parts = text.trim().split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next().map_or(Ok(0), str::parse).ok()?;
+        let patch = parts.next().map_or(Ok(0), str::parse).ok()?;
+        parts.next().is_none().then_some(Self {
             major,
             minor,
             patch,
@@ -165,7 +152,6 @@ pub struct MacosRouteDecision {
     /// Observed macOS product version string, if readable.
     pub os_version: Option<String>,
     /// Whether in-process XDR NFS mounting (`direct.rs`) may be used on the NFS route.
-    /// False on macOS `< 27` (or unknown version), so `/sbin/mount_nfs` and `/sbin/umount` run instead.
     pub nfs_direct: bool,
 }
 
@@ -248,79 +234,54 @@ pub fn resolve_macos_route_with(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let parsed_version = os_version.as_deref().and_then(MacosVersion::parse);
-    let is_27_plus = parsed_version.is_some_and(|v| v.major >= APFS_MIN_MACOS_MAJOR);
+    let parsed = os_version.as_deref().and_then(MacosVersion::parse);
+    let is_27_plus = parsed.is_some_and(|v| v.major >= APFS_MIN_MACOS_MAJOR);
+    let decide = |route, reason, nfs_direct| {
+        Ok(MacosRouteDecision {
+            mode,
+            route,
+            reason,
+            os_version: os_version.clone(),
+            nfs_direct,
+        })
+    };
 
     if input.nfs_helper_set {
-        if mode == MacosRouteMode::Apfs {
-            return Err(MacosRouteError::Conflict);
-        }
-        return Ok(MacosRouteDecision {
-            mode,
-            route: MacosRoute::Nfs,
-            reason: MacosRouteReason::NfsHelperEnv,
-            os_version,
-            nfs_direct: is_27_plus,
-        });
+        return if mode == MacosRouteMode::Apfs {
+            Err(MacosRouteError::Conflict)
+        } else {
+            decide(MacosRoute::Nfs, MacosRouteReason::NfsHelperEnv, is_27_plus)
+        };
     }
-
     match mode {
-        MacosRouteMode::Nfs => Ok(MacosRouteDecision {
-            mode,
-            route: MacosRoute::Nfs,
-            reason: MacosRouteReason::PinnedNfs,
-            os_version,
-            nfs_direct: is_27_plus,
-        }),
+        MacosRouteMode::Nfs => decide(MacosRoute::Nfs, MacosRouteReason::PinnedNfs, is_27_plus),
         MacosRouteMode::Apfs => match input.di2_supported {
-            Ok(()) => Ok(MacosRouteDecision {
-                mode,
-                route: MacosRoute::Apfs,
-                reason: MacosRouteReason::PinnedApfs,
-                os_version,
-                nfs_direct: false,
-            }),
-            Err(detail) => Err(MacosRouteError::ApfsUnsupported {
-                detail: detail.to_owned(),
+            Ok(()) => decide(MacosRoute::Apfs, MacosRouteReason::PinnedApfs, false),
+            Err(d) => Err(MacosRouteError::ApfsUnsupported {
+                detail: d.to_owned(),
             }),
         },
-        MacosRouteMode::Auto => {
-            if !is_27_plus {
-                let reason = match parsed_version {
-                    Some(_) => MacosRouteReason::VersionBelow27 {
-                        version: os_version.clone().unwrap_or_default(),
-                    },
-                    None => MacosRouteReason::VersionUnknown {
-                        version: os_version.clone(),
-                    },
-                };
-                return Ok(MacosRouteDecision {
-                    mode,
-                    route: MacosRoute::Nfs,
-                    reason,
-                    os_version,
-                    nfs_direct: false,
-                });
-            }
-            match input.di2_supported {
-                Ok(()) => Ok(MacosRouteDecision {
-                    mode,
-                    route: MacosRoute::Apfs,
-                    reason: MacosRouteReason::AutoSupported,
-                    os_version,
-                    nfs_direct: false,
-                }),
-                Err(detail) => Ok(MacosRouteDecision {
-                    mode,
-                    route: MacosRoute::Nfs,
-                    reason: MacosRouteReason::Di2Unsupported {
-                        detail: detail.to_owned(),
-                    },
-                    os_version,
-                    nfs_direct: true,
-                }),
-            }
+        MacosRouteMode::Auto if !is_27_plus => {
+            let reason = match parsed {
+                Some(_) => MacosRouteReason::VersionBelow27 {
+                    version: os_version.clone().unwrap_or_default(),
+                },
+                None => MacosRouteReason::VersionUnknown {
+                    version: os_version.clone(),
+                },
+            };
+            decide(MacosRoute::Nfs, reason, false)
         }
+        MacosRouteMode::Auto => match input.di2_supported {
+            Ok(()) => decide(MacosRoute::Apfs, MacosRouteReason::AutoSupported, false),
+            Err(d) => decide(
+                MacosRoute::Nfs,
+                MacosRouteReason::Di2Unsupported {
+                    detail: d.to_owned(),
+                },
+                true,
+            ),
+        },
     }
 }
 
@@ -347,7 +308,6 @@ where
         .and_then(MacosVersion::parse)
         .is_some_and(|v| v.major >= APFS_MIN_MACOS_MAJOR);
 
-    // Only query DiskImages2 when the route may use APFSX.
     let di2_detail = if !nfs_helper_set
         && (mode == MacosRouteMode::Apfs || (mode == MacosRouteMode::Auto && is_27_plus))
     {

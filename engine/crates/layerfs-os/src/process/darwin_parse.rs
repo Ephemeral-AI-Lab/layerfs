@@ -1,7 +1,7 @@
 //! Safe macOS types and kernel attribute-buffer parsers shared by `darwin.rs`.
 use super::Stat;
 use nix::libc;
-use std::{ffi::CString, io, os::unix::ffi::OsStrExt, path::Path};
+use std::{ffi::CString, fmt::Write as _, io, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) const ATTR_CMN_NAME: u32 = 0x0000_0001;
 pub(super) const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
@@ -14,10 +14,6 @@ pub(super) const ATTR_VOL_INFO: u32 = 0x8000_0000;
 pub(super) const ATTR_VOL_FILECOUNT: u32 = 0x0000_0400;
 pub(super) const ATTR_VOL_DIRCOUNT: u32 = 0x0000_0800;
 pub(super) const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
-const ATTR_BIT_MAP_COUNT: u16 = 5;
-const VREG: u32 = 1;
-const VDIR: u32 = 2;
-const VLNK: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -29,6 +25,20 @@ pub(super) struct AttrList {
     pub dirattr: u32,
     pub fileattr: u32,
     pub forkattr: u32,
+}
+
+impl AttrList {
+    pub(super) const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
+        Self {
+            bitmapcount: 5,
+            reserved: 0,
+            commonattr,
+            volattr,
+            dirattr: 0,
+            fileattr,
+            forkattr: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -60,20 +70,6 @@ impl ApfsMountArgs {
     }
 }
 
-impl AttrList {
-    pub(super) const fn new(commonattr: u32, volattr: u32, fileattr: u32) -> Self {
-        Self {
-            bitmapcount: ATTR_BIT_MAP_COUNT,
-            reserved: 0,
-            commonattr,
-            volattr,
-            dirattr: 0,
-            fileattr,
-            forkattr: 0,
-        }
-    }
-}
-
 pub(super) fn parse_boottime(raw: &[u8]) -> io::Result<u128> {
     let bad = || invalid("kern.boottime");
     if raw.len() != std::mem::size_of::<libc::timeval>() {
@@ -83,8 +79,8 @@ pub(super) fn parse_boottime(raw: &[u8]) -> io::Result<u128> {
     let usec = &rest[..std::mem::size_of::<libc::suseconds_t>()];
     let sec = libc::time_t::from_ne_bytes(sec.try_into().map_err(|_| bad())?);
     let usec = libc::suseconds_t::from_ne_bytes(usec.try_into().map_err(|_| bad())?);
-    let sec = u128::try_from(sec).map_err(|_| bad())?;
-    Ok(sec * 1_000_000 + u128::try_from(usec).map_err(|_| bad())?)
+    Ok(u128::try_from(sec).map_err(|_| bad())? * 1_000_000
+        + u128::try_from(usec).map_err(|_| bad())?)
 }
 
 /// Entry kind reported by `getattrlistbulk(2)`.
@@ -177,8 +173,6 @@ pub(super) fn c_char_lossy(buf: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// `ps`'s state letters for `p_stat`, and the start time in microseconds:
-/// equal for the same process, different for another under the same id.
 pub(super) fn from_info(info: &libc::proc_bsdinfo) -> Stat {
     let state = match info.pbi_status {
         1 => b'I',
@@ -196,8 +190,12 @@ pub(super) fn from_info(info: &libc::proc_bsdinfo) -> Stat {
 }
 
 pub(super) fn uuid(text: &str) -> Option<u128> {
-    let text = text.trim_end_matches('\0').trim();
-    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    let hex: String = text
+        .trim_end_matches('\0')
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
     (hex.len() == 32)
         .then(|| u128::from_str_radix(&hex, 16).ok())
         .flatten()
@@ -222,48 +220,44 @@ pub fn set_mtime_fd(file: &std::fs::File, seconds: i64, nanoseconds: u32) -> io:
     nix::sys::stat::futimens(file, &ts, &ts).map_err(io::Error::from)
 }
 
-fn obj_kind(raw: u32) -> BulkEntryKind {
-    match raw {
-        VREG => BulkEntryKind::File,
-        VDIR => BulkEntryKind::Dir,
-        VLNK => BulkEntryKind::Symlink,
-        _ => BulkEntryKind::Other,
+struct AttrCursor<'a>(&'a [u8], usize);
+
+impl<'a> AttrCursor<'a> {
+    fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let s = self
+            .0
+            .get(self.1..self.1 + N)
+            .ok_or_else(|| invalid("attr field"))?;
+        self.1 += N;
+        Ok(s.try_into().unwrap())
     }
-}
-
-fn read_u32_ne(buf: &[u8], off: usize) -> io::Result<u32> {
-    let s = buf.get(off..off + 4).ok_or_else(|| invalid("attr u32"))?;
-    Ok(u32::from_ne_bytes(s.try_into().unwrap()))
-}
-
-fn read_i32_ne(buf: &[u8], off: usize) -> io::Result<i32> {
-    let s = buf.get(off..off + 4).ok_or_else(|| invalid("attr i32"))?;
-    Ok(i32::from_ne_bytes(s.try_into().unwrap()))
-}
-
-fn read_u64_ne(buf: &[u8], off: usize) -> io::Result<u64> {
-    let s = buf.get(off..off + 8).ok_or_else(|| invalid("attr u64"))?;
-    Ok(u64::from_ne_bytes(s.try_into().unwrap()))
-}
-
-fn read_i64_ne(buf: &[u8], off: usize) -> io::Result<i64> {
-    let s = buf.get(off..off + 8).ok_or_else(|| invalid("attr i64"))?;
-    Ok(i64::from_ne_bytes(s.try_into().unwrap()))
-}
-
-fn read_attr_name_ref(rec: &[u8], off: usize) -> io::Result<&[u8]> {
-    let data_off = read_i32_ne(rec, off)?;
-    let data_len = read_u32_ne(rec, off + 4)? as usize;
-    let start = off
-        .checked_add_signed(data_off as isize)
-        .ok_or_else(|| invalid("attr name offset"))?;
-    let raw = rec
-        .get(start..start.saturating_add(data_len))
-        .ok_or_else(|| invalid("attr name bounds"))?;
-    Ok(match raw.iter().position(|&b| b == 0) {
-        Some(nul) => &raw[..nul],
-        None => raw,
-    })
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_ne_bytes(self.take()?))
+    }
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_ne_bytes(self.take()?))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_ne_bytes(self.take()?))
+    }
+    fn i64(&mut self) -> io::Result<i64> {
+        Ok(i64::from_ne_bytes(self.take()?))
+    }
+    fn timespec(&mut self) -> io::Result<(i64, u32)> {
+        Ok((self.i64()?, u32::try_from(self.i64()?).unwrap_or(0)))
+    }
+    fn name_ref(&mut self) -> io::Result<&'a [u8]> {
+        let base = self.1;
+        let (off, len) = (self.i32()? as isize, self.u32()? as usize);
+        let start = base
+            .checked_add_signed(off)
+            .ok_or_else(|| invalid("attr name offset"))?;
+        let raw = self
+            .0
+            .get(start..start.saturating_add(len))
+            .ok_or_else(|| invalid("attr name bounds"))?;
+        Ok(raw.split(|&b| b == 0).next().unwrap_or(raw))
+    }
 }
 
 pub(super) fn visit_bulk_records<E>(
@@ -273,64 +267,51 @@ pub(super) fn visit_bulk_records<E>(
 ) -> Result<Result<(), E>, io::Error> {
     let mut offset = 0usize;
     for _ in 0..count {
-        let rec_len = read_u32_ne(buf, offset)? as usize;
+        let mut head = AttrCursor(buf, offset);
+        let rec_len = head.u32()? as usize;
         if rec_len < 24 || offset.saturating_add(rec_len) > buf.len() {
             return Err(invalid("getattrlistbulk record length"));
         }
         let rec = &buf[offset..offset + rec_len];
         offset += rec_len;
-        let (ret_common, ret_file) = (read_u32_ne(rec, 4)?, read_u32_ne(rec, 16)?);
-        let mut cur = 24usize;
-        let name = if ret_common & ATTR_CMN_NAME != 0 {
-            let n = read_attr_name_ref(rec, cur)?;
-            cur += 8;
-            n
-        } else {
+        let ret_common = AttrCursor(rec, 4).u32()?;
+        let ret_file = AttrCursor(rec, 16).u32()?;
+        let mut c = AttrCursor(rec, 24);
+        if ret_common & ATTR_CMN_NAME == 0 {
             return Err(invalid("getattrlistbulk missing name"));
-        };
-        let kind = if ret_common & ATTR_CMN_OBJTYPE != 0 {
-            let k = obj_kind(read_u32_ne(rec, cur)?);
-            cur += 4;
-            k
-        } else {
+        }
+        let name = c.name_ref()?;
+        if ret_common & ATTR_CMN_OBJTYPE == 0 {
             return Err(invalid("getattrlistbulk missing objtype"));
+        }
+        let kind = match c.u32()? {
+            1 => BulkEntryKind::File,
+            2 => BulkEntryKind::Dir,
+            5 => BulkEntryKind::Symlink,
+            _ => BulkEntryKind::Other,
         };
         let (mtime_sec, mtime_nsec) = if ret_common & ATTR_CMN_MODTIME != 0 {
-            let p = (
-                read_i64_ne(rec, cur)?,
-                u32::try_from(read_i64_ne(rec, cur + 8)?).unwrap_or(0),
-            );
-            cur += 16;
-            p
+            c.timespec()?
         } else {
             (0, 0)
         };
         let (ctime_sec, ctime_nsec) = if ret_common & ATTR_CMN_CHGTIME != 0 {
-            let p = (
-                read_i64_ne(rec, cur)?,
-                u32::try_from(read_i64_ne(rec, cur + 8)?).unwrap_or(0),
-            );
-            cur += 16;
-            p
+            c.timespec()?
         } else {
             (0, 0)
         };
         let mode = if ret_common & ATTR_CMN_ACCESSMASK != 0 {
-            let m = read_u32_ne(rec, cur)? & 0o7777;
-            cur += 4;
-            m
+            c.u32()? & 0o7777
         } else {
             0
         };
         let ino = if ret_common & ATTR_CMN_FILEID != 0 {
-            let id = read_u64_ne(rec, cur)?;
-            cur += 8;
-            id
+            c.u64()?
         } else {
             0
         };
         let size = if ret_file & ATTR_FILE_DATALENGTH != 0 {
-            u64::try_from(read_i64_ne(rec, cur)?).unwrap_or(0)
+            u64::try_from(c.i64()?).unwrap_or(0)
         } else {
             0
         };
@@ -355,22 +336,22 @@ pub(super) fn visit_bulk_records<E>(
 }
 
 pub(super) fn parse_vol_stamp(buf: &[u8]) -> io::Result<VolModStamp> {
-    if (read_u32_ne(buf, 0)? as usize) < 28 {
+    let mut c = AttrCursor(buf, 0);
+    if (c.u32()? as usize) < 28 {
         return Err(invalid("getattrlist volume stamp truncated"));
     }
     Ok(VolModStamp {
-        mod_sec: read_i64_ne(buf, 4)?,
-        mod_nsec: read_i64_ne(buf, 12)?,
-        file_count: read_u32_ne(buf, 20)?,
-        dir_count: read_u32_ne(buf, 24)?,
+        mod_sec: c.i64()?,
+        mod_nsec: c.i64()?,
+        file_count: c.u32()?,
+        dir_count: c.u32()?,
     })
 }
 
 /// Reads every entry of `dir` along with its `stat` attributes in batched
 /// `getattrlistbulk(2)` calls, avoiding per-entry `lstat(2)` syscalls.
 pub fn read_dir_bulk(dir: &Path) -> io::Result<Vec<BulkEntry>> {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut entries = Vec::new();
+    let (mut buf, mut entries) = (vec![0u8; 64 * 1024], Vec::new());
     read_dir_bulk_into(dir, &mut buf, &mut entries)?;
     Ok(entries)
 }
@@ -407,23 +388,22 @@ pub fn read_dir_bulk_into(
     entries: &mut Vec<BulkEntry>,
 ) -> io::Result<()> {
     use std::os::fd::AsRawFd;
-    let fd = super::darwin::open_dir_fd(dir)?;
-    read_dir_bulk_fd(fd.as_raw_fd(), buf, entries)
+    read_dir_bulk_fd(super::darwin::open_dir_fd(dir)?.as_raw_fd(), buf, entries)
 }
 
 /// This boot's identity as a number, read once per process:
 /// `kern.bootsessionuuid`, else `kern.boottime` (seconds and microseconds).
 pub fn boot() -> io::Result<u128> {
     static BOOT: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    if let Some(boot) = BOOT.get() {
-        return Ok(*boot);
+    if let Some(&b) = BOOT.get() {
+        return Ok(b);
     }
     let mut text = [0u8; 64];
     let parsed = super::darwin::sysctl("kern.bootsessionuuid", &mut text)
         .ok()
-        .and_then(|len| std::str::from_utf8(&text[..len]).ok().and_then(uuid));
+        .and_then(|n| std::str::from_utf8(&text[..n]).ok().and_then(uuid));
     let boot = match parsed {
-        Some(boot) => boot,
+        Some(b) => b,
         None => {
             let mut raw = [0u8; std::mem::size_of::<libc::timeval>()];
             let n = super::darwin::sysctl("kern.boottime", &mut raw)?;
@@ -440,8 +420,7 @@ static TERM_HOOKS: std::sync::OnceLock<std::sync::Mutex<Vec<TermHook>>> =
 
 pub(super) fn run_term_hooks() {
     if let Some(hooks) = TERM_HOOKS.get() {
-        let list: Vec<TermHook> =
-            std::mem::take(&mut *hooks.lock().unwrap_or_else(|e| e.into_inner()));
+        let list = std::mem::take(&mut *hooks.lock().unwrap_or_else(|e| e.into_inner()));
         for (_, cb) in list {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb));
         }
@@ -451,10 +430,9 @@ pub(super) fn run_term_hooks() {
 /// Registers a process-termination cleanup hook (run on `SIGTERM` before
 /// re-raising `SIGTERM` with `SIG_DFL`) and returns its handle id.
 pub fn register_term_cleanup(cb: Box<dyn FnOnce() + Send + 'static>) -> u64 {
-    use std::sync::{atomic::Ordering, Mutex};
-    let id = TERM_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let hooks = TERM_HOOKS.get_or_init(|| Mutex::new(Vec::new()));
-    hooks
+    let id = TERM_NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TERM_HOOKS
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((id, cb));
@@ -510,8 +488,7 @@ pub enum MountPresence {
 }
 
 /// Classifies `mount_point` in `entries` (ordered oldest-to-newest as returned
-/// by `getfsstat(2)`). Never resolves `mount_point` itself (only its parent,
-/// matching `/var` vs `/private/var`), so a wedged mount cannot block it.
+/// by `getfsstat(2)`).
 pub fn mount_presence(
     entries: &[MountEntry],
     mount_point: &Path,
@@ -519,29 +496,25 @@ pub fn mount_presence(
 ) -> MountPresence {
     let raw = mount_point.to_string_lossy();
     let alt = mount_point.parent().and_then(|parent| {
-        let real_parent = parent.canonicalize().ok()?;
-        let name = mount_point.file_name()?;
-        let joined = real_parent.join(name);
+        let joined = parent.canonicalize().ok()?.join(mount_point.file_name()?);
         let text = joined.to_string_lossy().into_owned();
         (text != raw).then_some(text)
     });
-    let at_path =
-        |entry: &MountEntry| entry.on == raw || alt.as_deref().is_some_and(|a| entry.on == a);
+    let at_path = |e: &MountEntry| e.on == raw || alt.as_deref().is_some_and(|a| e.on == a);
     if entries
         .iter()
         .rev()
-        .find(|entry| at_path(entry))
+        .find(|e| at_path(e))
         .is_some_and(&is_it)
     {
         MountPresence::Mounted
-    } else if entries.iter().any(|entry| at_path(entry) && is_it(entry)) {
+    } else if entries.iter().any(|e| at_path(e) && is_it(e)) {
         MountPresence::Covered
     } else {
         MountPresence::Gone
     }
 }
 
-/// Converts one initialized `libc::statfs` record and its `fsid` into a [`MountEntry`].
 pub(super) fn mount_entry(st: &libc::statfs, fsid: [i32; 2]) -> MountEntry {
     MountEntry {
         fsid,
@@ -551,34 +524,19 @@ pub(super) fn mount_entry(st: &libc::statfs, fsid: [i32; 2]) -> MountEntry {
     }
 }
 
-/// Formats `entries` in `/sbin/mount` line shape (`<from> on <on> (<fs>)\n`).
-pub(super) fn format_mount_table(entries: &[MountEntry]) -> String {
-    let mut out = String::with_capacity(entries.len() * 96);
-    for entry in entries {
-        out.push_str(&entry.from);
-        out.push_str(" on ");
-        out.push_str(&entry.on);
-        out.push_str(" (");
-        out.push_str(&entry.fstype);
-        out.push_str(")\n");
-    }
-    out
-}
-
 /// Non-blocking kernel mount table listing (`getfsstat(..., MNT_NOWAIT)`) in
 /// `/sbin/mount` line format (`<from> on <on> (<fs>)\n`), spawning no process.
 pub fn mount_table_fast() -> io::Result<String> {
-    Ok(format_mount_table(&super::darwin::mount_entries()?))
+    let entries = super::darwin::mount_entries()?;
+    let mut out = String::with_capacity(entries.len() * 96);
+    for e in &entries {
+        let _ = writeln!(out, "{} on {} ({})", e.from, e.on, e.fstype);
+    }
+    Ok(out)
 }
 
 /// Unmounts `path` via `unmount(2)` only after verifying its identity in the
-/// kernel mount table (`getfsstat(MNT_NOWAIT)`):
-/// - [`MountPresence::Gone`]: returns `Ok(())` without touching a replacement mount.
-/// - [`MountPresence::Covered`]: returns `EBUSY` instead of unmounting the covering mount.
-/// - [`MountPresence::Mounted`]: issues `unmount(2)` (with `MNT_FORCE` when `force`).
-///
-/// If reading the mount table fails, a non-forced unmount still proceeds while a
-/// forced unmount returns that error rather than forcing an unverified mount.
+/// kernel mount table (`getfsstat(MNT_NOWAIT)`).
 pub fn unmount_checked(
     path: &Path,
     force: bool,

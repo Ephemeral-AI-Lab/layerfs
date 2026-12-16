@@ -46,7 +46,9 @@ pub use darwin_di2::{
     ObjcMethodKind, DI2_REQUIRED_CLASSES,
 };
 #[cfg(target_os = "macos")]
-pub use darwin_eject::{detach_disk, eject_disk, run_command_bounded, set_da_probe_for_test};
+pub use darwin_eject::{
+    detach_disk, eject_disk, eject_images_under, run_command_bounded, set_da_probe_for_test,
+};
 #[cfg(target_os = "macos")]
 pub use darwin_parse::{
     boot, mount_presence, mount_table_fast, read_dir_bulk, read_dir_bulk_fd, read_dir_bulk_into,

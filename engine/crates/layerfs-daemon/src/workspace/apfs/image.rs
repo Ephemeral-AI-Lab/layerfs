@@ -28,7 +28,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-const HDIUTIL: &str = "/usr/bin/hdiutil";
 const VIRTUAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_CACHED_ROOTS: usize = 16;
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
@@ -137,7 +136,7 @@ impl ApfsCache {
         if !self.work_root.exists() {
             return Vec::new();
         }
-        eject_images_under(&self.work_root, self.helper_wait);
+        layerfs_os::process::eject_images_under(&self.work_root, true, self.helper_wait);
         fs::remove_dir_all(&self.work_root)
             .map(|()| {
                 vec![format!(
@@ -576,52 +575,6 @@ impl ApfsCache {
         for (_, img, man) in items.into_iter().take(drop_n) {
             let _ = fs::remove_file(img);
             let _ = fs::remove_file(man);
-        }
-    }
-}
-
-fn eject_images_under(dir: &Path, limit: Duration) {
-    let Ok(text) = run_checked_pub(HDIUTIL, &["info"], limit) else {
-        return;
-    };
-    let mut prefixes = vec![dir.to_path_buf()];
-    if let Ok(real) = dir.canonicalize() {
-        if real != dir {
-            prefixes.push(real);
-        }
-    }
-    for block in text.split("================================================") {
-        let (mut matched, mut whole, mut mounts) = (false, None, Vec::new());
-        for line in block.lines() {
-            if let Some(rest) = line
-                .strip_prefix("image-path")
-                .or_else(|| line.strip_prefix("shadow-path"))
-            {
-                if let Some((_, val)) = rest.split_once(':') {
-                    let p = Path::new(val.trim());
-                    matched |= prefixes.iter().any(|pre| p.starts_with(pre));
-                }
-            }
-            let trimmed = line.trim();
-            if trimmed.starts_with("/dev/disk") {
-                let mut parts = trimmed.split('\t');
-                if whole.is_none() {
-                    whole = parts.next().map(|s| s.trim().to_owned());
-                } else {
-                    parts.next();
-                }
-                if let Some(mp) = parts.nth(1).map(str::trim).filter(|s| !s.is_empty()) {
-                    mounts.push(PathBuf::from(mp));
-                }
-            }
-        }
-        if matched {
-            for mp in mounts {
-                let _ = layerfs_os::process::unmount_path(&mp, true);
-            }
-            if let Some(dev) = whole {
-                let _ = layerfs_os::process::detach_disk(&dev, true, limit);
-            }
         }
     }
 }

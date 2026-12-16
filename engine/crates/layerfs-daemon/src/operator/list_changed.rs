@@ -82,30 +82,31 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
                 continue;
             }
         }
-        let mut answer = answer(found, [&word, &phase, &since]);
-        if fits(&answer) {
-            return Ok(answer);
+        if let Some(res) = fit_or_halve(answer(found, [&word, &phase, &since]), &mut page) {
+            return res;
         }
-        // an answer one control record cannot hold (#1145): a page is read
-        // again from the same position with half the rows, so `next` still
-        // resumes exactly; the bounded read keeps the entries that fit
-        match page.as_mut() {
-            Some(read) if read.rows > 1 => read.rows /= 2,
-            // one row's entries pass the record: trimming them would let
-            // `next` step past a change, so the page is refused instead
-            Some(_) => {
-                return Err(SdkRefusal {
-                    code: "TooLarge".into(),
-                    message: "one overlay row's changes do not fit one control record; \
-                              list a narrower --path"
-                        .into(),
-                    detail: SdkValue::Null,
-                })
-            }
-            None => {
-                trim(&mut answer);
-                return Ok(answer);
-            }
+    }
+}
+
+fn fit_or_halve(mut reply: SdkValue, page: &mut Option<Page>) -> Option<Answer> {
+    if fits(&reply) {
+        return Some(Ok(reply));
+    }
+    match page.as_mut() {
+        Some(read) if read.rows > 1 => {
+            read.rows /= 2;
+            None
+        }
+        Some(_) => Some(Err(SdkRefusal {
+            code: "TooLarge".into(),
+            message: "one overlay row's changes do not fit one control record; \
+                      list a narrower --path"
+                .into(),
+            detail: SdkValue::Null,
+        })),
+        None => {
+            trim(&mut reply);
+            Some(Ok(reply))
         }
     }
 }
@@ -189,29 +190,23 @@ fn apfs_changed(
     apfs: &crate::workspace::apfs::ApfsExport,
     under: Option<&str>,
     mut page: Option<Page>,
-    [word, phase, since]: [&SdkValue; 3],
+    activity: [&SdkValue; 3],
 ) -> Answer {
     let diff = apfs.diff_summary().map_err(args::failed)?;
-    let prefix = under.map(|u| {
-        let trimmed = u.trim_matches('/');
-        if trimmed.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{trimmed}")
-        }
-    });
+    let prefix = under
+        .map(|u| u.trim_matches('/'))
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("/{u}"));
     let filtered: Vec<_> = diff
         .paths
         .into_iter()
-        .filter(|c| match &prefix {
-            None => true,
-            Some(p) if p == "/" => true,
-            Some(p) => {
-                c.path == *p
+        .filter(|c| {
+            prefix.as_deref().is_none_or(|p| {
+                c.path == p
                     || (c.path.len() > p.len()
-                        && c.path.starts_with(p.as_str())
+                        && c.path.starts_with(p)
                         && c.path.as_bytes()[p.len()] == b'/')
-            }
+            })
         })
         .collect();
     let start = match page.as_ref().and_then(|p| p.from.as_ref()) {
@@ -222,47 +217,16 @@ fn apfs_changed(
         let limit = page.as_ref().map_or(ROWS, |p| p.rows);
         let end = start.saturating_add(limit).min(filtered.len());
         let has_more = end < filtered.len();
-        let partial = has_more && page.is_none();
-        let next = has_more.then(|| Position::Inode(end as u64).text());
-        let entries = filtered[start..end]
-            .iter()
-            .map(|c| {
-                SdkValue::map([
-                    ("path", SdkValue::Text(c.path.clone())),
-                    ("change", SdkValue::text(c.lower_kind())),
-                    (
-                        "type",
-                        SdkValue::text(if c.is_dir { "dir" } else { "file" }),
-                    ),
-                ])
-            })
-            .collect();
-        let mut answer = SdkValue::map([
-            ("entries", SdkValue::List(entries)),
-            ("partial", SdkValue::Bool(partial)),
-            ("next", SdkValue::opt_text(next)),
-            ("activity", word.clone()),
-            ("activityPhase", phase.clone()),
-            ("activitySinceMs", since.clone()),
-        ]);
-        if fits(&answer) {
-            return Ok(answer);
-        }
-        match page.as_mut() {
-            Some(read) if read.rows > 1 => read.rows /= 2,
-            Some(_) => {
-                return Err(SdkRefusal {
-                    code: "TooLarge".into(),
-                    message: "one overlay row's changes do not fit one control record; \
-                              list a narrower --path"
-                        .into(),
-                    detail: SdkValue::Null,
-                })
-            }
-            None => {
-                trim(&mut answer);
-                return Ok(answer);
-            }
+        let found = Changed {
+            entries: filtered[start..end]
+                .iter()
+                .map(|c| (c.path.clone(), c.lower_kind(), c.is_dir))
+                .collect(),
+            partial: has_more && page.is_none(),
+            next: has_more.then(|| Position::Inode(end as u64)),
+        };
+        if let Some(res) = fit_or_halve(answer(found, activity), &mut page) {
+            return res;
         }
     }
 }

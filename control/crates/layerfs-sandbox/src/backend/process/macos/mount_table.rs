@@ -211,43 +211,7 @@ fn disk_image_for_mount(point: &Path) -> Option<String> {
 }
 
 /// Ejects any disk image listed in `hdiutil info` whose backing file lives
-/// under `directory` (e.g. left by a crashed/killed daemon before deleting its
-/// folder), avoiding orphaned `/dev/diskN` nodes.
+/// under `directory` before deleting its folder, avoiding orphaned `/dev/diskN` nodes.
 pub(crate) fn eject_images_under(directory: &Path) {
-    let Ok((true, info)) = output(HDIUTIL, &["info"]) else {
-        return;
-    };
-    let mut prefixes = vec![directory.to_path_buf()];
-    if let Ok(real) = directory.canonicalize() {
-        if real != directory {
-            prefixes.push(real);
-        }
-    }
-    for block in info.split("================================================") {
-        let mut matched = false;
-        let mut whole: Option<String> = None;
-        for line in block.lines() {
-            if let Some(rest) = line
-                .strip_prefix("image-path")
-                .or_else(|| line.strip_prefix("shadow-path"))
-            {
-                if let Some((_, val)) = rest.split_once(':') {
-                    let p = Path::new(val.trim());
-                    if prefixes.iter().any(|pre| p.starts_with(pre)) {
-                        matched = true;
-                    }
-                }
-            }
-            let tok = line.split_whitespace().next().unwrap_or("");
-            if tok.starts_with("/dev/disk") && whole.is_none() {
-                whole = Some(tok.to_owned());
-            }
-        }
-        if matched {
-            if let Some(dev) = whole {
-                // A stopped daemon's leftovers: forced, never past a mounted volume.
-                let _ = layerfs_os::process::detach_disk(&dev, true, DETACH_WAIT);
-            }
-        }
-    }
+    layerfs_os::process::eject_images_under(directory, false, DETACH_WAIT);
 }

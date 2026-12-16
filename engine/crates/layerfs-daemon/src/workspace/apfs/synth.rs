@@ -620,14 +620,18 @@ pub(crate) fn synthesize_root(
     let apsb = patched
         .get_mut(&template.apsb_paddr)
         .ok_or("missing APSB")?;
-    put_u64(apsb, 88, fs_alloc_cnt);
-    put_u64(apsb, 136, fsr.root_oid);
-    put_u64(apsb, 144, ext.root_paddr);
-    put_u64(apsb, 152, template.snap_paddr);
-    put_u64(apsb, 176, next_ino);
-    put_u64(apsb, 184, files.len() as u64);
-    put_u64(apsb, 192, dirs.len().saturating_sub(1) as u64);
-    put_u64(apsb, 200, symlinks.len() as u64);
+    for (off, val) in [
+        (88, fs_alloc_cnt),
+        (136, fsr.root_oid),
+        (144, ext.root_paddr),
+        (152, template.snap_paddr),
+        (176, next_ino),
+        (184, files.len() as u64),
+        (192, dirs.len().saturating_sub(1) as u64),
+        (200, symlinks.len() as u64),
+    ] {
+        put_u64(apsb, off, val);
+    }
     seal_block(apsb);
 
     for nb in [0u64, template.nxsb_cp_paddr] {
