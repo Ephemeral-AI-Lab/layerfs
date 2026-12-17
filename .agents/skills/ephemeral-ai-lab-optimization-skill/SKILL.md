@@ -76,6 +76,7 @@ Spend the cheapest resource on the counted bottleneck where it pays ([trade-offs
 | Audit an agent speedup, split a bundle into commits, or review a perf PR | [audit-and-land.md](references/audit-and-land.md) |
 | Walk one real Commit round-trip fix end-to-end | [end-to-end-example.md](references/end-to-end-example.md) |
 | Check 13 real LayerFS traps (overturned claims, rejected fixes, subtle bugs) | [experiences.md](references/experiences.md) |
+| Study a whole case run with the skill (brief, parallel agents, counts, designs) | [cases/merge-records-on-postgresql.md](cases/merge-records-on-postgresql.md) |
 
 *Conventions:* Examples cite `Ephemeral-AI-Lab/layerfs` (repository links pinned to commit `03bf420c39`; `layerfs-project#N` = internal tracker). Terms: **Workspace** (per-call mounted writable view), **overlay** (Workspace-private SQLite changes), **Store** (committed-history DB: SQLite/PostgreSQL), **Commit** (publishes Workspace to Store), **publication lane** (short serial publish section).
 
