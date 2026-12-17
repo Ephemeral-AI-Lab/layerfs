@@ -691,3 +691,32 @@ fn lost(state: &mut State, error: BackendError) -> BackendError {
     }
     error
 }
+
+impl Session {
+    /// Whether this session has a parallel upload connection pool enabled (#389 stage E).
+    pub(crate) fn upload_pool_enabled(&self) -> bool {
+        self.writable && self.upload_pool.enabled()
+    }
+
+    /// Whether the session's main FIFO writer turn is currently busy.
+    pub(crate) fn is_writer_busy(&self) -> bool {
+        self.admission.is_busy()
+    }
+
+    /// Runs a lock-free pipelined flight on a checked-out connection from
+    /// [`Session::upload_pool`], completely outside the daemon's FIFO writer
+    /// turn (#389 stage E).
+    pub(crate) fn pipeline_on_upload<T>(
+        &self,
+        requests: &[Request<'_>],
+        judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
+    ) -> Result<T, BackendError> {
+        if !self.writable {
+            return Err(BackendError::ReadOnly);
+        }
+        let mut state = self.upload_pool.checkout(&self.connector)?;
+        let res = self.flight(&mut state, requests, None, None, judge);
+        self.upload_pool.checkin(state);
+        res
+    }
+}

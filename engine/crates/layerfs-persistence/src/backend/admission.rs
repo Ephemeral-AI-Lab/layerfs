@@ -57,6 +57,14 @@ pub(crate) struct Turn<'a> {
 }
 
 impl Admission {
+    /// Whether another thread currently holds or is waiting for the writer turn.
+    pub(crate) fn is_busy(&self) -> bool {
+        let Ok(queue) = self.queue.lock() else {
+            return false;
+        };
+        queue.active.is_some() || !queue.pending.is_empty()
+    }
+
     /// Lane ownership is thread-local; only its holder can end it.
     pub(crate) fn held_by_caller(&self) -> Result<bool, BackendError> {
         let queue = self.queue.lock().map_err(|_| BackendError::Unknown)?;

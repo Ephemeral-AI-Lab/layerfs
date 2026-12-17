@@ -12,7 +12,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -501,6 +501,111 @@ pub(crate) struct Session {
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
     pub(crate) closed: AtomicBool,
+    /// Bounded pool of parallel upload/staging connections (#389 stage E),
+    /// bypassing the daemon's FIFO writer turn for lock-free pack & locator
+    /// writes.
+    pub(crate) upload_pool: UploadPool,
+}
+
+/// Bounded pool of lazily-opened ordinary connections for parallel uploads
+/// outside the single FIFO writer turn (#389 stage E).
+pub(crate) struct UploadPool {
+    max_conns: usize,
+    inner: Mutex<UploadPoolInner>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct UploadPoolInner {
+    idle: Vec<State>,
+    total: usize,
+    closed: bool,
+}
+
+impl UploadPool {
+    pub(crate) fn new(writable: bool) -> Self {
+        let max_conns = if !writable {
+            0
+        } else {
+            std::env::var("LAYERFS_PG_UPLOAD_CONNS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8)
+                .min(64)
+        };
+        Self {
+            max_conns,
+            inner: Mutex::new(UploadPoolInner::default()),
+            available: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.max_conns > 0
+    }
+
+    pub(crate) fn checkout(&self, connector: &Connector) -> Result<State, BackendError> {
+        let mut guard = self.inner.lock().map_err(|_| BackendError::Unknown)?;
+        loop {
+            if guard.closed {
+                return Err(BackendError::Closed);
+            }
+            if let Some(state) = guard.idle.pop() {
+                return Ok(state);
+            }
+            if guard.total < self.max_conns {
+                guard.total += 1;
+                drop(guard);
+                match connector.connect_ordinary() {
+                    Ok(ordinary) => {
+                        return Ok(State {
+                            client: super::driver::Driver::Ordinary(ordinary),
+                            statements: HashMap::new(),
+                            quarantined: false,
+                            work: SqlWork {
+                                connects: 1,
+                                ..SqlWork::default()
+                            },
+                            backend: None,
+                            lost: Vec::new(),
+                            closed: 0,
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = self.inner.lock() {
+                            g.total = g.total.saturating_sub(1);
+                            self.available.notify_one();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            guard = self.available.wait(guard).map_err(|_| BackendError::Unknown)?;
+        }
+    }
+
+    pub(crate) fn checkin(&self, state: State) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if !guard.closed && !state.quarantined {
+                guard.idle.push(state);
+            } else {
+                guard.total = guard.total.saturating_sub(1);
+                drop(state);
+            }
+            self.available.notify_one();
+        }
+    }
+
+    pub(crate) fn close_all(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.closed = true;
+            let drained: Vec<State> = guard.idle.drain(..).collect();
+            guard.total = guard.total.saturating_sub(drained.len());
+            self.available.notify_all();
+            drop(guard);
+            drop(drained);
+        }
+    }
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -574,6 +679,7 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(false),
         })
     }
     pub(crate) fn connect(
@@ -622,6 +728,7 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(writable),
         })
     }
 
@@ -767,6 +874,7 @@ impl Session {
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.upload_pool.close_all();
         self.admission.close();
         if let Some(peer) = self.mount_session_if_open() {
             peer.close();
@@ -862,6 +970,7 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(false),
         });
         let probe = self
             .pending_pooler_probe

@@ -107,18 +107,28 @@ fn send(
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
 
-    let release = barrier_leftover(schema);
-    let outcome = session.pipeline_judged(&requests, &release, |replies, trusted| {
-        // Ordinary standalone publication withholds unused IDs if it
-        // cannot confirm rollback, cleanup or completion on the session.
-        let verdict = if held_tail && !trusted {
-            Err(BackendError::Unknown)
-        } else {
-            decide(batch, &replies, trusted, row_index)
-        };
-        let unknown = verdict == Err(BackendError::Unknown);
-        (verdict, unknown)
-    })?;
+    let outcome = if session.upload_pool_enabled() && !session.admission.held_by_caller()? {
+        session.pipeline_on_upload(&requests, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    } else {
+        let release = barrier_leftover(schema);
+        session.pipeline_judged(&requests, &release, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    };
     session.count_fused(outcome.is_ok());
     outcome
 }
