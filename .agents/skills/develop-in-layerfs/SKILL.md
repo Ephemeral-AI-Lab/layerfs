@@ -181,9 +181,14 @@ The user decides. Propose these with their cost, and record the answers
      already exists.
    - Replace or patch a file with `--unchanged-since <commit>`, the Commit
      you read it at (`file read --json` answers it as `commit`): refused
-     `Conflict` if the file changed since. `--expected <head>` only on a
-     build without `--unchanged-since` ([your build](#your-build)): on a
-     busy Branch it refuses for every unrelated Commit.
+     `Conflict` if the file changed between that Commit and the head the
+     call starts from. A Commit that lands while the call runs is merged
+     with it, a text file line by line, and the answer says `merged: true`:
+     only a change to the same lines (or to a binary or oversized file) is
+     refused. `--expected <head>` only on a build without
+     `--unchanged-since` ([your build](#your-build)): on a busy Branch it
+     refuses for every unrelated Commit, and a file call checks it only
+     when it starts, as it does `--unchanged-since`.
    - On `Conflict`, read the file again and redo the change.
    - `file edit` needs no guard: its old text must still be there.
 10. **Check that every write landed before the next step.** A refused write
