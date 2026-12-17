@@ -123,11 +123,13 @@ all keep working state in `Store::merge_records`, so ④ helps all three.
 `merge_roots` and `decide_from`); `branch publish` stamps times and does not
 merge.
 
-| Merge | Today (measured) | ①② free wins (modelled) | + ④ local spill (modelled) |
-| --- | --- | --- | --- |
-| Synthetic, 40k files on one side | 266,850 transactions | ≈100 | ≈100 |
-| dsh `setup` (70,047 files vs 250 paths) | ≈870,000 (estimated from the sampled rate) | ≈100–300 | ≈100–300 |
-| Both sides changed ≈40k files | ≈266,000+ | ≈265,000 | ≈100–1,000 |
+| Case | Today (measured) | Free wins ①②③ (modelled) | + ④ local spill (modelled) | Basis |
+| --- | --- | --- | --- | --- |
+| **Real dsh merge** (70k vs 250 paths) | **4,583 s** (76 min) | **≈2–5 s** | same | walks 250 paths; the time-stamp pass still visits `setup`'s ≈75k changed entries (with `/.lww`), ≈1.5–2 s after ③; ≈100–300 round trips |
+| **Synthetic 60k** (60k vs 1 file), PostgreSQL | **1,052 s** | **≈2–3 s** | same | SQLite profile: whole merge 43.8 s, of which the merge phase is 34.4 s (removed by ①) and stamp lookups 7.0 s (removed by ③); ≈100 round trips |
+| **Synthetic 60k**, SQLite | **43 s** | **≈2–3 s** | same | same profile |
+| **Both sides big** (≈45k vs 45k, different paths) | **≈310 s** (one side of 45k, measured) | **≈300 s**, no real help | **≈20–25 s** | the record work stays; locally it runs like the SQLite Store run of the same size (24.6 s) |
+| `branch publish` of a 70k-file change | not measured (estimated minutes, same record cliff) | about the same | **tens of seconds** | stamping 70k files is inherent; only the spill removes the server round trips |
 
 ## 6. Before and after
 
