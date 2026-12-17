@@ -203,6 +203,8 @@ pub struct ChangeWalk<'a> {
     /// SDK page walks batch incrementally; full consumers batch one directory.
     window: Option<usize>,
     ahead: ReadAhead,
+    /// Prelocates each full-listing window's folder listings (#355).
+    prelocate: bool,
 }
 
 impl Plan {
@@ -399,7 +401,41 @@ impl<'a> ChangeWalk<'a> {
                     .filter(|&limit| limit < WINDOW)
                     .unwrap_or(READ_AHEAD_PAGES),
             ),
+            prelocate: false,
         }
+    }
+
+    /// This walk, for a caller that enters every folder it is handed: each
+    /// window of a full listing (at most [`WINDOW`] names) locates the
+    /// listings of its folders, both sides, in one demand through
+    /// [`AuthenticatedObjects::prelocate`] before they are entered, so
+    /// entering them sends no locate of its own (#355). At most 2 x
+    /// [`WINDOW`] ids, dropped with the window. A planned walk is unchanged:
+    /// it enters only the folders that changed. The walk is depth first, so
+    /// when a window's first folder holds more entries than the reader's
+    /// locator cache, the others' prelocated listings can be evicted before
+    /// they are entered; each then locates its listing on its own, as
+    /// without this.
+    pub fn prelocating(mut self) -> Self {
+        self.prelocate = true;
+        self
+    }
+
+    /// The listing roots of the folders in `ready`, both sides, in one
+    /// demand; fewer than two are left to the reads.
+    fn prelocate_listings(&self, ready: &VecDeque<Child>) -> ContentResult<()> {
+        let mut ids: Vec<ObjectId> = ready
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().flatten())
+            .filter(|entry| entry.value.kind == InodeKind::Directory)
+            .map(|entry| entry.value.content_root)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 {
+            return Ok(());
+        }
+        self.reader.prelocate(&ids)
     }
 
     /// Enters the two root directories; the roots themselves are not yielded.
@@ -489,6 +525,7 @@ impl<'a> ChangeWalk<'a> {
                 return Ok(None);
             };
             if frame.ready.is_empty() {
+                let full = matches!(frame.children, Children::Full(_));
                 let names = match &mut frame.children {
                     Children::Full(listings) => self.refill(listings)?,
                     Children::Planned(plan) => {
@@ -496,6 +533,9 @@ impl<'a> ChangeWalk<'a> {
                     }
                 };
                 frame.ready = self.bound(names)?;
+                if self.prelocate && full {
+                    self.prelocate_listings(&frame.ready)?;
+                }
             }
             let Some((name, [left, right])) = frame.ready.pop_front() else {
                 continue;

@@ -52,6 +52,8 @@ pub struct ChainProvider {
     pub asked: Mutex<Vec<Vec<ObjectId>>>,
     /// Runs before the next publication, as another writer would.
     pub before_publish: Mutex<Option<Step>>,
+    /// The next chain locate fails with this, once.
+    pub fail_locate: Mutex<Option<PersistenceError>>,
 }
 impl ChainProvider {
     pub fn new(inner: Arc<MemoryMetadata>) -> Self {
@@ -69,6 +71,7 @@ impl ChainProvider {
             batched: false,
             asked: Mutex::new(Vec::new()),
             before_publish: Mutex::new(None),
+            fail_locate: Mutex::new(None),
         }
     }
     pub fn calls(&self, name: &str) -> usize {
@@ -93,6 +96,9 @@ impl PackPersistence for ChainProvider {
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
     ) -> Result<(), PersistenceError> {
+        if let Some(error) = self.fail_locate.lock().unwrap().take() {
+            return Err(error);
+        }
         self.asked.lock().unwrap().push(roots.to_vec());
         self.inner.locate(roots, rows)?;
         chains.chains.clear();

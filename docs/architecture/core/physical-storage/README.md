@@ -146,6 +146,12 @@ keeps its Store open across Saves.
                         (a Save answers its pending, deferred, resolved and
                         sealed objects from memory; it never seals or
                         reserves for a lookup); an absent id is no answer
+ Save::prelocate(ids)   a plain Save with batched chain reads only
+                        (PostgreSQL; nothing on SQLite, nothing on a Save
+                        that joins metadata reads): begin_demand, then 1
+                        plain locate per 4,096 ids of those the Save does not
+                        hold; locators into the LocatorCache; no body read; a
+                        failure makes the Save terminal (#355 merge walk)
  read_objects(ids)      <= 4,096 ids, <= 32 MiB canonical (read_objects_within:
                         <= the caller's budget, checked before any fetch)
    1 locate     LocatorCache, then PackPersistence::locate_chains (<= 4,096 ids)

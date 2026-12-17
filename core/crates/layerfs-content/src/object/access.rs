@@ -73,6 +73,19 @@ pub trait AuthenticatedObjects {
         Ok(None)
     }
 
+    /// Locates `ids` in one bounded demand ahead of their reads, so that
+    /// the reads that follow send no locate of their own (#355, a merge
+    /// walk's window of directory listings). It reads and keeps no object
+    /// bytes beyond what the provider's existing bounded caches keep, and
+    /// it is advisory: a later read of any id answers exactly as it would
+    /// without it. Its failure is the caller's, as a failed read's is, and
+    /// is never followed by a second attempt. Default: nothing, the answer
+    /// of a provider whose locate is a function call or that has none.
+    fn prelocate(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        let _ = ids;
+        Ok(())
+    }
+
     /// [`Self::read_canonical_batch_scoped`] of objects whose canonical
     /// lengths add up to at most `bytes`, refused when they do not. A
     /// provider that knows its lengths before it fetches refuses there;
