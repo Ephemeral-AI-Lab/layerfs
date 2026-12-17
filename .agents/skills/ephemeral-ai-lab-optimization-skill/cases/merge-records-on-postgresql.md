@@ -123,6 +123,16 @@ all keep working state in `Store::merge_records`, so ④ helps all three.
 `merge_roots` and `decide_from`); `branch publish` stamps times and does not
 merge.
 
+Server transactions per merge:
+
+| Merge | Today (measured) | ①② free wins (modelled) | + ④ local spill (modelled) |
+| --- | --- | --- | --- |
+| Synthetic, 40k files on one side | 266,850 transactions | ≈100 | ≈100 |
+| dsh `setup` (70,047 files vs 250 paths) | ≈870,000 (estimated from the sampled rate) | ≈100–300 | ≈100–300 |
+| Both sides changed ≈40k files | ≈266,000+ | ≈265,000 | ≈100–1,000 |
+
+Wall time per case:
+
 | Case | Today (measured) | Free wins ①②③ (modelled) | + ④ local spill (modelled) | Basis |
 | --- | --- | --- | --- | --- |
 | **Real dsh merge** (70k vs 250 paths) | **4,583 s** (76 min) | **≈2–5 s** | same | walks 250 paths; the time-stamp pass still visits `setup`'s ≈75k changed entries (with `/.lww`), ≈1.5–2 s after ③; ≈100–300 round trips |
