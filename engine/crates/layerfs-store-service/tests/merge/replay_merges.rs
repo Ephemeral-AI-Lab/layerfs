@@ -109,6 +109,9 @@ fn recorded_branch_merges_merge_again() {
         owner_config,
     )
     .unwrap();
+    opened
+        .store
+        .set_merge_scratch(layerfs_persistence::MergeScratch::local(directory.clone()));
     let service = StoreService::new(opened, &owner);
     // With `LAYERFS_355_VIEW_DIR`, each merge's decoded view (or refusal) is
     // written to `<index>.txt` there, for comparing two builds (#355 M1).

@@ -139,8 +139,17 @@ impl StoreService {
     }
 
     /// Serves Store calls over `opened`; the overlay owner starts over
-    /// `template` when the first file-changing call needs it.
+    /// `template` when the first file-changing call needs it. Merges spill
+    /// past their resident bound to the template's folder, this process's
+    /// own (never the Store).
     fn later(opened: OpenedStore, template: &Path) -> Self {
+        if let Some(folder) = template.parent() {
+            opened
+                .store
+                .set_merge_scratch(layerfs_persistence::MergeScratch::local(
+                    folder.to_path_buf(),
+                ));
+        }
         Self::serving(opened, Overlay::Later(template.to_path_buf()), CALLS)
     }
 

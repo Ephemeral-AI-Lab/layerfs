@@ -276,6 +276,21 @@ Callers in the engine:
 | Commit merge before the lane (`merge_candidate`) | `Ours` | `Theirs` | none | merge records |
 | Commit merge in the publication lane (`merge_in_lane`) | `Theirs` | `Theirs` | `LANE_MERGE_PATHS` (1,024) | none |
 
+Merge records are one operation's working state, kept by the process doing
+the work and never sent to the Store (`Store::merge_records`,
+[`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs)):
+in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
+file of that one operation in the folder of the process's overlay template,
+which goes with the operation; a merge costs the Store no transaction on
+either engine. Four operations use them, at five call sites:
+
+| Call | Records for |
+| --- | --- |
+| `branch.merge` | the merge of the roots, then the time stamps of the merged root (`branch.merge.time`) |
+| `branch.merge` with merge units | reverting each unit to the side it takes (`merge_units`, `units.revert`) |
+| Commit merge before the lane (`merge_candidate`) | the merge of the roots |
+| `branch.publish` | the time stamps of the published root (`branch.publish.time`) |
+
 ## Revert
 
 Merge units let `branch.merge` take a group of paths whole from one side

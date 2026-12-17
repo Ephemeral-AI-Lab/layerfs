@@ -46,13 +46,6 @@ impl PostgresStorage {
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         self.session.diagnostics().map_err(Into::into)
     }
-    /// Merge build records over this writer connection's temporary tables
-    /// (#506 d); writable sessions only.
-    pub fn merge_scratch(&self) -> crate::MergeScratch {
-        crate::MergeScratch {
-            session: crate::storage::merge_records::Scratch::Postgres(self.session.clone()),
-        }
-    }
     /// Whether this idle session can still serve a mount (#64): it was not
     /// quarantined and its connection still stands, judged locally (#768: a
     /// connection the server closed, by a restart, a terminated backend or

@@ -123,7 +123,7 @@ pub fn detect(home: &Path) -> Result<Layout, SdkRefusal> {
 
 /// LayerFS's own top-level names in a home (the Home README's top-level
 /// names): every path it builds there starts with one of them.
-pub const OWN: [&str; 11] = [
+pub const OWN: [&str; 12] = [
     "layerfs.json",
     "layerfs.lock",
     "generation",
@@ -135,6 +135,7 @@ pub const OWN: [&str; 11] = [
     "trace",
     "secret",
     "run",
+    "tmp",
 ];
 
 /// The top-level folders the home reserves for integrations (the Home

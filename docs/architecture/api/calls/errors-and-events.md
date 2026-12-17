@@ -89,6 +89,18 @@ its code (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`,
 `Unknown`) with `detail.phase`
 ([`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) `refusal`).
 
+A merge past the 8 MiB resident bound of its records spills them to a
+private local file ([Merge records](../../engine/store/README.md#merge-records)).
+A refusal of that spill (`branch.merge`, `branch.publish`, and a `file`
+call whose Commit merges onto a moved head) carries its class as its code:
+`Capacity` for a full disk; `Failed` for a write past a quota or file size
+limit; `Unavailable` for a spill folder removed or unwritable after
+assembly, or a Store opened without one; `Unsupported` for a folder missing
+or not on a local disk at assembly. Its message names the folder in words,
+never Rust Debug text
+([`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs)
+`merge_failure`, `spill_refusal`).
+
 ### Refusal order
 
 Refusals that come before any effect, in the order a call meets them

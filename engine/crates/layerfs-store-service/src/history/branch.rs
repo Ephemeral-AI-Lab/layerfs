@@ -452,7 +452,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         let (merged, scratch) = merged.map_err(args::failed)?;
         let merged = merged.map_err(|error| match (hints.failure.take(), scratch) {
             (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::failed(failure),
+            (None, Some(failure)) => args::merge_failure(failure),
             (None, None) => args::content(error),
         })?;
         store.note_merge(&merged);
@@ -554,7 +554,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     })
     .map_err(args::failed)?;
     let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::failed(failure),
+        Some(failure) => args::merge_failure(failure),
         None => args::content(error),
     })?;
     if newer.is_some() && !stamped.content_changed {
@@ -868,7 +868,7 @@ fn publication_root(
     })
     .map_err(args::failed)?;
     let stamped = stamped.map_err(|error| match scratch {
-        Some(failure) => args::failed(failure),
+        Some(failure) => args::merge_failure(failure),
         None => args::content(error),
     })?;
     let saved = save.finish().map_err(args::failed)?;

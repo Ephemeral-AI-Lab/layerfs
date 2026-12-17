@@ -167,6 +167,17 @@ pub fn worker_log(root: &Path) -> PathBuf {
     log_dir(root).join("worker.log")
 }
 
+/// `tmp/` (0700): the private folders of this home's Store calls (their
+/// overlay templates and merge spill files) when the system's temporary
+/// directory is not on a local disk, such as a `/tmp` on tmpfs. Each
+/// process removes its own folder when it closes the Store and holds an
+/// `flock` on it until then; a folder whose process ended without closing
+/// (a kill) is unlocked, and the next process that makes a folder here
+/// removes it.
+pub fn temporary_dir(home: &Path) -> PathBuf {
+    home.join("tmp")
+}
+
 /// `trace/`.
 pub fn trace_dir(home: &Path) -> PathBuf {
     home.join("trace")

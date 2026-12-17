@@ -13,8 +13,8 @@
 //! migrates nothing: a schema version 2, 3, 4 or 5 Store is refused by name
 //! and any other schema mismatch is `Integrity` (2.0 has no backward
 //! compatibility; `store upgrade` converts versions 3, 4 and 5).
-//! A merge's records live in the writer connection's temporary tables
-//! (`merge_records.rs`), not here.
+//! A merge's records never reach the server: they stay in the merging
+//! process and spill to a private local file (`storage/merge_spill.rs`).
 use super::session::{connection::Session, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;

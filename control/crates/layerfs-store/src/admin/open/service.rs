@@ -8,13 +8,18 @@
 //! filesystem that does not carry SQLite locks), every Store call fails
 //! `Unsupported` with its reason. There is no other route.
 //!
-//! The private overlays file-changing calls construct through live in this
-//! process's temporary directory, under a random name so a directory left by
-//! a crashed process with the same pid, or by another copy of the addon in
-//! this process, never blocks the open (#436). They are removed with the
-//! service; a process that ends without closing leaves its own. Each call
-//! runs once: a refused or failed call returns its own error, nothing is sent
-//! again.
+//! The private overlays file-changing calls construct through live in a
+//! private folder of this process, under a random name so a directory left
+//! by a crashed process with the same pid, or by another copy of the addon in
+//! this process, never blocks the open (#436): in its temporary directory
+//! when that is on a local disk, else in the home's `tmp/`, so neither the
+//! overlay template nor the merges that spill beside it take RAM (a `TMPDIR`
+//! on tmpfs). The folder is chosen by that rule alone, never switched on an
+//! error. They are removed with the service. Each live service holds an
+//! exclusive `flock` on its folder; a process that ends without closing
+//! leaves its folder unlocked, and the next process that makes one in the
+//! same folder removes it. Each call runs once: a refused or failed call
+//! returns its own error, nothing is sent again.
 use crate::admin::open::args::{OpenArgs, ROUTING};
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, Outcome};
@@ -50,8 +55,8 @@ struct Opened {
     owner: Route,
     service: Arc<StoreService>,
     clients: usize,
-    /// This service's private overlay directory.
-    directory: PathBuf,
+    /// This service's private overlay directory, locked while it lives.
+    private: Private,
 }
 
 /// A Store occupies its slot from reservation through physical release.
@@ -118,8 +123,8 @@ pub(crate) fn transition<T, R>(
 /// Opens the Store at `store` for this process, or refuses.
 fn open(store: &Path, args: &OpenArgs, owner: Route) -> Result<Opened, SdkRefusal> {
     let identity = crate::admin::record::identity::identity(args)?;
-    let directory = overlay_directory()?;
-    let template = directory.join("overlay.sqlite");
+    let private = overlay_directory(args)?;
+    let template = private.directory.join("overlay.sqlite");
     let opened = match identity.kind {
         crate::admin::record::identity::Kind::Sqlite => {
             StoreService::open_direct(store, &identity.binding, identity.cursor_key, &template)
@@ -148,28 +153,227 @@ fn open(store: &Path, args: &OpenArgs, owner: Route) -> Result<Opened, SdkRefusa
             owner,
             service: Arc::new(service),
             clients: 0,
-            directory,
+            private,
         }),
         Err(refusal) => {
-            let _ = std::fs::remove_dir_all(&directory);
+            let _ = std::fs::remove_dir_all(&private.directory);
             Err(refusal)
         }
     }
 }
 
-/// A new private overlay directory in this process's temporary directory,
-/// under a random name (#436), readable only by its owner.
-fn overlay_directory() -> Result<PathBuf, SdkRefusal> {
-    let directory = std::env::temp_dir().join(format!(
-        "layerfs-store-{}-{}",
+/// A new private overlay directory under a random name (#436), readable
+/// only by its owner: the folder of the service's overlay template, where
+/// its merges also spill past their resident bound, in the parent
+/// [`private_parent`] chooses. A parent or a folder that cannot be made
+/// refuses the open `Failed`, naming it: nothing else is tried. A host that
+/// runs a Store service (the SDK's, the host worker's) calls it once and
+/// keeps the [`Private`] for the service's life.
+pub fn overlay_directory(args: &OpenArgs) -> Result<Private, SdkRefusal> {
+    let (parent, home_tmp) = private_parent(args);
+    let cannot = |error: std::io::Error| {
+        failed(format!(
+            "the Store's private folder in {} cannot be made: {error}",
+            parent.display()
+        ))
+    };
+    if home_tmp {
+        if let Err(error) = private_folder(&parent) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(cannot(error));
+            }
+        }
+    }
+    private_in(&parent).map_err(cannot)
+}
+
+/// Where a Store service's private folder goes, by rule alone, and whether
+/// it is the home's `tmp/` (made 0700 if missing): this process's temporary
+/// directory when that is on a local disk filesystem
+/// ([`layerfs_persistence::local_filesystem`], the check SQLite Stores
+/// pass); else the home's `tmp/` when the home is one of this build's (its
+/// `layerfs.json`) or a worker's own root, so a `TMPDIR` on tmpfs (`/tmp` on
+/// several Linux distributions) or a container's overlay is not used; else
+/// the temporary directory, as when no home is named or found, or the
+/// home's layout cannot be read (no usable home: the folder is never refused
+/// for want of one). A parent that is not on a local disk still takes the
+/// folder: the Store opens, and its merges past their resident bound are
+/// refused naming why (`MergeScratch::local`), never spilled to RAM or
+/// anywhere else.
+fn private_parent(args: &OpenArgs) -> (PathBuf, bool) {
+    use layerfs_home::disk::layout::{detect, Layout};
+    let temporary = std::env::temp_dir();
+    if layerfs_persistence::local_filesystem(&temporary).is_ok() {
+        return (temporary, false);
+    }
+    let home = match &args.home {
+        Some(home) => Some(home.clone()),
+        None => layerfs_home::disk::root::home(None).ok(),
+    };
+    match home {
+        Some(home) if matches!(detect(&home), Ok(Layout::Current(_) | Layout::WorkerRoot)) => {
+            (layerfs_home::disk::paths::temporary_dir(&home), true)
+        }
+        _ => (temporary, false),
+    }
+}
+
+/// The start of a private folder's name. Only builds that lock their folder
+/// make it: an older build's `layerfs-store-<pid>-<random>` folder, never
+/// locked though its process may live, never matches, and is left to the
+/// system's cleanup of its temporary directory.
+const PRIVATE: &str = "layerfs-store-v2-";
+
+/// The start of a private folder's name until its lock is taken: a sweep
+/// never opens it, so it never meets a `layerfs-store-v2-*` folder that is
+/// not yet locked ([`fresh_private`]).
+const PENDING: &str = ".layerfs-store-pending-";
+
+/// A Store service's private folder, live while this value is: it holds an
+/// exclusive `flock` on the folder, which the process's end releases however
+/// it ends (a kill too), in any PID namespace. The service keeps it for its
+/// life and puts its overlay template and its merges' spill files in
+/// [`Private::directory`]; a host that runs a Store service of its own makes
+/// one with [`overlay_directory`], or [`private_in`] for a parent it chose.
+/// Dropping it unlocks the folder, which the next sweep in its parent then
+/// removes.
+pub struct Private {
+    /// The folder, `<parent>/layerfs-store-v2-<pid>-<random>`.
+    pub directory: PathBuf,
+    held: std::fs::File,
+}
+
+impl Drop for Private {
+    /// Releases the lock explicitly: a child another thread forks meanwhile
+    /// shares the descriptor until its exec, and would keep a closed
+    /// folder locked (F-053).
+    fn drop(&mut self) {
+        layerfs_home::lock::flock::unlock(&self.held);
+    }
+}
+
+/// The private folder of a Store service whose host chose the parent (the
+/// SDK's and the host worker's go through [`overlay_directory`]).
+///
+/// Makes a new private folder in `parent` and takes its lock, then removes
+/// every other `layerfs-store-v2-*` folder of this user there whose lock it
+/// can take: one a process left when it ended without closing its Store (a
+/// kill), in whichever parent [`overlay_directory`] picked, `TMPDIR` too. A
+/// live folder's lock is never taken, so it is never removed, in any PID
+/// namespace; a folder of another user is never touched. No lock on `parent`
+/// is taken (a shared `/tmp` is any user's to lock): a new folder is locked
+/// under a name no sweep reads before it takes its `layerfs-store-v2-*`
+/// name ([`fresh_private`]), so concurrent opens in one parent never sweep
+/// each other's. The sweep runs only where it can trust the lock and the
+/// path ([`sweepable`]); elsewhere the folder is made all the same.
+pub fn private_in(parent: &Path) -> std::io::Result<Private> {
+    let private = fresh_private(parent)?;
+    sweep_private(parent, &private.directory);
+    Ok(private)
+}
+
+/// A new locked folder in `parent`, in one attempt that fails only when the
+/// system refuses a step. The folder is made as `.layerfs-store-pending-*`,
+/// which no sweep opens, locked, then renamed within `parent` to its
+/// `layerfs-store-v2-*` name: the rename keeps the folder and its lock, so a
+/// sweep only ever meets it locked. A process that ends between the folder's
+/// creation and its rename leaves an empty pending folder, which nothing
+/// removes: a sweep cannot tell it from one another process is still
+/// locking, and an empty 0700 folder costs nothing.
+fn fresh_private(parent: &Path) -> std::io::Result<Private> {
+    let name = format!(
+        "{}-{}",
         std::process::id(),
-        layerfs_protocol::sdk::hex(&layerfs_home::record::token::random()?[..12])
-    ));
+        layerfs_protocol::sdk::hex(
+            &layerfs_home::record::token::random()
+                .map_err(|refusal| std::io::Error::other(refusal.message))?[..12]
+        )
+    );
+    let pending = parent.join(format!("{PENDING}{name}"));
+    let directory = parent.join(format!("{PRIVATE}{name}"));
+    private_folder(&pending)?;
+    let locked =
+        open_directory(&pending).and_then(|held| {
+            match layerfs_home::lock::flock::try_lock(&held, true)? {
+                true => Ok(held),
+                false => Err(std::io::Error::other(format!(
+                    "{} is locked by another process",
+                    pending.display()
+                ))),
+            }
+        });
+    let held = locked
+        .and_then(|held| std::fs::rename(&pending, &directory).map(|()| held))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir(&pending);
+        })?;
+    Ok(Private { directory, held })
+}
+
+/// Whether a sweep can trust `parent`. Its `flock`s must cover every process
+/// that reaches it ([`layerfs_persistence::one_kernel`]: not NFS or SMB). And
+/// no other user may rename its entries, since a folder is removed by its
+/// path after its lock is taken: `parent` is this user's and writable by no
+/// one else, or sticky (`/tmp`) and owned by root or this user, where only an
+/// entry's owner (or the folder's) moves it. Mode bits only: extended ACLs on
+/// `parent` are assumed absent.
+fn sweepable(parent: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(folder) = std::fs::metadata(parent) else {
+        return false;
+    };
+    let me = layerfs_home::lock::flock::euid();
+    let mine = folder.uid() == me && folder.mode() & 0o022 == 0;
+    let sticky = folder.mode() & 0o1000 != 0 && (folder.uid() == 0 || folder.uid() == me);
+    (mine || sticky) && layerfs_persistence::one_kernel(parent)
+}
+
+/// Removes each `layerfs-store-v2-*` folder of this user in `parent`, other
+/// than `own`, whose lock it can take, where [`sweepable`].
+fn sweep_private(parent: &Path, own: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    if !sweepable(parent) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let me = layerfs_home::lock::flock::euid();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == own || !entry.file_name().to_string_lossy().starts_with(PRIVATE) {
+            continue;
+        }
+        let Ok(left) = open_directory(&path) else {
+            continue;
+        };
+        if left.metadata().map_or(true, |folder| folder.uid() != me) {
+            continue;
+        }
+        if layerfs_home::lock::flock::try_lock(&left, true).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// A folder opened to hold its `flock`, never following a link.
+fn open_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_DIRECTORY | libc::O_NOFOLLOW,
+    );
+    options.open(path)
+}
+
+/// Makes `folder`, readable only by its owner; an existing one is an error.
+fn private_folder(folder: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&directory).map_err(failed)?;
-    Ok(directory)
+    builder.create(folder)
 }
 
 fn with_upgrade_fix(
@@ -234,10 +438,10 @@ pub(crate) fn open_postgres_read(args: &OpenArgs) -> Result<StoreService, SdkRef
 /// A writable PostgreSQL service over new sessions, held by a host worker
 /// between CLI writes (#819 P-B, [`crate::backend::postgresql::pool`]), with its own
 /// private overlay directory, which the caller removes after closing it.
-pub(crate) fn open_postgres_write(args: &OpenArgs) -> Result<(StoreService, PathBuf), SdkRefusal> {
+pub(crate) fn open_postgres_write(args: &OpenArgs) -> Result<(StoreService, Private), SdkRefusal> {
     let identity = crate::admin::record::identity::identity(args)?;
-    let directory = overlay_directory()?;
-    let template = directory.join("overlay.sqlite");
+    let private = overlay_directory(args)?;
+    let template = private.directory.join("overlay.sqlite");
     let opened = crate::backend::postgresql::open::open_postgres_held(
         args.postgresql.as_ref(),
         &identity,
@@ -245,9 +449,9 @@ pub(crate) fn open_postgres_write(args: &OpenArgs) -> Result<(StoreService, Path
     )
     .map_err(|refusal| with_upgrade_fix(args, &identity, refusal));
     match opened {
-        Ok(service) => Ok((service, directory)),
+        Ok(service) => Ok((service, private)),
         Err(refusal) => {
-            let _ = std::fs::remove_dir_all(&directory);
+            let _ = std::fs::remove_dir_all(&private.directory);
             Err(refusal)
         }
     }
@@ -344,7 +548,7 @@ fn close_service(opened: Opened) -> Result<(), SdkRefusal> {
             "a host call still holds the Store service",
         )),
     };
-    let removed = std::fs::remove_dir_all(&opened.directory).map_err(failed);
+    let removed = std::fs::remove_dir_all(&opened.private.directory).map_err(failed);
     closed.and(removed)
 }
 

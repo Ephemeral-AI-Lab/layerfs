@@ -90,6 +90,12 @@ impl Fixture {
         )
         .unwrap();
         let owner = Owner::start(&host.directory.join("overlay.sqlite"), profile, config).unwrap();
+        // Merges spill to the overlay template's folder, as the product's.
+        opened
+            .store
+            .set_merge_scratch(layerfs_persistence::MergeScratch::local(
+                host.directory.clone(),
+            ));
         let service = StoreService::new(opened, &owner);
         Self {
             host,

@@ -32,6 +32,11 @@ fn reads_create_no_overlay_template_and_the_first_write_does() {
     )
     .unwrap();
     assert!(!template.exists(), "the open creates no overlay template");
+    assert_eq!(
+        service.store.merge_spill_directory(),
+        Some(fixture.directory.as_path()),
+        "merges spill beside the overlay template"
+    );
 
     let main = ("branch", SdkValue::text("main"));
     call(

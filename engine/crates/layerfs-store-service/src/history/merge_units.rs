@@ -87,7 +87,7 @@ pub(crate) fn decide(
             .map_err(args::failed)?;
         let reverted = reverted.map_err(|error| match (hints.failure.take(), scratch) {
             (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::failed(failure),
+            (None, Some(failure)) => args::merge_failure(failure),
             (None, None) => args::content(error),
         })?;
         for report in &mut reports {

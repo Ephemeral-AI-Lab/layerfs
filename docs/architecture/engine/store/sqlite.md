@@ -662,12 +662,16 @@ from one thread.
 
 ## Merge records
 
+A merge's records never reach the Store file on either engine: they stay in
+the merging process and spill past their resident bound to a private local
+file ([Store: merge records](README.md#merge-records)). The `merge_operation`
+and `merge_record` tables stay in the schema until the next Store format
+step drops them, with this sweep, the doctor's check and compaction's checks.
+
 | Rule | Value | Source |
 | --- | --- | --- |
-| Owner | A merge registers an owner row with a random token; every job checks owner and token in the same statement, so a removed owner is never read as empty | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/merge_records.rs) |
-| Resident first | Records stay in memory up to `RESIDENT_BYTES` (8 MiB) with no statement | same |
-| Spilled | Then a write-back buffer of `BUFFER_BYTES` (256 KiB), flushed in one write | same |
-| Lease | `MERGE_LEASE` 600 s; writable open sweeps expired owners | same |
+| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs) |
+| Lease sweep | `MERGE_LEASE` 600 s; a writable open removes rows an older process's merge left, so they never block compaction | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/merge_records.rs) |
 
 ## Related
 

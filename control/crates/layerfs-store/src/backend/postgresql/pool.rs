@@ -84,8 +84,8 @@ pub enum Kind {
 /// private overlay directory when dropped.
 pub struct Session {
     service: Option<StoreService>,
-    /// A write session's private overlay directory.
-    overlay: Option<PathBuf>,
+    /// A write session's private overlay directory, locked while it lives.
+    overlay: Option<crate::admin::open::service::Private>,
 }
 
 impl Session {
@@ -121,7 +121,7 @@ impl Drop for Session {
             let _ = service.close();
         }
         if let Some(overlay) = self.overlay.take() {
-            let _ = std::fs::remove_dir_all(overlay);
+            let _ = std::fs::remove_dir_all(&overlay.directory);
         }
     }
 }
