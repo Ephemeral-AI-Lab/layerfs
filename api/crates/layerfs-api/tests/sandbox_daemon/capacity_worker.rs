@@ -156,9 +156,9 @@ fn refused(code: &str, message: &str, detail: SdkValue) -> SdkValue {
     )])
 }
 
-/// A worker that answers its secret, reads one request and refuses it with
+/// A worker that answers its secret, reads one request and replies with
 /// `answer`, counting the requests it read.
-fn refusing_worker(answer: SdkValue) -> (SocketAddr, Arc<AtomicUsize>) {
+fn replying_worker(answer: SdkValue) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let asked = Arc::new(AtomicUsize::new(0));
@@ -189,8 +189,36 @@ fn refusing_worker(answer: SdkValue) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 #[test]
+fn a_paged_workspace_from_an_older_worker_has_a_null_id() {
+    let row = map(&[
+        ("workspace", t("s1:dev")),
+        ("sandbox", t("s1")),
+        ("branch", t("dev")),
+    ]);
+    let page = map(&[
+        ("items", SdkValue::List(vec![row])),
+        ("more", SdkValue::Bool(false)),
+    ]);
+    let (endpoint, asked) = replying_worker(map(&[("value", page)]));
+    let home = tempdir("old-worker");
+    home::open(&home).unwrap();
+    home_records(&home, endpoint);
+    sandbox_record(&home);
+    let detail = [("detail", SdkValue::Bool(true))];
+    let answer = call(&home, "workspace.list", &detail).unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let Some(SdkValue::List(items)) = answer.get("items") else {
+        panic!("{answer:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].get_text("workspace"), Some("s1:dev"));
+    assert_eq!(items[0].get("id"), Some(&SdkValue::Null));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_full_pool_s_get_reads_the_worker_route_like_the_forwarded_one() {
-    let (endpoint, asked) = refusing_worker(full_pool());
+    let (endpoint, asked) = replying_worker(full_pool());
     let home = tempdir("full");
     home::open(&home).unwrap();
     home_records(&home, endpoint);
@@ -230,7 +258,7 @@ fn another_capacity_or_a_busy_refusal_still_fails_the_get() {
         ("Capacity", SdkValue::map([("resource", t("store_lock"))])),
         ("Busy", SdkValue::Null),
     ] {
-        let (endpoint, asked) = refusing_worker(refused(code, "the pool says so", detail));
+        let (endpoint, asked) = replying_worker(refused(code, "the pool says so", detail));
         let home = tempdir("other");
         home::open(&home).unwrap();
         home_records(&home, endpoint);
@@ -250,7 +278,7 @@ fn a_capacity_on_a_slot_that_observed_no_counts_still_fails_the_get() {
     // counts, so it is not a full pool's notice and the get must fail as it
     // did before rather than answer an invented `not_answering`
     let detail = SdkValue::map([("phase", t("receive"))]);
-    let (endpoint, asked) = refusing_worker(refused("Capacity", "a slot said so", detail));
+    let (endpoint, asked) = replying_worker(refused("Capacity", "a slot said so", detail));
     let home = tempdir("phase");
     home::open(&home).unwrap();
     home_records(&home, endpoint);

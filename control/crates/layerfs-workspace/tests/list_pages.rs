@@ -304,6 +304,10 @@ fn a_worker_prefix_merges_with_interleaved_local_sandboxes_at_the_byte_boundary(
     )
     .unwrap();
     assert_eq!(rows(&first, "items", "workspace"), ["a:w", "b:w"]);
+    assert_eq!(
+        rows(&first, "items", "id"),
+        [format!("{:064x}", 1), format!("{:064x}", 2)]
+    );
     let second = list(
         &fx.0,
         &ListRequest {
@@ -315,6 +319,10 @@ fn a_worker_prefix_merges_with_interleaved_local_sandboxes_at_the_byte_boundary(
     )
     .unwrap();
     assert_eq!(rows(&second, "items", "workspace"), ["c:w", "d:w"]);
+    assert_eq!(
+        rows(&second, "items", "id"),
+        [format!("{:064x}", 3), format!("{:064x}", 1)]
+    );
     assert_eq!(second.get("next_cursor"), Some(&SdkValue::Null));
     server.join().unwrap();
 }

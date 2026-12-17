@@ -114,9 +114,11 @@ fn source(tag: &str) -> PathBuf {
     folder
 }
 
-/// Forks `branch` from main in `project`, mounts it in Sandbox `sandbox`,
-/// runs one command that writes `file`, commits and unmounts; then reads
-/// `file` back from the Store.
+/// Forks `branch` from main in `project` and mounts it in Sandbox `sandbox`;
+/// checks that `workspace.list` (long form only) and `sandbox.get` answer
+/// the mount's `id`, unmounts, mounts again under the same name and checks a
+/// new `id`. Then runs one command that writes `file`, commits and unmounts,
+/// and reads `file` back from the Store.
 fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
     ok(
         home,
@@ -127,16 +129,44 @@ fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
             ("from", t("main")),
         ],
     );
-    let mounted = ok(
-        home,
-        "workspace.mount",
-        &[
-            ("project", t(project)),
-            ("branch", t(branch)),
-            ("sandbox", t(sandbox)),
-        ],
-    );
-    let ws = mounted.get_text("workspace").unwrap().to_owned();
+    // Runs both where the home keeps the records and through a machine worker.
+    let mount = || {
+        let mounted = ok(
+            home,
+            "workspace.mount",
+            &[
+                ("project", t(project)),
+                ("branch", t(branch)),
+                ("sandbox", t(sandbox)),
+                ("detail", SdkValue::Bool(true)),
+            ],
+        );
+        let ws = mounted.get_text("workspace").unwrap();
+        let id = mounted.get_text("id").unwrap();
+        let scope = [("sandbox", t(sandbox))];
+        let detail = [("sandbox", t(sandbox)), ("detail", SdkValue::Bool(true))];
+        for (call, field, args, expected) in [
+            ("workspace.list", "items", &scope[..], None),
+            ("workspace.list", "items", &detail[..], Some(t(id))),
+            ("sandbox.get", "workspaces", &detail[..], Some(t(id))),
+        ] {
+            let answer = ok(home, call, args);
+            let Some(SdkValue::List(rows)) = answer.get(field) else {
+                panic!("{call}: {answer:?}");
+            };
+            let row = rows
+                .iter()
+                .find(|r| r.get_text("workspace") == Some(ws))
+                .unwrap_or_else(|| panic!("{call}: no row for {ws}: {answer:?}"));
+            assert_eq!(row.get("id"), expected.as_ref(), "{call}: {row:?}");
+        }
+        (ws.to_owned(), id.to_owned())
+    };
+    let (ws, id) = mount();
+    ok(home, "workspace.unmount", &[("workspace", t(&ws))]);
+    let (again, next) = mount();
+    assert_eq!(ws, again);
+    assert_ne!(id, next);
     let ran = ok(
         home,
         "workspace.exec",

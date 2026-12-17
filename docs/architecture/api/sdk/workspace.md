@@ -84,15 +84,23 @@ Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 | short | `items`; when set: `next_cursor`, `not_listed` |
 | long | `items, next_cursor, not_listed` |
 | `items[]` short | `workspace`, `branch`; when set: `caller`, `running` |
-| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at, caller, running, commands` |
+| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at, caller, running, commands, id` |
 | `not_listed[]` short | `sandbox`, `message`; when set: `blocked_by`, `reason` |
 | `not_listed[]` long | `sandbox, blocked_by, reason, message` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-The handle of every mounted Workspace, to find one again. It reads Workspace
-records: the home's own for a Sandbox on the host machine or one reached directly,
-and one request to each other ready machine's worker for the records it
-keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+The handle of every mounted Workspace, to find one again. For a Sandbox on
+the host machine or one reached directly, the list reads the home's
+Workspace records; for every other ready machine it asks that machine's
+worker once for the records it keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+
+The long form adds the Workspace instance `id`, the one `workspace mount`
+and `sandbox get` answer. Mounting again under the same name gives a new
+`id`; a row from a worker of an earlier build, which sends none, shows
+`id: null`. A page ends early, with a cursor, once its rows pass 64 KiB as
+the long form counts them, `id` included, whichever form the call answers
+in.
+
 A Sandbox whose machine, or which itself, is not ready is named in
 `not_listed` with `blocked_by`; one whose worker did not answer with
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
