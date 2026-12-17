@@ -406,8 +406,13 @@ impl PackPersistence for PostgresStorage {
             .run(false, |tx| metadata::signatures::read(tx, out))
     }
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
+        // #389 stage B: `UPDATE store_policy ... WHERE id=1 RETURNING ...` is
+        // atomic on its own row and generation-fenced under `lock_timeout`;
+        // taking `store_lane` here serialized reservations behind publications.
         self.session
-            .run(true, |tx| metadata::allocation::reserve(tx, request))
+            .run_as::<_, PersistenceError>(Mode::Admit, |tx| {
+                metadata::allocation::reserve(tx, request)
+            })
     }
     /// Every ranged read is a round trip, so a pack up to the pack limit is
     /// taken whole in one statement and kept for the next demands.
