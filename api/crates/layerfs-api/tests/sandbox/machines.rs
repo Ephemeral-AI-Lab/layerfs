@@ -114,9 +114,11 @@ fn source(tag: &str) -> PathBuf {
     folder
 }
 
-/// Forks `branch` from main in `project`, mounts it in Sandbox `sandbox`,
-/// runs one command that writes `file`, commits and unmounts; then reads
-/// `file` back from the Store.
+/// Forks `branch` from main in `project` and mounts it in Sandbox `sandbox`;
+/// checks that `workspace.list` (long form only) and `sandbox.get` answer
+/// the mount's `id`, unmounts, mounts again under the same name and checks a
+/// new `id`. Then runs one command that writes `file`, commits and unmounts,
+/// and reads `file` back from the Store.
 fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
     ok(
         home,
@@ -155,7 +157,7 @@ fn work(home: &Path, project: &str, sandbox: &str, branch: &str, file: &str) {
             let row = rows
                 .iter()
                 .find(|r| r.get_text("workspace") == Some(ws))
-                .unwrap();
+                .unwrap_or_else(|| panic!("{call}: no row for {ws}: {answer:?}"));
             assert_eq!(row.get("id"), expected.as_ref(), "{call}: {row:?}");
         }
         (ws.to_owned(), id.to_owned())

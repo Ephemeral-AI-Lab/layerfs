@@ -89,14 +89,18 @@ Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 | `not_listed[]` long | `sandbox, blocked_by, reason, message` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-The long form includes the Workspace instance `id` returned by
-`workspace mount` and `sandbox get`. Mounting again under the same name
-gives a new `id`. A row from an older worker that omits the id shows
-`id: null`.
+The handle of every mounted Workspace, to find one again. For a Sandbox on
+the host machine or one reached directly, the list reads the home's
+Workspace records; for every other ready machine it asks that machine's
+worker once for the records it keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
 
-For a Sandbox on the host machine or one reached directly, the list uses
-the home's Workspace records. It requests the records from each other
-ready machine's worker once ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+The long form adds the Workspace instance `id`, the one `workspace mount`
+and `sandbox get` answer. Mounting again under the same name gives a new
+`id`; a row from a worker of an earlier build, which sends none, shows
+`id: null`. A page ends early, with a cursor, once its rows pass 64 KiB as
+the long form counts them, `id` included, whichever form the call answers
+in.
+
 A Sandbox whose machine, or which itself, is not ready is named in
 `not_listed` with `blocked_by`; one whose worker did not answer with
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
