@@ -162,7 +162,7 @@ pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "store_policy", "store_policy_small_file_threshold_bytes_check", "CHECK (small_file_threshold_bytes >= 131072 AND small_file_threshold_bytes <= 1048576)"),
     ("C", "store_policy", "store_policy_whole_file_delta_max_depth_check", "CHECK (whole_file_delta_max_depth >= 0 AND whole_file_delta_max_depth <= 50)"),
     ("C", "store_totals", "store_totals_canonical_check", "CHECK (canonical >= 0)"),
-    ("C", "store_totals", "store_totals_id_check", "CHECK (id = 1)"),
+    ("C", "store_totals", "store_totals_id_check", "CHECK (((id >= 1) AND (id <= 64)))"),
     ("C", "store_totals", "store_totals_init_bytes_check", "CHECK (init_bytes >= 0)"),
     ("C", "store_totals", "store_totals_init_canonical_check", "CHECK (init_canonical >= 0)"),
     ("C", "store_totals", "store_totals_init_entries_check", "CHECK (init_entries >= 0)"),

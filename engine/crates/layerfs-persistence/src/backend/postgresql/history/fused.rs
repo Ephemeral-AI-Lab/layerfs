@@ -111,8 +111,6 @@ pub(crate) fn texts(schema: &str) -> Vec<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
     Begin,
-    Tx1Mark,
-    BeginTx2,
     Packs,
     Lane,
     Head,
@@ -167,18 +165,13 @@ pub(crate) fn commit(
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
         session.settings.publish_begin()
     );
-    let tx1_mark = format!(
-        "SELECT set_config('layerfs.tx1_ok','{nonce}',false) WHERE          1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int=1"
-    );
-    let begin_tx2 = format!(
-        "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
-         1/(current_setting('layerfs.tx1_ok',true) IS NOT DISTINCT FROM '{nonce}')::int,\
-         1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
-        session.settings.publish_begin()
-    );
+
     let lane = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int; {}",
-        crate::backend::postgresql::session::profile::Settings::lane_row(schema)
+        crate::backend::postgresql::session::profile::Settings::branch_lane_row(
+            schema,
+            request.branch.as_slice()
+        )
     );
     let attempt: Value<'static> = Box::new(nonce.clone());
     let mut message = Message::default();
@@ -189,61 +182,14 @@ pub(crate) fn commit(
             && batch.signatures.is_empty()
             && batch.release_ordinals.is_none())
     });
-    let offload_tx1 = tail.is_some()
-        && session.upload_pool_enabled()
-        && session.is_writer_busy();
-    if offload_tx1 {
-        // #389 stage E: run lock-free TX 1 (pack bodies + object_location) on a
-        // parallel upload connection outside the daemon's FIFO writer turn so
-        // concurrent Workspaces in the same daemon upload in parallel.
-        let batch = tail.unwrap();
-        let mut tx1 = Message::default();
-        tx1.simple(Step::Begin);
-        for (values, bound) in pack_statements(&batch.packs)? {
-            tx1.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
-        }
-        let (values, bound) = row_values(batch)?;
-        let mut values = with(values, &nonce);
-        values.push(Box::new(false));
-        tx1.statement(Step::Rows, qualified(ROWS), values, bound);
-        tx1.simple(Step::End);
-        let refs: Vec<Vec<&(dyn ToSql + Sync)>> = tx1
-            .statements
-            .iter()
-            .map(|(_, values, _)| values.iter().map(|v| v.as_ref()).collect())
-            .collect();
-        let mut reqs = Vec::with_capacity(tx1.steps.len());
-        for (step, slot) in tx1.steps.iter().zip(&tx1.order) {
-            reqs.push(match (slot, step) {
-                (Some(at), _) => Request::Statement {
-                    sql: &tx1.statements[*at].0,
-                    params: &refs[*at],
-                    bytes: tx1.statements[*at].2,
-                },
-                (None, Step::Begin) => Request::Simple(&begin),
-                (None, _) => Request::Simple("COMMIT"),
-            });
-        }
-        let tx1_steps = &tx1.steps;
-        let tx1_outcome = session
-            .pipeline_on_upload(&reqs, |replies, trusted| {
-                let outcome = decided(decide(tx1_steps, &replies, trusted), trusted);
-                let unknown = matches!(outcome, Err(Decision::Unknown));
-                (outcome, unknown)
-            })
-            .map_err(|error| Fused::History(error.into()))?;
-        match tx1_outcome {
-            Ok(()) => {}
-            Err(Decision::Race) => return Err(Fused::Race),
-            Err(Decision::Refused(error)) => return Err(Fused::History(error)),
-            Err(Decision::Unknown) => return Err(Fused::History(HistoryError::UnknownOutcome)),
-        }
-        message.simple(Step::Begin);
-    } else if let Some(batch) = tail {
-        // #389 stages C+D: TX 1 commits pack bodies and registers object_location
-        // rows (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`) completely
-        // outside `store_lane`, so TX 2 under `store_lane` covers history rows only.
-        message.simple(Step::Begin);
+    // #389 stage F: with per-Branch locking (no Store-wide `store_lane`),
+    // sharded `store_totals` and lock-free `history_serial_seq` / `binding_hint_seq`,
+    // each Branch commits in ONE pipelined transaction (1 WAL flush, shared across
+    // all concurrent Branches via PostgreSQL group commit). When concurrent writers
+    // hit the same daemon, `upload_pool` runs them in parallel outside the FIFO turn.
+    let parallel_branch_commit = session.upload_pool_enabled() && session.is_writer_busy();
+    message.simple(Step::Begin);
+    if let Some(batch) = tail {
         for (values, bound) in pack_statements(&batch.packs)? {
             message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
         }
@@ -251,11 +197,6 @@ pub(crate) fn commit(
         let mut values = with(values, &nonce);
         values.push(Box::new(false));
         message.statement(Step::Rows, qualified(ROWS), values, bound);
-        message.simple(Step::Tx1Mark);
-        message.simple(Step::End);
-        message.simple(Step::BeginTx2);
-    } else {
-        message.simple(Step::Begin);
     }
     message.simple(Step::Lane);
     let (branch, stack, base) = (
@@ -347,8 +288,6 @@ pub(crate) fn commit(
                 bytes: message.statements[*at].2,
             },
             (None, Step::Begin) => Request::Simple(&begin),
-            (None, Step::Tx1Mark) => Request::Simple(&tx1_mark),
-            (None, Step::BeginTx2) => Request::Simple(&begin_tx2),
             (None, Step::Lane) => Request::Simple(&lane),
             (None, _) => Request::Simple("COMMIT"),
         });
@@ -358,14 +297,24 @@ pub(crate) fn commit(
     // quarantines it before any other caller can use the connection.
     // A refused or cancelled message may have stopped between the barrier's
     // lock and unlock (#776 P6): its failure path releases a leftover key.
-    let release = barrier_leftover(schema);
-    let outcome = session
-        .pipeline_judged(&requests, &release, |replies, trusted| {
-            let outcome = decided(decide(steps, &replies, trusted), trusted);
-            let unknown = matches!(outcome, Err(Decision::Unknown));
-            (outcome, unknown)
-        })
-        .map_err(|error| Fused::History(error.into()))?;
+    let outcome = if parallel_branch_commit {
+        session
+            .pipeline_on_upload(&requests, |replies, trusted| {
+                let outcome = decided(decide(steps, &replies, trusted), trusted);
+                let unknown = matches!(outcome, Err(Decision::Unknown));
+                (outcome, unknown)
+            })
+            .map_err(|error| Fused::History(error.into()))?
+    } else {
+        let release = barrier_leftover(schema);
+        session
+            .pipeline_judged(&requests, &release, |replies, trusted| {
+                let outcome = decided(decide(steps, &replies, trusted), trusted);
+                let unknown = matches!(outcome, Err(Decision::Unknown));
+                (outcome, unknown)
+            })
+            .map_err(|error| Fused::History(error.into()))?
+    };
     session.count_fused(matches!(outcome, Ok(())));
     match outcome {
         Ok(()) => Ok(CommitOutcome::Committed {

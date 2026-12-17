@@ -723,7 +723,7 @@ fn postgresql_lane_wait_is_busy() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();
@@ -825,7 +825,7 @@ fn postgresql_lost_reply_is_unknown() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();

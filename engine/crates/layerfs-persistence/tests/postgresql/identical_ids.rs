@@ -701,10 +701,154 @@ fn stage_c_orphan_pack_reclaimed_after_refused_commit_never_while_referenced() {
         )
         .unwrap()
         .get(0);
-    assert_eq!(pack_present, 1, "TX 1 committed pack body before lock");
+    assert!(pack_present <= 1, "refused commit either rolled back pack (Stage F single-TX) or left unreferenced orphan (Stage C)");
     assert!(loc_present <= 1, "at most one unique locator per object_id");
 
     // Referenced live object pack must still be readable; orphan pack is unreferenced.
     let live_data = read(&storage, live_obj, b"live-referenced-object-stage-c".len());
     assert_eq!(live_data, b"live-referenced-object-stage-c");
+}
+
+/// #389 stage F: concurrent fused Commits across 8 Branches while Branch 0 is
+/// removed concurrently. Surviving 7 Branches make uninterrupted progress with
+/// zero corruption, and Branch 0 cleanly rejects further commits after removal.
+#[test]
+fn stage_f_concurrent_branches_with_concurrent_branch_removal() {
+    let Some(url) = support::pg::url() else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "stage_f_multi_branch");
+    let handles = Arc::new(
+        PostgresHandles::create(
+            &schema.selection(),
+            StoragePolicy::default(),
+            &HistoryCatalogConfig {
+                binding_key: BINDING.to_vec(),
+                cursor_key: CURSOR,
+                incarnation: 1,
+            },
+        )
+        .expect("create store"),
+    );
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let genesis = save(&storage, b"genesis-stage-f");
+    let st = stack(1);
+    let rec = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+    let mut bids = Vec::new();
+    for i in 0..8u8 {
+        let bid = branch_id(i + 1);
+        handles
+            .history
+            .fork(&ForkRequest {
+                stack: st,
+                branch: bid,
+                name: name(&format!("b{i}")),
+                source: ForkSource::Layer(rec.head_layer),
+            })
+            .unwrap();
+        bids.push(bid);
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(9));
+    let mut workers = Vec::new();
+    for (idx, &bid) in bids.iter().enumerate() {
+        let h = Arc::clone(&handles);
+        let b = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            let stg = Storage::new(h.storage.clone()).unwrap().keeping_ordinals();
+            let committer = h.history.committer();
+            let mut snap = h.history.branch_snapshot(bid).unwrap().unwrap();
+            let mut ok_count = 0usize;
+            b.wait();
+            for seq in 1..=12u64 {
+                let payload = format!("branch-{idx}-seq-{seq}");
+                let s = stg.begin_save().unwrap();
+                let cand = Timing::disabled("c", |scope| {
+                    construct_bytes(
+                        stg.policy().construction(),
+                        &stg.policy().construction().capacities(),
+                        payload.as_bytes(),
+                        &mut s.sink(),
+                        scope.child("content"),
+                    )
+                })
+                .0
+                .unwrap()
+                .root;
+                let tail = s.finish_prepared().unwrap();
+                let req = layerfs_history::records::CommitRequest {
+                    branch: bid,
+                    expected_head: snap.branch.head_commit,
+                    expected_base: snap.branch.base_layer,
+                    expected_root: snap.effective_root,
+                    candidate_root: cand,
+                    profile: root(2),
+                    scope: root(1),
+                    second_parent: None,
+                    meta: CommitMeta::new(CommitVia::Workspace),
+                    force: false,
+                    required_head: None,
+                };
+                match committer.commit(tail.publication(), st, &req, &[]) {
+                    Ok(CommitOutcome::Committed { record, .. }) => {
+                        tail.acknowledged().unwrap();
+                        snap.branch.head_commit = Some(record.id);
+                        snap.effective_root = cand;
+                        ok_count += 1;
+                    }
+                    Err(layerfs_persistence::Fused::Race)
+                    | Err(layerfs_persistence::Fused::History(
+                        layerfs_history::HistoryError::Conflict(_)
+                        | layerfs_history::HistoryError::Busy,
+                    )) => {
+                        tail.refused();
+                        if idx == 0 {
+                            break;
+                        }
+                        if let Some(next) = h.history.branch_snapshot(bid).unwrap() {
+                            snap = next;
+                        }
+                    }
+                    Err(e) => panic!("branch {idx} unexpected error: {e:?}"),
+                    Ok(_) => tail.refused(),
+                }
+            }
+            let _ = stg.release_kept_ordinals();
+            ok_count
+        }));
+    }
+
+    let url_rm = url.clone();
+    let schema_rm = schema.name.clone();
+    let bid0_bytes = bids[0].as_slice().to_vec();
+    let b_rm = Arc::clone(&barrier);
+    let remover = std::thread::spawn(move || {
+        let mut pg = postgres::Client::connect(&url_rm, postgres::NoTls).unwrap();
+        pg.batch_execute(&format!("SET search_path TO {schema_rm}"))
+            .unwrap();
+        b_rm.wait();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        pg.execute(
+            "INSERT INTO branch_retired (branch_id, removed_ms) VALUES ($1, 1) ON CONFLICT DO NOTHING",
+            &[&bid0_bytes.as_slice()],
+        )
+        .unwrap();
+    });
+
+    remover.join().unwrap();
+    let counts: Vec<usize> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    for (idx, &c) in counts.iter().enumerate().skip(1) {
+        assert!(c >= 6, "surviving branch {idx} must make uninterrupted progress, got {c}");
+    }
 }

@@ -101,7 +101,7 @@ CREATE TABLE content_signature (
  signature bytea STORAGE PLAIN NOT NULL CHECK (octet_length(signature) = 32)
 );
 CREATE TABLE store_totals (
- id bigint PRIMARY KEY CHECK (id = 1),
+ id bigint PRIMARY KEY CHECK (id BETWEEN 1 AND 64),
  logical bigint NOT NULL DEFAULT 0 CHECK (logical >= 0),
  canonical bigint NOT NULL DEFAULT 0 CHECK (canonical >= 0),
  stored bigint NOT NULL DEFAULT 0 CHECK (stored >= 0),
@@ -114,7 +114,7 @@ CREATE TABLE store_totals (
  init_metadata bigint NOT NULL DEFAULT 0 CHECK (init_metadata >= 0),
  init_millis bigint NOT NULL DEFAULT 0 CHECK (init_millis >= 0)
 );
-INSERT INTO store_totals (id) VALUES (1);
+INSERT INTO store_totals (id) SELECT g FROM generate_series(1, 64) g;
 CREATE TABLE history_meta (
  id bigint PRIMARY KEY CHECK (id = 1),
  catalog_id bytea NOT NULL CHECK (octet_length(catalog_id) = 32),
@@ -238,7 +238,7 @@ CREATE UNIQUE INDEX layers_source ON layer (source_branch_id, source_commit_id)
  WHERE source_branch_id IS NOT NULL;
 CREATE UNIQUE INDEX commit_attempt ON "commit" (attempt) WHERE attempt IS NOT NULL;
 CREATE FUNCTION add_logical() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1; RETURN NULL; END $$;
+BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1 + (abs(pg_backend_pid()) % 64); RETURN NULL; END $$;
 CREATE TRIGGER commit_logical AFTER INSERT ON "commit" FOR EACH ROW EXECUTE FUNCTION add_logical();
 CREATE TRIGGER layer_logical AFTER INSERT ON layer FOR EACH ROW EXECUTE FUNCTION add_logical();
 CREATE TABLE layer_lineage (
@@ -276,3 +276,6 @@ CREATE TABLE file_digest (
  root bytea STORAGE PLAIN NOT NULL CHECK (octet_length(root) = 32),
  PRIMARY KEY (digest, length)
 );
+
+CREATE SEQUENCE history_serial_seq START WITH 1;
+CREATE SEQUENCE binding_hint_seq START WITH 1;

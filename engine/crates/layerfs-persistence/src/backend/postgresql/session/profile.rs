@@ -111,6 +111,20 @@ impl Settings {
         )
     }
 
+    /// #389 stage F: per-Branch row lock instead of the Store-wide `store_lane`,
+    /// so commits on different Branches never block one another.
+    pub(crate) fn branch_lane_row(schema: &str, branch: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(branch.len() * 2);
+        for b in branch {
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!(
+            "SELECT 1 FROM {schema}.branch WHERE branch_id = decode('{hex}','hex') FOR NO KEY UPDATE; {}",
+            lane_barrier(schema)
+        )
+    }
+
     /// Appended to the `BEGIN` of a write nested in this thread's held lane:
     /// the barrier key, held shared until the transaction ends, so a new lane
     /// holder's barrier waits for this write (see [`lane_barrier`]).

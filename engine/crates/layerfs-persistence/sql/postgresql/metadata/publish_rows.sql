@@ -16,7 +16,7 @@ ON CONFLICT (object_id) DO NOTHING
 RETURNING object_id,canonical_length), 
 added AS (SELECT coalesce(sum(canonical_length),0)::bigint AS n FROM ins), 
 totals AS (UPDATE store_totals SET canonical=store_totals.canonical+added.n,stored=store_totals.stored+$7::bigint,metadata=store_totals.metadata+$8::bigint 
-FROM added WHERE store_totals.id=1 AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)), 
+FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)), 
 values_ AS (INSERT INTO inode_value_block(first_ordinal,last_ordinal,body) 
 SELECT n.f,n.l,n.b FROM unnest($9::bigint[],$18::bigint[],$10::bytea[]) n(f,l,b) WHERE NOT EXISTS (
 SELECT 1 FROM inode_value_block x WHERE x.first_ordinal=(SELECT max(y.first_ordinal) FROM inode_value_block y 

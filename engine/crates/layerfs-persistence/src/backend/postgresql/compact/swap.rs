@@ -361,8 +361,7 @@ const ROW_COLUMNS: &str = "h.catalog_incarnation,h.next_history_serial,p.next_pa
 
 fn row_tables(schema: &str) -> String {
     format!(
-        "FROM {schema}.history_meta h, {schema}.store_policy p, {schema}.store_totals t \
-         WHERE h.id=1 AND p.id=1 AND t.id=1"
+        "FROM {schema}.history_meta h, {schema}.store_policy p,          (SELECT coalesce(sum(logical),0)::bigint AS logical,                  coalesce(sum(canonical),0)::bigint AS canonical,                  coalesce(sum(stored),0)::bigint AS stored,                  coalesce(sum(metadata),0)::bigint AS metadata           FROM {schema}.store_totals) t          WHERE h.id=1 AND p.id=1"
     )
 }
 

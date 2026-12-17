@@ -285,6 +285,18 @@ fn recognize_6(context: &mut Context) -> Result<Option<&'static str>, UpgradeErr
 /// transaction after the duplicate pre-check and verified in message 2's
 /// `verify` block, so the step inside the transaction only records schema 7.
 fn apply_6(context: &mut Context) -> Result<(), UpgradeError> {
+    context.text.push_str(
+        "CREATE SEQUENCE IF NOT EXISTS history_serial_seq START WITH 1;
+         SELECT setval('history_serial_seq', (SELECT next_history_serial FROM history_meta WHERE id = 1), false);
+         CREATE SEQUENCE IF NOT EXISTS binding_hint_seq START WITH 1;
+         SELECT setval('binding_hint_seq', coalesce((SELECT max(seq) FROM binding_hint_block), 0) + 1, false);
+         ALTER TABLE store_totals DROP CONSTRAINT store_totals_id_check;
+         ALTER TABLE store_totals ADD CONSTRAINT store_totals_id_check CHECK (id BETWEEN 1 AND 64);
+         INSERT INTO store_totals (id) SELECT g FROM generate_series(2, 64) g ON CONFLICT (id) DO NOTHING;
+         CREATE OR REPLACE FUNCTION add_logical() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1 + (abs(pg_backend_pid()) % 64); RETURN NULL; END $$;
+",
+    );
     let source = frozen::source_v7(context.acquisition);
     let columns = frozen::columns_v7(context.acquisition, context.upgraded);
     record(context, 7, &source, &columns)
