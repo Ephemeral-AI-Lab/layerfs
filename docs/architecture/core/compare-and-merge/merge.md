@@ -179,7 +179,9 @@ An advance that brings no file contents still fast-forwards to the incoming
 node, its times included ([`branch.merge`](../../api/sdk/branch.md#branchmerge)).
 The timestamp pass skips equal inode and directory pages,
 keeps its work in bounded merge records, and rewrites metadata with the
-existing inode formats. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
+existing inode formats. With `/.lww` rules, the restamp of files ours
+changed reads the base→ours, ours→result and base→theirs inode differences
+in one serial order and looks no serial up. [Timestamp construction](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)
 
 The stamp is the caller's wall clock, advanced past any later time a
 changed file already holds, never a time derived from the sides: output
