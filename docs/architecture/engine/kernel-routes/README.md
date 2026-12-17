@@ -364,8 +364,10 @@ When APFSX is selected (`serving.rs::assemble_export`), `ExportServing` enables:
   [`build.rs`](../../../../core/crates/layerfs-content/src/file/mapping/build.rs))
   also parallelizes chunk encoding/hashing across 64-chunk waves (`>= 8` chunks,
   up to 6 `std::thread::scope` threads) while preserving sequential order and
-  object IDs. Small updates (`<= 256` items) run `update_filesystem` with in-memory ordering (`None`), while larger
-  updates spill to `FileBacking`. Commit runs directly through
+  object IDs. `commit.rs` runs `update_filesystem` with `LazyFileBacking`,
+  keeping updates that stay within the 4,096-row pending map in memory with zero
+  scratch directory I/O and lazily creating/cleaning `ord-*` run storage when
+  changes or zero-count subtree releases spill. Commit runs directly through
   `BoundWorkspace::commit_direct` without staging payloads through
   `overlay.sqlite`.
 - **Teardown, asynchronous confirmed `DiskEjector` & crash cleanup (`ejector.rs`):**

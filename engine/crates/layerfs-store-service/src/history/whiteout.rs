@@ -27,8 +27,8 @@ use crate::store::{BoundWorkspace, CommitError, PortError, Store};
 use layerfs_content::compare::tree::join;
 use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
-    update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemResources,
-    FilesystemRootId, PathName,
+    construction::reference_count::LazyFileBacking, update_filesystem, DirectoryUpdate,
+    FilesystemInput, FilesystemObjects, FilesystemResources, FilesystemRootId, PathName,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError};
@@ -38,7 +38,12 @@ use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRe
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::Save;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+static NEXT_ORD: AtomicU64 = AtomicU64::new(1);
 
 /// Why a derived tree could not be built.
 #[derive(Debug)]
@@ -362,9 +367,15 @@ fn derived(
         new_inodes: &[],
         resources: FilesystemResources::default(),
     };
+    let ord_dir = std::env::temp_dir().join(format!(
+        "layerfs-whiteout-ord-{}-{}",
+        std::process::id(),
+        NEXT_ORD.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut backing = LazyFileBacking::new(&ord_dir);
     let mut sink = save.sink();
     let mut objects = FilesystemObjects::new(reader, &mut sink);
-    Ok(update_filesystem(&mut objects, &input, None)?.root)
+    Ok(update_filesystem(&mut objects, &input, Some(&mut backing))?.root)
 }
 
 /// The root of `node` with every entry the markers hide there removed.
