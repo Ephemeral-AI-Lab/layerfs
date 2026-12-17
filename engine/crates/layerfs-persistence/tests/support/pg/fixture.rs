@@ -110,9 +110,48 @@ impl FixtureDb {
             .query_one(
                 "SELECT md5(coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT c.relname||'.'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnum AS d \
                    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace \
-                   WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped) s),'') \
+                   WHERE n.nspname=$1 AND c.relname <> 'object_location_object_id' AND a.attnum>0 AND NOT a.attisdropped) s),'') \
                  ||coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT conname||pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE connamespace=$1::text::regnamespace) s),'') \
                  ||coalesce((SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname=$1),''))",
+                &[&SCHEMA],
+            )
+            .unwrap()
+            .get(0);
+        parts.push(format!("schema:{schema}"));
+        parts.join("\n")
+    }
+
+    /// Like [`Self::digest`], but excludes `object_location_object_id` from
+    /// the index hash so tests can assert that every table row, column,
+    /// constraint and other index stayed unchanged even if the pre-transaction
+    /// `CREATE UNIQUE INDEX CONCURRENTLY` step already ran before a `Busy`,
+    /// cancel or connection cut.
+    pub fn digest_ignoring_concurrent_index(&self) -> String {
+        let mut client = self.client();
+        let tables: Vec<String> = client
+            .query(
+                "SELECT table_name FROM information_schema.tables                  WHERE table_schema = $1 AND table_type = 'BASE TABLE' ORDER BY table_name",
+                &[&SCHEMA],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        let mut parts = Vec::new();
+        for table in tables {
+            let row = client
+                .query_one(
+                    &format!(
+                        "SELECT coalesce(md5(string_agg(t::text, ',' ORDER BY t::text)),'-') FROM {SCHEMA}.\"{table}\" t"
+                    ),
+                    &[],
+                )
+                .unwrap();
+            parts.push(format!("{table}:{}", row.get::<_, String>(0)));
+        }
+        let schema: String = client
+            .query_one(
+                "SELECT md5(coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT c.relname||'.'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnum AS d                    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace                    WHERE n.nspname=$1 AND c.relname <> 'object_location_object_id' AND a.attnum>0 AND NOT a.attisdropped) s),'')                  ||coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT conname||pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE connamespace=$1::text::regnamespace) s),'')                  ||coalesce((SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname=$1 AND indexname <> 'object_location_object_id'),''))",
                 &[&SCHEMA],
             )
             .unwrap()

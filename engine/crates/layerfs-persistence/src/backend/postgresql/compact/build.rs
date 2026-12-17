@@ -343,6 +343,7 @@ pub(crate) fn build(
         tx.batch(&format!(
             "CREATE INDEX object_location_prefix ON {scratch}.object_location \
              ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint));\
+             CREATE UNIQUE INDEX object_location_object_id ON {scratch}.object_location (object_id);\
              ALTER TABLE {scratch}.object_location \
              ADD FOREIGN KEY (pack_id) REFERENCES {scratch}.pack(pack_id);\
              ANALYZE {scratch}.pack; ANALYZE {scratch}.object_location;"

@@ -450,3 +450,124 @@ fn hints_and_digests_in_arrays_read_back_as_on_sqlite() {
         assert_eq!(engine.file_roots(&asked[2..3]).unwrap(), vec![None]);
     }
 }
+
+/// #389 stage A: two concurrent writers registering the exact same `object_id`
+/// without holding `store_lane` produce exactly one `object_location` row via
+/// `UNIQUE (object_id)` + `ON CONFLICT (object_id) DO NOTHING`; a raw duplicate
+/// insert without `ON CONFLICT` is refused with `23505` (`unique_violation`).
+#[test]
+fn two_writers_same_object_without_lane_enforces_unique_locator() {
+    let Some(url) = support::pg::url() else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "stage_a_unique");
+    let _handles = PostgresHandles::create(
+        &schema.selection(),
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+        .expect("create schema-7 store");
+
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    setup
+        .batch_execute(&format!("SET search_path TO {}", schema.name))
+        .unwrap();
+    let dir = vec![0u8; 24];
+    let body = vec![0u8; 64];
+    let digest = [7u8; 32];
+    for pack_id in [1i64, 2i64] {
+        setup
+            .execute(
+                "INSERT INTO pack (pack_id, domain, digest, length, body, directory)                  VALUES ($1, 1, $2, $3, $4, $5)",
+                &[&pack_id, &&digest[..], &(body.len() as i64), &body, &dir],
+            )
+            .unwrap();
+    }
+
+    let obj_id = [0x42u8; 32];
+    let prefix_key = i64::from_be_bytes(obj_id[..8].try_into().unwrap());
+    let publish_sql = include_str!("../../sql/postgresql/metadata/publish_rows.sql");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let run_writer = |pack_id: i64| {
+        let url = url.clone();
+        let schema_name = schema.name.clone();
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+            client
+                .batch_execute(&format!("SET search_path TO {schema_name}"))
+                .unwrap();
+            let ids: Vec<&[u8]> = vec![&obj_id[..]];
+            let roles: Vec<i64> = vec![1];
+            let lengths: Vec<i64> = vec![64];
+            let packs: Vec<i64> = vec![pack_id];
+            let groups: Vec<i64> = vec![0];
+            let records: Vec<i64> = vec![0];
+            let stored: i64 = 64;
+            let metadata: i64 = 0;
+            let ordinals: Vec<i64> = vec![];
+            let bodies: Vec<&[u8]> = vec![];
+            let first: i64 = 0;
+            let count: i64 = 0;
+            let release = false;
+            let slots: Vec<i64> = vec![];
+            let stamps: Vec<i64> = vec![];
+            let signed: Vec<&[u8]> = vec![];
+            let digests: Vec<&[u8]> = vec![];
+            let lasts: Vec<i64> = vec![];
+            let keys: Vec<i64> = vec![prefix_key];
+            let signed_keys: Vec<i64> = vec![];
+            let bases: Vec<Option<&[u8]>> = vec![None];
+            let base_keys: Vec<Option<i64>> = vec![None];
+
+            barrier.wait();
+            // Intentionally does NOT lock store_lane: schema UNIQUE + ON CONFLICT
+            // must keep object_location unique under concurrent writers.
+            let rows = client
+                .query(
+                    publish_sql,
+                    &[
+                        &ids, &roles, &lengths, &packs, &groups, &records, &stored, &metadata,
+                        &ordinals, &bodies, &first, &count, &release, &slots, &stamps, &signed,
+                        &digests, &lasts, &keys, &signed_keys, &bases, &base_keys,
+                    ],
+                )
+                .expect("publish_rows with ON CONFLICT must not error");
+            rows.len()
+        })
+    };
+
+    let t1 = run_writer(1);
+    let t2 = run_writer(2);
+    let n1 = t1.join().unwrap();
+    let n2 = t2.join().unwrap();
+    assert_eq!(n1 + n2, 1, "exactly one writer wins: n1={n1}, n2={n2}");
+
+    let total: i64 = setup
+        .query_one(
+            "SELECT count(*) FROM object_location WHERE object_id = $1",
+            &[&&obj_id[..]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 1, "exactly one locator row must exist");
+
+    // Raw duplicate insert without ON CONFLICT must fail with 23505.
+    let err = setup
+        .execute(
+            "INSERT INTO object_location              (object_id, role, canonical_length, pack_id, group_number, record_number, ancestors)              VALUES ($1, 1, 64, 2, 0, 0, ''::bytea)",
+            &[&&obj_id[..]],
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.code().map(|c| c.code()),
+        Some("23505"),
+        "raw duplicate insert must hit UNIQUE constraint: {err:?}"
+    );
+}

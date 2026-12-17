@@ -72,14 +72,14 @@ fn message_two_is_one_query_frame_and_one_wait() {
         report.work,
         UpgradeWork {
             connects: 1,
-            round_trips: 2,
+            round_trips: 4,
             write_transactions: 1
         }
     );
     assert_eq!(
         wire(&tap),
-        (1, 2, 0),
-        "upgraded: 1 connection, 2 Query frames, no extended protocol"
+        (1, 4, 0),
+        "upgraded: 1 connection, 4 Query frames (check + pre-check + CONCURRENTLY + convert), no extended protocol"
     );
 
     tap.arm();
@@ -113,8 +113,8 @@ fn message_two_is_one_query_frame_and_one_wait() {
     assert!(matches!(error, UpgradeError::Busy(_)), "{error:?}");
     assert_eq!(
         wire(&tap),
-        (1, 2, 0),
-        "refused in message 2: 1 connection, 2 Query frames"
+        (1, 4, 0),
+        "refused in message 2: 1 connection, 4 Query frames"
     );
     holder.batch_execute("ROLLBACK").unwrap();
     assert_eq!(version(&db), 3);
@@ -158,7 +158,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
     let (mut old, mut new) = (0, 0);
     for at in 0..total {
         let db = FixtureDb::restore(&admin, &format!("cut{at}"));
-        let digest = db.digest();
+        let digest = db.digest_ignoring_concurrent_index();
         let (proxy, url) = FaultProxy::start(&db.url);
         proxy.arm(Some((at, Fault::Drop)));
         let answer = run(&url);
@@ -170,7 +170,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
         quiet(&db);
         match version(&db) {
             3 => {
-                assert_eq!(db.digest(), digest, "cut {at}: schema 3 with rows changed");
+                assert_eq!(db.digest_ignoring_concurrent_index(), digest, "cut {at}: schema 3 with rows changed");
                 assert!(answer.is_err(), "cut {at}: Ok over an unchanged Store");
                 old += 1;
                 assert_eq!(
@@ -179,7 +179,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
                     "cut {at}"
                 );
             }
-            6 => {
+            7 => {
                 assert!(
                     matches!(answer, Ok(_) | Err(UpgradeError::Unknown(_))),
                     "cut {at}: {answer:?} over an upgraded Store"

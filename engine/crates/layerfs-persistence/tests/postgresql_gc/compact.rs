@@ -3236,6 +3236,13 @@ fn a_duplicate_retained_location_row_refuses_the_build() {
     let before = generation(&handles);
     let objects = schema.count("object_location");
     let packs = schema.count("pack");
+    schema
+        .client()
+        .batch_execute(&format!(
+            "DROP INDEX {s}.object_location_object_id",
+            s = schema.selection.schema
+        ))
+        .expect("drop unique index to simulate corrupt duplicate");
     let duplicated = schema
         .client()
         .execute(

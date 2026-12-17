@@ -78,7 +78,7 @@ fn read(client: &mut postgres::Client, schema: &str) -> Result<Check, UpgradeErr
 fn format_of(version: i64) -> Format {
     let status = match version {
         POSTGRESQL_LATEST => FormatStatus::Current,
-        3..=5 => FormatStatus::Outdated,
+        3..=6 => FormatStatus::Outdated,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -124,6 +124,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
             .then(|| frozen::VARIANT.to_owned()),
         4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
         5 => step::variant_5(&checked).map(|(variant, ..)| variant.to_owned()),
+        6 => step::variant_6(&checked).map(|(variant, ..)| variant.to_owned()),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -138,7 +139,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
 fn refusal(checked: &Check) -> Option<UpgradeError> {
     let version = checked.meta_version;
     let text = match version {
-        3 | 4 | 5 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
+        3 | 4 | 5 | 6 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
         _ if checked.policy_version != Some(version) => format!(
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
@@ -262,6 +263,7 @@ pub(crate) fn upgrade(
         let _stop = Stop(&done);
         #[cfg(feature = "store-fault")]
         crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
+        ensure_object_id_unique_index(&mut client, schema, &mut work)?;
         work.round_trips += 1;
         client.batch_execute(&text).map_err(|e| outcome(&e))
     });
@@ -337,10 +339,11 @@ fn message(schema: &str, key: i64, context: &Context) -> Result<String, UpgradeE
     let before_columns = literal(&match from {
         3 => frozen::columns_v3(acquisition),
         4 => frozen::columns_v4_of(acquisition, context.upgraded),
-        _ => frozen::columns_v5(acquisition, context.upgraded),
+        5 => frozen::columns_v5(acquisition, context.upgraded),
+        _ => frozen::columns_v6(acquisition, context.upgraded),
     })?;
-    let after_columns = literal(&frozen::columns_v6(acquisition, context.upgraded))?;
-    let source_latest = frozen::sha256_hex(&frozen::source_v6(acquisition));
+    let after_columns = literal(&frozen::columns_v7(acquisition, context.upgraded))?;
+    let source_latest = frozen::sha256_hex(&frozen::source_v7(acquisition));
     let g = check.incarnation;
     let g_after = g + (latest - from);
     let before = "(SELECT count(*) FROM \"commit\")::text||':'||md5(\
@@ -396,6 +399,8 @@ OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass
 AND convalidated AND pg_get_constraintdef(oid)='CHECK (((attempt IS NULL) OR (octet_length(attempt) = 16)))') \
 OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_caller_check' \
 AND convalidated AND pg_get_constraintdef(oid)='{CALLER_CHECK}') \
+OR NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid='object_location_object_id'::regclass AND i.indisunique AND i.indisvalid \
+AND i.indisready AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX object_location_object_id ON '||quote_ident(current_schema())||'.object_location USING btree (object_id)') \
 {checks}THEN \
 RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-{latest} one'; END IF;\n\
 END$lfs_do$;\n\
@@ -439,4 +444,80 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+/// Pre-transaction step for schema 7 (#389 stage A): outside any transaction
+/// (as PostgreSQL requires for `CONCURRENTLY`), checks whether
+/// `object_location_object_id` is already a valid unique index; if not,
+/// refuses the upgrade when `object_location` has any duplicate `object_id`
+/// (never drops rows), drops any invalid/mismatched leftover index
+/// concurrently, and builds `object_location_object_id` concurrently.
+fn ensure_object_id_unique_index(
+    client: &mut postgres::Client,
+    schema: &str,
+    work: &mut UpgradeWork,
+) -> Result<(), UpgradeError> {
+    let probe = format!(
+        "WITH idx AS (            SELECT i.indisunique AND i.indisvalid AND i.indisready                 AND pg_get_indexdef(i.indexrelid) =                     'CREATE UNIQUE INDEX object_location_object_id ON ' || quote_ident('{schema}') || '.object_location USING btree (object_id)'                 AS ok             FROM pg_class c             JOIN pg_namespace n ON n.oid = c.relnamespace             JOIN pg_index i ON i.indexrelid = c.oid             WHERE n.nspname = '{schema}' AND c.relname = 'object_location_object_id'        )         SELECT             coalesce((SELECT ok FROM idx LIMIT 1), false),             EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace                     WHERE n.nspname = '{schema}' AND c.relname = 'object_location_object_id'),             CASE WHEN coalesce((SELECT ok FROM idx LIMIT 1), false) THEN false                  ELSE EXISTS (SELECT 1 FROM {schema}.object_location GROUP BY object_id HAVING count(*) > 1) END, EXISTS (SELECT 1 FROM {schema}.store_lane WHERE id = 1)"
+    );
+    work.round_trips += 1;
+    let messages = client.simple_query(&probe).map_err(|e| pre_step_error(&e))?;
+    let row = messages
+        .into_iter()
+        .find_map(|m| match m {
+            postgres::SimpleQueryMessage::Row(row) => Some(row),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            UpgradeError::Failed("schema 7 pre-check returned no row".to_owned())
+        })?;
+    let valid_unique = row.get(0) == Some("t");
+    let exists_any = row.get(1) == Some("t");
+    let has_dups = row.get(2) == Some("t");
+    let has_lane = row.get(3) == Some("t");
+    if !has_lane {
+        return Err(UpgradeError::Failed(
+            "check: store_lane has no row".to_owned(),
+        ));
+    }
+    if valid_unique {
+        return Ok(());
+    }
+    if has_dups {
+        return Err(UpgradeError::Failed(
+            "cannot upgrade to schema 7: object_location contains duplicate object_id rows;              inspect with doctor before upgrading"
+                .to_owned(),
+        ));
+    }
+    if exists_any {
+        work.round_trips += 1;
+        client
+            .simple_query(&format!(
+                "DROP INDEX CONCURRENTLY IF EXISTS {schema}.object_location_object_id"
+            ))
+            .map_err(|e| pre_step_error(&e))?;
+    }
+    work.round_trips += 1;
+    client
+        .simple_query(&format!(
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS object_location_object_id              ON {schema}.object_location (object_id)"
+        ))
+        .map_err(|e| pre_step_error(&e))?;
+    Ok(())
+}
+
+/// Maps a failure during the pre-transaction `CONCURRENTLY` index step.
+/// The upgrade transaction has not started yet, so the Store stays at its old
+/// schema version on any failure.
+fn pre_step_error(e: &postgres::Error) -> UpgradeError {
+    let words = server_words(e);
+    match e.code().map(|c| c.code()) {
+        Some("23505") => UpgradeError::Failed(format!(
+            "cannot upgrade to schema 7: object_location contains duplicate object_id rows ({words})"
+        )),
+        Some("55P03" | "40P01") => UpgradeError::Busy(words),
+        Some("57014") => UpgradeError::Stopped,
+        Some(_) => UpgradeError::Failed(words),
+        None => UpgradeError::Failed(format!("pre-step (schema version unchanged): {e}")),
+    }
 }

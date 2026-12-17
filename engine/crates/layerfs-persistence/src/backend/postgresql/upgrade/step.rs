@@ -28,7 +28,7 @@ pub(crate) struct Context {
 pub(crate) const FLOOR: i64 = 3;
 
 /// The PostgreSQL chain, oldest first.
-pub(crate) fn steps() -> [Step<Context>; 3] {
+pub(crate) fn steps() -> [Step<Context>; 4] {
     [
         Step {
             from: 3,
@@ -53,6 +53,14 @@ pub(crate) fn steps() -> [Step<Context>; 3] {
             variants: &frozen::VARIANTS_5,
             recognize: recognize_5,
             apply: apply_5,
+        },
+        Step {
+            from: 6,
+            to: 7,
+            raw: &[(6, 7)],
+            variants: &frozen::VARIANTS_6,
+            recognize: recognize_6,
+            apply: apply_6,
         },
     ]
 }
@@ -222,6 +230,64 @@ fn apply_5(context: &mut Context) -> Result<(), UpgradeError> {
     let source = frozen::source_v6(context.acquisition);
     let columns = frozen::columns_v6(context.acquisition, context.upgraded);
     record(context, 6, &source, &columns)
+}
+
+/// Which step 6 -> 7 variant message 1 read, with whether the Store has the
+/// acquisition tables and whether its columns are in step 3 -> 4's order.
+pub(crate) fn variant_6(check: &Check) -> Option<(&'static str, bool, bool)> {
+    if check.meta_version != 6 || check.policy_version != Some(6) {
+        return None;
+    }
+    let acquisition = [true, false]
+        .into_iter()
+        .find(|&a| check.source_sha256 == frozen::sha256_hex(&frozen::source_v6(a)))?;
+    if check.recorded_definition != check.live_definition
+        || !check.attempt_index
+        || check.gc_ops != 0
+        || check.version_checks != 2
+    {
+        return None;
+    }
+    [
+        (false, frozen::VARIANTS_6[0]),
+        (true, frozen::VARIANTS_6[1]),
+    ]
+    .into_iter()
+    .find(|&(upgraded, _)| check.live_definition == frozen::columns_v6(acquisition, upgraded))
+    .map(|(upgraded, variant)| (variant, acquisition, upgraded))
+}
+
+/// Step 6 -> 7 accepts the schema-6 Store message 1 read when
+/// [`variant_6`] names it, or, in one chain from schema 3, 4 or 5, the
+/// exact schema-6 target step 5 -> 6 just wrote.
+fn recognize_6(context: &mut Context) -> Result<Option<&'static str>, UpgradeError> {
+    if context.version != 6 {
+        return Ok(None);
+    }
+    if matches!(context.check.meta_version, 3 | 4 | 5) {
+        let variant = match context.upgraded {
+            true => frozen::VARIANTS_6[1],
+            false => frozen::VARIANTS_6[0],
+        };
+        return Ok(Some(variant));
+    }
+    Ok(
+        variant_6(&context.check).map(|(variant, acquisition, upgraded)| {
+            context.acquisition = acquisition;
+            context.upgraded = upgraded;
+            variant
+        }),
+    )
+}
+
+/// Step 6 -> 7's statements (#389 stage A): the unique index
+/// `object_location_object_id` is built `CONCURRENTLY` outside the
+/// transaction after the duplicate pre-check and verified in message 2's
+/// `verify` block, so the step inside the transaction only records schema 7.
+fn apply_6(context: &mut Context) -> Result<(), UpgradeError> {
+    let source = frozen::source_v7(context.acquisition);
+    let columns = frozen::columns_v7(context.acquisition, context.upgraded);
+    record(context, 7, &source, &columns)
 }
 
 /// The version record every step ends with: `history_meta` (version,
