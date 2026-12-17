@@ -176,3 +176,6 @@ remove. `<task>` stays as the record.
 | `check`: a file is changed by the pull request but not in the evidence | the GitHub base is not `U`: sync `main` from upstream, then deliver and make the evidence again |
 | `check`: a trailer differs | the head commit is not the one made with this evidence: commit again with `trailers.txt` |
 | `check`: the readable part or evidence.json was edited | paste `evidence.md` again, whole and unchanged |
+| `check`: no `## Agent review report` section | run the [agent review](#agent-review) and add its report under that heading |
+| `check`: the report is for another commit, or names no full head | a push moved the head: review the new head and replace the report |
+| `check`: no `Findings` line, or the template's placeholders | fill in the report; write `none` when it found nothing |

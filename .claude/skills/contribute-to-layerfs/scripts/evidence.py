@@ -14,9 +14,11 @@ The evidence comes from the home's call log, read with `layerfs home log
 
 `make` writes evidence.json, evidence.md (the block to paste into the body)
 and trailers.txt (the lines that end the git commit message). `check`
-confirms that the block is unedited, that the commit trailers name it and
-that the changed files are the ones the evidence hashed. A pull request that
-changes only documentation (Markdown and pictures) passes without a block. An
+confirms that the block is unedited, that the commit trailers name it, that
+the changed files are the ones the evidence hashed, and that the body's
+`## Agent review report` names the head commit and its findings. A pull
+request that changes only documentation (Markdown and pictures) passes
+without a block and without a report. An
 issue passes on one of three routes: an issue block tagged with its own
 number, a `Cannot run LayerFS` report, or a feature request (which waits for
 an Implementation approval). An issue and a pull request that is not
@@ -58,6 +60,15 @@ RETIRED = ("enhancement", "document", "documentation")
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
 PROPOSED = re.compile(r"^\s*(?:#+\s*)?\**proposed labels\**:?\**\s*(.*)$", re.IGNORECASE)
 CANNOT_RUN = "cannot run layerfs"
+# The Agent review report of a pull request (references/pr.md#agent-review):
+# its section runs from its heading to the next heading of level 1 or 2,
+# headings inside fenced code blocks left out.
+REVIEW = re.compile(r"^##[ \t]+Agent review report[ \t]*$", re.IGNORECASE)
+SECTION_END = re.compile(r"^#{1,2}[ \t]")
+FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
+FINDINGS = re.compile(r"^[ \t]*(?:[-*]|#{3,6})?[ \t]*\**findings\b", re.IGNORECASE | re.MULTILINE)
+PLACEHOLDERS = ("<the full 40-character head commit>", "<harness and model>", "<finding>")
 
 
 class Refused(Exception):
@@ -570,6 +581,62 @@ def check_evidence(body, message, changed):
     return problems
 
 
+def review_report(body):
+    """The text under the body's `## Agent review report` heading, or None.
+
+    A heading inside a fenced code block neither starts nor ends it: a
+    report may quote a shell script whose comments begin with `#`.
+    """
+    report, fence = None, None
+    for line in body.replace("\r\n", "\n").split("\n"):
+        mark = FENCE.match(line)
+        if mark:
+            if fence is None:
+                fence = mark.group(1)
+            elif mark.group(1)[0] == fence[0] and len(mark.group(1)) >= len(fence):
+                fence = None
+        elif fence is None:
+            if report is None and REVIEW.match(line):
+                report = []
+                continue
+            if report is not None and SECTION_END.match(line):
+                break
+        if report is not None:
+            report.append(line)
+    return None if report is None else "\n".join(report)
+
+
+def review_problems(body, head):
+    """What keeps a body's Agent review report from covering the head commit.
+
+    A maintainer's fix commit moves the head without a new contributor
+    review: the maintainer adds a line naming the new head to the report.
+    """
+    report = review_report(body)
+    if report is None:
+        missing = (
+            "no `## Agent review report` section: a fresh agent session reviews the head commit "
+            "before maintainer review (contribute-to-layerfs, references/pr.md#agent-review)"
+        )
+        return [missing]
+    problems = []
+    named = FULL_SHA.findall(report.lower())
+    if head.lower() not in named:
+        if named:
+            problems.append(
+                f"the Agent review report is for {named[0][:12]}, not the head {head[:12]}: "
+                "review the new head and replace the report"
+            )
+        else:
+            problems.append(f"the Agent review report names no full head commit; it must name {head}")
+    if not FINDINGS.search(report):
+        problems.append("the Agent review report has no Findings line (write `none` when it found nothing)")
+    left = [placeholder for placeholder in PLACEHOLDERS if placeholder in report]
+    if left:
+        problems.append(f"the Agent review report still holds the template's placeholders: {', '.join(left)}")
+    return problems
+
+
 def notes_on(evidence):
     """What a reviewer should look at even when the checks pass."""
     notes = []
@@ -587,7 +654,7 @@ def gh(*words):
 
 
 def pr_changes(repo, number):
-    """The pull request's head commit message and its files as blob ids."""
+    """The pull request's head commit, its message and its files as blob ids."""
     head = json.loads(gh("api", f"repos/{repo}/pulls/{number}"))["head"]["sha"]
     message = json.loads(gh("api", f"repos/{repo}/commits/{head}"))["commit"]["message"]
     changed = {}
@@ -596,7 +663,7 @@ def pr_changes(repo, number):
             if row.get("previous_filename"):
                 changed[row["previous_filename"]] = None
             changed[row["filename"]] = None if row["status"] == "removed" else row["sha"]
-    return message, changed
+    return head, message, changed
 
 
 def git(git_dir, *words):
@@ -607,12 +674,14 @@ def git(git_dir, *words):
 
 
 def git_changes(git_dir, base, head):
+    """The head commit, its message and the changed files as blob ids, as pr_changes."""
+    sha = git(git_dir, "rev-parse", f"{head}^{{commit}}").strip()
     message = git(git_dir, "log", "-1", "--format=%B", head)
     words = git(git_dir, "diff", "--no-renames", "--name-status", "-z", f"{base}...{head}").split("\0")
     changed = {}
     for status, path in zip(words[0::2], words[1::2]):
         changed[path] = None if status == "D" else git(git_dir, "rev-parse", f"{head}:{path}").strip()
-    return message, changed
+    return sha, message, changed
 
 
 def docs_only(changed):
@@ -713,16 +782,16 @@ def judge(args):
         return judge_issue(body, args.repo, args.issue, repo_labels(args.repo))
     if args.pr:
         body = json.loads(gh("api", f"repos/{args.repo}/pulls/{args.pr}"))["body"] or ""
-        message, changed = pr_changes(args.repo, args.pr)
+        head, message, changed = pr_changes(args.repo, args.pr)
     else:
         if not (args.body_file and args.git_dir and args.base and args.head):
             raise Refused("check needs --pr, --issue, or --body-file with --git-dir, --base and --head")
         body = Path(args.body_file).read_text()
-        message, changed = git_changes(args.git_dir, args.base, args.head)
+        head, message, changed = git_changes(args.git_dir, args.base, args.head)
     evidence, _ = read_block(body)
     if evidence is None and not BEGIN.search(body.replace("\r\n", "\n")) and docs_only(changed):
         return f"documentation only ({len(changed)} files)", None, []
-    problems = check_evidence(body, message, changed)
+    problems = check_evidence(body, message, changed) + review_problems(body, head)
     if args.pr:
         problems += label_problems(proposed_labels(body), repo_labels(args.repo))
     return "evidence", evidence, problems
