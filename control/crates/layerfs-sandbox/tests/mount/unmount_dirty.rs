@@ -2,25 +2,20 @@
 use crate::fixture;
 use crate::support;
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::workspace::Service;
 use layerfs_history::WorkspaceId;
 use layerfs_sandbox::internal::Control;
 use layerfs_sandbox::Unmounted;
 use layerfs_vfs::{Operation, Outcome, Time};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const NOW: Time = Time {
     seconds: 1_800_000_000,
     nanoseconds: 0,
 };
 
-fn serve(
-    service: Arc<Service>,
-    policy: layerfs_content::ConstructionPolicy,
-) -> (Control, support::Worker<()>) {
+fn serve(f: &fixture::Fixture) -> (Control, support::Worker<()>) {
+    let service = f.service.clone();
+    let policy = f.installed.opened.store.policy().construction();
     let (channel, worker) = support::pair(move |connection| {
         while let Ok(served) = service.serve_one(connection, |save, _, snapshot| {
             fixture::construct(save, snapshot, b'D', policy)
@@ -50,15 +45,16 @@ fn refusal(tag: u8, operations: impl Fn(Serials) -> Vec<Operation>) -> Unmounted
     static NEXT: AtomicU64 = AtomicU64::new(700);
     let f = fixture::Fixture::new(&format!("unmount-dirty-{tag}"));
     let branch = f.host.project.branch.branch.id;
-    let (mut client, worker) = serve(
-        f.service.clone(),
-        f.installed.opened.store.policy().construction(),
-    );
+    let (mut client, worker) = serve(&f);
     let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
     let token = layerfs_sandbox::internal::workspace(&mut client)
         .bind(workspace, branch)
         .unwrap()
         .token;
+    // Local mutations can outlast the control socket's read timeout.
+    drop(client);
+    worker.join();
+
     let operation = f.service.operation(token).unwrap();
     let route = operation.workspace().route();
     let source = operation
@@ -97,6 +93,7 @@ fn refusal(tag: u8, operations: impl Fn(Serials) -> Vec<Operation>) -> Unmounted
         .release_base_source(route, source)
         .unwrap();
     drop(operation);
+    let (mut client, worker) = serve(&f);
     let refused = layerfs_sandbox::internal::workspace(&mut client)
         .unmount_checked(token, false)
         .unwrap();
