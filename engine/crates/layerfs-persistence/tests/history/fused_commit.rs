@@ -674,14 +674,17 @@ fn refused(
         .unwrap()
         .get(0);
     assert_eq!(located, 0, "no held object is stored");
-    let stored: i64 = admin
+    // #389 stage C: pack bodies commit in lock-free TX 1 before TX 2 takes
+    // `store_lane`; a refused TX 2 must leave zero `object_location` rows
+    // referencing those packs (leaving them unreferenced orphans for GC).
+    let refs: i64 = admin
         .query_one(
-            &format!("SELECT count(*) FROM {s}.pack WHERE pack_id = ANY($1)"),
+            &format!("SELECT count(*) FROM {s}.object_location WHERE pack_id = ANY($1)"),
             &[&packs],
         )
         .unwrap()
         .get(0);
-    assert_eq!(stored, 0, "no held pack is stored");
+    assert_eq!(refs, 0, "no held pack is referenced by object_location");
     assert_eq!(
         count(
             format!(

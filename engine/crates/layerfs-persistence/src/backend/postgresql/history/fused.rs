@@ -171,7 +171,6 @@ pub(crate) fn commit(
     );
     let attempt: Value<'static> = Box::new(nonce.clone());
     let mut message = Message::default();
-    message.simple(Step::Begin);
     let tail = tail.filter(|batch| {
         !(batch.packs.is_empty()
             && batch.objects.is_empty()
@@ -180,10 +179,15 @@ pub(crate) fn commit(
             && batch.release_ordinals.is_none())
     });
     if let Some(batch) = tail.filter(|batch| !batch.packs.is_empty()) {
+        // #389 stage C: TX 1 commits pack bodies before `store_lane` is taken,
+        // so the lock-held TX 2 flushes only metadata WAL.
+        message.simple(Step::Begin);
         for (values, bound) in pack_statements(&batch.packs)? {
             message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
         }
+        message.simple(Step::End);
     }
+    message.simple(Step::Begin);
     message.simple(Step::Lane);
     let (branch, stack, base) = (
         request.branch.as_slice(),

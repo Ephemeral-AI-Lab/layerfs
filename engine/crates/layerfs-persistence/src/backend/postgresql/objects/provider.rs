@@ -445,9 +445,18 @@ impl PackPersistence for PostgresStorage {
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
+        // #389 stage C: commit pack bodies in their own lock-free transaction
+        // before acquiring `store_lane` for metadata rows, so `store_lane`
+        // never waits for multi-megabyte pack body WAL flushes.
+        if !batch.packs.is_empty() {
+            self.session
+                .run_as::<_, PersistenceError>(Mode::Stage, |tx| {
+                    super::publish::packs_idempotent(tx, &batch.packs).map_err(Into::into)
+                })?;
+        }
         self.session
-            .run_as::<_, PersistenceError>(Mode::Publish, |tx| {
-                super::publish::run(tx, batch).map_err(Into::into)
+            .run_as::<_, PersistenceError>(Mode::Write, |tx| {
+                super::publish::rows(tx, batch).map_err(Into::into)
             })
     }
 

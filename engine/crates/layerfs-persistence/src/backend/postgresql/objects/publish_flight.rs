@@ -76,14 +76,22 @@ fn send(
             params
         })
         .collect();
-    let mut requests = vec![Request::Simple(&begin)];
-    for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
-        requests.push(Request::Statement {
-            sql: &pack_sql,
-            params,
-            bytes: pack_bytes + nonce.len() as u64,
-        });
+    let mut requests = Vec::new();
+    let has_packs = !built.is_empty();
+    if has_packs {
+        // #389 stage C: TX 1 commits pack bodies without holding `store_lane`.
+        requests.push(Request::Simple(&begin));
+        for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
+            requests.push(Request::Statement {
+                sql: &pack_sql,
+                params,
+                bytes: pack_bytes + nonce.len() as u64,
+            });
+        }
+        requests.push(Request::Simple("COMMIT"));
     }
+    // TX 2: metadata-only transaction under `store_lane`.
+    requests.push(Request::Simple(&begin));
     requests.push(Request::Simple(&lane));
 
     let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;

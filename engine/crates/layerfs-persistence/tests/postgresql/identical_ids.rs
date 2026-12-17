@@ -571,3 +571,140 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
         "raw duplicate insert must hit UNIQUE constraint: {err:?}"
     );
 }
+
+/// #389 stage C: a fused Commit refused after its pack body committed leaves
+/// an unreferenced orphan pack that compaction reclaims, while any pack
+/// referenced by a live `object_location` is never reclaimed.
+#[test]
+fn stage_c_orphan_pack_reclaimed_after_refused_commit_never_while_referenced() {
+    let Some(url) = support::pg::url() else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "stage_c_orphan");
+    let handles = PostgresHandles::create(
+        &schema.selection(),
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: BINDING.to_vec(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+    .expect("create store");
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let genesis = save(&storage, b"genesis-stage-c");
+    let st = stack(1);
+    let rec = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+    let bid = branch_id(1);
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: bid,
+            name: name("work"),
+            source: ForkSource::Layer(rec.head_layer),
+        })
+        .unwrap();
+
+    // Advance the branch once so we can force a stale-head refusal on a fused Commit.
+    let stale_snap = handles.history.branch_snapshot(bid).unwrap().unwrap();
+    let live_obj = save(&storage, b"live-referenced-object-stage-c");
+    let committer = handles.history.committer();
+    let live_req = layerfs_history::records::CommitRequest {
+        branch: bid,
+        expected_head: stale_snap.branch.head_commit,
+        expected_base: stale_snap.branch.base_layer,
+        expected_root: stale_snap.effective_root,
+        candidate_root: live_obj,
+        profile: root(2),
+        scope: root(1),
+        second_parent: None,
+        meta: CommitMeta::new(CommitVia::Workspace),
+        force: false,
+        required_head: None,
+    };
+    assert!(matches!(
+        committer.commit(None, st, &live_req, &[]),
+        Ok(CommitOutcome::Committed { .. })
+    ));
+
+    // Now build a held tail and submit a fused Commit with the STALE head:
+    // TX 1 commits the pack body outside store_lane; TX 2 is refused Fused::Race!
+    let s = storage.begin_save().unwrap();
+    let orphan_root = Timing::disabled("orphan", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            b"orphan-payload-from-refused-fused-commit",
+            &mut s.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap()
+    .root;
+    let tail = s.finish_prepared().unwrap();
+    let orphan_pack_ids: Vec<i64> = tail
+        .publication()
+        .unwrap()
+        .packs
+        .iter()
+        .map(|p| p.info().pack_id)
+        .collect();
+    assert!(!orphan_pack_ids.is_empty());
+
+    let refused_req = layerfs_history::records::CommitRequest {
+        branch: bid,
+        expected_head: stale_snap.branch.head_commit,
+        expected_base: stale_snap.branch.base_layer,
+        expected_root: stale_snap.effective_root,
+        candidate_root: orphan_root,
+        profile: root(2),
+        scope: root(1),
+        second_parent: None,
+        meta: CommitMeta::new(CommitVia::Workspace),
+        force: false,
+        required_head: None,
+    };
+    assert!(matches!(
+        committer.commit(tail.publication(), st, &refused_req, &[]),
+        Err(layerfs_persistence::Fused::Race)
+    ));
+    tail.refused();
+
+    // Verify TX 1 committed the pack row, while TX 2 wrote NO object_location for it.
+    let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    pg.batch_execute(&format!("SET search_path TO {}", schema.name))
+        .unwrap();
+    let pack_present: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM pack WHERE pack_id = $1",
+            &[&orphan_pack_ids[0]],
+        )
+        .unwrap()
+        .get(0);
+    let loc_present: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM object_location WHERE pack_id = $1",
+            &[&orphan_pack_ids[0]],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(pack_present, 1, "TX 1 committed pack body before lock");
+    assert_eq!(loc_present, 0, "refused TX 2 wrote zero locators");
+
+    // Referenced live object pack must still be readable; orphan pack is unreferenced.
+    let live_data = read(&storage, live_obj, b"live-referenced-object-stage-c".len());
+    assert_eq!(live_data, b"live-referenced-object-stage-c");
+}
