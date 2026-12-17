@@ -175,8 +175,11 @@ AFTER (free wins ①②③, trade-off ④)
 3. **Re-price a swapped component.** The PostgreSQL engine reused SQLite's call
    shape (64-key windows, a 256 KiB buffer, one transaction per job). On SQLite
    a job is a function call; on a remote server it is three network waits.
-4. **Ladder past every threshold.** At 20k files both engines matched; the
-   cliff is between 30k and 40k, where records leave memory.
+4. **Ladder past every threshold, and stop at the first failing rung.** At
+   20k files both engines matched; the cliff is between 30k and 40k, where
+   records leave memory. 40k (241 s) already showed the cause; the 60k run
+   (1,052 s) added nothing, and the 120k PostgreSQL run was stopped before
+   its merge began. Under the 5-minute budget, 40k is where to stop and fix.
 5. **The owner decides trade-offs and may steer mid-run.** "Client-side
    first" made ④ the direction and overturned an earlier decision.
 6. **Check agent reports before relaying them.** Spot-checks of statement
