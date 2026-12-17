@@ -249,6 +249,7 @@ impl Ctx<'_, '_> {
         }
         let serials: Vec<u64> = window.iter().map(|(serial, _, _)| *serial).collect();
         let into = self.values(self.into, &serials)?;
+        self.locate_listings(&window, &into)?;
         for ((serial, b, f), i) in window.into_iter().zip(into) {
             let change = Change { serial, b, f, i };
             if same(i, f) {
@@ -261,6 +262,33 @@ impl Ctx<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Locates, in one demand, the listing roots the window's changed
+    /// directories read in [`Self::names`]: base and `from` where they
+    /// differ, and `into` for the lookups of the changed names. Each
+    /// directory's reads then send no locate of their own (#355). At most
+    /// 3 x [`WINDOW`] ids, dropped with the window; the reader keeps only
+    /// what its existing bounded caches keep. Fewer than two ids are left
+    /// to the reads, which locate them as they always did.
+    fn locate_listings(
+        &self,
+        window: &[(u64, Option<InodeValue>, Option<InodeValue>)],
+        into: &[Option<InodeValue>],
+    ) -> ContentResult<()> {
+        let mut ids = Vec::new();
+        for (&(_, b, f), &i) in window.iter().zip(into) {
+            if !is_directory(f) || same(i, f) || listing(b) == listing(f) {
+                continue;
+            }
+            ids.extend([listing(b), listing(f), listing(i)].into_iter().flatten());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() < 2 {
+            return Ok(());
+        }
+        self.reader.prelocate(&ids)
     }
 
     /// Deciding pass, one changed serial.

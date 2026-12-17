@@ -28,6 +28,10 @@ the result is built on.
 ```text
  inode_changes(base, from), 256 serials per window
         |
+        v  per window: read into(s) for every s in one demand, then
+        |  prelocate the listing roots the window's changed directories
+        |  read (base and from where they differ, and into): <= 768 ids,
+        |  one demand, so each directory's reads send no locate (#355)
         v  for serial s:  b = base(s), f = from(s), i = into(s)
    i == f ------------------------------> nothing to do
    f is a directory --------------------> merge its names (name points)
@@ -200,6 +204,14 @@ replaced the inode at a path. `verify_publication_times`, the Store audit's
 check of a published root against its source Commit, accepts exactly
 these differences: the same inodes, each differing at most in its mtime,
 folders included.
+
+With `/.lww` rules, the pass also names the derived artifacts among the
+changed files: a full walk of base against the result
+(`collect_derived_serials`) that enters every folder. On PostgreSQL each
+window of a listing (64 names) first locates its folders' listings, both
+sides, in one demand (`ChangeWalk::prelocating`, the `prelocate` port as
+in the merge walk, #355), so the walk sends a locate per window, not per
+folder.
 
 ## Conflict markers
 

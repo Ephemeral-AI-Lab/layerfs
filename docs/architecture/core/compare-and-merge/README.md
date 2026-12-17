@@ -177,6 +177,7 @@ hint can make naming give up, never give a wrong path.
 | --- | --- | --- |
 | `ChangeWalk::planned` | only directories on a path to a changed inode, or whose listing or ID differs | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
 | `ChangeWalk::full` | both trees, listings merged by name in windows | same |
+| `ChangeWalk::prelocating` | a full walk whose caller enters every folder: each listing window (64 names) prelocates its folders' listings, both sides, in one demand (#355; the merge time phase's derived-artifact walk) | same |
 | `enter_from(pair, from)` | a resumed page: names at or after `from` | same |
 
 A plan depends only on the two immutable roots, so the engine keeps plans by

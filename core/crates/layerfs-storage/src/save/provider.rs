@@ -83,13 +83,7 @@ impl Save<'_> {
             .iter()
             .copied()
             .enumerate()
-            .filter(|(_, id)| {
-                !state.packer.pending(*id)
-                    && state.pending.pending_canonical(*id).is_none()
-                    && !state.deferred.holds(*id)
-                    && state.packer.location(*id).is_none()
-                    && !state.resolved.holds(*id)
-            })
+            .filter(|(_, id)| !held_here(&state, *id))
             .unzip();
         if self.join_metadata_reads {
             storage.source.locate_for_save(&stored, &mut state.packs)?;
@@ -211,6 +205,45 @@ impl Save<'_> {
     }
 }
 impl Save<'_> {
+    /// Locates `ids` before their reads (#355, the merge walk's window of
+    /// directory listings), on a provider whose every read is a round trip
+    /// ([`crate::port::PackPersistence::batched_chain_reads`]): the locate
+    /// [`Self::read_inner`] would send for them, once for all of them, one
+    /// authoritative demand per `capacities().read_objects` ids, a plain
+    /// locate. The reads that follow find their locators in the existing
+    /// bounded cache and send no locate. Nothing is read, sealed or reserved;
+    /// this Save's own objects are skipped. Elsewhere nothing: on a provider
+    /// without batched chain reads a locate is a function call, and a Save
+    /// that joins its metadata reads locates in its own joined and scoped
+    /// form, which a plain locate ahead would not serve. A failure makes the
+    /// Save terminal, as a failed read does, and is not retried.
+    pub fn prelocate(&self, ids: &[ObjectId]) -> StorageResult<()> {
+        if self.terminal.get() {
+            return Err(StorageError::Aborted);
+        }
+        let result = (|| {
+            let state = self.state.borrow();
+            let storage = state.storage;
+            if self.join_metadata_reads || !storage.source.metadata.batched_chain_reads() {
+                return Ok(());
+            }
+            let _published = storage.source.serving_published();
+            storage.source.begin_demand(false);
+            let stored: Vec<ObjectId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !held_here(&state, *id))
+                .collect();
+            for page in stored.chunks(storage.capacities().read_objects.max(1)) {
+                storage.source.locate(page)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.terminal.set(true);
+        }
+        result
+    }
     /// Canonical reads for the captured producer, using only positive
     /// metadata from this attempt's exact Workspace reader on a complete hit,
     /// of objects whose declared canonical lengths add up to at most
@@ -231,6 +264,15 @@ impl Save<'_> {
         mapped
     }
 }
+/// Whether `id` is one of this Save's own pending, deferred, sealed or
+/// resolved objects, read from it and never located in the Store.
+fn held_here(state: &State<'_>, id: ObjectId) -> bool {
+    state.packer.pending(id)
+        || state.pending.pending_canonical(id).is_some()
+        || state.deferred.holds(id)
+        || state.packer.location(id).is_some()
+        || state.resolved.holds(id)
+}
 /// The canonical length of one of this Save's own objects, from memory.
 fn known_length(state: &State<'_>, id: ObjectId) -> Option<usize> {
     state
@@ -248,6 +290,9 @@ impl AuthenticatedObjects for Save<'_> {
     }
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
         Save::canonical_lengths(self, ids).map_err(|error| self.content_error(error))
+    }
+    fn prelocate(&self, ids: &[ObjectId]) -> ContentResult<()> {
+        Save::prelocate(self, ids).map_err(|error| self.content_error(error))
     }
     fn read_canonical_batch_within(
         &self,
