@@ -120,7 +120,8 @@ A bug report is steps 1, 2 and 4, then [the issue's evidence](references/issue.m
 - A pull request's head commit ends in the trailers `make` printed, and its
   body has an `Agent review report` that names that head commit in full,
   the tier it found from the paths, each evidence row the tier requires,
-  and a disposition for every finding.
+  and a disposition for every finding; `check` fails a report that is
+  missing, names another commit or has no `Findings` line.
 - Its Tests section names the command of every final check, in order, with
   its result.
 - develop-in-layerfs's own [done when](../develop-in-layerfs/SKILL.md#done-when) holds.

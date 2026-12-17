@@ -31,7 +31,16 @@ Not run: <NOT_RUN (reason)>, or none.
 
 ## Agent review report
 
-<Head commit · harness and model · what it reviewed · findings and what was done about each · checks left open.>
+- **Head:** `<the full 40-character head commit>`
+- **Reviewer:** <harness and model>, a fresh session given only the diff, the review policy and the AGENTS.md files below
+- **Read:** <the diff from `<base>`; the review policy; the AGENTS.md files>
+- **Tier:** <the tier found from the paths, and whether the `Tier:` line agrees>
+- **Evidence the tier requires:** <each row that applies: present, or missing>
+- **Findings:**
+  1. <finding>: <fixed in `<commit>`, or not changed: why>
+
+  or: none.
+- **Not checked:** <what it could not check, or none>
 
 ## AI usage
 

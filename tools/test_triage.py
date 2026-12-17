@@ -1,7 +1,9 @@
-"""Focused tests for the issue check in evidence.py and the triage plan."""
+"""Focused tests for the issue and review report checks in evidence.py and the triage plan."""
 
+import argparse
 import contextlib
 import io
+import json
 import unittest
 from unittest import mock
 
@@ -100,6 +102,146 @@ class IssueRouteTests(unittest.TestCase):
         self.assertEqual(self.judge("### Problem\n\nx\n\nProposed labels: P3, new feature, api/sdk\n"), ("feature", []))
 
 
+HEAD = "89ce17bb31deb4f964886d1533dd0c9b2b6e44f6"
+OLDER = "f7c2364be51b59b7383e6b6bce4a29fb69412656"
+
+
+def report(*lines):
+    return "## Tests\n\nok\n\n## Agent review report\n\n" + "\n".join(lines) + "\n\n## AI usage\n\nnone\n"
+
+
+class ReviewReportTests(unittest.TestCase):
+    def test_a_report_naming_the_head_with_findings_passes(self):
+        body = report(f"- **Head:** `{HEAD}`", "- **Findings:**", "  1. a race: fixed in `abc1234`")
+        self.assertEqual(evidence.review_problems(body, HEAD), [])
+        self.assertEqual(evidence.review_problems(report(f"Head {HEAD.upper()}", "Findings: none"), HEAD), [])
+
+    def test_no_section_fails(self):
+        problems = evidence.review_problems("## Summary\n\nAgent review report: trust me\n", HEAD)
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("no `## Agent review report` section"))
+
+    def test_a_report_for_another_commit_is_stale(self):
+        problems = evidence.review_problems(report(f"- **Head:** `{OLDER}`", "- **Findings:** none"), HEAD)
+        self.assertEqual(
+            problems,
+            [
+                f"the Agent review report is for {OLDER[:12]}, not the head {HEAD[:12]}: review the new head and replace the report"
+            ],
+        )
+
+    def test_a_short_or_missing_head_fails(self):
+        problems = evidence.review_problems(report(f"- **Head:** `{HEAD[:12]}`", "- **Findings:** none"), HEAD)
+        self.assertEqual(problems, [f"the Agent review report names no full head commit; it must name {HEAD}"])
+
+    def test_the_head_outside_the_section_does_not_count(self):
+        body = f"Head {HEAD}\n\n" + report("- **Findings:** none")
+        self.assertTrue(
+            evidence.review_problems(body, HEAD)[0].startswith("the Agent review report names no full head")
+        )
+
+    def test_headings_in_code_fences_neither_start_nor_end_the_report(self):
+        quoted = "```markdown\n## Agent review report\n\n- **Head:** `" + OLDER + "`\n```\n\n"
+        script = ["```bash", "# build first", "## then test", "cargo test", "```"]
+        body = quoted + report(f"- **Head:** `{HEAD}`", *script, "- **Findings:** none")
+        self.assertEqual(evidence.review_problems(body, HEAD), [])
+        self.assertIn("cargo test", evidence.review_report(body))
+        self.assertNotIn(OLDER, evidence.review_report(body))
+
+    def test_a_stale_report_naming_the_new_head_elsewhere_still_fails(self):
+        stale = f"the Agent review report is for {OLDER[:12]}, not the head {HEAD[:12]}"
+        fixed_in = report(f"- **Head:** `{OLDER}`", "- **Findings:**", f"  1. a race: fixed in `{HEAD}`")
+        not_checked = report(f"- **Head:** `{OLDER}`", "- **Findings:** none", f"- **Not checked:** `{HEAD}`")
+        for body in (fixed_in, not_checked):
+            self.assertTrue(evidence.review_problems(body, HEAD)[0].startswith(stale))
+
+    def test_every_template_placeholder_left_fails_but_a_quoted_one_does_not(self):
+        partly = report(
+            f"- **Head:** `{HEAD}`",
+            "- **Reviewer:** Claude Code, a fresh session",
+            "- **Read:** <the diff from `<base>`; the review policy; the AGENTS.md files>",
+            "- **Findings:**",
+            "  1. a race: <fixed in `<commit>`, or not changed: why>",
+            "- **Not checked:** <what it could not check, or none>",
+        )
+        problems = evidence.review_problems(partly, HEAD)
+        self.assertEqual(len(problems), 1)
+        for placeholder in ("<the diff from", "<fixed in", "<what it could not check"):
+            self.assertIn(placeholder, problems[0])
+        quoted = report(f"- **Head:** `{HEAD}`", "- **Findings:** the template's `<finding>` text is fine")
+        self.assertEqual(evidence.review_problems(quoted, HEAD), [])
+
+    def test_inline_backticks_open_no_fence(self):
+        body = "```x``` runs first.\n\n" + report(f"- **Head:** `{HEAD}`", "- **Findings:** none")
+        self.assertEqual(evidence.review_problems(body, HEAD), [])
+
+    def test_only_the_head_line_names_the_head(self):
+        unnamed = f"the Agent review report names no full head commit; it must name {HEAD}"
+        for line in ("- **Head:** `bbbbbbbbbbbb`", "- **Head:** `<the full 40-character head commit>`"):
+            body = report(line, "- **Findings:**", f"  1. a race: fixed in `{HEAD}`")
+            self.assertEqual(evidence.review_problems(body, HEAD)[0], unnamed, line)
+        base_first = report(f"- **Read:** the diff from `{OLDER}`", f"- **Head:** `{HEAD}`", "- **Findings:** none")
+        self.assertEqual(evidence.review_problems(base_first, HEAD), [])
+
+    def test_the_quoted_head_placeholder_is_a_leftover(self):
+        body = report("- **Head:** `<the full 40-character head commit>`", "- **Findings:** none")
+        self.assertIn("<the full 40-character head commit>", evidence.review_problems(body, HEAD)[-1])
+
+    def test_the_last_level_two_report_wins(self):
+        current = report(f"- **Head:** `{HEAD}`", "- **Findings:** none")
+        superseded = f"## Agent review report (round 1, superseded)\n\n- **Head:** `{OLDER}`\n\n"
+        self.assertEqual(evidence.review_problems(superseded + current, HEAD), [])
+        subsection = f"## Changes\n\n### Agent review report changes\n\n- **Head:** `{OLDER}`\n\n"
+        self.assertEqual(evidence.review_problems(subsection + current, HEAD), [])
+
+    def test_no_findings_and_heading_variants_pass(self):
+        for heading in ("## Agent review report", "### Agent review report", "## Agent review report:"):
+            body = f"{heading}\n\n- **Head:** `{HEAD}`\n\nNo findings.\n"
+            self.assertEqual(evidence.review_problems(body, HEAD), [], heading)
+
+    def test_a_documentation_only_pull_request_with_a_block_needs_no_report(self):
+        args = argparse.Namespace(repo=REPO, pr=5, issue=None)
+        block = f"<!-- layerfs-evidence v1 sha256={'0' * 64} -->\nx\n<!-- layerfs-evidence end -->\n"
+        body = "Closes #4\n\n" + block + "Proposed labels: P3, docs\n"
+        gh = mock.patch.object(evidence, "gh", return_value=json.dumps({"body": body}))
+        labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
+        changes = mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {"README.md": "1"}))
+        with gh, labels, changes:
+            problems = evidence.judge(args)[2]
+        self.assertTrue(problems)  # the damaged block still fails
+        self.assertFalse([p for p in problems if "Agent review report" in p])
+
+    def test_findings_must_be_written_even_when_none(self):
+        problems = evidence.review_problems(report(f"- **Head:** `{HEAD}`", "- **Tier:** P2"), HEAD)
+        self.assertEqual(
+            problems, ["the Agent review report has no Findings line (write `none` when it found nothing)"]
+        )
+
+    def test_a_maintainer_fix_line_names_the_new_head(self):
+        body = report(
+            f"- **Head:** `{OLDER}`", "- **Findings:** none", f"Maintainer fix `{HEAD}`: covered by the review record"
+        )
+        self.assertEqual(evidence.review_problems(body, HEAD), [])
+
+    def test_the_template_as_shipped_fails(self):
+        template = (triage.EVIDENCE.parent.parent / "templates" / "pr-body.md").read_text()
+        problems = evidence.review_problems(template, HEAD)
+        self.assertTrue(problems[0].startswith("the Agent review report names no full head commit"))
+        self.assertIn("placeholders", problems[-1])
+
+    def test_a_pull_request_needs_the_report_but_documentation_only_does_not(self):
+        args = argparse.Namespace(repo=REPO, pr=5, issue=None)
+        body = "Closes #4\n\nProposed labels: P2, bug\n"
+        gh = mock.patch.object(evidence, "gh", return_value=json.dumps({"body": body}))
+        labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
+        with gh, labels:
+            with mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {"a.rs": "1"})):
+                _, _, problems = evidence.judge(args)
+            self.assertTrue(any(p.startswith("no `## Agent review report` section") for p in problems))
+            with mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {"README.md": "1"})):
+                self.assertEqual(evidence.judge(args)[2], [])
+
+
 class PlanTests(unittest.TestCase):
     def plan(self, made, comments=(), labeller=None, owners=("owner",)):
         return triage.plan(REPO, 7, made, EXISTING, list(comments), labeller, set(owners))
@@ -144,8 +286,12 @@ class PlanTests(unittest.TestCase):
     def test_an_owner_approves_whatever_its_association(self):
         # a private member of the organization reads as CONTRIBUTOR to the workflow
         body = "### Problem\n\nx\n\nProposed labels: P3, new feature\n"
-        owner = {"id": 3, "author_association": "CONTRIBUTOR", "user": {"login": "owner"},
-                 "body": "Implementation approval\n\nApproved as proposed."}
+        owner = {
+            "id": 3,
+            "author_association": "CONTRIBUTOR",
+            "user": {"login": "owner"},
+            "body": "Implementation approval\n\nApproved as proposed.",
+        }
         steps = self.plan(item(body, ["awaiting-approval", "P3", "new feature"]), comments=[owner])
         self.assertEqual(steps["remove"], ["awaiting-approval"])
         other = dict(owner, user={"login": "someone"})
@@ -182,9 +328,11 @@ class PlanTests(unittest.TestCase):
             return 0
 
         out = io.StringIO()
-        with mock.patch.object(triage, "every", return_value=pulls), mock.patch.object(
-            triage, "triage", side_effect=triaged
-        ), contextlib.redirect_stdout(out):
+        with (
+            mock.patch.object(triage, "every", return_value=pulls),
+            mock.patch.object(triage, "triage", side_effect=triaged),
+            contextlib.redirect_stdout(out),
+        ):
             self.assertEqual(triage.main(["--repo", "o/r", "--pull-head", "a" * 40, "--dry-run"]), 0)
             # a head that moved on or closed: nothing triaged, said so, exit 0
             self.assertEqual(triage.main(["--repo", "o/r", "--pull-head", "c" * 40]), 0)

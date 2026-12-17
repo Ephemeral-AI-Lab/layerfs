@@ -82,6 +82,13 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
    a password or a key in any report.
 7. **Small and focused.** One topic per pull request; split larger work
    into one issue per pull request under a tracking issue.
+8. **No pull request without an agent review of its head.** Before it
+   opens, and after every push, a fresh agent session that never saw the
+   author's work reviews the head commit against the review policy, and
+   every finding is fixed or answered
+   ([agent review](references/pr.md#agent-review)). A maintainer returns a
+   pull request whose report is missing, names another commit, or leaves a
+   finding open, before reading its code. Documentation only needs none.
 
 ## A contribution in steps
 
@@ -93,9 +100,11 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
 | 4. Reproduce, edit, build and test in a Sandbox | develop-in-layerfs [work](../develop-in-layerfs/references/work.md) |
 | 5. Deliver: take `main`, run the final checks, merge into `<task>-pub` | develop-in-layerfs [deliver to main](../develop-in-layerfs/references/deliver.md#deliver-to-main), steps 1 to 6 |
 | 6. Make the evidence on the host mount of `<task>-pub`; the person approves it | [pull request](references/pr.md#make-the-evidence) |
-| 7. One git commit ending in the trailers; push; open the pull request (never publish to `main`) | [pull request](references/pr.md#commit-push-and-open-the-pull-request) |
-| 8. After a review change: new final checks, new evidence, one more commit on `<task>-pub` | [pull request](references/pr.md#after-review) |
-| 9. After it merges: sync `main` from upstream | [pull request](references/pr.md#after-it-merges) |
+| 7. One git commit ending in the trailers | [pull request](references/pr.md#commit-push-and-open-the-pull-request) |
+| 8. Agent review of that commit in a fresh session; a fix goes back to step 4 and is reviewed again | [pull request](references/pr.md#agent-review) |
+| 9. Push; open the pull request with the report (never publish to `main`) | [pull request](references/pr.md#commit-push-and-open-the-pull-request) |
+| 10. After a review change: new final checks, new evidence, one more commit on `<task>-pub`, a new agent review | [pull request](references/pr.md#after-review) |
+| 11. After it merges: sync `main` from upstream | [pull request](references/pr.md#after-it-merges) |
 
 A bug report is steps 1, 2 and 4, then [the issue's evidence](references/issue.md#a-bug).
 
@@ -109,7 +118,10 @@ A bug report is steps 1, 2 and 4, then [the issue's evidence](references/issue.m
   the same check and labels what fails `needs-evidence`
   ([the triage check](references/issue.md#the-triage-check)).
 - A pull request's head commit ends in the trailers `make` printed, and its
-  body has a current `Agent review report` for that head.
+  body has an `Agent review report` that names that head commit in full,
+  the tier it found from the paths, each evidence row the tier requires,
+  and a disposition for every finding; `check` fails a report that is
+  missing, names another commit or has no `Findings` line.
 - Its Tests section names the command of every final check, in order, with
   its result.
 - develop-in-layerfs's own [done when](../develop-in-layerfs/SKILL.md#done-when) holds.
