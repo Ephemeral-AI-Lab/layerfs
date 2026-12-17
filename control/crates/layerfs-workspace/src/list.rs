@@ -133,6 +133,7 @@ fn row(sandbox: &str, record: &SdkValue) -> Row {
         ("caller", copied("caller")),
         ("running", copied("running")),
         ("commands", copied("commands")),
+        ("id", copied("id")),
     ]);
     Row {
         sandbox: sandbox.to_owned(),

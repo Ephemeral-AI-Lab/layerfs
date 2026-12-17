@@ -84,15 +84,19 @@ Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 | short | `items`; when set: `next_cursor`, `not_listed` |
 | long | `items, next_cursor, not_listed` |
 | `items[]` short | `workspace`, `branch`; when set: `caller`, `running` |
-| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at, caller, running, commands` |
+| `items[]` long | `workspace, branch, sandbox, project, path, mounted_at, caller, running, commands, id` |
 | `not_listed[]` short | `sandbox`, `message`; when set: `blocked_by`, `reason` |
 | `not_listed[]` long | `sandbox, blocked_by, reason, message` |
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
-The handle of every mounted Workspace, to find one again. It reads Workspace
-records: the home's own for a Sandbox on the host machine or one reached directly,
-and one request to each other ready machine's worker for the records it
-keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+The long form includes the Workspace instance `id` returned by
+`workspace mount` and `sandbox get`. Mounting again under the same name
+gives a new `id`. A row from an older worker that omits the id shows
+`id: null`.
+
+For a Sandbox on the host machine or one reached directly, the list uses
+the home's Workspace records. It requests the records from each other
+ready machine's worker once ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
 A Sandbox whose machine, or which itself, is not ready is named in
 `not_listed` with `blocked_by`; one whose worker did not answer with
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
