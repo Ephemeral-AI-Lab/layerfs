@@ -351,7 +351,7 @@ coalesce((SELECT string_agg(encode(layer_stack_id,'hex')||':'||encode(head_layer
 ORDER BY layer_stack_id) FROM layer_stack),'')||'|'||\
 coalesce((SELECT string_agg(encode(branch_id,'hex')||':'||coalesce(encode(head_commit_id,'hex'),'-')\
 ||':'||encode(base_layer_id,'hex'),',' ORDER BY branch_id) FROM branch),'')||'|'||\
-(SELECT logical||','||canonical||','||stored||','||metadata FROM store_totals WHERE id=1)||'|'||\
+(SELECT coalesce(sum(logical),0)::bigint||','||coalesce(sum(canonical),0)::bigint||','||coalesce(sum(stored),0)::bigint||','||coalesce(sum(metadata),0)::bigint FROM store_totals)||'|'||\
 (SELECT next_history_serial FROM history_meta WHERE id=1))";
     let mut checks = String::new();
     for (table, name) in VERSION_CHECKS {

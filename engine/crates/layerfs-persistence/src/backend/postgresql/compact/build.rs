@@ -338,6 +338,9 @@ pub(crate) fn build(
     if copied_rows != visited {
         return Err(HistoryError::Integrity("compaction batch count"));
     }
+    // #389 stage G: repack kept packs with dead records inside `{scratch}`
+    // before attaching indexes/constraints and swapping live.
+    let repacked = super::repack::repack_scratch_packs(session, scratch)?;
     verify_ancestors(session, schema, scratch)?;
     stage(session, |tx| {
         tx.batch(&format!(
@@ -386,8 +389,8 @@ pub(crate) fn build(
     let (stored, metadata) = retained_pack_totals(session, schema)?;
     let dead = DeadTotals {
         canonical: tuple.canonical - canonical,
-        stored: tuple.stored - stored,
-        metadata: tuple.metadata - metadata,
+        stored: tuple.stored - (stored - repacked.bytes_saved),
+        metadata: tuple.metadata - (metadata - repacked.metadata_bytes_saved),
         logical: 0,
     };
     Ok(Built {

@@ -76,23 +76,20 @@ fn send(
             params
         })
         .collect();
+    // #389 stage D: both pack upload and locator registration are lock-free
+    // (no `store_lane`; schema UNIQUE(object_id) + ON CONFLICT DO NOTHING
+    // guarantees one locator per object_id), so they commit atomically in
+    // one lock-free transaction (halving WAL syncs and eliminating orphan
+    // packs on mid-flight disconnect).
     let mut requests = Vec::new();
-    let has_packs = !built.is_empty();
-    if has_packs {
-        // #389 stage C: TX 1 commits pack bodies without holding `store_lane`.
-        requests.push(Request::Simple(&begin));
-        for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
-            requests.push(Request::Statement {
-                sql: &pack_sql,
-                params,
-                bytes: pack_bytes + nonce.len() as u64,
-            });
-        }
-        requests.push(Request::Simple("COMMIT"));
-    }
-    // #389 stage D: TX 2 registers locators without `store_lane` (schema UNIQUE
-    // + ON CONFLICT DO NOTHING guarantees one locator per object_id).
     requests.push(Request::Simple(&begin));
+    for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
+        requests.push(Request::Statement {
+            sql: &pack_sql,
+            params,
+            bytes: pack_bytes + nonce.len() as u64,
+        });
+    }
 
     let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;
     let allow_existing = true;
@@ -107,7 +104,7 @@ fn send(
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
 
-    let outcome = if session.upload_pool_enabled() && !session.admission.held_by_caller()? {
+    let outcome = if session.upload_pool_enabled() && session.is_writer_busy() && !session.admission.held_by_caller()? {
         session.pipeline_on_upload(&requests, |replies, trusted| {
             let verdict = if held_tail && !trusted {
                 Err(BackendError::Unknown)

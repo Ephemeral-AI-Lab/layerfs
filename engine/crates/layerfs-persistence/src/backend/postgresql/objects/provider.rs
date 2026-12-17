@@ -409,8 +409,15 @@ impl PackPersistence for PostgresStorage {
         // #389 stage B: `UPDATE store_policy ... WHERE id=1 RETURNING ...` is
         // atomic on its own row and generation-fenced under `lock_timeout`;
         // taking `store_lane` here serialized reservations behind publications.
+        // When the caller explicitly holds the publication lane (nested write),
+        // keep `Mode::Write` so a dead lane connection still refuses the write.
+        let mode = if self.session.admission.held_by_caller().unwrap_or(false) {
+            Mode::Write
+        } else {
+            Mode::Admit
+        };
         self.session
-            .run_as::<_, PersistenceError>(Mode::Admit, |tx| {
+            .run_as::<_, PersistenceError>(mode, |tx| {
                 metadata::allocation::reserve(tx, request)
             })
     }

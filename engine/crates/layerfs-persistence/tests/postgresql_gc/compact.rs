@@ -750,19 +750,19 @@ fn assert_settled(schema: &Schema, _op: u8) {
         !schema.scratch_exists(),
         "the recorded scratch schema is dropped"
     );
-    let logical = schema.scalar("SELECT logical FROM {s}.store_totals WHERE id=1");
+    let logical = schema.scalar("SELECT COALESCE(SUM(logical),0)::bigint FROM {s}.store_totals");
     let sum = schema.scalar(
         "SELECT (SELECT COALESCE(SUM(logical)::bigint,0) FROM {s}.\"commit\")+(SELECT COALESCE(SUM(logical)::bigint,0) FROM {s}.layer)",
     );
     assert_eq!(logical, sum, "store_totals.logical tracks the history rows");
-    let canonical = schema.scalar("SELECT canonical FROM {s}.store_totals WHERE id=1");
+    let canonical = schema.scalar("SELECT COALESCE(SUM(canonical),0)::bigint FROM {s}.store_totals");
     let canonical_sum =
         schema.scalar("SELECT COALESCE(SUM(canonical_length)::bigint,0) FROM {s}.object_location");
     assert_eq!(canonical, canonical_sum, "store_totals.canonical");
-    let stored = schema.scalar("SELECT stored FROM {s}.store_totals WHERE id=1");
+    let stored = schema.scalar("SELECT COALESCE(SUM(stored),0)::bigint FROM {s}.store_totals");
     let stored_sum = schema.scalar("SELECT COALESCE(SUM(length)::bigint,0) FROM {s}.pack");
     assert_eq!(stored, stored_sum, "store_totals.stored");
-    let metadata = schema.scalar("SELECT metadata FROM {s}.store_totals WHERE id=1");
+    let metadata = schema.scalar("SELECT COALESCE(SUM(metadata),0)::bigint FROM {s}.store_totals");
     let metadata_sum =
         schema.scalar("SELECT COALESCE(SUM(length)::bigint,0) FROM {s}.pack WHERE domain=0");
     assert_eq!(metadata, metadata_sum, "store_totals.metadata");
@@ -1930,7 +1930,7 @@ fn totals(schema: &Schema) -> (i64, i64, i64, i64) {
     let row = client
         .query_one(
             &format!(
-                "SELECT logical,canonical,stored,metadata FROM {}.store_totals WHERE id=1",
+                "SELECT COALESCE(SUM(logical),0)::bigint,COALESCE(SUM(canonical),0)::bigint,COALESCE(SUM(stored),0)::bigint,COALESCE(SUM(metadata),0)::bigint FROM {}.store_totals",
                 schema.selection.schema
             ),
             &[],

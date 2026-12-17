@@ -230,7 +230,11 @@ pub(crate) fn mark(session: &Arc<Session>, schema: &str) -> HistoryResult<Marked
         // reading them later would flip a `none` decision into a rebuild
         // the mark never judged.
         let live = live_stored(tx, schema)?;
-        let rebuild = takes_rebuild_path(tuple.stored, live);
+        // #389 stage G: PostgreSQL compaction now repacks kept packs, so dead
+        // records inside retained packs (`dead_in_retained_packs_bytes`) are
+        // reclaimable and count toward the rebuild threshold.
+        let kept_dead = i64::try_from(mark.objects().waste().dead_in_retained_packs_bytes).unwrap_or(0);
+        let rebuild = takes_rebuild_path(tuple.stored, live.saturating_sub(kept_dead));
         // The visited ids and the dead set are a rebuild's inputs alone: a
         // `none` round writes its op row and clears it, and loads neither.
         if rebuild {

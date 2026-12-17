@@ -852,3 +852,129 @@ fn stage_f_concurrent_branches_with_concurrent_branch_removal() {
         assert!(c >= 6, "surviving branch {idx} must make uninterrupted progress, got {c}");
     }
 }
+
+/// #389 stage G: PostgreSQL compaction repacks kept packs that hold dead
+/// records (`kept_waste`), shrinking physical pack bytes while preserving
+/// byte-identical reads of every live object, and enforces the Snapshot Rule
+/// and orphan grace period.
+#[test]
+fn stage_g_repack_reclaims_kept_waste_and_preserves_live_reads() {
+    use layerfs_persistence::internals::{
+        may_reclaim_orphan_pack, may_reuse_object, LeaseGcPolicy, DEFAULT_ORPHAN_GRACE_MS,
+    };
+
+    let policy = LeaseGcPolicy {
+        orphan_grace_ms: DEFAULT_ORPHAN_GRACE_MS,
+        allow_live_leases: true,
+    };
+    assert!(may_reuse_object(100, 100, false));
+    assert!(!may_reuse_object(100, 101, false));
+    assert!(may_reuse_object(100, 101, true));
+    assert!(!may_reclaim_orphan_pack(policy, true, 10, 50, 999_999));
+    assert!(!may_reclaim_orphan_pack(policy, false, 60, 50, 999_999));
+    assert!(!may_reclaim_orphan_pack(policy, false, 10, 50, 10_000));
+    assert!(may_reclaim_orphan_pack(policy, false, 10, 50, DEFAULT_ORPHAN_GRACE_MS));
+
+    let Some(url) = support::pg::url() else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "stage_g_repack");
+    let unique_binding = format!("stage-g-repack-{}", schema.name).into_bytes();
+    let handles = PostgresHandles::create(
+        &schema.selection(),
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: unique_binding.clone(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+    .expect("create store");
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    let mut rand_bytes = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 24) as u8
+            })
+            .collect()
+    };
+    let live_payload = rand_bytes(16_384);
+    let s = storage.begin_save().unwrap();
+    let live_id = Timing::disabled("live", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            &live_payload,
+            &mut s.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap()
+    .root;
+    // Write 3 incompressible 60 KiB dead objects into the same Save/pack so
+    // kept_waste is ~180 KiB (>90% of the pack).
+    for _ in 0..3 {
+        let dead_payload = rand_bytes(60_000);
+        let _ = Timing::disabled("dead", |scope| {
+            construct_bytes(
+                storage.policy().construction(),
+                &storage.policy().construction().capacities(),
+                &dead_payload,
+                &mut s.sink(),
+                scope.child("content"),
+            )
+        })
+        .0
+        .unwrap()
+        .root;
+    }
+    s.finish().unwrap();
+
+    let st = stack(1);
+    handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: live_id,
+        })
+        .unwrap();
+
+    let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    pg.batch_execute(&format!("SET search_path TO {}", schema.name))
+        .unwrap();
+    let before_bytes: i64 = pg
+        .query_one("SELECT coalesce(sum(length),0)::bigint FROM pack", &[])
+        .unwrap()
+        .get(0);
+
+    let req = layerfs_persistence::CompactRequest {
+        op_id: [77u8; 16],
+        ..layerfs_persistence::CompactRequest::default()
+    };
+    let receipt = handles.compact(&req).expect("compaction with repack");
+    assert_eq!(receipt.path, layerfs_persistence::CompactPath::Rebuild);
+
+    let after_bytes: i64 = pg
+        .query_one("SELECT coalesce(sum(length),0)::bigint FROM pack", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        after_bytes < before_bytes,
+        "repack must shrink kept pack bytes: before={before_bytes}, after={after_bytes}"
+    );
+
+    let reopened = PostgresHandles::open_read_only(&schema.selection(), &unique_binding, CURSOR).unwrap();
+    let r_storage = Storage::new(reopened.storage.clone()).unwrap();
+    assert_eq!(read(&r_storage, live_id, live_payload.len()), live_payload);
+}

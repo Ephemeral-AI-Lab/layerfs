@@ -28,12 +28,12 @@ const CURSOR: [u8; 32] = [117; 32];
 fn state(admin: &mut postgres::Client) -> [i64; 7] {
     let row = admin
         .query_one(
-            "SELECT canonical, stored, metadata,
+            "SELECT COALESCE(SUM(canonical),0)::bigint, COALESCE(SUM(stored),0)::bigint, COALESCE(SUM(metadata),0)::bigint,
                     (SELECT count(*) FROM pack),
                     (SELECT count(*) FROM object_location),
                     (SELECT count(*) FROM inode_value_block),
                     (SELECT count(*) FROM content_signature)
-             FROM store_totals WHERE id=1",
+             FROM store_totals",
             &[],
         )
         .unwrap();
