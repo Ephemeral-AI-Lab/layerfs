@@ -5,6 +5,7 @@ pub mod install;
 pub mod kernel_guard;
 pub mod open;
 pub mod ports;
+pub(crate) mod prefetch;
 pub mod recognizer;
 pub use super::workspace::bind::run::checked_base;
 pub use super::workspace::commit::hints::record_new_bindings;

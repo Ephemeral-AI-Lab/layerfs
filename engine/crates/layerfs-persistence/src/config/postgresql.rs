@@ -26,6 +26,20 @@ pub use crate::backend::postgresql::acquisition::PostgresAcquisition;
 pub use crate::backend::postgresql::lane::LaneHold as PostgresLaneHold;
 pub use provider::PostgresStorage;
 
+/// Schema metadata already validated by an open writable [`PostgresHandles`]
+/// in the same process, allowing sibling read-only connections opened by the
+/// same Store service to skip the redundant `schema::check` round trip while
+/// still validating every read against the recorded `incarnation`.
+#[derive(Clone, Debug)]
+pub struct PostgresValidatedSchema {
+    policy: StoragePolicy,
+    server_version: String,
+    incarnation: u64,
+    acquisition: bool,
+    binding: Vec<u8>,
+    trace_salt: [u8; 32],
+}
+
 /// Physical, history and acquisition handles over one PostgreSQL session.
 pub struct PostgresHandles {
     /// Bounded pack publication/read/allocation port.
@@ -90,6 +104,73 @@ impl PostgresHandles {
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
         Self::open(selection, binding, cursor_key, false)
+    }
+
+    /// Snapshots the schema metadata this validated session already checked so
+    /// sibling read-only sessions in the same Store service can connect without
+    /// repeating the `schema::check` round trip.
+    pub fn validated_schema(&self) -> Result<PostgresValidatedSchema, PersistenceError> {
+        let policy = self
+            .storage
+            .session
+            .policy
+            .get()
+            .copied()
+            .ok_or(PersistenceError::Malformed)?;
+        let server_version = self
+            .storage
+            .session
+            .server_version
+            .get()
+            .cloned()
+            .ok_or(PersistenceError::Malformed)?;
+        Ok(PostgresValidatedSchema {
+            policy,
+            server_version,
+            incarnation: self.history.incarnation,
+            acquisition: self.acquisition.has_tables(),
+            binding: self.storage.binding.clone(),
+            trace_salt: self.history.trace_salt,
+        })
+    }
+
+    /// Opens one read-only sibling session reusing [`PostgresValidatedSchema`]
+    /// from an already-validated writable session in the same Store service,
+    /// avoiding a redundant `schema::check` round trip on connect.
+    pub fn open_read_only_validated(
+        selection: &PostgresSelection,
+        validated: &PostgresValidatedSchema,
+        cursor_key: [u8; 32],
+    ) -> Result<Self, PersistenceError> {
+        if cursor_key == [0; 32] {
+            return Err(PersistenceError::Malformed);
+        }
+        let catalog_id =
+            CatalogId::derive(&validated.binding).map_err(|_| PersistenceError::Malformed)?;
+        let session = Arc::new(Session::connect(selection, false)?);
+        let digest_floor = validated.policy.small_file_threshold_bytes();
+        let _ = session.policy.set(validated.policy);
+        let _ = session.server_version.set(validated.server_version.clone());
+        session
+            .incarnation
+            .store(validated.incarnation, std::sync::atomic::Ordering::SeqCst);
+        Ok(Self {
+            storage: Arc::new(PostgresStorage {
+                session: session.clone(),
+                binding: validated.binding.clone(),
+            }),
+            acquisition: PostgresAcquisition::new(session.clone(), validated.acquisition),
+            history: HistoryProvider {
+                sqlite_writer: None,
+                engine: Engine::Postgres(session),
+                catalog_id,
+                incarnation: validated.incarnation,
+                cursor_key,
+                digest_floor,
+                trace_salt: validated.trace_salt,
+                mark_budget: std::sync::atomic::AtomicU64::new(crate::history::spill::BUDGET_BYTES),
+            },
+        })
     }
 
     /// Opens an independently owned observational connection whose DNS,

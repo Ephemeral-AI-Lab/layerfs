@@ -60,9 +60,12 @@ struct State {
     idle: Vec<(usize, StoreReader)>,
     /// Workspaces whose reader goes back to `idle` at close.
     pooled: std::collections::BTreeSet<WorkspaceId>,
+    /// Whether `prefill()` is currently opening the first idle reader.
+    prefilling: bool,
 }
 pub(crate) struct ReadSet {
     state: Mutex<State>,
+    prefill_done: std::sync::Condvar,
     factory: ReaderFactory,
     counts: Arc<Counts>,
     capacity: usize,
@@ -95,7 +98,9 @@ impl ReadSet {
                 opening_failures: BTreeMap::new(),
                 idle: Vec::new(),
                 pooled: Default::default(),
+                prefilling: false,
             }),
+            prefill_done: std::sync::Condvar::new(),
             factory,
             counts,
             capacity,
@@ -131,7 +136,26 @@ impl ReadSet {
                 Some(next) => state.next = next,
                 None => return Some(Err(StorageError::Integrity("reader identity exhausted"))),
             }
+            state.prefilling = true;
             index
+        };
+        struct PrefillGuard<'a> {
+            set: &'a ReadSet,
+            active: bool,
+        }
+        impl Drop for PrefillGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut state) = self.set.state.lock() {
+                        state.prefilling = false;
+                    }
+                    self.set.prefill_done.notify_all();
+                }
+            }
+        }
+        let mut guard = PrefillGuard {
+            set: self,
+            active: true,
         };
         let opened =
             (self.factory)(index).and_then(|reader| match reader.storage.policy() == self.policy {
@@ -156,6 +180,9 @@ impl ReadSet {
                 .readers_prefilled
                 .fetch_add(1, Ordering::Relaxed);
         }
+        state.prefilling = false;
+        guard.active = false;
+        self.prefill_done.notify_all();
         Some(Ok(()))
     }
     /// Opens `workspace`'s reader; a `pooled` (SDK private) Workspace takes
@@ -185,6 +212,21 @@ impl ReadSet {
             match pooled || self.shared {
                 true => {
                     state.pooled.insert(workspace);
+                    // Join an in-flight post-ready prefill instead of racing
+                    // to open a duplicate remote PostgreSQL connection (#384).
+                    while state.idle.is_empty() && state.prefilling && !state.stopping {
+                        state = self
+                            .prefill_done
+                            .wait(state)
+                            .map_err(|_| Arc::new(PortError::Poisoned))?;
+                    }
+                    if state.stopping {
+                        state.sessions.remove(&Some(workspace));
+                        state.pooled.remove(&workspace);
+                        return Err(Arc::new(PortError::ReadAdmission(
+                            ReadAdmissionError::Stopped,
+                        )));
+                    }
                     state.idle.pop()
                 }
                 false => None,
@@ -437,6 +479,7 @@ impl ReadSet {
             }
             state.stopping = true;
             state.idle.clear();
+            self.prefill_done.notify_all();
         }
         let sessions = self.sessions();
         for session in &sessions {

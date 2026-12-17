@@ -46,6 +46,10 @@ impl PostgresAcquisition {
         self.epoch.get()
     }
 
+    pub(crate) fn has_tables(&self) -> bool {
+        self.tables
+    }
+
     fn unit<T>(
         &self,
         owner: Owner,

@@ -118,6 +118,8 @@ pub struct Store {
     /// demand (#819's PostgreSQL read-only open): its reads plan as a
     /// PostgreSQL writer's Store plans them (#818).
     read_session_batches: bool,
+    /// Bounded async background prefetcher for remote PostgreSQL Stores (#384).
+    pub(crate) prefetcher: Option<Arc<super::prefetch::StorePrefetcher>>,
     /// Dropped after the readers so SQLite can clean up WAL and SHM on its
     /// last writable close. Keep it the last field: fields drop in
     /// declaration order.
@@ -200,17 +202,22 @@ impl Store {
         let counts = Arc::new(Counts::default());
         let readers = ReadSet::new(
             None,
-            factory,
+            factory.clone(),
             counts.clone(),
             (workspace_capacity, policy, true),
         );
-        Self::with_readers(
+        let enable_prefetch = writer.batched_chain_reads();
+        let mut store = Self::with_readers(
             Some(writer),
             history,
             (readers, counts, policy),
             cache_bytes,
             reservations,
-        )
+        )?;
+        if enable_prefetch {
+            store.prefetcher = super::prefetch::StorePrefetcher::new(factory, store.cache.clone());
+        }
+        Ok(store)
     }
     fn with_readers(
         writer: Option<Arc<dyn PackPersistence>>,
@@ -241,6 +248,7 @@ impl Store {
             mount_on_writer: false,
             last_logical: Mutex::default(),
             read_session_batches: false,
+            prefetcher: None,
             sqlite_writer: None,
         })
     }

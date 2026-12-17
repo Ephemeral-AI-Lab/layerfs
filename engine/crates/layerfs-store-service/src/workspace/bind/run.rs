@@ -236,6 +236,14 @@ impl Store {
                         .failure()
                         .unwrap_or_else(|error| Some(Arc::new(error))),
                 })?;
+            if !pooled && self.batched_chain_reads() {
+                let warm_enabled = std::env::var("LAYERFS_PG_WARM_TREE")
+                    .ok()
+                    .is_none_or(|v| v != "0" && v != "false");
+                if warm_enabled {
+                    let _ = base.warm_remote_tree();
+                }
+            }
             phase = BindPhase::Open;
             let (route, owner) = crate::telemetry::timed("bind.overlay", |_| {
                 let route = owner.open(
