@@ -242,6 +242,36 @@ class ReviewReportTests(unittest.TestCase):
                 self.assertEqual(evidence.judge(args)[2], [])
 
 
+class FinalCheckTests(unittest.TestCase):
+    """Which `workspace exec` calls count as the final checks (#1289)."""
+
+    PROJECT, BRANCH = "s/p", "task"
+
+    def lines(self, merge_outcome):
+        mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
+        edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"]}
+        check = {"call": "workspace.exec", "workspace": "box:task", "exit_code": 0, "logged_at": "t3"}
+        merge = {
+            "call": "branch.merge",
+            "outcome": merge_outcome,
+            "commit": "c1" if merge_outcome == "unchanged" else "c2",
+            "argv": ["branch", "merge", "s/p", "task", "main", "--message", "<9 bytes>"],
+            "logged_at": "t4",
+        }
+        edit["logged_at"] = "t1"
+        return [edit, mount, check, merge]
+
+    def test_an_unchanged_merge_keeps_the_checks_before_it(self):
+        last, runs = evidence.final_checks(self.lines("unchanged"), self.PROJECT, self.BRANCH)
+        self.assertEqual(last, "t1")
+        self.assertEqual([run["at"] for run in runs], ["t3"])
+
+    def test_a_merge_that_moved_the_branch_needs_new_checks(self):
+        last, runs = evidence.final_checks(self.lines("merged"), self.PROJECT, self.BRANCH)
+        self.assertEqual(last, "t4")
+        self.assertEqual(runs, [])
+
+
 class PlanTests(unittest.TestCase):
     def plan(self, made, comments=(), labeller=None, owners=("owner",)):
         return triage.plan(REPO, 7, made, EXISTING, list(comments), labeller, set(owners))
