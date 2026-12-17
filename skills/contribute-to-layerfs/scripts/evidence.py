@@ -201,8 +201,10 @@ def mounts_of(lines):
 
 
 def changes_branch(line, project, branch, mount):
-    """Whether a line saved a change onto project/branch."""
-    if refused(line) or not line.get("commit"):
+    """Whether a line saved a change onto project/branch. A write that
+    answered `unchanged` (a merge that found nothing to bring in) left the
+    head where it was: the checks before it ran on the same tree."""
+    if refused(line) or not line.get("commit") or line.get("outcome") == "unchanged":
         return False
     call, argv = line.get("call", ""), line.get("argv") or []
     family, _, name = call.partition(".")
