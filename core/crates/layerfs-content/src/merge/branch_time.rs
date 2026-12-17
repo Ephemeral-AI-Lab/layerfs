@@ -119,7 +119,8 @@ fn collect_derived_serials(
     if !has_rules {
         return Ok(matched);
     }
-    let mut walk = ChangeWalk::full(reader, base, result, None)?;
+    // It enters every folder, so each window's listings are located at once.
+    let mut walk = ChangeWalk::full(reader, base, result, None)?.prelocating();
     while let Some(pair) = walk.next_pair()? {
         let (path, b, s) = &pair;
         if let Some(entry) = s {

@@ -6,6 +6,7 @@ mod demand_custody;
 mod groups;
 mod locator_pressure;
 mod logical_size_lengths;
+mod merge_prelocate;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;
 mod pack_locality;
