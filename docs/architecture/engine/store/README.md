@@ -126,6 +126,34 @@ one statement. Work that grows with the Commit runs before the lane
 `fork`, `merge_branch` and `add_layer` check their expected heads inside their
 own write transaction, which the one writer already orders.
 
+### Merge records
+
+A merge's records (`Store::merge_records`: `branch.merge`, its merge units,
+`branch.publish`'s time stamps and a Commit's merge before the lane) are that
+one operation's working state. They stay in the process doing the work and
+are never sent to the Store: a merge costs the Store no transaction on either
+engine ([`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs),
+[`merge_spill.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_spill.rs)).
+
+```text
+ records <= RESIDENT_BYTES (8 MiB)   in memory; no statement, no file
+ past it                             one private SQLite file of this operation
+                                     in the spill folder; a 256 KiB write-back
+                                     buffer flushed in one local transaction;
+                                     reads by (kind, key), windows as key ranges
+ end, refusal, panic, kill           the file goes with its one connection
+```
+
+| Rule | Value | Source |
+| --- | --- | --- |
+| Spill folder | the folder of the process's overlay template, set once at assembly (`Store::set_merge_scratch`): the host worker's and SDK's private `layerfs-store-v2-<pid>-<random>/` (in `TMPDIR` when that is on a local disk, else in the home's `tmp/` when the home is one of this build's or a worker's root, else in `TMPDIR`: chosen by that rule alone, and a folder that cannot be made refuses the Store's open `Failed`, never another folder tried; one not on a local disk takes the folder, and merges past the bound there are refused; made as `.layerfs-store-pending-<pid>-<random>/`, locked, then renamed to its name in the same folder, so a sweep never meets one unlocked and concurrent opens never sweep each other's (a process ended between the two leaves an empty pending folder, never removed); locked by its process, removed with its service, and after a kill by the next process making one in the same folder, which removes only this user's unlocked `layerfs-store-v2-*` folders, and only where the folder's locks cover every process (a local disk, tmpfs or overlayfs) and no other user can rename its entries (this user's and private, or sticky); an older build's unlocked `layerfs-store-<pid>-` folders are left to the system), a Sandbox daemon's `overlay/` on the Sandbox's disk, set by the one constructor of every daemon path (opened at startup, installed). Never `TMPDIR` blindly, never `SQLITE_TMPDIR` | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs), [`admin/open/service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs), [`serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| Disk only | the folder must pass the Store's filesystem check (ext4, xfs, btrfs; apfs, hfs): a tmpfs folder is never used, and a merge past the bound there is refused `Unsupported`, naming the folder and its filesystem. The check is the SQLite lock allowlist, so a daemon whose folder is on zfs, f2fs or bcachefs refuses a merge past 8 MiB on a PostgreSQL Store too, where it spilled to the server before | [`local_disk.rs`](../../../../engine/crates/layerfs-persistence/src/storage/local_disk.rs) |
+| No name | created `0600` under `.layerfs-merge-<pid>-<random>-<n>`, configured, then unlinked; a process killed between the two leaves the name: in a daemon's `overlay/` the next daemon removes it as it assembles, before any merge (`MergeScratch::sweep` in the daemon's Service constructor), and a host worker's or SDK's folder goes whole (see Spill folder) | [`merge_spill.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_spill.rs) |
+| Settings | `locking_mode=EXCLUSIVE`, `journal_mode=MEMORY`, `synchronous=OFF`, `temp_store=MEMORY`, `cache_size` 2 MiB, `mmap_size=0`, each read back; table `record(kind, key, value)` with a rowid and a unique index on `(kind, key)`, so a row up to 4 KiB stays on its page. Every statement (point read, both key windows, put, delete) reads that index: `MergeRecordsWork`'s `spill_scan_steps`, `spill_sorts` and `spill_auto_indexes` (SQLite's statement counters) stay 0, and a test holds them there | same |
+| Memory | at most 8 MiB of records resident; at the spill those plus a 2 MiB page cache; spilled, the 256 KiB buffer, the page cache and one flush's journal in memory | same |
+| Disk | about 1.0 to 1.7 times the operation's peak live record bytes (values of 100 bytes to 60 KiB, random keys), freed at its end; a spill, not a cap. Concurrent operations each have their own | same |
+| Failures | the call is refused with the class as its code and a message in words naming the folder: `Capacity` (`the merge spill in <dir>: …`) for a full disk, `Failed` (`the merge spill in <dir>: disk I/O error`) for a write past a quota or file size limit (SQLite's I/O error), `Unavailable` (`the merge spill in <dir>: …`) for a folder removed or unwritable after assembly, `Unsupported` (`the merge spill directory <dir> is on filesystem tmpfs (0x1021994), not ext4, xfs or btrfs; …`, or `cannot be examined: …`) for one missing or not on a local disk at assembly, `Unavailable` (`this Store was opened without a merge spill directory …`) for a Store with none; nothing is published and nothing is left | same, [`lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) `merge_failure` |
+
 ## Invariants
 
 | Rule | Enforced by |
@@ -214,7 +242,7 @@ and refuses anything else before cargo starts.
 
 | Page | What it covers |
 | --- | --- |
-| [SQLite](sqlite.md) | The SQLite backend: schema, sessions, lane, profile, checkpoints, seal, snapshot, heads, acquisition and merge records. |
+| [SQLite](sqlite.md) | The SQLite backend: schema, sessions, lane, profile, checkpoints, seal, snapshot, heads, acquisition and the former merge tables. |
 | [PostgreSQL](postgresql.md) | The PostgreSQL backend: schema, open checks and authority, connections, transactions, publication, acquisition, access and status. |
 | [Diagnostics](diagnostics.md) | Read-only Store audits: observations, the SQLite and PostgreSQL audits, table coverage and the structural fallback. |
 | [Testing](testing.md) | The filesystem the Store suites need, the harness that enforces it, and the PostgreSQL test server. |

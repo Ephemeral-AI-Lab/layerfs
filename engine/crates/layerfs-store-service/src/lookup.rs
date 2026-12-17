@@ -13,6 +13,7 @@ use layerfs_history::{
     LayerStackRecord, NodeId, UnknownOutcomeState,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_storage::port::PersistenceError;
 use std::sync::Arc;
 
 pub use layerfs_protocol::sdk::{commit_value, hex, layer_value, node_text, short, unhex};
@@ -300,6 +301,39 @@ pub fn published(error: Arc<PortError>) -> SdkRefusal {
 /// Any other failure as a refusal with its own description.
 pub fn failed(error: impl std::fmt::Display) -> SdkRefusal {
     refuse("Failed", error.to_string(), SdkValue::Null)
+}
+
+/// A merge's record failure (`Store::merge_records`) as a refusal. A spill
+/// refusal has its class as the code (`Capacity`, `Unavailable`,
+/// `Unsupported` or `Failed`, the status's prefix in `merge_records.rs` and
+/// `merge_spill.rs`) and the rest, which names the folder, as the message;
+/// any other is `Failed` with the error's text.
+pub fn merge_failure(error: PersistenceError) -> SdkRefusal {
+    match spill_words(&error) {
+        Some((code, words)) => refuse(code, words, SdkValue::Null),
+        None => failed(error),
+    }
+}
+
+/// A Commit's storage failure as [`merge_failure`]'s refusal, when it is a
+/// merge spill refusal.
+pub fn spill_refusal(error: &layerfs_storage::StorageError) -> Option<SdkRefusal> {
+    let layerfs_storage::StorageError::Io(io) = error else {
+        return None;
+    };
+    let (code, words) = spill_words(io.get_ref()?.downcast_ref::<PersistenceError>()?)?;
+    Some(refuse(code, words, SdkValue::Null))
+}
+
+/// A merge spill refusal's class and the words after it, which name the
+/// folder; `None` for any other failure.
+fn spill_words(error: &PersistenceError) -> Option<(&'static str, &str)> {
+    let PersistenceError::Refused { status } = error else {
+        return None;
+    };
+    ["Capacity", "Unavailable", "Unsupported", "Failed"]
+        .into_iter()
+        .find_map(|code| Some((code, status.strip_prefix(code)?.strip_prefix(": ")?)))
 }
 
 /// A Commit or Layer named by its identity text.

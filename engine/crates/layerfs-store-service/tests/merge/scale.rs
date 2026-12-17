@@ -87,7 +87,21 @@ fn stat(fixture: &Fixture, path: &str) -> Option<String> {
         .and_then(|value| value.get_text("type").map(str::to_owned))
 }
 
-/// Merge owners and records left in the Store file.
+/// Spill files of a merge left with a name in the merge spill folder: none,
+/// as each is unlinked as soon as it is opened.
+fn spill_names(fixture: &Fixture) -> usize {
+    let folder = fixture.service.store.merge_spill_directory().unwrap();
+    std::fs::read_dir(folder)
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(".layerfs-merge-")
+        })
+        .count()
+}
+
+/// Merge owners and records in the Store file's former merge tables, which
+/// no merge writes any more: a merge's records stay in its process.
 fn scratch(fixture: &Fixture) -> (i64, i64) {
     let sql = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
     let count = |table: &str| {
@@ -182,12 +196,13 @@ fn merge(fixture: &Fixture, left: &str, case: &str) -> SdkValue {
         .map(|root| root.elapsed().as_micros());
     let mut records_after = fixture.service.store.merge_record_work();
     records_after.reads -= records.reads;
-    records_after.writes -= records.writes;
-    records_after.write_ns -= records.write_ns;
-    // Writer transactions other than the records' own: the history writes,
-    // the merge's publish among them; their total bounds its hold.
-    let history_writes = writer_after.0 - writer_before.0 - records_after.writes;
-    let history_ns = (writer_after.1 - writer_before.1).saturating_sub(records_after.write_ns);
+    records_after.flushes -= records.flushes;
+    records_after.spills -= records.spills;
+    records_after.spill_ns -= records.spill_ns;
+    // Writer transactions: the history writes, the merge's publish among
+    // them; a merge's records cost the Store none.
+    let history_writes = writer_after.0 - writer_before.0;
+    let history_ns = writer_after.1 - writer_before.1;
     let changed = merged
         .as_ref()
         .map(|merged| changed_serials(fixture, merged))
@@ -198,7 +213,8 @@ fn merge(fixture: &Fixture, left: &str, case: &str) -> SdkValue {
         merged.as_ref().map(|value| value.get_text("kind")),
         merged.as_ref().map(|value| value.get_text("root")),
     );
-    assert_eq!(scratch(fixture), (0, 0), "the merge removed its records");
+    assert_eq!(scratch(fixture), (0, 0), "no record reached the Store");
+    assert_eq!(spill_names(fixture), 0, "the merge left no spill file");
     let merged = merged.expect("the merge succeeds");
     assert_eq!(merged.get_text("kind"), Some("Merged"));
     merged
@@ -425,7 +441,7 @@ fn m1_both_sides_change_1000_moved_files() {
     fixture.cleanup();
 }
 
-/// A refused merge removes its records too.
+/// A refused merge leaves no records either.
 #[test]
 fn a_conflicted_merge_leaves_no_records() {
     let fixture = Fixture::new("sdk-merge-records", |source| {
@@ -447,7 +463,254 @@ fn a_conflicted_merge_leaves_no_records() {
         )
         .expect_err("both sides changed the file");
     assert_eq!(refused.code, "Conflict");
-    assert!(fixture.service.store.merge_record_work().writes > 0);
+    assert!(fixture.service.store.merge_record_work().batches > 0);
     assert_eq!(scratch(&fixture), (0, 0));
+    assert_eq!(spill_names(&fixture), 0);
     fixture.cleanup();
+}
+
+/// A merge's records past the resident bound spill to the local folder and
+/// cost the SQLite Store's writer no transaction and no statement, at two
+/// sizes 10x apart (about 10 MB and 100 MB of records).
+#[test]
+fn records_past_the_resident_bound_cost_the_store_nothing() {
+    use layerfs_content::{
+        EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
+    };
+    let fixture = Fixture::new("sdk-merge-spill", |source| {
+        fs::write(source.join("small.txt"), b"small\n").unwrap();
+        1
+    });
+    let record = |n: u32| {
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        EditRecordChange {
+            key: EditRecordKey { kind: 7, key },
+            expected: EditRecordExpected::Missing,
+            value: Some(vec![(n % 251) as u8; 1000]),
+        }
+    };
+    for batches in [160u32, 1_600] {
+        let writer = || fixture.service.opened.diagnostics().unwrap().writer;
+        let before = writer();
+        let (work, failure) = fixture
+            .service
+            .store
+            .merge_records(|records| {
+                for batch in 0..batches {
+                    let changes = (batch * 60..batch * 60 + 60).map(record).collect();
+                    assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
+                }
+                assert_eq!(
+                    records.get(record(batches * 30).key).unwrap(),
+                    record(batches * 30).value
+                );
+                records.work()
+            })
+            .unwrap();
+        let after = writer();
+        assert!(failure.is_none(), "{failure:?}");
+        assert!(work.spills == 1 && work.flushes > 0, "{work:?}");
+        assert_eq!(
+            (after.transactions, after.statements),
+            (before.transactions, before.statements),
+            "{batches} batches: {work:?}"
+        );
+        println!("SDK_MERGE_SPILL batches={batches} records={work:?}");
+    }
+    assert_eq!(scratch(&fixture), (0, 0));
+    assert_eq!(spill_names(&fixture), 0);
+    fixture.cleanup();
+}
+
+/// A merge past the resident bound whose spill folder is not on a local disk
+/// is refused `Unsupported`, its message naming the folder and why in words
+/// (the filesystem, for one on tmpfs), never Rust Debug text.
+#[test]
+fn a_spill_refused_for_its_folder_is_unsupported_in_words() {
+    use layerfs_content::{
+        EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
+    };
+    let refusal = |folder: &std::path::Path| {
+        let mut records = layerfs_persistence::MergeScratch::local(folder.to_path_buf()).begin();
+        for batch in 0..200u32 {
+            let changes = (batch * 60..batch * 60 + 60)
+                .map(|n: u32| {
+                    let mut key = [0; 32];
+                    key[..4].copy_from_slice(&n.to_be_bytes());
+                    EditRecordChange {
+                        key: EditRecordKey { kind: 7, key },
+                        expected: EditRecordExpected::Missing,
+                        value: Some(vec![(n % 251) as u8; 1000]),
+                    }
+                })
+                .collect();
+            if records.apply(changes).is_err() {
+                break;
+            }
+        }
+        let failure = records.failure().cloned().expect("refused past the bound");
+        // A Commit's merge carries it as its storage failure
+        // (`CommitError::Storage(failure.into())`), mapped the same way.
+        let commit = layerfs_storage::StorageError::from(failure.clone());
+        let in_commit = layerfs_store_service::lookup::spill_refusal(&commit);
+        let refused = layerfs_store_service::lookup::merge_failure(failure);
+        assert_eq!(in_commit.as_ref(), Some(&refused), "{commit}");
+        refused
+    };
+    let disk_full =
+        layerfs_storage::StorageError::from(layerfs_storage::port::PersistenceError::Refused {
+            status: "Capacity".to_owned(),
+        });
+    assert!(
+        layerfs_store_service::lookup::spill_refusal(&disk_full).is_none(),
+        "a Store's own refusal is not a spill's"
+    );
+    let in_words = |refused: &layerfs_protocol::sdk::SdkRefusal, folder: &std::path::Path| {
+        assert_eq!(refused.code, "Unsupported", "{refused:?}");
+        let named = format!("the merge spill directory {} ", folder.display());
+        assert!(refused.message.starts_with(&named), "{refused:?}");
+        for debug in ["{", "}", "Refused", "pack persistence", "Unsupported:"] {
+            assert!(!refused.message.contains(debug), "{refused:?}");
+        }
+    };
+    let missing = std::env::temp_dir().join(format!("layerfs-no-spill-{}", std::process::id()));
+    let refused = refusal(&missing);
+    in_words(&refused, &missing);
+    assert!(
+        refused.message.contains("cannot be examined"),
+        "{refused:?}"
+    );
+    // A tmpfs: where `/proc/mounts` lists one at `/dev/shm` (Linux; the
+    // Store names tmpfs on Linux only), else NOT RUN.
+    let shm = std::path::Path::new("/dev/shm");
+    let tmpfs = std::fs::read_to_string("/proc/mounts").is_ok_and(|mounts| {
+        mounts.lines().any(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            fields.next() == Some("/dev/shm") && fields.next() == Some("tmpfs")
+        })
+    });
+    if !tmpfs {
+        eprintln!("NOT RUN: /proc/mounts lists no tmpfs at /dev/shm");
+        return;
+    }
+    let refused = refusal(shm);
+    in_words(&refused, shm);
+    assert!(
+        refused
+            .message
+            .contains("is on filesystem tmpfs (0x1021994), not"),
+        "{refused:?}"
+    );
+}
+
+/// The child of [`a_spill_past_the_file_size_limit_is_refused_and_leaves_nothing`],
+/// which starts it under a file size limit just past the resident bound,
+/// with `SIGXFSZ` ignored: it spills until a call is refused, then prints
+/// the refusal.
+#[test]
+fn spill_size_limit_child() {
+    use layerfs_content::{
+        EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
+    };
+    let Some(folder) = std::env::var_os("LAYERFS_SPILL_LIMIT_CHILD") else {
+        return;
+    };
+    let mut records = layerfs_persistence::MergeScratch::local(folder.into()).begin();
+    let key = |n: u32| {
+        let mut key = [0; 32];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        EditRecordKey { kind: 7, key }
+    };
+    let refused = (0..1_000u32).any(|batch| {
+        let changes = (batch * 60..batch * 60 + 60)
+            .map(|n| EditRecordChange {
+                key: key(n),
+                expected: EditRecordExpected::Missing,
+                value: Some(vec![(n % 251) as u8; 1000]),
+            })
+            .collect();
+        records.apply(changes).is_err()
+    });
+    assert!(refused, "60 MB of records under an 8 MiB file size limit");
+    assert!(
+        records.get(key(0)).is_err(),
+        "the first failure ends the merge"
+    );
+    let failure = records.failure().cloned().unwrap();
+    let layerfs_storage::port::PersistenceError::Refused { status } = &failure else {
+        panic!("{failure:?}");
+    };
+    let refusal = layerfs_store_service::lookup::merge_failure(failure.clone());
+    // A Commit's merge carries it as its storage failure, mapped the same way.
+    let commit = layerfs_storage::StorageError::from(failure.clone());
+    let in_commit = layerfs_store_service::lookup::spill_refusal(&commit);
+    assert_eq!(in_commit.as_ref(), Some(&refusal), "{commit}");
+    let spills = records.end().spills;
+    println!(
+        "SPILL_REFUSED\t{spills}\t{status}\t{}\t{}",
+        refusal.code, refusal.message
+    );
+}
+
+/// A spill past this process's file size limit (`RLIMIT_FSIZE`) refuses
+/// the merge naming the folder, and its file goes with it: the folder is
+/// empty once the process ends. The class is `Failed`, not `Capacity`:
+/// SQLite writes the rest of a write the limit cut short at the limit
+/// itself, which answers `EFBIG`, and reports that as an I/O error
+/// (`SQLITE_IOERR_WRITE`); only `ENOSPC`, a full disk, is `SQLITE_FULL`,
+/// the `Capacity` refusal.
+#[test]
+fn a_spill_past_the_file_size_limit_is_refused_and_leaves_nothing() {
+    let folder = std::env::temp_dir().join(format!("layerfs-spill-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    assert!(
+        layerfs_persistence::local_filesystem(&folder).is_ok(),
+        "the test's temporary directory {} is on a local disk",
+        folder.display()
+    );
+    // The shell sets the limit and ignores SIGXFSZ, which an exec keeps, so
+    // a write past the limit fails with EFBIG and the child lives. `ulimit
+    // -f` counts 512-byte blocks in a POSIX `sh` (dash; bash as `sh`): the
+    // limit is 16 pages and 2 KiB past the bound, not on a page boundary.
+    let bytes = layerfs_persistence::RESIDENT_BYTES + 16 * 4096 + 2048;
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -f {} && trap '' XFSZ && exec \"$0\" \"$@\"",
+            bytes / 512
+        ))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "scale::spill_size_limit_child", "--nocapture"])
+        .env("LAYERFS_SPILL_LIMIT_CHILD", &folder)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("SPILL_REFUSED\t"))
+        .unwrap_or_else(|| panic!("the child refused no spill: {stdout}"));
+    let fields: Vec<&str> = line.splitn(4, '\t').collect();
+    let [spills, status, code, message] = fields[..] else {
+        panic!("{line}");
+    };
+    assert_eq!(spills, "1", "the merge opened its file: {line}");
+    let named = format!("the merge spill in {}: ", folder.display());
+    assert!(
+        status.starts_with(&format!("Failed: {named}disk I/O error")),
+        "{status}"
+    );
+    assert_eq!(code, "Failed", "{line}");
+    assert!(message.starts_with(&named), "{message}");
+    for debug in ["{", "}", "Refused", "pack persistence", "Failed:"] {
+        assert!(!message.contains(debug), "{message}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir(&folder).unwrap();
 }

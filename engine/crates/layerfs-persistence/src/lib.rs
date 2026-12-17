@@ -64,6 +64,7 @@ pub use history::{
 pub use postgres::config::{
     Config as PostgresConfig, Host as PostgresHost, LoadBalanceHosts as PostgresLoadBalanceHosts,
 };
+pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
 pub use storage::merge_records::{
     MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
 };

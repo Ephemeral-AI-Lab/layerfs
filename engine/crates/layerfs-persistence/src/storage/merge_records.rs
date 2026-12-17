@@ -1,57 +1,55 @@
-//! Merge build records (#355): one merge's working state in the Store file.
+//! Merge build records (#355): one merge's working state, kept by the
+//! process doing the merge and never sent to the Store.
 //!
-//! A merge registers an owner row with a random token; its records carry the
-//! owner's number. Every job checks the owner and token in the same statement
-//! or transaction, so records of a removed owner are never read as absent.
 //! A merge's records start resident: while they take at most
-//! [`RESIDENT_BYTES`], every record is in memory and none is in the file, so
-//! reads, guards and key windows run no statement (#364). Past that bound
-//! they are written to the file in one write transaction, and from then on
-//! guarded batches apply to a write-back buffer of at most [`BUFFER_BYTES`];
-//! a full buffer, and every key enumeration, flushes it in one write
-//! transaction, so writes are few short jobs through the Store's one writer.
-//! Reads answer from the buffer first, and a key window from the file in one
-//! statement. Nothing here takes the publication lane. The merge removes its records when it ends, a window
-//! at a time. A writable open removes the records of owners that made no call
-//! for [`MERGE_LEASE`]: a live merge refreshes its owner well within it.
+//! [`RESIDENT_BYTES`], every record is in memory, so reads, guards and key
+//! windows run no statement and touch no file (#364). Past that bound they
+//! move to a private SQLite file of this one merge in the process's spill
+//! directory ([`MergeScratch::local`], `merge_spill.rs`), created then, and
+//! from then on guarded batches apply to a write-back buffer of at most
+//! [`BUFFER_BYTES`]; a full buffer, and every key enumeration, flushes it to
+//! the file in one local transaction. Reads answer from the buffer first,
+//! then from the file by its `(kind, key)` index, and a key window is one range of it.
 //!
-//! The statements are each engine's: the SQLite Store file's `merge_*` tables
-//! (`backend/sqlite/merge_records.rs`), or on a PostgreSQL Store (#506 d)
-//! temporary tables of the writer's connection
-//! (`backend/postgresql/merge_records.rs`), which the connection's end removes.
+//! The Store, its writer and its server see none of it: a merge's records
+//! cost the Store no transaction on either engine. The file has no name and
+//! one connection, which [`MergeRecords`] owns: dropping it (at `end`, at a
+//! refusal, a panic or a kill) frees the file, so nothing needs removing.
+//! Records are only ever used on the calling thread (`MergeRecords` is
+//! `Send`, not `Sync`).
 
-use crate::backend::{postgresql, sqlite};
+use crate::storage::merge_spill::{self, Spill};
 use layerfs_content::{
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking,
 };
 use layerfs_storage::port::PersistenceError;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Idle time after which a writable open removes a merge's records.
+/// Idle time after which a writable open of a SQLite Store removes merge
+/// records an older process left in the Store file's `merge_*` tables, which
+/// no merge writes any more; they go with the next Store format step.
 pub const MERGE_LEASE: Duration = Duration::from_secs(600);
-/// A live merge refreshes its owner after this much time since the last.
-const REFRESH: Duration = Duration::from_secs(60);
 /// Keys one window or batch holds.
 pub(crate) const WINDOW: usize = 64;
 /// Value bytes one batch may write.
 const BATCH_BYTES: usize = 64 * 1024;
 /// Bytes of buffered changes, keys and values, after which a batch flushes.
-/// It bounds both the buffer's memory and one flush's writer hold.
+/// It bounds both the buffer's memory and one flush's transaction.
 pub const BUFFER_BYTES: usize = 256 * 1024;
-/// Bytes of records, keys and values, a merge keeps resident before it writes
-/// them to the file: the bound a merge's own held state has (#355).
+/// Bytes of records, keys and values, a merge keeps resident before it moves
+/// them to its spill file: the bound a merge's own held state has (#355).
 pub const RESIDENT_BYTES: usize = 8 << 20;
 /// Buffer bytes one change is charged besides its value.
 const CHANGE_BYTES: usize = 48;
 
-/// Work of one merge's records: jobs, and how long its write transactions
-/// held the Store's writer.
+/// Work of one merge's records: jobs, and what its spill file cost.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MergeRecordsWork {
-    /// Owner-checked read statements.
+    /// Statements reading the spill file: point reads and key windows.
     pub reads: u64,
     /// Keys asked by reads, answered from the buffer or the file.
     pub keys_read: u64,
@@ -61,24 +59,24 @@ pub struct MergeRecordsWork {
     pub batches: u64,
     /// Changes those batches carried.
     pub changes: u64,
-    /// Buffer flushes (each one write transaction).
+    /// Buffer flushes (each one local transaction on the spill file).
     pub flushes: u64,
-    /// Write transactions: registration, batches, refreshes and removal.
-    pub writes: u64,
-    /// Total writer hold of those transactions.
-    pub write_ns: u64,
-    /// Longest single writer hold.
-    pub max_write_ns: u64,
+    /// Merges that passed the resident bound and opened a spill file.
+    pub spills: u64,
+    /// The largest spill file, in bytes: the disk a merge held at its peak.
+    pub spill_peak_bytes: u64,
+    /// Time in the spill file's statements, its open included.
+    pub spill_ns: u64,
+    /// Steps of full table scans in the spill file's statements: 0 while
+    /// each reads the `(kind, key)` index, as every one is written to.
+    pub spill_scan_steps: u64,
+    /// Sorts in those statements: 0 while the index gives key order.
+    pub spill_sorts: u64,
+    /// Automatic indexes those statements built: 0 likewise.
+    pub spill_auto_indexes: u64,
 }
 
 impl MergeRecordsWork {
-    fn write(&mut self, start: Instant) {
-        let held = start.elapsed().as_nanos() as u64;
-        self.writes += 1;
-        self.write_ns += held;
-        self.max_write_ns = self.max_write_ns.max(held);
-    }
-
     /// Adds another merge's work.
     pub fn add(&mut self, other: Self) {
         self.reads += other.reads;
@@ -87,19 +85,13 @@ impl MergeRecordsWork {
         self.batches += other.batches;
         self.changes += other.changes;
         self.flushes += other.flushes;
-        self.writes += other.writes;
-        self.write_ns += other.write_ns;
-        self.max_write_ns = self.max_write_ns.max(other.max_write_ns);
+        self.spills += other.spills;
+        self.spill_peak_bytes = self.spill_peak_bytes.max(other.spill_peak_bytes);
+        self.spill_ns += other.spill_ns;
+        self.spill_scan_steps += other.spill_scan_steps;
+        self.spill_sorts += other.spill_sorts;
+        self.spill_auto_indexes += other.spill_auto_indexes;
     }
-}
-
-/// The writable session a merge's records live in.
-#[derive(Clone)]
-pub(crate) enum Scratch {
-    /// The SQLite Store file's `merge_*` tables.
-    Sqlite(Arc<sqlite::session::connection::Session>),
-    /// A PostgreSQL writer connection's temporary tables (#506 d).
-    Postgres(Arc<postgresql::session::connection::Session>),
 }
 
 /// A key window: keys after a bound, or every key but one.
@@ -109,39 +101,91 @@ pub(crate) enum Window {
     Excluding,
 }
 
-/// Opens merge records over the Store's writable session.
+/// Where one process's merges spill past the resident bound: a local,
+/// disk-backed directory, the folder of the process's overlay template
+/// (the host worker's and SDK's private folder, a Sandbox daemon's
+/// `overlay/`). Without one ([`Default`]), or with a directory that is not
+/// on a local disk filesystem (tmpfs, for one), merges that stay resident
+/// run as before and a merge past the bound is refused, naming why.
+#[derive(Clone)]
 pub struct MergeScratch {
-    pub(crate) session: Scratch,
+    directory: Result<Arc<Path>, Arc<str>>,
+}
+
+impl Default for MergeScratch {
+    fn default() -> Self {
+        Self {
+            directory: Err(
+                "Unavailable: this Store was opened without a merge spill directory, \
+                 so a merge past its resident bound cannot run"
+                    .into(),
+            ),
+        }
+    }
 }
 
 impl MergeScratch {
-    /// Registers one merge and returns its records.
-    pub fn begin(&self) -> Result<MergeRecords, PersistenceError> {
-        let start = Instant::now();
-        let (operation, token) = self.session.register()?;
-        let mut work = MergeRecordsWork::default();
-        work.write(start);
-        Ok(MergeRecords {
-            session: self.session.clone(),
-            operation,
-            token,
-            refreshed: Instant::now(),
+    /// Merges that spill into `directory`, which must be on a local disk
+    /// filesystem ([`crate::local_filesystem`]); one that is not is never
+    /// used, and a merge that would spill there is refused. It removes no
+    /// name: see [`MergeScratch::sweep`].
+    pub fn local(directory: PathBuf) -> Self {
+        match crate::storage::local_disk::local_filesystem(&directory) {
+            Ok(_) => Self {
+                directory: Ok(directory.into()),
+            },
+            Err(reason) => Self {
+                directory: Err(format!(
+                    "Unsupported: the merge spill directory {} {reason}; a merge past \
+                     {} MiB of records spills only to a local disk, never to tmpfs",
+                    directory.display(),
+                    RESIDENT_BYTES >> 20,
+                )
+                .into()),
+            },
+        }
+    }
+
+    /// Removes the names of spill files a process killed between a spill's
+    /// create and its unlink left in this scratch's directory. Only a folder
+    /// that outlives its process needs it (a Sandbox daemon's `overlay/`):
+    /// the daemon calls it once as it assembles, before any merge runs, so it
+    /// never meets a name of a merge in flight. A scratch with no usable
+    /// directory removes nothing.
+    pub fn sweep(&self) {
+        if let Ok(directory) = &self.directory {
+            merge_spill::sweep(directory);
+        }
+    }
+
+    /// The spill directory, when merges may spill: `None` when none was
+    /// given or the one given was refused at assembly (missing, or not on a
+    /// local disk), so a merge past its bound is refused. What
+    /// `Store::merge_spill_directory` reports.
+    pub fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref().ok()
+    }
+
+    /// One merge's records, resident until they pass the bound.
+    pub fn begin(&self) -> MergeRecords {
+        MergeRecords {
+            directory: self.directory.clone(),
+            spill: None,
             failure: None,
-            work,
+            work: MergeRecordsWork::default(),
             pending: BTreeMap::new(),
             pending_bytes: 0,
             resident: true,
-        })
+        }
     }
 }
 
 /// One merge's records. A first failure ends every later call; the caller
 /// reads it with [`MergeRecords::failure`] and calls [`MergeRecords::end`].
 pub struct MergeRecords {
-    session: Scratch,
-    operation: i64,
-    token: Vec<u8>,
-    refreshed: Instant,
+    directory: Result<Arc<Path>, Arc<str>>,
+    /// The spill file, once the records passed the resident bound.
+    spill: Option<Spill>,
     failure: Option<PersistenceError>,
     work: MergeRecordsWork,
     /// Changes not yet in the file: a value, or `None` for a deletion.
@@ -158,26 +202,20 @@ impl MergeRecords {
         self.failure.as_ref()
     }
 
-    /// Jobs so far and their writer hold.
+    /// Jobs so far and what the spill file cost.
     pub fn work(&self) -> MergeRecordsWork {
         self.work
     }
 
-    /// Removes every record of this merge, then its owner, a window per job.
-    /// Returns the merge's work including the removal.
-    pub fn end(mut self) -> Result<MergeRecordsWork, PersistenceError> {
-        self.pending.clear();
-        loop {
-            let start = Instant::now();
-            let removed = self.session.remove(self.operation, &self.token)?;
-            self.work.write(start);
-            if removed == 0 {
-                return Ok(self.work);
-            }
-        }
+    /// Ends the merge: its records and its spill file go with it. Returns
+    /// the merge's work.
+    pub fn end(self) -> MergeRecordsWork {
+        self.work
     }
 
-    /// Runs one job, ending this merge's calls at its first failure.
+    /// Runs one job, ending this merge's calls at its first failure. A
+    /// failed spill statement leaves the file undefined: it is never used
+    /// again.
     fn job<T>(
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<T, PersistenceError>,
@@ -185,42 +223,26 @@ impl MergeRecords {
         if self.failure.is_some() {
             return Err(refused());
         }
-        let refreshed = if self.refreshed.elapsed() >= REFRESH {
-            self.refresh()
-        } else {
-            Ok(())
-        };
-        let result = refreshed.and_then(|()| body(self));
-        result.map_err(|error| {
+        body(self).map_err(|error| {
             self.failure = Some(error);
             refused()
         })
     }
 
-    fn refresh(&mut self) -> Result<(), PersistenceError> {
+    /// Runs `body` on the spill file, timing it.
+    fn spilled<T>(
+        &mut self,
+        body: impl FnOnce(&mut Spill) -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
         let start = Instant::now();
-        self.session.refresh(self.operation, &self.token)?;
-        self.work.write(start);
-        self.refreshed = Instant::now();
-        Ok(())
-    }
-
-    /// Values in the file of at most [`WINDOW`] keys, in the order asked, in
-    /// one owner-checked statement.
-    fn stored(&mut self, keys: &[EditRecordKey]) -> Result<Vec<Option<Vec<u8>>>, PersistenceError> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        let found = self.session.stored(self.operation, &self.token, keys)?;
-        self.work.reads += 1;
-        if found.len() != keys.len() {
-            return Err(if found.is_empty() {
-                PersistenceError::Missing
-            } else {
-                PersistenceError::Malformed
-            });
-        }
-        Ok(found)
+        let spill = self.spill.as_mut().ok_or(PersistenceError::Malformed)?;
+        let result = body(spill);
+        let [scans, sorts, automatic] = spill.take_plan();
+        self.work.spill_ns += start.elapsed().as_nanos() as u64;
+        self.work.spill_scan_steps += scans;
+        self.work.spill_sorts += sorts;
+        self.work.spill_auto_indexes += automatic;
+        result
     }
 
     /// Values of at most [`WINDOW`] keys: the buffer's, else the file's.
@@ -238,9 +260,9 @@ impl MergeRecords {
         if self.resident {
             return Ok(out);
         }
-        let asked: Vec<EditRecordKey> = missed.iter().map(|index| keys[*index]).collect();
-        for (index, value) in missed.into_iter().zip(self.stored(&asked)?) {
-            out[index] = value;
+        for index in missed {
+            out[index] = self.spilled(|spill| spill.get(&keys[index]))?;
+            self.work.reads += 1;
         }
         Ok(out)
     }
@@ -267,17 +289,9 @@ impl MergeRecords {
                 .collect());
         }
         self.flush()?;
-        let rows = self
-            .session
-            .keys(self.operation, &self.token, window, kind, bound)?;
+        let keys = self.spilled(|spill| spill.keys(window, kind, bound))?;
         self.work.reads += 1;
-        if rows.is_empty() {
-            return Err(PersistenceError::Missing);
-        }
-        rows.into_iter()
-            .flatten()
-            .map(|key| <[u8; 32]>::try_from(key).map_err(|_| PersistenceError::Malformed))
-            .collect()
+        Ok(keys)
     }
 
     /// Checks every guard against the buffer and the file, then applies the
@@ -333,100 +347,34 @@ impl MergeRecords {
         Ok(EditRecordApply::Applied)
     }
 
-    /// Writes the buffer to the file in one owner-checked write transaction.
+    /// Writes the buffer to the spill file in one local transaction,
+    /// creating the file at the first flush.
     fn flush(&mut self) -> Result<(), PersistenceError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let start = Instant::now();
+        if self.spill.is_none() {
+            let directory = self
+                .directory
+                .clone()
+                .map_err(|reason| PersistenceError::Refused {
+                    status: reason.to_string(),
+                })?;
+            let start = Instant::now();
+            let opened = Spill::open(&directory);
+            self.work.spill_ns += start.elapsed().as_nanos() as u64;
+            self.spill = Some(opened?);
+            self.work.spills += 1;
+        }
         let pending = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
-        self.session.flush(self.operation, &self.token, &pending)?;
-        self.work.write(start);
+        let bytes = self.spilled(|spill| {
+            spill.flush(&pending)?;
+            spill.bytes()
+        })?;
         self.work.flushes += 1;
+        self.work.spill_peak_bytes = self.work.spill_peak_bytes.max(bytes);
         Ok(())
-    }
-}
-
-impl Scratch {
-    /// Registers one merge's owner: `(operation, token)`.
-    fn register(&self) -> Result<(i64, Vec<u8>), PersistenceError> {
-        match self {
-            Self::Sqlite(session) => sqlite::merge_records::register(session),
-            Self::Postgres(session) => postgresql::merge_records::register(session),
-        }
-    }
-
-    /// Removes one window of the merge's records, then, once none is left,
-    /// its owner: the records removed (0 once the owner went).
-    fn remove(&self, operation: i64, token: &[u8]) -> Result<i64, PersistenceError> {
-        match self {
-            Self::Sqlite(session) => sqlite::merge_records::remove(session, operation, token),
-            Self::Postgres(session) => postgresql::merge_records::remove(session, operation, token),
-        }
-    }
-
-    /// Marks the owner live now.
-    fn refresh(&self, operation: i64, token: &[u8]) -> Result<(), PersistenceError> {
-        match self {
-            Self::Sqlite(session) => sqlite::merge_records::refresh(session, operation, token),
-            Self::Postgres(session) => {
-                postgresql::merge_records::refresh(session, operation, token)
-            }
-        }
-    }
-
-    /// One owner-checked key window: no rows means the owner is gone, and a
-    /// NULL row means no keys.
-    fn keys(
-        &self,
-        operation: i64,
-        token: &[u8],
-        window: Window,
-        kind: u32,
-        bound: &[u8],
-    ) -> Result<Vec<Option<Vec<u8>>>, PersistenceError> {
-        match self {
-            Self::Sqlite(session) => {
-                sqlite::merge_records::keys(session, operation, token, window, kind, bound)
-            }
-            Self::Postgres(session) => {
-                postgresql::merge_records::keys(session, operation, token, window, kind, bound)
-            }
-        }
-    }
-
-    /// The stored values of `keys`, in order, in one owner-checked
-    /// statement; no rows means the owner is gone.
-    fn stored(
-        &self,
-        operation: i64,
-        token: &[u8],
-        keys: &[EditRecordKey],
-    ) -> Result<Vec<Option<Vec<u8>>>, PersistenceError> {
-        match self {
-            Self::Sqlite(session) => sqlite::merge_records::stored(session, operation, token, keys),
-            Self::Postgres(session) => {
-                postgresql::merge_records::stored(session, operation, token, keys)
-            }
-        }
-    }
-
-    /// Writes buffered changes in one owner-checked write transaction.
-    fn flush(
-        &self,
-        operation: i64,
-        token: &[u8],
-        pending: &BTreeMap<EditRecordKey, Option<Vec<u8>>>,
-    ) -> Result<(), PersistenceError> {
-        match self {
-            Self::Sqlite(session) => {
-                sqlite::merge_records::flush(session, operation, token, pending)
-            }
-            Self::Postgres(session) => {
-                postgresql::merge_records::flush(session, operation, token, pending)
-            }
-        }
     }
 }
 

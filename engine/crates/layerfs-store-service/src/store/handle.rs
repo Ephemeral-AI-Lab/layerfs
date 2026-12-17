@@ -93,10 +93,11 @@ pub struct Store {
     pub(crate) idle_producer: super::super::workspace::commit::producer::Producer,
     /// Reserved, unhanded serials per scope, `(next, end)` (#352 F-025 fix 4).
     serial_pool: Mutex<std::collections::HashMap<ObjectId, (u64, u64)>>,
-    /// Merge build records in the Store file (#355); a Store without them
-    /// refuses merges.
-    merge_scratch: Option<layerfs_persistence::MergeScratch>,
-    /// Merge record work of every merge so far, including writer holds.
+    /// Where this Store's merges spill past their resident bound: the folder
+    /// of this process's overlay template, set once by application assembly
+    /// ([`Self::set_merge_scratch`]). Unset, a merge past the bound is refused.
+    merge_scratch: std::sync::OnceLock<layerfs_persistence::MergeScratch>,
+    /// Merge record work of every merge so far, including spill files.
     merge_work: Mutex<layerfs_persistence::MergeRecordsWork>,
     /// The writer session's fused Commit (#768 stage 2); a Store without one
     /// makes every Commit on the separate path.
@@ -234,7 +235,7 @@ impl Store {
             saves: Mutex::default(),
             idle_producer: Default::default(),
             serial_pool: Mutex::default(),
-            merge_scratch: None,
+            merge_scratch: std::sync::OnceLock::new(),
             merge_work: Mutex::default(),
             committer: None,
             fused: Default::default(),
@@ -287,11 +288,19 @@ impl Store {
         self.mount_on_writer = true;
         self
     }
-    /// Merge build records over the Store's writable session (#355).
-    #[must_use]
-    pub fn with_merge_scratch(mut self, scratch: layerfs_persistence::MergeScratch) -> Self {
-        self.merge_scratch = Some(scratch);
-        self
+    /// Where this Store's merges spill past their resident bound: a private,
+    /// local, disk-backed folder, the one holding this process's overlay
+    /// template. Application assembly calls this once, before any call is
+    /// served; a later call changes nothing.
+    pub fn set_merge_scratch(&self, scratch: layerfs_persistence::MergeScratch) {
+        let _ = self.merge_scratch.set(scratch);
+    }
+    /// The folder merges spill to, when one was set and is usable; `None`
+    /// means a merge past its resident bound is refused. A host names it in
+    /// its reports, and its assembly can check that the Store spills beside
+    /// its overlay template, on the disk it chose.
+    pub fn merge_spill_directory(&self) -> Option<&std::path::Path> {
+        self.merge_scratch.get()?.directory()
     }
     /// Explicit configuration. Application assembly calls this once, before
     /// any Workspace is served; nothing else in the product calls it. Zero,
@@ -321,9 +330,11 @@ impl Store {
         self.counts.producers.fetch_add(1, Ordering::Relaxed);
         Storage::with_reservations(writer, self.reservations)
     }
-    /// Runs one merge over fresh build records in the Store file and removes
-    /// them when `body` returns. Returns the records' first failure with the
-    /// body's result, so a refused merge reports the persistence cause.
+    /// Runs one merge over fresh build records, kept by this process and
+    /// spilled past their resident bound to a private file in the merge
+    /// spill folder, never to the Store; they go when `body` returns.
+    /// Returns the records' first failure with the body's result, so a
+    /// refused merge reports the cause.
     pub fn merge_records<T>(
         &self,
         body: impl FnOnce(&mut layerfs_persistence::MergeRecords) -> T,
@@ -331,23 +342,24 @@ impl Store {
         (T, Option<layerfs_storage::port::PersistenceError>),
         layerfs_storage::port::PersistenceError,
     > {
-        let scratch = match &self.sqlite_writer {
-            Some(writer) => &writer.start()?.merge_scratch,
-            None => self
-                .merge_scratch
-                .as_ref()
-                .ok_or(layerfs_storage::port::PersistenceError::BackendUnavailable)?,
+        // A SQLite Store's writer starts first, as before: a writer another
+        // process holds refuses the merge `Busy` before any of its work.
+        if let Some(writer) = &self.sqlite_writer {
+            writer.start()?;
+        }
+        let mut records = match self.merge_scratch.get() {
+            Some(scratch) => scratch.begin(),
+            None => layerfs_persistence::MergeScratch::default().begin(),
         };
-        let mut records = scratch.begin()?;
         let value = body(&mut records);
         let failure = records.failure().cloned();
-        let work = records.end()?;
+        let work = records.end();
         if let Ok(mut total) = self.merge_work.lock() {
             total.add(work);
         }
         Ok((value, failure))
     }
-    /// Merge record work of every merge so far: jobs and writer holds.
+    /// Merge record work of every merge so far: jobs and spill files.
     pub fn merge_record_work(&self) -> layerfs_persistence::MergeRecordsWork {
         self.merge_work
             .lock()

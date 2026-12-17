@@ -68,7 +68,36 @@ fn a_postgresql_store_opens_through_the_store_open_path() {
         opened.store.producer().unwrap();
         assert!(opened.file().is_none());
         assert!(opened.diagnostics().unwrap().writer.transactions > 0);
-        merge_records_past_resident(&opened.store);
+        // Merges spill to a local folder, as the product's do: two sizes
+        // 10x apart past the resident bound cost the Store's writer no
+        // transaction and no statement.
+        opened
+            .store
+            .set_merge_scratch(layerfs_persistence::MergeScratch::local(dir.clone()));
+        for batches in [160, 1_600] {
+            let before = opened.diagnostics().unwrap().writer;
+            let work = merge_records_past_resident(&opened.store, batches);
+            let after = opened.diagnostics().unwrap().writer;
+            assert_eq!(
+                (after.transactions, after.statements),
+                (before.transactions, before.statements),
+                "{batches} batches: {work:?}"
+            );
+            assert!(work.spills == 1 && work.flushes > 0, "{work:?}");
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(names.is_empty(), "no spill file is left: {names:?}");
+        drop(opened);
+        // The product's open sets the folder of its overlay template itself.
+        let service = layerfs_store_service::StoreService::open_postgres(
+            &selection,
+            BINDING,
+            CURSOR,
+            &dir.join("overlay.sqlite"),
+        )
+        .expect("StoreService::open_postgres");
+        assert_eq!(service.store.merge_spill_directory(), Some(dir.as_path()));
+        service.close().unwrap();
     })
     .pipe_unwind();
     if let Ok(mut client) = postgres_cleanup(&url) {
@@ -80,10 +109,14 @@ fn a_postgresql_store_opens_through_the_store_open_path() {
     }
 }
 
-/// #506 d: a merge's records on PostgreSQL, driven past the resident bound
-/// so they reach the writer connection's temporary tables: guarded writes,
-/// buffered and stored reads, key windows, deletions, and removal at the end.
-fn merge_records_past_resident(store: &layerfs_store_service::store::Store) {
+/// A merge's records on a PostgreSQL Store, driven past the resident bound
+/// so they spill to the local file: guarded writes, buffered and stored
+/// reads, key windows, deletions, and the file's end with the merge.
+/// `batches` of 60 records of 1000 bytes; 160 pass the 8 MiB bound.
+fn merge_records_past_resident(
+    store: &layerfs_store_service::store::Store,
+    batches: u32,
+) -> layerfs_persistence::MergeRecordsWork {
     use layerfs_content::{
         EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
     };
@@ -93,11 +126,10 @@ fn merge_records_past_resident(store: &layerfs_store_service::store::Store) {
         EditRecordKey { kind: 7, key }
     };
     let value = |n: u32| vec![(n % 251) as u8; 1000];
-    // 160 batches of 60 records of 1000 bytes: past the 8 MiB resident bound
-    let total = 160 * 60;
+    let total = batches * 60;
     let (checked, failure) = store
         .merge_records(|records| {
-            for batch in 0..160u32 {
+            for batch in 0..batches {
                 let changes = (batch * 60..batch * 60 + 60)
                     .map(|n| EditRecordChange {
                         key: key(n),
@@ -163,10 +195,7 @@ fn merge_records_past_resident(store: &layerfs_store_service::store::Store) {
         })
         .unwrap();
     assert!(failure.is_none(), "{failure:?}");
-    assert!(
-        checked.flushes > 0,
-        "the records reached the tables: {checked:?}"
-    );
+    checked
 }
 
 trait Unwind {

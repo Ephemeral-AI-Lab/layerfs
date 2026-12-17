@@ -258,6 +258,7 @@ impl Application {
                 kernel.as_ref(),
                 export.as_ref(),
                 l.serial_low_water,
+                &setup.overlay,
             )
         });
         let phase = if service.is_some() {

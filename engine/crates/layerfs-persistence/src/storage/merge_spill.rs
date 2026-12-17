@@ -1,0 +1,293 @@
+//! A merge's records past the resident bound: one private SQLite file of
+//! this one merge, in the spill directory of the process doing the work (the
+//! folder of its overlay template), never in the Store.
+//!
+//! The file is created under a fresh name (`create_new`, mode 0600), opened,
+//! configured, then unlinked at once: it lives by its one connection, which
+//! the merge owns, and goes with it however the merge or the process ends
+//! (a refusal, a panic, a kill). A process killed between the create and the
+//! unlink leaves the name. Only a daemon's `overlay/` outlives its process,
+//! so only the daemon sweeps ([`sweep`], through `MergeScratch::sweep`), once
+//! as it assembles, before any merge of it: every such name goes, as the
+//! GC's sort files are swept (`gc/spill/sort.rs`, whose names have another
+//! prefix). A host worker's or SDK's folder is new at every Store open and
+//! goes whole with the service, or, after a kill, with the home's `tmp/`
+//! sweep (`layerfs-store`'s `private_in`). Linux and macOS.
+//!
+//! Settings, each read back once: `locking_mode=EXCLUSIVE` (the lock is
+//! taken once, not per statement), `journal_mode=MEMORY` (a failed flush
+//! rolls back, there is no journal file, and an unlinked file is never
+//! refused as moved), `synchronous=OFF` (nothing outlives the merge),
+//! `temp_store=MEMORY` (no temporary file in `TMPDIR`; no statement needs
+//! one, the plans are tested), a 2 MiB page cache and no memory map. The
+//! table is `record(kind, key, value)` with a rowid and the unique index
+//! `record_key` on `(kind, key)`; every statement is a point read, a range of
+//! that index or a point write. A table keyed by `(kind, key)` without a rowid
+//! keeps less than about 1,000 bytes of a row on its 4 KiB page and puts the
+//! rest on a page of its own, so the names of a directory of some dozens of
+//! files (one to three KiB) took three to four and a half times their bytes;
+//! with a rowid a row up to 4 KiB stays on its page (about 1.0 to 1.7 times
+//! the bytes of the records, measured with values of 100 bytes to 60 KiB).
+use crate::storage::merge_records::{Window, WINDOW};
+use layerfs_content::EditRecordKey;
+use layerfs_storage::port::PersistenceError;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The start of a spill file's name, while it has one.
+pub(crate) const NAME: &str = ".layerfs-merge-";
+/// Page cache of one spill file: 2 MiB.
+const CACHE_KIB: i64 = 2048;
+
+pub(crate) const TABLE: &str = "CREATE TABLE record(kind INTEGER NOT NULL, key BLOB NOT NULL,
+    value BLOB NOT NULL); CREATE UNIQUE INDEX record_key ON record(kind, key)";
+const GET: &str = "SELECT value FROM record WHERE kind=?1 AND key=?2";
+const KEYS_AFTER: &str = "SELECT key FROM record WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3";
+const KEYS_EXCLUDING: &str =
+    "SELECT key FROM record WHERE kind=?1 AND key<>?2 ORDER BY key LIMIT ?3";
+const PUT: &str = "INSERT INTO record(kind, key, value) VALUES(?1, ?2, ?3)
+    ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value";
+const DELETE: &str = "DELETE FROM record WHERE kind=?1 AND key=?2";
+
+/// One merge's spill file: its only connection.
+pub(crate) struct Spill {
+    connection: Connection,
+    directory: Arc<Path>,
+    /// Full-scan steps, sorts and automatic indexes of its statements since
+    /// the last [`Spill::take_plan`]: each stays 0 while every statement
+    /// reads the `(kind, key)` index.
+    plan: [u64; 3],
+}
+
+/// Adds what `statement` did since its last note to `plan`.
+fn noted(plan: &mut [u64; 3], statement: &rusqlite::Statement<'_>) {
+    use rusqlite::StatementStatus as Status;
+    let statuses = [Status::FullscanStep, Status::Sort, Status::AutoIndex];
+    for (slot, status) in plan.iter_mut().zip(statuses) {
+        *slot += statement.reset_status(status).max(0) as u64;
+    }
+}
+
+/// Removes the names of spill files a killed process left in `directory`.
+pub(crate) fn sweep(directory: &Path) {
+    crate::gc::spill::sort::sweep(directory, NAME);
+}
+
+impl Spill {
+    /// A new, empty, nameless spill file in `directory`.
+    pub(crate) fn open(directory: &Arc<Path>) -> Result<Self, PersistenceError> {
+        let path = directory.join(crate::gc::spill::sort::fresh_name(NAME));
+        create(&path).map_err(|error| io(directory, error))?;
+        let opened = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| sql(directory, error))
+        .map(|connection| Self {
+            connection,
+            directory: directory.clone(),
+            plan: [0; 3],
+        })
+        .and_then(|spill| spill.configure().map(|()| spill));
+        // The name goes whatever the open answered: the file lives by its
+        // connection only, and a failed open leaves nothing behind.
+        let removed = match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(directory, error)),
+            _ => Ok(()),
+        };
+        let spill = opened?;
+        removed?;
+        spill
+            .connection
+            .execute_batch(TABLE)
+            .map_err(|error| sql(directory, error))?;
+        Ok(spill)
+    }
+
+    /// Sets every setting before the first write, then reads each back.
+    fn configure(&self) -> Result<(), PersistenceError> {
+        let c = &self.connection;
+        let run = |statement: &str| c.execute_batch(statement);
+        run("PRAGMA locking_mode=EXCLUSIVE")
+            .and_then(|()| run("PRAGMA journal_mode=MEMORY"))
+            .and_then(|()| run("PRAGMA synchronous=OFF"))
+            .and_then(|()| run("PRAGMA temp_store=MEMORY"))
+            .and_then(|()| run(&format!("PRAGMA cache_size=-{CACHE_KIB}")))
+            .and_then(|()| run("PRAGMA mmap_size=0"))
+            .map_err(|error| self.sql(error))?;
+        let text = |pragma: &str| c.query_row(pragma, [], |row| row.get::<_, String>(0));
+        let number = |pragma: &str| c.query_row(pragma, [], |row| row.get::<_, i64>(0));
+        let read = (|| {
+            Ok::<_, rusqlite::Error>((
+                text("PRAGMA locking_mode")?,
+                text("PRAGMA journal_mode")?,
+                number("PRAGMA synchronous")?,
+                number("PRAGMA temp_store")?,
+                number("PRAGMA cache_size")?,
+                number("PRAGMA mmap_size")?,
+            ))
+        })()
+        .map_err(|error| self.sql(error))?;
+        let wanted = (
+            "exclusive".to_owned(),
+            "memory".to_owned(),
+            0,
+            2,
+            -CACHE_KIB,
+            0,
+        );
+        if read != wanted {
+            return Err(refused(
+                &self.directory,
+                "Failed",
+                format!("settings read back as {read:?}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The stored value of `key`, by the `(kind, key)` index.
+    pub(crate) fn get(&mut self, key: &EditRecordKey) -> Result<Option<Vec<u8>>, PersistenceError> {
+        let plan = &mut self.plan;
+        self.connection
+            .prepare_cached(GET)
+            .and_then(|mut statement| {
+                let value = statement
+                    .query_row(params![i64::from(key.kind), &key.key[..]], |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })
+                    .optional();
+                noted(plan, &statement);
+                value
+            })
+            .map_err(|error| sql(&self.directory, error))
+    }
+
+    /// At most [`WINDOW`] keys of `kind` after `bound`, or all but `bound`,
+    /// in key order: one range of the `(kind, key)` index.
+    pub(crate) fn keys(
+        &mut self,
+        window: Window,
+        kind: u32,
+        bound: &[u8],
+    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
+        let statement = match window {
+            Window::After => KEYS_AFTER,
+            Window::Excluding => KEYS_EXCLUDING,
+        };
+        let plan = &mut self.plan;
+        let keys = self
+            .connection
+            .prepare_cached(statement)
+            .and_then(|mut statement| {
+                let keys = statement
+                    .query_map(params![i64::from(kind), bound, WINDOW as i64], |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>();
+                noted(plan, &statement);
+                keys
+            })
+            .map_err(|error| sql(&self.directory, error))?;
+        keys.into_iter()
+            .map(|key| <[u8; 32]>::try_from(key).map_err(|_| PersistenceError::Malformed))
+            .collect()
+    }
+
+    /// Writes buffered changes in one local transaction; a failure rolls
+    /// it back and the merge ends (its first-failure latch).
+    pub(crate) fn flush(
+        &mut self,
+        pending: &BTreeMap<EditRecordKey, Option<Vec<u8>>>,
+    ) -> Result<(), PersistenceError> {
+        let written = (|| {
+            let tx = self.connection.transaction()?;
+            {
+                let mut put = tx.prepare_cached(PUT)?;
+                let mut delete = tx.prepare_cached(DELETE)?;
+                for (key, value) in pending {
+                    let kind = i64::from(key.kind);
+                    match value {
+                        Some(value) => put.execute(params![kind, &key.key[..], value]),
+                        None => delete.execute(params![kind, &key.key[..]]),
+                    }?;
+                }
+                noted(&mut self.plan, &put);
+                noted(&mut self.plan, &delete);
+            }
+            tx.commit()
+        })();
+        written.map_err(|error| self.sql(error))
+    }
+
+    /// The full-scan steps, sorts and automatic indexes noted since the last
+    /// call.
+    pub(crate) fn take_plan(&mut self) -> [u64; 3] {
+        std::mem::take(&mut self.plan)
+    }
+
+    /// The file's size: it never shrinks while open, so this is its peak.
+    pub(crate) fn bytes(&self) -> Result<u64, PersistenceError> {
+        self.connection
+            .query_row(
+                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|bytes| bytes.max(0) as u64)
+            .map_err(|error| self.sql(error))
+    }
+
+    fn sql(&self, error: rusqlite::Error) -> PersistenceError {
+        sql(&self.directory, error)
+    }
+}
+
+/// Creates the file under its fresh name: only by this user, never through a
+/// link, refused if the name exists.
+fn create(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map(drop)
+}
+
+/// A refusal naming the spill directory: `class: the merge spill in <dir>:
+/// <cause>`, where class is `Capacity` for a full disk (and for a file
+/// create refused by a quota or size limit), and `Unsupported`,
+/// `Unavailable` or `Failed` otherwise. A write past a quota or a file size
+/// limit reaches SQLite as an I/O error (`EDQUOT`, `EFBIG`), so it is
+/// `Failed`.
+pub(crate) fn refused(
+    directory: &Path,
+    class: &str,
+    cause: impl std::fmt::Display,
+) -> PersistenceError {
+    PersistenceError::Refused {
+        status: format!(
+            "{class}: the merge spill in {}: {cause}",
+            directory.display()
+        ),
+    }
+}
+
+fn io(directory: &Path, error: std::io::Error) -> PersistenceError {
+    use std::io::ErrorKind as Kind;
+    let class = match error.kind() {
+        Kind::StorageFull | Kind::QuotaExceeded | Kind::FileTooLarge => "Capacity",
+        _ => "Unavailable",
+    };
+    refused(directory, class, error)
+}
+
+fn sql(directory: &Path, error: rusqlite::Error) -> PersistenceError {
+    let cause = error.to_string();
+    let class = match crate::backend::sqlite::session::rows::error(error) {
+        crate::backend::error::BackendError::Capacity => "Capacity",
+        _ => "Failed",
+    };
+    refused(directory, class, cause)
+}

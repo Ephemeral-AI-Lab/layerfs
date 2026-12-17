@@ -15,12 +15,6 @@ pub struct StorageProvider {
     pub(crate) session: Arc<Session>,
 }
 impl StorageProvider {
-    /// Merge build records over this session (#355); writable sessions only.
-    pub fn merge_scratch(&self) -> crate::MergeScratch {
-        crate::MergeScratch {
-            session: crate::storage::merge_records::Scratch::Sqlite(self.session.clone()),
-        }
-    }
     /// One consistent copy of the live Store to `destination`, which must not
     /// exist, written by `VACUUM INTO` in one read transaction on a separate
     /// read-only connection, so each table is one contiguous run (#510).

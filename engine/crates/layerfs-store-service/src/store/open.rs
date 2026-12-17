@@ -299,7 +299,6 @@ pub fn open_store_observed(
             reservations,
             workspace_capacity,
         )?
-        .with_merge_scratch(writer.storage.merge_scratch())
         .with_committer(committer),
     );
     Ok(OpenedStore {
@@ -413,8 +412,8 @@ pub(crate) fn open_postgres_read_only(
 /// use, and an unmounted Workspace's healthy reader serves the next mount,
 /// so the daemon holds at most the writer, its lane connection, the control
 /// reader, one reader per mounted Workspace and `IDLE_READERS` idle ones.
-/// A merge's records live in the writer connection's temporary tables
-/// (#506 d).
+/// A merge's records never reach the server: they spill to the folder
+/// application assembly sets ([`Store::set_merge_scratch`]).
 fn open_postgres(
     selection: &layerfs_persistence::PostgresSelection,
     binding: &[u8],
@@ -464,7 +463,6 @@ fn open_postgres(
             reservations,
             workspace_capacity,
         )?
-        .with_merge_scratch(writer.storage.merge_scratch())
         .with_committer(committer)
         .with_mount_on_writer(),
     );

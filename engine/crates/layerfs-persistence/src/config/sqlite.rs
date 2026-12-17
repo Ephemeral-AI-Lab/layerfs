@@ -2,8 +2,8 @@
 //! creation/open with binding validation, and the consuming seal handoff.
 use crate::{
     backend::{error::BackendError, sqlite::lifecycle::identity::FileIdentity, Session},
-    AcquisitionProvider, Committer, ConnectionProfile, HistoryProvider, MergeScratch,
-    PersistenceConfig, SqlWork, SqlitePersistenceProfile, StorageProvider,
+    AcquisitionProvider, Committer, ConnectionProfile, HistoryProvider, PersistenceConfig, SqlWork,
+    SqlitePersistenceProfile, StorageProvider,
 };
 use layerfs_history::{CatalogId, HistoryCatalogConfig};
 use layerfs_storage::port::PersistenceError;
@@ -281,8 +281,6 @@ pub struct SqliteWriter {
     pub storage: Arc<StorageProvider>,
     /// Fused Commit publication on the writable session.
     pub committer: Committer,
-    /// Merge build records on the writable session.
-    pub merge_scratch: MergeScratch,
 }
 
 /// One optional writable session for a Store opened for in-process calls.
@@ -355,7 +353,6 @@ impl DeferredSqliteWriter {
         )?;
         Ok(self.opened.get_or_init(|| SqliteWriter {
             committer: handles.history.committer(),
-            merge_scratch: handles.storage.merge_scratch(),
             storage: handles.storage,
         }))
     }

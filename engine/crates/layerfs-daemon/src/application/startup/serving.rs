@@ -99,15 +99,27 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
 
 /// Control and kernel serving share the same Store handle and overlay owner;
 /// the Service's registry stays the sole authority for every mount. The
-/// Store takes its explicit serial low-water here, before any Workspace.
-pub(super) fn service(
+/// Store takes its explicit serial low-water here, before any Workspace, and
+/// its merge spill folder: the overlay template's folder, on the Sandbox's
+/// own disk (never the Store, never the Sandbox's tmpfs). That folder
+/// outlives the daemon, so the names a killed daemon's spills left there are
+/// swept here, before any merge. Every daemon path (a Store opened at
+/// startup, installed, or kept after a late install failure) builds its
+/// Service here, so none merges without the folder.
+pub fn service(
     store: Arc<Store>,
     owner: &Owner,
     kernel: Option<&Arc<KernelServing>>,
     export: Option<&Arc<ExportServing>>,
     serial_low_water: u64,
+    overlay: &str,
 ) -> Arc<Service> {
     store.set_serial_low_water(serial_low_water);
+    if let Some(folder) = std::path::Path::new(overlay).parent() {
+        let scratch = layerfs_persistence::MergeScratch::local(folder.to_path_buf());
+        scratch.sweep();
+        store.set_merge_scratch(scratch);
+    }
     Arc::new(match (export, kernel) {
         (Some(export), _) => Service::with_export(store, owner, export.clone()),
         (None, Some(kernel)) => Service::with_kernel(store, owner, kernel.clone()),

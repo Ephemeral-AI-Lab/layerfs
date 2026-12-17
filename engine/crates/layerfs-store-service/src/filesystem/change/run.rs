@@ -238,7 +238,11 @@ pub fn commit(
                     }
                     _ => "Failed",
                 };
-                let refusal = args::refuse(code, failure.to_string(), SdkValue::Null);
+                let refusal = match &failure.error {
+                    crate::store::CommitError::Storage(error) => args::spill_refusal(error),
+                    _ => None,
+                }
+                .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
                 close(service, &workspace)?;
                 return Err(refusal);
             }

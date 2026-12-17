@@ -150,7 +150,7 @@ impl HistoryCatalog for Gated {
 /// Store on the same file whose lane is gated.
 struct Fixture {
     sdk: support::Fixture,
-    service: Service,
+    service: Arc<Service>,
     store: Arc<Store>,
     gate: Arc<Gate>,
     holds: Arc<Mutex<Vec<(f64, u64)>>>,
@@ -193,10 +193,28 @@ fn fixture(label: &str) -> Fixture {
             ReservationBlocks::default(),
             16,
         )
-        .unwrap()
-        .with_merge_scratch(handles.storage.merge_scratch()),
+        .unwrap(),
     );
-    let service = Service::new(store.clone(), &sdk.owner);
+    // The daemon's one Service constructor, which every daemon path (a Store
+    // opened at startup, installed, kept after a late install failure) uses:
+    // it sets the merge spill folder, the overlay template's.
+    // A name a killed daemon's spill left in the folder goes here.
+    let left = sdk.host.directory.join(".layerfs-merge-1-00-0");
+    fs::write(&left, b"left").unwrap();
+    let overlay = sdk.host.directory.join("overlay.sqlite");
+    let service = layerfs_daemon::application::internals::serving_service(
+        store.clone(),
+        &sdk.owner,
+        None,
+        None,
+        0,
+        overlay.to_str().unwrap(),
+    );
+    assert_eq!(
+        store.merge_spill_directory(),
+        Some(sdk.host.directory.as_path())
+    );
+    assert!(!left.exists(), "the daemon sweeps a killed spill's name");
     Fixture {
         sdk,
         service,

@@ -181,20 +181,22 @@ impl Space {
     /// A new file with no name, open for reading and writing.
     pub(crate) fn file(&self) -> HistoryResult<File> {
         if !self.swept.swap(true, Atomic::Relaxed) {
-            sweep(&self.directory);
+            sweep(&self.directory, NAME);
         }
         unnamed(&self.directory).map_err(io_error)
     }
 }
 
-/// Removes the names a dead process left in `directory`. Best effort: a
-/// name that stays costs disk, never correctness.
-fn sweep(directory: &Path) {
+/// Removes the names starting with `prefix` that a dead process left in
+/// `directory`. Best effort: a name that stays costs disk, never
+/// correctness. A merge's spill files (`storage/merge_spill.rs`) share it
+/// under a prefix of their own, so neither sweep removes the other's.
+pub(crate) fn sweep(directory: &Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(NAME) {
+        if entry.file_name().to_string_lossy().starts_with(prefix) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -222,19 +224,25 @@ fn unnamed(directory: &Path) -> std::io::Result<File> {
     named(directory)
 }
 
-/// A file created under a fresh name and unlinked while the handle stays
-/// open. The name carries the process id, a number drawn from the process's
-/// random hashing keys and a counter, so processes that share a directory
-/// and a process id (two PID namespaces) still choose different names.
-fn named(directory: &Path) -> std::io::Result<File> {
+/// A name starting with `prefix` that no other process chooses: it carries
+/// the process id, a number drawn from the process's random hashing keys and
+/// a counter, so processes that share a directory and a process id (two PID
+/// namespaces) still choose different names.
+pub(crate) fn fresh_name(prefix: &str) -> String {
     use std::hash::{BuildHasher, RandomState};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let next = NEXT.fetch_add(1, Atomic::Relaxed);
-    let path = directory.join(format!(
-        "{NAME}{}-{:016x}-{next}",
+    format!(
+        "{prefix}{}-{:016x}-{next}",
         std::process::id(),
         RandomState::new().hash_one(next),
-    ));
+    )
+}
+
+/// A file created under a [`fresh_name`] and unlinked while the handle
+/// stays open.
+fn named(directory: &Path) -> std::io::Result<File> {
+    let path = directory.join(fresh_name(NAME));
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
