@@ -19,9 +19,16 @@ gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json headRefOid,headRefName,hea
 ```
 
 - `FAIL` returns the pull request to its author ([evidence](evidence.md#checking)).
-- The body has a current `Agent review report` for the head
-  ([policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#contributor-agent-review-report));
-  without one, return it before reading the code.
+- The body has an `Agent review report` whose head is the pull request's
+  head commit, with the tier, the evidence rows and a disposition for
+  every finding ([agent review](pr.md#agent-review),
+  [policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#contributor-agent-review-report)).
+  A missing report, one for another commit, or a finding left open: return
+  it before reading the code, with a comment that names what is missing.
+  An evidence `PASS` does not stand in for it.
+- The `Tier:` line names the highest tier of any changed path; only D1
+  lowers a tier. When it is wrong, the label and the review record carry
+  the right one.
 - A feature needs an `Implementation approval` on its issue; a gate risk
   needs the owner.
 
