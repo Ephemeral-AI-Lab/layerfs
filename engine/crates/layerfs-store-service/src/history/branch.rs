@@ -434,7 +434,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             policy,
             capacities: &capacities,
             hints: Some(&hints),
-            decide_from: layerfs_content::merge::Side::Ours,
+            decide_from: layerfs_content::merge::WalkSide::Smaller,
             bound: None,
         };
         let merged = crate::telemetry::timed("branch.merge", |timing| {

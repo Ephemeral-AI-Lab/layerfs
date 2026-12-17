@@ -96,7 +96,14 @@ pub(crate) struct Ctx<'a, 'r> {
     /// Changed serials decided, and the caller's bound on them.
     pub(crate) decided: usize,
     pub(crate) bound: Option<usize>,
+    /// Set when a walk of theirs meets a case only a walk of ours decides
+    /// as today: the merge walks ours instead.
+    pub(crate) rerun: bool,
 }
+
+/// What a decision gives one name or serial: nothing, an entry, or a file
+/// written now with the entry whose serial it is like.
+pub(super) type Decided = Option<Result<EntryFacts, (EntryFacts, InodeValue)>>;
 
 /// Emits constructed file objects through the operation's own boundary.
 struct Emit<'x, 'y>(&'x mut FilesystemObjects<'y>);
@@ -139,7 +146,19 @@ impl Ctx<'_, '_> {
         &mut self,
         path: &str,
         entries: [Option<EntryFacts>; 3],
-    ) -> ContentResult<Option<Result<EntryFacts, (EntryFacts, InodeValue)>>> {
+    ) -> ContentResult<Decided> {
+        self.decide_writing(path, entries, true)?
+            .ok_or(ContentError::InvalidRecord("merge written file"))
+    }
+
+    /// [`Self::decide`]; without `write`, a decision that writes a file
+    /// constructs nothing and answers `None`.
+    pub(super) fn decide_writing(
+        &mut self,
+        path: &str,
+        entries: [Option<EntryFacts>; 3],
+        write: bool,
+    ) -> ContentResult<Option<Decided>> {
         let ordered = self.by_side(entries);
         let mut written = None;
         let pick = self
@@ -148,10 +167,11 @@ impl Ctx<'_, '_> {
                 written = Some(bytes);
                 Ok(0)
             })?;
-        Ok(match pick {
+        Ok(Some(match pick {
             Pick::Keep => ordered[THEIRS].map(Ok),
             Pick::Absent => None,
             Pick::Take(entry) => Some(Ok(entry)),
+            Pick::Write { .. } if !write => return Ok(None),
             Pick::Write { like, .. } => {
                 let bytes = written.ok_or(ContentError::InvalidRecord("merge written bytes"))?;
                 let file = crate::file::construct_bytes(
@@ -176,7 +196,24 @@ impl Ctx<'_, '_> {
                     },
                 )))
             }
-        })
+        }))
+    }
+
+    /// The side that names a changed serial's path: ours when ours holds it,
+    /// else theirs. Decisions, `.lww` rules and conflicts then see one path
+    /// whichever side the merge walks. The bounded lane names on the side it
+    /// walks, as before: its ours is a Workspace's tree, which recorded
+    /// bindings do not name, and its hold must not grow with that tree.
+    pub(super) fn namer(&self, c: Change) -> usize {
+        if self.bound.is_some() {
+            return self.from;
+        }
+        let ours = if self.from == OURS { c.f } else { c.i };
+        if ours.is_some() {
+            OURS
+        } else {
+            THEIRS
+        }
     }
 
     /// Counts one decided serial against the caller's bound.
@@ -192,25 +229,40 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Both passes, then the plan is complete.
-    pub(crate) fn run(&mut self, timing: &TimingScope<'_, Active>) -> ContentResult<()> {
+    /// Both passes, then the plan is complete; false when the merge must
+    /// walk ours instead ([`Self::rerun`]), before any of the plan.
+    pub(crate) fn run(&mut self, timing: &TimingScope<'_, Active>) -> ContentResult<bool> {
         let deferred = timing
             .child("merge.decide")
-            .run(|_| self.changes(Mode::Decide))?
-            .expect("a decide pass returns its deferred run");
+            .run(|_| self.changes(Mode::Decide))?;
+        if self.rerun {
+            return Ok(false);
+        }
+        let deferred = deferred.ok_or(ContentError::InvalidRecord("merge deferred run"))?;
         timing.child("merge.places").run(|_| {
             self.moved()?;
             self.deferred(deferred)?;
             self.survivors()
         })?;
+        if self.rerun {
+            return Ok(false);
+        }
         timing.child("merge.plan").run(|_| {
             self.changes(Mode::Emit)?;
             self.rest()
-        })
+        })?;
+        Ok(true)
+    }
+
+    /// True when this walk of theirs may stop for a walk of ours: the
+    /// bounded lane walks theirs to the end.
+    pub(super) fn rerunnable(&self) -> bool {
+        self.into == OURS && self.bound.is_none()
     }
 
     /// One pass over `from`'s changed serials. Deciding, it returns the
-    /// serials `into` lacks for [`Self::deferred`].
+    /// serials `into` lacks for [`Self::deferred`]; it stops at the first
+    /// case only a walk of ours decides ([`Self::rerun`]) and returns none.
     fn changes(&mut self, mode: Mode) -> ContentResult<Option<Run>> {
         let reader = self.reader;
         let (base, side) = (self.resolver.trees[BASE], self.resolver.trees[self.from]);
@@ -218,20 +270,37 @@ impl Ctx<'_, '_> {
         let mut deferred = RunWriter::new(self.spill);
         let mut work = DifferenceWork::default();
         let mut failed = None;
-        inode_changes(reader, &base, &side, &mut work, |serial, b, f| {
+        let mut stopped = false;
+        let walked = inode_changes(reader, &base, &side, &mut work, |serial, b, f| {
             window.push((serial, b.copied(), f.copied()));
             if window.len() == WINDOW {
-                if let Err(error) = self.window(std::mem::take(&mut window), mode, &mut deferred) {
+                let done = self.window(std::mem::take(&mut window), mode, &mut deferred);
+                // A walk stopped for a walk of ours ran nothing after its
+                // trigger: the rerun wins.
+                if self.rerun {
+                    stopped = true;
+                    return Err(ContentError::InvalidRecord("merge rerun"));
+                }
+                if let Err(error) = done {
                     failed = Some(error);
                     return Err(ContentError::InvalidRecord("merge window"));
                 }
             }
             Ok(())
         })
-        .map_err(|error| failed.take().unwrap_or(error))?;
-        self.window(window, mode, &mut deferred)?;
+        .map_err(|error| failed.take().unwrap_or(error));
+        if !stopped {
+            walked?;
+            let done = self.window(window, mode, &mut deferred);
+            if !self.rerun {
+                done?;
+            }
+        }
         if mode == Mode::Decide {
             self.work.add(work);
+            if self.rerun {
+                return Ok(None);
+            }
             Ok(Some(deferred.finish(self.spill)?))
         } else {
             Ok(None)
@@ -250,6 +319,9 @@ impl Ctx<'_, '_> {
         let serials: Vec<u64> = window.iter().map(|(serial, _, _)| *serial).collect();
         let into = self.values(self.into, &serials)?;
         for ((serial, b, f), i) in window.into_iter().zip(into) {
+            if self.rerun {
+                break;
+            }
             let change = Change { serial, b, f, i };
             if same(i, f) {
                 continue;
@@ -267,6 +339,17 @@ impl Ctx<'_, '_> {
     fn decide_change(&mut self, c: Change, deferred: &mut RunWriter) -> ContentResult<()> {
         self.count()?;
         let one_sided = same(c.i, c.b);
+        let deleted_and_changed = match (c.b, c.f, c.i) {
+            (Some(_), Some(_), None) => true,
+            (Some(_), None, Some(_)) => !one_sided,
+            _ => false,
+        };
+        if deleted_and_changed && self.rerunnable() {
+            // One side deleted what the other changed: walking ours
+            // decides what survives of it, and where.
+            self.rerun = true;
+            return Ok(());
+        }
         match (c.b, c.f, c.i) {
             (_, Some(f), _) if f.kind == InodeKind::Directory => {
                 if let (Some(b), None) = (c.b, c.i) {
@@ -280,14 +363,17 @@ impl Ctx<'_, '_> {
                         }
                     }
                 }
-                let mut listing = self.listing_of(c, PathSlot::Name(self.from, c.serial));
+                let mut listing = self.listing_of(c, PathSlot::Name(self.namer(c), c.serial));
                 self.names(&mut listing, Mode::Decide)?;
+                if self.rerun {
+                    return Ok(());
+                }
                 if c.i.is_none() && c.b.is_some() {
                     self.defer(deferred, c)?;
                 }
             }
             (_, Some(f), Some(i)) if !one_sided => {
-                let path = self.path(self.from, c.serial)?;
+                let path = self.path(self.namer(c), c.serial)?;
                 let entry = |value| {
                     Some(EntryFacts {
                         serial: c.serial,
@@ -412,7 +498,7 @@ impl Ctx<'_, '_> {
                         )?;
                     }
                 }
-                let mut listing = self.listing_of(c, PathSlot::Name(self.from, s));
+                let mut listing = self.listing_of(c, PathSlot::Name(self.namer(c), s));
                 self.names(&mut listing, Mode::Emit)?;
             }
             // A new file keeps `from`'s value, unless a decision at a name

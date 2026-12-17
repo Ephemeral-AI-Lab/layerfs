@@ -18,7 +18,7 @@ pub use decide::markers::{paths_with_markers, text_has_markers};
 pub use decide::text::{has_markers, merge3, Hunk, TextMerge};
 pub use outcome::{
     Conflict, ConflictKind, LoadedRules, LwwDecision, MergeInput, MergeOutcome, RuleFile,
-    RulesFrom, Side,
+    RulesFrom, Side, WalkSide,
 };
 pub use roots::merge_roots;
 pub use rule::lww::{Rule, Rules};

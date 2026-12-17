@@ -5,11 +5,13 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::plan::spill::{Resident, Spill};
 use super::{
-    decide::entries, plan::build, serial::walk, LoadedRules, MergeInput, MergeOutcome, RuleFile,
-    Rules, RulesFrom, Side,
+    decide::entries, plan::build, serial::walk, ConflictKind, LoadedRules, MergeInput,
+    MergeOutcome, RuleFile, Rules, RulesFrom, Side, WalkSide,
 };
+use crate::compare::pages::LeafProbe;
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::FilesystemObjects;
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
 use crate::IndexedConstructionBacking;
@@ -23,6 +25,15 @@ use crate::IndexedConstructionBacking;
 /// plan and the update's validation and reference state (#355). The caller owns their
 /// scope and releases it after this call returns. Without records the same
 /// state is kept in memory; a caller passes none only with a `bound`.
+///
+/// A merge walking theirs that meets a case only a walk of ours decides as
+/// today stops there and walks ours instead, before building anything, in
+/// records of its own kinds; the first walk's records stay in the caller's
+/// scope until its release, and its work counts in the outcome. Those cases:
+/// a serial one side deleted and the other changed or bound elsewhere, a
+/// folder theirs moved, and a folder or a written file at a name both sides
+/// rebound. The bounded lane never does: it walks theirs to the end.
+/// [`WalkSide::Smaller`] with a bound is refused: the probe is not bounded.
 pub fn merge_roots(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
@@ -31,6 +42,11 @@ pub fn merge_roots(
     records: Option<&mut dyn IndexedConstructionBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<MergeOutcome> {
+    if input.decide_from == WalkSide::Smaller && input.bound.is_some() {
+        return Err(ContentError::InvalidRecord(
+            "merge bound with a probed side",
+        ));
+    }
     let mut outcome = MergeOutcome {
         root: input.theirs,
         conflicts: Vec::new(),
@@ -41,6 +57,7 @@ pub fn merge_roots(
         work: DifferenceWork::default(),
         hinted: false,
         naming: Default::default(),
+        walked: Side::Ours,
     };
     if input.ours == input.base || input.ours == input.theirs {
         return Ok(outcome);
@@ -53,22 +70,100 @@ pub fn merge_roots(
     if resolver.trees[entries::OURS].root.scope() != resolver.trees[entries::THEIRS].root.scope() {
         return Err(ContentError::InvalidRecord("merge scope"));
     }
-    let (from, into) = match input.decide_from {
-        Side::Ours => (entries::OURS, entries::THEIRS),
-        Side::Theirs => (entries::THEIRS, entries::OURS),
-    };
-    let mut resident = Resident::default();
-    let spill = Spill::new(match records {
-        Some(records) => records,
-        None => &mut resident,
-    });
     let rules_side = match input.rules_from {
         RulesFrom::Ours => entries::OURS,
         RulesFrom::Theirs => entries::THEIRS,
     };
-    let mut decider = entries::Decider {
+    // A previous merge's rules are reused when every file their load read
+    // has the same identity on this merge's rules side; one mismatch, an
+    // added or a removed rule file included, loads again. A reuse borrows:
+    // the lane's hold must not grow with the rule count (#341).
+    let loaded = match input.reuse_rules {
+        Some(reuse) if reuse.reusable(&mut resolver, rules_side)? => None,
+        _ => Some(LoadedRules::load(
+            &mut resolver,
+            rules_side,
+            &decider(input, &Rules::default(), timing),
+            reader,
+        )?),
+    };
+    let rules = match &loaded {
+        Some(loaded) => &loaded.rules,
+        None => &input.reuse_rules.expect("reuse checked").rules,
+    };
+    let mut resident = Resident::default();
+    let records: &mut dyn IndexedConstructionBacking = match records {
+        Some(records) => records,
+        None => &mut resident,
+    };
+    let mut walk = Walk {
+        reader,
+        consumer,
+        input,
+        fresh,
+        records,
+        rules,
+        timing,
+    };
+    let mut probe = DifferenceWork::default();
+    let side = match input.decide_from {
+        WalkSide::Ours => Side::Ours,
+        WalkSide::Theirs => Side::Theirs,
+        WalkSide::Smaller => {
+            let table = |side: usize| resolver.trees[side].table.root;
+            let tables = [entries::BASE, entries::OURS, entries::THEIRS].map(table);
+            smaller_side(reader, tables, &mut probe)?
+        }
+    };
+    outcome.walked = side;
+    if !walk.side(resolver, side, 0, &mut outcome)? {
+        let resolver = entries::Resolver::new(reader, [input.base, input.ours, input.theirs])?;
+        if !walk.side(resolver, Side::Ours, 1, &mut outcome)? {
+            return Err(ContentError::InvalidRecord("merge walk of ours"));
+        }
+        outcome.walked = Side::Ours;
+    }
+    outcome.work.add(probe);
+    outcome.rules = loaded;
+    Ok(outcome)
+}
+
+/// Steps each side's probe takes per turn.
+const PROBE_STEPS: u64 = 256;
+
+/// The side whose inode table differs less from the base's
+/// ([`WalkSide::Smaller`]): the two probes ([`LeafProbe`]) take turns of
+/// [`PROBE_STEPS`], so the larger side is probed about as far as the smaller
+/// one. The first to end is the smaller; both ending in one turn, the one
+/// with fewer differing leaves, ours on a tie.
+fn smaller_side(
+    reader: &dyn AuthenticatedObjects,
+    [base, ours, theirs]: [crate::object::ObjectId; 3],
+    work: &mut DifferenceWork,
+) -> ContentResult<Side> {
+    let mut left = LeafProbe::<CompactInodes>::new(base, ours);
+    let mut right = LeafProbe::<CompactInodes>::new(base, theirs);
+    loop {
+        let ours_ended = left.run(reader, PROBE_STEPS, work)?;
+        let theirs_ended = right.run(reader, PROBE_STEPS, work)?;
+        match (ours_ended, theirs_ended) {
+            (true, true) if right.leaves < left.leaves => return Ok(Side::Theirs),
+            (true, _) => return Ok(Side::Ours),
+            (false, true) => return Ok(Side::Theirs),
+            (false, false) => {}
+        }
+    }
+}
+
+/// The decider of one walk.
+fn decider<'a>(
+    input: &MergeInput<'a>,
+    rules: &'a Rules,
+    timing: &'a TimingScope<'a, Active>,
+) -> entries::Decider<'a> {
+    entries::Decider {
         labels: input.labels,
-        rules: &Rules::default(),
+        rules,
         timing,
         conflicts: Vec::new(),
         lww: Vec::new(),
@@ -80,81 +175,113 @@ pub fn merge_roots(
             None => u64::MAX,
         },
         lane: input.bound.is_some(),
-    };
-    // A previous merge's rules are reused when every file their load read
-    // has the same identity on this merge's rules side; one mismatch, an
-    // added or a removed rule file included, loads again. A reuse borrows:
-    // the lane's hold must not grow with the rule count (#341).
-    let loaded = match input.reuse_rules {
-        Some(reuse) if reuse.reusable(&mut resolver, rules_side)? => None,
-        _ => Some(LoadedRules::load(
-            &mut resolver,
-            rules_side,
-            &decider,
+    }
+}
+
+/// What every walk of one merge shares.
+struct Walk<'w, 'a> {
+    reader: &'w dyn AuthenticatedObjects,
+    consumer: &'w mut dyn FinalizedConsumer,
+    input: &'w MergeInput<'a>,
+    fresh: &'w mut dyn FnMut() -> ContentResult<u64>,
+    records: &'w mut dyn IndexedConstructionBacking,
+    rules: &'w Rules,
+    timing: &'w TimingScope<'w, Active>,
+}
+
+impl Walk<'_, '_> {
+    /// Walks `side`'s changes and builds the merged root into `outcome`;
+    /// false, with nothing built, when the merge must walk ours instead.
+    fn side(
+        &mut self,
+        resolver: entries::Resolver<'_>,
+        side: Side,
+        attempt: u32,
+        outcome: &mut MergeOutcome,
+    ) -> ContentResult<bool> {
+        let (from, into) = match side {
+            Side::Ours => (entries::OURS, entries::THEIRS),
+            Side::Theirs => (entries::THEIRS, entries::OURS),
+        };
+        let (reader, input, timing) = (self.reader, self.input, self.timing);
+        let spill = Spill::attempt(&mut *self.records, attempt);
+        let mut objects = FilesystemObjects::new_with_accepted(reader, &mut *self.consumer, reader);
+        let mut ctx = walk::Ctx {
             reader,
-        )?),
-    };
-    decider.rules = match &loaded {
-        Some(loaded) => &loaded.rules,
-        None => &input.reuse_rules.expect("reuse checked").rules,
-    };
-    let mut objects = FilesystemObjects::new_with_accepted(reader, consumer, reader);
-    let mut ctx = walk::Ctx {
-        reader,
-        resolver,
-        from,
-        into,
-        spill: &spill,
-        decider,
-        hints: input.hints,
-        naming: Default::default(),
-        hinted: true,
-        work: DifferenceWork::default(),
-        plan: build::Plan::new(&spill),
-        writer: build::Writer {
-            policy: input.policy,
-            capacities: input.capacities,
-            fresh,
-            timing,
-        },
-        objects: &mut objects,
-        paths: Default::default(),
-        decided: 0,
-        bound: input.bound,
-    };
-    ctx.run(timing)?;
-    let walk::Ctx {
-        resolver,
-        mut decider,
-        plan,
-        writer,
-        objects,
-        naming,
-        hinted,
-        work,
-        decided,
-        ..
-    } = ctx;
-    outcome.root = build::finish(
-        objects,
-        resolver.roots[into],
-        resolver.trees[into],
-        plan,
-        writer.timing,
-    )?;
-    decider.conflicts.sort_by(|x, y| x.path.cmp(&y.path));
-    decider.lww.sort_by(|x, y| x.path.cmp(&y.path));
-    outcome.conflicts = decider.conflicts;
-    outcome.lww = decider.lww;
-    decider.verdicts.sort_unstable();
-    decider.verdicts.dedup();
-    outcome.verdicts = decider.verdicts;
-    outcome.decided = decided;
-    outcome.work = work;
-    outcome.naming = naming;
-    outcome.hinted = hinted && input.hints.is_some();
-    outcome.rules = loaded;
-    Ok(outcome)
+            resolver,
+            from,
+            into,
+            spill: &spill,
+            decider: decider(input, self.rules, timing),
+            hints: input.hints,
+            naming: Default::default(),
+            hinted: true,
+            work: DifferenceWork::default(),
+            plan: build::Plan::new(&spill),
+            writer: build::Writer {
+                policy: input.policy,
+                capacities: input.capacities,
+                fresh: &mut *self.fresh,
+                timing,
+            },
+            objects: &mut objects,
+            paths: Default::default(),
+            decided: 0,
+            bound: input.bound,
+            rerun: false,
+        };
+        if !ctx.run(timing)? {
+            // The stopped walk's work is part of the merge's.
+            outcome.decided += ctx.decided;
+            outcome.work.add(std::mem::take(&mut ctx.work));
+            outcome.naming.add(&ctx.naming);
+            return Ok(false);
+        }
+        let walk::Ctx {
+            resolver,
+            mut decider,
+            plan,
+            writer,
+            objects,
+            naming,
+            hinted,
+            work,
+            decided,
+            ..
+        } = ctx;
+        outcome.root = build::finish(
+            objects,
+            resolver.roots[into],
+            resolver.trees[into],
+            plan,
+            writer.timing,
+        )?;
+        // Path, then kind with a mode conflict last, then hunks: several
+        // conflicts at one path keep one order whichever side the merge
+        // walks, and today's (the content decision, then the metadata merge).
+        let order = |c: &super::Conflict| (c.kind == ConflictKind::Mode, c.kind);
+        decider
+            .conflicts
+            .sort_by(|x, y| (&x.path, order(x), &x.hunks).cmp(&(&y.path, order(y), &y.hunks)));
+        decider.lww.sort_by(|x, y| {
+            (&x.path, &x.rule, x.kept_ours, x.deleted).cmp(&(
+                &y.path,
+                &y.rule,
+                y.kept_ours,
+                y.deleted,
+            ))
+        });
+        outcome.conflicts = decider.conflicts;
+        outcome.lww = decider.lww;
+        decider.verdicts.sort_unstable();
+        decider.verdicts.dedup();
+        outcome.verdicts = decider.verdicts;
+        outcome.decided += decided;
+        outcome.work.add(work);
+        outcome.naming.add(&naming);
+        outcome.hinted = hinted && input.hints.is_some();
+        Ok(true)
+    }
 }
 
 impl LoadedRules {
