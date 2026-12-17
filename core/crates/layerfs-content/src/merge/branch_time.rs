@@ -13,11 +13,13 @@ use super::rule::lww::Rules;
 use crate::compare::{
     bytes::same_content,
     changes::{ChangeWalk, Pair},
+    pages::{Difference, ReadAhead},
     tree::{binding_changes, inode_differences, EntryFacts, TreeTable},
     DifferenceWork,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
+use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, DiscardingConsumer, FinalizedConsumer};
@@ -144,6 +146,92 @@ fn collect_derived_serials(
     Ok(matched)
 }
 
+/// Pass 2 of a divergent merge: adds to the files to stamp every file `ours`
+/// changed from `base` that the result keeps exactly as `ours` holds it and
+/// that `theirs` did not change to the same bytes, without a tree lookup:
+/// the `base`→`ours` difference drives two more differences read in the same
+/// serial order. The result keeps `ours`' value exactly where `ours`→`result`
+/// holds no row, because a difference compares stored values, reference
+/// counts included. `theirs` holds `base`'s value wherever `base`→`theirs`
+/// holds no row, and a file that reaches that check has other bytes than
+/// `base`'s, so only a row there can show bytes both sides converged to.
+fn restamp_sources(
+    edit: &mut Edit<'_, '_, '_, '_>,
+    base: &TreeTable,
+    ours: &TreeTable,
+    result: &TreeTable,
+    theirs: &TreeTable,
+) -> ContentResult<()> {
+    let reader = edit.reader;
+    let mut merged = Probe::new(ours, result);
+    let mut incoming = Probe::new(base, theirs);
+    inode_differences(
+        reader,
+        Some(base),
+        ours,
+        &mut DifferenceWork::default(),
+        |serial, base_val, ours_val| {
+            let Some(ours_val) = ours_val else {
+                return Ok(());
+            };
+            if ours_val.kind == InodeKind::Directory || edit.changed_inodes.contains_key(&serial) {
+                return Ok(());
+            }
+            let changed_from_base = match base_val.filter(|b| b.kind == ours_val.kind) {
+                Some(b) => !edit.same_bytes(b, ours_val)?,
+                None => true,
+            };
+            if !changed_from_base || merged.at(reader, serial)?.is_some() {
+                return Ok(());
+            }
+            // Preserve destination time when both sides converged to identical bytes.
+            if let Some(t_val) = incoming.at(reader, serial)?.and_then(|&(_, _, t)| t) {
+                if t_val.kind == ours_val.kind && edit.same_bytes(ours_val, &t_val)? {
+                    return Ok(());
+                }
+            }
+            edit.changed_inodes.insert(serial, *ours_val);
+            Ok(())
+        },
+    )
+}
+
+/// One row of an inode difference: the serial, then its left and right values.
+type Row = (u64, Option<InodeValue>, Option<InodeValue>);
+
+/// One inode difference, read forward only as far as pass 2 asks. Its
+/// questions can be far apart, so it reads no page ahead.
+struct Probe {
+    walk: Difference<CompactInodes>,
+    ahead: ReadAhead,
+    next: Option<Row>,
+}
+
+impl Probe {
+    fn new(left: &TreeTable, right: &TreeTable) -> Self {
+        Self {
+            walk: Difference::new(Some(left.table.root), Some(right.table.root), None),
+            ahead: ReadAhead::new(0),
+            next: None,
+        }
+    }
+
+    /// The row of `serial`, if the two tables differ there. Serials are
+    /// asked in ascending order.
+    fn at(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        serial: u64,
+    ) -> ContentResult<Option<&Row>> {
+        if self.next.as_ref().is_none_or(|(key, ..)| *key < serial) {
+            self.walk.seek(&serial, &mut self.ahead);
+            let work = &mut DifferenceWork::default();
+            self.next = self.walk.next(reader, &mut self.ahead, work)?;
+        }
+        Ok(self.next.as_ref().filter(|(key, ..)| *key == serial))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stamp(
     reader: &dyn AuthenticatedObjects,
@@ -252,43 +340,7 @@ fn stamp(
         }
         if edit.content_changed && !derived_serials.is_empty() && ctx.base != before {
             let theirs_tree = TreeTable::open(reader, ctx.theirs)?;
-            inode_differences(
-                reader,
-                Some(&base_tree),
-                &before_tree,
-                &mut DifferenceWork::default(),
-                |serial, base_val, ours_val| {
-                    let Some(ours_val) = ours_val else {
-                        return Ok(());
-                    };
-                    if ours_val.kind == InodeKind::Directory
-                        || edit.changed_inodes.contains_key(&serial)
-                    {
-                        return Ok(());
-                    }
-                    let changed_from_base = match base_val.filter(|b| b.kind == ours_val.kind) {
-                        Some(b) => !edit.same_bytes(b, ours_val)?,
-                        None => true,
-                    };
-                    if !changed_from_base {
-                        return Ok(());
-                    }
-                    let Some(res_val) = result.value(reader, serial)? else {
-                        return Ok(());
-                    };
-                    if res_val != *ours_val {
-                        return Ok(());
-                    }
-                    // Preserve destination time when both sides converged to identical bytes.
-                    if let Some(t_val) = theirs_tree.value(reader, serial)? {
-                        if t_val.kind == ours_val.kind && edit.same_bytes(ours_val, &t_val)? {
-                            return Ok(());
-                        }
-                    }
-                    edit.changed_inodes.insert(serial, res_val);
-                    Ok(())
-                },
-            )?;
+            restamp_sources(&mut edit, &base_tree, &before_tree, &result, &theirs_tree)?;
         }
     }
 
@@ -425,6 +477,9 @@ struct Edit<'a, 'objects, 'records, 'spill> {
     directories: SpillStack,
     keep_replacement_time: bool,
     content_changed: bool,
+    /// The files to stamp, by serial: one entry per changed file, so this
+    /// map, like the two sets of `collect_derived_serials`, is sized by the
+    /// change.
     changed_inodes: HashMap<u64, InodeValue>,
 }
 

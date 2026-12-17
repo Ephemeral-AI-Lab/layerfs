@@ -214,6 +214,33 @@ where
             }
         }
     }
+
+    /// Passes over every key below `key` without reading it: the rows and
+    /// pages that lie wholly before it leave both frontiers unread, and a page
+    /// opened later keeps only its rows at or after it. A walk asked about a
+    /// few ascending keys so reads the pages on the way to them, not every
+    /// differing page in between. A key at or below the walk's lower boundary
+    /// changes nothing.
+    pub(crate) fn seek(&mut self, key: &F::Key, ahead: &mut ReadAhead) {
+        if self.from.as_ref().is_some_and(|from| from >= key) {
+            return;
+        }
+        for side in [&mut self.left, &mut self.right] {
+            while let Some(item) = side.front() {
+                let before = match item {
+                    Item::Row { key: row, .. } => row < key,
+                    Item::Page { max, .. } => max.as_ref().is_some_and(|max| max < key),
+                };
+                if !before {
+                    break;
+                }
+                if let Some(Item::Page { id, .. }) = side.pop_front() {
+                    ahead.pages.remove(&id);
+                }
+            }
+        }
+        self.from = Some(key.clone());
+    }
 }
 
 fn pop_row<K, V>(side: &mut VecDeque<Item<K, V>>) -> (K, V) {

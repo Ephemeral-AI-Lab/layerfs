@@ -79,6 +79,7 @@ cover is not installed at all, clean or conflicted (`LiveConflict`,
 | Function | Answers | Source |
 | --- | --- | --- |
 | `difference::<F>` | every differing key in key order; counts `pages_read`, `pages_shared`, `rows_compared` | [`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs) |
+| `Difference::seek` | skips every key below a key without reading it: pages wholly before it are dropped, a page opened later keeps only rows at or after it | same |
 | `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | same |
 | `binding_changes`, `new_bindings` | names whose binding differs; bindings only `right` holds | same |
