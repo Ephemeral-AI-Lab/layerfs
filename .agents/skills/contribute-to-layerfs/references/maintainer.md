@@ -53,11 +53,25 @@ lands after the merge in its own pull request instead.
    layerfs branch fork --caller <caller> <project> pr-<pr> main || exit
    mkdir -p <dir>
    layerfs workspace mount --caller <caller> <project> pr-<pr> --host --path <dir> --name pr-<pr> || exit
-   git -C <dir> fetch origin pull/<pr>/head && git -C <dir> checkout -B pr-<pr> FETCH_HEAD || exit
+   git -C <dir> fetch --depth=50 origin +refs/pull/<pr>/head:refs/remotes/origin/pr-<pr> +refs/heads/main:refs/remotes/origin/main || exit
+   for _ in 1 2 3 4 5; do      # deepen until the head meets main, never to the whole history
+     git -C <dir> merge-base origin/pr-<pr> origin/main >/dev/null && break
+     git -C <dir> fetch --deepen=200 origin +refs/pull/<pr>/head:refs/remotes/origin/pr-<pr> +refs/heads/main:refs/remotes/origin/main || exit
+   done
+   git -C <dir> checkout -B pr-<pr> origin/pr-<pr> || exit
    git -C <dir> merge --no-edit origin/main || exit      # skip when the head already contains it
    layerfs workspace commit --caller <caller> host:pr-<pr> -m 'pull request <pr> at <head>' || exit
    layerfs workspace unmount --caller <caller> host:pr-<pr>
    ```
+
+   The project's `/.git` is shallow when setup imported a `--depth 1` clone, and every
+   fetch into it stays in the Store with the Commit. A fetch with no depth
+   there takes the whole upstream history: for #1196 it saved an 840 MiB
+   pack on `pr-1196`, where this bounded fetch added 29 MB in 8 s. The
+   merge needs history only back to where the head meets `main`. A head
+   based on a much older `main` still brings that `main`'s tree, large files
+   removed since included; if five rounds do not reach the merge base, the
+   merge refuses: stop and ask rather than fetching more.
 
 4. **Fix with `file` calls** on `pr-<pr>`, then run the final checks on it
    in a Sandbox, under the tag (develop-in-layerfs
