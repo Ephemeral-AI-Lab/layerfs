@@ -140,8 +140,10 @@ right, and it wrote the description a reviewer must check.
   evidence again, commit, and review the new commit, at least what
   changed.
 - **The report** goes under `## Agent review report` in the body, in the
-  [template's](../templates/pr-body.md) shape. It names the full head
-  commit: a report for another commit is stale. Write "none" for no
+  [template's](../templates/pr-body.md) shape. Its `Head` line names the
+  full head commit and comes first: the check takes the first full commit
+  in the report as the one reviewed, so a report for another commit is
+  stale even if it names the head further down. Write "none" for no
   findings; never leave it implied.
 
 ## After review
@@ -176,3 +178,6 @@ remove. `<task>` stays as the record.
 | `check`: a file is changed by the pull request but not in the evidence | the GitHub base is not `U`: sync `main` from upstream, then deliver and make the evidence again |
 | `check`: a trailer differs | the head commit is not the one made with this evidence: commit again with `trailers.txt` |
 | `check`: the readable part or evidence.json was edited | paste `evidence.md` again, whole and unchanged |
+| `check`: no `## Agent review report` section | run the [agent review](#agent-review) and add its report under that heading |
+| `check`: the report is for another commit, or names no full head | a push moved the head: review the new head and replace the report |
+| `check`: no `Findings` line, or the template's placeholders | fill in the report; write `none` when it found nothing |

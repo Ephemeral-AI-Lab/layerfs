@@ -25,7 +25,9 @@ gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json headRefOid,headRefName,hea
   [policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#contributor-agent-review-report)).
   A missing report, one for another commit, or a finding left open: return
   it before reading the code, with a comment that names what is missing.
-  An evidence `PASS` does not stand in for it.
+  `check` fails a report that is missing, names another head, has no
+  `Findings` line or keeps the template's placeholders; whether each
+  finding's disposition holds is yours to read.
 - The `Tier:` line names the highest tier of any changed path; only D1
   lowers a tier. When it is wrong, the label and the review record carry
   the right one.
@@ -108,6 +110,8 @@ lands after the merge in its own pull request instead.
    (`gh pr edit <pr> --body-file`), since the check reads the head commit.
    The review record names the new head and the fix's evidence; the
    contributor's agent report need not be refreshed for a maintainer's fix.
+   Add one line at the end of the report, `Maintainer fix <full new head>:
+   covered by the review record`, so the check finds the head in it.
 8. `evidence.py check --pr <pr>` answers `PASS`.
 
 `pr-<pr>` stays as the record.
