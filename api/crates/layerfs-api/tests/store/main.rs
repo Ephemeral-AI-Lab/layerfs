@@ -5,6 +5,7 @@ mod family;
 mod invariants;
 mod kind;
 mod lifecycle;
+mod list_servers;
 #[path = "../support/postgres_url.rs"]
 mod postgres_url;
 mod projects;

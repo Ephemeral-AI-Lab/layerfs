@@ -262,6 +262,7 @@ pub fn sqlite_format_evidence(path: &Path) -> SdkValue {
                 | UpgradeError::Busy(why)
                 | UpgradeError::Unsupported(why)
                 | UpgradeError::Failed(why)
+                | UpgradeError::Unreachable(why)
                 | UpgradeError::Unknown(why) => why,
                 UpgradeError::Stopped => "stopped".to_owned(),
             };

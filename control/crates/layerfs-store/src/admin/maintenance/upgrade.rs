@@ -649,13 +649,16 @@ fn answer(store: &str, report: &UpgradeReport) -> SdkValue {
     ])
 }
 
-/// The engine's refusal under its code; a cooperative stop is `Stopped`.
+/// The engine's refusal under its code; a cooperative stop is `Stopped`,
+/// and a server that did not answer is `Failed`, as before #1287.
 fn refusal(error: UpgradeError, phase: &str, where_machine: Option<&str>) -> SdkRefusal {
     match error {
         UpgradeError::InUse(message) => refused("InUse", message),
         UpgradeError::Busy(message) => refused("Busy", message),
         UpgradeError::Unsupported(message) => refused("Unsupported", message),
-        UpgradeError::Failed(message) => refused("Failed", message),
+        UpgradeError::Failed(message) | UpgradeError::Unreachable(message) => {
+            refused("Failed", message)
+        }
         UpgradeError::Stopped => stopped(Some(phase), false, where_machine),
         UpgradeError::Unknown(message) => refused("Unknown", message),
     }

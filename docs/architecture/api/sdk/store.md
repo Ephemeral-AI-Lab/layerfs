@@ -106,7 +106,12 @@ names, with no reach.
 `--machine M` keeps the sqlite Stores on `M`. `--with stats` adds each
 item's `size` (file plus write-ahead log) from one `stat` on its machine,
 starting nothing; null for a PostgreSQL Store and for a machine that does
-not answer. It changes nothing and is not paged
+not answer. With `stats` or `format` the Stores are probed by the server
+they wait on (a sqlite Store's machine, a PostgreSQL Store's host and
+port), up to 8 servers at the same time and each server's Stores one after
+another, so a server that does not answer costs one wait, not one per Store,
+and the call takes about as long as its slowest server (#1287). It changes
+nothing and is not paged
 ([`list.rs`](../../../../control/crates/layerfs-store/src/admin/status/list.rs)).
 
 ```console
@@ -226,7 +231,11 @@ writes), `status` (`current`; `outdated`, an upgrade path exists;
 written by a newer build) and `fix` (`layerfs store upgrade <store>` when
 outdated, `layerfs store remove <store>` or `layerfs store disconnect
 <store>` when unsupported, else null). `store list --with format` adds each
-item's `format`.
+item's `format`; a machine or PostgreSQL server that did not answer one
+Store's read (for PostgreSQL: no answer within the dial limit, or a
+refusal with no SQLSTATE) is not asked again for its other Stores, which
+answer `unknown`. A server that answered with an error (a login, a missing
+database) is asked again for each Store.
 
 Run on macOS (`macos-host`) with a debug build:
 

@@ -10,14 +10,17 @@
 //! not answer, its worker is of an earlier build, its server does not
 //! answer, its file is not there) answers status `unknown` with a null
 //! version and fix, as `--with live` answers a Store it could not read
-//! `unknown`.
+//! `unknown`. A `store list` asks a machine or a PostgreSQL server that did
+//! not answer once ([`server`]): its other Stores answer `unknown` without
+//! being asked (#1287).
 use crate::admin::maintenance::upgrade::FORMAT_OP;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_persistence::upgrade::{
-    postgresql_format, sqlite_format, Format, FormatStatus, POSTGRESQL_LATEST, SQLITE_LATEST,
+    postgresql_format, sqlite_format, Format, FormatStatus, UpgradeError, POSTGRESQL_LATEST,
+    SQLITE_LATEST,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -69,18 +72,47 @@ pub fn sqlite_file(path: &Path, store: &str) -> SdkValue {
     }
 }
 
+/// The server Store `record`'s format read waits on: a sqlite Store's
+/// machine, a PostgreSQL Store's host and port, as
+/// `postgresql://<host>:<port>`; none for a record this build does not read
+/// or a URL that does not read. A `store list` probes the Stores of one
+/// server in turn, and the servers at the same time.
+pub fn server(record: &StoreRecord) -> Option<String> {
+    match record.store_ref() {
+        Ok(StoreRef::Sqlite { machine, .. }) => Some(machine.clone()),
+        Ok(StoreRef::Postgres { .. }) => {
+            let url = record.text("url")?;
+            let (host, port, _) = crate::backend::postgresql::connect::target(url).ok()?;
+            Some(format!("postgresql://{host}:{port}"))
+        }
+        Err(_) => None,
+    }
+}
+
 /// The section of Store `record` where it lives. `unanswered` holds the
-/// machines that did not answer already (a `store list` asks each once).
+/// machines and PostgreSQL servers ([`server`]) that did not answer
+/// already (a `store list` asks each once).
 pub fn of(home: &Path, record: &StoreRecord, unanswered: &mut Vec<String>) -> SdkValue {
     let store = record.name();
     match record.store_ref() {
         Ok(StoreRef::Postgres { .. }) => {
+            let server = server(record);
+            if server.iter().any(|gone| unanswered.contains(gone)) {
+                return unknown(POSTGRESQL_LATEST);
+            }
             let read = crate::admin::record::store::url(record).and_then(|url| {
                 let schema = crate::admin::maintenance::upgrade::postgresql_schema(record)?;
                 Ok((url, schema))
             });
             match read.map(|(url, schema)| postgresql_format(&url, &schema)) {
                 Ok(Ok(format)) => section(&format, store, true),
+                // no server answered the dial: the server's other Stores
+                // would wait the same. A server that answered with an
+                // error (a login, a database) is asked again for each
+                Ok(Err(UpgradeError::Unreachable(_))) => {
+                    unanswered.extend(server);
+                    unknown(POSTGRESQL_LATEST)
+                }
                 _ => unknown(POSTGRESQL_LATEST),
             }
         }
@@ -139,6 +171,7 @@ fn upgrade_error(error: &layerfs_persistence::upgrade::UpgradeError) -> String {
         | UpgradeError::Busy(why)
         | UpgradeError::Unsupported(why)
         | UpgradeError::Failed(why)
+        | UpgradeError::Unreachable(why)
         | UpgradeError::Unknown(why) => why.clone(),
         UpgradeError::Stopped => crate::upgrade::STOPPED.to_owned(),
     }

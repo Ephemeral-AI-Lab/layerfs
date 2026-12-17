@@ -168,6 +168,7 @@ fn upgrade_download(path: &Path) -> Result<layerfs_persistence::upgrade::Upgrade
         UpgradeError::InUse(why)
         | UpgradeError::Busy(why)
         | UpgradeError::Failed(why)
+        | UpgradeError::Unreachable(why)
         | UpgradeError::Unknown(why) => {
             format!("the pulled Store could not be brought to the latest format: {why}").into()
         }
