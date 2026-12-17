@@ -93,10 +93,8 @@ fn a_stream_past_the_window_spills_to_its_file_and_keeps_its_tail() {
     assert_eq!(get("stdoutBytes"), Some(SdkValue::Int(size as i64)));
     assert_eq!(get("stderr"), Some(SdkValue::Text("small\n".to_owned())));
     assert_eq!(get("stderrFile"), None);
-    let Some(SdkValue::Text(id)) = get("output") else {
-        panic!("{fields:?}")
-    };
-    assert!(output::release(&id).unwrap());
+    // nothing reads the spill back: no id for paging it (#1274)
+    assert_eq!(get("output"), None);
     // the Workspace's unmount removes its output folder
     output::remove(tmp.to_str().unwrap(), "ws1").unwrap();
     assert!(!folder.exists());

@@ -66,18 +66,10 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
             ("name", t("one")),
         ],
     );
-    // --stream: the output, whole and as bytes, on this process's streams,
-    // and the command's code as the exit
+    // the answer is printed and the exit is the command's; a stream past
+    // 1 MiB is its last 1 MiB, with the file that holds it (no --stream,
+    // #1274)
     let script = r"head -c 1100000 /dev/zero | tr '\0' x; printf '\377\376' >&2; exit 125";
-    let out = run(&mut layerfs(
-        &home,
-        &["workspace", "exec", "s1:one", script, "--stream"],
-    ));
-    assert_eq!(out.status.code(), Some(125), "{}", text(&out.stderr));
-    assert_eq!(out.stdout, vec![b'x'; 1100000]);
-    assert_eq!(out.stderr, [0xff, 0xfe]);
-    // without it: the answer is printed, the exit is still the command's;
-    // a stream past 1 MiB is its last 1 MiB, with the file that holds it
     let big = run(&mut layerfs(
         &home,
         &["workspace", "exec", "s1:one", script, "--detail"],
@@ -111,6 +103,30 @@ fn native_exec_keeps_large_binary_output_cancellation_and_effects_on_closed_stdo
     assert_eq!(raw.status.code(), Some(3));
     assert_eq!(raw.stdout, b"out");
     assert_eq!(raw.stderr, b"err");
+    // the text form of a spilled stream: its last 1 MiB on stdout, stderr's
+    // bytes as they are, then a line naming the file that holds all of it
+    let spilled = run(&mut common::bare_layerfs(
+        &home,
+        &["workspace", "exec", "s1:one", script],
+    ));
+    assert_eq!(
+        spilled.status.code(),
+        Some(125),
+        "{}",
+        text(&spilled.stderr)
+    );
+    assert_eq!(spilled.stdout, vec![b'x'; 1 << 20]);
+    assert!(
+        spilled.stderr.starts_with(&[0xff, 0xfe]),
+        "{:?}",
+        spilled.stderr
+    );
+    let line = "layerfs: its stdout was cut to the last 1 MiB; all of it is in ";
+    assert!(
+        text(&spilled.stderr).contains(line),
+        "{}",
+        text(&spilled.stderr)
+    );
     // a cancel from another process ends a running command: its exec
     // answers `cancelled`, exiting with the signal's code
     let sleeping = layerfs(&home, &["workspace", "exec", "s1:one", "sleep 600"])

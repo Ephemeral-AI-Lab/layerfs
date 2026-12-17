@@ -67,7 +67,7 @@ test("every call, argument and option of the table is in the typings", () => {
     project: "string", name: "string", text: "string", int: "WholeNumber", bool: "boolean",
     size: "Size", content: "Content", json: "Value", image: "string",
   };
-  const FUNCTION = { on_progress: "ProgressHandler", stdout: "OutputHandler", stderr: "OutputHandler" };
+  const FUNCTION = { on_progress: "ProgressHandler" };
   const FILE_OPTION = {
     "file.edit.old_string": "string | readonly string[]",
     "file.edit.new_string": "string | readonly string[]",

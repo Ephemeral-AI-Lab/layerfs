@@ -399,7 +399,7 @@ fn groups(lines: &[PatchLine<'_>]) -> Vec<(usize, usize)> {
     out
 }
 
-/// `workspace exec` without `--stream`: the command's stdout and stderr
+/// `workspace exec`: the command's stdout and stderr
 /// written as they are to this process's own, then on stderr what else
 /// the answer says (a cancel, a spilled output file).
 pub fn exec(value: &SdkValue) -> io::Result<()> {
@@ -424,7 +424,9 @@ pub fn exec(value: &SdkValue) -> io::Result<()> {
     }
     for (key, which) in [("stdout_file", "stdout"), ("stderr_file", "stderr")] {
         if let Some(file) = value.get_text(key) {
-            output::diagnostic(&format!("layerfs: the rest of its {which} is in {file}"));
+            output::diagnostic(&format!(
+                "layerfs: its {which} was cut to the last 1 MiB; all of it is in {file}"
+            ));
         }
     }
     stdout

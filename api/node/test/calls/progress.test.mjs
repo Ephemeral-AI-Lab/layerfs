@@ -42,9 +42,10 @@ const calling = (name) => table.filter((c) => c.options.some((o) => o.name === n
 
 test("the table lists progress handlers, including both verify calls", () => {
   assert.deepEqual(calling("on_progress"), ["home.doctor", "project.init", "project.doctor", "project.verify", "project.export", "sandbox.create", "sandbox.remove", "sandbox.doctor", "workspace.exec", "workspace.doctor", "machine.load_image", "machine.start", "machine.stop", "machine.create", "machine.remove", "machine.doctor", "store.move", "store.compact", "store.upgrade", "store.doctor", "store.verify", "backup.create", "backup.restore"]);
-  assert.deepEqual(calling("stdout"), ["workspace.exec"]);
-  assert.deepEqual(calling("stderr"), ["workspace.exec"]);
-  assert.equal(table.flatMap((c) => c.options).filter((o) => o.kind === "function").length, 23 + 2);
+  // workspace.exec declares no output functions: its output is in the answer only (#1274)
+  assert.deepEqual(calling("stdout"), []);
+  assert.deepEqual(calling("stderr"), []);
+  assert.equal(table.flatMap((c) => c.options).filter((o) => o.kind === "function").length, 23);
 });
 
 test("project.init in this process: check, install, record with null counts, while it runs, before it settles", { timeout: 90_000 }, async () => {

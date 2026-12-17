@@ -6,8 +6,8 @@
 //! line is wrong and nothing was called; 125: LayerFS refused or failed the
 //! call; 130: the call stopped (`Stopped`) on a `SIGINT` or `SIGTERM`; 3: a
 //! second signal ended the process before its answer was written in full,
-//! so the outcome is unknown. `workspace exec --stream` exits with the
-//! command's own code.
+//! so the outcome is unknown. `workspace exec` exits with the command's
+//! own code.
 //! `layerfs worker` serves a machine's worker; `layerfs help` and
 //! `layerfs --version` need no home.
 #![forbid(unsafe_code)]

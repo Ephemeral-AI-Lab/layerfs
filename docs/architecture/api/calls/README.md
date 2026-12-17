@@ -56,7 +56,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | Home | found in the LayerFS root: the root explicitly named, else `LAYERFS_ROOT`, else `$HOME/.layerfs` (absolute); the home is `<root>/home`, or the root while it holds `layerfs.json` | [`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home` |
 | Platform policy | new work on a machine of a removed platform is `Unsupported` before the home is opened, in every build; reads and teardown keep their routes; an entry says where its machine is found (`Call.policy`, a `Policy`: `None` by default, `Machine`, `Store`, `Project`, `Sandbox`, …) | [`platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | Built-ins | `machine/macos-host/` (macOS) or `machine/linux-host/` (Linux) and `machine/docker/` exist from the first call (builds with the `machine` feature), checked once per process per home | `dispatch.rs` |
-| Context | the running call's home, what the caller asked of the answer (`context.detail()`, `context.with("tree")`) and its one event stream: `{ progress }`, a worker's events as they came, `{ stream, bytes }` | [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
+| Context | the running call's home, what the caller asked of the answer (`context.detail()`, `context.with("tree")`) and its one event stream: `{ progress }` and a worker's events as they came | [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
 | Keys | result keys become snake_case before they leave the library; only identifier-like keys starting lowercase change, so a path or name key never does (`exitCode` → `exit_code`, `/src/main.rs` stays) | [`keys.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/keys.rs) |
 | Text form | `call_json` takes and answers JSON text, bytes as `{ "base64": … }`; the answer is `{ value }` or `{ refused: { error, message, fix?, …fields, detail? } }` (the refusal in the form the call asked); arguments or a scope that do not parse are refused and logged as the dispatcher would | [`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs) |
 | Scoped `branch.get` | the answer's `name` is made relative to the namespace again (the entry's `Rule::BranchGet`) | `scope.rs` `answer` |
@@ -72,7 +72,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | `Json` | any JSON value | JSON text on stdin or `--from` |
 | `Content` | text or bytes | stdin or `--from` |
 | `Size` | bytes, or text `512`, `64K`, `512M`, `8G` (powers of 1024) | word |
-| `Function` | `on_progress`, `stdout`, `stderr`; stays in the front end | `--progress`, `--stream` |
+| `Function` | `on_progress`; stays in the front end | `--progress` |
 
 Positionals go from the outside in: owner, Branch, path or new name, other
 inputs, an optional Commit last. A shell option is the name with `-` for `_`.

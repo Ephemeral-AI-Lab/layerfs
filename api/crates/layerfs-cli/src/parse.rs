@@ -21,8 +21,6 @@ pub struct Switches {
     pub help: bool,
     /// `--progress`: progress as JSON lines on stderr.
     pub progress: bool,
-    /// `--stream` (`workspace exec`): the command's output passed through.
-    pub stream: bool,
     /// `--scope <folder>` with `--scope-project <store>/<project>` and
     /// `--scope-branch <name>` (O32).
     pub scope: Option<SdkValue>,
@@ -440,11 +438,6 @@ fn parse_with(
             }
         }
     }
-    // `--stream` is a Boolean option like the others: the renderer follows the
-    // value the library is given, not the presence of the flag
-    switches.stream = fields
-        .iter()
-        .any(|(name, value)| name == "stream" && matches!(value, SdkValue::Bool(true)));
     if (scope_branch.is_some() || scope_project.is_some()) && scope_folder.is_none() {
         return Err(usage("--scope-branch and --scope-project need --scope"));
     }

@@ -66,14 +66,10 @@ fn capabilities_include_the_table_and_cli_only_commands() {
     let Some(SdkValue::List(switches)) = value.get("switches") else {
         panic!("switches list");
     };
-    let stream = switches
+    // `--stream` is gone (#1274)
+    assert!(!switches
         .iter()
-        .find(|c| c.get_text("name") == Some("--stream"))
-        .unwrap();
-    assert_eq!(
-        stream.get("calls"),
-        Some(&SdkValue::List(vec![SdkValue::text("workspace.exec")]))
-    );
+        .any(|c| c.get_text("name") == Some("--stream")));
     for flag in ["-h", "--help", "--", "--message-from"] {
         assert!(
             switches.iter().any(|s| s.get_text("name") == Some(flag)),

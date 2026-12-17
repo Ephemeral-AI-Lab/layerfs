@@ -96,7 +96,6 @@ pub fn call(host: Host, call: Call) -> Outcome {
             workspace,
             tag,
             caller,
-            live,
             ..
         } => crate::exec::run::exec(
             &host,
@@ -111,7 +110,6 @@ pub fn call(host: Host, call: Call) -> Outcome {
                 workspace: workspace.as_deref(),
                 tag: tag.as_deref(),
                 caller: caller.as_deref(),
-                live,
             },
         ),
         Call::ExecCancel {

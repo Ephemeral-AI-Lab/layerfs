@@ -36,7 +36,7 @@ async function main(): Promise<void> {
   });
   await lfs.file.grep("shop/api", "agent", "pattern", { paths: ["/a.txt", "/src"] as const });
   await lfs.file.apply("shop/api", "agent", [{ op: "write", path: "/a", content: new Uint8Array([0, 255]) }], { message: "m" });
-  await lfs.workspace.exec("shop:dev", "ls", { stream: true, stdout: (bytes) => process.stdout.write(bytes), stderr: (bytes) => void bytes });
+  await lfs.workspace.exec("shop:dev", "ls", { cwd: "/src", on_progress: (progress) => void progress });
   await lfs.machine.create("vm", "lima", { cpus: 2, memory: "8G", disk: 8589934592n });
   await lfs.machine.images("lima1");
   await lfs.sandbox.create("dev", {

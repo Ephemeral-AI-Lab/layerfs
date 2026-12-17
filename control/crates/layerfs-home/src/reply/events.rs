@@ -376,14 +376,6 @@ impl Events<'_> {
     pub fn event(&mut self, event: SdkValue) {
         (self.sink)(event);
     }
-
-    /// Sends one piece of a command's output, `{ stream, bytes }`.
-    pub fn output(&mut self, stream: &str, bytes: &[u8]) {
-        (self.sink)(SdkValue::map([
-            ("stream", SdkValue::text(stream)),
-            ("bytes", SdkValue::Bytes(bytes.to_vec())),
-        ]));
-    }
 }
 
 std::thread_local! {

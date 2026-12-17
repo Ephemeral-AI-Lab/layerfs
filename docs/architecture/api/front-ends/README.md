@@ -26,8 +26,8 @@ The `layerfs` command, the Node binding and the MCP server: each turns its own i
   call_scoped          call_json             (layerfs-api)
        |                      |
   stdout JSON / exit   value | LayerFSError
-  --progress --stream  on_progress, stdout,
-  --detail --with      stderr functions
+  --progress           on_progress function
+  --detail --with
 
   MCP server (api/mcp) ---> Node binding, one tool per call
 ```
@@ -96,7 +96,6 @@ unknown call suggests the closest one in its family
 | default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | the 19 with `on_progress` | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
-| `--stream`, `--stream=true`, `--stream=false` | `workspace exec` | Bare `--stream` and `--stream=true` pass through output events as the command writes them (#1193) and suppress the result. Omitting the flag or passing `--stream=false` prints the buffered result in the selected format. Invalid values exit 2. The command’s exit code applies in both output modes (1 outside 0–255, 0 when absent). |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
 `layerfs help [<family> [<call>]]` and `layerfs <family> <call> -h` print
@@ -133,7 +132,7 @@ nine `quiet` calls write none.
 | No call, argument or result name is written in a front end | [api guide](../../../../api/AGENTS.md); generated types and stubs |
 | Nothing is retried in a front end | [`run/call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs), [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |
 | A wrong call is refused the same way everywhere: the checks are the library's | [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs); compared by `shell.mjs` and `test_calls.py` |
-| Functions (`on_progress`, `stdout`, `stderr`) never cross into the library | [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
+| Functions (`on_progress`) never cross into the library | [`guard/arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
 | LayerFS reads `LAYERFS_*` settings only and names no plugin | [`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home`, [`worker.rs`](../../../../api/crates/layerfs-cli/src/worker.rs) |
 | The CLI closes the Stores a call opened before it exits, so a sqlite Store leaves no write-ahead log | `layerfs_api::close()` in [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), which runs `close_idle(Duration::ZERO)` ([`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs)) |
 | A one-shot process ends its idle Sandbox daemon sessions before it exits, so its exit is not a dropped connection in the daemon's log (layerfs-project#181). Best effort inside 250 ms in all (`SESSION_END`), sent once, after the call's result is ready; a lent or failed connection, or a daemon that does not answer in time, is dropped as before. The daemon's side is in [the daemon channel](../../control/sandboxes/daemon-channel-and-exec.md) | `end_idle_sessions` in [`registry.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/registry.rs), `Controls::end_idle` in [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) |
@@ -175,8 +174,7 @@ Build first (`--no-run`), then each under a 120 s wall limit.
 | --- | --- | --- | --- |
 | [`exit_codes.rs`](../../../../api/crates/layerfs-cli/tests/command_line/exit_codes.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line exit_codes` | Unix | 0, 1, 2, 125 and 130 (`Stopped`) as above |
 | [`answer_stages.rs`](../../../../api/crates/layerfs-cli/tests/stage_stop/answer_stages.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --features store-fault --test stage_stop answer_stages` | Linux | a second signal after the answer is written keeps its code and output; a failed signal wait is reported and a signal still ends the process (3 itself: `store_process` `upgrade_signals`) |
-| [`stream_flag.rs`](../../../../api/crates/layerfs-cli/tests/command_line/stream_flag.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line stream_flag` | any | `--stream`, `--stream=true` and `--stream=false`; another value is a wrong command line |
-| [`stream.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream.rs), [`stream_exit.rs`](../../../../api/crates/layerfs-cli/tests/exec/stream_exit.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec stream --test exec stream_exit` | Unix; `stream.rs`'s live half needs `LAYERFS_BUILD` (a build folder with its daemon), else `NOT_RUN`; `stream_exit.rs` uses a stand-in worker | `--stream` and `--stream=true` pass output through and `--stream=false` prints the result; `workspace exec` exits with the command's code with or without it |
+| [`exit_code.rs`](../../../../api/crates/layerfs-cli/tests/exec/exit_code.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test exec exit_code` | Unix; a stand-in worker | `workspace exec` exits with the command's code in the text and JSON forms; the text form writes the command's output; `--stream` is a wrong command line |
 | [`report.rs`](../../../../api/crates/layerfs-cli/tests/doctor_output/report.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test doctor_output report` | Unix | `layerfs home doctor` prints one report and changes nothing; `home leftovers` and `home prune` exit 2 |
 | [`progress.rs`](../../../../api/crates/layerfs-cli/tests/command_line/progress.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test command_line progress` | Unix | progress lines on stderr; refusal before any event; closed stderr |
 | [`discovery.rs`](../../../../api/crates/layerfs-cli/tests/help/discovery.rs) | `cargo +1.85.1 test --locked -p layerfs-cli --test help discovery` | Unix | `--version --json`, `help --json` without a home |

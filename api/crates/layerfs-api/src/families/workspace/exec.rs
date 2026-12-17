@@ -1,7 +1,7 @@
 //! `workspace.exec`: run one bash command in a Workspace.
 use crate::dispatch::guard::scope::Rule;
 use crate::dispatch::guard::scope::IN_PROJECT;
-use crate::dispatch::table::Kind::{Bool, Content, Function, Json, Text};
+use crate::dispatch::table::Kind::{Content, Json, Text};
 use crate::dispatch::table::{a, call, opt, phase, Call, PROGRESS};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::{refused, Outcome};
@@ -36,9 +36,6 @@ pub(crate) const CALL: Call = call(
         opt("cwd", Text).redact(),
         opt("env", Json).redact().repeat(),
         opt("stdin", Content).redact(),
-        opt("stream", Bool),
-        opt("stdout", Function),
-        opt("stderr", Function),
         PROGRESS,
     ],
     "run one bash command in a Workspace",
@@ -66,8 +63,7 @@ fn env(value: Option<&SdkValue>) -> Result<Vec<String>, SdkRefusal> {
     }
 }
 
-/// Runs `workspace.exec`: its side's answer. With `stream` (a front end's
-/// output functions set it too) its output comes as events while it runs.
+/// Runs `workspace.exec`: its side's answer.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let stdin = match args.get("stdin") {
         None | Some(SdkValue::Null) => None,
@@ -84,7 +80,6 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         tag: context.tag.clone(),
         caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         scope: args.get_text(IN_PROJECT).map(str::to_owned),
-        live: args.get_bool("stream"),
     };
     let (home, events) = context.parts();
     exec(home, events, &request)
