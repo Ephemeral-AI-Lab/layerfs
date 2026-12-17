@@ -513,7 +513,7 @@ impl Service {
                     helper_ended: false,
                 })));
             }
-            Ran::Busy(detail) | Ran::Failed(detail) => {
+            Ran::Busy(detail) | Ran::Failed(detail) | Ran::Signaled(detail) => {
                 let released = server.stop();
                 remove(&directory);
                 drop(std::fs::remove_dir(serving.spill_root()));
@@ -586,7 +586,10 @@ impl Service {
                     .run(helper, server.local_addr().port(), &directory)
                 {
                     Ran::Done => {}
-                    Ran::Busy(detail) | Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
+                    Ran::Busy(detail)
+                    | Ran::Failed(detail)
+                    | Ran::Signaled(detail)
+                    | Ran::Interrupted(detail, _) => {
                         return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail))
                     }
                 }
@@ -688,7 +691,7 @@ impl Service {
         prior: Activity,
     ) -> Result<Success, Failure> {
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
-        let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
+        let helper_ended = ran.answered();
         match ran {
             Ran::Done => {}
             Ran::Busy(detail) => {
@@ -700,9 +703,9 @@ impl Service {
                     format!("client reported the mount busy; no terminal effect: {detail}"),
                 ));
             }
-            Ran::Failed(_) | Ran::Interrupted(..)
+            Ran::Failed(_) | Ran::Signaled(_) | Ran::Interrupted(..)
                 if self.detached_export(export_guard.exported(), helper.as_ref(), &ran) => {}
-            Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
+            Ran::Failed(detail) | Ran::Signaled(detail) | Ran::Interrupted(detail, _) => {
                 let exported = export_guard.disarm();
                 return Err(self.keep_export(
                     token,
@@ -864,17 +867,17 @@ impl Service {
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
             let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
-            let helper_ended = matches!(ran, Ran::Busy(_) | Ran::Failed(_));
+            let helper_ended = ran.answered();
             match ran {
                 Ran::Done => {}
-                Ran::Busy(_) | Ran::Failed(_) | Ran::Interrupted(..)
+                Ran::Busy(_) | Ran::Failed(_) | Ran::Signaled(_) | Ran::Interrupted(..)
                     if self.detached_export(export_guard.exported(), helper.as_ref(), &ran) => {}
                 other => {
                     let (detach, detail) = match other {
                         Ran::Busy(detail) => (DetachDisposition::Busy, detail),
-                        Ran::Failed(detail) | Ran::Interrupted(detail, _) => {
-                            (DetachDisposition::Failed, detail)
-                        }
+                        Ran::Failed(detail)
+                        | Ran::Signaled(detail)
+                        | Ran::Interrupted(detail, _) => (DetachDisposition::Failed, detail),
                         Ran::Done => unreachable!(),
                     };
                     facts.detach = detach;

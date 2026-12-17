@@ -23,6 +23,10 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
         // A forced teardown's abort and detach dispositions travel too: a
         // detach that did not happen (refused `EBUSY`, #538, or failed,
         // #1230) is the one custody a later unmount or force may ask again.
+        // The advice names a later `--force` only when the daemon said it
+        // admits one (`force_admitted`, #1242): the same facts can describe a
+        // custody it keeps until it exits (a FUSE detach that failed, an NFS
+        // client unmount killed at its deadline, a teardown that panicked).
         // The message ends with the custody's own words (what `umount`
         // printed, for an NFS client unmount): the record keeps no other copy.
         OperationCause::Retained(custody) => {
@@ -35,17 +39,17 @@ pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
                 detail.push(("abort", text(&facts.abort)));
                 detail.push(("detach", text(&facts.detach)));
             }
-            let at_detach = custody.stage == TeardownStage::Detach;
+            let admitted = custody.force_admitted && custody.stage == TeardownStage::Detach;
             let forced = |detach: DetachDisposition| {
                 custody.forced.as_ref().is_some_and(|facts| {
                     facts.abort == AbortDisposition::Written && facts.detach == detach
                 })
             };
-            let advice = if at_detach && forced(DetachDisposition::Busy) {
+            let advice = if admitted && forced(DetachDisposition::Busy) {
                 "aborted; a process still holds the mount, so the kernel refused its detach; unmount again with `--force` once it exits".to_owned()
-            } else if at_detach && forced(DetachDisposition::Failed) {
+            } else if admitted && forced(DetachDisposition::Failed) {
                 "aborted; the detach failed, so the mount is still held; once its cause is gone, a later `--force` unmount may ask for it again".to_owned()
-            } else if at_detach && custody.forced.is_none() {
+            } else if admitted && custody.forced.is_none() {
                 "the mount was not detached and is still held; one `--force` unmount may finish it".to_owned()
             } else {
                 format!(

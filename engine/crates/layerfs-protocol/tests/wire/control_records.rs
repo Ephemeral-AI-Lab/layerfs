@@ -490,6 +490,22 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             work: Some(work),
             detail: "z".repeat(2048),
             forced: None,
+            force_admitted: true,
+        })),
+        // Under tag 15 the flag ends the custody body, before the facts.
+        Reply::Retained(Box::new(TeardownCustody {
+            token,
+            stage: TeardownStage::Detach,
+            detached: false,
+            work: None,
+            detail: "forced client unmount: signal: 9 (SIGKILL)".into(),
+            forced: Some(ForcedFacts {
+                abort: AbortDisposition::Written,
+                detach: DetachDisposition::Failed,
+                commit: CommitKnowledge::Absent,
+                fenced: 3,
+            }),
+            force_admitted: false,
         })),
     ]
 }

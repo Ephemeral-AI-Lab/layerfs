@@ -310,12 +310,14 @@ fn later_failure(stage: TeardownStage) {
     assert_eq!(facts.abort, AbortDisposition::Written);
     assert_eq!(facts.detach, DetachDisposition::Detached);
     assert_eq!(facts.commit, CommitKnowledge::Absent);
+    assert!(!custody.force_admitted, "{custody:?}");
     let Err(Failure::Retained(later)) = again else {
         panic!("expected unchanged retained custody: {again:?}");
     };
     assert_eq!(later.stage, custody.stage);
     assert_eq!(later.detail, custody.detail);
     assert_eq!(later.forced, custody.forced);
+    assert!(!later.force_admitted, "{later:?}");
 }
 
 #[test]
