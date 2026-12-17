@@ -135,6 +135,10 @@ pub enum UpgradeError {
     Unsupported(String),
     /// A check before COMMIT failed; the message names it.
     Failed(String),
+    /// No PostgreSQL server answered the dial: no answer within the dial
+    /// limit, or a refusal with no SQLSTATE (DNS, TCP or TLS). Nothing was
+    /// sent, and the server's other databases would not answer either.
+    Unreachable(String),
     /// Stopped before COMMIT; nothing changed.
     Stopped,
     /// The outcome is not known (a lost reply, no SQLSTATE).

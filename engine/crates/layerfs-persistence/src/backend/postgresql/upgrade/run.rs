@@ -45,9 +45,13 @@ fn connect(url: &str, schema: &str) -> Result<(Connector, postgres::Client), Upg
                 _ => "the PostgreSQL URL does not parse".to_owned(),
             })
         })?;
+    // no SQLSTATE: no server answered (`ConnectionStep::of_refused_connection`)
     let client = connector.connect_raw().map_err(|dial| match dial {
+        Dial::Driver(e) if e.code().is_none() => {
+            UpgradeError::Unreachable(format!("connecting to PostgreSQL: {e}"))
+        }
         Dial::Driver(e) => UpgradeError::Failed(format!("connecting to PostgreSQL: {e}")),
-        Dial::Silent(limit) => UpgradeError::Failed(format!(
+        Dial::Silent(limit) => UpgradeError::Unreachable(format!(
             "connecting to PostgreSQL: no answer within {} ms",
             limit.as_millis()
         )),
