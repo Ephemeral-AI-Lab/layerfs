@@ -61,7 +61,7 @@ fn send(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let lane = format!("{check}; {}", Settings::lane_row(schema));
+    let _ = Settings::lane_row;
     let pack_sql = PACK.replace("{s}", schema);
     let row_sql = ROWS.replace("{s}", schema);
     // One pack statement per run of at most one ordinary pack's bytes, all
@@ -90,9 +90,9 @@ fn send(
         }
         requests.push(Request::Simple("COMMIT"));
     }
-    // TX 2: metadata-only transaction under `store_lane`.
+    // #389 stage D: TX 2 registers locators without `store_lane` (schema UNIQUE
+    // + ON CONFLICT DO NOTHING guarantees one locator per object_id).
     requests.push(Request::Simple(&begin));
-    requests.push(Request::Simple(&lane));
 
     let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;
     let allow_existing = true;

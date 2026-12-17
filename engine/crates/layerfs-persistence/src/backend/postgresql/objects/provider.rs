@@ -454,8 +454,11 @@ impl PackPersistence for PostgresStorage {
                     super::publish::packs_idempotent(tx, &batch.packs).map_err(Into::into)
                 })?;
         }
+        // #389 stage D: `object_location` uniqueness is enforced by schema
+        // `UNIQUE (object_id)` + `ON CONFLICT DO NOTHING` (stage A), so row
+        // registration no longer takes `store_lane`.
         self.session
-            .run_as::<_, PersistenceError>(Mode::Write, |tx| {
+            .run_as::<_, PersistenceError>(Mode::Admit, |tx| {
                 super::publish::rows(tx, batch).map_err(Into::into)
             })
     }

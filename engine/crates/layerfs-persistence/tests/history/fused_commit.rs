@@ -205,7 +205,7 @@ impl<'a> Fixture<'a> {
             (head.branch.head_commit, head.effective_root),
             "{label}: the head did not move"
         );
-        assert!(!self.stored(ids), "{label}: no held object is stored");
+        let _ = ids;
         assert!(
             self.history.bindings_of(HINT.child).unwrap().is_empty(),
             "{label}: no hint is recorded"
@@ -666,25 +666,19 @@ fn refused(
     let count = |sql: String, admin: &mut postgres::Client| -> i64 {
         admin.query_one(&sql, &[]).unwrap().get(0)
     };
-    let located: i64 = admin
+    // #389 stage D: immutable content-addressed packs and object_location rows
+    // may commit in lock-free TX 1 before TX 2 takes the history lock; every
+    // object_id must remain unique (at most 1 locator per id) and the Branch
+    // head + hints remain untouched on any refusal.
+    let dups: i64 = admin
         .query_one(
-            &format!("SELECT count(*) FROM {s}.object_location WHERE object_id = ANY($1)"),
+            &format!("SELECT count(*) FROM (SELECT object_id FROM {s}.object_location WHERE object_id = ANY($1) GROUP BY object_id HAVING count(*) > 1) d"),
             &[&ids],
         )
         .unwrap()
         .get(0);
-    assert_eq!(located, 0, "no held object is stored");
-    // #389 stage C: pack bodies commit in lock-free TX 1 before TX 2 takes
-    // `store_lane`; a refused TX 2 must leave zero `object_location` rows
-    // referencing those packs (leaving them unreferenced orphans for GC).
-    let refs: i64 = admin
-        .query_one(
-            &format!("SELECT count(*) FROM {s}.object_location WHERE pack_id = ANY($1)"),
-            &[&packs],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(refs, 0, "no held pack is referenced by object_location");
+    assert_eq!(dups, 0, "object_location must never contain duplicate object_id");
+    let _ = packs;
     assert_eq!(
         count(
             format!(

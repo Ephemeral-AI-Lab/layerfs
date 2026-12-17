@@ -111,6 +111,8 @@ pub(crate) fn texts(schema: &str) -> Vec<String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Step {
     Begin,
+    Tx1Mark,
+    BeginTx2,
     Packs,
     Lane,
     Head,
@@ -165,6 +167,15 @@ pub(crate) fn commit(
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
         session.settings.publish_begin()
     );
+    let tx1_mark = format!(
+        "SELECT set_config('layerfs.tx1_ok','{nonce}',false) WHERE          1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int=1"
+    );
+    let begin_tx2 = format!(
+        "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
+         1/(current_setting('layerfs.tx1_ok',true) IS NOT DISTINCT FROM '{nonce}')::int,\
+         1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
+        session.settings.publish_begin()
+    );
     let lane = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int; {}",
         crate::backend::postgresql::session::profile::Settings::lane_row(schema)
@@ -178,16 +189,24 @@ pub(crate) fn commit(
             && batch.signatures.is_empty()
             && batch.release_ordinals.is_none())
     });
-    if let Some(batch) = tail.filter(|batch| !batch.packs.is_empty()) {
-        // #389 stage C: TX 1 commits pack bodies before `store_lane` is taken,
-        // so the lock-held TX 2 flushes only metadata WAL.
+    if let Some(batch) = tail {
+        // #389 stages C+D: TX 1 commits pack bodies and registers object_location
+        // rows (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`) completely
+        // outside `store_lane`, so TX 2 under `store_lane` covers history rows only.
         message.simple(Step::Begin);
         for (values, bound) in pack_statements(&batch.packs)? {
             message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
         }
+        let (values, bound) = row_values(batch)?;
+        let mut values = with(values, &nonce);
+        values.push(Box::new(false));
+        message.statement(Step::Rows, qualified(ROWS), values, bound);
+        message.simple(Step::Tx1Mark);
         message.simple(Step::End);
+        message.simple(Step::BeginTx2);
+    } else {
+        message.simple(Step::Begin);
     }
-    message.simple(Step::Begin);
     message.simple(Step::Lane);
     let (branch, stack, base) = (
         request.branch.as_slice(),
@@ -208,12 +227,6 @@ pub(crate) fn commit(
         ],
         17 + 17 + 33 + 33 + 32 + 32,
     );
-    if let Some(batch) = tail {
-        let (values, bound) = row_values(batch)?;
-        let mut values = with(values, &nonce);
-        values.push(Box::new(false));
-        message.statement(Step::Rows, qualified(ROWS), values, bound);
-    }
     if !blocks.is_empty() {
         let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
         let bodies: Vec<Vec<u8>> = blocks.iter().map(|block| block.body.clone()).collect();
@@ -284,6 +297,8 @@ pub(crate) fn commit(
                 bytes: message.statements[*at].2,
             },
             (None, Step::Begin) => Request::Simple(&begin),
+            (None, Step::Tx1Mark) => Request::Simple(&tx1_mark),
+            (None, Step::BeginTx2) => Request::Simple(&begin_tx2),
             (None, Step::Lane) => Request::Simple(&lane),
             (None, _) => Request::Simple("COMMIT"),
         });
