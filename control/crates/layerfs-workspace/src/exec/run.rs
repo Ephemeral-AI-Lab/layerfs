@@ -7,11 +7,10 @@
 //! processes of this kernel. Each command has an exec id, a stop handle and,
 //! on the side that keeps its Workspace's record, a record while it runs
 //! (`super::record`), through which another process cancels it.
-use layerfs_home::reply::outcome::{failed, refused, Outcome};
+use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::reply::values::required;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
-use layerfs_sandbox::exec::live::{Queue, Tee};
 use layerfs_sandbox::exec::output::{Place, Spool};
 use layerfs_sandbox::lifecycle::registry::{sandbox, SandboxState};
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
@@ -43,27 +42,21 @@ pub struct Exec<'a> {
     pub tag: Option<&'a str>,
     /// The caller of the call that asked for it, for the command's record.
     pub caller: Option<&'a str>,
-    /// Whether its output goes to its caller while it runs (#1193): the
-    /// call asked for `stream` or gave a front end's output functions.
-    pub live: bool,
 }
 
-/// One command to its end: exit code, and stdout and stderr each in its
-/// spool behind its tee. A stream past the inline window spills to its
-/// file at `place`; with `live`, the queue a live exec's output goes to
-/// its caller by, each stream is passed on there too while it runs
-/// (`layerfs_sandbox::exec::live`). Its home is the Sandbox's scratch
-/// directory, since the command identity has no account there, named as
-/// the command sees it; the caller's variables come after it, so a `HOME`
-/// of theirs wins. While this thread's steps are timed, so are the
-/// runtime's (`layerfs_sandbox::trace`), and `command` is the whole run.
+/// One command to its end: exit code, stdout, stderr and its stop
+/// handle's form. A stream past the inline window spills to its file at
+/// `place`. Its home is the Sandbox's scratch directory, since the command
+/// identity has no account there, named as the command sees it; the caller's variables come after it,
+/// so a `HOME` of theirs wins. While this thread's steps are timed, so are
+/// the runtime's (`layerfs_sandbox::trace`), and `command` is the
+/// whole run.
 fn run(
     state: &SandboxState,
     (directory, place): (&str, Option<&Place>),
     (arguments, env, stdin): (Vec<String>, &[String], Option<&[u8]>),
     slot: ExecSlot<'_>,
-    live: Option<Queue>,
-) -> Result<(ExecExit, Tee, Tee), SdkRefusal> {
+) -> Result<(ExecExit, Spool, Spool), SdkRefusal> {
     let runtime = state.runtime()?;
     let stepped = layerfs_home::log::trace::stepping();
     if stepped {
@@ -74,15 +67,12 @@ fn run(
         layerfs_sandbox::backend::select::home(runtime)
     )];
     environment.extend(env.iter().cloned());
-    let mut stdout = Tee::new(Spool::at(place, "stdout"), "stdout", live.clone());
-    let mut stderr = Tee::new(Spool::at(place, "stderr"), "stderr", live);
     let ran = layerfs_sandbox::backend::select::run(
         (&state.id, runtime),
         state.identity,
         (arguments, environment, stdin.map(<[u8]>::to_vec)),
-        directory,
+        (directory, place),
         slot,
-        (&mut stdout, &mut stderr),
     );
     if stepped {
         for (name, took) in layerfs_sandbox::trace::take() {
@@ -90,7 +80,7 @@ fn run(
         }
     }
     layerfs_home::log::trace::step("command");
-    Ok((ran?, stdout, stderr))
+    ran
 }
 
 /// The folder a command starts in: Workspace directory `root`, or its
@@ -146,10 +136,7 @@ pub fn checked_env(env: &[String]) -> Result<(), SdkRefusal> {
 /// `exec`, `stop` (`cgroup` or `group`, how a cancel ends it) and
 /// `duration_ms`. A `directory` from a caller that keeps the Workspace's
 /// record (#535 G4) is the one the command runs in; that caller keeps the
-/// command's record too. A live exec whose request carries its relay's
-/// queue (`Host::started`) sends its output there as `{ stream, bytes }`
-/// events while it runs and the rest once the record ended, and says so
-/// with `live: true`, which no answer shows: nothing is sent again after it.
+/// command's record too.
 pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let begun = std::time::Instant::now();
     let state = sandbox(host)?;
@@ -202,11 +189,10 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     };
     let mut handle: Option<Stop> = None;
     let started = host.started.clone();
-    let live = started.clone().filter(|_| exec.live);
     let mut spawned = |stop: &Stop| {
         handle = Some(stop.clone());
         // a caller that keeps the record records the handle now
-        if let (Some(started), Some(_)) = (&started, exec.workspace) {
+        if let Some(started) = &started {
             let stop = layerfs_sandbox::record::exec::stop_value(stop);
             let _ = started.send(SdkValue::map([(
                 "exec_started",
@@ -229,7 +215,6 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         (&start, place.as_ref()),
         (arguments, exec.env, exec.stdin),
         slot,
-        live,
     );
     let output_held = ran.as_ref().is_ok_and(|(exit, _, _)| exit.output_held);
     let live_descendants = handle
@@ -242,12 +227,6 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     };
     layerfs_home::log::trace::step("exec_record_end");
     let (exit, stdout, stderr) = ran?;
-    let took = i64::try_from(begun.elapsed().as_millis()).unwrap_or(i64::MAX);
-    // a live exec's output that did not go out while it ran goes now, each
-    // stream in order after its live pieces
-    let live = stdout.live() && stderr.live();
-    let stdout = stdout.finish().map_err(failed)?;
-    let stderr = stderr.finish().map_err(failed)?;
     let code = exit.code;
     let mut result = vec![
         ("exit_code", SdkValue::Int(i64::from(code))),
@@ -263,10 +242,8 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
         "stop",
         SdkValue::opt_text(handle.as_ref().map(|stop| stop.form().to_owned())),
     ));
+    let took = i64::try_from(begun.elapsed().as_millis()).unwrap_or(i64::MAX);
     result.push(("duration_ms", SdkValue::Int(took)));
-    if live {
-        result.push(("live", SdkValue::Bool(true)));
-    }
     Ok(SdkValue::Map(
         result
             .into_iter()

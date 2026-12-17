@@ -277,7 +277,7 @@ fn check_args(
         .map(|arg| renamed(pending, call, arg.get_text("name").unwrap()))
         .collect();
     // a front end's function `on_progress` is the row's `progress`, not
-    // one of its options; exec's output sinks are options of its row
+    // one of its options
     let args: Vec<&layerfs_api::Arg> = (args.iter())
         .filter(|arg| arg.name != "on_progress")
         .collect();
@@ -1361,8 +1361,9 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 30: `commit list`'s `forked_from` and `commit diff`'s `no_text`;
     // 31: `file cp --from` and `--overwrite`, `file read`'s `size` always;
     // 32: `file glob`'s object rows and `--patterns`, `commit get`'s short
-    // `root`, `file read --limit` past 2000 and `file grep -i`
-    assert_eq!(spec.get_int("version"), Some(32));
+    // `root`, `file read --limit` past 2000 and `file grep -i`;
+    // 33: `workspace exec` without `--stream` or output functions (#1274)
+    assert_eq!(spec.get_int("version"), Some(33));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

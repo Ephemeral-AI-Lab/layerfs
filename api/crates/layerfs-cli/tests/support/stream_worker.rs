@@ -1,4 +1,4 @@
-//! Shared stand-in worker for CLI stream transport tests.
+//! Shared stand-in worker for CLI `workspace exec` tests.
 use super::common::tempdir;
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_api::worker::{read_frame, write_frame};

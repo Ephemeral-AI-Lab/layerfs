@@ -64,9 +64,6 @@ SLOW = {
     ("layerfs-store", "bucket", "write_test"): 10.21,
     # Native CLI forwarded cancellation, phase 1 verification, 2026-11-09.
     ("layerfs-cli", "exec_cancel_forwarded"): 6.09,
-    # Live exec output (#1193): three host-mode mounts, each command held on a
-    # gate for 1.5 s, macOS host, 2026-12-15 (with the implementation).
-    ("layerfs-api", "sandbox", "exec_live_output"): 5.02,
     # Independent overwrite closure and interruption fixture (4096 Commits).
     ("layerfs-persistence", "diagnostic", "overwrite"): 15.33,
     ("layerfs-nfs", "helper_deadline"): 60.1,

@@ -10,18 +10,13 @@
 //   image    a sha256: image digest, a Docker image id, or a Docker reference
 //   content  text, or bytes as { "base64": "..." }
 //   json     any JSON value
-//   function on_progress, stdout and stderr stay in this server (progress goes
-//            out as MCP progress notifications; output is buffered), and the
-//            `stream` option is left out because it writes to this process's
-//            stdout, which carries the protocol.
+//   function on_progress stays in this server (progress goes out as MCP
+//            progress notifications).
 
 const WHOLE = /^-?[0-9]+$/;
 // Rust's str::trim uses Unicode White_Space. Explicit ranges also work
 // in JSON Schema validators that compile patterns without Unicode mode.
 export const NONBLANK_IMAGE = /[^\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/;
-
-/** Functions never cross the protocol; `stream: true` would corrupt stdout. */
-const HIDDEN_OPTIONS = new Set(["stream"]);
 
 const COMMON = {
   project: {
@@ -83,7 +78,8 @@ export function globalOptions(spec) {
 
 /** The options a client may send: every option that is not a function. */
 export function visibleOptions(spec) {
-  return spec.options.filter((option) => option.kind !== "function" && !HIDDEN_OPTIONS.has(option.name));
+  // functions never cross the protocol
+  return spec.options.filter((option) => option.kind !== "function");
 }
 
 /** `workspace.exec`'s `env`: one object of names to text (call surface 2.0). */

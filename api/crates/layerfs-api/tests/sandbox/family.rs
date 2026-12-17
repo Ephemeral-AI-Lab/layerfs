@@ -326,8 +326,9 @@ fn named_sandboxes_on_native() {
     );
     assert_eq!(same.get_text("text"), Some("second\n"));
 
-    // #533 review P1-18: output over the 1 MiB inline window arrives as
-    // output events, in full; output that is not UTF-8 stays bytes
+    // #533 review P1-18: output over the 1 MiB inline window is answered as
+    // its last 1 MiB and its file, never as output events (#1274); output
+    // that is not UTF-8 stays bytes
     let mut events = Vec::new();
     let big = layerfs_api::call(
         Some(crate::root::root_of(&home)),
@@ -349,26 +350,19 @@ fn named_sandboxes_on_native() {
     let file = big
         .get_text("stdout_file")
         .expect("a spilled stream's file");
-    assert_eq!(
-        std::fs::metadata(file).map(|m| m.len()).ok(),
-        Some(3_000_000)
-    );
+    let kept = std::fs::read(file).unwrap();
+    assert_eq!(kept.len(), 3_000_000);
+    assert!(kept.iter().all(|&b| b == b'a'));
     assert_eq!(big.get_int("stdout_bytes"), Some(3_000_000), "{big:?}");
     assert_eq!(
         big.get("stderr"),
         Some(&SdkValue::Bytes(vec![0xff])),
         "{big:?}"
     );
-    let mut streamed = Vec::new();
-    for event in &events {
-        if event.get_text("stream") == Some("stdout") {
-            if let Some(SdkValue::Bytes(bytes)) = event.get("bytes") {
-                streamed.extend_from_slice(bytes);
-            }
-        }
-    }
-    assert_eq!(streamed.len(), 3_000_000);
-    assert!(streamed.iter().all(|b| *b == b'a'));
+    assert!(
+        events.iter().all(|event| event.get("stream").is_none()),
+        "no output events: {events:?}"
+    );
 
     // #533 review P1-21 (O31): a Sandbox holding Workspaces is removed
     // only with `force`, which names each one it ended under `unmounted`

@@ -55,7 +55,7 @@ test("every generated tool is a valid MCP tool with the table's arguments and op
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false);
     const properties = Object.keys(tool.inputSchema.properties);
-    const visible = spec.options.filter((option) => option.kind !== "function" && option.name !== "stream");
+    const visible = spec.options.filter((option) => option.kind !== "function");
     // a migrated call (call surface 2.0) also takes `detail`, and `with` when its entry lists sections
     const sections = Object.keys(spec.form?.with ?? {});
     const globals = spec.form ? ["detail", ...(sections.length > 0 ? ["with"] : [])] : [];

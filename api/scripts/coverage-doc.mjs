@@ -181,7 +181,6 @@ export function render(view) {
       want.from ? "stdin/--from" : "",
       want.options.includes(PATCH_USAGE) ? "--patch" : "",
       spec.options.some((o) => o.name === "on_progress") ? "--progress" : "",
-      spec.options.some((o) => o.name === "stream") ? "--stream" : "",
     ].filter(Boolean);
     const options = spec.options.map((o) => (o.kind === FUNCTION ? `${o.name}()` : o.name)).join(", ");
     return `| \`${name}\` | ${shape(spec.args) || "-"} | ${options || "-"} | ${node} | ${cli}${cli === "yes" && notes.length ? ` (${notes.join(", ")})` : ""} | ${mcp} |`;

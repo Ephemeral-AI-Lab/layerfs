@@ -69,7 +69,8 @@ fn the_parser_and_help_follow_the_table() {
         .err()
         .unwrap()
         .0;
-    assert_eq!(refused.matches("--stream").count(), 1, "{refused}");
+    assert_eq!(refused.matches("--progress").count(), 1, "{refused}");
+    assert!(!refused.contains("--stream"), "{refused}");
     let commit = layerfs_api::find("workspace.commit").unwrap();
     let usage = layerfs_cli::help::usage(commit);
     assert!(usage.contains(" [-m msg] "), "{usage}");

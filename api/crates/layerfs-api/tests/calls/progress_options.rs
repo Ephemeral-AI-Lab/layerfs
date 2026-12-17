@@ -15,7 +15,7 @@ fn declaring(option: &str) -> Vec<String> {
 }
 
 #[test]
-fn progress_and_exec_functions_are_declared_by_their_calls() {
+fn progress_functions_are_declared_by_their_calls() {
     // six of them doctors: each finished thing is one event
     assert_eq!(
         declaring("on_progress"),
@@ -45,8 +45,10 @@ fn progress_and_exec_functions_are_declared_by_their_calls() {
             "backup.restore"
         ]
     );
-    assert_eq!(declaring("stdout"), ["workspace.exec"]);
-    assert_eq!(declaring("stderr"), ["workspace.exec"]);
+    // `workspace.exec` declares no output functions: its output is in the
+    // answer only (#1274)
+    assert!(declaring("stdout").is_empty());
+    assert!(declaring("stderr").is_empty());
     // no other option is a function
     let functions: usize = layerfs_api::calls()
         .iter()
@@ -57,7 +59,7 @@ fn progress_and_exec_functions_are_declared_by_their_calls() {
                 .count()
         })
         .sum();
-    assert_eq!(functions, 23 + 2);
+    assert_eq!(functions, 23);
 }
 
 #[test]

@@ -16,8 +16,6 @@ export type Size = WholeNumber | string;
 export type Content = string | Uint8Array;
 /** Receives each progress update of the call (`{ phase, done, total, alive_ms? }`). */
 export type ProgressHandler = (progress: Value) => void;
-/** Receives command output as it is passed on: a string when the bytes are UTF-8, else a Buffer. */
-export type OutputHandler = (bytes: string | Buffer) => void;
 
 /** The fourteen public refusal codes. */
 export type ErrorCode = "NotFound" | "Exists" | "InUse" | "Busy" | "Unresolved" | "Conflict" | "Dirty" | "Capacity" | "InvalidInput" | "Unsupported" | "Unavailable" | "Stopped" | "Failed" | "Unknown";
@@ -449,9 +447,6 @@ export interface WorkspaceExecOptions extends CallOptions {
   cwd?: string;
   env?: Value;
   stdin?: Content;
-  stream?: boolean;
-  stdout?: OutputHandler;
-  stderr?: OutputHandler;
   on_progress?: ProgressHandler;
 }
 

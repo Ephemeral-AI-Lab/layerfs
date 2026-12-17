@@ -103,7 +103,7 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `sandbox list [--project P]`; `sandbox get <sandbox> [--with stats]` | Sandboxes, their Workspaces, running commands, overlay sizes |
 | `workspace mount <project> <branch> --sandbox S --name N [--writeback]` | answers `workspace` (the `<ws>` handle) and `path` |
 | `workspace mount <project> <branch> --host --path <empty folder> --name N [--allow-other]` | a host mount, `host:<name>`; for git and pull requests; `--allow-other` lets Windows programs open it on WSL2 (needs `user_allow_other` in `/etc/fuse.conf`) |
-| `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin] [--stream]` | one `bash -c` in the Workspace's root; `--stream` writes output as it comes |
+| `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin]` | one `bash -c` in the Workspace's root; prints its output when it ends and exits with its code |
 | `workspace cancel <ws> [--exec E]` | ends every running command of the Workspace, or one |
 | `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained |
 | `workspace status <ws> [--path P]` | uncommitted changes (first 20), and `branch_moved` when the mount is behind |
@@ -141,7 +141,7 @@ The user's alone: `store remove`, `compact`, `upgrade`, `verify`;
 | `jq -r .text` adds a newline at the end | pipe a file's text with `jq -j .text` |
 | `file read --json \| jq` keeps only the first window | one read answers about 46 KB (`size` is the whole file): copy between Branches with `file cp --from <ref> --overwrite`; for the text, page with [`whole`](work.md#read-and-edit) |
 | `file grep` takes a regular expression and has no `-r` | `--fixed` for literal text, `-i` (`--ignore-case`), `-A`/`-B`/`-C N` for context; line numbers always print (`-n` is accepted and changes nothing), folders are searched whole; `layerfs help file grep` |
-| `workspace exec` answers its output at the end, up to 1 MiB | `--stream`, or write a log to `$HOME` and read it with another `exec` |
+| `workspace exec` answers its output at the end, up to 1 MiB (past that, its last 1 MiB and the file that holds all of it) | write a log to `$HOME` and read it with another `exec`, or read the named file with `sandbox files` |
 | `workspace exec` exits with the command's code, which may itself be 2 or 125 | add `--json` when a script must tell a refusal from the command's code |
 | A command detached inside `exec` (`nohup … &`) escapes `workspace cancel`; one left running keeps `workspace unmount` `Busy` | run long commands in the foreground of an `exec` started in the background; stop a background server in the same command (`kill`, `wait`) |
 | A mount's path follows the Workspace's name | read it from the mount's answer; keep the name fixed |

@@ -75,23 +75,12 @@ function bind(client, spec) {
         args[key] = value;
       }
     }
-    // `stream: true` passes the command's output on as it comes, while it
-    // runs: to the stdout and stderr functions, else to this process's own.
-    if (args.stream === true) {
-      on.stdout ??= (bytes) => process.stdout.write(bytes);
-      on.stderr ??= (bytes) => process.stderr.write(bytes);
-    }
-    // A stdout or stderr function asks for its output while it runs too,
-    // unless `stream: false`; a stream with no function stays unread
-    if (args.stream === undefined && (on.stdout || on.stderr)) args.stream = true;
     // The native queue delivers events before the answer. A handler that
     // throws does not stop delivery: its error is reported as a warning.
     const onEvent = Object.keys(on).length === 0 ? undefined : (text) => {
       try {
         const event = decode(text);
         if (event.progress !== undefined) on.on_progress?.(event.progress);
-        else if (event.stream === "stdout") on.stdout?.(event.bytes);
-        else if (event.stream === "stderr") on.stderr?.(event.bytes);
       } catch (error) {
         let description;
         try {

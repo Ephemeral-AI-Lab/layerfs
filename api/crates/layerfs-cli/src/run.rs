@@ -199,12 +199,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
         && args
             .get_text(layerfs_api::WITH)
             .is_some_and(|sections| sections.split(',').any(|section| section.trim() == "patch"));
-    let (progress, stream) = (switches.progress, switches.stream);
+    let progress = switches.progress;
     let is_term =
         std::io::stderr().is_terminal() && std::env::var_os("LAYERFS_PROGRESS_JSON").is_none();
     let mut last_progress_len = 0;
     let mut progress_clock = output::PhaseClock::default();
-    let mut stdout_error = None;
     let mut send = |event: SdkValue| {
         if progress && event.get("progress").is_some() {
             let mut err = std::io::stderr().lock();
@@ -232,25 +231,6 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
                 // else the call sends beside them
                 let _ = writeln!(err, "{}", layerfs_home::json::print(progress));
             }
-        } else if stream {
-            let bytes = match event.get("bytes") {
-                Some(SdkValue::Bytes(bytes)) => bytes.as_slice(),
-                Some(SdkValue::Text(text)) => text.as_bytes(),
-                _ => return,
-            };
-            match event.get_text("stream") {
-                Some("stdout") if stdout_error.is_none() => {
-                    // flushed per event: stdout holds a line back until its
-                    // newline, and live output (a prompt, a progress bar)
-                    // must not wait for one
-                    let mut out = std::io::stdout().lock();
-                    stdout_error = out.write_all(bytes).and_then(|()| out.flush()).err();
-                }
-                Some("stderr") => {
-                    let _ = std::io::stderr().lock().write_all(bytes);
-                }
-                _ => {}
-            }
         }
     };
     let outcome = layerfs_api::call_cli_with_stop(
@@ -270,22 +250,21 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     // sessions end before the process does; bounded, the result is ready
     layerfs_api::close();
     // `workspace exec` exits with the command's own code in every form
-    // (call surface 2.0); its result JSON is still printed, its readable
-    // form is the command's own output, and `--stream` wrote that itself
-    let exits = call.arg("stream").is_some();
+    // (call surface 2.0); its result JSON is still printed, and its
+    // readable form is the command's own output
+    let exits = call.name() == "workspace.exec";
     let value = match outcome {
         Err(refusal) => {
             return crate::signals::answered(output::refusal(&refusal, switches.detail, text))
         }
         Ok(value) => value,
     };
-    let printed = match (exits, stream, text) {
-        (true, true, _) => stdout_error.map_or_else(|| std::io::stdout().flush(), Err),
-        (true, false, true) => view::exec(&value),
-        (false, _, true) if doctor => output::write_stdout(&output::doctor_text(&value)),
-        (false, _, true) if verify => output::write_stdout(&output::verify_text(&value)),
-        (false, _, true) => view::show(call, words, &value, patch),
-        (_, _, false) => output::write_result(&value, false, call.form),
+    let printed = match (exits, text) {
+        (true, true) => view::exec(&value),
+        (false, true) if doctor => output::write_stdout(&output::doctor_text(&value)),
+        (false, true) if verify => output::write_stdout(&output::verify_text(&value)),
+        (false, true) => view::show(call, words, &value, patch),
+        (_, false) => output::write_result(&value, false, call.form),
     };
     let command_exit = exits.then(|| value.get_int("exit_code")).flatten();
     let fail = fails(&value, call, switches.fail_on);

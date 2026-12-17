@@ -488,11 +488,6 @@ const ARGS: &[(&str, &str, &str)] = &[
         "pass this process's stdin to the command",
     ),
     (
-        "workspace.exec",
-        "stream",
-        "write its output as it comes instead of answering it at the end",
-    ),
-    (
         "workspace.cancel",
         "exec",
         "end only this command, by its exec id; every running one when left out",
