@@ -239,14 +239,25 @@ fn value_block(row: &postgres::Row) -> Result<(u32, u32, Vec<u8>), BackendError>
 }
 
 /// The inode value block reader's text (`inode_values_ahead`): the blocks
-/// covering each requested range, without the ones the caller holds.
+/// covering each requested range, without the ones the caller holds, each
+/// once, in first-ordinal order.
+///
+/// Each range is joined `LATERAL`: one backward probe of the primary key for
+/// the last block starting at or before its low end, then the key's range
+/// scan from there to its high end. Every plan, generic or custom, is then a
+/// nested loop of index scans; an `IN` over the ranges was planned as a hash
+/// semi-join over a scan of the whole table (#1304). The `LIMIT` never cuts
+/// a range, as first ordinals are distinct integers, so `[start, hi]` holds
+/// at most `hi - start + 1` blocks; it bounds the planner's row estimate,
+/// which otherwise crossed `jit_above_cost` near 1,024 ranges.
 pub(crate) fn values_sql(schema: &str) -> String {
     format!(
-        "SELECT b.first_ordinal,b.last_ordinal,CASE WHEN octet_length(b.body) BETWEEN 9 AND 4000 THEN b.body END FROM {s}.inode_value_block b WHERE b.first_ordinal IN (\
-         SELECT x.first_ordinal FROM unnest($1::bigint[],$2::bigint[]) r(lo,hi) JOIN {s}.inode_value_block x \
-         ON x.first_ordinal BETWEEN coalesce((SELECT max(y.first_ordinal) FROM {s}.inode_value_block y \
-         WHERE y.first_ordinal<=r.lo),0) AND r.hi) AND NOT (b.first_ordinal = ANY($3::bigint[])) \
-         ORDER BY b.first_ordinal",
+        "SELECT DISTINCT ON (x.first_ordinal) x.first_ordinal,x.last_ordinal,CASE WHEN octet_length(x.body) BETWEEN 9 AND 4000 THEN x.body END \
+         FROM unnest($1::bigint[],$2::bigint[]) r(lo,hi) \
+         CROSS JOIN LATERAL (SELECT coalesce(max(y.first_ordinal),0) AS start FROM {s}.inode_value_block y WHERE y.first_ordinal<=r.lo) a \
+         CROSS JOIN LATERAL (SELECT b.first_ordinal,b.last_ordinal,b.body FROM {s}.inode_value_block b \
+         WHERE b.first_ordinal BETWEEN a.start AND r.hi LIMIT greatest(r.hi-a.start+1,0)) x \
+         WHERE NOT (x.first_ordinal = ANY($3::bigint[])) ORDER BY x.first_ordinal",
         s = schema
     )
 }

@@ -113,6 +113,13 @@ pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
     crate::backend::postgresql::session::profile::barrier_key(schema)
 }
 
+/// The PostgreSQL inode value block read's text for the Store schema
+/// `schema` (`postgresql::metadata::values::values_sql`), so a test can
+/// explain its plans and run it against an oracle.
+pub fn postgresql_values_sql(schema: &str) -> String {
+    crate::backend::postgresql::metadata::values::values_sql(schema)
+}
+
 /// One pipelined flight on the session of `handles`
 /// (`postgresql::session::pipeline`): every request sent before any reply is
 /// awaited, every reply returned in order. Stage 2 of #768 sends a Commit

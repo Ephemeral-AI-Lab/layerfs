@@ -492,6 +492,19 @@ of record headers are read once per span and not once per range. The rows
 that come back are exactly the ranges asked for: the bytes between two
 ranges of a span never leave the server.
 
+The inode value read (`values_sql`) joins each run of asked ordinals
+`LATERAL`: one backward probe of `inode_value_block_pkey` finds the last
+block starting at or before the run, and the key's range scan takes the
+blocks from there to the run's end, each block once, in order. Every plan,
+generic or custom, is a nested loop of index scans (#1304: the `IN` over the
+runs it replaced was planned as a hash semi-join over a `Seq Scan` from a few
+runs up, and for one run in the generic plan). A `LIMIT` of the run's width
+bounds the planner's row estimate without cutting a row, since first
+ordinals are distinct; without it 1,024 runs crossed `jit_above_cost` and
+compiled for about 5 ms.
+[`value_block_plans.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/value_block_plans.rs)
+checks the plans and the rows.
+
 A page stored as a delta is rebuilt from its base, and the reader asks for
 the base's locator one identity at a time: the base sits in an earlier
 Commit's pack, so the walk no longer has its locator at hand. One lookup is
