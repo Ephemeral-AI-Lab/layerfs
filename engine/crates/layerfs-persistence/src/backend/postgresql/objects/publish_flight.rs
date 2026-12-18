@@ -104,8 +104,9 @@ fn send(
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
 
+    let release = barrier_leftover(schema);
     let outcome = if session.upload_pool_enabled() && session.is_writer_busy() && !session.admission.held_by_caller()? {
-        session.pipeline_on_upload(&requests, |replies, trusted| {
+        session.pipeline_on_upload(&requests, &release, |replies, trusted| {
             let verdict = if held_tail && !trusted {
                 Err(BackendError::Unknown)
             } else {
@@ -115,7 +116,6 @@ fn send(
             (verdict, unknown)
         })?
     } else {
-        let release = barrier_leftover(schema);
         session.pipeline_judged(&requests, &release, |replies, trusted| {
             let verdict = if held_tail && !trusted {
                 Err(BackendError::Unknown)

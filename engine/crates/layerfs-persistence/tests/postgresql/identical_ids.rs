@@ -953,10 +953,15 @@ fn stage_g_repack_reclaims_kept_waste_and_preserves_live_reads() {
     let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     pg.batch_execute(&format!("SET search_path TO {}", schema.name))
         .unwrap();
-    let before_bytes: i64 = pg
-        .query_one("SELECT coalesce(sum(length),0)::bigint FROM pack", &[])
-        .unwrap()
-        .get(0);
+    let before_row = pg
+        .query_one(
+            "SELECT count(*)::bigint, coalesce(sum(length),0)::bigint,              (SELECT digest FROM pack ORDER BY pack_id LIMIT 1) FROM pack",
+            &[],
+        )
+        .unwrap();
+    let before_packs: i64 = before_row.get(0);
+    let before_bytes: i64 = before_row.get(1);
+    let before_digest: Vec<u8> = before_row.get(2);
 
     let req = layerfs_persistence::CompactRequest {
         op_id: [77u8; 16],
@@ -965,16 +970,197 @@ fn stage_g_repack_reclaims_kept_waste_and_preserves_live_reads() {
     let receipt = handles.compact(&req).expect("compaction with repack");
     assert_eq!(receipt.path, layerfs_persistence::CompactPath::Rebuild);
 
-    let after_bytes: i64 = pg
-        .query_one("SELECT coalesce(sum(length),0)::bigint FROM pack", &[])
-        .unwrap()
-        .get(0);
+    let after_row = pg
+        .query_one(
+            "SELECT count(*)::bigint, coalesce(sum(length),0)::bigint,              (SELECT digest FROM pack ORDER BY pack_id LIMIT 1) FROM pack",
+            &[],
+        )
+        .unwrap();
+    let after_packs: i64 = after_row.get(0);
+    let after_bytes: i64 = after_row.get(1);
+    let after_digest: Vec<u8> = after_row.get(2);
+    assert_eq!(after_packs, before_packs, "kept pack count unchanged (repacked in place)");
     assert!(
         after_bytes < before_bytes,
         "repack must shrink kept pack bytes: before={before_bytes}, after={after_bytes}"
     );
+    assert_ne!(after_digest, before_digest, "repacked pack must have fresh SHA-256 digest");
 
     let reopened = PostgresHandles::open_read_only(&schema.selection(), &unique_binding, CURSOR).unwrap();
     let r_storage = Storage::new(reopened.storage.clone()).unwrap();
     assert_eq!(read(&r_storage, live_id, live_payload.len()), live_payload);
+}
+
+
+#[test]
+fn review_blocker1_and_blocker5_unified_serial_and_sibling_branch_lineage() {
+    let Some(url) = support::pg::url() else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "review_b1_b5");
+    let binding = format!("review-b1-b5-{}", schema.name).into_bytes();
+    let handles = PostgresHandles::create(
+        &schema.selection(),
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: binding.clone(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let genesis = save(&storage, b"genesis-review-b1-b5");
+    let st = stack(1);
+    let init = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+
+    // Parent branch + parent commit via fused committer
+    let parent_bid = branch_id(1);
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: parent_bid,
+            name: name("parent"),
+            source: ForkSource::Layer(init.head_layer),
+        })
+        .unwrap();
+    let parent_snap = handles.history.branch_snapshot(parent_bid).unwrap().unwrap();
+    let s = storage.begin_save().unwrap();
+    let p_cand = Timing::disabled("p", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            b"parent-payload",
+            &mut s.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap()
+    .root;
+    let tail = s.finish_prepared().unwrap();
+    let committer = handles.history.committer();
+    let p_req = layerfs_history::records::CommitRequest {
+        branch: parent_bid,
+        expected_head: parent_snap.branch.head_commit,
+        expected_base: parent_snap.branch.base_layer,
+        expected_root: parent_snap.effective_root,
+        candidate_root: p_cand,
+        profile: root(2),
+        scope: root(1),
+        second_parent: None,
+        meta: CommitMeta::new(CommitVia::Workspace),
+        force: false,
+        required_head: None,
+    };
+    let parent_commit = match committer.commit(tail.publication(), st, &p_req, &[]).unwrap() {
+        CommitOutcome::Committed { record, .. } => {
+            tail.acknowledged().unwrap();
+            record.id
+        }
+        other => panic!("expected parent commit, got {other:?}"),
+    };
+
+    // Blocker 5: fork 8 sibling branches from the EXACT same parent commit
+    // and commit concurrently across all 8 -> zero `commit_runs` unique violations!
+    let mut sibling_bids = Vec::new();
+    for i in 0..8u8 {
+        let bid = branch_id(i + 2);
+        handles
+            .history
+            .fork(&ForkRequest {
+                stack: st,
+                branch: bid,
+                name: name(&format!("sib-{i}")),
+                source: ForkSource::Commit {
+                    branch: parent_bid,
+                    commit: parent_commit,
+                },
+            })
+            .unwrap();
+        sibling_bids.push(bid);
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut joins = Vec::new();
+    for (idx, bid) in sibling_bids.into_iter().enumerate() {
+        let sel = schema.selection();
+        let bind = binding.clone();
+        let bar = Arc::clone(&barrier);
+        joins.push(std::thread::spawn(move || {
+            let h = PostgresHandles::open_writable(&sel, &bind, CURSOR).unwrap();
+            let stg = Storage::new(h.storage.clone()).unwrap();
+            let comm = h.history.committer();
+            let snap = h.history.branch_snapshot(bid).unwrap().unwrap();
+            let s = stg.begin_save().unwrap();
+            let payload = format!("sib-{idx}-payload");
+            let cand = Timing::disabled("c", |scope| {
+                construct_bytes(
+                    stg.policy().construction(),
+                    &stg.policy().construction().capacities(),
+                    payload.as_bytes(),
+                    &mut s.sink(),
+                    scope.child("content"),
+                )
+            })
+            .0
+            .unwrap()
+            .root;
+            let tail = s.finish_prepared().unwrap();
+            let req = layerfs_history::records::CommitRequest {
+                branch: bid,
+                expected_head: snap.branch.head_commit,
+                expected_base: snap.branch.base_layer,
+                expected_root: snap.effective_root,
+                candidate_root: cand,
+                profile: root(2),
+                scope: root(1),
+                second_parent: None,
+                meta: CommitMeta::new(CommitVia::Workspace),
+                force: false,
+                required_head: None,
+            };
+            bar.wait();
+            match comm.commit(tail.publication(), st, &req, &[]) {
+                Ok(CommitOutcome::Committed { .. }) => tail.acknowledged().unwrap(),
+                other => panic!("sibling {idx} failed: {other:?}"),
+            }
+        }));
+    }
+    for j in joins {
+        j.join().unwrap();
+    }
+
+    // Blocker 1: verify unified history_serial across genesis layer + all 9 commits (no duplicates!)
+    let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    pg.batch_execute(&format!("SET search_path TO {}", schema.name))
+        .unwrap();
+    let dup_serials: i64 = pg
+        .query_one(
+            "SELECT (count(*) - count(DISTINCT history_serial))::bigint FROM ( \
+               SELECT history_serial FROM layer UNION ALL SELECT history_serial FROM \"commit\" \
+             ) all_s",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(dup_serials, 0, "layer and commit history_serials must never collide");
+
+    let lineage_cnt: i64 = pg
+        .query_one("SELECT count(*)::bigint FROM commit_lineage", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(lineage_cnt, 9);
 }

@@ -356,12 +356,20 @@ pub(crate) fn tables_of(session: &Arc<Session>, schema: &str) -> HistoryResult<V
 
 /// The tuple's one-row columns: the generation, the allocators and the
 /// totals, in [`GcTuple`] order.
-const ROW_COLUMNS: &str = "h.catalog_incarnation,h.next_history_serial,p.next_pack_id,\
+const ROW_COLUMNS: &str = "h.catalog_incarnation,s.next_history_serial,p.next_pack_id,\
      p.next_ordinal,t.logical,t.canonical,t.stored,t.metadata";
 
 fn row_tables(schema: &str) -> String {
     format!(
-        "FROM {schema}.history_meta h, {schema}.store_policy p,          (SELECT coalesce(sum(logical),0)::bigint AS logical,                  coalesce(sum(canonical),0)::bigint AS canonical,                  coalesce(sum(stored),0)::bigint AS stored,                  coalesce(sum(metadata),0)::bigint AS metadata           FROM {schema}.store_totals) t          WHERE h.id=1 AND p.id=1"
+        "FROM {schema}.history_meta h, {schema}.store_policy p, \
+         (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END::bigint AS next_history_serial \
+            FROM {schema}.history_serial_seq) s, \
+         (SELECT coalesce(sum(logical),0)::bigint AS logical, \
+                 coalesce(sum(canonical),0)::bigint AS canonical, \
+                 coalesce(sum(stored),0)::bigint AS stored, \
+                 coalesce(sum(metadata),0)::bigint AS metadata \
+            FROM {schema}.store_totals) t \
+         WHERE h.id=1 AND p.id=1"
     )
 }
 

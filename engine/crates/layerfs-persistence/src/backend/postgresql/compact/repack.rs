@@ -1,12 +1,4 @@
 //! #389 stage G: PostgreSQL kept-pack repacking.
-//!
-//! Previously PostgreSQL compaction copied every pack in `gc_live_pack` whole,
-//! so dead duplicate objects inside a kept pack (`kept_waste`) remained forever.
-//! This pass inspects kept packs in `{scratch}.pack` whose live objects occupy
-//! a strict subset of the pack's records (and have no delta descendants whose
-//! `ancestors` list references their old `(group_number, record_number)`),
-//! rebuilds the pack with `layerfs_storage::pack::repack::retain_records`, and
-//! updates `{scratch}.pack` and `{scratch}.object_location` before the swap.
 use super::op::stage;
 use crate::backend::postgresql::session::connection::Session;
 use crate::backend::seam::Param;
@@ -14,6 +6,7 @@ use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_storage::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use layerfs_storage::pack::layout::parse_header;
 use layerfs_storage::pack::repack::retain_records;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -25,33 +18,33 @@ pub struct RepackStats {
     pub metadata_bytes_saved: i64,
 }
 
-/// Repacks wasteful kept packs in `{scratch}.pack` in place (before the
-/// `pack_immutable` trigger is attached and before `{scratch}` is swapped live).
+/// Repacks wasteful kept packs in `{scratch}.pack` in place (after scratch
+/// indexes exist so `WHERE object_id = $3` is an index seek, and before the
+/// `pack_immutable` trigger is attached at swap time).
 pub(crate) fn repack_scratch_packs(
     session: &Arc<Session>,
     scratch: &str,
 ) -> HistoryResult<RepackStats> {
-    // Only repack packs that have at least one live object and whose objects
-    // carry empty `ancestors` (FULL records) and are not referenced as delta
-    // bases by other packs 鈥?preserving every ancestor list verbatim.
-    let candidates: Vec<(i64, i64, i64)> = stage(session, |tx| {
+    let candidates: Vec<(i64, i64, i64, Vec<u8>)> = stage(session, |tx| {
         let rows = tx.query(
             &format!(
-                "SELECT p.pack_id, p.domain, p.length \
+                "SELECT p.pack_id, p.domain, p.length, p.digest \
                  FROM {scratch}.pack p \
                  WHERE p.length >= 256 \
                    AND EXISTS (SELECT 1 FROM {scratch}.object_location l WHERE l.pack_id = p.pack_id) \
                    AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location l \
                                    WHERE l.pack_id = p.pack_id AND l.ancestors IS NOT NULL AND octet_length(l.ancestors) > 0) \
-                   AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location d \
-                                   WHERE d.ancestors IS NOT NULL AND octet_length(d.ancestors) > 0) \
+                   AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location d, \
+                                        LATERAL ancestor_entries(d.pack_id, d.ancestors) a \
+                                   WHERE d.ancestors IS NOT NULL AND octet_length(d.ancestors) > 0 \
+                                     AND a.pack_id = p.pack_id) \
                  ORDER BY p.pack_id"
             ),
             Vec::new(),
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            out.push((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
         }
         Ok(out)
     })?;
@@ -64,7 +57,7 @@ pub(crate) fn repack_scratch_packs(
     let mut decompression = DecompressionWorkspace::new().map_err(|_| HistoryError::Integrity("repack decompression"))?;
     let mut stats = RepackStats::default();
 
-    for (pack_id, domain, old_len) in candidates {
+    for (pack_id, domain, old_len, stored_digest) in candidates {
         let (body, live_rows): (Vec<u8>, Vec<(Vec<u8>, i16, i16)>) = stage(session, |tx| {
             let prows = tx.query(
                 &format!("SELECT body FROM {scratch}.pack WHERE pack_id = $1"),
@@ -93,11 +86,20 @@ pub(crate) fn repack_scratch_packs(
             Ok((body, live))
         })?;
 
+        if live_rows.is_empty() {
+            continue;
+        }
+
+        let actual_digest = Sha256::digest(&body);
+        if actual_digest.as_slice() != stored_digest.as_slice() {
+            return Err(HistoryError::Integrity("repack source pack digest mismatch"));
+        }
+
         let Ok(header) = parse_header(&body) else {
             continue;
         };
         let mut keep: Vec<Vec<usize>> = vec![Vec::new(); header.group_count];
-        let mut by_group_rec: BTreeMap<(usize, usize), Vec<u8>> = BTreeMap::new();
+        let mut by_group_rec: BTreeMap<(usize, usize), Vec<Vec<u8>>> = BTreeMap::new();
         let mut valid = true;
         for (oid, grp, rec) in &live_rows {
             let (g, r) = (*grp as usize, *rec as usize);
@@ -106,7 +108,7 @@ pub(crate) fn repack_scratch_packs(
                 break;
             }
             keep[g].push(r);
-            by_group_rec.insert((g, r), oid.clone());
+            by_group_rec.entry((g, r)).or_default().push(oid.clone());
         }
         if !valid {
             continue;
@@ -121,17 +123,17 @@ pub(crate) fn repack_scratch_packs(
             Ok(None) => continue,
             Err(_) => continue,
         };
-        let new_len = repacked.body.len() as i64;
-        if new_len >= old_len {
+        let new_len = i64::try_from(repacked.body.len())
+            .map_err(|_| HistoryError::Integrity("repack length overflow"))?;
+        if new_len >= old_len || repacked.body.len() < 32 {
             continue;
         }
         let Ok(new_header) = parse_header(&repacked.body) else {
             continue;
         };
         let new_dir = repacked.body[..new_header.body_offset].to_vec();
-        let new_digest = blake3::hash(&repacked.body).as_bytes().to_vec();
+        let new_digest = Sha256::digest(&repacked.body).to_vec();
 
-        // Build updated (object_id, new_group, new_record) triples.
         let mut updates: Vec<(Vec<u8>, i64, i64)> = Vec::with_capacity(live_rows.len());
         for (old_g, recs) in keep.iter().enumerate() {
             if recs.is_empty() {
@@ -141,18 +143,23 @@ pub(crate) fn repack_scratch_packs(
                 continue;
             };
             for (new_r, &old_r) in recs.iter().enumerate() {
-                if let Some(oid) = by_group_rec.get(&(old_g, old_r)) {
-                    updates.push((oid.clone(), new_g as i64, new_r as i64));
+                if let Some(oids) = by_group_rec.get(&(old_g, old_r)) {
+                    for oid in oids {
+                        updates.push((oid.clone(), new_g as i64, new_r as i64));
+                    }
                 }
             }
         }
+        if updates.len() != live_rows.len() {
+            return Err(HistoryError::Integrity("repack locator count mismatch"));
+        }
 
         stage(session, |tx| {
-            tx.query(
+            let p_upd = tx.query(
                 &format!(
                     "UPDATE {scratch}.pack \
                      SET digest = $1, length = $2, body = $3, directory = $4 \
-                     WHERE pack_id = $5"
+                     WHERE pack_id = $5 RETURNING 1"
                 ),
                 vec![
                     Param::Bytes(new_digest),
@@ -162,15 +169,21 @@ pub(crate) fn repack_scratch_packs(
                     Param::I64(pack_id),
                 ],
             )?;
+            if p_upd.len() != 1 {
+                return Err(HistoryError::Integrity("repack pack update count"));
+            }
             for (oid, ng, nr) in updates {
-                tx.query(
+                let l_upd = tx.query(
                     &format!(
                         "UPDATE {scratch}.object_location \
                          SET group_number = $1::smallint, record_number = $2::smallint \
-                         WHERE object_id = $3"
+                         WHERE object_id = $3 RETURNING 1"
                     ),
                     vec![Param::I64(ng), Param::I64(nr), Param::Bytes(oid)],
                 )?;
+                if l_upd.len() != 1 {
+                    return Err(HistoryError::Integrity("repack locator update count"));
+                }
             }
             Ok(())
         })?;

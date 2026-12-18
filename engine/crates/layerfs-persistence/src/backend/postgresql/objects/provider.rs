@@ -452,20 +452,14 @@ impl PackPersistence for PostgresStorage {
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
-        // #389 stage C: commit pack bodies in their own lock-free transaction
-        // before acquiring `store_lane` for metadata rows, so `store_lane`
-        // never waits for multi-megabyte pack body WAL flushes.
-        if !batch.packs.is_empty() {
-            self.session
-                .run_as::<_, PersistenceError>(Mode::Stage, |tx| {
-                    super::publish::packs_idempotent(tx, &batch.packs).map_err(Into::into)
-                })?;
-        }
-        // #389 stage D: `object_location` uniqueness is enforced by schema
-        // `UNIQUE (object_id)` + `ON CONFLICT DO NOTHING` (stage A), so row
-        // registration no longer takes `store_lane`.
+        // #389 stage D: both pack upload and locator registration are lock-free
+        // (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, no `store_lane`), so
+        // they commit atomically in one `Mode::Admit` transaction.
         self.session
             .run_as::<_, PersistenceError>(Mode::Admit, |tx| {
+                if !batch.packs.is_empty() {
+                    super::publish::packs_idempotent(tx, &batch.packs)?;
+                }
                 super::publish::rows(tx, batch).map_err(Into::into)
             })
     }

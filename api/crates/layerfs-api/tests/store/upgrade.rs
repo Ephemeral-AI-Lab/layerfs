@@ -288,7 +288,7 @@ fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
             Some(&SdkValue::List(vec![])),
             "{answer:?}"
         );
-        assert_eq!(format(&home), section(Some(6), 6, "current", None));
+        assert_eq!(format(&home), section(Some(7), 7, "current", None));
         matches_manifest(&home, &manifest("postgresql/v3"), true);
     }
     layerfs_api::close_idle(std::time::Duration::ZERO);
@@ -460,7 +460,7 @@ fn the_postgresql_format_section_reads_current_and_outdated() {
         );
         assert_eq!(
             got.get("format"),
-            Some(&section(Some(6), 6, "current", None))
+            Some(&section(Some(7), 7, "current", None))
         );
         layerfs_api::close_idle(std::time::Duration::ZERO);
         server.drop_database(&fresh);

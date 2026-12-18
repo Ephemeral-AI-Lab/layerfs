@@ -297,16 +297,16 @@ pub(crate) fn commit(
     // quarantines it before any other caller can use the connection.
     // A refused or cancelled message may have stopped between the barrier's
     // lock and unlock (#776 P6): its failure path releases a leftover key.
+    let release = barrier_leftover(schema);
     let outcome = if parallel_branch_commit {
         session
-            .pipeline_on_upload(&requests, |replies, trusted| {
+            .pipeline_on_upload(&requests, &release, |replies, trusted| {
                 let outcome = decided(decide(steps, &replies, trusted), trusted);
                 let unknown = matches!(outcome, Err(Decision::Unknown));
                 (outcome, unknown)
             })
             .map_err(|error| Fused::History(error.into()))?
     } else {
-        let release = barrier_leftover(schema);
         session
             .pipeline_judged(&requests, &release, |replies, trusted| {
                 let outcome = decided(decide(steps, &replies, trusted), trusted);

@@ -34,7 +34,6 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-          -c max_connections=256
     env:
       LAYERFS_TEST_POSTGRES_URL: "host=127.0.0.1 port=5432 user=postgres password=layerfs_test_password dbname=postgres sslmode=disable"
     steps:

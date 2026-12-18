@@ -709,14 +709,28 @@ impl Session {
     pub(crate) fn pipeline_on_upload<T>(
         &self,
         requests: &[Request<'_>],
+        release: &str,
         judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
     ) -> Result<T, BackendError> {
         if !self.writable {
             return Err(BackendError::ReadOnly);
         }
-        let mut state = self.upload_pool.checkout(&self.connector)?;
-        let res = self.flight(&mut state, requests, None, None, judge);
-        self.upload_pool.checkin(state);
+        let mut guard = match self
+            .upload_pool
+            .checkout(&self.connector, u64::from(self.settings.lock_timeout_ms))
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                return self.pipeline_judged(requests, release, judge);
+            }
+        };
+        let state = guard.state_mut();
+        let res = self.flight(state, requests, None, Some(release), judge);
+        if !state.lost.is_empty() {
+            if let Ok(mut main) = self.state.lock() {
+                main.lost.extend(state.lost.drain(..));
+            }
+        }
         res
     }
 }

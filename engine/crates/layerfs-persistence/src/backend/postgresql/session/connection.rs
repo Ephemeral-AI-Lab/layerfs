@@ -544,31 +544,54 @@ impl UploadPool {
         self.max_conns > 0
     }
 
-    pub(crate) fn checkout(&self, connector: &Connector) -> Result<State, BackendError> {
+    pub(crate) fn checkout(&self, connector: &Connector, timeout_ms: u64) -> Result<UploadGuard<'_>, BackendError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(100));
         let mut guard = self.inner.lock().map_err(|_| BackendError::Unknown)?;
         loop {
             if guard.closed {
                 return Err(BackendError::Closed);
             }
             if let Some(state) = guard.idle.pop() {
-                return Ok(state);
+                if state.quarantined || state.client.is_closed() {
+                    guard.total = guard.total.saturating_sub(1);
+                    drop(state);
+                    continue;
+                }
+                return Ok(UploadGuard {
+                    pool: self,
+                    state: Some(state),
+                });
             }
             if guard.total < self.max_conns {
                 guard.total += 1;
                 drop(guard);
                 match connector.connect_ordinary() {
                     Ok(ordinary) => {
-                        return Ok(State {
-                            client: super::driver::Driver::Ordinary(ordinary),
-                            statements: HashMap::new(),
-                            quarantined: false,
-                            work: SqlWork {
-                                connects: 1,
-                                ..SqlWork::default()
-                            },
-                            backend: None,
-                            lost: Vec::new(),
-                            closed: 0,
+                        let mut driver = super::driver::Driver::Ordinary(ordinary);
+                        let backend = driver
+                            .prepare("SELECT pg_backend_pid()::bigint, (SELECT (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint FROM pg_stat_activity WHERE pid = pg_backend_pid())")
+                            .and_then(|stmt| driver.query(&stmt, &[]))
+                            .ok()
+                            .and_then(|rows| {
+                                let row = rows.first()?;
+                                let pid: i64 = row.try_get(0).ok()?;
+                                let start: Option<i64> = row.try_get(1).ok()?;
+                                Some((pid, start))
+                            });
+                        return Ok(UploadGuard {
+                            pool: self,
+                            state: Some(State {
+                                client: driver,
+                                statements: HashMap::new(),
+                                quarantined: false,
+                                work: SqlWork {
+                                    connects: 1,
+                                    ..SqlWork::default()
+                                },
+                                backend,
+                                lost: Vec::new(),
+                                closed: 0,
+                            }),
                         });
                     }
                     Err(e) => {
@@ -580,18 +603,35 @@ impl UploadPool {
                     }
                 }
             }
-            guard = self.available.wait(guard).map_err(|_| BackendError::Unknown)?;
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(BackendError::Busy);
+            };
+            let (next, res) = self
+                .available
+                .wait_timeout(guard, rem)
+                .map_err(|_| BackendError::Unknown)?;
+            guard = next;
+            if res.timed_out() && guard.idle.is_empty() && guard.total >= self.max_conns {
+                return Err(BackendError::Busy);
+            }
         }
     }
 
-    pub(crate) fn checkin(&self, state: State) {
+    fn checkin(&self, state: State) {
         if let Ok(mut guard) = self.inner.lock() {
-            if !guard.closed && !state.quarantined {
+            if !guard.closed && !state.quarantined && !state.client.is_closed() {
                 guard.idle.push(state);
             } else {
                 guard.total = guard.total.saturating_sub(1);
                 drop(state);
             }
+            self.available.notify_one();
+        }
+    }
+
+    fn release_slot(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.total = guard.total.saturating_sub(1);
             self.available.notify_one();
         }
     }
@@ -604,6 +644,27 @@ impl UploadPool {
             self.available.notify_all();
             drop(guard);
             drop(drained);
+        }
+    }
+}
+
+/// Panic-safe RAII checkout guard for [`UploadPool`].
+pub(crate) struct UploadGuard<'a> {
+    pool: &'a UploadPool,
+    state: Option<State>,
+}
+
+impl UploadGuard<'_> {
+    pub(crate) fn state_mut(&mut self) -> &mut State {
+        self.state.as_mut().expect("upload guard holds state")
+    }
+}
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        match self.state.take() {
+            Some(state) => self.pool.checkin(state),
+            None => self.pool.release_slot(),
         }
     }
 }
