@@ -138,11 +138,7 @@ impl FaultProxy {
         let admin = url.to_owned();
         std::thread::spawn(move || {
             for client in listener.incoming() {
-                // A dial lost before it was accepted fails alone.
-                let Ok(client) = client else {
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                };
+                let Ok(client) = client else { return };
                 if state.lock().unwrap().refusing {
                     // A server that is down: the dial reaches no server.
                     let _ = client.shutdown(Shutdown::Both);

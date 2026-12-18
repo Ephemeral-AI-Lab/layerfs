@@ -110,6 +110,12 @@ fn a_hung_upstream_connect_holds_no_other_dial() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
+    assert_eq!(
+        proxy.pids(),
+        vec![None],
+        "the proxy took the hung dial before refusing"
+    );
+
     // Another dial needs no server at all: while refusing, the proxy closes
     // it as soon as it takes it.
     proxy.refuse(true);
