@@ -715,6 +715,14 @@ impl Session {
         if !self.writable {
             return Err(BackendError::ReadOnly);
         }
+        if self
+            .state
+            .try_lock()
+            .map(|s| s.quarantined || s.client.is_closed())
+            .unwrap_or(false)
+        {
+            return self.pipeline_judged(requests, release, judge);
+        }
         let mut guard = match self
             .upload_pool
             .checkout(&self.connector, u64::from(self.settings.lock_timeout_ms))

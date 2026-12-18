@@ -455,8 +455,13 @@ impl PackPersistence for PostgresStorage {
         // #389 stage D: both pack upload and locator registration are lock-free
         // (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, no `store_lane`), so
         // they commit atomically in one `Mode::Admit` transaction.
+        let mode = if self.session.admission.held_by_caller().unwrap_or(false) {
+            Mode::Write
+        } else {
+            Mode::Admit
+        };
         self.session
-            .run_as::<_, PersistenceError>(Mode::Admit, |tx| {
+            .run_as::<_, PersistenceError>(mode, |tx| {
                 if !batch.packs.is_empty() {
                     super::publish::packs_idempotent(tx, &batch.packs)?;
                 }
