@@ -6,7 +6,7 @@ use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{
     compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
     filesystem::FilesystemRootId,
-    merge::{merge_roots, paths_with_markers, LoadedRules, MergeInput, RulesFrom, Side},
+    merge::{merge_roots, paths_with_markers, LoadedRules, MergeInput, RulesFrom, WalkSide},
     ContentError, ContentResult,
 };
 use layerfs_content::{AuthenticatedObjects, ObjectId};
@@ -179,13 +179,14 @@ impl BoundWorkspace {
     }
 
     /// One merge of `ours` into `current`'s root against `bound`'s root.
-    /// With `lane`, the paths are named from the head's side and the result
-    /// is built in memory on `ours`; otherwise they are named from ours and
-    /// the result is built on the head with merge records. `shown` is the
-    /// Workspace's candidate, against which written paths are listed.
-    /// `over` replaces `bound`'s root as the base. `reuse_rules` are a
-    /// previous merge's loaded rules, reused after their files' identities
-    /// are re-checked against `current`.
+    /// With `lane`, the merge walks the head's side, names its paths there
+    /// and builds the result in memory on `ours`; otherwise it walks the side
+    /// that changed less ([`WalkSide::Smaller`]), names paths on ours where
+    /// ours holds them and builds the result on the other side with merge
+    /// records. `shown` is the Workspace's candidate, against which written
+    /// paths are listed. `over` replaces `bound`'s root as the base.
+    /// `reuse_rules` are a previous merge's loaded rules, reused after their
+    /// files' identities are re-checked against `current`.
     #[allow(clippy::too_many_arguments)]
     fn merge_stage(
         &self,
@@ -256,10 +257,12 @@ impl BoundWorkspace {
             policy,
             capacities: &capacities,
             hints: Some(&hints),
+            // The lane walks theirs within its bound; before it, the side
+            // that changed less.
             decide_from: if lane.is_some() {
-                Side::Theirs
+                WalkSide::Theirs
             } else {
-                Side::Ours
+                WalkSide::Smaller
             },
             bound: lane,
         };

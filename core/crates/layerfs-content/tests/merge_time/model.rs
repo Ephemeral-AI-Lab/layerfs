@@ -9,7 +9,7 @@ use layerfs_content::filesystem::tree::attribute::{portable_root, PortableMetada
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
-    merge_roots, stamp_branch_merge, MergeInput, MergeTimeContext, Rules, RulesFrom, Side,
+    merge_roots, stamp_branch_merge, MergeInput, MergeTimeContext, Rules, RulesFrom, WalkSide,
 };
 use layerfs_content::{
     build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy,
@@ -560,7 +560,7 @@ pub fn merged(
         policy,
         capacities: &capacities,
         hints: None,
-        decide_from: Side::Ours,
+        decide_from: WalkSide::Ours,
         bound: None,
     };
     let mut fresh = || -> ContentResult<u64> { Ok(take(next)) };

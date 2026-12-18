@@ -25,6 +25,44 @@ from)`) and reads each changed serial's value on the `into` side.
 `MergeInput::decide_from` picks `from`; the other side is `into`, the tree
 the result is built on.
 
+**Which side is walked.** The work follows `from`'s changes, so the merge
+should walk the side that changed less. `WalkSide::Smaller` chooses it
+before the walk: a probe (`LeafProbe` in
+[`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs))
+compares each side's inode table with the base's, reading branch pages only,
+and counts the leaf pages they do not share. The two probes take turns of
+256 steps; the first to end is the smaller side, and a tie goes to ours.
+`MergeOutcome::walked` names the side walked. A bounded merge (the lane)
+cannot ask for `Smaller`: `InvalidRecord`.
+
+The result does not depend on the side walked, but for root ids and serial
+numbers (owner, 2026-12-17): tree pages follow the update path, and fresh
+serials follow the walk. Three rules keep the rest equal:
+
+| Rule | What it fixes |
+| --- | --- |
+| Naming | A decision is named on ours' tree where ours holds the serial, else on theirs'. Paths, `.lww` matches and conflicts are the same either way. The lane names on the side it walks (theirs): its ours is a Workspace's tree, which recorded bindings do not name. |
+| Metadata | Two metadata forms of one value merge in ours/theirs order, not `from`/`into` order. |
+| Order | Conflicts at one path are sorted by kind with a mode conflict last, then hunks: today's order, the content decision then the metadata merge. |
+
+Some cases only a walk of ours decides as today. A walk of theirs (outside
+the lane) stops at the first one and the merge walks ours instead. The
+decision there and every name after it write nothing; files both sides
+changed that were decided before it may already be in the Save, as the same
+content-addressed objects the walk of ours writes again:
+
+| Trigger | Where |
+| --- | --- |
+| One side deleted a serial the other changed | `decide_change` |
+| Theirs bound a base serial that ours deleted, or moved a folder | `added` in [`names.rs`](../../../../core/crates/layerfs-content/src/merge/serial/names.rs) |
+| A name both sides rebound binds a folder on any side, or its decision writes a file | `collide` |
+
+The walk of ours keeps its records under its own kinds (offset by `1 << 8`).
+The stopped walk's records stay in the caller's scope until it is released,
+and its work (`decided`, `work`, `naming`) counts in the outcome. The worst
+case is the probe, theirs' deciding pass up to the trigger, and today's walk
+of ours.
+
 ```text
  inode_changes(base, from), 256 serials per window
         |
@@ -271,23 +309,23 @@ consumer.
       |
  merge.update  update_filesystem_streamed_backed(into, plan rows)
       v
-   MergeOutcome { root, conflicts, lww, rules, verdicts, decided, work, hinted, naming }
+   MergeOutcome { root, conflicts, lww, rules, verdicts, decided, work, hinted, naming, walked }
 ```
 
 | Part | Rule | Source |
 | --- | --- | --- |
 | Plan | Values, fresh serials and changed names as point records keyed by serial and name. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`rows.rs`](../../../../core/crates/layerfs-content/src/merge/plan/rows.rs) |
 | Fresh serials | From the caller's `fresh` callback; a file value keeps its source serial only when that cannot give one serial two values. A mounted Workspace that installs the result may still have the old serial held by its kernel (a cwd, an open descriptor): each request that names it answers ESTALE and the mount keeps serving ([kernel routes](../../engine/kernel-routes/fuse.md#requests-and-replies-request-attributesrs)). | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
-| Spill | Runs of at most 60 KiB chunks; up to 8 MiB held in memory, then the caller's `IndexedConstructionBacking` records. Without records a `Resident` store is used. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Spill | Runs of at most 60 KiB chunks; up to 8 MiB held in memory, then the caller's `IndexedConstructionBacking` records. Without records a `Resident` store is used. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Result | One backed update of `into`, the same canonical producer and route as a Workspace Commit. No plan rows: `into`'s root unchanged. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
-| Outcome | Conflicts and `.lww` decisions sorted by path; `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
+| Outcome | Conflicts sorted by path, then kind (mode last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
 
 Callers in the engine:
 
 | Caller | `decide_from` | `rules_from` | `bound` | records |
 | --- | --- | --- | --- | --- |
-| `branch.merge` | `Ours` | `Ours` | none | merge records |
-| Commit merge before the lane (`merge_candidate`) | `Ours` | `Theirs` | none | merge records |
+| `branch.merge` | `Smaller` | `Ours` | none | merge records |
+| Commit merge before the lane (`merge_candidate`) | `Smaller` | `Theirs` | none | merge records |
 | Commit merge in the publication lane (`merge_in_lane`) | `Theirs` | `Theirs` | `LANE_MERGE_PATHS` (1,024) | none |
 
 Merge records are one operation's working state, kept by the process doing

@@ -143,7 +143,8 @@ impl Ctx<'_, '_> {
         let mut work = DifferenceWork::default();
         let reader = self.reader;
         if listing.base.is_some() || listing.from.is_some() {
-            binding_changes(
+            let mut stopped = false;
+            let walked = binding_changes(
                 reader,
                 listing.base,
                 listing.from,
@@ -153,13 +154,29 @@ impl Ctx<'_, '_> {
                     if batch.len() == BATCH {
                         let names = self.read_names(listing, std::mem::take(&mut batch))?;
                         self.name_batch(listing, mode, names, &mut out, &mut extras, &mut count)?;
+                        if self.rerun {
+                            stopped = true;
+                            return Err(ContentError::InvalidRecord("merge rerun"));
+                        }
                     }
                     Ok(())
                 },
-            )?;
+            );
+            if !stopped {
+                walked?;
+            }
+        }
+        if self.rerun {
+            // Stopped for a walk of ours: nothing after the trigger runs.
+            self.work.add(work);
+            return Ok(count);
         }
         let names = self.read_names(listing, batch)?;
         self.name_batch(listing, mode, names, &mut out, &mut extras, &mut count)?;
+        if self.rerun {
+            self.work.add(work);
+            return Ok(count);
+        }
         for (name, binding) in extras {
             count += 1;
             if let Some(out) = &mut out {
@@ -230,6 +247,9 @@ impl Ctx<'_, '_> {
         }
         let values = self.name_values(&names)?;
         for (name, b, f, i) in names {
+            if self.rerun {
+                return Ok(());
+            }
             if mode == Mode::Decide {
                 self.decide_name(listing, &name, [b, f, i], &values)?;
                 continue;
@@ -306,6 +326,16 @@ impl Ctx<'_, '_> {
         let base = Values::entry(&values.b, b);
         let ours = Values::entry(&values.f, f);
         let theirs = Values::entry(&values.i, i);
+        if self.rerunnable()
+            && [base, ours, theirs]
+                .iter()
+                .any(|entry| entry.is_some_and(|entry| is_directory(Some(entry.value))))
+        {
+            // A folder at a name both sides rebound: walking ours decides
+            // which survives and whose serial carries it.
+            self.rerun = true;
+            return Ok(());
+        }
         let path = join(&self.slot_path(listing)?, name);
         let key = named_key(listing.target, name);
         if let (Some(fe), Some(ie)) = (ours, theirs) {
@@ -320,7 +350,13 @@ impl Ctx<'_, '_> {
                 return self.absorb(base, fe, ie, path);
             }
         }
-        let result = self.decide(&path, [base, ours, theirs])?;
+        let write = !self.rerunnable();
+        let Some(result) = self.decide_writing(&path, [base, ours, theirs], write)? else {
+            // A file written where both sides bound a name: walking ours
+            // decides which serial carries it, and this walk writes nothing.
+            self.rerun = true;
+            return Ok(());
+        };
         if note_added {
             if let (Some(Ok(entry)), Some(added)) = (&result, f) {
                 if entry.serial == added {
@@ -431,7 +467,15 @@ impl Ctx<'_, '_> {
             return Ok(());
         }
         let from = Values::get(&values.f, Some(serial));
-        if Values::get(&values.i, Some(serial)).is_none() {
+        let deleted = Values::get(&values.i, Some(serial)).is_none();
+        if (deleted || is_directory(from)) && self.rerunnable() {
+            // Theirs bound elsewhere what ours deleted, or moved a folder
+            // (which ours may have moved too, or moved a folder into):
+            // walking ours decides both.
+            self.rerun = true;
+            return Ok(());
+        }
+        if deleted {
             return self.resurrect(serial, from);
         }
         if is_directory(from) && self.spill.get(MOVED, single(serial))?.is_none() {

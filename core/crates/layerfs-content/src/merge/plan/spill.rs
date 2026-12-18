@@ -96,6 +96,9 @@ fn malformed() -> ContentError {
 /// call borrows them for that call only.
 pub(crate) struct Spill<'r> {
     records: RefCell<&'r mut dyn IndexedEditBacking>,
+    /// Added to each kind: a merge walked again keeps its first walk's
+    /// records apart from its own.
+    offset: u32,
     next: std::cell::Cell<u64>,
     held: RefCell<Held>,
 }
@@ -111,8 +114,15 @@ struct Held {
 
 impl<'r> Spill<'r> {
     pub(crate) fn new(records: &'r mut dyn IndexedEditBacking) -> Self {
+        Self::attempt(records, 0)
+    }
+
+    /// The records of one walk of a merge, numbered from 0: each walk's
+    /// kinds are its own (0x4D47_00xx, then 0x4D47_01xx).
+    pub(crate) fn attempt(records: &'r mut dyn IndexedEditBacking, attempt: u32) -> Self {
         Self {
             records: RefCell::new(records),
+            offset: attempt << 8,
             next: std::cell::Cell::new(0),
             held: RefCell::new(Held::default()),
         }
@@ -126,6 +136,7 @@ impl<'r> Spill<'r> {
     }
 
     pub(crate) fn get(&self, kind: u32, key: [u8; 32]) -> ContentResult<Option<Vec<u8>>> {
+        let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let held = self.held.borrow();
         if let Some(value) = held.rows.get(&key) {
@@ -141,6 +152,7 @@ impl<'r> Spill<'r> {
     /// Reads a record and releases it from memory: a chunk read once. A
     /// spilled one stays in the records until the merge ends.
     pub(super) fn take(&self, kind: u32, key: [u8; 32]) -> ContentResult<Option<Vec<u8>>> {
+        let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
         if let Some(value) = held.rows.remove(&key) {
@@ -157,6 +169,7 @@ impl<'r> Spill<'r> {
     /// Writes a record the caller knows does not exist yet in either place:
     /// a new number's chunk, or a key the caller has just found absent.
     pub(crate) fn insert(&self, kind: u32, key: [u8; 32], value: Vec<u8>) -> ContentResult<()> {
+        let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
         if held.bytes + HELD_ENTRY + value.len() <= HELD_BYTES {
@@ -179,6 +192,7 @@ impl<'r> Spill<'r> {
         old: Vec<u8>,
         value: Vec<u8>,
     ) -> ContentResult<()> {
+        let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
         if let Some(current) = held.rows.get_mut(&key) {
@@ -217,6 +231,7 @@ impl<'r> Spill<'r> {
         kind: u32,
         after: Option<[u8; 32]>,
     ) -> ContentResult<Vec<[u8; 32]>> {
+        let kind = kind + self.offset;
         let spilled = if self.held.borrow().spilled.contains(&kind) {
             self.records.borrow_mut().keys_after(kind, after)?
         } else {
