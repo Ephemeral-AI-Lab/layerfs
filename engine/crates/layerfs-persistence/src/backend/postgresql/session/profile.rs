@@ -120,7 +120,7 @@ impl Settings {
             let _ = write!(hex, "{b:02x}");
         }
         format!(
-            "SELECT 1 FROM {schema}.branch WHERE branch_id = decode('{hex}','hex') FOR NO KEY UPDATE; {}",
+            "SELECT 1 FROM {schema}.store_lane WHERE id = 1 FOR KEY SHARE; SELECT 1 FROM {schema}.branch WHERE branch_id = decode('{hex}','hex') FOR NO KEY UPDATE; {}",
             lane_barrier(schema)
         )
     }
