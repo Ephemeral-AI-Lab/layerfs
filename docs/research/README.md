@@ -19,6 +19,7 @@ here is supporting context.
 - [Agent guide history](history/agents-guides/README.md): status text moved out of the agent guides (2026-11-16)
 
 - [LayerFS vs Btrfs on 157 snapshots](layerfs-vs-btrfs-157/REPORT.md): why Btrfs used more space in the 1.0.0 dsh-dedup comparison
+- [A real workload profile for the PostgreSQL Store](store-workload-profile/README.md): the lab Stores per Commit, per plane and over time, read against the concurrency model (2026-12-18)
 
 The AgentFS study, the vision paper, the V2 and V3 history, the extent
 normalization analysis and the 0.1.6 sandbox snapshot review were removed
