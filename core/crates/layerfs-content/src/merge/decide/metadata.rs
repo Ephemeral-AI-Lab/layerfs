@@ -13,6 +13,7 @@ use crate::error::ContentResult;
 use crate::filesystem::tree::attribute::{
     portable_root, read_portable, AttributeReadWork, PortableMetadata,
 };
+use crate::merge::decide::entries::OURS;
 use crate::merge::serial::walk::Ctx;
 use crate::merge::{Conflict, ConflictKind};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
@@ -37,11 +38,14 @@ impl Ctx<'_, '_> {
         value: InodeValue,
         path: Option<&str>,
     ) -> ContentResult<InodeMetadata> {
-        if self.same_metadata(f, b)? {
-            return Ok(i.metadata_root);
+        // Ours, then theirs, whichever side the merge walks: logically
+        // equal metadata keeps one stored form.
+        let (o, t) = if self.from == OURS { (f, i) } else { (i, f) };
+        if self.same_metadata(o, b)? {
+            return Ok(t.metadata_root);
         }
-        if self.same_metadata(i, b)? {
-            return Ok(f.metadata_root);
+        if self.same_metadata(t, b)? {
+            return Ok(o.metadata_root);
         }
         let reader = self.reader;
         let read = |value: InodeValue| {
@@ -71,7 +75,12 @@ impl Ctx<'_, '_> {
             }
         }
         // A stored form that already holds the merged fields is kept.
-        for (side, portable) in [(value, pv), (f, pf), (i, pi)] {
+        let ((po, pt), (o, t)) = if self.from == OURS {
+            ((pf, pi), (f, i))
+        } else {
+            ((pi, pf), (i, f))
+        };
+        for (side, portable) in [(value, pv), (o, po), (t, pt)] {
             if portable == merged {
                 return Ok(side.metadata_root);
             }

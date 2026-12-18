@@ -39,7 +39,7 @@ use layerfs_content::filesystem::{
 };
 use layerfs_content::merge::{
     merge_roots, stamp_branch_merge, MergeInput, MergeOutcome, MergeTimeContext, Rules, RulesFrom,
-    Side,
+    WalkSide,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::{
@@ -332,7 +332,7 @@ fn run<T>(
                 policy,
                 capacities: &capacities,
                 hints: None,
-                decide_from: Side::Ours,
+                decide_from: WalkSide::Ours,
                 bound: None,
             },
             &mut fresh,
@@ -674,7 +674,7 @@ fn merged(memory: &Arc<MemoryMetadata>, roots: [ObjectId; 3]) -> ObjectId {
                 policy,
                 capacities: &capacities,
                 hints: None,
-                decide_from: Side::Ours,
+                decide_from: WalkSide::Ours,
                 bound: None,
             },
             &mut fresh,

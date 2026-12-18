@@ -381,6 +381,9 @@ impl Ctx<'_, '_> {
             Ok(())
         })?;
         for serial in survivors {
+            if self.rerun {
+                break;
+            }
             let mut listing = Listing {
                 target: serial,
                 base: listing(self.value(BASE, serial)?),

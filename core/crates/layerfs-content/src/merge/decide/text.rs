@@ -10,7 +10,7 @@
 use crate::compare::text::{lines, match_lines};
 
 /// One conflicting chunk.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Hunk {
     /// Output line (1-based) of the block's opening marker.
     pub line: usize,

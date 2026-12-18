@@ -243,6 +243,137 @@ where
     }
 }
 
+/// One page of a [`LeafProbe`] frontier: its identity, its level (a root's
+/// is not known before it is read) and the largest key its parent records
+/// for it (none for a root).
+struct Probed<K> {
+    id: ObjectId,
+    level: u8,
+    max: Option<K>,
+}
+
+/// Counts the leaf pages two trees of one format do not share, reading only
+/// their branch pages (and a root that is a leaf). Shared pages are skipped
+/// as [`Difference`] skips them; two different leaves facing each other are
+/// passed unread, the one whose keys end first first. Where leaf boundaries
+/// moved the count is not exact: it ranks the sides of a merge, nothing more.
+pub(crate) struct LeafProbe<F: Format> {
+    left: VecDeque<Probed<F::Key>>,
+    right: VecDeque<Probed<F::Key>>,
+    /// Leaf pages passed that the other tree does not hold there.
+    pub(crate) leaves: u64,
+}
+
+/// One step of a [`LeafProbe`].
+enum Step {
+    Shared,
+    /// Pass the facing leaf ending first (`Less`: the left one), or both.
+    Pass(std::cmp::Ordering),
+    /// Read the front page, of the left tree when true.
+    Open(bool),
+}
+
+impl<F: Format> LeafProbe<F> {
+    pub(crate) fn new(left: ObjectId, right: ObjectId) -> Self {
+        let root = |id| {
+            VecDeque::from([Probed {
+                id,
+                level: MAXIMUM_TREE_LEVEL,
+                max: None,
+            }])
+        };
+        Self {
+            left: root(left),
+            right: root(right),
+            leaves: 0,
+        }
+    }
+
+    /// Takes at most `steps` steps; true once both trees are passed.
+    pub(crate) fn run(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        steps: u64,
+        work: &mut DifferenceWork,
+    ) -> ContentResult<bool> {
+        for _ in 0..steps {
+            let step = match (self.left.front(), self.right.front()) {
+                (None, None) => break,
+                (Some(a), Some(b)) if a.id == b.id => Step::Shared,
+                (Some(a), Some(b)) if a.level == 0 && b.level == 0 => {
+                    // A root's keys end last.
+                    Step::Pass(match (&a.max, &b.max) {
+                        (Some(x), Some(y)) => x.cmp(y),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    })
+                }
+                (Some(a), Some(b)) => Step::Open(a.level >= b.level),
+                (Some(a), None) if a.level == 0 => Step::Pass(std::cmp::Ordering::Less),
+                (Some(_), None) => Step::Open(true),
+                (None, Some(b)) if b.level == 0 => Step::Pass(std::cmp::Ordering::Greater),
+                (None, Some(_)) => Step::Open(false),
+            };
+            match step {
+                Step::Shared => {
+                    self.left.pop_front();
+                    self.right.pop_front();
+                    work.pages_shared = work.pages_shared.saturating_add(1);
+                }
+                Step::Pass(order) => {
+                    if order.is_le() {
+                        self.left.pop_front();
+                        self.leaves += 1;
+                    }
+                    if order.is_ge() {
+                        self.right.pop_front();
+                        self.leaves += 1;
+                    }
+                }
+                Step::Open(left) => {
+                    let side = if left {
+                        &mut self.left
+                    } else {
+                        &mut self.right
+                    };
+                    probe_open::<F>(reader, side, work)?;
+                }
+            }
+        }
+        Ok(self.left.is_empty() && self.right.is_empty())
+    }
+}
+
+/// Replaces a probe's front branch page with its child pages; a root that is
+/// a leaf stays, now known as one.
+fn probe_open<F: Format>(
+    reader: &dyn AuthenticatedObjects,
+    side: &mut VecDeque<Probed<F::Key>>,
+    work: &mut DifferenceWork,
+) -> ContentResult<()> {
+    let page = side
+        .pop_front()
+        .ok_or(ContentError::InvalidRecord("probe frontier"))?;
+    let wire = F::decode(&reader.read_canonical(page.id)?)?;
+    work.pages_read = work.pages_read.saturating_add(1);
+    if wire.level == 0 {
+        side.push_front(Probed { level: 0, ..page });
+        return Ok(());
+    }
+    for entry in wire.entries.into_iter().rev() {
+        let id = entry
+            .child
+            .ok_or(ContentError::InvalidRecord("sorted page row"))?;
+        side.push_front(Probed {
+            id,
+            level: wire.level - 1,
+            max: Some(entry.key),
+        });
+    }
+    Ok(())
+}
+
 fn pop_row<K, V>(side: &mut VecDeque<Item<K, V>>) -> (K, V) {
     match side.pop_front() {
         Some(Item::Row { key, value }) => (key, value),
