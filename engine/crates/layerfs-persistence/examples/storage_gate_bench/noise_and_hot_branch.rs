@@ -11,8 +11,11 @@
 //!    `deadlock(40P01)` counts, wait events, WAL MB/s, and all 4 invariants.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -260,6 +263,21 @@ fn run_commit_worker(
     start_bar: Arc<Barrier>,
     end_bar: Arc<Barrier>,
 ) -> GroupStats {
+    if lock_first && !old_n4_order && !old_n3_barrier {
+        return run_commit_worker_pipelined(
+            url,
+            schema,
+            worker_id,
+            pack_id_base,
+            project_id,
+            base_layer_id,
+            branch_id,
+            merge_us,
+            stop,
+            start_bar,
+            end_bar,
+        );
+    }
     let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("worker connect");
     client
         .batch_execute(&format!(
@@ -476,6 +494,240 @@ fn run_commit_worker(
     stats
 }
 
+
+struct NoisePipeline<'a>(
+    Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + 'a>>, bool)>,
+    Option<tokio_postgres::Error>,
+);
+
+impl<'a> Future for NoisePipeline<'a> {
+    type Output = Result<(), tokio_postgres::Error>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut all_done = true;
+        for (fut, done) in this.0.iter_mut() {
+            if *done {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(())) => *done = true,
+                Poll::Ready(Err(e)) => {
+                    *done = true;
+                    if this.1.is_none() {
+                        this.1 = Some(e);
+                    }
+                }
+                Poll::Pending => all_done = false,
+            }
+        }
+        if all_done {
+            match this.1.take() {
+                None => Poll::Ready(Ok(())),
+                Some(e) => Poll::Ready(Err(e)),
+            }
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// 1-RTT pipelined `advisory-lock-first` commit worker using `tokio-postgres`.
+///
+/// Packs + Rows execute BEFORE `pg_advisory_xact_lock(branch_key)` on the
+/// server, and the locked critical section (`branch_key` -> read head + insert
+/// commit/lineage/advance/epoch/hints -> `COMMIT`) runs with zero extra network
+/// round-trips inside the Branch lock (or 1 RTT after `merge_us` when modeling
+/// an in-lock incremental merge).
+#[allow(clippy::too_many_arguments)]
+fn run_commit_worker_pipelined(
+    url: String,
+    schema: String,
+    worker_id: u64,
+    pack_id_base: i64,
+    project_id: Vec<u8>,
+    base_layer_id: Vec<u8>,
+    branch_id: Vec<u8>,
+    merge_us: u64,
+    stop: Arc<AtomicBool>,
+    start_bar: Arc<Barrier>,
+    end_bar: Arc<Barrier>,
+) -> GroupStats {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async move {
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("worker connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!(
+                "SET search_path TO {schema}, pg_catalog; SET lock_timeout TO 2000;"
+            ))
+            .await
+            .expect("set search_path");
+
+        let (sl_c, sl_k) = store_lane_key(&schema);
+        let (br_c, br_k) = branch_key(&schema, &branch_id);
+
+        let begin_stmt = client
+            .prepare("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await
+            .unwrap();
+        let sl_lock_stmt = client
+            .prepare("SELECT pg_advisory_xact_lock_shared($1::int4, $2::int4)")
+            .await
+            .unwrap();
+        let br_lock_stmt = client
+            .prepare("SELECT pg_advisory_xact_lock($1::int4, $2::int4)")
+            .await
+            .unwrap();
+        let end_stmt = client.prepare("COMMIT").await.unwrap();
+
+        let pack_stmt = client
+            .prepare(&format!(
+                "INSERT INTO {schema}.pack (pack_id,domain,digest,length,body,directory)                  SELECT * FROM unnest($1::bigint[],$2::bigint[],$3::bytea[],$4::bigint[],$5::bytea[],$6::bytea[])                  ON CONFLICT (pack_id) DO NOTHING"
+            ))
+            .await
+            .unwrap();
+        let rows_stmt = client
+            .prepare(&format!(
+                "WITH ins AS (                    INSERT INTO {schema}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors)                    SELECT n.i,n.r,n.l,n.p,n.g,n.c,''::bytea                    FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[]) n(i,r,l,p,g,c)                    ON CONFLICT (object_id) DO NOTHING                    RETURNING canonical_length),                  added AS (SELECT COALESCE(SUM(canonical_length),0)::bigint AS n FROM ins)                  UPDATE {schema}.store_totals SET canonical=canonical+added.n, stored=stored+$7::bigint, metadata=metadata+$8::bigint                  FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)"
+            ))
+            .await
+            .unwrap();
+        let commit_lock_first_stmt = client
+            .prepare(&format!(
+                "WITH cur AS (                    SELECT head_commit_id FROM {schema}.branch WHERE branch_id=$1::bytea                  ),                  serial AS (SELECT nextval('{schema}.history_serial_seq') AS n),                  ins_c AS (                    INSERT INTO {schema}.\"commit\"                      (commit_id,layer_stack_id,root_id,parent_commit_id,base_layer_id,second_parent_id,branch_id,via,                       message,merged_from_id,created_ms,logical,new_canonical,new_stored,new_metadata,lww,displaced_id,                       history_serial,attempt,caller)                    SELECT $2::bytea,$3::bytea,$4::bytea,cur.head_commit_id,$5::bytea,NULL::bytea,$1::bytea,1,'bench',NULL::bytea,                           1,256,3328,1024,512,''::bytea,NULL::bytea,serial.n,NULL::bytea,'bench'                    FROM cur, serial                    RETURNING commit_id, parent_commit_id                  ),                  lin_base AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT c.commit_id, c.commit_id, 1, l.height, NULL::bytea                    FROM ins_c c JOIN {schema}.layer_lineage l ON l.layer_id=$5::bytea                    WHERE c.parent_commit_id IS NULL                    RETURNING 1                  ),                  parent_lin AS (                    SELECT c.commit_id, l.run, l.depth+1 AS depth, l.newest                    FROM ins_c c JOIN {schema}.commit_lineage l ON l.commit_id=c.parent_commit_id                    WHERE c.parent_commit_id IS NOT NULL                  ),                  lin_try AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT p.commit_id, p.run, p.depth, p.newest, NULL::bytea FROM parent_lin p                    WHERE NOT EXISTS (SELECT 1 FROM {schema}.commit_lineage x WHERE x.run=p.run AND x.depth=p.depth)                    ON CONFLICT (run, depth) DO NOTHING RETURNING 1                  ),                  lin_fb AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT p.commit_id, p.commit_id, p.depth, p.newest, NULL::bytea FROM parent_lin p                    WHERE NOT EXISTS (SELECT 1 FROM lin_try) RETURNING 1                  ),                  adv AS (                    UPDATE {schema}.branch SET head_commit_id=$2::bytea WHERE branch_id=$1::bytea RETURNING 1                  ),                  ep AS (                    SELECT 1 FROM {schema}.project_epoch WHERE layer_stack_id=$3::bytea FOR SHARE                  ),                  h AS (                    INSERT INTO {schema}.binding_hint_block(grp,seq,body)                    VALUES ($6::bigint, nextval('{schema}.binding_hint_seq'), $7::bytea) RETURNING 1                  )                  SELECT (SELECT count(*) FROM adv) + (SELECT count(*) FROM ep) + (SELECT count(*) FROM h) +                         (SELECT count(*) FROM lin_base) + (SELECT count(*) FROM lin_try) + (SELECT count(*) FROM lin_fb)"
+            ))
+            .await
+            .unwrap();
+
+        let body = vec![0x42u8; 512];
+        let digest = Sha256::digest(&body).to_vec();
+        let dir = body[..24].to_vec();
+        let hint_body = vec![0x02u8; 32];
+        let pack_domains = vec![0i64, 1i64];
+        let pack_lengths = vec![512i64, 512i64];
+        let pack_digests = vec![digest.clone(), digest];
+        let pack_bodies = vec![body.clone(), body];
+        let pack_dirs = vec![dir.clone(), dir];
+        let obj_roles = vec![1i64; 13];
+        let obj_canon = vec![256i64; 13];
+        let obj_groups = vec![0i64; 13];
+        let obj_recs: Vec<i64> = (0..13).collect();
+        let hint_grp = (worker_id % 16) as i64;
+
+        let mut stats = GroupStats::default();
+        let mut seq = 0u64;
+
+        start_bar.wait();
+
+        while !stop.load(Ordering::Relaxed) {
+            seq += 1;
+            let p0 = pack_id_base + (seq as i64) * 2;
+            let p1 = p0 + 1;
+            let pack_ids = vec![p0, p1];
+            let obj_ids: Vec<Vec<u8>> = (0..13u64).map(|o| id32(0x55, worker_id, seq, o)).collect();
+            let obj_packs: Vec<i64> = (0..13).map(|o| if o % 2 == 0 { p0 } else { p1 }).collect();
+            let commit_id = id33(18, worker_id, seq);
+            let root_id = id32(0x41, worker_id, seq, 0);
+
+            let stored_b = 1024i64;
+            let meta_b = 512i64;
+            let sl_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&sl_c, &sl_k];
+            let br_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&br_c, &br_k];
+            let pack_params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] = [
+                &pack_ids, &pack_domains, &pack_digests, &pack_lengths, &pack_bodies, &pack_dirs,
+            ];
+            let row_params: [&(dyn tokio_postgres::types::ToSql + Sync); 8] = [
+                &obj_ids, &obj_roles, &obj_canon, &obj_packs, &obj_groups, &obj_recs, &stored_b, &meta_b,
+            ];
+            let commit_params: [&(dyn tokio_postgres::types::ToSql + Sync); 7] = [
+                &branch_id, &commit_id, &project_id, &root_id, &base_layer_id, &hint_grp, &hint_body,
+            ];
+
+            let commit_t0 = Instant::now();
+            let res: Result<(), tokio_postgres::Error> = if merge_us == 0 {
+                let f_begin = client.execute(&begin_stmt, &[]);
+                let f_sl = client.execute(&sl_lock_stmt, &sl_params);
+                let f_pack = client.execute(&pack_stmt, &pack_params);
+                let f_rows = client.execute(&rows_stmt, &row_params);
+                let f_br = client.execute(&br_lock_stmt, &br_params);
+                let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params);
+                let f_end = client.execute(&end_stmt, &[]);
+
+                let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                    (Box::pin(async { f_begin.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_sl.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_pack.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_br.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_commit.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_end.await.map(|_| ()) }), false),
+                ];
+                NoisePipeline(futs, None).await
+            } else {
+                // Phase 1: upload packs + rows BEFORE acquiring branch_key, then acquire branch_key (1 RTT)
+                let p1_res = {
+                    let f_begin = client.execute(&begin_stmt, &[]);
+                    let f_sl = client.execute(&sl_lock_stmt, &sl_params);
+                    let f_pack = client.execute(&pack_stmt, &pack_params);
+                    let f_rows = client.execute(&rows_stmt, &row_params);
+                    let f_br = client.execute(&br_lock_stmt, &br_params);
+                    let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                        (Box::pin(async { f_begin.await.map(|_| ()) }), false),
+                        (Box::pin(async { f_sl.await.map(|_| ()) }), false),
+                        (Box::pin(async { f_pack.await.map(|_| ()) }), false),
+                        (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                        (Box::pin(async { f_br.await.map(|_| ()) }), false),
+                    ];
+                    NoisePipeline(futs, None).await
+                };
+                match p1_res {
+                    Err(e) => Err(e),
+                    Ok(()) => {
+                        tokio::time::sleep(Duration::from_micros(merge_us)).await;
+                        let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params);
+                        let f_end = client.execute(&end_stmt, &[]);
+                        let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                            (Box::pin(async { f_commit.await.map(|_| ()) }), false),
+                            (Box::pin(async { f_end.await.map(|_| ()) }), false),
+                        ];
+                        NoisePipeline(futs, None).await
+                    }
+                }
+            };
+
+            match res {
+                Ok(()) => {
+                    stats.commits += 1;
+                    stats.bytes_written += 1024;
+                    stats.latencies_us.push(commit_t0.elapsed().as_micros() as u64);
+                }
+                Err(e) => {
+                    let _ = client.batch_execute("ROLLBACK").await;
+                    let code = e.code().map(|c| c.code()).unwrap_or("");
+                    match code {
+                        "40P01" => stats.deadlocks += 1,
+                        "55P03" => stats.lock_timeouts += 1,
+                        _ => stats.other_errors += 1,
+                    }
+                    stats.failed_attempts += 1;
+                }
+            }
+        }
+
+        end_bar.wait();
+        stats
+    })
+}
+
 /// Runs one Noise writer (N1..N5) on its own Branch.
 #[allow(clippy::too_many_arguments)]
 fn run_noise_worker(
@@ -528,6 +780,7 @@ fn run_noise_worker(
     let _ = (&project_id, &base_layer_id);
     let mut stats = GroupStats::default();
     let mut seq = 0u64;
+    let mut logged_errs = 0u32;
 
     start_bar.wait();
 
@@ -543,7 +796,7 @@ fn run_noise_worker(
                     "BEGIN; SELECT pg_advisory_xact_lock_shared({sl_c}, {sl_k})"
                 ))?;
                 client.execute(&pack_stmt, &[&pid, &big_digest, &(big_len as i64), &big_body, &big_dir])?;
-                client.execute(&row_stmt, &[&oid, &(big_len as i64), &pid, &(big_len as i64)])?;
+                client.execute(&row_stmt, &[&oid, &(big_len as i32), &pid, &(big_len as i64)])?;
                 client.batch_execute("COMMIT")?;
                 stats.bytes_written += big_len as u64;
                 Ok(())
@@ -555,7 +808,7 @@ fn run_noise_worker(
                 ))?;
                 client.execute(&pack_stmt, &[&pid, &big_digest, &(big_len as i64), &big_body, &big_dir])?;
                 std::thread::sleep(Duration::from_millis(400));
-                client.execute(&row_stmt, &[&oid, &(big_len as i64), &pid, &(big_len as i64)])?;
+                client.execute(&row_stmt, &[&oid, &(big_len as i32), &pid, &(big_len as i64)])?;
                 client.batch_execute("COMMIT")?;
                 stats.bytes_written += big_len as u64;
                 Ok(())
@@ -598,7 +851,7 @@ fn run_noise_worker(
                 ))?;
                 client.execute(&pack_stmt, &[&pid, &big_digest, &(big_len as i64), &big_body, &big_dir])?;
                 std::thread::sleep(Duration::from_millis(300));
-                client.execute(&row_stmt, &[&oid, &(big_len as i64), &pid, &(big_len as i64)])?;
+                client.execute(&row_stmt, &[&oid, &(big_len as i32), &pid, &(big_len as i64)])?;
                 client.batch_execute("COMMIT")?;
                 stats.bytes_written += big_len as u64;
                 Ok(())
@@ -611,6 +864,10 @@ fn run_noise_worker(
                 stats.latencies_us.push(t0.elapsed().as_micros() as u64);
             }
             Err(e) => {
+                if logged_errs < 3 {
+                    eprintln!("[noise:{noise_kind}:w{worker_id}] error: {e}");
+                    logged_errs += 1;
+                }
                 let _ = client.batch_execute("ROLLBACK");
                 let code = e.code().map(|c| c.code()).unwrap_or("");
                 match code {

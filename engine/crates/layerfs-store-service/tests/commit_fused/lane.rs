@@ -48,30 +48,36 @@ enum Blocker {
     Lane,
     /// `store_totals`: step 5, the publication's rows.
     Totals,
-    /// `history_meta`: step 7, the next history serial.
-    Serial,
     /// `branch`: step 9, the Branch advance.
     Branch,
     /// `project_epoch`: step 10, the epoch re-read `FOR SHARE`.
     Epoch,
 }
 
+fn store_lane_key(schema: &str) -> (i32, i32) {
+    let hash = schema
+        .bytes()
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (0x4c46_534c, hash as i32)
+}
+
 impl Blocker {
-    fn lock(self) -> &'static str {
+    fn lock(self, schema: &str) -> String {
         match self {
-            Self::Lane => "SELECT 1 FROM store_lane FOR UPDATE",
-            Self::Totals => "SELECT 1 FROM store_totals FOR UPDATE",
-            Self::Serial => "SELECT 1 FROM history_meta FOR UPDATE",
-            Self::Branch => "SELECT 1 FROM branch FOR UPDATE",
-            Self::Epoch => "SELECT 1 FROM project_epoch FOR UPDATE",
+            Self::Lane => {
+                let (c, k) = store_lane_key(schema);
+                format!("SELECT pg_advisory_xact_lock({c}, {k})")
+            }
+            Self::Totals => "SELECT 1 FROM store_totals FOR UPDATE".to_owned(),
+            Self::Branch => "SELECT 1 FROM branch FOR UPDATE".to_owned(),
+            Self::Epoch => "SELECT 1 FROM project_epoch FOR UPDATE".to_owned(),
         }
     }
-    /// The table whose row the waiting backend's tuple lock names.
+    /// The table (or advisory lock) the waiting backend blocks on.
     fn table(self) -> &'static str {
         match self {
-            Self::Lane => "store_lane",
+            Self::Lane => "advisory",
             Self::Totals => "store_totals",
-            Self::Serial => "history_meta",
             Self::Branch => "branch",
             Self::Epoch => "project_epoch",
         }
@@ -95,7 +101,6 @@ fn written(admin: &mut postgres::Client) -> String {
              (SELECT count(*) FROM object_location)::text || '/' || \
              (SELECT count(*) FROM pack)::text || '/' || \
              (SELECT count(*) FROM binding_hint_block)::text || '/' || \
-             (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM history_serial_seq)::text || '/' || \
              (SELECT coalesce(sum(canonical),0)::bigint::text || ':' || coalesce(sum(stored),0)::bigint::text || ':' || coalesce(sum(metadata),0)::bigint::text \
               FROM store_totals)",
             &[],
@@ -146,8 +151,12 @@ fn case(store: &TestStore, remover: &Service, blocker: Blocker, action: Action) 
         .query_one("SELECT pg_backend_pid()", &[])
         .unwrap()
         .get(0);
+    let schema: String = holder
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
     holder
-        .batch_execute(&format!("BEGIN; {}", blocker.lock()))
+        .batch_execute(&format!("BEGIN; {}", blocker.lock(&schema)))
         .unwrap();
     let counts = service.service.store.fused_counts();
     let (sent, answer) = mpsc::channel();
@@ -162,14 +171,13 @@ fn case(store: &TestStore, remover: &Service, blocker: Blocker, action: Action) 
         // another statement of the message, and only its first 1 KiB.)
         let mut waiting: Option<(i32, String, String)> = None;
         let stopped = wait_until(Duration::from_secs(10), || {
+            let q = if blocker == Blocker::Lane {
+                "SELECT a.pid, coalesce(a.query, ''),                  CASE WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND NOT l.granted)                  THEN 'advisory' ELSE '' END                  FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))"
+            } else {
+                "SELECT a.pid, coalesce(a.query, ''), coalesce((SELECT string_agg(c.relname, ',')                  FROM pg_locks l JOIN pg_class c ON c.oid = l.relation                  WHERE l.pid = a.pid AND l.locktype = 'tuple'), '')                  FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))"
+            };
             waiting = observer
-                .query(
-                    "SELECT a.pid, coalesce(a.query, ''), coalesce((SELECT string_agg(c.relname, ',') \
-                     FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
-                     WHERE l.pid = a.pid AND l.locktype = 'tuple'), '') \
-                     FROM pg_stat_activity a WHERE $1 = ANY(pg_blocking_pids(a.pid))",
-                    &[&holder_pid],
-                )
+                .query(q, &[&holder_pid])
                 .unwrap()
                 .first()
                 .map(|row| (row.get(0), row.get(1), row.get(2)));
@@ -317,12 +325,55 @@ fn the_fused_message_waiting_for_the_lane_row() {
 
 #[test]
 fn the_fused_message_stopped_at_its_publication_rows() {
-    blocker_cases("fused_totals", Blocker::Totals, &AFTER_HEAD_READ);
+    // In schema 7 (#389), publication rows (and sharded store_totals) execute
+    // before Step::Head reads project_epoch, so an epoch bump before rows
+    // completes is observed cleanly by Step::Head rather than conflicting.
+    blocker_cases(
+        "fused_totals",
+        Blocker::Totals,
+        &[
+            Action::KillWriter,
+            Action::KillBlocker,
+            Action::RemoveBranch,
+        ],
+    );
 }
 
 #[test]
 fn the_fused_message_stopped_at_its_history_serial() {
-    blocker_cases("fused_serial", Blocker::Serial, &AFTER_HEAD_READ);
+    // In schema 7 (#389 stage F), history_serial comes from lock-free
+    // `nextval('history_serial_seq')`, so holding `history_meta FOR UPDATE`
+    // no longer stalls fused Commits.
+    let Some(store) = TestStore::postgres("fused_serial", SEED) else {
+        return;
+    };
+    let branch = store.fork("serial-lockfree");
+    let service = Service::open(
+        &store,
+        store.with_lock_timeout(&store.selection, LOCK_TIMEOUT_MS),
+    );
+    let workspace = service.bind(branch);
+    write(&workspace, "/warm", b"warm\n");
+    assert!(matches!(verdict(&commit(&workspace)), Verdict::Committed(_)));
+
+    let mut holder = store.admin();
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM history_meta FOR UPDATE")
+        .unwrap();
+    write(&workspace, "/x", b"x\n");
+    let before = service.service.store.fused_counts();
+    let res = verdict(&commit(&workspace));
+    let after = service.service.store.fused_counts();
+    holder.batch_execute("ROLLBACK").unwrap();
+    assert!(
+        matches!(res, Verdict::Committed(_)),
+        "lock-free history_serial_seq should not block on history_meta: {res:?}"
+    );
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
+    service.unmount(workspace);
+    service.stop();
+    let failures = store.integrity_failures();
+    assert!(failures.is_empty(), "audit: {failures:#?}");
 }
 
 #[test]

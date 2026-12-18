@@ -5,21 +5,28 @@
 //! The requests, in order:
 //!
 //! 1. `BEGIN READ COMMITTED`; `SET LOCAL` search_path, synchronous_commit and
-//!    lock_timeout; `set_config('layerfs.attempt', nonce, true)` and the
-//!    generation fence `1/(catalog_incarnation = G)` (simple text).
+//!    lock_timeout; `set_config('layerfs.attempt', nonce, true)`; the
+//!    generation fence `1/(catalog_incarnation = G)`; and
+//!    `pg_advisory_xact_lock_shared(store_lane_key)` (simple text). Acquiring
+//!    the shared store-lane advisory lock before any `pack`/`rows`/`store_totals`
+//!    write keeps a strict lock order (`store_lane_key` -> `store_totals` ->
+//!    `branch_key`) so concurrent exclusive Store-lane holders never deadlock.
 //! 2. The pack bodies: `INSERT ... FROM unnest`, binary (only with packs),
 //!    one statement per run of at most one ordinary pack's bytes
-//!    ([`pack_statements`]).
-//! 3. The attempt check; `store_lane FOR UPDATE`; the barrier lock and
-//!    unlock (simple text).
-//! 4. The Branch at the expected head and base (the `branch_snapshot`
+//!    ([`pack_statements`]), executed before any per-Branch lock.
+//! 3. The publication's rows (`publish_rows`, checked; only with rows),
+//!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
+//! 4. The attempt check and per-Branch exclusive advisory lock
+//!    `pg_advisory_xact_lock(branch_key)` (simple text), serializing only
+//!    Commits targeting the same Branch.
+//! 5. The Branch at the expected head and base (the `branch_snapshot`
 //!    filters), its root as expected, and `project_epoch.epoch` kept in
 //!    `set_config('layerfs.epoch', .., true)`: one statement, one snapshot.
-//! 5. The publication's rows (`publish_rows`, checked; only with rows).
-//! 6. The binding hint blocks (only with hints).
-//! 7. The next serial and the Commit insert with its attempt and author, one
-//!    statement.
-//! 8. The Commit's lineage, the parent's line read in SQL.
+//! 6. The binding hint blocks via `binding_hint_seq` (only with hints).
+//! 7. The next serial (`history_serial_seq`) and the Commit insert with its
+//!    attempt and author, one statement.
+//! 8. The Commit's lineage, the parent's line read in SQL (with `ON CONFLICT`
+//!    fallback to a new run on sibling-Branch races).
 //! 9. The Branch advance, exactly one row.
 //! 10. `project_epoch FOR SHARE`, equal to the kept epoch.
 //! 11. `COMMIT` (simple text).

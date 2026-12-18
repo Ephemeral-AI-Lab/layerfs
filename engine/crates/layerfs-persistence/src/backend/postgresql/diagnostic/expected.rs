@@ -217,6 +217,8 @@ pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("I", "store_lane", "store_lane_pkey", "CREATE UNIQUE INDEX store_lane_pkey ON store_lane USING btree (id)"),
     ("I", "store_policy", "store_policy_pkey", "CREATE UNIQUE INDEX store_policy_pkey ON store_policy USING btree (id)"),
     ("I", "store_totals", "store_totals_pkey", "CREATE UNIQUE INDEX store_totals_pkey ON store_totals USING btree (id)"),
+    ("S", "_", "binding_hint_seq", "SEQUENCE"),
+    ("S", "_", "history_serial_seq", "SEQUENCE"),
     ("T", "commit", "commit_logical", "CREATE TRIGGER commit_logical AFTER INSERT ON commit FOR EACH ROW EXECUTE FUNCTION add_logical()"),
     ("T", "layer", "layer_logical", "CREATE TRIGGER layer_logical AFTER INSERT ON layer FOR EACH ROW EXECUTE FUNCTION add_logical()"),
     ("T", "pack", "pack_immutable", "CREATE TRIGGER pack_immutable BEFORE DELETE OR UPDATE ON pack FOR EACH ROW EXECUTE FUNCTION pack_immutable()"),

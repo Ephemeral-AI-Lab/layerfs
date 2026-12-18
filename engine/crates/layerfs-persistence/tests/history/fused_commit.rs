@@ -960,14 +960,11 @@ fn rewrite(
         let text = String::from_utf8_lossy(&body);
         if kind[0] == b'Q'
             && text.contains("layerfs.attempt")
-            && text.contains("pg_advisory_lock(")
+            && text.contains("pg_advisory_xact_lock(")
             && armed.swap(false, Ordering::SeqCst)
         {
-            let paused = text.replace(
-                " OFFSET 0) AS barrier",
-                ", pg_sleep(30) OFFSET 0) AS barrier",
-            );
-            assert_ne!(paused, text, "the lane request carries the barrier");
+            let paused = text.replace('\0', "; SELECT pg_sleep(30)\0");
+            assert_ne!(paused, text, "the lane request carries the branch advisory lock");
             body = paused.into_bytes();
         }
         server.write_all(&kind)?;
@@ -1017,7 +1014,7 @@ fn postgresql_cancelled_barrier_is_released() {
             let row = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity \
-                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' LIMIT 1",
+                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
                     &[],
                 )
                 .unwrap();
@@ -1136,7 +1133,7 @@ fn postgresql_lost_backend_without_start_is_not_terminated() {
                 let row = observer
                     .query_opt(
                         "SELECT pid, backend_start::text FROM pg_stat_activity \
-                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' \
+                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' \
                           LIMIT 1",
                         &[],
                     )

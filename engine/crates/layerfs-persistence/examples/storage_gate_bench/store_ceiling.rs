@@ -985,11 +985,10 @@ async fn run_worker(
             "WITH ins AS ( \
                INSERT INTO {schema}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) \
                SELECT n.i,n.r,n.l,n.p,n.g,n.c,''::bytea \
-               FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[]) n(i,r,l,p,g,c) \
+               FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$9::bigint[]) n(i,r,l,p,g,c,k) \
                WHERE NOT EXISTS (SELECT 1 FROM {schema}.object_location x \
-                 WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint \
-                     = ('x'||encode(substring(n.i FROM 1 FOR 8),'hex'))::bit(64)::bigint \
-                   AND x.object_id=n.i) \
+                 WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint = n.k \
+                   AND x.object_id=n.i OFFSET 0) \
                RETURNING canonical_length), \
              added AS (SELECT COALESCE(SUM(canonical_length),0)::bigint AS n FROM ins) \
              UPDATE {schema}.store_totals SET canonical=canonical+added.n, stored=stored+$7::bigint, metadata=metadata+$8::bigint \
@@ -1157,7 +1156,18 @@ async fn run_worker(
             &step.pack_dirs,
             &step.attempt,
         ];
-        let row_params: [&(dyn ToSql + Sync); 8] = [
+        let row_params_v6: [&(dyn ToSql + Sync); 9] = [
+            &step.obj_ids,
+            &step.obj_roles,
+            &step.obj_canon,
+            &step.obj_packs,
+            &step.obj_groups,
+            &step.obj_recs,
+            &step.stored_total,
+            &step.metadata_total,
+            &step.obj_keys,
+        ];
+        let row_params_v7: [&(dyn ToSql + Sync); 8] = [
             &step.obj_ids,
             &step.obj_roles,
             &step.obj_canon,
@@ -1201,7 +1211,11 @@ async fn run_worker(
         let _ = &lock_params;
         let f_lock = client.query(&lock_stmt, &[]);
         let f_pack = client.execute(&pack_stmt, &pack_params);
-        let f_rows = client.execute(&rows_stmt, &row_params);
+        let f_rows = if mode == Mode::V6Main {
+            client.execute(&rows_stmt, &row_params_v6)
+        } else {
+            client.execute(&rows_stmt, &row_params_v7)
+        };
         let f_head = client.query(&head_stmt, &head_params);
         let f_commit = client.execute(&commit_stmt, &commit_params);
         let f_lineage = match &lineage_parent_params {

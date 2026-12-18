@@ -401,8 +401,14 @@ OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass
 AND convalidated AND pg_get_constraintdef(oid)='{CALLER_CHECK}') \
 OR NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid='object_location_object_id'::regclass AND i.indisunique AND i.indisvalid \
 AND i.indisready AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX object_location_object_id ON '||quote_ident(current_schema())||'.object_location USING btree (object_id)') \
+OR NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='S' AND relname='history_serial_seq') \
+OR NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='S' AND relname='binding_hint_seq') \
+OR (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM history_serial_seq) IS DISTINCT FROM (SELECT next_history_serial FROM history_meta WHERE id=1) \
+OR (SELECT count(*) FROM store_totals) <> 64 \
+OR (SELECT min(id) FROM store_totals) <> 1 \
+OR (SELECT max(id) FROM store_totals) <> 64 \
 {checks}THEN \
-RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-{latest} one'; END IF;\n\
+RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the schema-{latest} indexes, sequences, sharded store_totals or CHECK constraints did not match'; END IF;\n\
 END$lfs_do$;\n\
 COMMIT",
         source = check.source_sha256,
