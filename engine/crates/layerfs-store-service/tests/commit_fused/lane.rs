@@ -95,9 +95,9 @@ fn written(admin: &mut postgres::Client) -> String {
              (SELECT count(*) FROM object_location)::text || '/' || \
              (SELECT count(*) FROM pack)::text || '/' || \
              (SELECT count(*) FROM binding_hint_block)::text || '/' || \
-             (SELECT next_history_serial FROM history_meta WHERE id = 1)::text || '/' || \
-             (SELECT canonical::text || ':' || stored::text || ':' || metadata::text \
-              FROM store_totals WHERE id = 1)",
+             (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM history_serial_seq)::text || '/' || \
+             (SELECT coalesce(sum(canonical),0)::bigint::text || ':' || coalesce(sum(stored),0)::bigint::text || ':' || coalesce(sum(metadata),0)::bigint::text \
+              FROM store_totals)",
             &[],
         )
         .unwrap();

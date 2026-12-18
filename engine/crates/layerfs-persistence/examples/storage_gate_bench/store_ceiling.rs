@@ -66,6 +66,7 @@ struct Config {
     duration_secs: u64,
     label: String,
     keep_schema: bool,
+    mix_lab: bool,
 }
 
 fn parse_args(args: &[String]) -> Config {
@@ -85,6 +86,7 @@ fn parse_args(args: &[String]) -> Config {
         duration_secs: 6,
         label: "store_ceiling".to_owned(),
         keep_schema: false,
+        mix_lab: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -108,6 +110,7 @@ fn parse_args(args: &[String]) -> Config {
             "--duration-secs" => cfg.duration_secs = next(&mut i).parse().unwrap(),
             "--label" => cfg.label = next(&mut i),
             "--keep-schema" => cfg.keep_schema = true,
+            "--mix-profile" => { let m = next(&mut i); assert_eq!(m, "lab"); cfg.mix_lab = true; },
             other => panic!("unknown flag: {other}"),
         }
         i += 1;
@@ -533,7 +536,6 @@ pub fn run(args: &[String]) {
         .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
         .collect();
     let template_digest = Sha256::digest(&template_body).to_vec();
-    let template_dir = template_body[..24].to_vec();
     let template_hint = vec![0x02u8; 32];
 
     let mut workers_setup = Vec::with_capacity(cfg.connections);
@@ -558,7 +560,21 @@ pub fn run(args: &[String]) {
                         * (cfg.packs_per_commit as i64)
                     + (p_idx as i64);
                 let domain = if p_idx == 0 { 0i64 } else { 1i64 };
-                let body = if domain == 0 && cfg.pack_bytes > 262_144 {
+                let body = if cfg.mix_lab {
+                    let bucket = (s * 37 + w * 13) % 100;
+                    let sz = if domain == 0 {
+                        if bucket < 89 { 455 } else if bucket < 96 { 2048 } else { 4096 }
+                    } else if bucket < 89 {
+                        220 // ~675 B total stored (p50 file commit)
+                    } else if bucket < 96 {
+                        18_432 // ~20 KiB workspace commit
+                    } else if bucket < 99 {
+                        1_536 // ~3.5 KiB merge
+                    } else {
+                        1_048_576 // 1% heavy-tail spike
+                    };
+                    (0..sz).map(|k: usize| ((k.wrapping_mul(31) ^ (s + w)) & 0xff) as u8).collect()
+                } else if domain == 0 && cfg.pack_bytes > 262_144 {
                     template_body[..4096].to_vec()
                 } else {
                     template_body.clone()
@@ -577,8 +593,8 @@ pub fn run(args: &[String]) {
                 pack_domains.push(domain);
                 pack_digests.push(digest);
                 pack_lengths.push(len);
+                pack_dirs.push(body[..24].to_vec());
                 pack_bodies.push(body);
-                pack_dirs.push(template_dir.clone());
             }
 
             let overlap_count = (cfg.objects_per_commit * cfg.overlap_pct) / 100;
@@ -799,7 +815,7 @@ pub fn run(args: &[String]) {
         "JSON:{{\"label\":\"{}\",\"mode\":\"{}\",\"connections\":{},\"branches\":{},\"projects\":{},\
          \"packs\":{},\"objects\":{},\"pack_bytes\":{},\"overlap_pct\":{},\"prepop\":{},\
          \"read_lookups\":{},\"delta_reads\":{},\"elapsed_s\":{:.3},\"commits\":{},\
-         \"commits_per_sec\":{:.1},\"objects_per_sec\":{:.1},\"stored_mb_s\":{:.2},\
+         \"commits_per_sec\":{:.1},\"objects_per_sec\":{:.1},\"ordinals_per_sec_est\":{:.0},\"stored_mb_s\":{:.2},\
          \"p50_ms\":{:.2},\"p95_ms\":{:.2},\"p99_ms\":{:.2},\"races\":{},\"errors\":{},\
          \"wal_mb_s\":{:.2},\"wal_syncs\":{},\"commits_per_sync\":{:.2},\
          \"xact_commit\":{},\"xact_rollback\":{},\"blks_read\":{},\"blks_hit\":{},\
@@ -821,6 +837,7 @@ pub fn run(args: &[String]) {
         total_commits,
         cps,
         ops,
+        cps * 273.0,
         stored_mb_s,
         percentile(&all_lats, 0.50),
         percentile(&all_lats, 0.95),
