@@ -5,9 +5,13 @@
 //! with `reason` `exists` or `changed`.
 //!
 //! Both are checked against the head the call's private Workspace bound to,
-//! where `expected` is checked. A Commit that lands after the bind merges
-//! with the call's change at its Commit, and a path both changed is the
-//! merge's `Conflict`, so a concurrent writer of the same path is refused.
+//! where `expected` is checked, and only there. A Commit that lands after
+//! the bind merges with the call's change at its Commit, as a Workspace
+//! Commit merges: a text file both changed merges line by line, a path a
+//! `.lww` rule takes is overwritten, and only a merge `Conflict` (see
+//! `ConflictKind`) refuses the call. So a concurrent writer of other lines
+//! of the same text file is merged, and one that added the same bytes at a
+//! `create` path is not refused.
 use super::run::Change;
 use crate::filesystem::root;
 use crate::filesystem::tree::visibility::Visibility;

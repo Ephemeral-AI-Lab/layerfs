@@ -34,6 +34,39 @@ fn every_family_argument_and_option_has_its_words_and_every_call_an_example() {
 }
 
 #[test]
+fn a_file_calls_guards_say_a_later_commit_merges_and_strict_calls_do_not() {
+    // #1306: a file call checks its guards when it starts; a Commit that
+    // lands later merges. branch publish and workspace commit stay strict.
+    let later = "a Commit that lands later merges, and refuses Conflict only where it cannot";
+    for call in ["write", "edit", "rm", "mkdir", "mv", "cp", "apply"] {
+        let words = guide::arg(&format!("file.{call}"), "expected").unwrap_or("");
+        assert!(
+            words.contains("when the call starts"),
+            "file.{call}: {words}"
+        );
+        assert!(words.contains(later), "file.{call}: {words}");
+        if call != "mkdir" {
+            let words = guide::arg(&format!("file.{call}"), "unchanged_since").unwrap_or("");
+            assert!(
+                words.contains("the head the call starts on"),
+                "file.{call}: {words}"
+            );
+            assert!(words.contains(later), "file.{call}: {words}");
+        }
+    }
+    let create = guide::arg("file.write", "create").unwrap_or("");
+    assert!(create.contains("when the call starts"), "{create}");
+    assert!(
+        create.contains("unless it holds the same bytes"),
+        "{create}"
+    );
+    for call in ["branch.publish", "workspace.commit"] {
+        let words = guide::arg(call, "expected").unwrap_or("");
+        assert!(!words.contains("merges"), "{call}: {words}");
+    }
+}
+
+#[test]
 fn help_reads_at_every_level() {
     let home = tempdir("help-levels");
     // the top: concepts, a first session, the families, the options
