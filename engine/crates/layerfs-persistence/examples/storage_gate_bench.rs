@@ -60,6 +60,8 @@ mod b8;
 mod common;
 #[path = "storage_gate_bench/concurrent_commit.rs"]
 mod concurrent_commit;
+#[path = "storage_gate_bench/store_ceiling.rs"]
+mod store_ceiling;
 #[path = "storage_gate_bench/large.rs"]
 mod large;
 #[path = "storage_gate_bench/model.rs"]
@@ -80,6 +82,7 @@ fn main() {
         ("b7", "probe") => b7::probe(&args),
         ("b8", _) => b8::run(&args),
         ("concurrent-commit", _) => concurrent_commit::run(&args),
+        ("store-ceiling", _) => store_ceiling::run(&args[2..]),
         ("netem", action) => std::process::exit(monitor::netem(action)),
         ("reset", _) => large::reset(&args),
         _ => {
