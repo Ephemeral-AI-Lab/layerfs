@@ -160,10 +160,15 @@ pub(crate) fn commit(
     let schema = session.settings.schema.as_str();
     let qualified = |sql: &str| sql.replace("{s}", schema);
     let nonce = nonce();
+    // #389 round-2 A/B: take `store_lane_shared` (`pg_advisory_xact_lock_shared`)
+    // in Step 1 before any pack/rows/totals write so exclusive lane holders
+    // (removals, swaps, upgrades) never deadlock with fused Commits and zero
+    // heap-lock WAL / MultiXacts are generated on `store_lane`.
     let begin = format!(
-        "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
+        "{}; {}; SELECT set_config('layerfs.attempt','{nonce}',true),\
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
-        session.settings.publish_begin()
+        session.settings.publish_begin(),
+        crate::backend::postgresql::session::profile::Settings::store_lane_shared(schema)
     );
 
     let lane = format!(
@@ -188,6 +193,12 @@ pub(crate) fn commit(
     // all concurrent Branches via PostgreSQL group commit). When concurrent writers
     // hit the same daemon, `upload_pool` runs them in parallel outside the FIFO turn.
     let parallel_branch_commit = session.upload_pool_enabled() && session.is_writer_busy();
+    // Keep same-Branch Commits inside one daemon strictly ordered so two
+    // Workspaces on the same Branch never race each other on `upload_pool`.
+    let branch_turn = parallel_branch_commit.then(|| session.branch_turn(request.branch.as_slice()));
+    let _branch_guard = branch_turn
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
     message.simple(Step::Begin);
     if let Some(batch) = tail {
         for (values, bound) in pack_statements(&batch.packs)? {

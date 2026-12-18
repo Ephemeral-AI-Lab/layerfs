@@ -156,6 +156,20 @@ fn id17(tag: u8, a: u64) -> Vec<u8> {
 }
 
 #[allow(dead_code)]
+fn store_lane_key(schema: &str) -> (i32, i32) {
+    let hash = schema.bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (0x4c46_534c, hash as i32)
+}
+
+fn branch_advisory_key(schema: &str, branch: &[u8]) -> (i32, i32) {
+    let hash = schema
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(branch.iter().copied())
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    (0x4c46_4252, hash as i32)
+}
+
 fn key64(oid: &[u8]) -> i64 {
     let mut buf = [0u8; 8];
     buf.copy_from_slice(&oid[..8]);
@@ -923,24 +937,30 @@ async fn run_worker(
     let begin_stmt = client.prepare("BEGIN").await.unwrap();
     let commit_tx_stmt = client.prepare("COMMIT").await.unwrap();
     let rollback_stmt = client.prepare("ROLLBACK").await.unwrap();
-    let fence_stmt = client
-        .prepare(&format!(
+    let (sl_class, sl_key) = store_lane_key(schema);
+    let fence_sql = match mode {
+        Mode::V6Main => format!(
             "SELECT CASE WHEN catalog_incarnation = 1 \
              THEN set_config('layerfs.attempt', $1::text, true) ELSE (1/(id - id))::text END \
              FROM {schema}.history_meta WHERE id=1"
-        ))
-        .await
-        .unwrap();
+        ),
+        Mode::V7Pr1298 => format!(
+            "SELECT CASE WHEN catalog_incarnation = 1 \
+             THEN (SELECT set_config('layerfs.attempt', $1::text, true) FROM (SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key})) l) \
+             ELSE (1/(id - id))::text END \
+             FROM {schema}.history_meta WHERE id=1"
+        ),
+    };
+    let fence_stmt = client.prepare(&fence_sql).await.unwrap();
 
+    let (br_class, br_key) = branch_advisory_key(schema, &setup.branch_id);
     let lock_stmt = match mode {
         Mode::V6Main => client
             .prepare(&format!("SELECT 1 FROM {schema}.store_lane WHERE id=1 FOR UPDATE"))
             .await
             .unwrap(),
         Mode::V7Pr1298 => client
-            .prepare(&format!(
-                "SELECT 1 FROM {schema}.branch WHERE branch_id=$1::bytea FOR NO KEY UPDATE"
-            ))
+            .prepare(&format!("SELECT pg_advisory_xact_lock({br_class}, {br_key})"))
             .await
             .unwrap(),
     };
@@ -966,7 +986,10 @@ async fn run_worker(
                INSERT INTO {schema}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) \
                SELECT n.i,n.r,n.l,n.p,n.g,n.c,''::bytea \
                FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[]) n(i,r,l,p,g,c) \
-               WHERE NOT EXISTS (SELECT 1 FROM {schema}.object_location x WHERE x.object_id=n.i) \
+               WHERE NOT EXISTS (SELECT 1 FROM {schema}.object_location x \
+                 WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint \
+                     = ('x'||encode(substring(n.i FROM 1 FOR 8),'hex'))::bit(64)::bigint \
+                   AND x.object_id=n.i) \
                RETURNING canonical_length), \
              added AS (SELECT COALESCE(SUM(canonical_length),0)::bigint AS n FROM ins) \
              UPDATE {schema}.store_totals SET canonical=canonical+added.n, stored=stored+$7::bigint, metadata=metadata+$8::bigint \
@@ -1034,10 +1057,15 @@ async fn run_worker(
 
     let lineage_parent_stmt = client
         .prepare(&format!(
-            "INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) \
-             SELECT $1::bytea, CASE WHEN EXISTS (SELECT 1 FROM {schema}.commit_lineage x WHERE x.run=l.run AND x.depth=l.depth+1) \
-             THEN $1::bytea ELSE l.run END, l.depth+1, l.newest, NULL::bytea \
-             FROM {schema}.commit_lineage l WHERE l.commit_id=$2::bytea"
+            "WITH parent AS (SELECT l.run, l.depth+1 AS depth, l.newest FROM {schema}.commit_lineage l WHERE l.commit_id=$2::bytea), \
+             try_c AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) \
+               SELECT $1::bytea, p.run, p.depth, p.newest, NULL::bytea FROM parent p \
+               WHERE NOT EXISTS (SELECT 1 FROM {schema}.commit_lineage x WHERE x.run=p.run AND x.depth=p.depth) \
+               ON CONFLICT (run, depth) DO NOTHING RETURNING 1), \
+             fb AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) \
+               SELECT $1::bytea, $1::bytea, p.depth, p.newest, NULL::bytea FROM parent p \
+               WHERE NOT EXISTS (SELECT 1 FROM try_c) RETURNING 1) \
+             SELECT 1/(((SELECT count(*) FROM try_c)+(SELECT count(*) FROM fb))=1)::int"
         ))
         .await
         .unwrap();
@@ -1104,9 +1132,10 @@ async fn run_worker(
 
     barrier.wait();
 
+    let mut commit_t0: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) && step_idx < setup.steps.len() {
         let step = &setup.steps[step_idx];
-        let t0 = Instant::now();
+        let t0 = *commit_t0.get_or_insert_with(Instant::now);
 
         // Optional T8 pre-commit reads (existence check + delta base reads).
         if !step.lookup_ids.is_empty() {
@@ -1169,10 +1198,8 @@ async fn run_worker(
 
         let f_begin = client.execute(&begin_stmt, &[]);
         let f_fence = client.query(&fence_stmt, &fence_params);
-        let f_lock = match mode {
-            Mode::V6Main => client.query(&lock_stmt, &[]),
-            Mode::V7Pr1298 => client.query(&lock_stmt, &lock_params),
-        };
+        let _ = &lock_params;
+        let f_lock = client.query(&lock_stmt, &[]);
         let f_pack = client.execute(&pack_stmt, &pack_params);
         let f_rows = client.execute(&rows_stmt, &row_params);
         let f_head = client.query(&head_stmt, &head_params);
@@ -1187,20 +1214,38 @@ async fn run_worker(
         let f_end = client.execute(&commit_tx_stmt, &[]);
 
         // Drive all 12 statements concurrently in ONE pipelined TCP round-trip!
-        let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
-            (Box::pin(async { f_begin.await.map(|_| ()) }), false),
-            (Box::pin(async { f_fence.await.map(|_| ()) }), false),
-            (Box::pin(async { f_lock.await.map(|_| ()) }), false),
-            (Box::pin(async { f_pack.await.map(|_| ()) }), false),
-            (Box::pin(async { f_rows.await.map(|_| ()) }), false),
-            (Box::pin(async { f_head.await.map(|_| ()) }), false),
-            (Box::pin(async { f_commit.await.map(|_| ()) }), false),
-            (Box::pin(async { f_lineage.await.map(|_| ()) }), false),
-            (Box::pin(async { f_advance.await.map(|_| ()) }), false),
-            (Box::pin(async { f_epoch.await.map(|_| ()) }), false),
-            (Box::pin(async { f_hints.await.map(|_| ()) }), false),
-            (Box::pin(async { f_end.await.map(|_| ()) }), false),
-        ];
+        let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = if mode == Mode::V6Main {
+            vec![
+                (Box::pin(async { f_begin.await.map(|_| ()) }), false),
+                (Box::pin(async { f_fence.await.map(|_| ()) }), false),
+                (Box::pin(async { f_lock.await.map(|_| ()) }), false),
+                (Box::pin(async { f_pack.await.map(|_| ()) }), false),
+                (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                (Box::pin(async { f_head.await.map(|_| ()) }), false),
+                (Box::pin(async { f_commit.await.map(|_| ()) }), false),
+                (Box::pin(async { f_lineage.await.map(|_| ()) }), false),
+                (Box::pin(async { f_advance.await.map(|_| ()) }), false),
+                (Box::pin(async { f_epoch.await.map(|_| ()) }), false),
+                (Box::pin(async { f_hints.await.map(|_| ()) }), false),
+                (Box::pin(async { f_end.await.map(|_| ()) }), false),
+            ]
+        } else {
+            // HEAD order: Begin+store_lane_shared -> Packs -> Rows -> Per-Branch Advisory Lock -> Head -> Commit...
+            vec![
+                (Box::pin(async { f_begin.await.map(|_| ()) }), false),
+                (Box::pin(async { f_fence.await.map(|_| ()) }), false),
+                (Box::pin(async { f_pack.await.map(|_| ()) }), false),
+                (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                (Box::pin(async { f_lock.await.map(|_| ()) }), false),
+                (Box::pin(async { f_head.await.map(|_| ()) }), false),
+                (Box::pin(async { f_commit.await.map(|_| ()) }), false),
+                (Box::pin(async { f_lineage.await.map(|_| ()) }), false),
+                (Box::pin(async { f_advance.await.map(|_| ()) }), false),
+                (Box::pin(async { f_epoch.await.map(|_| ()) }), false),
+                (Box::pin(async { f_hints.await.map(|_| ()) }), false),
+                (Box::pin(async { f_end.await.map(|_| ()) }), false),
+            ]
+        };
         let res = PipelineBatch(futs, None).await;
         let lat_us = t0.elapsed().as_micros() as u64;
 
@@ -1211,6 +1256,7 @@ async fn run_worker(
                 stats.objects += step.obj_ids.len() as u64;
                 stats.stored_bytes += step.stored_total as u64;
                 stats.latencies_us.push(lat_us);
+                commit_t0 = None;
                 step_idx += 1;
             }
             Err((stmt_idx, e)) => {

@@ -505,6 +505,9 @@ pub(crate) struct Session {
     /// bypassing the daemon's FIFO writer turn for lock-free pack & locator
     /// writes.
     pub(crate) upload_pool: UploadPool,
+    /// Per-Branch local mutexes so concurrent Commits to the same Branch
+    /// inside one daemon stay ordered instead of racing on `upload_pool`.
+    pub(crate) branch_turns: Mutex<HashMap<Vec<u8>, Arc<Mutex<()>>>>,
 }
 
 /// Bounded pool of lazily-opened ordinary connections for parallel uploads
@@ -700,6 +703,18 @@ impl LaneWork {
 }
 
 impl Session {
+    /// Returns the per-Branch mutex keeping same-Branch Commits ordered inside
+    /// one daemon even when `upload_pool` runs different Branches in parallel.
+    pub(crate) fn branch_turn(&self, branch: &[u8]) -> Arc<Mutex<()>> {
+        let mut map = self
+            .branch_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            map.entry(branch.to_vec())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -741,6 +756,7 @@ impl Session {
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
             upload_pool: UploadPool::new(false),
+            branch_turns: Mutex::new(HashMap::new()),
         })
     }
     pub(crate) fn connect(
@@ -790,6 +806,7 @@ impl Session {
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
             upload_pool: UploadPool::new(writable),
+            branch_turns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -1032,6 +1049,7 @@ impl Session {
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
             upload_pool: UploadPool::new(false),
+            branch_turns: Mutex::new(HashMap::new()),
         });
         let probe = self
             .pending_pooler_probe
