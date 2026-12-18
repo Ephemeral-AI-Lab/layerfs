@@ -369,6 +369,7 @@ fn refusals_change_nothing() {
         unsupported,
     );
     refused("upgrade-def", "CREATE TABLE extra(x INTEGER)", unsupported);
+    refused("upgrade-no-gc-intent", "DROP TABLE gc_intent", unsupported);
     for (tag, version, word) in [
         ("upgrade-transient", 45, "transient"),
         ("upgrade-schema1", 22, "schema version 1"),

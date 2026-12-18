@@ -63,6 +63,19 @@ pub(crate) fn rows(connection: &Connection) -> Result<Vec<Row>, UpgradeError> {
 /// this build cannot read is never judged: it holds the Store like a live
 /// one, and the refusal names it. Answers the number of rows settled.
 pub(crate) fn settle_dead_intents(connection: &Connection) -> Result<usize, UpgradeError> {
+    let has_gc_intent: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
+             WHERE type='table' AND name='gc_intent')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| error(e, "checking gc_intent"))?;
+    // Some schema-v2 development sources predate the GC tables. Frozen-source
+    // recognition refuses them Unsupported; a missing table is not a failed GC read.
+    if !has_gc_intent {
+        return Ok(0);
+    }
     let owners = crate::gc::admission::intents::OwnerView::now();
     let mut place = crate::gc::admission::place::PlaceView::supplied();
     let mut settled = 0;
