@@ -12,6 +12,7 @@ mod fallback_custody;
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod fused_injected_aborts;
+mod proxy_accept;
 mod sqlite_fused_aborts;
 #[allow(dead_code)]
 #[path = "../support/verify/core.rs"]

@@ -27,6 +27,11 @@
 //! a connection opened while armed counts too. The backend's pid comes from
 //! its `BackendKeyData`. Nothing here is product code; the proxy listens on
 //! 127.0.0.1 only.
+//!
+//! Each accepted connection dials the server on a thread of its own: an
+//! upstream connect that fails ends only that connection (its client sees
+//! it end, as with a server that cannot be reached), and one that hangs
+//! holds no other dial; the proxy keeps accepting.
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
@@ -139,11 +144,8 @@ impl FaultProxy {
                     let _ = client.shutdown(Shutdown::Both);
                     continue;
                 }
-                let Ok(server) = TcpStream::connect(upstream) else {
-                    return;
-                };
-                let _ = client.set_nodelay(true);
-                let _ = server.set_nodelay(true);
+                // The connection's index is taken here, in accept order, as
+                // `pids()` and `HoldKillOther`'s "seen first" read it.
                 let connection = {
                     let mut state = state.lock().unwrap();
                     state.pids.push(None);
@@ -151,11 +153,25 @@ impl FaultProxy {
                     state.cut.push(false);
                     state.pids.len() - 1
                 };
-                let (up_from, up_to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-                std::thread::spawn(move || forward(up_from, up_to));
                 let state = state.clone();
                 let admin = admin.clone();
-                std::thread::spawn(move || back(server, client, state, connection, &admin));
+                std::thread::spawn(move || {
+                    // No bound of the proxy's own: the client's dial limit
+                    // decides, as when it reaches the server directly.
+                    let Ok(server) = TcpStream::connect(upstream) else {
+                        // As a server that cannot be reached: the client sees
+                        // its connection end; its index keeps no backend.
+                        let _ = client.shutdown(Shutdown::Both);
+                        state.lock().unwrap().clients[connection] = None;
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = server.set_nodelay(true);
+                    let (up_from, up_to) =
+                        (client.try_clone().unwrap(), server.try_clone().unwrap());
+                    std::thread::spawn(move || forward(up_from, up_to));
+                    back(server, client, state, connection, &admin);
+                });
             }
         });
         (Self { port, shared }, proxied)
@@ -229,7 +245,9 @@ impl FaultProxy {
         self.shared.lock().unwrap().rtt = rtt;
     }
 
-    /// Backend pids of the proxied connections, in connect order.
+    /// Backend pids of the proxied connections, in the order the proxy
+    /// accepted them: `None` until a backend's `BackendKeyData` passes, and
+    /// for good when the connection's upstream connect failed.
     pub fn pids(&self) -> Vec<Option<i32>> {
         self.shared.lock().unwrap().pids.clone()
     }
