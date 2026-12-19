@@ -14,6 +14,7 @@ mod fault_proxy;
 mod fused_injected_aborts;
 mod proxy_accept;
 mod sqlite_fused_aborts;
+mod tap_accept;
 #[allow(dead_code)]
 #[path = "../support/verify/core.rs"]
 mod verify768;

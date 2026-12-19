@@ -11,3 +11,4 @@ mod statement_schema;
 #[path = "../support/mod.rs"]
 mod support;
 mod unit;
+mod wire_tap_accept;

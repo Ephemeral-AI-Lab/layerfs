@@ -19,11 +19,22 @@
 //! behind it counts, so [`annotate`] lines a proxy [`Window`] up with the
 //! tap's messages connection by connection. Nothing here is product code;
 //! it listens on 127.0.0.1 only.
+//!
+//! Each accepted connection takes its index on the accept thread, in accept
+//! order, and dials the upstream on a thread of its own: an upstream connect
+//! that fails ends only that connection (its client sees it end, as with a
+//! server that cannot be reached; its index records nothing), and one that
+//! hangs stops no accept. The connects still run one at a time, in accept
+//! order, so the fault proxy behind numbers each connection as the tap does:
+//! a hung connect holds the later connects, not the accept loop. The numbers
+//! stay in step as long as each connect of the tap reaches the proxy and the
+//! proxy numbers it: a connect that fails keeps its index here, numbered by
+//! no proxy.
 use super::fault_proxy::Window;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// One server message and the SQL of the request it answers.
 #[derive(Clone, Debug)]
@@ -71,24 +82,40 @@ impl Tap {
         let port = listener.local_addr().unwrap().port();
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let state = shared.clone();
+        // How many connections have dialed the upstream, failed or not.
+        let dialed: Arc<(Mutex<usize>, Condvar)> = Arc::default();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
-                let Ok(server) = TcpStream::connect(upstream) else {
-                    return;
-                };
-                let _ = client.set_nodelay(true);
-                let _ = server.set_nodelay(true);
                 let index = {
                     let mut state = state.lock().unwrap();
                     state.conns.push(Conn::default());
                     state.conns.len() - 1
                 };
-                let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-                let up = state.clone();
-                std::thread::spawn(move || requests(from, to, up, index));
-                let down = state.clone();
-                std::thread::spawn(move || replies(server, client, down, index));
+                let (state, dialed) = (state.clone(), dialed.clone());
+                std::thread::spawn(move || {
+                    // Its turn comes once every connection accepted before
+                    // it has dialed. No bound of the tap's own: the client's
+                    // dial limit decides.
+                    let (count, next) = &*dialed;
+                    let mut count = next
+                        .wait_while(count.lock().unwrap(), |count| *count < index)
+                        .unwrap();
+                    let server = TcpStream::connect(upstream);
+                    *count += 1;
+                    next.notify_all();
+                    drop(count);
+                    let Ok(server) = server else {
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = server.set_nodelay(true);
+                    let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                    let up = state.clone();
+                    std::thread::spawn(move || requests(from, to, up, index));
+                    replies(server, client, state, index);
+                });
             }
         });
         Self { port, shared }

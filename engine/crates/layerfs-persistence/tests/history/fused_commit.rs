@@ -37,6 +37,7 @@ use layerfs_storage::{
 use layerfs_telemetry::timer::Timing;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use support::pg::accept;
 use support::{branch_id, name, root, stack, Temp};
 
 const BINDING: &[u8] = b"fused-commit";
@@ -858,9 +859,16 @@ fn postgresql_lost_reply_is_unknown() {
 /// unlock: `pg_advisory_lock(..), pg_sleep(30)` inside the fenced
 /// subquery. Server bytes pass through unchanged. [`Self::cut`] ends every
 /// connection's client side, leaving the server side open.
+///
+/// Each accepted connection dials the server on a thread of its own: an
+/// upstream connect that fails ends only that connection (its client sees it
+/// end, as with a server that cannot be reached), and one that hangs holds no
+/// other dial; the proxy keeps accepting.
 struct BarrierPause {
     url: String,
     armed: Arc<std::sync::atomic::AtomicBool>,
+    /// Every accepted client, in accept order; one whose upstream connect
+    /// failed is shut already.
     clients: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
 }
 
@@ -898,17 +906,20 @@ impl BarrierPause {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
                 kept.lock().unwrap().push(client.try_clone().unwrap());
-                let Ok(server) = TcpStream::connect(upstream) else {
-                    return;
-                };
-                let (mut back_from, mut back_to) =
-                    (server.try_clone().unwrap(), client.try_clone().unwrap());
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut back_from, &mut back_to);
-                    let _ = back_to.shutdown(std::net::Shutdown::Write);
-                });
                 let flag = flag.clone();
                 std::thread::spawn(move || {
+                    // No bound of the proxy's own: the client's dial limit
+                    // decides, as when it reaches the server directly.
+                    let Ok(server) = TcpStream::connect(upstream) else {
+                        let _ = client.shutdown(std::net::Shutdown::Both);
+                        return;
+                    };
+                    let (mut back_from, mut back_to) =
+                        (server.try_clone().unwrap(), client.try_clone().unwrap());
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut back_from, &mut back_to);
+                        let _ = back_to.shutdown(std::net::Shutdown::Write);
+                    });
                     let _ = rewrite(client, server, &flag);
                 });
             }
@@ -1185,4 +1196,35 @@ fn postgresql_lost_backend_without_start_is_not_terminated() {
     admin
         .batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"))
         .unwrap();
+}
+
+/// A [`BarrierPause`] to `upstream` and the port it listens on, for its
+/// accept-loop checks (#1316), which need no PostgreSQL server.
+fn barrier_pause(upstream: std::net::SocketAddr) -> (BarrierPause, u16) {
+    let proxy = BarrierPause::start(&format!(
+        "postgresql://probe@{upstream}/probe?sslmode=disable"
+    ));
+    let port = proxy
+        .url
+        .split(' ')
+        .find_map(|setting| setting.strip_prefix("port="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (proxy, port)
+}
+
+#[test]
+fn barrier_pause_ends_only_the_dial_whose_upstream_connect_failed() {
+    let upstream = accept::closed_port();
+    let (_proxy, port) = barrier_pause(upstream);
+    accept::a_failed_connect_ends_only_its_dial(port, upstream);
+}
+
+#[test]
+fn barrier_pause_keeps_accepting_while_an_upstream_connect_hangs() {
+    let (server, queued) = accept::full_listener();
+    let (proxy, port) = barrier_pause(server.local_addr().unwrap());
+    accept::a_hung_connect_stops_no_accept(port, || proxy.clients.lock().unwrap().len());
+    drop((server, queued));
 }
