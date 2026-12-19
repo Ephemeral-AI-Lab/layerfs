@@ -7,11 +7,17 @@
 //! The failures are real Store refusals: from the start of the `construct`
 //! phase a second connection holds the Store's write lock, so the next
 //! write fails `Busy` with no busy handler.
+//!
+//! The construct pool belongs to the Store, not to the Commit
+//! (layerfs-project#391): sequential Commits keep one thread, concurrent
+//! Workspaces overlap up to the pool ceiling without head-of-line blocking,
+//! past a refused Commit, and the pool joins when the Store drops.
 use crate::installed;
 use crate::support;
 
 use layerfs_content::{filesystem::PathName, ContentError, FinalizedConsumer};
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_store_service::{
     store::{
@@ -21,7 +27,11 @@ use layerfs_store_service::{
     workspace::commit::digests::StoreDigests,
 };
 use layerfs_vfs::{CapturedNamespace, Operation, Outcome, Position, Time};
-use std::{cell::Cell, rc::Rc, sync::Once};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Barrier, Once},
+};
 
 const MIB: usize = 1024 * 1024;
 
@@ -349,4 +359,554 @@ fn construction_failure_abandons_the_save() {
         failure.error
     );
     fixture.cleanup();
+}
+
+/// The rounds of [`reused`], the one before which a Commit is refused, and
+/// how many of them run on one Workspace before it is closed and another is
+/// bound.
+const ROUNDS: usize = 20;
+const REFUSED: usize = 7;
+const REBIND_EVERY: usize = 4;
+
+/// What a sequence of Commits has done on its Store when it tells `see`.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    /// Nothing was constructed yet: a read-only Store, or `UpToDate` Commits.
+    Nothing,
+    /// Sequential Commits constructed on the Store; a refused one counts.
+    Sequential,
+    /// Eight concurrent Workspaces constructed on the Store.
+    Concurrent,
+    /// The Store is dropped.
+    Dropped,
+}
+
+/// Many sequential Commits of one Store construct on its pool, across
+/// Workspaces bound again after others closed: every Commit publishes the root
+/// the one-thread constructor gives, and a Commit refused in its construction
+/// leaves the next one untouched.
+#[test]
+fn commits_of_one_store_publish_the_one_thread_roots_past_a_refused_one() {
+    reused(|_| {});
+}
+
+/// Eight Workspaces of one Store Commit at once (more than the pool cap of 4):
+/// up to four construct in parallel, the rest wait in FIFO order, no Commit
+/// waits on itself, and all eight publish, merged over the ones before.
+#[test]
+fn concurrent_commits_of_one_store_all_publish_through_pool() {
+    concurrent(|_| {});
+}
+
+/// While a large Commit is mid-construction on one pool thread (paused at its
+/// first wave publish while its producer is still filling the pipe), a small
+/// Commit on another Workspace constructs on another pool thread and publishes
+/// to completion. A single-thread worker deadlocks here.
+#[test]
+fn concurrent_small_commit_finishes_while_large_commit_constructs() {
+    use layerfs_content::ObjectId;
+    use layerfs_persistence::{SqliteHandles, SqlitePersistenceProfile};
+    use layerfs_storage::{
+        location::{InodeValueRow, LocatedObject, SignatureRow},
+        port::{
+            AcquiredPackRead, PackPersistence, PackReadPlan, PersistedPack, PersistedPackRead,
+            PersistenceError, Publication, Published, PublishedPack, Reserve, Reserved,
+        },
+        ReservationBlocks, Storage, StoragePolicy,
+    };
+    use layerfs_store_service::{
+        store::{ReaderFactory, Store, StoreReader},
+        Owner, OwnerConfig,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    };
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    struct Gate {
+        large_thread: Mutex<Option<ThreadId>>,
+        paused: AtomicBool,
+        state: Mutex<(bool, bool)>, // (large_paused, small_done)
+        wake: Condvar,
+    }
+
+    struct PauseFirstPublish {
+        inner: Arc<dyn PackPersistence>,
+        gate: Arc<Gate>,
+    }
+
+    impl PackPersistence for PauseFirstPublish {
+        fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
+            self.inner.policy()
+        }
+        fn locate(
+            &self,
+            ids: &[ObjectId],
+            out: &mut Vec<LocatedObject>,
+        ) -> Result<(), PersistenceError> {
+            self.inner.locate(ids, out)
+        }
+        fn read_packs(
+            &self,
+            ids: &[i64],
+            out: &mut Vec<PersistedPack>,
+        ) -> Result<(), PersistenceError> {
+            self.inner.read_packs(ids, out)
+        }
+        fn read_pack_selection(
+            &self,
+            id: i64,
+            plan: &mut dyn PackReadPlan,
+        ) -> Result<PersistedPackRead, PersistenceError> {
+            self.inner.read_pack_selection(id, plan)
+        }
+        fn read_scoped_pack(
+            &self,
+            id: i64,
+            plan: &mut dyn PackReadPlan,
+        ) -> Result<AcquiredPackRead, PersistenceError> {
+            self.inner.read_scoped_pack(id, plan)
+        }
+        fn inode_values(
+            &self,
+            ordinals: &[u32],
+            out: &mut Vec<InodeValueRow>,
+        ) -> Result<(), PersistenceError> {
+            self.inner.inode_values(ordinals, out)
+        }
+        fn signatures(&self, out: &mut Vec<SignatureRow>) -> Result<(), PersistenceError> {
+            self.inner.signatures(out)
+        }
+        fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
+            self.inner.reserve(request)
+        }
+        fn publication_pack_cost(
+            &self,
+            pack: &PublishedPack,
+        ) -> Result<(usize, u64), PersistenceError> {
+            self.inner.publication_pack_cost(pack)
+        }
+        fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
+            let is_large = *self.gate.large_thread.lock().unwrap() == Some(thread::current().id());
+            if is_large && !self.gate.paused.swap(true, Ordering::SeqCst) {
+                let mut state = self.gate.state.lock().unwrap();
+                state.0 = true;
+                self.gate.wake.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !state.1 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "small Commit did not finish while large Commit was mid-construction"
+                    );
+                    let (next, _) = self.gate.wake.wait_timeout(state, remaining).unwrap();
+                    state = next;
+                }
+            }
+            self.inner.publish(batch)
+        }
+    }
+
+    tmp();
+    let seed = support::Fixture::new("pipe-parallel", base);
+    seed.fork("lane");
+    let host = seed.close();
+    assert_eq!(host.config.sqlite_profile, SqlitePersistenceProfile::Normal);
+
+    let handles =
+        SqliteHandles::open_writable(host.config.clone(), installed::BINDING, installed::CURSOR)
+            .unwrap();
+    let gate = Arc::new(Gate {
+        large_thread: Mutex::new(None),
+        paused: AtomicBool::new(false),
+        state: Mutex::new((false, false)),
+        wake: Condvar::new(),
+    });
+    let writer: Arc<dyn PackPersistence> = Arc::new(PauseFirstPublish {
+        inner: handles.storage,
+        gate: Arc::clone(&gate),
+    });
+    let read_config = host.config.clone();
+    let make_reader = move || -> StoreReader {
+        let ro = SqliteHandles::open_read_only(
+            read_config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap();
+        StoreReader::new(Storage::new(ro.storage).unwrap(), Arc::new(ro.history))
+    };
+    let control = make_reader();
+    let factory: ReaderFactory = Arc::new(move |_| Ok(make_reader()));
+    let owner_cfg = OwnerConfig::default();
+    let store = Arc::new(
+        Store::new(
+            writer,
+            Arc::new(handles.history),
+            control,
+            factory,
+            64 * 1024,
+            ReservationBlocks::default(),
+            owner_cfg.namespaces,
+        )
+        .unwrap(),
+    );
+    store.set_merge_scratch(layerfs_persistence::MergeScratch::local(
+        host.directory.clone(),
+    ));
+    let owner = Owner::start(
+        &host.directory.join("overlay-parallel.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        owner_cfg,
+    )
+    .unwrap();
+    let bind_ws = |id: u8| {
+        store
+            .bind(
+                owner.client(),
+                BindRequest {
+                    workspace: WorkspaceId::from_authority([id; 32]).unwrap(),
+                    branch: BranchId::named(
+                        LayerStackId::from_authority([23; 16]),
+                        &HistoryName::new("lane").unwrap(),
+                    ),
+                },
+            )
+            .unwrap()
+            .workspace
+    };
+
+    let large_ws = bind_ws(81);
+    let small_ws = bind_ws(82);
+    // 20 MiB > 1 Save wave (4 MiB) + QUEUE_SLOTS * BATCH_BYTES (8 MiB), so the
+    // large producer is still occupying its pool thread at wave 1 publish.
+    let big = random(20 * MIB, 31);
+    write(&large_ws, &[("big.bin", 0, &big)]);
+    write(&small_ws, &[("small-parallel.txt", 0, b"concurrent ok\n")]);
+
+    let gate_large = Arc::clone(&gate);
+    let gate_small = Arc::clone(&gate);
+    std::thread::scope(|scope| {
+        let large = scope.spawn(move || {
+            *gate_large.large_thread.lock().unwrap() = Some(thread::current().id());
+            let committed = large_ws.commit_captured(&options()).unwrap();
+            large_ws.close().unwrap();
+            committed
+        });
+        let small = scope.spawn(move || {
+            let mut state = gate_small.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "large Commit never reached its first wave publish"
+                );
+                let (next, _) = gate_small.wake.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+            drop(state);
+            let committed = small_ws.commit_captured(&options()).unwrap();
+            small_ws.close().unwrap();
+            let mut state = gate_small.state.lock().unwrap();
+            state.1 = true;
+            gate_small.wake.notify_all();
+            committed
+        });
+        let small_out = small.join().unwrap();
+        let large_out = large.join().unwrap();
+        assert!(matches!(
+            small_out.history,
+            Some(CommitOutcome::Committed { .. })
+        ));
+        assert!(matches!(
+            large_out.history,
+            Some(CommitOutcome::Committed { .. })
+        ));
+    });
+
+    assert!(gate.paused.load(Ordering::SeqCst));
+    let check_ws = bind_ws(83);
+    let op = check_ws.operation().unwrap();
+    let route = op.workspace().route();
+    let source = op.overlay().acquire_base_source(route, 9002).unwrap();
+    let view = op.workspace().view_for_source(source).unwrap();
+    let small_stat = view
+        .lookup(
+            op.overlay(),
+            view.root_serial(),
+            &PathName::new("small-parallel.txt").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(small_stat.logical_len, b"concurrent ok\n".len() as u64);
+    let big_stat = view
+        .lookup(
+            op.overlay(),
+            view.root_serial(),
+            &PathName::new("big.bin").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(big_stat.logical_len, (20 * MIB) as u64);
+    drop(view);
+    op.overlay().release_base_source(route, source).unwrap();
+    drop(op);
+    check_ws.close().unwrap();
+    drop((owner, store));
+    host.cleanup();
+}
+
+/// Set in the child process that counts.
+#[cfg(target_os = "linux")]
+const ALONE: &str = "LFS_CONSTRUCT_THREADS_ALONE";
+
+/// The construct threads of this process, by name. The kernel keeps the first
+/// 15 characters of a thread's name.
+#[cfg(target_os = "linux")]
+fn construct_threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .filter(|name| name.starts_with("layerfs-commit-"))
+        .count()
+}
+
+/// Bounded construct pool per Store: zero before its first construction, one
+/// for sequential work, at most 4 under 8-way concurrency, and zero after
+/// drop. The count is of the whole process, so it runs in its own child
+/// process running only this test.
+#[cfg(target_os = "linux")]
+#[test]
+fn construct_pool_stays_bounded_and_ends_with_the_store() {
+    if std::env::var_os(ALONE).is_some() {
+        return counted();
+    }
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pipeline::construct_pool_stays_bounded_and_ends_with_the_store",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let said = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+            let errors =
+                String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+            panic!("child construct-pool test exceeded 60 s deadline\n{said}{errors}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = out_reader.join().unwrap();
+    let stderr = err_reader.join().unwrap();
+    let said = String::from_utf8_lossy(&stdout);
+    let errors = String::from_utf8_lossy(&stderr);
+    print!("{said}");
+    eprint!("{errors}");
+    assert!(
+        status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn counted() {
+    let see = |stage| {
+        let n = construct_threads();
+        match stage {
+            Stage::Nothing | Stage::Dropped => assert_eq!(n, 0, "{stage:?}"),
+            Stage::Sequential => assert_eq!(n, 1, "{stage:?}"),
+            Stage::Concurrent => assert!(
+                (1..=4).contains(&n),
+                "{stage:?}: expected 1..=4 construct threads, saw {n}"
+            ),
+        }
+    };
+    assert_eq!(construct_threads(), 0, "a process that committed nothing");
+    concurrent(see);
+    reused(see);
+}
+
+/// `ROUNDS` Commits on one Store, on Workspaces bound again every
+/// `REBIND_EVERY` rounds, against the same changes constructed on one thread
+/// in a copy of the Store. At round `REFUSED` the Workspace's own Commit is
+/// refused in its construction, so the construct thread has a refused job
+/// behind it from then on, and the Commit after it takes the rows it kept.
+/// `see` is told where the sequence stands.
+fn reused(see: impl Fn(Stage)) {
+    tmp();
+    let host = installed::Fixture::built("pipe-reuse-base", base);
+    let path = host.config.path.clone();
+    let ours = support::Fixture::open(installed::Fixture::cloned("pipe-reuse-ours", &path, 2));
+    let theirs = support::Fixture::open(installed::Fixture::cloned("pipe-reuse-theirs", &path, 2));
+    for fixture in [&ours, &theirs] {
+        fixture.fork("lane");
+    }
+    // A clean Workspace's `UpToDate` constructs nothing.
+    let clean = {
+        let fresh = bind(&ours, 50);
+        let committed = fresh.commit_captured(&options()).unwrap();
+        fresh.close().unwrap();
+        committed
+    };
+    assert!(matches!(
+        clean.history,
+        Some(CommitOutcome::UpToDate { .. })
+    ));
+    see(Stage::Nothing);
+    // The Owner retires a closed Workspace's overlay in the background and
+    // admits sixteen at once, so few are bound here.
+    let mut bound: Option<(BoundWorkspace, BoundWorkspace)> = None;
+    for round in 0..ROUNDS {
+        if round % REBIND_EVERY == 0 {
+            if let Some((mine, reference)) = bound.take() {
+                mine.close().unwrap();
+                reference.close().unwrap();
+            }
+            let id = 60 + (round / REBIND_EVERY) as u8;
+            bound = Some((bind(&ours, id), bind(&theirs, id)));
+        }
+        let (mine, reference) = bound.as_ref().unwrap();
+        if round == REFUSED {
+            // A chunked file: its digest is the producer's own first write,
+            // the first one the lock refuses. Both Workspaces keep its rows,
+            // and the Commits below take them.
+            let bytes = random(MIB, 79);
+            write(mine, &[("refused.bin", 0, &bytes)]);
+            write(reference, &[("refused.bin", 0, &bytes)]);
+            failed(&ours, mine);
+            see(Stage::Sequential);
+        }
+        let files = changes(round);
+        let files: Vec<(&str, u64, &[u8])> = files
+            .iter()
+            .map(|(name, at, bytes)| (name.as_str(), *at, bytes.as_slice()))
+            .collect();
+        write(mine, &files);
+        write(reference, &files);
+        let committed = mine.commit_captured(&options()).unwrap();
+        assert_eq!(
+            root(&committed),
+            root(&single_thread(&theirs, reference)),
+            "round {round}"
+        );
+        // The handle the Store's first Commit opened, and no other: every
+        // closed Workspace handed it on, and the refused Commit kept it, as
+        // one refused `Busy` does (#768).
+        assert_eq!(
+            ours.service.store.reuse_work().producers,
+            1,
+            "round {round}"
+        );
+        see(Stage::Sequential);
+    }
+    // A closed Workspace keeps its Store until it is dropped.
+    {
+        let (mine, reference) = bound.take().unwrap();
+        mine.close().unwrap();
+        reference.close().unwrap();
+    }
+    let copies = [ours.close(), theirs.close()];
+    see(Stage::Dropped);
+    host.cleanup();
+    for copy in copies {
+        copy.cleanup();
+    }
+}
+
+/// Round `round`'s changes: a new file, and 32 KiB into the base file where
+/// no earlier round wrote.
+fn changes(round: usize) -> Vec<(String, u64, Vec<u8>)> {
+    let seed = 100 + round as u64;
+    vec![
+        (
+            format!("round-{round}.txt"),
+            0,
+            random(4096 + 64 * round, seed),
+        ),
+        (
+            "keep.bin".to_owned(),
+            (round as u64) * 32 * 1024,
+            random(32 * 1024, seed + 1),
+        ),
+    ]
+}
+
+/// Eight Workspaces of one Store, each with a new file of its own, Commit at
+/// once; each file is read back from the Branch. `see` is told where the
+/// sequence stands.
+fn concurrent(see: impl Fn(Stage)) {
+    tmp();
+    let fixture = support::Fixture::new("pipe-concurrent", base);
+    fixture.fork("lane");
+    let files: Vec<(String, String)> = (0..8u8)
+        .map(|index| (format!("w{index}.txt"), format!("workspace {index}\n")))
+        .collect();
+    let workspaces: Vec<BoundWorkspace> = files
+        .iter()
+        .enumerate()
+        .map(|(index, (name, text))| {
+            let workspace = bind(&fixture, 60 + index as u8);
+            write(&workspace, &[(name.as_str(), 0, text.as_bytes())]);
+            workspace
+        })
+        .collect();
+    see(Stage::Nothing);
+    let barrier = Barrier::new(workspaces.len());
+    let barrier = &barrier;
+    let roots: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = workspaces
+            .into_iter()
+            .map(|workspace| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    let committed = workspace.commit_captured(&options()).unwrap();
+                    workspace.close().unwrap();
+                    root(&committed)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(roots.len(), files.len());
+    see(Stage::Concurrent);
+    for (name, text) in &files {
+        let published = fixture.call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text("lane")),
+                ("path", SdkValue::text(format!("/{name}"))),
+            ],
+        );
+        assert_eq!(published.get_text("text"), Some(text.as_str()), "/{name}");
+    }
+    fixture.close().cleanup();
+    see(Stage::Dropped);
 }
