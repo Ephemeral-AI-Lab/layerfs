@@ -16,13 +16,14 @@
 //!    ([`pack_statements`]), executed before any per-Branch lock.
 //! 3. The publication's rows (`publish_rows`, checked; only with rows),
 //!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
-//! 4. The attempt check and per-Branch exclusive advisory lock
+//! 4. The binding hint blocks via `binding_hint_seq` (only with hints),
+//!    executed before the per-Branch lock since they do not depend on head.
+//! 5. The attempt check and per-Branch exclusive advisory lock
 //!    `pg_advisory_xact_lock(branch_key)` (simple text), serializing only
 //!    Commits targeting the same Branch.
-//! 5. The Branch at the expected head and base (the `branch_snapshot`
+//! 6. The Branch at the expected head and base (the `branch_snapshot`
 //!    filters), its root as expected, and `project_epoch.epoch` kept in
 //!    `set_config('layerfs.epoch', .., true)`: one statement, one snapshot.
-//! 6. The binding hint blocks via `binding_hint_seq` (only with hints).
 //! 7. The next serial (`history_serial_seq`) and the Commit insert with its
 //!    attempt and author, one statement.
 //! 8. The Commit's lineage, the parent's line read in SQL (with `ON CONFLICT`
@@ -216,6 +217,17 @@ pub(crate) fn commit(
         values.push(Box::new(false));
         message.statement(Step::Rows, qualified(ROWS), values, bound);
     }
+    if !blocks.is_empty() {
+        let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
+        let bodies: Vec<Vec<u8>> = blocks.iter().map(|block| block.body.clone()).collect();
+        let bound = bodies.iter().map(|body| body.len() as u64 + 8).sum();
+        message.statement(
+            Step::Hints,
+            qualified(HINTS),
+            vec![Box::new(groups), Box::new(bodies), Box::new(nonce.clone())],
+            bound,
+        );
+    }
     message.simple(Step::Lane);
     let (branch, stack, base) = (
         request.branch.as_slice(),
@@ -236,17 +248,6 @@ pub(crate) fn commit(
         ],
         17 + 17 + 33 + 33 + 32 + 32,
     );
-    if !blocks.is_empty() {
-        let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
-        let bodies: Vec<Vec<u8>> = blocks.iter().map(|block| block.body.clone()).collect();
-        let bound = bodies.iter().map(|body| body.len() as u64 + 8).sum();
-        message.statement(
-            Step::Hints,
-            qualified(HINTS),
-            vec![Box::new(groups), Box::new(bodies), Box::new(nonce.clone())],
-            bound,
-        );
-    }
     // The 17 row values, then the attempt (#776 R1) and the author
     // (#1104): the serial is the statement's own `next_history_serial`.
     let mut row = crate::history::commit_insert_params(&record, 0)?;

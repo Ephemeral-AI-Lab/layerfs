@@ -256,6 +256,7 @@ fn run_commit_worker(
     base_layer_id: Vec<u8>,
     branch_id: Vec<u8>,
     lock_first: bool,
+    slim_mode: u8,
     old_n4_order: bool,
     old_n3_barrier: bool,
     merge_us: u64,
@@ -272,6 +273,7 @@ fn run_commit_worker(
             project_id,
             base_layer_id,
             branch_id,
+            slim_mode,
             merge_us,
             stop,
             start_bar,
@@ -548,6 +550,7 @@ fn run_commit_worker_pipelined(
     project_id: Vec<u8>,
     base_layer_id: Vec<u8>,
     branch_id: Vec<u8>,
+    slim_mode: u8,
     merge_us: u64,
     stop: Arc<AtomicBool>,
     start_bar: Arc<Barrier>,
@@ -595,18 +598,31 @@ fn run_commit_worker_pipelined(
             ))
             .await
             .unwrap();
+        let logical_inc = if slim_mode >= 3 { ", logical=logical+256" } else { "" };
         let rows_stmt = client
             .prepare(&format!(
-                "WITH ins AS (                    INSERT INTO {schema}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors)                    SELECT n.i,n.r,n.l,n.p,n.g,n.c,''::bytea                    FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[]) n(i,r,l,p,g,c)                    ON CONFLICT (object_id) DO NOTHING                    RETURNING canonical_length),                  added AS (SELECT COALESCE(SUM(canonical_length),0)::bigint AS n FROM ins)                  UPDATE {schema}.store_totals SET canonical=canonical+added.n, stored=stored+$7::bigint, metadata=metadata+$8::bigint                  FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)"
+                "WITH ins AS (INSERT INTO {schema}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) SELECT n.i,n.r,n.l,n.p,n.g,n.c,''::bytea FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[]) n(i,r,l,p,g,c) ON CONFLICT (object_id) DO NOTHING RETURNING canonical_length), added AS (SELECT COALESCE(SUM(canonical_length),0)::bigint AS n FROM ins) UPDATE {schema}.store_totals SET canonical=canonical+added.n, stored=stored+$7::bigint, metadata=metadata+$8::bigint{logical_inc} FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)"
             ))
             .await
             .unwrap();
-        let commit_lock_first_stmt = client
+        let hint_stmt = client
             .prepare(&format!(
-                "WITH cur AS (                    SELECT head_commit_id FROM {schema}.branch WHERE branch_id=$1::bytea                  ),                  serial AS (SELECT nextval('{schema}.history_serial_seq') AS n),                  ins_c AS (                    INSERT INTO {schema}.\"commit\"                      (commit_id,layer_stack_id,root_id,parent_commit_id,base_layer_id,second_parent_id,branch_id,via,                       message,merged_from_id,created_ms,logical,new_canonical,new_stored,new_metadata,lww,displaced_id,                       history_serial,attempt,caller)                    SELECT $2::bytea,$3::bytea,$4::bytea,cur.head_commit_id,$5::bytea,NULL::bytea,$1::bytea,1,'bench',NULL::bytea,                           1,256,3328,1024,512,''::bytea,NULL::bytea,serial.n,NULL::bytea,'bench'                    FROM cur, serial                    RETURNING commit_id, parent_commit_id                  ),                  lin_base AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT c.commit_id, c.commit_id, 1, l.height, NULL::bytea                    FROM ins_c c JOIN {schema}.layer_lineage l ON l.layer_id=$5::bytea                    WHERE c.parent_commit_id IS NULL                    RETURNING 1                  ),                  parent_lin AS (                    SELECT c.commit_id, l.run, l.depth+1 AS depth, l.newest                    FROM ins_c c JOIN {schema}.commit_lineage l ON l.commit_id=c.parent_commit_id                    WHERE c.parent_commit_id IS NOT NULL                  ),                  lin_try AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT p.commit_id, p.run, p.depth, p.newest, NULL::bytea FROM parent_lin p                    WHERE NOT EXISTS (SELECT 1 FROM {schema}.commit_lineage x WHERE x.run=p.run AND x.depth=p.depth)                    ON CONFLICT (run, depth) DO NOTHING RETURNING 1                  ),                  lin_fb AS (                    INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged)                    SELECT p.commit_id, p.commit_id, p.depth, p.newest, NULL::bytea FROM parent_lin p                    WHERE NOT EXISTS (SELECT 1 FROM lin_try) RETURNING 1                  ),                  adv AS (                    UPDATE {schema}.branch SET head_commit_id=$2::bytea WHERE branch_id=$1::bytea RETURNING 1                  ),                  ep AS (                    SELECT 1 FROM {schema}.project_epoch WHERE layer_stack_id=$3::bytea FOR SHARE                  ),                  h AS (                    INSERT INTO {schema}.binding_hint_block(grp,seq,body)                    VALUES ($6::bigint, nextval('{schema}.binding_hint_seq'), $7::bytea) RETURNING 1                  )                  SELECT (SELECT count(*) FROM adv) + (SELECT count(*) FROM ep) + (SELECT count(*) FROM h) +                         (SELECT count(*) FROM lin_base) + (SELECT count(*) FROM lin_try) + (SELECT count(*) FROM lin_fb)"
+                "INSERT INTO {schema}.binding_hint_block(grp,seq,body) VALUES ($1::bigint, nextval('{schema}.binding_hint_seq'), $2::bytea)"
             ))
             .await
             .unwrap();
+        let commit_sql = match slim_mode {
+            0 => format!(
+                "WITH cur AS (SELECT head_commit_id FROM {schema}.branch WHERE branch_id=$1::bytea), serial AS (SELECT nextval('{schema}.history_serial_seq') AS n), ins_c AS (INSERT INTO {schema}.\"commit\" (commit_id,layer_stack_id,root_id,parent_commit_id,base_layer_id,second_parent_id,branch_id,via,message,merged_from_id,created_ms,logical,new_canonical,new_stored,new_metadata,lww,displaced_id,history_serial,attempt,caller) SELECT $2::bytea,$3::bytea,$4::bytea,cur.head_commit_id,$5::bytea,NULL::bytea,$1::bytea,1,'bench',NULL::bytea,1,256,3328,1024,512,''::bytea,NULL::bytea,serial.n,NULL::bytea,'bench' FROM cur, serial RETURNING commit_id, parent_commit_id), lin_base AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT c.commit_id, c.commit_id, 1, l.height, NULL::bytea FROM ins_c c JOIN {schema}.layer_lineage l ON l.layer_id=$5::bytea WHERE c.parent_commit_id IS NULL RETURNING 1), parent_lin AS (SELECT c.commit_id, l.run, l.depth+1 AS depth, l.newest FROM ins_c c JOIN {schema}.commit_lineage l ON l.commit_id=c.parent_commit_id WHERE c.parent_commit_id IS NOT NULL), lin_try AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT p.commit_id, p.run, p.depth, p.newest, NULL::bytea FROM parent_lin p WHERE NOT EXISTS (SELECT 1 FROM {schema}.commit_lineage x WHERE x.run=p.run AND x.depth=p.depth) ON CONFLICT (run, depth) DO NOTHING RETURNING 1), lin_fb AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT p.commit_id, p.commit_id, p.depth, p.newest, NULL::bytea FROM parent_lin p WHERE NOT EXISTS (SELECT 1 FROM lin_try) RETURNING 1), adv AS (UPDATE {schema}.branch SET head_commit_id=$2::bytea WHERE branch_id=$1::bytea RETURNING 1), ep AS (SELECT 1 FROM {schema}.project_epoch WHERE layer_stack_id=$3::bytea FOR SHARE), h AS (INSERT INTO {schema}.binding_hint_block(grp,seq,body) VALUES ($6::bigint, nextval('{schema}.binding_hint_seq'), $7::bytea) RETURNING 1) SELECT (SELECT count(*) FROM adv) + (SELECT count(*) FROM ep) + (SELECT count(*) FROM h) + (SELECT count(*) FROM lin_base) + (SELECT count(*) FROM lin_try) + (SELECT count(*) FROM lin_fb)"
+            ),
+            1 => format!(
+                "WITH cur AS (SELECT head_commit_id FROM {schema}.branch WHERE branch_id=$1::bytea), ins_c AS (INSERT INTO {schema}.\"commit\" (commit_id,layer_stack_id,root_id,parent_commit_id,base_layer_id,second_parent_id,branch_id,via,message,merged_from_id,created_ms,logical,new_canonical,new_stored,new_metadata,lww,displaced_id,history_serial,attempt,caller) SELECT $2::bytea,$3::bytea,$4::bytea,cur.head_commit_id,$5::bytea,NULL::bytea,$1::bytea,1,'bench',NULL::bytea,1,256,3328,1024,512,''::bytea,NULL::bytea,nextval('{schema}.history_serial_seq'),NULL::bytea,'bench' FROM cur RETURNING commit_id, parent_commit_id), lin_base AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT c.commit_id, c.commit_id, 1, l.height, NULL::bytea FROM ins_c c JOIN {schema}.layer_lineage l ON l.layer_id=$5::bytea WHERE c.parent_commit_id IS NULL RETURNING 1), parent_lin AS (SELECT c.commit_id, l.run, l.depth+1 AS depth, l.newest FROM ins_c c JOIN {schema}.commit_lineage l ON l.commit_id=c.parent_commit_id WHERE c.parent_commit_id IS NOT NULL), lin_try AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT p.commit_id, p.run, p.depth, p.newest, NULL::bytea FROM parent_lin p ON CONFLICT (run, depth) DO NOTHING RETURNING 1), lin_fb AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT p.commit_id, p.commit_id, p.depth, p.newest, NULL::bytea FROM parent_lin p WHERE NOT EXISTS (SELECT 1 FROM lin_try) RETURNING 1), adv AS (UPDATE {schema}.branch SET head_commit_id=$2::bytea WHERE branch_id=$1::bytea RETURNING 1), ep AS (SELECT 1 FROM {schema}.project_epoch WHERE layer_stack_id=$3::bytea FOR SHARE) SELECT (SELECT count(*) FROM adv) + (SELECT count(*) FROM ep) + (SELECT count(*) FROM lin_base) + (SELECT count(*) FROM lin_try) + (SELECT count(*) FROM lin_fb)"
+            ),
+            _ => format!(
+                "WITH cur AS (SELECT head_commit_id FROM {schema}.branch WHERE branch_id=$1::bytea), ins_c AS (INSERT INTO {schema}.\"commit\" (commit_id,layer_stack_id,root_id,parent_commit_id,base_layer_id,second_parent_id,branch_id,via,message,merged_from_id,created_ms,logical,new_canonical,new_stored,new_metadata,lww,displaced_id,history_serial,attempt,caller) SELECT $2::bytea,$3::bytea,$4::bytea,cur.head_commit_id,$5::bytea,NULL::bytea,$1::bytea,1,'bench',NULL::bytea,1,256,3328,1024,512,''::bytea,NULL::bytea,nextval('{schema}.history_serial_seq'),NULL::bytea,'bench' FROM cur RETURNING commit_id), lin AS (INSERT INTO {schema}.commit_lineage (commit_id,run,depth,newest,merged) SELECT c.commit_id, c.commit_id, 1, 0, NULL::bytea FROM ins_c c RETURNING 1), adv AS (UPDATE {schema}.branch SET head_commit_id=$2::bytea WHERE branch_id=$1::bytea RETURNING 1), ep AS (SELECT 1 FROM {schema}.project_epoch WHERE layer_stack_id=$3::bytea FOR SHARE) SELECT (SELECT count(*) FROM adv) + (SELECT count(*) FROM ep) + (SELECT count(*) FROM lin)"
+            ),
+        };
+        let commit_lock_first_stmt = client.prepare(&commit_sql).await.unwrap();
 
         let body = vec![0x42u8; 512];
         let digest = Sha256::digest(&body).to_vec();
@@ -648,18 +664,22 @@ fn run_commit_worker_pipelined(
             let row_params: [&(dyn tokio_postgres::types::ToSql + Sync); 8] = [
                 &obj_ids, &obj_roles, &obj_canon, &obj_packs, &obj_groups, &obj_recs, &stored_b, &meta_b,
             ];
-            let commit_params: [&(dyn tokio_postgres::types::ToSql + Sync); 7] = [
+            let hint_params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&hint_grp, &hint_body];
+            let commit_params_full: [&(dyn tokio_postgres::types::ToSql + Sync); 7] = [
                 &branch_id, &commit_id, &project_id, &root_id, &base_layer_id, &hint_grp, &hint_body,
+            ];
+            let commit_params_slim: [&(dyn tokio_postgres::types::ToSql + Sync); 5] = [
+                &branch_id, &commit_id, &project_id, &root_id, &base_layer_id,
             ];
 
             let commit_t0 = Instant::now();
-            let res: Result<(), tokio_postgres::Error> = if merge_us == 0 {
+            let res: Result<(), tokio_postgres::Error> = if merge_us == 0 && slim_mode == 0 {
                 let f_begin = client.execute(&begin_stmt, &[]);
                 let f_sl = client.execute(&sl_lock_stmt, &sl_params);
                 let f_pack = client.execute(&pack_stmt, &pack_params);
                 let f_rows = client.execute(&rows_stmt, &row_params);
                 let f_br = client.execute(&br_lock_stmt, &br_params);
-                let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params);
+                let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_full);
                 let f_end = client.execute(&end_stmt, &[]);
 
                 let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
@@ -667,6 +687,27 @@ fn run_commit_worker_pipelined(
                     (Box::pin(async { f_sl.await.map(|_| ()) }), false),
                     (Box::pin(async { f_pack.await.map(|_| ()) }), false),
                     (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_br.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_commit.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_end.await.map(|_| ()) }), false),
+                ];
+                NoisePipeline(futs, None).await
+            } else if merge_us == 0 {
+                let f_begin = client.execute(&begin_stmt, &[]);
+                let f_sl = client.execute(&sl_lock_stmt, &sl_params);
+                let f_pack = client.execute(&pack_stmt, &pack_params);
+                let f_rows = client.execute(&rows_stmt, &row_params);
+                let f_hint = client.execute(&hint_stmt, &hint_params);
+                let f_br = client.execute(&br_lock_stmt, &br_params);
+                let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_slim);
+                let f_end = client.execute(&end_stmt, &[]);
+
+                let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                    (Box::pin(async { f_begin.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_sl.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_pack.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_rows.await.map(|_| ()) }), false),
+                    (Box::pin(async { f_hint.await.map(|_| ()) }), false),
                     (Box::pin(async { f_br.await.map(|_| ()) }), false),
                     (Box::pin(async { f_commit.await.map(|_| ()) }), false),
                     (Box::pin(async { f_end.await.map(|_| ()) }), false),
@@ -693,7 +734,7 @@ fn run_commit_worker_pipelined(
                     Err(e) => Err(e),
                     Ok(()) => {
                         tokio::time::sleep(Duration::from_micros(merge_us)).await;
-                        let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params);
+                        let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_full);
                         let f_end = client.execute(&end_stmt, &[]);
                         let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
                             (Box::pin(async { f_commit.await.map(|_| ()) }), false),
@@ -975,7 +1016,13 @@ pub fn run(args: &[String]) {
     let mut noise_handles = Vec::new();
 
     if suite == "hot-branch" {
-        let lock_first = strategy == "advisory-lock-first";
+        let slim_mode: u8 = match strategy.as_str() {
+            "slim" => 1,
+            "slim-cached-lin" => 2,
+            "slim-no-trig" => 3,
+            _ => 0,
+        };
+        let lock_first = matches!(strategy.as_str(), "advisory-lock-first" | "slim" | "slim-cached-lin" | "slim-no-trig");
         for w in 0..writers {
             let h = std::thread::spawn({
                 let (u, s, p, l, b, st, sb, eb) = (
@@ -998,6 +1045,7 @@ pub fn run(args: &[String]) {
                         l,
                         b,
                         lock_first,
+                        slim_mode,
                         false,
                         false,
                         merge_us,
@@ -1034,6 +1082,7 @@ pub fn run(args: &[String]) {
                         l,
                         b,
                         true,
+                        0,
                         old_n4,
                         old_n3,
                         0,
@@ -1069,6 +1118,7 @@ pub fn run(args: &[String]) {
                         l,
                         b,
                         true,
+                        0,
                         old_n4,
                         old_n3,
                         merge_us,

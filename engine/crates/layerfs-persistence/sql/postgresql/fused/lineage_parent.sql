@@ -8,7 +8,6 @@ try_continue AS (
   INSERT INTO {s}.commit_lineage (commit_id, run, depth, newest, merged)
   SELECT $1::bytea, p.run, p.depth, p.newest, NULL::bytea
     FROM parent p
-   WHERE NOT EXISTS (SELECT 1 FROM {s}.commit_lineage x WHERE x.run = p.run AND x.depth = p.depth)
   ON CONFLICT (run, depth) DO NOTHING
   RETURNING 1
 ),
