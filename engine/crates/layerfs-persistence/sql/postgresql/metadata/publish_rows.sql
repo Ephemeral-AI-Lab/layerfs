@@ -11,7 +11,7 @@ SELECT s.i,ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src t ON
 LATERAL (SELECT ((t.p-s.p)<<1)#((t.p-s.p)>>63) AS z,t.g,t.c,t.l-1 AS m OFFSET 0) e WHERE l.d<64), 
 ins AS (
 INSERT INTO object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) 
-SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN octet_length(l.a)<=850 THEN l.a END FROM src s LEFT JOIN lists l ON l.i=s.i WHERE NOT s.lost 
+SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN octet_length(l.a)<=850 THEN l.a END FROM src s LEFT JOIN lists l ON l.i=s.i WHERE NOT s.lost ORDER BY s.i 
 ON CONFLICT (object_id) DO NOTHING 
 RETURNING object_id,canonical_length), 
 added AS (SELECT coalesce(sum(canonical_length),0)::bigint AS n FROM ins), 

@@ -410,7 +410,7 @@ fn an_idle_holder_refuses_message_two_busy() {
         holder
             .batch_execute(&hold.replace("KEY", &store_key(&db).to_string()))
             .unwrap();
-        let digest = db.digest_ignoring_concurrent_index();
+        let digest = db.digest();
         let started = Instant::now();
         let error = run(&db, &AtomicBool::new(false)).0.unwrap_err();
         assert!(matches!(error, UpgradeError::Busy(_)), "{tag}: {error:?}");
@@ -419,7 +419,7 @@ fn an_idle_holder_refuses_message_two_busy() {
             "{tag}: {:?}",
             started.elapsed()
         );
-        assert_eq!(db.digest_ignoring_concurrent_index(), digest, "{tag}");
+        assert_eq!(db.digest(), digest, "{tag}");
         drop(holder);
     }
 }
@@ -522,7 +522,7 @@ fn a_cancel_racing_commit_follows_the_server() {
     let mut seen = (0, 0);
     for round in 0..4 {
         let db = FixtureDb::restore_from(&admin, &format!("race{round}"), "postgresql/v5");
-        let digest = db.digest_ignoring_concurrent_index();
+        let digest = db.digest();
         let cancel = AtomicBool::new(false);
         let request = UpgradeRequest {
             cancel: &cancel,
@@ -544,7 +544,7 @@ fn a_cancel_racing_commit_follows_the_server() {
                 seen.0 += 1;
             }
             Err(UpgradeError::Stopped) => {
-                assert_eq!(db.digest_ignoring_concurrent_index(), digest);
+                assert_eq!(db.digest(), digest);
                 seen.1 += 1;
             }
             Err(other) => panic!("round {round}: {other:?}"),

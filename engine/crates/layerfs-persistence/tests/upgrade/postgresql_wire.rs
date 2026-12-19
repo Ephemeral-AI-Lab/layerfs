@@ -158,7 +158,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
     let (mut old, mut new) = (0, 0);
     for at in 0..total {
         let db = FixtureDb::restore(&admin, &format!("cut{at}"));
-        let digest = db.digest_ignoring_concurrent_index();
+        let digest = db.digest();
         let (proxy, url) = FaultProxy::start(&db.url);
         proxy.arm(Some((at, Fault::Drop)));
         let answer = run(&url);
@@ -170,7 +170,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
         quiet(&db);
         match version(&db) {
             3 => {
-                assert_eq!(db.digest_ignoring_concurrent_index(), digest, "cut {at}: schema 3 with rows changed");
+                assert_eq!(db.digest(), digest, "cut {at}: schema 3 with rows changed");
                 assert!(answer.is_err(), "cut {at}: Ok over an unchanged Store");
                 old += 1;
                 assert_eq!(

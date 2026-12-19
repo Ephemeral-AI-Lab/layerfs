@@ -736,7 +736,12 @@ impl Session {
         let res = self.flight(state, requests, None, Some(release), judge);
         if !state.lost.is_empty() {
             if let Ok(mut main) = self.state.lock() {
-                main.lost.extend(state.lost.drain(..));
+                for mut entry in state.lost.drain(..) {
+                    // Stamp the upload connection's own pid so `pass_lane` / `reopen`
+                    // can terminate it instead of comparing against the main session pid.
+                    entry.noted = Some(entry.backend.0);
+                    main.lost.push(entry);
+                }
             }
         }
         res

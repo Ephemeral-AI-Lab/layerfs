@@ -173,10 +173,9 @@ pub(crate) fn commit(
     // (removals, swaps, upgrades) never deadlock with fused Commits and zero
     // heap-lock WAL / MultiXacts are generated on `store_lane`.
     let begin = format!(
-        "{}; {}; SELECT set_config('layerfs.attempt','{nonce}',true),\
+        "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
-        session.settings.publish_begin(),
-        crate::backend::postgresql::session::profile::Settings::store_lane_shared(schema)
+        session.settings.publish_begin()
     );
 
     let lane = format!(
@@ -203,19 +202,13 @@ pub(crate) fn commit(
     let parallel_branch_commit = session.upload_pool_enabled() && session.is_writer_busy();
     // Keep same-Branch Commits inside one daemon strictly ordered so two
     // Workspaces on the same Branch never race each other on `upload_pool`.
-    let branch_turn = parallel_branch_commit.then(|| session.branch_turn(request.branch.as_slice()));
-    let _branch_guard = branch_turn
-        .as_ref()
-        .map(|lock| lock.lock().unwrap_or_else(|p| p.into_inner()));
+    let branch_turn = session.branch_turn(request.branch.as_slice());
+    let _branch_guard = branch_turn.lock().unwrap_or_else(|p| p.into_inner());
     message.simple(Step::Begin);
     if let Some(batch) = tail {
         for (values, bound) in pack_statements(&batch.packs)? {
             message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
         }
-        let (values, bound) = row_values(batch)?;
-        let mut values = with(values, &nonce);
-        values.push(Box::new(false));
-        message.statement(Step::Rows, qualified(ROWS), values, bound);
     }
     if !blocks.is_empty() {
         let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
@@ -228,7 +221,15 @@ pub(crate) fn commit(
             bound,
         );
     }
+    // Strict lock order everywhere (#389 round-3 item 2):
+    // Packs/Hints (lock-free) -> Store key shared -> Branch key -> Rows/totals shards.
     message.simple(Step::Lane);
+    if let Some(batch) = tail {
+        let (values, bound) = row_values(batch)?;
+        let mut values = with(values, &nonce);
+        values.push(Box::new(false));
+        message.statement(Step::Rows, qualified(ROWS), values, bound);
+    }
     let (branch, stack, base) = (
         request.branch.as_slice(),
         record.stack.as_slice(),

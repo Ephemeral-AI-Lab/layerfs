@@ -29,16 +29,9 @@ pub struct LeaseGcPolicy {
 
 impl Default for LeaseGcPolicy {
     fn default() -> Self {
-        let orphan_grace_ms = std::env::var("LAYERFS_PG_GC_ORPHAN_GRACE_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_ORPHAN_GRACE_MS);
-        let allow_live_leases = std::env::var("LAYERFS_PG_GC_LEASE_MODE")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Self {
-            orphan_grace_ms,
-            allow_live_leases,
+            orphan_grace_ms: DEFAULT_ORPHAN_GRACE_MS,
+            allow_live_leases: false,
         }
     }
 }

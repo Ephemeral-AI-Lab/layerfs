@@ -25,6 +25,15 @@ pub(crate) fn repack_scratch_packs(
     session: &Arc<Session>,
     scratch: &str,
 ) -> HistoryResult<RepackStats> {
+    // Create a temporary index on scratch object_location(pack_id) so per-pack
+    // locator lookups are O(log N) instead of O(packs * objects).
+    stage(session, |tx| {
+        tx.batch(&format!(
+            "CREATE INDEX IF NOT EXISTS object_location_repack_pack_id ON {scratch}.object_location (pack_id)"
+        ))?;
+        Ok(())
+    })?;
+
     let candidates: Vec<(i64, i64, i64, Vec<u8>)> = stage(session, |tx| {
         let rows = tx.query(
             &format!(
@@ -50,6 +59,12 @@ pub(crate) fn repack_scratch_packs(
     })?;
 
     if candidates.is_empty() {
+        stage(session, |tx| {
+            tx.batch(&format!(
+                "DROP INDEX IF EXISTS {scratch}.object_location_repack_pack_id"
+            ))?;
+            Ok(())
+        })?;
         return Ok(RepackStats::default());
     }
 
@@ -95,9 +110,8 @@ pub(crate) fn repack_scratch_packs(
             return Err(HistoryError::Integrity("repack source pack digest mismatch"));
         }
 
-        let Ok(header) = parse_header(&body) else {
-            continue;
-        };
+        let header = parse_header(&body)
+            .map_err(|_| HistoryError::Integrity("repack invalid pack header"))?;
         let mut keep: Vec<Vec<usize>> = vec![Vec::new(); header.group_count];
         let mut by_group_rec: BTreeMap<(usize, usize), Vec<Vec<u8>>> = BTreeMap::new();
         let mut valid = true;
@@ -121,7 +135,7 @@ pub(crate) fn repack_scratch_packs(
         let repacked = match retain_records(&body, &keep, &mut compression, &mut decompression) {
             Ok(Some(rep)) => rep,
             Ok(None) => continue,
-            Err(_) => continue,
+            Err(_) => return Err(HistoryError::Integrity("repack retain_records failed")),
         };
         let new_len = i64::try_from(repacked.body.len())
             .map_err(|_| HistoryError::Integrity("repack length overflow"))?;
@@ -172,18 +186,27 @@ pub(crate) fn repack_scratch_packs(
             if p_upd.len() != 1 {
                 return Err(HistoryError::Integrity("repack pack update count"));
             }
+            let mut oids: Vec<Vec<u8>> = Vec::with_capacity(updates.len());
+            let mut ngs: Vec<i64> = Vec::with_capacity(updates.len());
+            let mut nrs: Vec<i64> = Vec::with_capacity(updates.len());
             for (oid, ng, nr) in updates {
-                let l_upd = tx.query(
-                    &format!(
-                        "UPDATE {scratch}.object_location \
-                         SET group_number = $1::smallint, record_number = $2::smallint \
-                         WHERE object_id = $3 RETURNING 1"
-                    ),
-                    vec![Param::I64(ng), Param::I64(nr), Param::Bytes(oid)],
-                )?;
-                if l_upd.len() != 1 {
-                    return Err(HistoryError::Integrity("repack locator update count"));
-                }
+                oids.push(oid);
+                ngs.push(ng);
+                nrs.push(nr);
+            }
+            let expected_len = oids.len();
+            let l_upd = tx.typed(
+                &format!(
+                    "UPDATE {scratch}.object_location l \
+                     SET group_number = u.g::smallint, record_number = u.r::smallint \
+                     FROM unnest($1::bytea[], $2::bigint[], $3::bigint[]) u(o, g, r) \
+                     WHERE l.object_id = u.o RETURNING 1"
+                ),
+                &[&oids, &ngs, &nrs],
+                (expected_len as u64) * 48,
+            )?;
+            if l_upd.len() != expected_len {
+                return Err(HistoryError::Integrity("repack locator update count"));
             }
             Ok(())
         })?;
@@ -195,6 +218,13 @@ pub(crate) fn repack_scratch_packs(
             stats.metadata_bytes_saved += saved;
         }
     }
+
+    stage(session, |tx| {
+        tx.batch(&format!(
+            "DROP INDEX IF EXISTS {scratch}.object_location_repack_pack_id"
+        ))?;
+        Ok(())
+    })?;
 
     Ok(stats)
 }

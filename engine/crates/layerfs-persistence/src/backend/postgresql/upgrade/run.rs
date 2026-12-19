@@ -263,7 +263,6 @@ pub(crate) fn upgrade(
         let _stop = Stop(&done);
         #[cfg(feature = "store-fault")]
         crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
-        ensure_object_id_unique_index(&mut client, schema, &mut work)?;
         work.round_trips += 1;
         client.batch_execute(&text).map_err(|e| outcome(&e))
     });
@@ -460,6 +459,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 /// refuses the upgrade when `object_location` has any duplicate `object_id`
 /// (never drops rows), drops any invalid/mismatched leftover index
 /// concurrently, and builds `object_location_object_id` concurrently.
+#[allow(dead_code)]
 fn ensure_object_id_unique_index(
     client: &mut postgres::Client,
     schema: &str,

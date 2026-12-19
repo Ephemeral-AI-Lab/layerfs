@@ -125,8 +125,9 @@ impl Settings {
     /// after pack/row writes and before head check/advance, avoiding tuple-lock
     /// convoys and Store-wide barrier serialization.
     pub(crate) fn branch_lane_row(schema: &str, branch: &[u8]) -> String {
+        let (sl_class, sl_key) = store_lane_key(schema);
         let (br_class, br_key) = branch_key(schema, branch);
-        format!("SELECT pg_advisory_xact_lock({br_class}, {br_key})")
+        format!("SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key}); SELECT pg_advisory_xact_lock({br_class}, {br_key})")
     }
 
     /// Held per-Branch lane for `publish_lane_unmoved` / race-fallback merges:

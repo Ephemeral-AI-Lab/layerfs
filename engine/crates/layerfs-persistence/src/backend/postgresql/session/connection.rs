@@ -549,15 +549,8 @@ impl UploadPoolInner {
 
 impl UploadPool {
     pub(crate) fn new(writable: bool) -> Self {
-        let max_conns = if !writable {
-            0
-        } else {
-            std::env::var("LAYERFS_PG_UPLOAD_CONNS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(8)
-                .min(64)
-        };
+        const UPLOAD_POOL_MAX_CONNS: usize = 8;
+        let max_conns = if !writable { 0 } else { UPLOAD_POOL_MAX_CONNS };
         Self {
             max_conns,
             inner: Mutex::new(UploadPoolInner::default()),
@@ -736,6 +729,9 @@ impl Session {
             .branch_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 64 {
+            map.retain(|k, v| Arc::strong_count(v) > 1 || k.as_slice() == branch);
+        }
         Arc::clone(
             map.entry(branch.to_vec())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),

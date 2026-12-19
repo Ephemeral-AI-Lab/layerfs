@@ -280,13 +280,13 @@ fn recognize_6(context: &mut Context) -> Result<Option<&'static str>, UpgradeErr
     )
 }
 
-/// Step 6 -> 7's statements (#389 stage A): the unique index
-/// `object_location_object_id` is built `CONCURRENTLY` outside the
-/// transaction after the duplicate pre-check and verified in message 2's
-/// `verify` block, so the step inside the transaction only records schema 7.
+/// Step 6 -> 7's statements (#389 stage A / round-3 item 5): builds the
+/// unique index `object_location_object_id`, sequences, and 64-row
+/// `store_totals` atomically inside message 2 under the GC key fence.
 fn apply_6(context: &mut Context) -> Result<(), UpgradeError> {
     context.text.push_str(
-        "CREATE SEQUENCE IF NOT EXISTS history_serial_seq START WITH 1;
+        "CREATE UNIQUE INDEX object_location_object_id ON object_location (object_id);
+         CREATE SEQUENCE IF NOT EXISTS history_serial_seq START WITH 1;
          SELECT setval('history_serial_seq', (SELECT next_history_serial FROM history_meta WHERE id = 1), false);
          CREATE SEQUENCE IF NOT EXISTS binding_hint_seq START WITH 1;
          SELECT setval('binding_hint_seq', coalesce((SELECT max(seq) FROM binding_hint_block), 0) + 1, false);

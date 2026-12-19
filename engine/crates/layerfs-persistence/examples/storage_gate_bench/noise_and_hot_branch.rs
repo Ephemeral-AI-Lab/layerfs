@@ -1,9 +1,9 @@
 //! #389 round-2 acceptance & noise benchmark (`storage_gate_bench noise-bench`):
 //!
-//! 1. `--suite hot-branch`: measures 1鈥?2 writers on ONE hot Branch comparing
+//! 1. `--suite hot-branch`: measures 1-32 writers on ONE hot Branch comparing
 //!    `old-cas` (expected-head CAS + retry) vs `advisory-lock-first` (pack upload
 //!    outside Branch lock, then `pg_advisory_xact_lock(branch_key)` before reading
-//!    head, in-lock merge, and commit 鈥?targeting ~1,300 commits/s with 0 retries).
+//!    head, in-lock merge, and commit - targeting ~1,300 commits/s with 0 retries).
 //! 2. `--suite noise`: runs Group A (32 small-Commit writers on 32 Branches) +
 //!    Group B (8 writers on 1 hot Branch) alongside 1/2/4 slow/large Noise writers
 //!    (`none`, `n1`, `n2`, `n3-old`, `n3-new`, `n4-old`, `n4-new`, `n5`), reporting
@@ -832,7 +832,7 @@ fn run_noise_worker(
         let t0 = Instant::now();
         let res: Result<(), postgres::Error> = match noise_kind.as_str() {
             "n1" => (|| {
-                // N1: Big save 鈥?4 MiB pack + row in one lock-free TX
+                // N1: Big save —4 MiB pack + row in one lock-free TX
                 client.batch_execute(&format!(
                     "BEGIN; SELECT pg_advisory_xact_lock_shared({sl_c}, {sl_k})"
                 ))?;
@@ -843,7 +843,7 @@ fn run_noise_worker(
                 Ok(())
             })(),
             "n2" => (|| {
-                // N2: Slow uploader 鈥?open TX with 400ms trickle delay during pack upload, NO Branch lock
+                // N2: Slow uploader —open TX with 400ms trickle delay during pack upload, NO Branch lock
                 client.batch_execute(&format!(
                     "BEGIN; SELECT pg_advisory_xact_lock_shared({sl_c}, {sl_k})"
                 ))?;
