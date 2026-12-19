@@ -113,8 +113,8 @@ fn message_two_is_one_query_frame_and_one_wait() {
     assert!(matches!(error, UpgradeError::Busy(_)), "{error:?}");
     assert_eq!(
         wire(&tap),
-        (1, 4, 0),
-        "refused in message 2: 1 connection, 4 Query frames"
+        (1, 2, 0),
+        "refused in message 2: 1 connection, 2 Query frames"
     );
     holder.batch_execute("ROLLBACK").unwrap();
     assert_eq!(version(&db), 3);
