@@ -1,6 +1,8 @@
 //! One operation's original failures over batched public Store demands.
 use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
+use layerfs_content::{
+    AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
+};
 use layerfs_history::{HistoryError, ReserveRequest, WorkspaceId};
 use layerfs_storage::{read::CapturedLocators, StorageError};
 use layerfs_vfs::{
@@ -323,6 +325,19 @@ impl StorePorts {
         })
         .map_err(|error| error.object_demand())
     }
+    /// [`Self::objects`] with each object carrying the identity its bytes
+    /// were hashed to where Storage read them.
+    fn objects_verified(
+        &self,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> ContentResult<Vec<VerifiedObject>> {
+        self.attempt(|| {
+            let reader = self.reader()?;
+            reader.objects_verified(ids, self.captured_reads.as_ref(), budget)
+        })
+        .map_err(|error| error.object_demand())
+    }
 }
 impl AuthenticatedObjects for StorePorts {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
@@ -339,12 +354,33 @@ impl AuthenticatedObjects for StorePorts {
     ) -> ContentResult<Vec<Vec<u8>>> {
         self.objects(ids, bytes)
     }
+    fn read_verified_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedObject>> {
+        self.objects_verified(ids, usize::MAX)
+    }
+    fn read_verified_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<VerifiedObject>> {
+        self.objects_verified(ids, bytes)
+    }
 }
 impl SiblingReads for StorePorts {
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        Ok(self
+            .read_siblings_verified(ids)?
+            .into_iter()
+            .map(|result| result.map(VerifiedObject::into_bytes))
+            .collect())
+    }
+    fn read_siblings_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
         let results = self
             .attempt(|| {
-                let results = each(ids.len(), self.reader()?.objects_each(ids)?)?;
+                let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
                 if let Some(Err(cause)) = results.first() {
                     return Err(cause.clone());
                 }

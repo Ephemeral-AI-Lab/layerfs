@@ -235,7 +235,7 @@ impl State<'_> {
                     decoded: &mut self.groups,
                 }),
             )?;
-            let stored = PoolingLeaf::decode(&canonical)?;
+            let stored = PoolingLeaf::decode(canonical.as_bytes())?;
             for (row, pooled) in stored.rows().iter().zip(leaf::rows(&body)?) {
                 known.entry(row.value).or_insert(pooled.ordinal);
             }

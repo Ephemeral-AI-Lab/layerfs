@@ -11,6 +11,7 @@ mod id;
 mod lru;
 mod output;
 mod predecessor;
+mod verified;
 
 pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
@@ -31,3 +32,4 @@ pub use output::{DiscardingConsumer, FinalizedConsumer, FinalizedObject, ObjectP
 pub use predecessor::{
     AdvisoryPredecessor, AdvisoryPredecessors, PredecessorProvenance, MAXIMUM_ADVISORY_PREDECESSORS,
 };
+pub use verified::VerifiedObject;

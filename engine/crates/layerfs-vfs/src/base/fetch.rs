@@ -10,7 +10,9 @@ use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
+use layerfs_content::{
+    AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -113,6 +115,29 @@ pub struct ClientWork {
 /// failure in the operation's custody; sibling-only errors stay per object.
 pub trait SiblingReads: Send + Sync {
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>>;
+
+    /// [`Self::read_siblings`] with each object carrying the identity its
+    /// bytes were hashed to where they were read
+    /// ([`AuthenticatedObjects::read_verified_each`]). The default verifies
+    /// the answers; a port whose reads already hash them overrides this and
+    /// answers its own result.
+    fn read_siblings_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
+        let values = self.read_siblings(ids)?;
+        if values.len() != ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: values.len(),
+            });
+        }
+        Ok(values
+            .into_iter()
+            .zip(ids)
+            .map(|(value, id)| value.and_then(|bytes| VerifiedObject::verify(*id, bytes)))
+            .collect())
+    }
 }
 
 /// A runtime-backed authenticated object provider with bounded immutable caching.
@@ -300,8 +325,8 @@ impl CanonicalClient {
         // One attempt, outside the cache lock. A demand-wide failure cannot
         // be attributed to a sibling and is returned without resending.
         let values = match &self.sibling_reads {
-            Some(reads) => reads.read_siblings(&batch)?,
-            None => self.source.read_canonical_each(&batch)?,
+            Some(reads) => reads.read_siblings_verified(&batch)?,
+            None => self.source.read_verified_each(&batch)?,
         };
         if values.len() != batch.len() {
             return Err(ContentError::BatchCardinality {
@@ -312,16 +337,16 @@ impl CanonicalClient {
         let mut items = batch.into_iter().zip(values);
         let (_, demanded) = items.next().ok_or(ContentError::MissingObject)?;
         let canonical = demanded?;
-        authenticate(root, &canonical)?;
-        let whole = layerfs_content::whole_file_payload(&canonical)?.is_some();
+        check_verified(root, &canonical)?;
+        let whole = layerfs_content::whole_file_payload(canonical.as_bytes())?.is_some();
         let mut bytes = canonical.len();
         let siblings: Vec<_> = items
             .filter_map(|(id, result)| {
                 let value = result.ok()?;
                 if bytes.saturating_add(value.len())
                     > super::streams::SIBLING_PREFETCH_BYTES as usize
-                    || authenticate(id, &value).is_err()
-                    || layerfs_content::whole_file_payload(&value)
+                    || check_verified(id, &value).is_err()
+                    || layerfs_content::whole_file_payload(value.as_bytes())
                         .ok()
                         .flatten()
                         .is_none()
@@ -335,19 +360,19 @@ impl CanonicalClient {
 
         let mut state = self.state()?;
         let mut observed = Acquired::default();
-        observed.add(&canonical);
+        observed.add(canonical.as_bytes());
         if whole {
-            retain_probation(&mut state, root, &canonical, true);
+            retain_probation(&mut state, root, canonical.as_bytes(), true);
         } else {
-            let evictions = state.cache.insert(root, &canonical);
+            let evictions = state.cache.insert(root, canonical.as_bytes());
             state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
         for (id, value) in siblings {
-            observed.add(&value);
-            retain_probation(&mut state, id, &value, false);
+            observed.add(value.as_bytes());
+            retain_probation(&mut state, id, value.as_bytes(), false);
         }
         observed.record(&mut state.work);
-        Ok(Some(canonical))
+        Ok(Some(canonical.into_bytes()))
     }
 
     /// Bounded cumulative acquisition counters and logical cache charge.
@@ -506,7 +531,8 @@ impl CanonicalClient {
         }
     }
     /// Demands the `ids` the cache lacks in one upstream batch and caches
-    /// them, checked as any demanded object is; a failed batch caches none.
+    /// them, each checked against the identity demanded for it, as any
+    /// demanded object is; a failed batch caches none.
     pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
         let wanted: Vec<ObjectId> = {
             let mut state = self.state()?;
@@ -526,7 +552,7 @@ impl CanonicalClient {
             return Ok(());
         }
         // No cache lock spans transport, provider service or authentication.
-        let fetched = self.source.read_canonical_batch(&wanted)?;
+        let fetched = self.source.read_verified_batch(&wanted)?;
         if fetched.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {
                 requested: wanted.len(),
@@ -535,7 +561,7 @@ impl CanonicalClient {
         }
         let mut bytes = 0_usize;
         for (id, value) in wanted.iter().zip(&fetched) {
-            authenticate(*id, value)?;
+            check_verified(*id, value)?;
             bytes = bytes
                 .checked_add(value.len())
                 .ok_or(ContentError::LengthOverflow)?;
@@ -550,9 +576,9 @@ impl CanonicalClient {
         let mut state = self.state()?;
         let mut observed = Acquired::default();
         for (id, value) in wanted.into_iter().zip(fetched) {
-            let evictions = state.cache.insert(id, &value);
+            let evictions = state.cache.insert(id, value.as_bytes());
             state.work.evictions = state.work.evictions.saturating_add(evictions);
-            observed.add(&value);
+            observed.add(value.as_bytes());
         }
         observed.record(&mut state.work);
         Ok(())
@@ -686,7 +712,7 @@ impl AuthenticatedObjects for CanonicalClient {
     }
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.demand(ids, DEMAND_BYTES, |misses, _| {
-            self.source.read_canonical_batch(misses)
+            self.source.read_verified_batch(misses)
         })
     }
 
@@ -724,7 +750,7 @@ impl AuthenticatedObjects for CanonicalClient {
     ) -> ContentResult<Vec<Vec<u8>>> {
         let limit = bytes.min(DEMAND_BYTES);
         self.demand(ids, limit, |misses, left| {
-            self.source.read_canonical_batch_within(misses, left, scope)
+            self.source.read_verified_batch_within(misses, left, scope)
         })
     }
 }
@@ -732,12 +758,13 @@ impl AuthenticatedObjects for CanonicalClient {
 impl CanonicalClient {
     /// One demand: hits from the cache, misses from `upstream` in one
     /// batch, the whole within `limit` canonical bytes; `upstream` is given
-    /// what the hits left of it.
+    /// what the hits left of it. A miss is hashed where `upstream` read it
+    /// and only compared with the identity demanded for it here.
     fn demand(
         &self,
         ids: &[ObjectId],
         limit: usize,
-        upstream: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<Vec<u8>>>,
+        upstream: impl FnOnce(&[ObjectId], usize) -> ContentResult<Vec<VerifiedObject>>,
     ) -> ContentResult<Vec<Vec<u8>>> {
         if ids.len() > DEMAND_IDS {
             return Err(ContentError::BoundedCapacityExceeded {
@@ -788,9 +815,9 @@ impl CanonicalClient {
                     returned: fetched.len(),
                 });
             }
-            for ((index, id), value) in misses.iter().zip(fetched) {
-                authenticate(*id, &value)?;
-                values[*index] = Some(value);
+            for ((index, id), object) in misses.iter().zip(fetched) {
+                check_verified(*id, &object)?;
+                values[*index] = Some(object.into_bytes());
             }
         }
         let mut result = Vec::with_capacity(ids.len());
@@ -830,14 +857,17 @@ impl CanonicalClient {
     }
 }
 
-fn authenticate(id: ObjectId, bytes: &[u8]) -> ContentResult<()> {
-    if bytes.len() > CANONICAL_BYTES {
+/// A fetched object against the identity demanded for it. The object's own
+/// identity is the hash of its bytes, taken once where they were read, so
+/// nothing is hashed here.
+fn check_verified(id: ObjectId, object: &VerifiedObject) -> ContentResult<()> {
+    if object.len() > CANONICAL_BYTES {
         return Err(ContentError::ObjectLimitExceeded {
             limit: CANONICAL_BYTES,
-            actual: bytes.len(),
+            actual: object.len(),
         });
     }
-    if ObjectId::for_bytes(bytes) != id {
+    if object.id() != id {
         return Err(ContentError::IdentityMismatch);
     }
     Ok(())

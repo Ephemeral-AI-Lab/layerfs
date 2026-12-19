@@ -20,7 +20,7 @@
 //! role: an authoritative locator's, or, for an element a chain hint located
 //! (#758), the role its authenticated page header declares.
 
-use layerfs_content::{ObjectId, ObjectRole};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
 use crate::encoding::pool::{delta, leaf, PoolReader};
@@ -29,7 +29,7 @@ use crate::location::ObjectLocation;
 use crate::location::Source;
 use crate::policy::StorageCapacities;
 
-use super::memo::Known;
+use super::memo::{Element, Known};
 use super::read::PooledCaches;
 
 /// True for the roles whose records may be a COPY/INSERT program against a
@@ -162,7 +162,7 @@ impl PoolReader {
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
         caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<(Vec<u8>, BranchChain)> {
+    ) -> StorageResult<(VerifiedObject, BranchChain)> {
         let mut suspect = false;
         let result = self.reconstruct_branch(
             connection,
@@ -214,7 +214,7 @@ impl PoolReader {
         root: ObjectLocation,
         mut caches: Option<PooledCaches<'_>>,
         suspect: &mut bool,
-    ) -> StorageResult<(Vec<u8>, BranchChain)> {
+    ) -> StorageResult<(VerifiedObject, BranchChain)> {
         if !is_program_role(root.role) {
             return Err(StorageError::Integrity("branch record role"));
         }
@@ -311,7 +311,10 @@ impl PoolReader {
             encoded: known.as_ref().map_or(0, |(_, held)| held.encoded),
         };
         let mut highest_pack = known.as_ref().map_or(0, |(_, held)| held.highest_pack);
-        let mut page: Option<(ObjectId, Vec<u8>)> = known.map(|(id, held)| (id, held.bytes));
+        let mut page: Option<VerifiedObject> = match known {
+            Some((_, held)) => Some(held.page()?),
+            None => None,
+        };
         let mut applies = 0_u64;
         // The first hinted element, root first: it and every element below
         // it were located through a record not yet authenticated.
@@ -345,26 +348,25 @@ impl PoolReader {
                     count,
                     instructions,
                 } => {
-                    let (base_id, base_page) = page
+                    let base_page = page
                         .as_ref()
                         .ok_or(StorageError::Integrity("branch delta without base"))?;
-                    if base != *base_id {
+                    if base != base_page.id() {
                         return Err(StorageError::Integrity("branch delta base identity"));
                     }
                     if output_length != location.canonical_length {
                         return Err(StorageError::Integrity("branch delta length"));
                     }
                     applies += 1;
-                    delta::apply(base_page, instructions, count, output_length)?
+                    delta::apply(base_page.as_bytes(), instructions, count, output_length)?
                 }
             };
             if decoded.len() != location.canonical_length {
                 return Err(StorageError::Integrity("branch canonical length"));
             }
-            if ObjectId::for_bytes(&decoded) != location.object_id {
-                return Err(StorageError::Integrity("branch canonical identity"));
-            }
-            if *from_hint && declared_role(&decoded) != Some(root.role) {
+            let verified = VerifiedObject::verify(location.object_id, decoded)
+                .map_err(|_| StorageError::Integrity("branch canonical identity"))?;
+            if *from_hint && declared_role(verified.as_bytes()) != Some(root.role) {
                 return Err(StorageError::Integrity("branch chain role"));
             }
             highest_pack = highest_pack.max(location.pack_id);
@@ -374,7 +376,7 @@ impl PoolReader {
                     location.object_id,
                     Known {
                         role: root.role,
-                        bytes: decoded.clone(),
+                        element: Element::Page(verified.clone()),
                         depth: u8::try_from(below + position)
                             .map_err(|_| StorageError::Integrity("branch chain depth"))?,
                         canonical: work.canonical,
@@ -383,17 +385,17 @@ impl PoolReader {
                     },
                 );
             }
-            page = Some((location.object_id, decoded));
+            page = Some(verified);
         }
         let applied = match root.role {
             ObjectRole::InodeBranch => &mut self.counters.branch_delta_applies,
             _ => &mut self.counters.page_delta_applies,
         };
         *applied = applied.saturating_add(applies);
-        let (id, canonical) = page.ok_or(StorageError::Integrity("branch chain empty"))?;
-        if id != root.object_id {
+        let page = page.ok_or(StorageError::Integrity("branch chain empty"))?;
+        if page.id() != root.object_id {
             return Err(StorageError::Integrity("branch canonical root"));
         }
-        Ok((canonical, work))
+        Ok((page, work))
     }
 }

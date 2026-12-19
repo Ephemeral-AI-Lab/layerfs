@@ -22,16 +22,27 @@
 //! Owner: the reader, and through it the reader's operation. Bound: the byte
 //! limit the owner chose, in two generations; when the young one reaches half
 //! the limit the old one is dropped. Release: with the reader.
-use layerfs_content::{ObjectId, ObjectRole};
+use crate::error::{StorageError, StorageResult};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 use std::collections::HashMap;
+
+/// What a held element keeps: a program page with the identity its bytes
+/// were checked against, or a pooled leaf's physical body, which is not a
+/// canonical object and has no identity of its own.
+#[derive(Clone, Debug)]
+pub(super) enum Element {
+    /// The canonical page of a program role.
+    Page(VerifiedObject),
+    /// The physical body of a pooled inode leaf.
+    Body(Vec<u8>),
+}
 
 /// One rebuilt chain element and the chain below it.
 #[derive(Clone, Debug)]
 pub(super) struct Known {
     /// The role every element of the chain has.
     pub(super) role: ObjectRole,
-    /// A program page's canonical bytes, or a pooled leaf's physical body.
-    pub(super) bytes: Vec<u8>,
+    pub(super) element: Element,
     /// Dependency edges below this element.
     pub(super) depth: u8,
     /// Canonical bytes of the chain, this element included.
@@ -40,6 +51,32 @@ pub(super) struct Known {
     pub(super) encoded: u64,
     /// The highest pack any element of the chain is stored in.
     pub(super) highest_pack: i64,
+}
+
+impl Known {
+    /// The program page this element is.
+    pub(super) fn page(self) -> StorageResult<VerifiedObject> {
+        match self.element {
+            Element::Page(page) => Ok(page),
+            Element::Body(_) => Err(StorageError::Integrity("chain memo element")),
+        }
+    }
+
+    /// The physical body this pooled leaf is.
+    pub(super) fn body(self) -> StorageResult<Vec<u8>> {
+        match self.element {
+            Element::Body(body) => Ok(body),
+            Element::Page(_) => Err(StorageError::Integrity("chain memo element")),
+        }
+    }
+
+    /// Bytes the memo keeps for this element.
+    fn byte_len(&self) -> usize {
+        match &self.element {
+            Element::Page(page) => page.len(),
+            Element::Body(body) => body.len(),
+        }
+    }
 }
 
 /// A byte-bounded memo of [`Known`] elements by identity.
@@ -86,7 +123,7 @@ impl ChainMemo {
 
     /// Keeps one element whose canonical identity the reader has checked.
     pub(super) fn insert(&mut self, id: ObjectId, known: Known) {
-        if known.bytes.len() > self.limit / 2 || self.young.contains_key(&id) {
+        if known.byte_len() > self.limit / 2 || self.young.contains_key(&id) {
             return;
         }
         self.old.remove(&id);
@@ -94,11 +131,11 @@ impl ChainMemo {
     }
 
     fn admit(&mut self, id: ObjectId, known: Known) {
-        if self.young_bytes + known.bytes.len() > self.limit / 2 {
+        if self.young_bytes + known.byte_len() > self.limit / 2 {
             self.old = std::mem::take(&mut self.young);
             self.young_bytes = 0;
         }
-        self.young_bytes += known.bytes.len();
+        self.young_bytes += known.byte_len();
         self.young.insert(id, known);
     }
 }

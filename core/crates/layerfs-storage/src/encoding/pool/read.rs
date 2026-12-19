@@ -16,10 +16,10 @@ use crate::location::Source;
 use layerfs_content::inode_leaf::{
     decode_pooled_body, rebuild_leaf, INODE_VALUE_BYTES, MAXIMUM_LEAF_ROWS,
 };
-use layerfs_content::ObjectId;
+use layerfs_content::{ObjectId, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
-use crate::encoding::pool::memo::{ChainMemo, Known};
+use crate::encoding::pool::memo::{ChainMemo, Element, Known};
 use crate::encoding::pool::{delta, leaf, PoolReadCounters};
 use crate::encoding::GroupCache;
 use crate::error::{StorageError, StorageResult};
@@ -288,7 +288,7 @@ impl PoolReader {
             encoded_work = held.encoded;
             depth = held.depth.saturating_add(1);
             highest_pack = held.highest_pack;
-            bodies.push(held.bytes);
+            bodies.push(held.body()?);
         }
         for location in chain.iter().rev() {
             let record = self.record(connection, workspace, location, caches.as_mut())?;
@@ -548,7 +548,7 @@ impl PoolReader {
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
         caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
+    ) -> StorageResult<(Vec<u8>, VerifiedObject)> {
         self.reconstruct_leaf(connection, capacities, ceiling, workspace, root, caches)
     }
 
@@ -560,7 +560,7 @@ impl PoolReader {
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
         caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<(Vec<u8>, Vec<u8>)> {
+    ) -> StorageResult<(Vec<u8>, VerifiedObject)> {
         if root.role != layerfs_content::ObjectRole::InodeLeaf {
             return Err(StorageError::Integrity("pooled record role"));
         }
@@ -598,7 +598,7 @@ impl PoolReader {
                     location.object_id,
                     Known {
                         role: root.role,
-                        bytes: body.clone(),
+                        element: Element::Body(body.clone()),
                         depth: facts.depth,
                         canonical: facts.canonical,
                         encoded: facts.encoded,
@@ -771,7 +771,7 @@ impl PoolReader {
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
         caches: Option<PooledCaches<'_>>,
-    ) -> StorageResult<Vec<u8>> {
+    ) -> StorageResult<VerifiedObject> {
         if caches.is_some() && root.pack_id > ceiling {
             return Err(StorageError::VisibilityCeiling {
                 pack_id: root.pack_id,
@@ -789,7 +789,7 @@ fn canonical_from_body(
     root: ObjectLocation,
     body: &[u8],
     stored: &BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
-) -> StorageResult<Vec<u8>> {
+) -> StorageResult<VerifiedObject> {
     let (prefix, rows) = decode_pooled_body(body)?;
     let values = rows
         .iter()
@@ -804,10 +804,8 @@ fn canonical_from_body(
     if canonical.len() != root.canonical_length {
         return Err(StorageError::Integrity("pooled canonical length"));
     }
-    if ObjectId::for_bytes(&canonical) != root.object_id {
-        return Err(StorageError::Integrity("pooled canonical identity"));
-    }
-    Ok(canonical)
+    VerifiedObject::verify(root.object_id, canonical)
+        .map_err(|_| StorageError::Integrity("pooled canonical identity"))
 }
 /// The direct base identity one pooled leaf record names, or `None` when FULL.
 ///
