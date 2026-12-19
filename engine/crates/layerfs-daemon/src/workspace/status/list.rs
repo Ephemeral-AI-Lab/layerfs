@@ -51,7 +51,7 @@ impl Service {
                 let observed = self
                     .job(route, |client, route| client.observe_state(route))
                     .ok();
-                let pending = matches!(workspace.pending_conflicts(), Ok(Some(_)));
+                let pending = matches!(workspace.has_pending_merge(), Ok(true));
                 WorkspaceView {
                     workspace: layerfs_store_service::lookup::hex(&workspace.identity().to_bytes()),
                     namespace: route.namespace(),

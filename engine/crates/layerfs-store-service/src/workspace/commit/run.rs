@@ -207,10 +207,7 @@ impl BoundWorkspace {
                 && state.captured.is_none()
                 && state.consolidating.is_none()
                 && state.base_root == local.to_bytes()
-                && self
-                    .pending_conflicts()
-                    .map_err(CommitError::Workspace)?
-                    .is_none()
+                && !self.has_pending_merge().map_err(CommitError::Workspace)?
             {
                 let current = phase(timing, "uptodate.head", || {
                     self.store

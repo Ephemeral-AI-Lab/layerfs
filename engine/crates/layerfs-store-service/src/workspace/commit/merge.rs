@@ -84,6 +84,17 @@ impl BoundWorkspace {
             .map(|pending| pending.conflicted.clone()))
     }
 
+    /// Whether a pending merge is installed and not yet committed, read
+    /// without copying its paths: `Ok(true)` exactly when
+    /// [`Self::pending_conflicts`] answers `Some`, an empty list included.
+    pub fn has_pending_merge(&self) -> Result<bool, WorkspaceError> {
+        Ok(self
+            .pending
+            .lock()
+            .map_err(|_| WorkspaceError::BindingPoisoned)?
+            .is_some())
+    }
+
     /// Refuses a candidate whose previously conflicted files still hold a
     /// complete marker block.
     pub(super) fn refuse_markers(
