@@ -1,0 +1,77 @@
+//! Canonical bytes together with the identity they were hashed to.
+//!
+//! An object is authenticated once, where its bytes are rebuilt or arrive
+//! from a Store. [`VerifiedObject`] carries that answer on: its identity is
+//! computed from the bytes it keeps, by its own constructors and nowhere
+//! else, and nothing reaches those bytes to change them afterwards. So
+//! comparing [`VerifiedObject::id`] with an expected identity answers what
+//! hashing the bytes a second time would.
+
+use crate::error::{ContentError, ContentResult};
+use crate::object::ObjectId;
+use crate::policy::MAX_CANONICAL_OBJECT_BYTES;
+
+/// Canonical bytes and the identity they hash to.
+///
+/// Only [`Self::hash`] and [`Self::verify`] build one, and each hashes the
+/// bytes it keeps. The bytes are handed out read-only or moved out whole, so
+/// the identity stays the hash of exactly these bytes for the object's life.
+#[derive(Clone, Debug)]
+pub struct VerifiedObject {
+    id: ObjectId,
+    bytes: Vec<u8>,
+}
+
+impl VerifiedObject {
+    /// `bytes` and the identity they hash to ([`ObjectId::for_bytes`]).
+    pub fn hash(bytes: Vec<u8>) -> Self {
+        Self {
+            id: ObjectId::for_bytes(&bytes),
+            bytes,
+        }
+    }
+
+    /// `bytes` as the object `expected`, when they are no larger than a
+    /// canonical object may be and hash to `expected`; else
+    /// [`ContentError::ObjectLimitExceeded`] or
+    /// [`ContentError::IdentityMismatch`]. The ceiling is checked first, so
+    /// oversized bytes are refused without being hashed.
+    pub fn verify(expected: ObjectId, bytes: Vec<u8>) -> ContentResult<Self> {
+        if bytes.len() > MAX_CANONICAL_OBJECT_BYTES {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: MAX_CANONICAL_OBJECT_BYTES,
+                actual: bytes.len(),
+            });
+        }
+        let object = Self::hash(bytes);
+        if object.id != expected {
+            return Err(ContentError::IdentityMismatch);
+        }
+        Ok(object)
+    }
+
+    /// The identity of the canonical bytes.
+    pub const fn id(&self) -> ObjectId {
+        self.id
+    }
+
+    /// The canonical bytes, including the envelope.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Canonical length in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether the canonical bytes are empty.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Moves the canonical bytes out.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}

@@ -11,10 +11,14 @@ mod id;
 mod lru;
 mod output;
 mod predecessor;
+mod verified;
 
 pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
-pub use access::{lengths_known_or_asked, AuthenticatedObjects};
+pub use access::{
+    default_verified_fallbacks, lengths_known_or_asked, verify_default_fallback,
+    AuthenticatedObjects,
+};
 pub use codec::{
     canonical_len, decode_bytes_object, encode_bytes_object, encode_bytes_object_to, BYTES_KIND,
     HEADER_LEN, MAX_PAYLOAD_BYTES, OBJECT_MAGIC, VALUE_LEN_BYTES,
@@ -31,3 +35,4 @@ pub use output::{DiscardingConsumer, FinalizedConsumer, FinalizedObject, ObjectP
 pub use predecessor::{
     AdvisoryPredecessor, AdvisoryPredecessors, PredecessorProvenance, MAXIMUM_ADVISORY_PREDECESSORS,
 };
+pub use verified::VerifiedObject;

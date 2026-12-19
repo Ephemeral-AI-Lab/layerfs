@@ -92,6 +92,7 @@ const PROVIDER_DEFECTS: &[&str] = &[
     "unrequested inode value",
     "metadata ordinal missing",
     "content index over slot bound",
+    "chain memo element",
 ];
 
 /// Whether `error` may come from a stale hint: an object, pack or record that

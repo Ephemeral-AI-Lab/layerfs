@@ -5,9 +5,25 @@ use super::{
     CapturedLocators, LocatorMode,
 };
 use crate::{error::StorageResult, storage::Storage};
-use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
+use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId, VerifiedObject};
 use layerfs_telemetry::timer::TimingScope;
 use std::{cell::RefCell, sync::Arc};
+
+/// The canonical bytes of each object, in order.
+fn bytes(objects: Vec<VerifiedObject>) -> Vec<Vec<u8>> {
+    objects
+        .into_iter()
+        .map(VerifiedObject::into_bytes)
+        .collect()
+}
+
+/// Each object's own result, as canonical bytes.
+fn bytes_each(objects: Vec<StorageResult<VerifiedObject>>) -> Vec<StorageResult<Vec<u8>>> {
+    objects
+        .into_iter()
+        .map(|object| object.map(VerifiedObject::into_bytes))
+        .collect()
+}
 
 /// One operation's decode arena and bounded group/pooled-value caches.
 pub struct Reader<'a> {
@@ -39,6 +55,15 @@ impl<'a> Reader<'a> {
         ids: &[ObjectId],
         budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
+        Ok(bytes(self.read_objects_within_verified(ids, budget)?))
+    }
+    /// [`Self::read_objects_within`], each object carrying the identity its
+    /// bytes were hashed to in this read, the only hash of them.
+    pub fn read_objects_within_verified(
+        &self,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> StorageResult<Vec<VerifiedObject>> {
         let _serve = self
             .after_save
             .then(|| self.storage.source.serving_published());
@@ -79,6 +104,14 @@ impl Reader<'_> {
         &self,
         ids: &[ObjectId],
     ) -> StorageResult<Vec<StorageResult<Vec<u8>>>> {
+        Ok(bytes_each(self.read_objects_each_verified(ids)?))
+    }
+    /// [`Self::read_objects_each`], each object carrying the identity its
+    /// bytes were hashed to in this read, as [`Self::read_objects_within_verified`].
+    pub fn read_objects_each_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> StorageResult<Vec<StorageResult<VerifiedObject>>> {
         let _serve = self
             .after_save
             .then(|| self.storage.source.serving_published());
@@ -141,8 +174,13 @@ impl Storage {
         budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
         let ReadCache(workspace, kept) = cache;
-        kept.0
-            .read(workspace, &self.source, &self.capacities(), ids, budget)
+        Ok(bytes(kept.0.read(
+            workspace,
+            &self.source,
+            &self.capacities(),
+            ids,
+            budget,
+        )?))
     }
     /// [`Reader::canonical_lengths`] for any reader of this Storage: it
     /// keeps no caches of its own.
@@ -163,6 +201,16 @@ impl Storage {
         ids: &[ObjectId],
         budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
+        Ok(bytes(self.read_kept_verified(kept, ids, budget)?))
+    }
+    /// [`Self::read_kept`], each object carrying the identity its bytes were
+    /// hashed to in this read, as [`Reader::read_objects_within_verified`].
+    pub fn read_kept_verified(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+        budget: usize,
+    ) -> StorageResult<Vec<VerifiedObject>> {
         let mut workspace = Decoder::new()?;
         kept.0.read(
             &mut workspace,
@@ -181,11 +229,24 @@ impl Storage {
         locators: &Arc<CapturedLocators>,
         budget: usize,
     ) -> StorageResult<Vec<Vec<u8>>> {
+        Ok(bytes(self.read_captured_kept_verified(
+            kept, ids, locators, budget,
+        )?))
+    }
+    /// [`Self::read_captured_kept`], each object carrying the identity its
+    /// bytes were hashed to in this read, as [`Self::read_kept_verified`].
+    pub fn read_captured_kept_verified(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+        locators: &Arc<CapturedLocators>,
+        budget: usize,
+    ) -> StorageResult<Vec<VerifiedObject>> {
         let _paired = self.source.pairing_inode_values(true);
         let _locators = self
             .source
             .scoped_locators(Some(LocatorMode::Record(locators.clone())));
-        self.read_kept(kept, ids, budget)
+        self.read_kept_verified(kept, ids, budget)
     }
     /// [`Reader::file_lengths`] through kept caches and a fresh arena.
     pub fn lengths_kept(&self, kept: &mut KeptReads, ids: &[ObjectId]) -> StorageResult<Vec<u64>> {
@@ -200,8 +261,12 @@ impl Storage {
         ids: &[ObjectId],
     ) -> StorageResult<Vec<StorageResult<Vec<u8>>>> {
         let ReadCache(workspace, kept) = cache;
-        kept.0
-            .read_each(workspace, &self.source, &self.capacities(), ids)
+        Ok(bytes_each(kept.0.read_each(
+            workspace,
+            &self.source,
+            &self.capacities(),
+            ids,
+        )?))
     }
     /// [`Reader::file_lengths_each`] through caller-kept caches.
     pub fn lengths_each_with(
@@ -217,6 +282,15 @@ impl Storage {
         kept: &mut KeptReads,
         ids: &[ObjectId],
     ) -> StorageResult<Vec<StorageResult<Vec<u8>>>> {
+        Ok(bytes_each(self.read_each_kept_verified(kept, ids)?))
+    }
+    /// [`Self::read_each_kept`], each object carrying the identity its bytes
+    /// were hashed to in this read, as [`Reader::read_objects_each_verified`].
+    pub fn read_each_kept_verified(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+    ) -> StorageResult<Vec<StorageResult<VerifiedObject>>> {
         let mut workspace = Decoder::new()?;
         kept.0
             .read_each(&mut workspace, &self.source, &self.capacities(), ids)
@@ -249,5 +323,30 @@ impl AuthenticatedObjects for Reader<'_> {
     }
     fn reads_each_at_once(&self) -> bool {
         true
+    }
+    fn read_verified_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedObject>> {
+        self.read_objects_within_verified(ids, usize::MAX)
+            .map_err(crate::error::provider_error)
+    }
+    fn read_verified_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        _scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<VerifiedObject>> {
+        self.read_objects_within_verified(ids, bytes)
+            .map_err(crate::error::provider_error)
+    }
+    fn read_verified_each(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
+        let each = self
+            .read_objects_each_verified(ids)
+            .map_err(crate::error::provider_error)?;
+        Ok(each
+            .into_iter()
+            .map(|read| read.map_err(crate::error::provider_error))
+            .collect())
     }
 }
