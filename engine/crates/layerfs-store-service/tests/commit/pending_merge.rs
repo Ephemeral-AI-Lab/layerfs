@@ -9,8 +9,11 @@
 //! Two answers are not driven here. `BindingPoisoned` needs a thread to
 //! unwind under the pending lock, and nothing done under it can unwind, so no
 //! public call poisons it. A merge with no conflicted path (a writeback
-//! fold-back, `resolve.rs`) needs a lost or refused publication:
-//! `writer_reopen::fold_back_verdicts` covers that path on PostgreSQL.
+//! fold-back with no conflict before it, `resolve.rs`) needs a refused
+//! install over a live kernel mount: the Linux mount tests
+//! `layerfs-daemon` `writeback_faults4` (`lifecycle.rs`) drive it.
+//! `writer_reopen::fold_back_verdicts` folds back over an existing conflict
+//! on `/a.txt`, so its list is never empty.
 use crate::{live, support};
 use layerfs_history::CommitOutcome;
 use layerfs_store_service::store::{
