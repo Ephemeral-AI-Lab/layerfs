@@ -155,6 +155,12 @@ a Layer) and leaves the next match available. The lookup scans each mapping
 entry at most once and checks every line on the page, including those with
 an owner. It uses constant extra space beyond the mapping.
 
+In a coarse comparison the lines awaiting an owner keep that order too:
+lines before the changed middle keep their numbers, and lines after it
+shift by one offset. Blame finds each one's byte range in one walk of the
+newer text that stops after the last of them, so a page near the start of
+a large file does not walk the rest of it.
+
 | Part | Rule | Source |
 | --- | --- | --- |
 | First parents | A Commit's parent, or its base Layer; a Layer's source Commit, else its parent Layer. | [`blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs), [`operator/files.rs`](../../../../engine/crates/layerfs-store-service/src/families/operator/files.rs) |

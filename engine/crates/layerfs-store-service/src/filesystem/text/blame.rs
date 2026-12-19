@@ -44,6 +44,14 @@ struct Track {
     clipped: bool,
     owner: Option<SdkValue>,
 }
+/// Whether the unowned tracks' numbers strictly increase; both comparison paths keep it.
+fn pending_in_order(tracks: &[Track]) -> bool {
+    tracks
+        .iter()
+        .filter(|t| t.owner.is_none())
+        .map(|t| t.number)
+        .is_sorted_by(|a, b| a < b)
+}
 struct Text {
     lines: u64,
     prefix: Vec<String>,
@@ -307,6 +315,9 @@ pub fn blame(
                 let b = new.prefix.iter().map(String::as_str).collect::<Vec<_>>();
                 coarse |= !diff_exact(&a, &b);
                 let mapping = match_lines(&a, &b);
+                // `match_lines` yields increasing indices; the cursor below relies on it.
+                debug_assert!(mapping.iter().flatten().is_sorted_by(|x, y| x < y));
+                debug_assert!(pending_in_order(&tracks));
                 // Matches and unowned tracks stay in line order across revisions.
                 // An inserted line must leave the next higher match for a later track.
                 let mut matches = mapping
@@ -329,21 +340,27 @@ pub fn blame(
                 coarse = true;
                 let (prefix, suffix) = equal_edges(reader, current, older)?;
                 let size = root::size_in(reader, &current)?;
+                debug_assert!(pending_in_order(&tracks));
+                // One forward cursor over the pending lines, stopping after the last one.
+                let mut wanted = tracks
+                    .iter()
+                    .filter(|t| t.owner.is_none())
+                    .map(|t| t.number)
+                    .peekable();
                 let (mut offset, mut ranges) = (0u64, Vec::new());
                 window::lines(reader, &current, 0, 1, |n, line| {
                     let start = offset;
                     offset += line.bytes;
-                    if tracks.iter().any(|t| t.owner.is_none() && t.number == n) {
-                        ranges.push((n, start, offset));
+                    if wanted.next_if_eq(&n).is_some() {
+                        ranges.push((start, offset));
                     }
-                    Ok(true)
+                    Ok(wanted.peek().is_some())
                 })?;
-                for t in tracks.iter_mut().filter(|t| t.owner.is_none()) {
-                    let (_, start, end) = ranges
-                        .iter()
-                        .find(|(n, _, _)| *n == t.number)
-                        .copied()
-                        .ok_or_else(|| args::failed("blame line mapping"))?;
+                if wanted.peek().is_some() {
+                    return Err(args::failed("blame line mapping"));
+                }
+                let pending = tracks.iter_mut().filter(|t| t.owner.is_none());
+                for (t, &(start, end)) in pending.zip(&ranges) {
                     if end <= prefix {
                         continue;
                     }
