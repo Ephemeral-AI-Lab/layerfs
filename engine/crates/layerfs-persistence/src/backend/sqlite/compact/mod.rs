@@ -36,6 +36,7 @@ mod build;
 mod install;
 mod lengths;
 mod op;
+mod pair;
 mod receipt;
 mod repack;
 mod run;

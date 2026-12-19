@@ -457,28 +457,26 @@ pub(crate) fn artifact_paths(store: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// Set by the real-process crash harness (T12.2's second arm): when present,
-/// a reached failpoint connects to this Unix socket, writes one readiness
-/// byte and blocks until the harness SIGKILLs the process. Production callers
-/// never set it, so a failpoint keeps its in-process behaviour.
+/// Set by the real-process crash harness: report readiness over stdout and
+/// wait on stdin until the parent kills the child. Normal calls do not use it.
 pub(crate) const CRASH_GATE_ENV: &str = "LAYERFS_COMPACT_CRASH_GATE";
 
-/// Holds a reached failpoint until the test harness kills this process. The
-/// variable being absent is a no-op: the in-process stop applies.
 #[cfg(unix)]
 pub(crate) fn crash_gate() -> HistoryResult<()> {
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-    let Some(path) = std::env::var_os(CRASH_GATE_ENV) else {
+    if std::env::var_os(CRASH_GATE_ENV).as_deref() != Some(std::ffi::OsStr::new("stdio")) {
         return Ok(());
-    };
-    let mut gate = UnixStream::connect(path).map_err(io_error)?;
-    gate.write_all(b"R").map_err(io_error)?;
-    gate.flush().map_err(io_error)?;
-    // The harness never releases the gate: it SIGKILLs this process here.
-    let mut release = [0u8; 1];
-    let _ = gate.read(&mut release);
-    Ok(())
+    }
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(b"LAYERFS_COMPACT_READY\n")
+        .map_err(io_error)?;
+    stdout.flush().map_err(io_error)?;
+    drop(stdout);
+    std::io::stdin()
+        .lock()
+        .read_exact(&mut [0])
+        .map_err(io_error)
 }
 
 /// A test-only crash stop: records the phase and leaves the state a crash
