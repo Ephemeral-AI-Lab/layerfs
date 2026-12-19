@@ -324,7 +324,7 @@ fn recovery_admission_takes_the_reserved_slot() {
 /// An admitted slot starts Busy (handshake), becomes Idle before blocking in
 /// `receive()`, and is in flight once a request arrives.
 #[test]
-fn idle_and_busy_track_the_reapable_phase() {
+fn idle_and_in_flight_track_the_reapable_phase() {
     let mut slots = Slots::new(1 + RESERVED_SLOTS);
     let now = Instant::now();
     let ttl = Duration::from_secs(1);

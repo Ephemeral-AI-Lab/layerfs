@@ -11,7 +11,7 @@ use layerfs_protocol::daemon::{
 };
 use std::fmt;
 
-/// Process-wide kernel serving registry: each mount has its own receive workers.
+/// Kernel serving for every mount of this daemon; each mount has its own receive loops.
 pub struct KernelServing {
     /// What every mount of this daemon attaches with.
     pub(super) config: KernelConfig,

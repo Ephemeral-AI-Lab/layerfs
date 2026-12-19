@@ -66,21 +66,11 @@ impl Control {
     pub fn is_failed(&self) -> bool {
         self.failed || self.connection.is_quarantined()
     }
-    /// Sends once and awaits the original reply once. Typed remote refusals are
-    /// replies; failed delivery retains an unknown, never replays the command.
+    /// Sends one request record once and awaits the original reply once; no
+    /// record follows the request, and the daemon reads none. Typed remote
+    /// refusals are replies; failed delivery retains an unknown, never
+    /// replays the command.
     pub fn call(&mut self, request: Request) -> Result<Reply, Box<ControlFailure>> {
-        self.call_with(request, &[])
-    }
-    /// As [`Control::call`], with `bodies` sent after the request record, each
-    /// in records of at most one channel plaintext, before the one reply is
-    /// awaited. No call sends any today, and the daemon reads no body after a
-    /// request record. A failure while sending them is a failed attempted
-    /// send: the request may have taken effect.
-    pub fn call_with(
-        &mut self,
-        request: Request,
-        bodies: &[Vec<u8>],
-    ) -> Result<Reply, Box<ControlFailure>> {
         let call = Call {
             id: self.next,
             request,
@@ -109,14 +99,6 @@ impl Control {
                 .send
                 .send(&record)
                 .map_err(ControlCause::Channel)?;
-            for body in bodies {
-                for record in body.chunks(layerfs_protocol::duplex::MAX_PLAINTEXT_BYTES) {
-                    self.connection
-                        .send
-                        .send(record)
-                        .map_err(ControlCause::Channel)?;
-                }
-            }
             phase = ControlPhase::Receive;
             let answer = Answer::decode(
                 self.connection
