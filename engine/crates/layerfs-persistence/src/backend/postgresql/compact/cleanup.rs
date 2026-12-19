@@ -684,7 +684,7 @@ fn settle(
                         (SELECT COALESCE(SUM(canonical_length)::bigint,0) FROM {schema}.object_location),\
                         (SELECT COALESCE(SUM(length)::bigint,0) FROM {schema}.pack),\
                         (SELECT COALESCE(SUM(length)::bigint,0) FROM {schema}.pack WHERE domain=0) \
-                   FROM {schema}.store_totals t WHERE t.id=1"
+                   FROM (SELECT coalesce(sum(logical),0)::bigint AS logical, coalesce(sum(canonical),0)::bigint AS canonical, coalesce(sum(stored),0)::bigint AS stored, coalesce(sum(metadata),0)::bigint AS metadata FROM {schema}.store_totals) t"
             ),
             Vec::new(),
         )?;
@@ -708,14 +708,21 @@ fn settle(
             return Err(HistoryError::Integrity("compaction settled totals"));
         }
         tx.batch(&format!("DELETE FROM {schema}.gc_dead"))?;
-        // The row lock is taken last, for the few statements before COMMIT.
-        // The update is a relative delta, so a publication that landed after
-        // the read above stays counted.
+        // Lock all 64 store_totals shards in ascending id order before summing
+        // and folding onto shard 1 so no concurrent increment can be lost.
         if !totals_applied {
+            tx.batch(&format!(
+                "SELECT 1 FROM {schema}.store_totals ORDER BY id FOR UPDATE"
+            ))?;
             tx.query(
                 &format!(
-                    "UPDATE {schema}.store_totals SET \
-                     canonical=canonical-$1,stored=stored-$2,metadata=metadata-$3,logical=logical-$4 WHERE id=1"
+                    "WITH tot AS (SELECT coalesce(sum(canonical),0)::bigint AS c, coalesce(sum(stored),0)::bigint AS s, coalesce(sum(metadata),0)::bigint AS m, coalesce(sum(logical),0)::bigint AS l FROM {schema}.store_totals) \
+                     UPDATE {schema}.store_totals SET \
+                     canonical = CASE WHEN id = 1 THEN tot.c - $1 ELSE 0 END, \
+                     stored    = CASE WHEN id = 1 THEN tot.s - $2 ELSE 0 END, \
+                     metadata  = CASE WHEN id = 1 THEN tot.m - $3 ELSE 0 END, \
+                     logical   = CASE WHEN id = 1 THEN tot.l - $4 ELSE 0 END \
+                     FROM tot"
                 ),
                 vec![
                     Param::I64(dead.canonical),

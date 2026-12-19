@@ -338,14 +338,21 @@ pub(crate) fn build(
     if copied_rows != visited {
         return Err(HistoryError::Integrity("compaction batch count"));
     }
-    verify_ancestors(session, schema, scratch)?;
     stage(session, |tx| {
         tx.batch(&format!(
             "CREATE INDEX object_location_prefix ON {scratch}.object_location \
              ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint));\
+             CREATE UNIQUE INDEX object_location_object_id ON {scratch}.object_location (object_id);\
              ALTER TABLE {scratch}.object_location \
-             ADD FOREIGN KEY (pack_id) REFERENCES {scratch}.pack(pack_id);\
-             ANALYZE {scratch}.pack; ANALYZE {scratch}.object_location;"
+             ADD FOREIGN KEY (pack_id) REFERENCES {scratch}.pack(pack_id);"
+        ))?;
+        Ok(())
+    })?;
+    let repacked = super::repack::repack_scratch_packs(session, scratch)?;
+    verify_ancestors(session, schema, scratch)?;
+    stage(session, |tx| {
+        tx.batch(&format!(
+            "ANALYZE {scratch}.pack; ANALYZE {scratch}.object_location;"
         ))?;
         Ok(())
     })?;
@@ -385,8 +392,8 @@ pub(crate) fn build(
     let (stored, metadata) = retained_pack_totals(session, schema)?;
     let dead = DeadTotals {
         canonical: tuple.canonical - canonical,
-        stored: tuple.stored - stored,
-        metadata: tuple.metadata - metadata,
+        stored: tuple.stored - (stored - repacked.bytes_saved),
+        metadata: tuple.metadata - (metadata - repacked.metadata_bytes_saved),
         logical: 0,
     };
     Ok(Built {

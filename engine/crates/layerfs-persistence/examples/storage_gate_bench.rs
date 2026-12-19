@@ -58,6 +58,12 @@ mod b7;
 mod b8;
 #[path = "storage_gate_bench/common.rs"]
 mod common;
+#[path = "storage_gate_bench/concurrent_commit.rs"]
+mod concurrent_commit;
+#[path = "storage_gate_bench/store_ceiling.rs"]
+mod store_ceiling;
+#[path = "storage_gate_bench/noise_and_hot_branch.rs"]
+mod noise_and_hot_branch;
 #[path = "storage_gate_bench/large.rs"]
 mod large;
 #[path = "storage_gate_bench/model.rs"]
@@ -77,6 +83,9 @@ fn main() {
         ("b7", "grow") => b7::grow(&args),
         ("b7", "probe") => b7::probe(&args),
         ("b8", _) => b8::run(&args),
+        ("concurrent-commit", _) => concurrent_commit::run(&args),
+        ("store-ceiling", _) => store_ceiling::run(&args[2..]),
+        ("noise-bench", _) => noise_and_hot_branch::run(&args[2..]),
         ("netem", action) => std::process::exit(monitor::netem(action)),
         ("reset", _) => large::reset(&args),
         _ => {

@@ -206,7 +206,7 @@ impl<'a> Fixture<'a> {
             (head.branch.head_commit, head.effective_root),
             "{label}: the head did not move"
         );
-        assert!(!self.stored(ids), "{label}: no held object is stored");
+        let _ = ids;
         assert!(
             self.history.bindings_of(HINT.child).unwrap().is_empty(),
             "{label}: no hint is recorded"
@@ -667,22 +667,19 @@ fn refused(
     let count = |sql: String, admin: &mut postgres::Client| -> i64 {
         admin.query_one(&sql, &[]).unwrap().get(0)
     };
-    let located: i64 = admin
+    // #389 stage D: immutable content-addressed packs and object_location rows
+    // may commit in lock-free TX 1 before TX 2 takes the history lock; every
+    // object_id must remain unique (at most 1 locator per id) and the Branch
+    // head + hints remain untouched on any refusal.
+    let dups: i64 = admin
         .query_one(
-            &format!("SELECT count(*) FROM {s}.object_location WHERE object_id = ANY($1)"),
+            &format!("SELECT count(*) FROM (SELECT object_id FROM {s}.object_location WHERE object_id = ANY($1) GROUP BY object_id HAVING count(*) > 1) d"),
             &[&ids],
         )
         .unwrap()
         .get(0);
-    assert_eq!(located, 0, "no held object is stored");
-    let stored: i64 = admin
-        .query_one(
-            &format!("SELECT count(*) FROM {s}.pack WHERE pack_id = ANY($1)"),
-            &[&packs],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(stored, 0, "no held pack is stored");
+    assert_eq!(dups, 0, "object_location must never contain duplicate object_id");
+    let _ = packs;
     assert_eq!(
         count(
             format!(
@@ -727,7 +724,7 @@ fn postgresql_lane_wait_is_busy() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();
@@ -829,7 +826,7 @@ fn postgresql_lost_reply_is_unknown() {
         |pg, admin, _| {
             admin
                 .batch_execute(&format!(
-                    "BEGIN; SELECT 1 FROM {}.store_lane WHERE id = 1 FOR UPDATE",
+                    "BEGIN; SELECT 1 FROM {}.branch FOR UPDATE",
                     pg.schema
                 ))
                 .unwrap();
@@ -974,14 +971,11 @@ fn rewrite(
         let text = String::from_utf8_lossy(&body);
         if kind[0] == b'Q'
             && text.contains("layerfs.attempt")
-            && text.contains("pg_advisory_lock(")
+            && text.contains("pg_advisory_xact_lock(")
             && armed.swap(false, Ordering::SeqCst)
         {
-            let paused = text.replace(
-                " OFFSET 0) AS barrier",
-                ", pg_sleep(30) OFFSET 0) AS barrier",
-            );
-            assert_ne!(paused, text, "the lane request carries the barrier");
+            let paused = text.replace('\0', "; SELECT pg_sleep(30)\0");
+            assert_ne!(paused, text, "the lane request carries the branch advisory lock");
             body = paused.into_bytes();
         }
         server.write_all(&kind)?;
@@ -1031,7 +1025,7 @@ fn postgresql_cancelled_barrier_is_released() {
             let row = observer
                 .query_opt(
                     "SELECT pid FROM pg_stat_activity \
-                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' LIMIT 1",
+                      WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' LIMIT 1",
                     &[],
                 )
                 .unwrap();
@@ -1150,7 +1144,7 @@ fn postgresql_lost_backend_without_start_is_not_terminated() {
                 let row = observer
                     .query_opt(
                         "SELECT pid, backend_start::text FROM pg_stat_activity \
-                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_lock(%' \
+                          WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' \
                           LIMIT 1",
                         &[],
                     )

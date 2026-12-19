@@ -245,7 +245,10 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
   engine or objects outside it. Writes go one at a time through SQLite's
   single-writer rule, the Linux directory lock across writer processes, the
   in-process admission queue and the publication lane (head check, merge,
-  publish as one step). These locks stay; they replace `Busy` failures under
+  publish as one step). On PostgreSQL (#389), fused Commits and publications
+  may run on a small bounded upload pool outside the in-process admission
+  queue, guarded by the PostgreSQL Store and per-Branch advisory keys.
+  Otherwise these locks stay; they replace `Busy` failures under
   the no-retry rule. Heavy work happens before the lane, only the atomic
   publish holds it, and reads never take it. Concurrent Commits are expected
   to be uncommon: optimize the uncontended Commit and keep contention correct

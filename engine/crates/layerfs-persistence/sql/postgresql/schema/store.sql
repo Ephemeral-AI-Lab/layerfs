@@ -4,7 +4,7 @@ CREATE TABLE store_lane (
 INSERT INTO store_lane (id) VALUES (1);
 CREATE TABLE store_policy (
  id bigint PRIMARY KEY CHECK (id = 1),
- schema_version bigint NOT NULL CHECK (schema_version = 6),
+ schema_version bigint NOT NULL CHECK (schema_version = 7),
  format_profile bigint NOT NULL CHECK (format_profile = 1),
  small_file_threshold_bytes bigint NOT NULL CHECK (small_file_threshold_bytes BETWEEN 131072 AND 1048576),
  whole_file_delta_max_depth bigint NOT NULL CHECK (whole_file_delta_max_depth BETWEEN 0 AND 50),
@@ -43,6 +43,7 @@ CREATE TABLE object_location (
 ALTER TABLE object_location SET (autovacuum_freeze_min_age = 0, autovacuum_vacuum_insert_scale_factor = 0.05);
 CREATE INDEX object_location_prefix ON object_location
  ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint));
+CREATE UNIQUE INDEX object_location_object_id ON object_location (object_id);
 CREATE FUNCTION ancestor_varint(v bigint) RETURNS bytea LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 SELECT CASE
  WHEN v >= 0 AND v < 128 THEN substring(int8send((v & 127)) FROM 8)
@@ -100,7 +101,7 @@ CREATE TABLE content_signature (
  signature bytea STORAGE PLAIN NOT NULL CHECK (octet_length(signature) = 32)
 );
 CREATE TABLE store_totals (
- id bigint PRIMARY KEY CHECK (id = 1),
+ id bigint PRIMARY KEY CHECK (id BETWEEN 1 AND 64),
  logical bigint NOT NULL DEFAULT 0 CHECK (logical >= 0),
  canonical bigint NOT NULL DEFAULT 0 CHECK (canonical >= 0),
  stored bigint NOT NULL DEFAULT 0 CHECK (stored >= 0),
@@ -113,14 +114,14 @@ CREATE TABLE store_totals (
  init_metadata bigint NOT NULL DEFAULT 0 CHECK (init_metadata >= 0),
  init_millis bigint NOT NULL DEFAULT 0 CHECK (init_millis >= 0)
 );
-INSERT INTO store_totals (id) VALUES (1);
+INSERT INTO store_totals (id) SELECT g FROM generate_series(1, 64) g;
 CREATE TABLE history_meta (
  id bigint PRIMARY KEY CHECK (id = 1),
  catalog_id bytea NOT NULL CHECK (octet_length(catalog_id) = 32),
  catalog_incarnation bigint NOT NULL CHECK (catalog_incarnation BETWEEN 1 AND 9223372036854775807),
  binding_key bytea NOT NULL CHECK (octet_length(binding_key) BETWEEN 1 AND 128),
  identity_format bigint NOT NULL CHECK (identity_format = 3),
- schema_version bigint NOT NULL CHECK (schema_version = 6),
+ schema_version bigint NOT NULL CHECK (schema_version = 7),
  next_history_serial bigint NOT NULL DEFAULT 1,
  schema_source text NOT NULL,
  schema_definition text NOT NULL
@@ -237,7 +238,7 @@ CREATE UNIQUE INDEX layers_source ON layer (source_branch_id, source_commit_id)
  WHERE source_branch_id IS NOT NULL;
 CREATE UNIQUE INDEX commit_attempt ON "commit" (attempt) WHERE attempt IS NOT NULL;
 CREATE FUNCTION add_logical() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1; RETURN NULL; END $$;
+BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1 + (abs(pg_backend_pid()) % 64); RETURN NULL; END $$;
 CREATE TRIGGER commit_logical AFTER INSERT ON "commit" FOR EACH ROW EXECUTE FUNCTION add_logical();
 CREATE TRIGGER layer_logical AFTER INSERT ON layer FOR EACH ROW EXECUTE FUNCTION add_logical();
 CREATE TABLE layer_lineage (
@@ -275,3 +276,7 @@ CREATE TABLE file_digest (
  root bytea STORAGE PLAIN NOT NULL CHECK (octet_length(root) = 32),
  PRIMARY KEY (digest, length)
 );
+
+CREATE SEQUENCE history_serial_seq START WITH 1;
+CREATE SEQUENCE binding_hint_seq START WITH 1;
+GRANT USAGE, SELECT ON SEQUENCE history_serial_seq, binding_hint_seq TO PUBLIC;

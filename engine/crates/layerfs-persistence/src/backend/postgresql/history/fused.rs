@@ -5,21 +5,29 @@
 //! The requests, in order:
 //!
 //! 1. `BEGIN READ COMMITTED`; `SET LOCAL` search_path, synchronous_commit and
-//!    lock_timeout; `set_config('layerfs.attempt', nonce, true)` and the
-//!    generation fence `1/(catalog_incarnation = G)` (simple text).
+//!    lock_timeout; `set_config('layerfs.attempt', nonce, true)`; the
+//!    generation fence `1/(catalog_incarnation = G)`; and
+//!    `pg_advisory_xact_lock_shared(store_lane_key)` (simple text). Acquiring
+//!    the shared store-lane advisory lock before any `pack`/`rows`/`store_totals`
+//!    write keeps a strict lock order (`store_lane_key` -> `store_totals` ->
+//!    `branch_key`) so concurrent exclusive Store-lane holders never deadlock.
 //! 2. The pack bodies: `INSERT ... FROM unnest`, binary (only with packs),
 //!    one statement per run of at most one ordinary pack's bytes
-//!    ([`pack_statements`]).
-//! 3. The attempt check; `store_lane FOR UPDATE`; the barrier lock and
-//!    unlock (simple text).
-//! 4. The Branch at the expected head and base (the `branch_snapshot`
+//!    ([`pack_statements`]), executed before any per-Branch lock.
+//! 3. The publication's rows (`publish_rows`, checked; only with rows),
+//!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
+//! 4. The binding hint blocks via `binding_hint_seq` (only with hints),
+//!    executed before the per-Branch lock since they do not depend on head.
+//! 5. The attempt check and per-Branch exclusive advisory lock
+//!    `pg_advisory_xact_lock(branch_key)` (simple text), serializing only
+//!    Commits targeting the same Branch.
+//! 6. The Branch at the expected head and base (the `branch_snapshot`
 //!    filters), its root as expected, and `project_epoch.epoch` kept in
 //!    `set_config('layerfs.epoch', .., true)`: one statement, one snapshot.
-//! 5. The publication's rows (`publish_rows`, checked; only with rows).
-//! 6. The binding hint blocks (only with hints).
-//! 7. The next serial and the Commit insert with its attempt and author, one
-//!    statement.
-//! 8. The Commit's lineage, the parent's line read in SQL.
+//! 7. The next serial (`history_serial_seq`) and the Commit insert with its
+//!    attempt and author, one statement.
+//! 8. The Commit's lineage, the parent's line read in SQL (with `ON CONFLICT`
+//!    fallback to a new run on sibling-Branch races).
 //! 9. The Branch advance, exactly one row.
 //! 10. `project_epoch FOR SHARE`, equal to the kept epoch.
 //! 11. `COMMIT` (simple text).
@@ -160,18 +168,24 @@ pub(crate) fn commit(
     let schema = session.settings.schema.as_str();
     let qualified = |sql: &str| sql.replace("{s}", schema);
     let nonce = nonce();
+    // #389 round-3 item 2: Step 1 begins the transaction and fences the
+    // catalog generation; Packs and Hints run lock-free before Step::Lane
+    // acquires `store_lane_shared` -> `branch_key` ahead of Rows/totals.
     let begin = format!(
         "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",
         session.settings.publish_begin()
     );
+
     let lane = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int; {}",
-        crate::backend::postgresql::session::profile::Settings::lane_row(schema)
+        crate::backend::postgresql::session::profile::Settings::branch_lane_row(
+            schema,
+            request.branch.as_slice()
+        )
     );
     let attempt: Value<'static> = Box::new(nonce.clone());
     let mut message = Message::default();
-    message.simple(Step::Begin);
     let tail = tail.filter(|batch| {
         !(batch.packs.is_empty()
             && batch.objects.is_empty()
@@ -179,12 +193,42 @@ pub(crate) fn commit(
             && batch.signatures.is_empty()
             && batch.release_ordinals.is_none())
     });
-    if let Some(batch) = tail.filter(|batch| !batch.packs.is_empty()) {
+    // #389 stage F: with per-Branch locking (no Store-wide `store_lane`),
+    // sharded `store_totals` and lock-free `history_serial_seq` / `binding_hint_seq`,
+    // each Branch commits in ONE pipelined transaction (1 WAL flush, shared across
+    // all concurrent Branches via PostgreSQL group commit). When concurrent writers
+    // hit the same daemon, `upload_pool` runs them in parallel outside the FIFO turn.
+    let parallel_branch_commit = session.upload_pool_enabled() && session.is_writer_busy();
+    // Keep same-Branch Commits inside one daemon strictly ordered so two
+    // Workspaces on the same Branch never race each other on `upload_pool`.
+    let branch_turn = session.branch_turn(request.branch.as_slice());
+    let _branch_guard = branch_turn.lock().unwrap_or_else(|p| p.into_inner());
+    message.simple(Step::Begin);
+    if let Some(batch) = tail {
         for (values, bound) in pack_statements(&batch.packs)? {
             message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
         }
     }
+    if !blocks.is_empty() {
+        let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
+        let bodies: Vec<Vec<u8>> = blocks.iter().map(|block| block.body.clone()).collect();
+        let bound = bodies.iter().map(|body| body.len() as u64 + 8).sum();
+        message.statement(
+            Step::Hints,
+            qualified(HINTS),
+            vec![Box::new(groups), Box::new(bodies), Box::new(nonce.clone())],
+            bound,
+        );
+    }
+    // Strict lock order everywhere (#389 round-3 item 2):
+    // Packs/Hints (lock-free) -> Store key shared -> Branch key -> Rows/totals shards.
     message.simple(Step::Lane);
+    if let Some(batch) = tail {
+        let (values, bound) = row_values(batch)?;
+        let mut values = with(values, &nonce);
+        values.push(Box::new(false));
+        message.statement(Step::Rows, qualified(ROWS), values, bound);
+    }
     let (branch, stack, base) = (
         request.branch.as_slice(),
         record.stack.as_slice(),
@@ -204,23 +248,6 @@ pub(crate) fn commit(
         ],
         17 + 17 + 33 + 33 + 32 + 32,
     );
-    if let Some(batch) = tail {
-        let (values, bound) = row_values(batch)?;
-        let mut values = with(values, &nonce);
-        values.push(Box::new(false));
-        message.statement(Step::Rows, qualified(ROWS), values, bound);
-    }
-    if !blocks.is_empty() {
-        let groups: Vec<i64> = blocks.iter().map(|block| block.group).collect();
-        let bodies: Vec<Vec<u8>> = blocks.iter().map(|block| block.body.clone()).collect();
-        let bound = bodies.iter().map(|body| body.len() as u64 + 8).sum();
-        message.statement(
-            Step::Hints,
-            qualified(HINTS),
-            vec![Box::new(groups), Box::new(bodies), Box::new(nonce.clone())],
-            bound,
-        );
-    }
     // The 17 row values, then the attempt (#776 R1) and the author
     // (#1104): the serial is the statement's own `next_history_serial`.
     let mut row = crate::history::commit_insert_params(&record, 0)?;
@@ -290,13 +317,23 @@ pub(crate) fn commit(
     // A refused or cancelled message may have stopped between the barrier's
     // lock and unlock (#776 P6): its failure path releases a leftover key.
     let release = barrier_leftover(schema);
-    let outcome = session
-        .pipeline_judged(&requests, &release, |replies, trusted| {
-            let outcome = decided(decide(steps, &replies, trusted), trusted);
-            let unknown = matches!(outcome, Err(Decision::Unknown));
-            (outcome, unknown)
-        })
-        .map_err(|error| Fused::History(error.into()))?;
+    let outcome = if parallel_branch_commit {
+        session
+            .pipeline_on_upload(&requests, &release, |replies, trusted| {
+                let outcome = decided(decide(steps, &replies, trusted), trusted);
+                let unknown = matches!(outcome, Err(Decision::Unknown));
+                (outcome, unknown)
+            })
+            .map_err(|error| Fused::History(error.into()))?
+    } else {
+        session
+            .pipeline_judged(&requests, &release, |replies, trusted| {
+                let outcome = decided(decide(steps, &replies, trusted), trusted);
+                let unknown = matches!(outcome, Err(Decision::Unknown));
+                (outcome, unknown)
+            })
+            .map_err(|error| Fused::History(error.into()))?
+    };
     session.count_fused(matches!(outcome, Ok(())));
     match outcome {
         Ok(()) => Ok(CommitOutcome::Committed {

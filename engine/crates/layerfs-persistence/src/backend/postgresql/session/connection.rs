@@ -12,7 +12,7 @@ use std::{
     str::FromStr,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -501,6 +501,245 @@ pub(crate) struct Session {
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
     pub(crate) closed: AtomicBool,
+    /// Bounded pool of parallel upload/staging connections (#389 stage E),
+    /// bypassing the daemon's FIFO writer turn for lock-free pack & locator
+    /// writes.
+    pub(crate) upload_pool: UploadPool,
+    /// Per-Branch local mutexes so concurrent Commits to the same Branch
+    /// inside one daemon stay ordered instead of racing on `upload_pool`.
+    pub(crate) branch_turns: Mutex<HashMap<Vec<u8>, Arc<Mutex<()>>>>,
+}
+
+/// Bounded pool of lazily-opened ordinary connections for parallel uploads
+/// outside the single FIFO writer turn (#389 stage E).
+/// Small fixed cap on parallel upload connections per writable Session
+/// (#389 round-4: <= 4 so ~10 daemons stay well below default max_connections=100).
+const UPLOAD_POOL_MAX_CONNS: usize = 4;
+const UPLOAD_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const UPLOAD_REAPER_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+pub(crate) struct UploadPool {
+    max_conns: usize,
+    shared: Arc<UploadPoolShared>,
+}
+
+struct UploadPoolShared {
+    inner: Mutex<UploadPoolInner>,
+    available: Condvar,
+}
+
+#[derive(Default)]
+struct UploadPoolInner {
+    idle: Vec<(State, std::time::Instant)>,
+    total: usize,
+    closed: bool,
+    reaper_started: bool,
+}
+
+impl UploadPoolInner {
+    fn reap_stale(&mut self, now: std::time::Instant) -> Vec<State> {
+        let mut stale = Vec::new();
+        let mut kept = Vec::with_capacity(self.idle.len());
+        for (state, returned_at) in self.idle.drain(..) {
+            if state.quarantined
+                || state.client.is_closed()
+                || now.saturating_duration_since(returned_at) >= UPLOAD_IDLE_TTL
+            {
+                self.total = self.total.saturating_sub(1);
+                stale.push(state);
+            } else {
+                kept.push((state, returned_at));
+            }
+        }
+        self.idle = kept;
+        stale
+    }
+}
+
+impl UploadPool {
+    pub(crate) fn new(writable: bool) -> Self {
+        let max_conns = if !writable { 0 } else { UPLOAD_POOL_MAX_CONNS };
+        Self {
+            max_conns,
+            shared: Arc::new(UploadPoolShared {
+                inner: Mutex::new(UploadPoolInner::default()),
+                available: Condvar::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.max_conns > 0
+    }
+
+    fn ensure_reaper_started(&self, guard: &mut UploadPoolInner) {
+        if guard.reaper_started || guard.closed {
+            return;
+        }
+        guard.reaper_started = true;
+        let shared = Arc::clone(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("layerfs-pg-upload-reaper".to_owned())
+            .spawn(move || loop {
+                let stale = {
+                    let Ok(g) = shared.inner.lock() else {
+                        return;
+                    };
+                    if g.closed {
+                        return;
+                    }
+                    let (mut g, _) = match shared.available.wait_timeout(g, UPLOAD_REAPER_POLL) {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    if g.closed {
+                        return;
+                    }
+                    g.reap_stale(std::time::Instant::now())
+                };
+                drop(stale);
+            });
+    }
+
+    pub(crate) fn checkout(&self, connector: &Connector, timeout_ms: u64) -> Result<UploadGuard<'_>, BackendError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(100));
+        let mut guard = self.shared.inner.lock().map_err(|_| BackendError::Unknown)?;
+        loop {
+            if guard.closed {
+                return Err(BackendError::Closed);
+            }
+            let now = std::time::Instant::now();
+            let stale = guard.reap_stale(now);
+            if let Some((state, _)) = guard.idle.pop() {
+                drop(guard);
+                drop(stale);
+                return Ok(UploadGuard {
+                    pool: self,
+                    state: Some(state),
+                });
+            }
+            drop(stale);
+            if guard.total < self.max_conns {
+                self.ensure_reaper_started(&mut guard);
+                guard.total += 1;
+                drop(guard);
+                match connector.connect_ordinary() {
+                    Ok(ordinary) => {
+                        let mut driver = super::driver::Driver::Ordinary(ordinary);
+                        let backend = driver
+                            .prepare("SELECT pg_backend_pid()::bigint, (SELECT (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint FROM pg_stat_activity WHERE pid = pg_backend_pid())")
+                            .and_then(|stmt| driver.query(&stmt, &[]))
+                            .ok()
+                            .and_then(|rows| {
+                                let row = rows.first()?;
+                                let pid: i64 = row.try_get(0).ok()?;
+                                let start: Option<i64> = row.try_get(1).ok()?;
+                                Some((pid, start))
+                            });
+                        // Refuse pooled execution if backend_start is unavailable (e.g. transaction pooler)
+                        // so we never risk terminating another client's backend on a lost reply.
+                        if backend.and_then(|(_, s)| s).is_none() {
+                            if let Ok(mut g) = self.shared.inner.lock() {
+                                g.total = g.total.saturating_sub(1);
+                                self.shared.available.notify_one();
+                            }
+                            let _ = driver.close();
+                            return Err(BackendError::Busy);
+                        }
+                        return Ok(UploadGuard {
+                            pool: self,
+                            state: Some(State {
+                                client: driver,
+                                statements: HashMap::new(),
+                                quarantined: false,
+                                work: SqlWork {
+                                    connects: 1,
+                                    ..SqlWork::default()
+                                },
+                                backend,
+                                lost: Vec::new(),
+                                closed: 0,
+                            }),
+                        });
+                    }
+                    Err(e) => {
+                        if let Ok(mut g) = self.shared.inner.lock() {
+                            g.total = g.total.saturating_sub(1);
+                            self.shared.available.notify_one();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(BackendError::Busy);
+            };
+            let (next, res) = self
+                .shared
+                .available
+                .wait_timeout(guard, rem)
+                .map_err(|_| BackendError::Unknown)?;
+            guard = next;
+            if res.timed_out() && guard.idle.is_empty() && guard.total >= self.max_conns {
+                return Err(BackendError::Busy);
+            }
+        }
+    }
+
+    fn checkin(&self, state: State) {
+        let mut to_drop = Vec::new();
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            let now = std::time::Instant::now();
+            to_drop.extend(guard.reap_stale(now));
+            if !guard.closed && !state.quarantined && !state.client.is_closed() {
+                guard.idle.push((state, now));
+            } else {
+                guard.total = guard.total.saturating_sub(1);
+                to_drop.push(state);
+            }
+            self.shared.available.notify_one();
+        }
+        drop(to_drop);
+    }
+
+    fn release_slot(&self) {
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            guard.total = guard.total.saturating_sub(1);
+            self.shared.available.notify_one();
+        }
+    }
+
+    pub(crate) fn close_all(&self) {
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            guard.closed = true;
+            let drained: Vec<State> = guard.idle.drain(..).map(|(s, _)| s).collect();
+            guard.total = guard.total.saturating_sub(drained.len());
+            self.shared.available.notify_all();
+            drop(guard);
+            drop(drained);
+        }
+    }
+}
+
+/// Panic-safe RAII checkout guard for [`UploadPool`].
+pub(crate) struct UploadGuard<'a> {
+    pool: &'a UploadPool,
+    state: Option<State>,
+}
+
+impl UploadGuard<'_> {
+    pub(crate) fn state_mut(&mut self) -> &mut State {
+        self.state.as_mut().expect("upload guard holds state")
+    }
+}
+
+impl Drop for UploadGuard<'_> {
+    fn drop(&mut self) {
+        match self.state.take() {
+            Some(state) => self.pool.checkin(state),
+            None => self.pool.release_slot(),
+        }
+    }
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -534,6 +773,21 @@ impl LaneWork {
 }
 
 impl Session {
+    /// Returns the per-Branch mutex keeping same-Branch Commits ordered inside
+    /// one daemon even when `upload_pool` runs different Branches in parallel.
+    pub(crate) fn branch_turn(&self, branch: &[u8]) -> Arc<Mutex<()>> {
+        let mut map = self
+            .branch_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.len() > 64 {
+            map.retain(|k, v| Arc::strong_count(v) > 1 || k.as_slice() == branch);
+        }
+        Arc::clone(
+            map.entry(branch.to_vec())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -574,6 +828,8 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(false),
+            branch_turns: Mutex::new(HashMap::new()),
         })
     }
     pub(crate) fn connect(
@@ -622,6 +878,8 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(writable),
+            branch_turns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -767,6 +1025,7 @@ impl Session {
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.upload_pool.close_all();
         self.admission.close();
         if let Some(peer) = self.mount_session_if_open() {
             peer.close();
@@ -862,6 +1121,8 @@ impl Session {
             admission_peer: Mutex::new(None),
             pending_pooler_probe: Mutex::new(None),
             closed: AtomicBool::new(false),
+            upload_pool: UploadPool::new(false),
+            branch_turns: Mutex::new(HashMap::new()),
         });
         let probe = self
             .pending_pooler_probe

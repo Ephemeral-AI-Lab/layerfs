@@ -3,7 +3,7 @@ use super::super::session::{
     attempt::nonce,
     connection::Session,
     pipeline::{Refusal, Reply, Request},
-    profile::{barrier_leftover, Settings},
+    profile::{barrier_leftover},
 };
 use crate::backend::error::BackendError;
 use crate::history::Fused;
@@ -61,7 +61,6 @@ fn send(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let lane = format!("{check}; {}", Settings::lane_row(schema));
     let pack_sql = PACK.replace("{s}", schema);
     let row_sql = ROWS.replace("{s}", schema);
     // One pack statement per run of at most one ordinary pack's bytes, all
@@ -76,7 +75,13 @@ fn send(
             params
         })
         .collect();
-    let mut requests = vec![Request::Simple(&begin)];
+    // #389 stage D: both pack upload and locator registration are lock-free
+    // (no `store_lane`; schema UNIQUE(object_id) + ON CONFLICT DO NOTHING
+    // guarantees one locator per object_id), so they commit atomically in
+    // one lock-free transaction (halving WAL syncs and eliminating orphan
+    // packs on mid-flight disconnect).
+    let mut requests = Vec::new();
+    requests.push(Request::Simple(&begin));
     for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
         requests.push(Request::Statement {
             sql: &pack_sql,
@@ -84,7 +89,6 @@ fn send(
             bytes: pack_bytes + nonce.len() as u64,
         });
     }
-    requests.push(Request::Simple(&lane));
 
     let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;
     let allow_existing = true;
@@ -96,21 +100,48 @@ fn send(
         params: &rows,
         bytes: row_bytes + nonce.len() as u64 + 1,
     });
+    let delta_ids: Vec<Vec<u8>> = batch
+        .objects
+        .iter()
+        .filter(|o| o.base.is_some())
+        .map(|o| o.object_id.as_bytes().to_vec())
+        .collect();
+    let clear_anc_sql = format!(
+        "UPDATE {schema}.object_location o SET ancestors = NULL          WHERE o.object_id = ANY($1::bytea[])            AND o.ancestors IS NOT NULL AND octet_length(o.ancestors) > 0            AND EXISTS (SELECT 1 FROM {schema}.ancestor_entries(o.pack_id, o.ancestors) a                        WHERE NOT EXISTS (SELECT 1 FROM {schema}.object_location x WHERE x.pack_id = a.pack_id))"
+    );
+    let clear_anc_params: Vec<&(dyn ToSql + Sync)> = vec![&delta_ids];
+    if !delta_ids.is_empty() {
+        requests.push(Request::Statement {
+            sql: &clear_anc_sql,
+            params: &clear_anc_params,
+            bytes: (delta_ids.len() as u64) * 32,
+        });
+    }
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
 
     let release = barrier_leftover(schema);
-    let outcome = session.pipeline_judged(&requests, &release, |replies, trusted| {
-        // Ordinary standalone publication withholds unused IDs if it
-        // cannot confirm rollback, cleanup or completion on the session.
-        let verdict = if held_tail && !trusted {
-            Err(BackendError::Unknown)
-        } else {
-            decide(batch, &replies, trusted, row_index)
-        };
-        let unknown = verdict == Err(BackendError::Unknown);
-        (verdict, unknown)
-    })?;
+    let outcome = if session.upload_pool_enabled() && session.is_writer_busy() && !session.admission.held_by_caller()? {
+        session.pipeline_on_upload(&requests, &release, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    } else {
+        session.pipeline_judged(&requests, &release, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    };
     session.count_fused(outcome.is_ok());
     outcome
 }

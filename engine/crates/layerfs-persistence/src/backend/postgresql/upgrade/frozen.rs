@@ -41,6 +41,10 @@ const V6_COLUMNS: &str = include_str!("../../../../sql/upgrade/postgresql/v6/col
 /// schema 5 through step 3 -> 4.
 const V6_UPGRADED_COLUMNS: &str =
     include_str!("../../../../sql/upgrade/postgresql/v6/columns_upgraded.txt");
+/// Schema 7's Store tables (#389 stage A: `UNIQUE (object_id)` on
+/// `object_location`); its GC, acquisition and column definitions match
+/// schema 6's.
+const V7_SCHEMA: &str = include_str!("../../../../sql/upgrade/postgresql/v7/schema.sql");
 
 /// The recorded-source variant step 3 -> 4 accepts.
 pub(crate) const VARIANT: &str = "25c261b205";
@@ -51,6 +55,9 @@ pub(crate) const VARIANTS_4: [&str; 2] = ["4", "4-upgraded"];
 /// The variants step 5 -> 6 accepts: a schema-5 Store a schema-5 build
 /// created, and one the chain brought to schema 5 through step 3 -> 4.
 pub(crate) const VARIANTS_5: [&str; 2] = ["5", "5-upgraded"];
+/// The variants step 6 -> 7 accepts: a schema-6 Store a schema-6 build
+/// created, and one the chain brought to schema 6 through step 3 -> 4.
+pub(crate) const VARIANTS_6: [&str; 2] = ["6", "6-upgraded"];
 
 /// The version CHECKs the step drops and re-adds, by their generated names.
 pub(crate) const VERSION_CHECKS: [(&str, &str); 2] = [
@@ -148,4 +155,19 @@ pub(crate) fn sha256_hex(text: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// The schema-7 source step 6 -> 7 records: what a fresh schema-7 Store
+/// records.
+pub(crate) fn source_v7(acquisition: bool) -> String {
+    match acquisition {
+        true => format!("{V7_SCHEMA}{V3_GC}{V3_ACQUISITION}"),
+        false => format!("{V7_SCHEMA}{V3_GC}"),
+    }
+}
+
+/// The live column definition step 6 -> 7 leaves (identical to schema 6's:
+/// adding the unique index on `object_location(object_id)` adds no column).
+pub(crate) fn columns_v7(acquisition: bool, upgraded: bool) -> String {
+    columns_v6(acquisition, upgraded)
 }

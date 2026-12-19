@@ -107,9 +107,12 @@ impl Session {
         }
         let connection = lane.as_mut().ok_or(BackendError::Unknown)?;
         self.lane_work.add(0, 1);
+        let lane_start = match probe {
+            Some((branch, _, _)) => self.settings.branch_lane_begin(branch),
+            None => self.settings.lane_begin(),
+        };
         let begin = format!(
-            "{}; SELECT pg_current_xact_id()::text{}",
-            self.settings.lane_begin(),
+            "{lane_start}; SELECT pg_current_xact_id()::text{}",
             probe.map(head_check).unwrap_or_default()
         );
         let unmoved = match connection.client.simple_query(&begin) {

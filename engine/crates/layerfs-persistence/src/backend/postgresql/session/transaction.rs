@@ -92,6 +92,7 @@ pub(crate) struct Transaction<'a> {
     /// `Mode::Statement`: whether its one statement was already sent.
     single: Option<Cell<bool>>,
     /// `Mode::Publish` outside a held lane: the lane row is still to lock.
+    #[allow(dead_code)]
     lane: Cell<bool>,
     /// The generation an autocommit read must still see (spec 5.2). The read's
     /// one statement joins it as a trailing column, so the check costs no extra
@@ -433,6 +434,7 @@ impl Transaction<'_> {
     }
 
     /// One `COPY … FROM STDIN (FORMAT binary)`; `rows` writes every row.
+    #[allow(dead_code)]
     pub(crate) fn copy_in(
         &self,
         sql: &str,
@@ -459,6 +461,7 @@ impl Transaction<'_> {
 
     /// Waits for and locks the Store's lane row, once, in a `Mode::Publish`
     /// transaction that is not already inside this thread's held lane.
+    #[allow(dead_code)]
     pub(crate) fn lane(&self) -> Result<(), BackendError> {
         if self.lane.replace(false) {
             self.batch(&super::profile::Settings::lane_row(self.schema))?;

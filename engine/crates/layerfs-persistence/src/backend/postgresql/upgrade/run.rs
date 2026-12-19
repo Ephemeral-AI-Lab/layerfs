@@ -78,7 +78,7 @@ fn read(client: &mut postgres::Client, schema: &str) -> Result<Check, UpgradeErr
 fn format_of(version: i64) -> Format {
     let status = match version {
         POSTGRESQL_LATEST => FormatStatus::Current,
-        3..=5 => FormatStatus::Outdated,
+        3..=6 => FormatStatus::Outdated,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -124,6 +124,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
             .then(|| frozen::VARIANT.to_owned()),
         4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
         5 => step::variant_5(&checked).map(|(variant, ..)| variant.to_owned()),
+        6 => step::variant_6(&checked).map(|(variant, ..)| variant.to_owned()),
         _ => None,
     };
     Ok(FormatEvidence {
@@ -138,7 +139,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
 fn refusal(checked: &Check) -> Option<UpgradeError> {
     let version = checked.meta_version;
     let text = match version {
-        3 | 4 | 5 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
+        3 | 4 | 5 | 6 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
         _ if checked.policy_version != Some(version) => format!(
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
@@ -337,10 +338,11 @@ fn message(schema: &str, key: i64, context: &Context) -> Result<String, UpgradeE
     let before_columns = literal(&match from {
         3 => frozen::columns_v3(acquisition),
         4 => frozen::columns_v4_of(acquisition, context.upgraded),
-        _ => frozen::columns_v5(acquisition, context.upgraded),
+        5 => frozen::columns_v5(acquisition, context.upgraded),
+        _ => frozen::columns_v6(acquisition, context.upgraded),
     })?;
-    let after_columns = literal(&frozen::columns_v6(acquisition, context.upgraded))?;
-    let source_latest = frozen::sha256_hex(&frozen::source_v6(acquisition));
+    let after_columns = literal(&frozen::columns_v7(acquisition, context.upgraded))?;
+    let source_latest = frozen::sha256_hex(&frozen::source_v7(acquisition));
     let g = check.incarnation;
     let g_after = g + (latest - from);
     let before = "(SELECT count(*) FROM \"commit\")::text||':'||md5(\
@@ -348,8 +350,10 @@ coalesce((SELECT string_agg(encode(layer_stack_id,'hex')||':'||encode(head_layer
 ORDER BY layer_stack_id) FROM layer_stack),'')||'|'||\
 coalesce((SELECT string_agg(encode(branch_id,'hex')||':'||coalesce(encode(head_commit_id,'hex'),'-')\
 ||':'||encode(base_layer_id,'hex'),',' ORDER BY branch_id) FROM branch),'')||'|'||\
-(SELECT logical||','||canonical||','||stored||','||metadata FROM store_totals WHERE id=1)||'|'||\
+(SELECT coalesce(sum(logical),0)::bigint||','||coalesce(sum(canonical),0)::bigint||','||coalesce(sum(stored),0)::bigint||','||coalesce(sum(metadata),0)::bigint FROM store_totals)||'|'||\
 (SELECT next_history_serial FROM history_meta WHERE id=1))";
+    // Note: `before` runs on the pre-upgrade schema (<= 6, before `history_serial_seq` exists);
+    // the post-upgrade verify block below asserts `history_serial_seq` matches `next_history_serial`.
     let mut checks = String::new();
     for (table, name) in VERSION_CHECKS {
         checks.push_str(&format!(
@@ -396,8 +400,16 @@ OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass
 AND convalidated AND pg_get_constraintdef(oid)='CHECK (((attempt IS NULL) OR (octet_length(attempt) = 16)))') \
 OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='\"commit\"'::regclass AND conname='commit_caller_check' \
 AND convalidated AND pg_get_constraintdef(oid)='{CALLER_CHECK}') \
+OR NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid='object_location_object_id'::regclass AND i.indisunique AND i.indisvalid \
+AND i.indisready AND pg_get_indexdef(i.indexrelid)='CREATE UNIQUE INDEX object_location_object_id ON '||quote_ident(current_schema())||'.object_location USING btree (object_id)') \
+OR NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='S' AND relname='history_serial_seq') \
+OR NOT EXISTS (SELECT 1 FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='S' AND relname='binding_hint_seq') \
+OR (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM history_serial_seq) IS DISTINCT FROM (SELECT next_history_serial FROM history_meta WHERE id=1) \
+OR (SELECT count(*) FROM store_totals) <> 64 \
+OR (SELECT min(id) FROM store_totals) <> 1 \
+OR (SELECT max(id) FROM store_totals) <> 64 \
 {checks}THEN \
-RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the commit_attempt index or a CHECK is not the schema-{latest} one'; END IF;\n\
+RAISE EXCEPTION USING ERRCODE='{VERIFY}', MESSAGE='verify: the schema-{latest} indexes, sequences, sharded store_totals or CHECK constraints did not match'; END IF;\n\
 END$lfs_do$;\n\
 COMMIT",
         source = check.source_sha256,
