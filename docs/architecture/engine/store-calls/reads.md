@@ -148,6 +148,13 @@ fs.blame(path, fromLine, lineCount <= 2000)
           nextLine   (within 48 KiB)
 ```
 
+When both texts are complete, matched line pairs and lines still awaiting
+an owner are each in increasing order. Blame walks them together once per
+comparison. An inserted line belongs to the current revision (a Commit or
+a Layer) and leaves the next match available. The lookup scans each mapping
+entry at most once and checks every line on the page, including those with
+an owner. It uses constant extra space beyond the mapping.
+
 | Part | Rule | Source |
 | --- | --- | --- |
 | First parents | A Commit's parent, or its base Layer; a Layer's source Commit, else its parent Layer. | [`blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs), [`operator/files.rs`](../../../../engine/crates/layerfs-store-service/src/families/operator/files.rs) |

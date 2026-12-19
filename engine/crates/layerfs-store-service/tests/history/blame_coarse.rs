@@ -215,6 +215,19 @@ fn a_split_line_in_a_small_file_is_credited_to_the_commit_that_split_it() {
 }
 
 #[test]
+fn inserted_lines_do_not_consume_the_next_match_across_revisions() {
+    let before = "a\nsame\nold\nb\nsame\nc\nd\n";
+    let first = "a\nsame\nfirst\nb\nsame\nc\nd\n";
+    let last = "new\nalso new\na\nsame\nfirst\nsame\nlast\nc\nd\n";
+    check(
+        "ordered-matches",
+        before,
+        &[(first, &[5]), (last, &[1, 2, 7])],
+        false,
+    );
+}
+
+#[test]
 fn lines_between_distant_edits_keep_their_origin() {
     // Within the line-by-line bound, but the changed middle (lines 200 to 1300) is past one
     // difference table (#517): only the two edited lines are the Commit's.

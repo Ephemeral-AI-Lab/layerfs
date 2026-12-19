@@ -307,12 +307,20 @@ pub fn blame(
                 let b = new.prefix.iter().map(String::as_str).collect::<Vec<_>>();
                 coarse |= !diff_exact(&a, &b);
                 let mapping = match_lines(&a, &b);
+                // Matches and unowned tracks stay in line order across revisions.
+                // An inserted line must leave the next higher match for a later track.
+                let mut matches = mapping
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(old, &new)| new.map(|new| (old, new)))
+                    .peekable();
                 for t in tracks.iter_mut().filter(|t| t.owner.is_none()) {
-                    if let Some(n) = mapping
-                        .iter()
-                        .position(|n| *n == Some(t.number as usize - 1))
-                    {
-                        t.number = n as u64 + 1;
+                    let target = t.number as usize - 1;
+                    while matches.peek().is_some_and(|&(_, new)| new < target) {
+                        matches.next();
+                    }
+                    if let Some((old, _)) = matches.next_if(|&(_, new)| new == target) {
+                        t.number = old as u64 + 1;
                     } else {
                         t.owner = Some(value.clone());
                     }
