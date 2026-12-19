@@ -181,16 +181,19 @@ impl Reader {
         )
         .resolve_at(location);
         match resolved {
-            Ok((bytes, id)) => Ok((
-                bytes,
-                id,
-                [
-                    counters.objects,
-                    counters.edges,
-                    counters.max_depth,
-                    counters.canonical_bytes,
-                ],
-            )),
+            Ok(object) => {
+                let id = object.id();
+                Ok((
+                    object.into_bytes(),
+                    id,
+                    [
+                        counters.objects,
+                        counters.edges,
+                        counters.max_depth,
+                        counters.canonical_bytes,
+                    ],
+                ))
+            }
             Err(error) => Err(format!("{error:?}")),
         }
     }

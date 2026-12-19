@@ -211,7 +211,10 @@ fn walk_rows(
                         &mut readers.workspace,
                         &mut readers.counters,
                     );
-                    resolver.resolve_at(location).map_err(storage)?.0
+                    resolver
+                        .resolve_at(location)
+                        .map(|object| object.into_bytes())
+                        .map_err(storage)?
                 };
                 let scope = if role == ObjectRole::FilesystemRoot {
                     FilesystemRoot::decode(&canonical)

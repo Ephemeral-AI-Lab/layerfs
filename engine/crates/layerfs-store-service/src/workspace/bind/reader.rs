@@ -1,6 +1,6 @@
 //! One Workspace's opened read-only session and exact unknown-outcome custody.
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
-use layerfs_content::ObjectId;
+use layerfs_content::{ObjectId, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
 use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage};
 use std::{
@@ -137,6 +137,20 @@ impl ReadSession {
         captured: Option<&Arc<CapturedLocators>>,
         budget: usize,
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
+        Ok(self
+            .objects_verified(ids, captured, budget)?
+            .into_iter()
+            .map(VerifiedObject::into_bytes)
+            .collect())
+    }
+    /// [`Self::objects`], each object carrying the identity its bytes were
+    /// hashed to where they were read, so the caller hashes them no more.
+    pub fn objects_verified(
+        &self,
+        ids: &[ObjectId],
+        captured: Option<&Arc<CapturedLocators>>,
+        budget: usize,
+    ) -> Result<Vec<VerifiedObject>, Arc<PortError>> {
         self.attempt(|handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
             counts
@@ -145,25 +159,30 @@ impl ReadSession {
             self.cached(cache, |cache| match (cache, captured) {
                 (Some(cache), Some(locators)) => handle
                     .storage
-                    .read_captured_kept(cache, ids, locators, budget),
-                (Some(cache), None) => handle.storage.read_kept(cache, ids, budget),
-                (None, _) => handle.storage.reader()?.read_objects_within(ids, budget),
+                    .read_captured_kept_verified(cache, ids, locators, budget),
+                (Some(cache), None) => handle.storage.read_kept_verified(cache, ids, budget),
+                (None, _) => handle
+                    .storage
+                    .reader()?
+                    .read_objects_within_verified(ids, budget),
             })
         })
     }
-    /// Per-object results using the mounted reader's ordinary kept pack cache.
-    pub fn objects_each(
+    /// Each object's own result, in one demand through the mounted reader's
+    /// ordinary kept pack cache, every object carrying the identity its bytes
+    /// were hashed to where they were read, as [`Self::objects_verified`].
+    pub fn objects_each_verified(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<Vec<u8>>>, Arc<PortError>> {
+    ) -> Result<Vec<layerfs_storage::StorageResult<VerifiedObject>>, Arc<PortError>> {
         self.attempt(|handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
             counts
                 .object_ids
                 .fetch_add(ids.len() as u64, Ordering::Relaxed);
             self.cached(cache, |cache| match cache {
-                Some(cache) => handle.storage.read_each_kept(cache, ids),
-                None => handle.storage.reader()?.read_objects_each(ids),
+                Some(cache) => handle.storage.read_each_kept_verified(cache, ids),
+                None => handle.storage.reader()?.read_objects_each_verified(ids),
             })
         })
     }

@@ -54,8 +54,8 @@ pub use filesystem::{
 pub use object::inode_leaf;
 pub use object::{
     AdvisoryPredecessor, AdvisoryPredecessors, AuthenticatedObjects, DiscardingConsumer,
-    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorProvenance, DIGEST_BYTES,
-    MAXIMUM_ADVISORY_PREDECESSORS, OBJECT_DOMAIN,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorProvenance,
+    VerifiedObject, DIGEST_BYTES, MAXIMUM_ADVISORY_PREDECESSORS, OBJECT_DOMAIN,
 };
 pub use policy::{
     ConstructionCapacities, ConstructionPolicy, Representation, DEFAULT_CHUNK_DELTA_MAX_DEPTH,

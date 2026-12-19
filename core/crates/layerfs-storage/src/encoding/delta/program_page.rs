@@ -201,7 +201,7 @@ fn acquire(
         }),
     );
     SaveProfile::charge(&mut input.profile.resolve.acquire_ns, started);
-    base
+    base.map(|(page, chain)| (page.into_bytes(), chain))
 }
 
 /// True when a program of `program` bytes is kept over the whole record of

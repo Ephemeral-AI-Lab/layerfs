@@ -10,7 +10,7 @@
 
 use crate::location::Source;
 
-use layerfs_content::ObjectId;
+use layerfs_content::{ObjectId, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
 use crate::encoding::decode::{decode_selected_group, GroupCache};
@@ -141,7 +141,7 @@ impl<'a> Resolver<'a> {
             .connection
             .location(id, self.ceiling)?
             .ok_or(StorageError::ObjectMissing(id))?;
-        self.resolve_at(root)
+        bytes_and_identity(self.resolve_at(root)?)
     }
 
     /// Reconstructs one object as a **dependency** of a larger operation.
@@ -154,7 +154,7 @@ impl<'a> Resolver<'a> {
             .connection
             .location(id, self.ceiling)?
             .ok_or(StorageError::ObjectMissing(id))?;
-        self.resolve_charged(root, true)
+        bytes_and_identity(self.resolve_charged(root, true)?)
     }
 
     /// Reconstructs one object whose location the caller has already resolved.
@@ -162,8 +162,10 @@ impl<'a> Resolver<'a> {
     /// One resolution owns one chain-work allowance: the canonical, encoded and
     /// decoded budgets are charged per chain and restart here, so a wave that
     /// reads many independent objects cannot spend a sibling's allowance and a
-    /// single deep chain cannot hide behind a shallow neighbour.
-    pub fn resolve_at(&mut self, root: ObjectLocation) -> StorageResult<(Vec<u8>, ObjectId)> {
+    /// single deep chain cannot hide behind a shallow neighbour. The answer's
+    /// identity is the hash this resolution computed over the bytes it returns,
+    /// the only one these bytes are hashed with.
+    pub fn resolve_at(&mut self, root: ObjectLocation) -> StorageResult<VerifiedObject> {
         self.resolve_charged(root, false)
     }
 
@@ -174,7 +176,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         root: ObjectLocation,
         charge_self: bool,
-    ) -> StorageResult<(Vec<u8>, ObjectId)> {
+    ) -> StorageResult<VerifiedObject> {
         match self.resolve_once(root, charge_self) {
             Err(error) if crate::read::hint_failure(&error) => {
                 let walked = std::mem::take(&mut self.walked);
@@ -195,7 +197,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         root: ObjectLocation,
         charge_self: bool,
-    ) -> StorageResult<(Vec<u8>, ObjectId)> {
+    ) -> StorageResult<VerifiedObject> {
         *self.counters = ChainCounters::default();
         self.packs_read = 0;
         self.walked = vec![root.object_id];
@@ -216,7 +218,7 @@ impl<'a> Resolver<'a> {
             // pack this one read. Its counters are cumulative over that wider
             // lifetime, so this chain reports the difference it made.
             let before = self.caches.pool.counters();
-            let canonical = self.caches.pool.leaf_canonical_with_caches(
+            let verified = self.caches.pool.leaf_canonical_with_caches(
                 self.connection,
                 self.capacities,
                 self.ceiling,
@@ -227,16 +229,13 @@ impl<'a> Resolver<'a> {
                     decoded: self.groups,
                 }),
             )?;
-            if ObjectId::for_bytes(&canonical) != id {
-                return Err(StorageError::Integrity("pooled leaf identity"));
-            }
             self.counters.objects = self.counters.objects.saturating_add(1);
             self.counters.canonical_bytes = self
                 .counters
                 .canonical_bytes
-                .saturating_add(canonical.len() as u64);
+                .saturating_add(verified.len() as u64);
             self.counters.pooled = self.caches.pool.counters().since(before);
-            return Ok((canonical, id));
+            return Ok(verified);
         }
         if crate::encoding::pool::program_page::is_program_role(root.role) {
             // An inode-table branch (#360 item 3) or a directory or extent page
@@ -244,7 +243,7 @@ impl<'a> Resolver<'a> {
             // pooled reader walks it under the metadata depth cap and chain
             // budgets, through this caller's caches.
             let before = self.caches.pool.counters();
-            let (canonical, chain) = self.caches.pool.branch_canonical_with_caches(
+            let (verified, chain) = self.caches.pool.branch_canonical_with_caches(
                 self.connection,
                 self.capacities,
                 self.ceiling,
@@ -266,7 +265,7 @@ impl<'a> Resolver<'a> {
                     chain.canonical.saturating_sub(root.canonical_length as u64);
             }
             self.counters.pooled = self.caches.pool.counters().since(before);
-            return Ok((canonical, id));
+            return Ok(verified);
         }
         let role_depth = self.capacities.delta_depth_for_role(root.role);
         let mut chain: Vec<ObjectLocation> = Vec::with_capacity(usize::from(role_depth) + 1);
@@ -300,7 +299,7 @@ impl<'a> Resolver<'a> {
         let depth = (chain.len() - 1) as u64;
         self.counters.edges = depth;
         self.counters.max_depth = depth;
-        let mut canonical: Option<(Vec<u8>, ObjectId)> = None;
+        let mut canonical: Option<VerifiedObject> = None;
         for (position, location) in chain.iter().rev().enumerate() {
             // Every object except the requested one is a dependency and is charged
             // to the chain budget; the requested object is bounded by the canonical
@@ -308,7 +307,7 @@ impl<'a> Resolver<'a> {
             let charged = charge_self || position + 1 != chain.len();
             let decoded = {
                 let base_bytes = match &canonical {
-                    Some((bytes, _)) => Some(raw_payload(bytes, location.role)?),
+                    Some(base) => Some(raw_payload(base.as_bytes(), location.role)?),
                     None => None,
                 };
                 self.decode_at(location, base_bytes, charged)?
@@ -316,11 +315,11 @@ impl<'a> Resolver<'a> {
             // The one hash of these bytes: it authenticates the record against
             // the locator that named it, and it is handed back to the caller
             // instead of being recomputed over the same bytes.
-            let verified = ObjectId::for_bytes(&decoded);
-            if verified != location.object_id {
+            let verified = VerifiedObject::hash(decoded);
+            if verified.id() != location.object_id {
                 return Err(StorageError::Integrity("dependency identity"));
             }
-            canonical = Some((decoded, verified));
+            canonical = Some(verified);
         }
         canonical.ok_or(StorageError::ObjectMissing(id))
     }
@@ -407,6 +406,12 @@ impl<'a> Resolver<'a> {
             &mut self.counters.group_decodes,
         )
     }
+}
+
+/// A resolved object as its bytes and the identity they were hashed to.
+fn bytes_and_identity(object: VerifiedObject) -> StorageResult<(Vec<u8>, ObjectId)> {
+    let id = object.id();
+    Ok((object.into_bytes(), id))
 }
 
 /// A chain walk's record reader over the caller's own pack cache.
