@@ -298,6 +298,171 @@ impl BaseView {
             &mut DirectoryReadWork::default(),
         )
     }
+
+    /// Bounded 2-level foreground metadata + small-file warmup for remote
+    /// PostgreSQL mounts (#384). Runs on the mount's already-open PG reader
+    /// (zero extra connections), batching root + top-level directories, inode
+    /// values, file lengths, portable attributes, and small files (<= 32 KiB,
+    /// <= 256 KiB total) in ~4 PG waves instead of 20+ serial FUSE RTTs.
+    pub fn warm_remote_tree(&self) -> WorkspaceResult<()> {
+        const WARM_MAX_DIRS: usize = 16;
+        const WARM_MAX_ENTRIES: usize = 64;
+        const WARM_MAX_SERIALS: usize = 192;
+        const WARM_SMALL_FILE_BYTES: u64 = 32 * 1024;
+        const WARM_TOTAL_SMALL_BYTES: u64 = 256 * 1024;
+
+        let table = self.table();
+        let root_serial = self.root.root_inode().serial();
+        let top = self.list(root_serial, None, WARM_MAX_ENTRIES, 64 * 1024)?;
+        if top.entries.is_empty() {
+            return Ok(());
+        }
+        let top_serials: Vec<u64> = top.entries.iter().map(|(_, s)| *s).collect();
+        let top_values = self.values(&top_serials)?;
+
+        let mut child_dirs: Vec<(u64, layerfs_content::ObjectId)> = Vec::new();
+        let mut dir_roots: Vec<layerfs_content::ObjectId> = Vec::new();
+        let mut root_files: Vec<(Vec<u8>, u64, InodeValue)> = Vec::new();
+
+        for ((name, serial), value) in top.entries.into_iter().zip(top_values) {
+            let Some(value) = value else {
+                continue;
+            };
+            self.client.remember_inode(table.root, serial, value);
+            match value.kind {
+                InodeKind::Directory if child_dirs.len() < WARM_MAX_DIRS => {
+                    child_dirs.push((serial, value.content_root));
+                    dir_roots.push(value.content_root);
+                }
+                InodeKind::RegularFile => {
+                    root_files.push((name.as_bytes().to_vec(), serial, value));
+                }
+                _ => {}
+            }
+        }
+
+        // Wave 1: fetch all level-1 child directory root pages in ONE PG batch.
+        if !dir_roots.is_empty() {
+            dir_roots.sort_unstable();
+            dir_roots.dedup();
+            let _ = self.client.read_canonical_batch(&dir_roots);
+        }
+
+        // List level-2 entries from the warmed directory pages (0 PG RTTs).
+        let mut dir_listings: Vec<(u64, Vec<(PathName, u64)>)> = Vec::new();
+        let mut level2_serials: Vec<u64> = Vec::new();
+        let mut work = DirectoryReadWork::default();
+        for (dir_serial, dir_root) in child_dirs {
+            if level2_serials.len() >= WARM_MAX_SERIALS {
+                break;
+            }
+            if let Ok(page) = list_after(
+                self.client.as_ref(),
+                DirectoryRoot(dir_root),
+                None,
+                WARM_MAX_ENTRIES,
+                64 * 1024,
+                &mut work,
+            ) {
+                let take = WARM_MAX_SERIALS - level2_serials.len();
+                let entries: Vec<_> = page.entries.into_iter().take(take).collect();
+                for (_, s) in &entries {
+                    level2_serials.push(*s);
+                }
+                dir_listings.push((dir_serial, entries));
+            }
+        }
+
+        // Wave 2: resolve ALL level-2 inode values in ONE batched `lookup_many`.
+        type WarmDirEntry = (Vec<u8>, u64, InodeValue);
+        let mut per_dir_files: Vec<(u64, Vec<WarmDirEntry>)> = Vec::new();
+        if !root_files.is_empty() {
+            per_dir_files.push((root_serial, root_files));
+        }
+        if !level2_serials.is_empty() {
+            let l2_values = self.values(&level2_serials)?;
+            let mut idx = 0usize;
+            for (dir_serial, entries) in dir_listings {
+                let mut files = Vec::new();
+                for (name, serial) in entries {
+                    if let Some(Some(value)) = l2_values.get(idx).copied() {
+                        self.client.remember_inode(table.root, serial, value);
+                        if value.kind == InodeKind::RegularFile {
+                            files.push((name.as_bytes().to_vec(), serial, value));
+                        }
+                    }
+                    idx += 1;
+                }
+                if !files.is_empty() {
+                    per_dir_files.push((dir_serial, files));
+                }
+            }
+        }
+
+        // Wave 3: fetch ALL regular-file lengths in ONE batched PG `locate`
+        // and register per-directory sibling tables in `Streams`.
+        let mut all_file_roots: Vec<layerfs_content::ObjectId> = Vec::new();
+        for (_, files) in &per_dir_files {
+            for (_, _, value) in files {
+                all_file_roots.push(value.content_root);
+            }
+        }
+        if !all_file_roots.is_empty() {
+            self.client.provide_lengths_in_directory(
+                (self.identity.0, root_serial),
+                &all_file_roots,
+                &[],
+            )?;
+            for (dir_serial, files) in &per_dir_files {
+                let siblings: Vec<Sibling<'_>> = files
+                    .iter()
+                    .filter(|(_, _, v)| v.namespace_ref_count == 1)
+                    .map(|(name, serial, v)| Sibling {
+                        name: name.as_slice(),
+                        serial: *serial,
+                        root: v.content_root,
+                    })
+                    .collect();
+                if !siblings.is_empty() {
+                    let _ = self.client.provide_lengths_in_directory(
+                        (self.identity.0, *dir_serial),
+                        &[],
+                        &siblings,
+                    );
+                }
+            }
+        }
+
+        // Wave 4: fetch ALL portable metadata roots + small whole-files (<= 32 KiB,
+        // capped at 256 KiB total) in ONE batched PG query. Large files (> 32 KiB,
+        // e.g. rr200's 2 MiB blobs) are strictly excluded.
+        let mut eager_ids: Vec<layerfs_content::ObjectId> = Vec::new();
+        let mut small_bytes = 0_u64;
+        for (_, files) in &per_dir_files {
+            for (_, _, value) in files {
+                if let Some(mroot) = value.metadata_root.root() {
+                    eager_ids.push(mroot);
+                }
+                if let Ok(len) =
+                    crate::FileLengths::file_length(self.client.as_ref(), value.content_root)
+                {
+                    if len > 0
+                        && len <= WARM_SMALL_FILE_BYTES
+                        && small_bytes + len <= WARM_TOTAL_SMALL_BYTES
+                    {
+                        small_bytes += len;
+                        eager_ids.push(value.content_root);
+                    }
+                }
+            }
+        }
+        if !eager_ids.is_empty() {
+            eager_ids.sort_unstable();
+            eager_ids.dedup();
+            let _ = self.client.read_canonical_batch(&eager_ids);
+        }
+        Ok(())
+    }
     pub fn list_after_bytes(
         &self,
         serial: u64,
@@ -423,6 +588,10 @@ impl BaseView {
         offset: u64,
         length: u32,
     ) -> ContentResult<BaseRead> {
+        if value.kind == InodeKind::RegularFile && offset == 0 && length > 0 {
+            self.client
+                .maybe_async_sibling_prefetch((self.identity.0, serial));
+        }
         let batched = if value.kind == InodeKind::RegularFile && offset == 0 && length > 0 {
             self.client
                 .sibling_file_root((self.identity.0, serial), value.content_root)?

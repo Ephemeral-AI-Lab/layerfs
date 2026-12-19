@@ -429,12 +429,12 @@ fn open_postgres(
     // later Commit, mount and release until the service closes.
     writer.storage.enable_reopen();
     let version = format!("postgresql {}", writer.storage.server_version());
+    let validated = writer.validated_schema()?;
     let selection = (selection.clone()).with_check(layerfs_persistence::PostgresCheck::Light);
-    let binding = binding.to_vec();
     let observations = registry();
     let registry = observations.clone();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
-        let opened = PostgresHandles::open_read_only(&selection, &binding, cursor_key)?;
+        let opened = PostgresHandles::open_read_only_validated(&selection, &validated, cursor_key)?;
         // A reader reopens too: a read changes nothing on the server, so a
         // lost reply leaves no custody, and a reader whose connection
         // closed (a lost reply, a restart) serves its next call on a new

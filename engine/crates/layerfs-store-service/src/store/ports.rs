@@ -157,13 +157,15 @@ impl StorePorts {
         })
     }
     pub fn client(self: &Arc<Self>) -> Arc<CanonicalClient> {
-        let client =
+        let mut client =
             CanonicalClient::with_cache(self.clone(), Some(self.clone()), self.store.cache.clone());
-        Arc::new(if self.captured_reads.is_none() {
-            client.with_sibling_reads(self.clone())
-        } else {
-            client
-        })
+        if self.captured_reads.is_none() {
+            client = client.with_sibling_reads(self.clone());
+            if let Some(prefetcher) = self.store.prefetcher.as_ref() {
+                client = client.with_background_prefetch(prefetcher.clone());
+            }
+        }
+        Arc::new(client)
     }
     /// The first exact failure; poison is itself an explicit refusal.
     pub fn failure(&self) -> Result<Option<Arc<PortError>>, PortError> {

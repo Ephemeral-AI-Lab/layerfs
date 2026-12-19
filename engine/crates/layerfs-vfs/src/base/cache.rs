@@ -5,7 +5,8 @@ use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
 use layerfs_content::{ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Mutex,
+    sync::{Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 pub(crate) struct State {
@@ -30,6 +31,10 @@ pub struct CanonicalCache {
     /// Inode values walks of an inode table checked, by table and serial,
     /// within their own fixed share of this allowance (#287).
     pub(crate) inodes: crate::base::inode_memo::InodeMemo,
+    /// Single-flight deduplication for background prefetch workers (#384):
+    /// foreground reads wait briefly on IDs currently being fetched so no
+    /// duplicate remote PG round trip is issued.
+    in_flight: (Mutex<BTreeSet<ObjectId>>, Condvar),
 }
 impl CanonicalCache {
     /// Selects one allowance, shared across all clients retaining this owner.
@@ -51,6 +56,119 @@ impl CanonicalCache {
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
             inodes: crate::base::inode_memo::InodeMemo::new(bytes),
+            in_flight: (Mutex::new(BTreeSet::new()), Condvar::new()),
+        }
+    }
+    /// Logical byte allowance of this cache.
+    pub fn capacity(&self) -> usize {
+        self.state.lock().map_or(0, |s| s.cache.capacity())
+    }
+    /// Whether `id` is currently cached (normal LRU or probation).
+    pub fn contains(&self, id: ObjectId) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|s| s.cache.within(id, usize::MAX))
+    }
+    /// Returns a clone of cached canonical bytes if present (no miss counted).
+    pub fn get_cached(&self, id: ObjectId) -> Option<Vec<u8>> {
+        let state = self.state.lock().ok()?;
+        if let Some((bytes, _)) = state.cache.objects.get(&id) {
+            return Some(bytes.clone());
+        }
+        if let Some((bytes, _, _)) = state.cache.probation.get(&id) {
+            return Some(bytes.clone());
+        }
+        None
+    }
+    /// Cumulative speculative probation entries evicted without a demand hit.
+    pub fn speculative_unused_evictions(&self) -> u64 {
+        self.state
+            .lock()
+            .map_or(0, |s| s.cache.speculative_unused_evictions)
+    }
+    /// Claims uncached, non-in-flight IDs for a background prefetch worker (#384).
+    /// Every returned ID MUST be released with [`Self::finish_prefetch`].
+    pub fn claim_prefetch(&self, ids: Vec<ObjectId>) -> Vec<ObjectId> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let uncached: Vec<ObjectId> = {
+            let Ok(state) = self.state.lock() else {
+                return Vec::new();
+            };
+            let mut seen = BTreeSet::new();
+            ids.into_iter()
+                .filter(|id| seen.insert(*id) && !state.cache.within(*id, usize::MAX))
+                .collect()
+        };
+        if uncached.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut flight) = self.in_flight.0.lock() else {
+            return Vec::new();
+        };
+        let mut claimed = Vec::with_capacity(uncached.len());
+        for id in uncached {
+            if flight.insert(id) {
+                claimed.push(id);
+            }
+        }
+        claimed
+    }
+    /// Releases previously claimed prefetch IDs and wakes any waiting foreground reads.
+    pub fn finish_prefetch(&self, ids: &[ObjectId]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut flight) = self.in_flight.0.lock() {
+            for id in ids {
+                flight.remove(id);
+            }
+            self.in_flight.1.notify_all();
+        }
+    }
+    /// Waits up to `max_wait` for any of `ids` currently in flight in a background
+    /// prefetch worker to complete, avoiding duplicate remote PG queries.
+    pub(crate) fn wait_in_flight(&self, ids: &[ObjectId], max_wait: Duration) {
+        if ids.is_empty() || max_wait.is_zero() {
+            return;
+        }
+        let Ok(mut flight) = self.in_flight.0.lock() else {
+            return;
+        };
+        let deadline = Instant::now() + max_wait;
+        while ids.iter().any(|id| flight.contains(id)) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let Ok((guard, timeout)) = self.in_flight.1.wait_timeout(flight, remaining) else {
+                break;
+            };
+            flight = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+    /// Authenticates prefetched canonical objects outside the cache lock and
+    /// admits them into the bounded FIFO probation segment (`<= capacity / 4`).
+    pub fn admit_prefetched(&self, items: Vec<(ObjectId, Vec<u8>)>) {
+        let mut verified = Vec::with_capacity(items.len());
+        for (id, bytes) in items {
+            if bytes.len() <= crate::base::fetch::CANONICAL_BYTES
+                && ObjectId::for_bytes(&bytes) == id
+            {
+                verified.push((id, bytes));
+            }
+        }
+        if verified.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            for (id, bytes) in verified {
+                let evicted = state.cache.insert_probation(id, &bytes, false);
+                state.work.evictions = state.work.evictions.saturating_add(evicted);
+            }
         }
     }
     /// Cumulative shared-owner counters and current logical cache charge.
@@ -329,6 +447,9 @@ impl Cache {
     }
     pub(crate) fn probation_limit(&self) -> usize {
         self.probation_limit
+    }
+    pub(crate) fn speculative_unused_evictions(&self) -> u64 {
+        self.speculative_unused_evictions
     }
     fn evict_one_probation(&mut self) -> Option<()> {
         let (_, id) = self.probation_order.pop_first()?;

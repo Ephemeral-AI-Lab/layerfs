@@ -39,6 +39,7 @@ pub use backend::sqlite::session::thread_work::{
 };
 pub use config::postgresql::{
     PostgresAcquisition, PostgresHandles, PostgresLaneHold, PostgresStorage,
+    PostgresValidatedSchema,
 };
 pub use config::postgresql_options::{
     PersistenceConfig, PostgresCheck, PostgresSelection, SqliteAcquisitionSchema, SqlitePackLayout,

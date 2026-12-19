@@ -447,11 +447,13 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
+    // #384: sibling readers reuse the writer's validated schema metadata,
+    // skipping the redundant light schema check round trip ([1, 2, 1, 1] -> [1, 1, 0, 1]).
     Pin {
         scenario: "reader.prefill",
         writer: [0, 0, 0, 0],
         control: [0, 0, 0, 0],
-        workspace: [1, 2, 1, 1],
+        workspace: [1, 1, 0, 1],
     },
     // #274 WS4B (-1 RT, -1 stmt) and WS5A (-5 RTs on first Commit).
     Pin {

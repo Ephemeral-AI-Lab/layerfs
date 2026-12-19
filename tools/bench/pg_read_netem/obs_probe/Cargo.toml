@@ -1,0 +1,8 @@
+[package]
+name = "obs_probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+layerfs-protocol = { path = "../../../../engine/crates/layerfs-protocol" }
+layerfs-history = { path = "../../../../core/crates/layerfs-history" }

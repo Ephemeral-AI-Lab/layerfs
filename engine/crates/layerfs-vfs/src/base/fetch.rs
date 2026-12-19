@@ -115,12 +115,20 @@ pub trait SiblingReads: Send + Sync {
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>>;
 }
 
+/// Bounded non-blocking background prefetch sink for remote PostgreSQL Stores (#384).
+pub trait BackgroundPrefetch: Send + Sync {
+    fn prefetch_objects(&self, ids: Vec<ObjectId>);
+    fn prefetch_file_chunks(&self, root: ObjectId, logical_len: u64);
+    fn prefetch_warm_tree(&self, root: layerfs_content::filesystem::FilesystemRootId);
+}
+
 /// A runtime-backed authenticated object provider with bounded immutable caching.
 /// Upstream implements its public demand-window/authority contract; allocation
 /// before upstream returns remains that provider's responsibility.
 pub struct CanonicalClient {
     source: Arc<dyn AuthenticatedObjects + Send + Sync>,
     sibling_reads: Option<Arc<dyn SiblingReads>>,
+    background_prefetch: Option<Arc<dyn BackgroundPrefetch>>,
     pub(super) cache: Arc<CanonicalCache>,
     pub(super) lengths: Option<Arc<dyn crate::FileLengths + Send + Sync>>,
     /// Answers only from the cache: no upstream demand is ever made.
@@ -145,6 +153,7 @@ impl CanonicalClient {
         Self {
             source: Arc::new(NoUpstream),
             sibling_reads: None,
+            background_prefetch: None,
             cache,
             lengths: None,
             resident: true,
@@ -181,6 +190,7 @@ impl CanonicalClient {
         Self {
             source,
             sibling_reads: None,
+            background_prefetch: None,
             cache,
             lengths,
             resident: false,
@@ -189,6 +199,11 @@ impl CanonicalClient {
     /// Supplies the admitted operation's grouped read port.
     pub fn with_sibling_reads(mut self, reads: Arc<dyn SiblingReads>) -> Self {
         self.sibling_reads = Some(reads);
+        self
+    }
+    /// Supplies the Store's bounded background prefetch worker pool (#384).
+    pub fn with_background_prefetch(mut self, prefetch: Arc<dyn BackgroundPrefetch>) -> Self {
+        self.background_prefetch = Some(prefetch);
         self
     }
 
@@ -252,6 +267,10 @@ impl CanonicalClient {
                     Some((Arc::from(entry.name), entry.serial, entry.root, length))
                 })
                 .collect();
+            if self.background_prefetch.is_some() {
+                let unused = state.cache.speculative_unused_evictions();
+                state.streams.remember_async_siblings(dir, &window, unused);
+            }
             let charged = state.streams.remember_directory_siblings(
                 dir,
                 window,
@@ -261,6 +280,32 @@ impl CanonicalClient {
             state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
         Ok(())
+    }
+
+    /// Triggers bounded asynchronous directory-sibling prefetch for remote
+    /// PostgreSQL Stores (#384). Non-blocking; no-op when disabled or on 1st file.
+    pub(crate) fn maybe_async_sibling_prefetch(&self, binding: Binding) {
+        if self.resident {
+            return;
+        }
+        let Some(bg) = self.background_prefetch.as_ref() else {
+            return;
+        };
+        let plan = {
+            let Ok(mut state) = self.state() else { return };
+            let state = &mut *state;
+            let unused = state.cache.speculative_unused_evictions();
+            let cache = &state.cache;
+            state
+                .streams
+                .plan_async_siblings(binding, unused, |id| cache.within(id, usize::MAX))
+        };
+        if !plan.objects.is_empty() {
+            bg.prefetch_objects(plan.objects);
+        }
+        for (root, len) in plan.files {
+            bg.prefetch_file_chunks(root, len);
+        }
     }
 
     /// When a sequential sibling batch owns the requested root, its exact
@@ -284,12 +329,22 @@ impl CanonicalClient {
             }
             let state = &mut *state;
             let cache = &state.cache;
-            let ids =
+            let mut ids =
                 state
                     .streams
                     .plan_sibling_batch(binding, cache.probation_limit() as u64, |id| {
                         cache.within(id, usize::MAX)
                     });
+            if (ids.len() < 2 || ids[0] != root) && self.background_prefetch.is_some() {
+                let unused = cache.speculative_unused_evictions();
+                ids = state.streams.plan_pg_medium_sibling_batch(
+                    binding,
+                    root,
+                    cache.probation_limit() as u64,
+                    unused,
+                    |id| cache.within(id, usize::MAX),
+                );
+            }
             if ids.len() < 2 || ids[0] != root {
                 return Ok(None);
             }
@@ -376,9 +431,19 @@ impl CanonicalClient {
         if capacity < READ_AHEAD_CACHE {
             return None;
         }
-        let until = state
+        let follow = state
             .streams
-            .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
+            .follow(root, start, end, capacity / READ_AHEAD_CACHE);
+        // Remote PG Stores (#384): batch up to `capacity / 4` on the first window (`start == 0`).
+        if follow.is_none() && start == 0 && length > end && self.background_prefetch.is_some() {
+            let through = end
+                .saturating_add(((capacity / 4) as u64).max(READ_AHEAD))
+                .min(length)
+                .max(end);
+            state.streams.fetched(through);
+            return Some(start..through);
+        }
+        let until = follow?;
         if end <= until {
             return None;
         }
@@ -779,6 +844,30 @@ impl CanonicalClient {
             }
         }
         // No cache lock spans transport, provider service or authentication.
+        // Single-flight join (#384): if a background PG prefetch worker is
+        // already fetching any of these IDs, wait briefly and re-check cache.
+        if !misses.is_empty() && !self.resident && self.background_prefetch.is_some() {
+            let demand: Vec<_> = misses.iter().map(|(_, id)| *id).collect();
+            self.cache
+                .wait_in_flight(&demand, std::time::Duration::from_millis(150));
+            let mut state = self
+                .cache
+                .state
+                .lock()
+                .map_err(|_| ContentError::ProviderFailure {
+                    what: "base cache owner",
+                })?;
+            let mut still_missing = Vec::with_capacity(misses.len());
+            for (index, id) in misses {
+                if let Some(value) = state.cache.get(id, limit.saturating_sub(cached_bytes))? {
+                    cached_bytes += value.len();
+                    values[index] = Some(value);
+                } else {
+                    still_missing.push((index, id));
+                }
+            }
+            misses = still_missing;
+        }
         if !misses.is_empty() {
             let demand: Vec<_> = misses.iter().map(|(_, id)| *id).collect();
             let fetched = upstream(&demand, limit.saturating_sub(cached_bytes))?;
