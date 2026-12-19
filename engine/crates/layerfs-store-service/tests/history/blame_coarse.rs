@@ -242,3 +242,28 @@ fn lines_between_distant_edits_keep_their_origin() {
         .collect();
     check("distant-edits", &before, &[(&after, &[200, 1300])], false);
 }
+
+#[test]
+fn pages_keep_lines_on_both_sides_of_each_coarse_edit() {
+    // Three Commits, each one clean edit: two lines added after line 300, line 1498 rewritten,
+    // line 2050 replaced by two. The page that holds an edit has pending lines on both sides of
+    // it, and the lines after an edit move back by the lines it added.
+    let base = lines(1, 2100);
+    let added = format!(
+        "{}added one\nadded two\n{}",
+        lines(1, 300),
+        lines(301, 2100)
+    );
+    let changed = added.replace("\nline 1498\n", "\nchanged once\n");
+    let last = changed.replace("\nline 2050\n", "\nfirst new\nsecond new\n");
+    check(
+        "ordered-cursor",
+        &base,
+        &[
+            (&added, &[301, 302]),
+            (&changed, &[1500]),
+            (&last, &[2052, 2053]),
+        ],
+        true,
+    );
+}
