@@ -195,9 +195,41 @@ first-parent chain. The Store checks a historical Commit through the indexed
 first-parent runs as the start of a one-record history page
 ([`project.rs`](../../../../engine/crates/layerfs-store-service/src/families/project.rs)).
 The tree walk is bounded by `MAXIMUM_QUERY_WORK`; when it runs out the
-answer says `complete: false` with a reason, while `logical` stays the
-pin's recorded total
+answer says `complete: false` with a reason. `logical` of the whole tree
+is the pin's recorded total less each hidden file with one link that the
+walk reached, so a partial count subtracts only the hidden files seen so
+far; below a path it is the summed length of the visible files reached
 ([`stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
+
+The walk is breadth first, not the ordered `Walker` that diff, paged
+results and resume use
+([`level.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/level.rs)).
+It takes up to `WIDE_ROOTS` (256) frontier folders at a time, so a level
+of N folders takes N / 256 chunks, rounded up. A chunk reads its folders'
+root pages in one demand (`Cached::hold_each`), lists each folder's next
+window of up to 256 names or 8 KiB of names (`list_after`), and binds the
+names it listed through the inode tree, one demand per level of that tree
+for each 1,024 names (`VALUES`: 1,024 pages of 8 KiB are 8 MiB, checked
+at compile time to be within the storage reader's object limit and a
+quarter of its byte limit for one demand; each wave is a PostgreSQL round
+trip, so it stays that wide). A folder whose names fill more than one 8 KiB
+tree page has pages below its root, and `list_after` reads each of those
+in a demand of its own for that folder, so a level of large folders still
+costs reads per folder. Two `Memo`s of 256 pages serve pages read before,
+one for directory pages and one for the inode tree's, so a chunk's root
+pages do not evict the inode tree's upper pages. The walk lists at most
+the budget and one more name, the entry that shows the count stopped. A
+chunk takes 256 folders even when fewer names are left, so a walk near
+its budget with many empty folders queued still reads their root pages
+256 at a time, and the chunk that reaches the limit may have read root
+pages of folders it then does not list. Memory at the most, for 10,001
+names and however long the paths (a path is built when its entry is
+answered): about 10 MiB of walk state (each name listed once, with the
+index of its folder, the folders to list and the bound values not yet
+answered), one chunk's root pages (2 MiB), one inode wave (1,024 pages
+held twice while the memo answers, then beside their decoded rows: about
+22 MiB when every serial lands on a leaf of its own) and the two memos
+(4 MiB): about 38 MiB beside the call's object cache.
 
 ## Caches
 

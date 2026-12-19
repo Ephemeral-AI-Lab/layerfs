@@ -230,9 +230,32 @@ first-parent chain, and a Commit outside that chain returns `NotFound`.
 The counts describe the saved tree and exclude uncommitted Workspace changes.
 The root folder is excluded, hard links count per path and
 symlinks are not followed. `size` is the length the counted node records,
-less the files `project hide-path` hides. The walk shares the saved-read
-work bound; past it the counts are partial and `partial: true`, never a
-silent cap. An object read error is a refusal, not a partial answer
+less the files `project hide-path` hides that the walk reached (all of
+them when the count is complete). The walk is breadth first and
+takes the folders of its frontier up to 256 at a time, so a level of N
+folders takes N / 256 such chunks, rounded up. A chunk reads its
+folders' root pages in one Store read, lists up to 256 names (or 8 KiB
+of names) of each folder, then reads the inodes of the names it listed,
+one read per level of the inode tree for each 1,024 names. A folder
+whose names fill more than one 8 KiB tree page (a few hundred names,
+fewer when they are long) has pages below its root, and each of those
+is one more read for that folder: a level of large folders still costs
+reads per folder. A tree of small folders costs a few reads per chunk,
+not two per folder. The walk holds about 38 MiB at the most, whatever the
+paths' length: its own state for the 10,001 names it may list (about
+10 MiB), one chunk's root pages, one read of 1,024 inode pages with
+their decoded rows, and two page memos
+([`tree/level.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/level.rs)).
+It shares the saved-read work bound and lists at most one name past it,
+the entry that shows the count stopped; past the bound the counts are
+partial and `partial: true`, never a silent cap. A chunk takes 256
+folders even when fewer names are left, and the last chunk may read the
+root pages of folders it then does not list. A partial count holds
+what the walk reached first: folder by folder in queue order, level by
+level, except that a folder of more than 256 names (or 8 KiB of names)
+is listed 256 names at a time, each later window queued behind the
+folders queued meanwhile. An object read error is a refusal, not a
+partial answer
 ([`tree/stats.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/stats.rs)).
 
 With `--path`, only what is below that folder is counted (the folder
