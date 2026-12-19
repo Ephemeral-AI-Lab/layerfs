@@ -185,24 +185,6 @@ impl Slots {
         running
     }
 
-    /// Marks one running slot as executing again (not reapable); a stale
-    /// ticket changes nothing.
-    pub fn busy(&mut self, ticket: SlotTicket) -> bool {
-        let running = matches!(
-            self.slots.get(ticket.index),
-            Some(SlotState::Running { generation, class, .. })
-                if *generation == ticket.generation && *class == ticket.class
-        );
-        if running {
-            self.slots[ticket.index] = SlotState::Running {
-                generation: ticket.generation,
-                class: ticket.class,
-                phase: Phase::Busy,
-            };
-        }
-        running
-    }
-
     /// Marks one running slot as executing one decoded request with its
     /// expiry deadline (#547 slice 5); a stale ticket changes nothing.
     pub fn inflight(&mut self, ticket: SlotTicket, started: Instant, deadline: Instant) -> bool {

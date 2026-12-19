@@ -6,6 +6,9 @@
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/mounted.rs"]
 mod mounted;
 #[allow(dead_code)]
+#[path = "../support/serve.rs"]
+mod serve;
+#[allow(dead_code)]
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_daemon::{
@@ -137,7 +140,7 @@ fn uncached_round(root: &Path, round: usize) {
 fn lost(h: &Harness, request: Request) -> Result<Success, Failure> {
     let service = h.service.clone();
     let (mut channel, worker) =
-        support::pair(move |connection| service.serve_one_control(connection));
+        support::pair(move |connection| serve::serve_one_control(&service, connection));
     channel
         .send
         .send(&Call { id: 1, request }.encode().unwrap())
@@ -153,7 +156,7 @@ fn session(h: &Harness) -> (Control, support::Worker<usize>) {
     let (channel, worker) = support::pair(move |connection| {
         let mut served = 0;
         loop {
-            let call = service.serve_one_control(connection).unwrap().call;
+            let call = serve::serve_one_control(&service, connection).unwrap().call;
             served += 1;
             if matches!(call.request, Request::EndSession) {
                 return served;

@@ -339,8 +339,8 @@ impl RequestServices for FilesystemPort {
                 slots.put(route, serial, run, &work);
                 return Ok(data);
             }
-            // Hashing and page reads never run on the loop that received
-            // the request.
+            // Runs synchronously on the caller's thread, outside the owner job
+            // and without SQL.
             let resident = base.with_client(self.0.resident());
             let mut outcome = run.recognize(&resident, serial, offset, &data, &mut work);
             if outcome == Recognition::NeedsBase {

@@ -4,6 +4,7 @@
 //! the Sandbox's retirement tombstone admission settles it so the Branch can
 //! be removed without an operator.
 use crate::fixture;
+use crate::serve;
 use crate::support;
 
 use layerfs_history::records::GcScopeKind;
@@ -71,11 +72,7 @@ fn a_daemon_mount_records_the_home_place_and_its_tombstone_settles_it() {
     let service = f.service.clone();
     let (channel, worker) = support::pair(move |connection| {
         for _ in 0..2 {
-            drop(
-                service
-                    .serve_one(connection, |_, _, _| unreachable!())
-                    .unwrap(),
-            );
+            drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
         }
     });
     let mut client = Control::new(channel);

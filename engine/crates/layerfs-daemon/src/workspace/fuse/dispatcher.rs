@@ -1,4 +1,4 @@
-//! One shared dispatcher for every mount, and the exact owners an entry keeps.
+//! Per-mount kernel serving configuration, and the exact owners an entry keeps.
 use super::super::kernel::{bounded, KernelConfig};
 use layerfs_fuse::{
     session::{DrainStage, KernelSession, SessionFacts, SessionObserver, Undrained},
@@ -13,12 +13,13 @@ use std::fmt;
 
 /// Process-wide kernel serving registry: each mount has its own receive workers.
 pub struct KernelServing {
-    /// Short registration and observation sections only; never held across
-    /// a mount, a kernel request or an engine job.
+    /// What every mount of this daemon attaches with.
     pub(super) config: KernelConfig,
 }
 impl KernelServing {
-    /// Starts the fixed worker pool once. No mount, device or kernel effect.
+    /// Assembles the serving configuration; no thread starts here. A mount
+    /// starts its own receive loops when it attaches. No mount, device or
+    /// kernel effect.
     pub fn start(config: KernelConfig) -> Result<Self, std::io::Error> {
         Ok(Self { config })
     }

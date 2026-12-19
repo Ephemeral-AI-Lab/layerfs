@@ -73,9 +73,9 @@ impl Control {
     }
     /// As [`Control::call`], with `bodies` sent after the request record, each
     /// in records of at most one channel plaintext, before the one reply is
-    /// awaited. The request names their lengths; the daemon reads exactly
-    /// those bytes, a record at a time. A failure while sending them is a
-    /// failed attempted send: the request may have taken effect.
+    /// awaited. No call sends any today, and the daemon reads no body after a
+    /// request record. A failure while sending them is a failed attempted
+    /// send: the request may have taken effect.
     pub fn call_with(
         &mut self,
         request: Request,

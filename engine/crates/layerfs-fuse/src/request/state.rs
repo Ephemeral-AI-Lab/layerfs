@@ -1,4 +1,4 @@
-//! Per-mount callback state; the request worker pool remains daemon-wide.
+//! Per-mount callback state, run by the mount's own receive workers.
 use super::accounting::{Accounting, Disposal, Opcode};
 use super::failure::{failed, KernelInput};
 use super::reply::ReadReply;

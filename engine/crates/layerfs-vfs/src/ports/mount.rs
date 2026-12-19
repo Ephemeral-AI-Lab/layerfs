@@ -1,4 +1,5 @@
-//! External engine/Store boundaries; all waiting returns to the kernel pool.
+//! External engine/Store boundaries; the receive worker running a request
+//! awaits its ports.
 use crate::{
     BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure, KernelReadOperation,
     KernelReadOutcome, KernelVisitRequest, KernelWindow, VisitFacts, WorkspaceError, WriteData,

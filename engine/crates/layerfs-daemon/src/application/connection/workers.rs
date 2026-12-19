@@ -491,25 +491,12 @@ impl Application {
                     }
                 }
                 InitialRecord::Control(call) => {
-                    // Write bodies a call declares follow its record; no call
-                    // here reads them, so they are dropped before the answer.
-                    let bodies = super::bodies::Bodies::of(&call.request, &mut connection.receive);
                     let (outcome, diagnostic_error, telemetry) =
                         if matches!(call.request, Request::Observed { .. }) {
                             self.observed_control(&call, slot, ticket.class)
                         } else {
                             (self.control(&call, ticket.class), None, None)
                         };
-                    if let Err(cause) = bodies.finish() {
-                        return Err(ConnectionFailure {
-                            slot,
-                            received: None,
-                            original: None,
-                            cause: ApplicationError::Channel(cause),
-                            fence_error: None,
-                            diagnostic_error,
-                        });
-                    }
                     let session_end =
                         matches!(call.request, Request::EndSession) && outcome.is_ok();
                     let reserved_refusal = ticket.class == SlotClass::Reserved

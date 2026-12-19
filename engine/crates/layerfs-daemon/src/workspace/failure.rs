@@ -9,7 +9,8 @@ use layerfs_store_service::{
     OwnerError,
 };
 impl Failure {
-    pub(super) fn wire(&self) -> ControlRefusal {
+    /// The wire form of this failure: the refusal its caller is answered.
+    pub fn wire(&self) -> ControlRefusal {
         let (code, moved, phase, detail, published) = match self {
             Self::Custody(refusal) => return refusal.as_ref().clone(),
             Self::Rejected(code, detail) => {

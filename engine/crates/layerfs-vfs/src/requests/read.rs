@@ -38,9 +38,11 @@ impl KernelData {
 
     /// One read-only owner visit copies the window's local bytes and names
     /// the base root the rest belongs to. Only when the rest is needed does
-    /// the request leave the receive loop, take one Store reader and read it
-    /// at that root. A window decided locally, a refusal and a window at or
-    /// beyond a remembered end of file take no reader and no hand-off.
+    /// the request take one Store reader and read it at that root. A window
+    /// decided locally, a refusal and a window at or beyond a remembered end
+    /// of file take no reader and read nothing from the Store. Each step runs
+    /// on the thread serving the request (a FUSE mount's receive loop), so
+    /// nothing is handed to another thread.
     ///
     /// The answer is the inode as it stood at the visit. A failure owns
     /// nothing in the engine either.
@@ -113,7 +115,7 @@ impl Custody {
         let window = KernelWindow::clone(visit.get());
         drop(visit);
         let base = if window.inherits(offset, link) {
-            // Provider reads never run on the loop that received the request.
+            // One Store reader, admitted outside the owner job.
             Some(self.services.base().await?)
         } else {
             None

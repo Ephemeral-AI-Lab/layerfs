@@ -310,7 +310,7 @@ impl Custody {
                 _ => return Err(Box::new(Attempted(original))),
             };
             self.receipt = None;
-            // Provider reads never run on the loop that received the request.
+            // One Store reader, admitted outside the owner job.
             let started = std::time::Instant::now();
             let base = self.services.base().await?;
             let path = match &self.request.input {
