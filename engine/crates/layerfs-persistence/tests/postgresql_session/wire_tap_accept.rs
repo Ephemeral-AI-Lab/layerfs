@@ -22,3 +22,13 @@ fn a_hung_upstream_connect_stops_no_accept() {
     accept::a_hung_connect_stops_no_accept(tap.port, || tap.disarm().len());
     drop((server, queued));
 }
+
+#[test]
+fn the_upstream_sees_the_connects_in_accept_order() {
+    let (server, queued) = accept::full_listener();
+    let tap = Tap::start(server.local_addr().unwrap());
+    accept::connects_reach_the_upstream_in_accept_order(tap.port, &server, &queued, || {
+        tap.disarm().len()
+    });
+    drop((server, queued));
+}

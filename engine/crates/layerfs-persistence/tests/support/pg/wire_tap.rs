@@ -26,9 +26,10 @@
 //! server that cannot be reached; its index records nothing), and one that
 //! hangs stops no accept. The connects still run one at a time, in accept
 //! order, so the fault proxy behind numbers each connection as the tap does:
-//! a hung connect holds the later connects, not the accept loop. That proxy
-//! refuses a connect only once its listener is gone, and then every later
-//! connect fails too.
+//! a hung connect holds the later connects, not the accept loop. The numbers
+//! stay in step as long as each connect of the tap reaches the proxy and the
+//! proxy numbers it: a connect that fails keeps its index here, numbered by
+//! no proxy.
 use super::fault_proxy::Window;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};

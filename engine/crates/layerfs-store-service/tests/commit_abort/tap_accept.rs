@@ -1,10 +1,11 @@
 //! The wire tap's accept loop (`support/fault/wire_tap.rs`, issue #1316): a
 //! failed or hung upstream connect fails only its own dial, and the tap
-//! keeps accepting.
+//! keeps accepting. Its connects also reach the upstream in accept order.
 //!
 //! No PostgreSQL server is needed. The upstream is a port on this host that
 //! nothing listens on, a listener whose accept queue is full, or a server
 //! that answers one startup packet with one message.
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -26,6 +27,37 @@ fn dial(tap: &Tap, what: &str) -> TcpStream {
         .unwrap_or_else(|error| panic!("{what}: the tap refused the dial: {error}"));
     client.set_read_timeout(Some(WAIT)).unwrap();
     client
+}
+
+/// A dial to the tap that sends a startup packet marked `n` in its last
+/// byte, which the upstream reads to tell the dials apart.
+fn marked(tap: &Tap, n: u8) -> TcpStream {
+    let mut client = dial(tap, &format!("dial {n}"));
+    let mut startup = STARTUP.to_vec();
+    startup[7] = n;
+    client.write_all(&startup).unwrap();
+    client
+}
+
+/// A server whose accept queue is full, with the connections that fill it:
+/// the kernel drops each new SYN, so a connect to it hangs (retrying for
+/// minutes), as over a stalled path. The connect that timed out shows the
+/// queue is full.
+fn full_listener() -> (TcpListener, Vec<TcpStream>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = server.local_addr().unwrap();
+    let mut queued = Vec::new();
+    loop {
+        match TcpStream::connect_timeout(&address, PENDING) {
+            Ok(stream) => queued.push(stream),
+            Err(error) if error.kind() == ErrorKind::TimedOut => return (server, queued),
+            Err(error) => panic!("filling the server's accept queue: {error}"),
+        }
+        assert!(
+            queued.len() < 4096,
+            "the server's accept queue never filled"
+        );
+    }
 }
 
 /// Whether the dial's connection ended (end of stream or reset) within its
@@ -94,24 +126,8 @@ fn a_failed_upstream_connect_ends_only_its_own_dial() {
 
 #[test]
 fn a_hung_upstream_connect_stops_no_accept() {
-    // A server whose accept queue is full: the kernel drops each new SYN, so
-    // a connect to it hangs (retrying for minutes), as over a stalled path.
-    // The connect that timed out shows the queue is full.
-    let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = server.local_addr().unwrap();
-    let mut queued = Vec::new();
-    loop {
-        match TcpStream::connect_timeout(&address, PENDING) {
-            Ok(stream) => queued.push(stream),
-            Err(error) if error.kind() == ErrorKind::TimedOut => break,
-            Err(error) => panic!("filling the server's accept queue: {error}"),
-        }
-        assert!(
-            queued.len() < 4096,
-            "the server's accept queue never filled"
-        );
-    }
-    let tap = Tap::start(address);
+    let (server, queued) = full_listener();
+    let tap = Tap::start(server.local_addr().unwrap());
 
     // The tap takes the first dial, whose upstream connect hangs, and then
     // another; the first is still open after that.
@@ -125,4 +141,58 @@ fn a_hung_upstream_connect_stops_no_accept() {
         "the first dial is still open: its upstream connect still hangs"
     );
     drop((server, queued));
+}
+
+#[test]
+fn the_upstream_sees_the_connects_in_accept_order() {
+    // The first dial's connect hangs; then two places open in the server's
+    // queue, and the tap takes two more dials. A connect that did not wait
+    // its turn would take those places at once, while the kernel sends the
+    // first connect's SYN again only after a second.
+    let (server, queued) = full_listener();
+    let filling: HashSet<SocketAddr> = queued.iter().map(|q| q.local_addr().unwrap()).collect();
+    let tap = Tap::start(server.local_addr().unwrap());
+    let mut dials = vec![marked(&tap, 0)];
+    taken_by(&tap, 1, "the dial whose upstream connect hangs");
+    // Its SYN is sent and dropped by now. The order asserted below does not
+    // depend on this wait; the wait only makes a tap that keeps no order fail.
+    std::thread::sleep(PENDING);
+    for _ in 0..2 {
+        drop(server.accept().unwrap());
+    }
+    dials.push(marked(&tap, 1));
+    dials.push(marked(&tap, 2));
+    taken_by(&tap, 3, "two more dials while the first connect hangs");
+
+    // The server takes everything queued, in queue order (the order the
+    // connects reached it), and reads the mark of each tapped one.
+    server.set_nonblocking(true).unwrap();
+    let until = Instant::now() + WAIT;
+    let mut order = Vec::new();
+    while order.len() < 3 {
+        match server.accept() {
+            Ok((stream, peer)) if filling.contains(&peer) => drop(stream),
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                let mut startup = [0u8; 8];
+                stream.read_exact(&mut startup).unwrap();
+                order.push(startup[7]);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < until,
+                    "the server saw {order:?} of the 3 tapped connects after {WAIT:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("the server's accept: {error}"),
+        }
+    }
+    assert_eq!(
+        order,
+        [0, 1, 2],
+        "the server saw the tap's connects in accept order"
+    );
+    drop((dials, server, queued));
 }
