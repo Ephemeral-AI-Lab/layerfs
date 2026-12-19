@@ -7,6 +7,7 @@ mod get_history;
 #[path = "../support/installed_store.rs"]
 mod installed;
 mod kept_plans;
+mod level_walk;
 mod listing;
 mod merge_base_candidates;
 mod page_budget;

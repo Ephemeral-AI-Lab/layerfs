@@ -19,7 +19,7 @@ use layerfs_protocol::sdk::SdkRefusal;
 
 /// Names and inode demands acquired together, bounded independently of the tree.
 const DIRECTORY_WINDOW: usize = 64;
-const DIRECTORY_BYTES: usize = 8192;
+pub(crate) const DIRECTORY_BYTES: usize = 8192;
 /// A wide walk's names a page (#818 R6): where the Store pays a round trip
 /// per demand (PostgreSQL), `file.grep` and `file.glob` let the page's byte
 /// bound decide, up to this many names; `DIRECTORY_BYTES` is unchanged.

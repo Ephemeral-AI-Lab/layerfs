@@ -1,7 +1,7 @@
 //! #818 read pins (lane RH owns this file): the counted SQL work of the SDK
-//! read calls `file.stat`, `file.read`, `file.list`, `file.glob` and `file.grep`,
-//! through the method table on the Store as the SDK opens it, on SQLite and
-//! on PostgreSQL.
+//! read calls `file.stat`, `file.read`, `file.list`, `file.glob`, `file.grep`
+//! and `project.stats`, through the method table on the Store as the SDK
+//! opens it, on SQLite and on PostgreSQL.
 //!
 //! Setup (not counted): the #818 probe's Store (`fs_call_round_trips.rs`):
 //! Init of 10 × 100 files, a depth-7 file and a 2,000-line file, Branch
@@ -11,7 +11,7 @@
 //! repeated call costs with this harness's 64 KiB object cache — production
 //! `StoreService` uses `SDK_CACHE_BYTES` = 16 MiB — and the sessions'
 //! prepared statements). Last, one `project.hide_path` puts a marker on
-//! the project, and three `hidden.*` cases run cold with markers present,
+//! the project, and four `hidden.*` cases run cold with markers present,
 //! so a skipped walk cannot hide a regression.
 //!
 //! Counts per role (support `round_trips.rs`): writer, control reader
@@ -109,10 +109,15 @@ const SQLITE: &[Pin] = &[
     // probe grep.tree_1k: 131
     pin("grep.tree_1k.cold", NONE, [0, 0, 138, 5], NONE),
     pin("grep.tree_1k.warm", NONE, [0, 0, 59, 5], NONE),
+    // #1303: `project.stats` of the whole tree (not in the probe), the
+    // level walk; the ordered walk took 150 cold, 103 warm (151 hidden).
+    pin("stats.tree.cold", NONE, [0, 0, 60, 12], NONE),
+    pin("stats.tree.warm", NONE, [0, 0, 44, 12], NONE),
     // Markers present (one `project.hide_path` of /src/d09/f099.txt).
     pin("hidden.stat.depth3.cold", NONE, [0, 0, 35, 5], NONE),
     pin("hidden.list.dir_100.cold", NONE, [0, 0, 34, 5], NONE),
     pin("hidden.stat.removed.cold", NONE, [0, 0, 31, 4], NONE),
+    pin("hidden.stats.tree.cold", NONE, [0, 0, 61, 12], NONE),
 ];
 
 /// PostgreSQL: `[connects, round_trips, statements, transactions]` per
@@ -181,10 +186,18 @@ const POSTGRESQL: &[Pin] = &[
     // probe grep.tree_1k: 78
     pin("grep.tree_1k.cold", NONE, [1, 62, 56, 0], NONE),
     pin("grep.tree_1k.warm", NONE, [0, 15, 15, 0], NONE),
+    // #1303: `project.stats` of the whole tree (not in the probe), the
+    // level walk: a chunk of up to 256 folders reads their pages in one
+    // demand and their names' inodes in one more, about one chunk per
+    // level here. The ordered walk, two demands per folder window, took
+    // 92 trips cold (80 statements), 74 warm, 93 hidden.
+    pin("stats.tree.cold", NONE, [1, 42, 30, 0], NONE),
+    pin("stats.tree.warm", NONE, [0, 16, 16, 0], NONE),
     // Markers present.
     pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
     pin("hidden.list.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
     pin("hidden.stat.removed.cold", NONE, [1, 21, 15, 0], NONE),
+    pin("hidden.stats.tree.cold", NONE, [1, 43, 31, 0], NONE),
 ];
 
 const fn pin(case: &'static str, writer: Counts, control: Counts, workspace: Counts) -> Pin {
@@ -289,6 +302,7 @@ fn scenarios(store: &mut Store) -> Vec<Measured> {
         "file.grep",
         vec![branch(), path("/"), ("pattern", t("needle"))],
     );
+    case("stats.tree", "project.stats", vec![branch(), path("/")]);
 
     // A marker on the project (not counted), then reads with it present.
     let opened = store.open("remove");
@@ -322,6 +336,15 @@ fn scenarios(store: &mut Store) -> Vec<Measured> {
         "file.stat",
         "refused Removed",
         vec![branch(), path("/src/d09/f099.txt")],
+        None,
+    );
+    rt::cold_warm(
+        store,
+        &mut out,
+        "hidden.stats.tree",
+        "project.stats",
+        "ok",
+        vec![branch(), path("/")],
         None,
     );
     out
