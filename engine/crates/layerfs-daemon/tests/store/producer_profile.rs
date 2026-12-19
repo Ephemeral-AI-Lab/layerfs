@@ -25,10 +25,11 @@
 //! No setting or environment variable selects the producer count. The bound
 //! shown is the one the product has by construction.
 //!
-//! The Commit's one producer runs on one construction thread beside the
-//! Commit thread, which keeps the Save (owner approval, 2026-11-07): every
-//! writer call is still on the calling thread, and at most that one thread
-//! is added while the Commit runs.
+//! The Commit's one producer runs on the Store's one construction thread
+//! beside the Commit thread, which keeps the Save (owner approval,
+//! 2026-11-07): every writer call is still on the calling thread. The
+//! Store's first Commit starts that thread and no later Commit adds one
+//! (layerfs-project#391): it is one thread more of the process from then on.
 //!
 //! One test: the thread count is a process-wide observation.
 #![cfg(target_os = "linux")]
@@ -404,20 +405,30 @@ fn r5_10_each_mounted_commit_has_one_producer_on_the_one_open_disposable_writer_
             calls.iter().all(|seen| seen.thread == me),
             "{name}: every writer call of the Commit is on the calling thread: {calls:?}"
         );
-        // At most the one construction thread was added for the Commit
-        // (owner approval, 2026-11-07): every writer call saw the count
-        // before it or one more, and it is gone after the Commit.
+        // The Store's first Commit starts its one construction thread
+        // (owner approval, 2026-11-07): a writer call of that Commit saw
+        // the count before it or one more, and the thread stays. No later
+        // Commit adds one: every writer call saw the count before it, which
+        // already counts that thread, and the count is the same after.
         let during = calls
             .iter()
             .map(|seen| seen.threads)
             .collect::<BTreeSet<_>>();
-        assert!(
-            during
-                .iter()
-                .all(|seen| *seen == before || *seen == before + 1),
-            "{name}: threads during the Commit: {during:?}, before {before}"
-        );
-        assert_eq!(after, before, "{name}: threads after the Commit");
+        if round == 1 {
+            assert!(
+                during
+                    .iter()
+                    .all(|seen| *seen == before || *seen == before + 1),
+                "{name}: threads during the first Commit: {during:?}, before {before}"
+            );
+            assert_eq!(after, before + 1, "{name}: the construction thread stays");
+        } else {
+            assert!(
+                during.iter().all(|seen| *seen == before),
+                "{name}: threads during Commit {round}: {during:?}, before {before}"
+            );
+            assert_eq!(after, before, "{name}: threads after Commit {round}");
+        }
 
         // The same open session: never dropped, sealed or reopened.
         assert!(std::ptr::eq(opened, Arc::as_ptr(&store)));

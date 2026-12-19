@@ -25,7 +25,7 @@ Capturing a Workspace's published frontier, constructing it, publishing a Commit
                       +----------v----------+
                       | captured gen G      |--CapturedReader--+
                       +---------------------+                  |
- 2 construct: one producer thread              +---------------v--+
+ 2 construct: the Store's one construct thread +---------------v--+
    CapturedNamespace --- queue, 32 msgs ------>| Save (Commit     |
                                                | thread)          |
  3 head read, merge if moved, Save::finish     +--------+---------+
@@ -107,7 +107,7 @@ and 4 as drawn.
 | Kernel caches after install | Own root installed: nothing sent, the visible tree is unchanged. A merge root: the visible tree changes where the merge changed it (no row written after the capture covers that); the daemon invalidates the entries `stale_after_install` names before it answers, after the `MutationHold` ended (a hold kept through invalidation would deadlock). Invalidation expires attributes but leaves the kernel's cached size, from which it resolves `O_APPEND`; the FUSE adapter therefore writes every `O_APPEND` WRITE at the Workspace's end and drops the inode's pages after the reply when the kernel's end differed, so a descriptor opened before the install, or an appending open after it, no longer overwrites merged bytes (#776 R4, [fuse.md](../kernel-routes/fuse.md#writes-and-o_append)). A read-modify-write whose read preceded the install can still write pre-merge content back: that writer is concurrent with the merge | [`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs) |
 | Cache admission | Objects the construction staged enter the shared object cache only in the `published` callback; every other path drops them | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs) |
 | SDK `file.*` writes | Same route through a private Workspace, `CommitVia::Files` | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
-| Where a control Commit runs | On the daemon's control thread; the Commit spawns its one construction thread | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+| Where a control Commit runs | On the daemon's control thread, which keeps the Save and accepts what the producer builds; the producer runs on the Store's one construct thread, started by the Store's first Commit and shared by every Commit | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
 
 A merge reserves fresh inode serials `MERGE_SERIALS` (64) at a time. Merge
 rules and markers are in [Core: Compare and merge](../../core/compare-and-merge/README.md).
@@ -251,7 +251,7 @@ the reason), and the custody stays.
 | Rule | Enforced by |
 | --- | --- |
 | One Commit at a time per Workspace; a second never queues an implicit capture | `committing` compare-exchange in `admit_commit`, else `CommitError::InFlight`: [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs) |
-| One construction producer per Commit; one `Storage` handle and one Save on the Commit thread | [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs); see [Construction](construction.md) |
+| One construction producer per Commit, on the Store's one construct thread; one `Storage` handle and one Save on the Commit thread | [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs); see [Construction](construction.md) |
 | Construction reads only the capture, never later active rows | `CapturedNamespace` binds the reader's root: [`driver.rs`](../../../../engine/crates/layerfs-vfs/src/construction/driver.rs) |
 | No Workspace lock across construction or Store I/O | Every overlay call is one short owner job: [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | Short holds: work that grows with the Commit (Save finish, logical count, binding hints, first merge, validation) runs before the lane. A fused Commit writes its last publication (within the publication bounds) and its hint rows inside its one transaction; they were built before it | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs) |
@@ -280,7 +280,7 @@ the reason), and the custody stays.
 | Base sources still open at install | Install waits; `OverlayError::BaseSourcesPending` if called unready | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 | Install failed after publish | `OwnerError::Install` with the `PreparedBase`, never replayed; `CommitFailure.published` is `Some`; activity `LocalFailure` | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | Uncertain outcome | `CommitFailure::uncertain()` true, code `Unknown`; custody kept | [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |
-| Concurrent Commits on other Workspaces | Correct, serialized by the publication lane; not the optimized case | [Store](../store/README.md) |
+| Concurrent Commits on other Workspaces | Correct: their constructions take the Store's one construct thread one at a time, and their publications are serialized by the publication lane; not the optimized case | [Construction](construction.md), [Store](../store/README.md) |
 | A fused request too large for one message | `Fused::Overflow`, nothing sent: the tail and the hints are published first, then the Commit alone is attempted fused | [`fused.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/fused.rs) |
 | New bindings past one hint transaction (4,096 rows) | The tail is published, then every binding recorded, then the Commit alone is attempted fused; no hint row precedes its objects | [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs), [`hints.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/hints.rs) |
 

@@ -7,11 +7,16 @@
 //! The failures are real Store refusals: from the start of the `construct`
 //! phase a second connection holds the Store's write lock, so the next
 //! write fails `Busy` with no busy handler.
+//!
+//! The construct thread belongs to the Store, not to the Commit
+//! (layerfs-project#391): Commits of one Store take turns on it, past a
+//! refused one, and it ends with the Store.
 use crate::installed;
 use crate::support;
 
 use layerfs_content::{filesystem::PathName, ContentError, FinalizedConsumer};
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_store_service::{
     store::{
@@ -21,7 +26,11 @@ use layerfs_store_service::{
     workspace::commit::digests::StoreDigests,
 };
 use layerfs_vfs::{CapturedNamespace, Operation, Outcome, Position, Time};
-use std::{cell::Cell, rc::Rc, sync::Once};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{Barrier, Once},
+};
 
 const MIB: usize = 1024 * 1024;
 
@@ -349,4 +358,258 @@ fn construction_failure_abandons_the_save() {
         failure.error
     );
     fixture.cleanup();
+}
+
+/// The rounds of [`reused`], the one before which a Commit is refused, and
+/// how many of them run on one Workspace before it is closed and another is
+/// bound.
+const ROUNDS: usize = 20;
+const REFUSED: usize = 7;
+const REBIND_EVERY: usize = 4;
+
+/// What a sequence of Commits has done on its Store when it tells `see`.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    /// Nothing was constructed yet: a read-only Store, or `UpToDate` Commits.
+    Nothing,
+    /// A Commit constructed; a refused one counts.
+    Constructed,
+    /// The Store is dropped.
+    Dropped,
+}
+
+/// Many Commits of one Store construct on its one thread, across Workspaces
+/// bound again after others closed: every Commit publishes the root the
+/// one-thread constructor gives, and a Commit refused in its construction
+/// leaves the next one untouched.
+#[test]
+fn commits_of_one_store_publish_the_one_thread_roots_past_a_refused_one() {
+    reused(|_| {});
+}
+
+/// Four Workspaces of one Store Commit at once: each construction takes the
+/// Store's one construct thread in turn, no Commit waits on itself, and all
+/// publish, merged over the ones before.
+#[test]
+fn concurrent_commits_of_one_store_all_publish_through_one_thread() {
+    concurrent(|_| {});
+}
+
+/// Set in the child process that counts.
+#[cfg(target_os = "linux")]
+const ALONE: &str = "LFS_CONSTRUCT_THREADS_ALONE";
+
+/// The construct threads of this process, by name. The kernel keeps the first
+/// 15 characters of a thread's name.
+#[cfg(target_os = "linux")]
+fn construct_threads() -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("comm")).ok())
+        .filter(|name| name.starts_with("layerfs-commit-"))
+        .count()
+}
+
+/// One construct thread per Store: none before its first construction, one
+/// from then on whatever it was put through, and none after its drop. The
+/// count is of the whole process, and this binary's other tests run Commits
+/// of their own beside it, so it runs in a process of its own: this binary
+/// running this one test.
+#[cfg(target_os = "linux")]
+#[test]
+fn one_construct_thread_per_store_ends_with_the_store() {
+    if std::env::var_os(ALONE).is_some() {
+        return counted();
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pipeline::one_construct_thread_per_store_ends_with_the_store",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    print!("{said}");
+    eprint!("{errors}");
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn counted() {
+    let see = |stage| {
+        let expected = match stage {
+            Stage::Nothing | Stage::Dropped => 0,
+            Stage::Constructed => 1,
+        };
+        assert_eq!(construct_threads(), expected, "{stage:?}");
+    };
+    assert_eq!(construct_threads(), 0, "a process that committed nothing");
+    concurrent(see);
+    reused(see);
+}
+
+/// `ROUNDS` Commits on one Store, on Workspaces bound again every
+/// `REBIND_EVERY` rounds, against the same changes constructed on one thread
+/// in a copy of the Store. At round `REFUSED` the Workspace's own Commit is
+/// refused in its construction, so the construct thread has a refused job
+/// behind it from then on, and the Commit after it takes the rows it kept.
+/// `see` is told where the sequence stands.
+fn reused(see: impl Fn(Stage)) {
+    tmp();
+    let host = installed::Fixture::built("pipe-reuse-base", base);
+    let path = host.config.path.clone();
+    let ours = support::Fixture::open(installed::Fixture::cloned("pipe-reuse-ours", &path, 2));
+    let theirs = support::Fixture::open(installed::Fixture::cloned("pipe-reuse-theirs", &path, 2));
+    for fixture in [&ours, &theirs] {
+        fixture.fork("lane");
+    }
+    // A clean Workspace's `UpToDate` constructs nothing.
+    let clean = {
+        let fresh = bind(&ours, 50);
+        let committed = fresh.commit_captured(&options()).unwrap();
+        fresh.close().unwrap();
+        committed
+    };
+    assert!(matches!(
+        clean.history,
+        Some(CommitOutcome::UpToDate { .. })
+    ));
+    see(Stage::Nothing);
+    // The Owner retires a closed Workspace's overlay in the background and
+    // admits sixteen at once, so few are bound here.
+    let mut bound: Option<(BoundWorkspace, BoundWorkspace)> = None;
+    for round in 0..ROUNDS {
+        if round % REBIND_EVERY == 0 {
+            if let Some((mine, reference)) = bound.take() {
+                mine.close().unwrap();
+                reference.close().unwrap();
+            }
+            let id = 60 + (round / REBIND_EVERY) as u8;
+            bound = Some((bind(&ours, id), bind(&theirs, id)));
+        }
+        let (mine, reference) = bound.as_ref().unwrap();
+        if round == REFUSED {
+            // A chunked file: its digest is the producer's own first write,
+            // the first one the lock refuses. Both Workspaces keep its rows,
+            // and the Commits below take them.
+            let bytes = random(MIB, 79);
+            write(mine, &[("refused.bin", 0, &bytes)]);
+            write(reference, &[("refused.bin", 0, &bytes)]);
+            failed(&ours, mine);
+            see(Stage::Constructed);
+        }
+        let files = changes(round);
+        let files: Vec<(&str, u64, &[u8])> = files
+            .iter()
+            .map(|(name, at, bytes)| (name.as_str(), *at, bytes.as_slice()))
+            .collect();
+        write(mine, &files);
+        write(reference, &files);
+        let committed = mine.commit_captured(&options()).unwrap();
+        assert_eq!(
+            root(&committed),
+            root(&single_thread(&theirs, reference)),
+            "round {round}"
+        );
+        // The handle the Store's first Commit opened, and no other: every
+        // closed Workspace handed it on, and the refused Commit kept it, as
+        // one refused `Busy` does (#768).
+        assert_eq!(
+            ours.service.store.reuse_work().producers,
+            1,
+            "round {round}"
+        );
+        see(Stage::Constructed);
+    }
+    // A closed Workspace keeps its Store until it is dropped.
+    {
+        let (mine, reference) = bound.take().unwrap();
+        mine.close().unwrap();
+        reference.close().unwrap();
+    }
+    let copies = [ours.close(), theirs.close()];
+    see(Stage::Dropped);
+    host.cleanup();
+    for copy in copies {
+        copy.cleanup();
+    }
+}
+
+/// Round `round`'s changes: a new file, and 32 KiB into the base file where
+/// no earlier round wrote.
+fn changes(round: usize) -> Vec<(String, u64, Vec<u8>)> {
+    let seed = 100 + round as u64;
+    vec![
+        (
+            format!("round-{round}.txt"),
+            0,
+            random(4096 + 64 * round, seed),
+        ),
+        (
+            "keep.bin".to_owned(),
+            (round as u64) * 32 * 1024,
+            random(32 * 1024, seed + 1),
+        ),
+    ]
+}
+
+/// Four Workspaces of one Store, each with a new file of its own, Commit at
+/// once; each file is read back from the Branch. `see` is told where the
+/// sequence stands.
+fn concurrent(see: impl Fn(Stage)) {
+    tmp();
+    let fixture = support::Fixture::new("pipe-concurrent", base);
+    fixture.fork("lane");
+    let files: Vec<(String, String)> = (0..4u8)
+        .map(|index| (format!("w{index}.txt"), format!("workspace {index}\n")))
+        .collect();
+    let workspaces: Vec<BoundWorkspace> = files
+        .iter()
+        .enumerate()
+        .map(|(index, (name, text))| {
+            let workspace = bind(&fixture, 60 + index as u8);
+            write(&workspace, &[(name.as_str(), 0, text.as_bytes())]);
+            workspace
+        })
+        .collect();
+    see(Stage::Nothing);
+    let barrier = Barrier::new(workspaces.len());
+    let barrier = &barrier;
+    let roots: Vec<_> = std::thread::scope(|scope| {
+        let workers: Vec<_> = workspaces
+            .into_iter()
+            .map(|workspace| {
+                scope.spawn(move || {
+                    barrier.wait();
+                    let committed = workspace.commit_captured(&options()).unwrap();
+                    workspace.close().unwrap();
+                    root(&committed)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(roots.len(), files.len());
+    see(Stage::Constructed);
+    for (name, text) in &files {
+        let published = fixture.call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text("lane")),
+                ("path", SdkValue::text(format!("/{name}"))),
+            ],
+        );
+        assert_eq!(published.get_text("text"), Some(text.as_str()), "/{name}");
+    }
+    fixture.close().cleanup();
+    see(Stage::Dropped);
 }

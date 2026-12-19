@@ -15,9 +15,9 @@ How one captured generation becomes one canonical filesystem root in the Commit'
    admit_commit
    commit_admitted( construct = |save, capture, _| {
        acquire_captured_reader, acquire_operation      (two owner jobs)
-       pipeline::construct(save, Staging{save.sink()}, |objects, sink|
+       ConstructWorker::construct(save, Staging{save.sink()}, |objects, sink|
            CapturedNamespace::new(workspace, overlay, reader, owner)
-               .with_digests(StoreDigests)              (producer thread)
+               .with_digests(StoreDigests)        (Store construct thread)
                .construct(policy, capacities, objects, sink))
        classify(result, first original cause)
    })
@@ -290,14 +290,17 @@ again; the custody value releases nothing on `Drop`.
 ## One producer (`store/pipeline.rs`, `store/producer.rs`)
 
 ```text
- Commit thread: capture -> begin_save -> spawn producer --.  (holds the Save)
+ Commit thread: capture -> begin_save -> queue its job --.   (holds the Save)
                 accept batches, answer reads  <-----------+-- queue: 32 msgs
-                join -> finish -> publish -> install       |
- producer:      names -> values (one file at a time) -> update   (no Save)
+                await its job -> finish -> publish -> install
+ construct thread (one per Store, started by its first Commit; no Save):
+   job:          names -> values (one file at a time) -> update
 ```
 
 | Rule | How the source holds it | Source |
 | --- | --- | --- |
+| One construct thread per Store | `ConstructWorker` starts `layerfs-commit-construct` at the first Commit that constructs (an `UpToDate` Commit starts none) and joins it when the Store drops. Every Commit's producer is one job of that thread, taken in arrival order, so Commits of different Workspaces construct one at a time. The worker's lock is held only to take the job queue's sender or to start the thread, never while a job is queued, running or awaited | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs), [`handle.rs`](../../../../engine/crates/layerfs-store-service/src/store/handle.rs) |
+| A job owns its Commit and nothing else | Each job carries what its producer reads (`StoreOperation`, captured reader, operation owner, and `Arc<dyn HistoryCatalog>` for digests) with a queue and a completion channel of its own. `Pipe`, `CapturedNamespace`, `StoreDigests` and the history handle drop on the construct thread before the answer reaches the Commit thread; `StoreOperation` returns with the attempt for `classify` (or drops on unwind). Nothing of a Commit stays for the next, a refused or unwinding one included | [`captured.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/captured.rs), [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
 | One `Storage` handle per Commit | `Producer::take` returns the Workspace's idle handle, else the Store's idle one, else a new one (`keeping_ordinals`); a taken handle is in no slot. A completed Commit keeps its handle for the next. A handle dropped in order first returns the ordinals it kept (`release_kept_ordinals`, one write, never retried): a Workspace close whose handle finds the Store's idle slot taken (the one of the two whose kept ordinals end later is released, the other kept) or whose overlay close fails (the handle stays idle), a Store close (`Store::release_producer`, also when an SDK release finds a call still running) and a Commit that failed definitely, with the unused rest of a Save that failed; a Commit refused `Busy` or by a lock timeout keeps its handle for the next Commit instead; an unknown outcome leaves them lost (#768) | [`producer.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/producer.rs) |
 | One file under construction | The values pass builds each changed file in turn on the one producer thread | [`normalize.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/normalize.rs) |
 | Objects in emission order | One FIFO queue; the Commit thread, which owns the `!Send` Save, accepts each batch in order | [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/pipeline.rs) |
@@ -312,20 +315,25 @@ again; the custody value releases nothing on `Drop`.
 | The Save refuses an object | The Commit thread stops accepting and closes the queue; the producer's next hand-over is refused. The Save's error is the first cause (`CommitError::Construction` with the producer's result as `original`); later objects are dropped |
 | A same-Save read fails | The Save keeps the read's error; the producer gets the read's Content error |
 | Construction fails | The producer ends with its first original cause; the Commit thread drops the Save unfinished |
-| The producer panics | Its sender closes, the Commit thread stops waiting, and the panic resumes on the Commit thread |
-| The thread cannot be started | `CommitError::Context`, before any construction |
+| The producer panics | Its sender closes, the Commit thread stops waiting, and the panic resumes on the Commit thread; the job's state is dropped on the construct thread, which then serves the next Commit |
+| The construct thread cannot be started | `CommitError::Context`, before any construction; the Store still has none, and its next Commit starts it |
+| The construct thread is gone when a Commit queues its job | `CommitError::Context`, before any construction; it cannot be while the Store lives, since only the Store's drop ends it |
 
 Nothing is retried or replayed. Each wait polls its queue for `POLL` (200 µs)
 before it parks, because a small Commit makes only about a dozen hand-overs.
 Commit has no deadline or cancellation of its own; the no-change `UpToDate`
-shortcut runs before any thread is spawned. Traced, the producer's own
+shortcut runs before the construct thread is started, so a Store whose
+Commits were all `UpToDate` has none. Traced, the producer's own
 `construct` tree is attached below `captured.namespace`, beside `save.accept`
 (the Commit thread's time accepting objects and answering reads).
 
-One producer per Commit holds by construction, and no setting or environment
-variable changes it, as
+One producer per Commit, and one construct thread per Store, hold by
+construction, and no setting or environment variable changes either:
 [`producer_profile.rs`](../../../../engine/crates/layerfs-daemon/tests/store/producer_profile.rs)
-checks. Project Init keeps its own parallel profile
+shows the Store's first Commit starting the thread and no later Commit adding
+one, and [`pipeline.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/pipeline.rs)
+that Commits of one Store, a refused one among them, publish the one-thread
+constructor's roots. Project Init keeps its own parallel profile
 ([Project Init](../project-init/README.md)).
 
 ## Related

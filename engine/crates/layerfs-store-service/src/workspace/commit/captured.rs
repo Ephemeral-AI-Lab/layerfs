@@ -87,8 +87,9 @@ impl BoundWorkspace {
     /// Commits the shared published frontier: every locally published change,
     /// whichever process made it. One attempt. This thread holds the Save
     /// and publishes; the one construction producer runs the synchronous
-    /// captured ports on a thread it spawns for this Commit, never on a
-    /// kernel receive or request-service worker.
+    /// captured ports on the Store's construct thread, which the Store's
+    /// first Commit starts and every Commit shares, never on a kernel
+    /// receive or request-service worker.
     pub fn commit_captured(
         &self,
         options: &CommitOptions,
@@ -214,22 +215,28 @@ impl BoundWorkspace {
             sink: save.captured_sink(),
             constructed,
         };
-        let digests = super::digests::StoreDigests(&*self.store.history);
-        let (workspace, overlay) = (operation.workspace(), operation.overlay());
-        // The one producer runs on its own thread; this thread keeps the
-        // Save and accepts what it builds (`pipeline`).
+        // The one producer runs on the Store's construct thread; this thread
+        // keeps the Save and accepts what it builds (`pipeline`). The job owns
+        // what it reads, and gives the operation back with its result.
+        let history = Arc::clone(&self.store.history);
         let piped = crate::telemetry::timed("captured.namespace", |scope| {
             let recording = scope.is_recording();
-            let produce = |objects: &dyn AuthenticatedObjects,
-                           consumer: &mut dyn FinalizedConsumer| {
-                let namespace = CapturedNamespace::new(workspace, overlay, reader, owner)
-                    .with_digests(&digests)
-                    .with_inode_read_ahead(planned_reads)
-                    .with_logical_transitions(planned_reads);
+            let produce = move |objects: &dyn AuthenticatedObjects,
+                                consumer: &mut dyn FinalizedConsumer| {
+                let digests = super::digests::StoreDigests(&*history);
+                let namespace = CapturedNamespace::new(
+                    operation.workspace(),
+                    operation.overlay(),
+                    reader,
+                    owner,
+                )
+                .with_digests(&digests)
+                .with_inode_read_ahead(planned_reads)
+                .with_logical_transitions(planned_reads);
                 if !recording {
                     let attempt =
                         namespace.construct_untimed(policy, &capacities, objects, consumer);
-                    return (attempt, None);
+                    return (attempt, None, operation);
                 }
                 let (attempt, report) = Timing::record("producer", |root| {
                     Ok::<_, Infallible>(namespace.construct(
@@ -241,20 +248,20 @@ impl BoundWorkspace {
                     ))
                 });
                 let attempt = attempt.unwrap_or_else(|never| match never {});
-                (attempt, Some(report))
+                (attempt, Some(report), operation)
             };
             // A refused PostgreSQL demand or input window can leave objects
             // in the producer's private batch. Keep any acknowledged batches
             // in Save custody and drop that unsent batch.
-            let piped = super::pipeline::construct(
+            let piped = self.store.construct_worker.construct(
                 save,
                 &mut sink,
                 locators.as_ref(),
                 produce,
-                |(attempt, _)| !planned_reads || attempt.result.is_ok(),
+                move |(attempt, _, _)| !planned_reads || attempt.result.is_ok(),
             );
             if let Ok(Piped {
-                produced: (_, Some(report)),
+                produced: (_, Some(report), _),
                 accept,
                 ..
             }) = &piped
@@ -273,7 +280,7 @@ impl BoundWorkspace {
         .unwrap_or_else(|never| match never {})
         .map_err(|_| CommitError::Context("commit construction thread not started"))?;
         let Piped {
-            produced: (attempt, _),
+            produced: (attempt, _, operation),
             rejected,
             ..
         } = piped;
