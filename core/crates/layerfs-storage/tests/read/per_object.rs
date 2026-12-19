@@ -731,3 +731,79 @@ fn lengths_each_match_lengths_alone() {
     }
     assert_eq!(by_id.values().filter(|ok| !**ok).count(), 2);
 }
+
+#[test]
+fn reader_authenticated_objects_read_verified_overrides_match_and_map_errors() {
+    use layerfs_content::{AuthenticatedObjects, ContentError};
+    use layerfs_telemetry::timer::Timing;
+
+    let memory = ordinary_history();
+    let ids = stored(&memory);
+    assert!(ids.len() >= 2);
+    let sample = &ids[..2];
+    let storage = Storage::new(port(&memory, Route::Plain, None)).unwrap();
+    let reader = storage.reader().unwrap();
+
+    let raw = AuthenticatedObjects::read_canonical_batch(&reader, sample).unwrap();
+    let batch = AuthenticatedObjects::read_verified_batch(&reader, sample).unwrap();
+    assert_eq!(batch.len(), sample.len());
+    for ((id, verified), expected) in sample.iter().zip(&batch).zip(&raw) {
+        assert_eq!(verified.id(), *id);
+        assert_eq!(verified.as_bytes(), expected.as_slice());
+    }
+
+    let total_bytes: usize = raw.iter().map(Vec::len).sum();
+    let within = Timing::disabled("read_verified_within", |scope| {
+        AuthenticatedObjects::read_verified_batch_within(
+            &reader,
+            sample,
+            total_bytes,
+            scope.child("read"),
+        )
+    })
+    .0
+    .unwrap();
+    assert_eq!(within.len(), batch.len());
+    for (got, expected) in within.iter().zip(&batch) {
+        assert_eq!(got.id(), expected.id());
+        assert_eq!(got.as_bytes(), expected.as_bytes());
+    }
+    let raw_over = Timing::disabled("read_raw_over", |scope| {
+        AuthenticatedObjects::read_canonical_batch_within(
+            &reader,
+            sample,
+            total_bytes.saturating_sub(1),
+            scope.child("read"),
+        )
+    })
+    .0
+    .unwrap_err();
+    let over = Timing::disabled("read_verified_over", |scope| {
+        AuthenticatedObjects::read_verified_batch_within(
+            &reader,
+            sample,
+            total_bytes.saturating_sub(1),
+            scope.child("read"),
+        )
+    })
+    .0
+    .unwrap_err();
+    assert_eq!(over, raw_over);
+    assert_eq!(
+        over,
+        ContentError::ProviderFailure {
+            what: "storage.read_canonical_bytes",
+        }
+    );
+
+    let missing = ObjectId::for_bytes(b"reader verified override missing");
+    assert!(matches!(
+        AuthenticatedObjects::read_verified_batch(&reader, &[missing]),
+        Err(ContentError::MissingObject)
+    ));
+    let each = AuthenticatedObjects::read_verified_each(&reader, &[sample[0], missing]).unwrap();
+    assert_eq!(each.len(), 2);
+    assert_eq!(each[0].as_ref().unwrap().id(), batch[0].id());
+    assert_eq!(each[0].as_ref().unwrap().as_bytes(), batch[0].as_bytes());
+    assert!(matches!(each[1], Err(ContentError::MissingObject)));
+}
