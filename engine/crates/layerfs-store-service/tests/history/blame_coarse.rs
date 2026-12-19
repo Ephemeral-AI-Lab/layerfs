@@ -45,7 +45,7 @@ fn check(label: &str, before: &str, steps: &[(&str, &[usize])], coarse: bool) {
         let commit = reply.get("commit").and_then(|c| c.get_text("id"));
         origins.push(commit.unwrap().to_owned());
     }
-    let (mut blamed, mut compared_coarsely, mut next) = (Vec::new(), false, Some(1));
+    let (mut blamed, mut next) = (Vec::new(), Some(1));
     for _ in 0..64 {
         let Some(from) = next else { break };
         let page = f.call(
@@ -56,7 +56,13 @@ fn check(label: &str, before: &str, steps: &[(&str, &[usize])], coarse: bool) {
                 ("fromLine", SdkValue::Int(from)),
             ],
         );
-        compared_coarsely |= page.get_bool("comparisonCoarse");
+        // Each page walks history independently. An earlier coarse page cannot
+        // vouch for a later page that also reaches an older exact edit.
+        assert_eq!(
+            page.get_bool("comparisonCoarse"),
+            coarse,
+            "{label}: comparisonCoarse from line {from}"
+        );
         let Some(SdkValue::List(items)) = page.get("lines") else {
             panic!("{label}: no lines: {page:?}");
         };
@@ -67,7 +73,6 @@ fn check(label: &str, before: &str, steps: &[(&str, &[usize])], coarse: bool) {
         next = page.get_int("nextLine");
     }
     assert_eq!(next, None, "{label}: more than 64 pages");
-    assert_eq!(compared_coarsely, coarse, "{label}: comparisonCoarse");
     let text = steps.last().unwrap().0;
     let expected: Vec<&str> = text.split_inclusive('\n').collect();
     assert_eq!(blamed.len(), expected.len(), "{label}: blamed lines");
@@ -264,6 +269,21 @@ fn pages_keep_lines_on_both_sides_of_each_coarse_edit() {
             (&changed, &[1500]),
             (&last, &[2052, 2053]),
         ],
+        true,
+    );
+}
+
+#[test]
+fn a_coarse_middle_stays_disclosed_across_an_older_exact_edit() {
+    let base = format!("{}anchor\noriginal\n", "old\n".repeat(1024));
+    let first = base.replace("original", "first");
+    let last = format!("{}anchor\nfirst\nadded\n", "new\n".repeat(1024));
+    let mut changed: Vec<_> = (1..=1024).collect();
+    changed.push(1027);
+    check(
+        "coarse-then-exact",
+        &base,
+        &[(&first, &[1026]), (&last, &changed)],
         true,
     );
 }

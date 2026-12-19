@@ -75,8 +75,8 @@ pub fn line_diff(left: &str, right: &str) -> Vec<DiffLine> {
 /// Line difference of two already split texts.
 pub fn diff_lines(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
     let (mut i, mut j) = (0, 0);
-    diff_ops(x, y)
-        .into_iter()
+    let (ops, _) = diff_ops(x, y);
+    ops.into_iter()
         .map(|op| {
             let text = match op {
                 LineOp::Same | LineOp::Removed => x[i],
@@ -91,14 +91,15 @@ pub fn diff_lines(x: &[&str], y: &[&str]) -> Vec<DiffLine> {
 
 /// The operations of [`diff_lines`], one a line, without the lines' text: a
 /// merge matches its inputs' lines without copying them (#1265).
-fn diff_ops(x: &[&str], y: &[&str]) -> Vec<LineOp> {
+/// The flag reports whether every two-sided gap fit the shared table budget.
+fn diff_ops(x: &[&str], y: &[&str]) -> (Vec<LineOp>, bool) {
     if cells(x.len(), y.len()) <= MAXIMUM_DIFF_CELLS {
-        return table_diff(x, y);
+        return (table_diff(x, y), true);
     }
     let mut out = Vec::with_capacity(x.len().max(y.len()));
     let mut budget = MAXIMUM_DIFF_CELLS;
-    trimmed_diff(x, y, &mut budget, true, &mut out);
-    out
+    let exact = trimmed_diff(x, y, &mut budget, true, &mut out);
+    (out, exact)
 }
 
 /// Each line as a number, equal lines the same number: a table compares
@@ -135,7 +136,13 @@ fn line(op: LineOp, text: &str) -> DiffLine {
 /// while `budget` holds its cells; past it, with `anchor`, between unique
 /// lines, else as one removed-then-added block. A middle with one empty side
 /// is that block exactly and spends nothing.
-fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &mut Vec<LineOp>) {
+fn trimmed_diff(
+    x: &[&str],
+    y: &[&str],
+    budget: &mut usize,
+    anchor: bool,
+    out: &mut Vec<LineOp>,
+) -> bool {
     let prefix = x.iter().zip(y).take_while(|(a, b)| a == b).count();
     let suffix = x[prefix..]
         .iter()
@@ -147,30 +154,36 @@ fn trimmed_diff(x: &[&str], y: &[&str], budget: &mut usize, anchor: bool, out: &
     repeat(out, LineOp::Same, prefix);
     let both = !mx.is_empty() && !my.is_empty();
     let need = cells(mx.len(), my.len());
-    if both && need <= *budget {
+    let exact = if both && need <= *budget {
         *budget -= need;
         out.extend(table_diff(mx, my));
+        true
     } else if both && anchor {
-        anchored_diff(mx, my, budget, out);
+        anchored_diff(mx, my, budget, out)
     } else {
         repeat(out, LineOp::Removed, mx.len());
         repeat(out, LineOp::Added, my.len());
-    }
+        !both
+    };
     repeat(out, LineOp::Same, suffix);
+    exact
 }
 
 /// A middle too large for one table: the lines that occur once on each side
 /// and keep their order are matched, and each gap between them is compared
 /// alone.
-fn anchored_diff(x: &[&str], y: &[&str], budget: &mut usize, out: &mut Vec<LineOp>) {
+fn anchored_diff(x: &[&str], y: &[&str], budget: &mut usize, out: &mut Vec<LineOp>) -> bool {
+    let mut exact = true;
     let (mut i, mut j) = (0, 0);
     for (ai, aj) in unique_anchors(x, y).into_iter().chain([(x.len(), y.len())]) {
-        trimmed_diff(&x[i..ai], &y[j..aj], budget, false, out);
+        // A coarse gap must not short-circuit the operations for later gaps.
+        exact &= trimmed_diff(&x[i..ai], &y[j..aj], budget, false, out);
         if ai < x.len() {
             out.push(LineOp::Same);
         }
         (i, j) = (ai + 1, aj + 1);
     }
+    exact
 }
 
 /// Pairs `(i, j)` with `x[i] == y[j]` where the line occurs once in each
@@ -212,10 +225,8 @@ fn unique_anchors(x: &[&str], y: &[&str]) -> Vec<(usize, usize)> {
     run
 }
 
-/// Whether [`diff_lines`] falls back to a removed-then-added block anywhere:
-/// `false` only when every line match is a true LCS or a unique-anchor match
-/// whose gaps all resolve within the shared budget. Store-side blame and diff
-/// coverage disclose this as `comparisonCoarse` without running the diff twice.
+/// Whether [`diff_lines`] avoids a coarse fallback, without building any tables.
+/// Use [`match_lines_with_exactness`] when the line mapping is also needed.
 pub fn diff_exact(x: &[&str], y: &[&str]) -> bool {
     if cells(x.len(), y.len()) <= MAXIMUM_DIFF_CELLS {
         return true;
@@ -309,9 +320,16 @@ fn table_ops<T: Eq>(x: &[T], y: &[T]) -> Vec<LineOp> {
 
 /// For each line of `a`, the index of its matching line of `b`.
 pub fn match_lines(a: &[&str], b: &[&str]) -> Vec<Option<usize>> {
+    match_lines_with_exactness(a, b).0
+}
+
+/// Return [`match_lines`] and [`diff_exact`] from one traversal of the gaps.
+/// A pure insertion or deletion is exact even when the table budget is spent.
+pub fn match_lines_with_exactness(a: &[&str], b: &[&str]) -> (Vec<Option<usize>>, bool) {
     let mut matched = vec![None; a.len()];
     let (mut i, mut j) = (0, 0);
-    for op in diff_ops(a, b) {
+    let (ops, exact) = diff_ops(a, b);
+    for op in ops {
         match op {
             LineOp::Same => {
                 matched[i] = Some(j);
@@ -322,5 +340,5 @@ pub fn match_lines(a: &[&str], b: &[&str]) -> Vec<Option<usize>> {
             LineOp::Added => j += 1,
         }
     }
-    matched
+    (matched, exact)
 }

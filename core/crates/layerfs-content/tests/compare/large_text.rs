@@ -3,7 +3,9 @@
 //! blame keeps the lines between them; a middle with no such line stays one
 //! block, and the gaps share one table's budget.
 
-use layerfs_content::compare::text::{diff_exact, diff_lines, match_lines, DiffLine, LineOp};
+use layerfs_content::compare::text::{
+    diff_exact, diff_lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
+};
 use layerfs_content::merge::merge3;
 
 const LABELS: [&str; 2] = ["ours", "theirs"];
@@ -255,4 +257,52 @@ fn diff_exact_discloses_only_a_true_coarse_fallback() {
         right.push(format!("unique{k}"));
     }
     assert!(!diff_exact(&refs(&left), &refs(&right)));
+}
+
+#[test]
+fn mapping_reports_exactness_at_and_beyond_the_table_budget() {
+    let old = numbered(1990);
+    for last in [1222, 1223, 1300] {
+        let new = edited(&old, &[(200, "A"), (last, "A")]);
+        let (mapping, exact) = match_lines_with_exactness(&refs(&old), &refs(&new));
+        assert!(exact, "last edit at {last}");
+        let expected: Vec<_> = (0..old.len())
+            .map(|i| (i + 1 != 200 && i + 1 != last).then_some(i))
+            .collect();
+        assert_eq!(mapping, expected);
+    }
+}
+
+#[test]
+fn a_coarse_gap_does_not_hide_later_matches() {
+    let mut old = vec!["old"; 1024];
+    let mut new = vec!["new"; 1024];
+    // Only "anchor" is unique. The final gap still has a small table available.
+    old.extend(["anchor", "left", "same", "same", "end"]);
+    new.extend(["anchor", "right", "same", "same", "other"]);
+    let (mapping, exact) = match_lines_with_exactness(&old, &new);
+    assert!(!exact);
+    assert!(mapping[..1024].iter().all(Option::is_none));
+    assert_eq!(
+        &mapping[1024..],
+        &[Some(1024), None, Some(1026), Some(1027), None]
+    );
+}
+
+#[test]
+fn one_sided_gaps_stay_exact_after_spending_the_table_budget() {
+    // The 1023-by-1023 gap spends exactly 2^20 cells. Only the trailing gap changes.
+    let mut old = vec!["old"; 1023];
+    let mut new = vec!["new"; 1023];
+    old.push("anchor");
+    new.extend(["anchor", "added"]);
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let (mapping, exact) = match_lines_with_exactness(a, b);
+        assert!(exact);
+        assert_eq!(mapping[1023], Some(1023));
+        assert_eq!(mapping.iter().flatten().count(), 1);
+    }
+    old.push("removed");
+    let (_, exact) = match_lines_with_exactness(&old, &new);
+    assert!(!exact);
 }
