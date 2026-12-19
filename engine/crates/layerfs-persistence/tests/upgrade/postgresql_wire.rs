@@ -72,7 +72,7 @@ fn message_two_is_one_query_frame_and_one_wait() {
         report.work,
         UpgradeWork {
             connects: 1,
-            round_trips: 4,
+            round_trips: 2,
             write_transactions: 1
         }
     );

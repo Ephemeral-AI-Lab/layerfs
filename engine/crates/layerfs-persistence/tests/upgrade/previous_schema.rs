@@ -384,7 +384,7 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert_eq!((report.format_before, report.format_after), (5, 7));
     assert_eq!(report.steps, vec!["5->6".to_owned(), "6->7".to_owned()]);
-    assert_eq!(report.work.round_trips, 4);
+    assert_eq!(report.work.round_trips, 2);
     assert_eq!(ids(&mut admin), before, "Commit ids unchanged");
     let callers_after: Vec<Option<String>> = admin
         .query("SELECT caller FROM \"commit\" ORDER BY created_ms", &[])

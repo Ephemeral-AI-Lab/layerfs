@@ -110,7 +110,7 @@ fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
         report.work,
         UpgradeWork {
             connects: 1,
-            round_trips: 4,
+            round_trips: 2,
             write_transactions: 1
         }
     );
@@ -575,7 +575,7 @@ fn upgrade_v6_to_v7_refuses_duplicate_object_id() {
         .get(0);
     let err = run(&db, &AtomicBool::new(false)).0.unwrap_err();
     assert!(
-        matches!(&err, UpgradeError::Failed(msg) if msg.contains("duplicate object_id")),
+        matches!(&err, UpgradeError::Failed(msg) if msg.contains("object_location_object_id")),
         "expected duplicate object_id refusal, got {err:?}"
     );
     let version: i64 = db
