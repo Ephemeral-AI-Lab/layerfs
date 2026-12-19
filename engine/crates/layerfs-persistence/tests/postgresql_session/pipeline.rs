@@ -33,9 +33,10 @@ use postgres::types::ToSql;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use support::pg::{url, Schema};
+use support::pg::{accept, url, Schema};
 
 const BINDING: &[u8] = b"postgresql-pipeline";
 const CURSOR: [u8; 32] = [76; 32];
@@ -45,9 +46,16 @@ const OBSERVE: Duration = Duration::from_secs(10);
 type Gate = Arc<(Mutex<bool>, Condvar)>;
 
 /// A TCP proxy to the server whose server-to-client direction can be held.
+///
+/// Each accepted connection dials the server on a thread of its own: an
+/// upstream connect that fails ends only that connection (its client sees it
+/// end, as with a server that cannot be reached), and one that hangs holds no
+/// other dial; the proxy keeps accepting.
 struct Proxy {
     port: u16,
     gate: Gate,
+    /// The dials it has taken, counted as it accepts them.
+    taken: Arc<AtomicUsize>,
 }
 
 /// The gate shut while this lives; dropping it (also on a panic) opens it.
@@ -67,22 +75,30 @@ impl Proxy {
         let port = listener.local_addr().unwrap().port();
         let gate: Gate = Arc::new((Mutex::new(true), Condvar::new()));
         let shared = gate.clone();
+        let taken = Arc::new(AtomicUsize::new(0));
+        let count = taken.clone();
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
-                let Ok(server) = TcpStream::connect(upstream) else {
-                    return;
-                };
-                let _ = client.set_nodelay(true);
-                let _ = server.set_nodelay(true);
-                let (back_from, back_to) =
-                    (server.try_clone().unwrap(), client.try_clone().unwrap());
-                std::thread::spawn(move || pump(client, server, None));
+                count.fetch_add(1, Ordering::SeqCst);
                 let gate = shared.clone();
-                std::thread::spawn(move || pump(back_from, back_to, Some(gate)));
+                std::thread::spawn(move || {
+                    // No bound of the proxy's own: the client's dial limit
+                    // decides, as when it reaches the server directly.
+                    let Ok(server) = TcpStream::connect(upstream) else {
+                        let _ = client.shutdown(Shutdown::Both);
+                        return;
+                    };
+                    let _ = client.set_nodelay(true);
+                    let _ = server.set_nodelay(true);
+                    let (back_from, back_to) =
+                        (server.try_clone().unwrap(), client.try_clone().unwrap());
+                    std::thread::spawn(move || pump(back_from, back_to, Some(gate)));
+                    pump(client, server, None);
+                });
             }
         });
-        Self { port, gate }
+        Self { port, gate, taken }
     }
 
     fn hold(&self) -> Held<'_> {
@@ -580,4 +596,20 @@ fn an_unencodable_request_rolls_back_and_keeps_the_session() {
     .expect("the session is not quarantined");
     assert_eq!(row_count(replies[0].as_ref().unwrap()), 2);
     drop(handles);
+}
+
+/// The proxy's accept loop (#1316); no PostgreSQL server is needed.
+#[test]
+fn the_proxy_ends_only_the_dial_whose_upstream_connect_failed() {
+    let upstream = accept::closed_port();
+    let proxy = Proxy::start(upstream);
+    accept::a_failed_connect_ends_only_its_dial(proxy.port, upstream);
+}
+
+#[test]
+fn the_proxy_keeps_accepting_while_an_upstream_connect_hangs() {
+    let (server, queued) = accept::full_listener();
+    let proxy = Proxy::start(server.local_addr().unwrap());
+    accept::a_hung_connect_stops_no_accept(proxy.port, || proxy.taken.load(Ordering::SeqCst));
+    drop((server, queued));
 }
