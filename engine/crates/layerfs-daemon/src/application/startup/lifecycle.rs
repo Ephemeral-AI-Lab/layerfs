@@ -58,7 +58,8 @@ pub struct Application {
     /// The build its Hello names ([`own_build`]).
     pub(crate) build: DaemonBuild,
     pub(crate) owner: Owner,
-    /// Fixed shared kernel workers, entered before control readiness.
+    /// Kernel serving, assembled before control readiness; the NFS route
+    /// has none.
     pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
     /// NFS serving of the native route, when selected.
     pub(super) export: Option<Arc<crate::workspace::ExportServing>>,

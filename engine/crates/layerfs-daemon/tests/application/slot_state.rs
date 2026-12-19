@@ -322,9 +322,9 @@ fn recovery_admission_takes_the_reserved_slot() {
 }
 
 /// An admitted slot starts Busy (handshake), becomes Idle before blocking in
-/// `receive()`, and returns to Busy when a request arrives.
+/// `receive()`, and is in flight once a request arrives.
 #[test]
-fn idle_and_busy_track_the_reapable_phase() {
+fn idle_and_in_flight_track_the_reapable_phase() {
     let mut slots = Slots::new(1 + RESERVED_SLOTS);
     let now = Instant::now();
     let ttl = Duration::from_secs(1);
@@ -336,17 +336,18 @@ fn idle_and_busy_track_the_reapable_phase() {
     // Idle since `now`: reapable once `idle_ttl` has passed.
     assert!(slots.idle(ticket, now));
     assert_eq!(slots.reap_idle(now + ttl, ttl), vec![ticket]);
-    // A fresh worker is Busy again and cannot be reaped while idle is false.
+    // Re-admitting the freed slot starts Busy, transitions to Idle, and then
+    // to InFlight once a request arrives (not reapable while in flight).
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, ticket.index);
     assert!(slots.idle(second, now));
-    assert!(slots.busy(second));
+    assert!(slots.inflight(second, now, now + Duration::from_secs(10)));
     assert!(slots
         .reap_idle(now + ttl + Duration::from_secs(1), ttl)
         .is_empty());
     // A stale ticket changes nothing.
     slots.finish(second, Ok(()));
-    assert!(!slots.busy(second));
+    assert!(!slots.inflight(second, now, now + Duration::from_secs(10)));
     assert!(!slots.idle(second, now));
 }
 

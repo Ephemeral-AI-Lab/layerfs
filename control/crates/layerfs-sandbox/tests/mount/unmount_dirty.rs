@@ -1,5 +1,6 @@
 //! A checked Unmount refuses only changes a Commit would keep, and names them.
 use crate::fixture;
+use crate::serve;
 use crate::support;
 use layerfs_content::filesystem::PathName;
 use layerfs_history::WorkspaceId;
@@ -17,7 +18,7 @@ fn serve(f: &fixture::Fixture) -> (Control, support::Worker<()>) {
     let service = f.service.clone();
     let policy = f.installed.opened.store.policy().construction();
     let (channel, worker) = support::pair(move |connection| {
-        while let Ok(served) = service.serve_one(connection, |save, _, snapshot| {
+        while let Ok(served) = serve::serve_one(&service, connection, |save, _, snapshot| {
             fixture::construct(save, snapshot, b'D', policy)
         }) {
             drop(served);

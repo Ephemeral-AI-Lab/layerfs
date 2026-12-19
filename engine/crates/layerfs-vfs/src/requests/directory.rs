@@ -278,12 +278,12 @@ impl DirectoryStream {
                 return Ok(None);
             };
             // Only a window whose inherited names, kinds or facts memory did
-            // not hold leaves the receive loop and takes one Store reader: a
-            // local directory, and a window whose inherited entries are all
-            // resident, are answered without it.
+            // not hold takes one Store reader: a local directory, and a window
+            // whose inherited entries are all resident, are answered without
+            // it.
             let started = std::time::Instant::now();
             let base = if window.needs_base(self.attributes) {
-                // Provider reads never run on the loop that received the request.
+                // One Store reader, admitted outside the owner job.
                 Some(self.services.base().await?)
             } else {
                 None

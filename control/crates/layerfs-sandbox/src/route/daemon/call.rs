@@ -4,7 +4,7 @@
 //! code. Store calls are not daemon calls (#352 F-020).
 use crate::{
     internal::{Control, ControlCause, ControlPhase},
-    route::daemon::failure::exchange_with,
+    route::daemon::failure::exchange,
     OperationCause, OperationFailure,
 };
 use layerfs_protocol::daemon::{Reply, Request};
@@ -66,7 +66,7 @@ pub fn exchange_call(control: &mut Control, method: &str, args: SdkValue) -> Sdk
         method: method.to_owned(),
         args,
     });
-    match exchange_with(control, request.clone(), &[])? {
+    match exchange(control, request.clone())? {
         Reply::Sdk(value) => Ok(value),
         Reply::SdkRefused(refusal) => Err(SdkError::Refused(refusal)),
         reply => Err(SdkError::Operation(OperationFailure::unexpected(

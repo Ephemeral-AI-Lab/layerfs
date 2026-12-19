@@ -85,7 +85,6 @@ impl Service {
                 Ok(Success::reply(crate::operator::dispatch(self, call)))
             }
             // Store calls run in the SDK's process (#352 F-020): one route.
-            // Bodies a refused call declared are drained by the connection.
             Request::Sdk(call) => Ok(Success::reply(Reply::SdkRefused(
                 layerfs_protocol::sdk::SdkRefusal {
                     code: "UnknownMethod".into(),

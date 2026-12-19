@@ -176,7 +176,7 @@ impl MutationReply {
     }
 }
 impl KernelFilesystem {
-    /// Hands one admitted mutation to the shared dispatcher. Its input is
+    /// Runs one admitted mutation on the receive loop that took it. Its input is
     /// built at processing, so every stored time is assigned there.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mutate(

@@ -22,10 +22,11 @@ use std::{
     time::Duration,
 };
 
-/// One receive loop per connection. The kernel hands a request to the loop
-/// that has waited longest, so a second loop made a serial caller alternate
-/// between two threads; every owner job is serialized on one connection
-/// anyway, and provider I/O leaves the loop for a worker.
+/// Receive loops per connection: one per receive slot. A loop runs its
+/// request itself, its owner job and Store reads included, so a request
+/// waiting on a Store read holds its loop and a second loop lets another
+/// request proceed meanwhile. Their owner jobs still take the one Workspace
+/// lock in turn.
 pub const RECEIVE_LOOPS: usize = crate::RECEIVE_SLOTS;
 
 #[derive(Clone, Debug)]

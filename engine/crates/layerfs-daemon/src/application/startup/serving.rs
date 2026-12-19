@@ -156,8 +156,9 @@ mod linux {
     /// Expiry keeps the exact owners Retained; it cancels and drops nothing.
     const DRAIN_WAIT: Duration = Duration::from_secs(5);
 
-    /// Starts the fixed shared workers once, before control readiness. No
-    /// device is opened and nothing is mounted until an explicit Attach.
+    /// Assembles kernel serving once, before control readiness. No thread
+    /// starts, no device is opened, and no Workspace is mounted until an
+    /// explicit Attach.
     pub(in crate::application) fn assemble(
         setup: &DaemonSetup,
     ) -> io::Result<Option<Arc<KernelServing>>> {
