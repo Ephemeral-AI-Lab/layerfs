@@ -595,6 +595,3 @@ impl Drop for SweepTraceGuard {
     }
 }
 
-pub use crate::backend::postgresql::compact::lease::{
-    may_reclaim_orphan_pack, may_reuse_object, LeaseGcPolicy, DEFAULT_ORPHAN_GRACE_MS,
-};

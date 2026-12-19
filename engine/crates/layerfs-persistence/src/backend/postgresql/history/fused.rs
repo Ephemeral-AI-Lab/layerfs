@@ -168,10 +168,9 @@ pub(crate) fn commit(
     let schema = session.settings.schema.as_str();
     let qualified = |sql: &str| sql.replace("{s}", schema);
     let nonce = nonce();
-    // #389 round-2 A/B: take `store_lane_shared` (`pg_advisory_xact_lock_shared`)
-    // in Step 1 before any pack/rows/totals write so exclusive lane holders
-    // (removals, swaps, upgrades) never deadlock with fused Commits and zero
-    // heap-lock WAL / MultiXacts are generated on `store_lane`.
+    // #389 round-3 item 2: Step 1 begins the transaction and fences the
+    // catalog generation; Packs and Hints run lock-free before Step::Lane
+    // acquires `store_lane_shared` -> `branch_key` ahead of Rows/totals.
     let begin = format!(
         "{}; SELECT set_config('layerfs.attempt','{nonce}',true),\
          1/(catalog_incarnation={generation})::int FROM {schema}.history_meta WHERE id=1",

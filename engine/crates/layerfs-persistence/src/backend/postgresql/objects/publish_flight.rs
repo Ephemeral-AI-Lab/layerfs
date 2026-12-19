@@ -3,7 +3,7 @@ use super::super::session::{
     attempt::nonce,
     connection::Session,
     pipeline::{Refusal, Reply, Request},
-    profile::{barrier_leftover, Settings},
+    profile::{barrier_leftover},
 };
 use crate::backend::error::BackendError;
 use crate::history::Fused;
@@ -61,7 +61,6 @@ fn send(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let _ = Settings::lane_row;
     let pack_sql = PACK.replace("{s}", schema);
     let row_sql = ROWS.replace("{s}", schema);
     // One pack statement per run of at most one ordinary pack's bytes, all
@@ -101,6 +100,23 @@ fn send(
         params: &rows,
         bytes: row_bytes + nonce.len() as u64 + 1,
     });
+    let delta_ids: Vec<Vec<u8>> = batch
+        .objects
+        .iter()
+        .filter(|o| o.base.is_some())
+        .map(|o| o.object_id.as_bytes().to_vec())
+        .collect();
+    let clear_anc_sql = format!(
+        "UPDATE {schema}.object_location o SET ancestors = NULL          WHERE o.object_id = ANY($1::bytea[])            AND o.ancestors IS NOT NULL AND octet_length(o.ancestors) > 0            AND EXISTS (SELECT 1 FROM {schema}.ancestor_entries(o.pack_id, o.ancestors) a                        WHERE NOT EXISTS (SELECT 1 FROM {schema}.object_location x WHERE x.pack_id = a.pack_id))"
+    );
+    let clear_anc_params: Vec<&(dyn ToSql + Sync)> = vec![&delta_ids];
+    if !delta_ids.is_empty() {
+        requests.push(Request::Statement {
+            sql: &clear_anc_sql,
+            params: &clear_anc_params,
+            bytes: (delta_ids.len() as u64) * 32,
+        });
+    }
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
 

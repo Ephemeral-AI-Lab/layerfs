@@ -859,21 +859,6 @@ fn stage_f_concurrent_branches_with_concurrent_branch_removal() {
 /// and orphan grace period.
 #[test]
 fn stage_g_repack_reclaims_kept_waste_and_preserves_live_reads() {
-    use layerfs_persistence::internals::{
-        may_reclaim_orphan_pack, may_reuse_object, LeaseGcPolicy, DEFAULT_ORPHAN_GRACE_MS,
-    };
-
-    let policy = LeaseGcPolicy {
-        orphan_grace_ms: DEFAULT_ORPHAN_GRACE_MS,
-        allow_live_leases: true,
-    };
-    assert!(may_reuse_object(100, 100, false));
-    assert!(!may_reuse_object(100, 101, false));
-    assert!(may_reuse_object(100, 101, true));
-    assert!(!may_reclaim_orphan_pack(policy, true, 10, 50, 999_999));
-    assert!(!may_reclaim_orphan_pack(policy, false, 60, 50, 999_999));
-    assert!(!may_reclaim_orphan_pack(policy, false, 10, 50, 10_000));
-    assert!(may_reclaim_orphan_pack(policy, false, 10, 50, DEFAULT_ORPHAN_GRACE_MS));
 
     let Some(url) = support::pg::url() else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL not set");
@@ -1134,7 +1119,7 @@ fn review_blocker1_and_blocker5_unified_serial_and_sibling_branch_lineage() {
             };
             bar.wait();
             match comm.commit(tail.publication(), st, &req, &[]) {
-                Ok(CommitOutcome::Committed { .. }) => tail.acknowledged().unwrap(),
+                Ok(CommitOutcome::Committed { .. }) => { tail.acknowledged().unwrap(); }
                 other => panic!("sibling {idx} failed: {other:?}"),
             }
         }));
@@ -1163,4 +1148,472 @@ fn review_blocker1_and_blocker5_unified_serial_and_sibling_branch_lineage() {
         .unwrap()
         .get(0);
     assert_eq!(lineage_cnt, 9);
+}
+
+
+
+/// #389 Round-4 R1 (Item 3): mixed fused and non-fused Commits on sibling
+/// Branches forked from the same parent must both succeed without 23505 on
+/// `commit_runs` (`ON CONFLICT (run, depth) DO NOTHING` + new-run fallback).
+#[test]
+fn round4_r1_mixed_fused_and_non_fused_sibling_branches() {
+    let Some(url) = support::pg::url() else {
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "r4_r1_mixed_lin");
+    let binding = format!("r4-r1-mixed-{}", schema.name).into_bytes();
+    let handles = PostgresHandles::create(
+        &schema.selection(),
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: binding.clone(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let genesis = save(&storage, b"genesis-r4-r1-mixed");
+    let st = stack(1);
+    let init = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+
+    let parent_bid = branch_id(1);
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: parent_bid,
+            name: name("parent"),
+            source: ForkSource::Layer(init.head_layer),
+        })
+        .unwrap();
+    let parent_snap = handles.history.branch_snapshot(parent_bid).unwrap().unwrap();
+    let s = storage.begin_save().unwrap();
+    let p_cand = Timing::disabled("p", |scope| {
+        construct_bytes(
+            storage.policy().construction(),
+            &storage.policy().construction().capacities(),
+            b"parent-payload",
+            &mut s.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap()
+    .root;
+    let tail = s.finish_prepared().unwrap();
+    let parent_commit = match handles
+        .history
+        .committer()
+        .commit(
+            tail.publication(),
+            st,
+            &layerfs_history::records::CommitRequest {
+                branch: parent_bid,
+                expected_head: parent_snap.branch.head_commit,
+                expected_base: parent_snap.branch.base_layer,
+                expected_root: parent_snap.effective_root,
+                candidate_root: p_cand,
+                profile: root(2),
+                scope: root(1),
+                second_parent: None,
+                meta: CommitMeta::new(CommitVia::Workspace),
+                force: false,
+                required_head: None,
+            },
+            &[],
+        )
+        .unwrap()
+    {
+        CommitOutcome::Committed { record, .. } => {
+            tail.acknowledged().unwrap();
+            record.id
+        }
+        other => panic!("expected parent commit, got {other:?}"),
+    };
+
+    let mut sibs = Vec::new();
+    for i in 0..4u8 {
+        let bid = branch_id(i + 2);
+        handles
+            .history
+            .fork(&ForkRequest {
+                stack: st,
+                branch: bid,
+                name: name(&format!("mix-{i}")),
+                source: ForkSource::Commit {
+                    branch: parent_bid,
+                    commit: parent_commit,
+                },
+            })
+            .unwrap();
+        sibs.push(bid);
+    }
+
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut joins = Vec::new();
+    for (idx, bid) in sibs.into_iter().enumerate() {
+        let sel = schema.selection();
+        let bind = binding.clone();
+        let bar = Arc::clone(&barrier);
+        let use_fused = idx % 2 == 0;
+        joins.push(std::thread::spawn(move || {
+            let h = PostgresHandles::open_writable(&sel, &bind, CURSOR).unwrap();
+            let stg = Storage::new(h.storage.clone()).unwrap();
+            let snap = h.history.branch_snapshot(bid).unwrap().unwrap();
+            let s = stg.begin_save().unwrap();
+            let payload = format!("mix-{idx}-fused-{use_fused}");
+            let cand = Timing::disabled("c", |scope| {
+                construct_bytes(
+                    stg.policy().construction(),
+                    &stg.policy().construction().capacities(),
+                    payload.as_bytes(),
+                    &mut s.sink(),
+                    scope.child("content"),
+                )
+            })
+            .0
+            .unwrap()
+            .root;
+            let req = layerfs_history::records::CommitRequest {
+                branch: bid,
+                expected_head: snap.branch.head_commit,
+                expected_base: snap.branch.base_layer,
+                expected_root: snap.effective_root,
+                candidate_root: cand,
+                profile: root(2),
+                scope: root(1),
+                second_parent: None,
+                meta: CommitMeta::new(CommitVia::Workspace),
+                force: false,
+                required_head: None,
+            };
+            if use_fused {
+                let tail = s.finish_prepared().unwrap();
+                bar.wait();
+                match h.history.committer().commit(tail.publication(), st, &req, &[]) {
+                    Ok(CommitOutcome::Committed { .. }) => { tail.acknowledged().unwrap(); }
+                    other => panic!("fused sibling {idx} failed: {other:?}"),
+                }
+            } else {
+                s.finish().unwrap();
+                bar.wait();
+                let (_lane, _) = h
+                    .history
+                    .publish_lane_unmoved(bid, snap.branch.head_commit, snap.branch.base_layer)
+                    .unwrap();
+                match h.history.commit_branch(&req) {
+                    Ok(CommitOutcome::Committed { .. }) => {}
+                    other => panic!("non-fused sibling {idx} failed: {other:?}"),
+                }
+            }
+        }));
+    }
+    for j in joins {
+        j.join().unwrap();
+    }
+
+    let mut pg = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    pg.batch_execute(&format!("SET search_path TO {}", schema.name))
+        .unwrap();
+    let lineage_cnt: i64 = pg
+        .query_one("SELECT count(*)::bigint FROM commit_lineage", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(lineage_cnt, 5);
+}
+
+/// #389 Round-4 R1 (Item 2): a held Branch lane whose nested write updates
+/// `store_totals` must never deadlock or hit `lock_timeout` against a queued
+/// fused Commit on the same Branch (strict lock order: Packs -> Branch key -> Rows/totals).
+#[test]
+fn round4_r1_held_branch_lane_nested_write_no_deadlock_with_fused() {
+    let Some(url) = support::pg::url() else {
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "r4_r1_lock_order");
+    let binding = format!("r4-r1-lock-{}", schema.name).into_bytes();
+    let mut sel = schema.selection();
+    sel.lock_timeout_ms = 5_000;
+    let handles_a = PostgresHandles::create(
+        &sel,
+        StoragePolicy::default(),
+        &HistoryCatalogConfig {
+            binding_key: binding.clone(),
+            cursor_key: CURSOR,
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    let storage_a = Storage::new(handles_a.storage.clone()).unwrap();
+    let genesis = save(&storage_a, b"genesis-r4-r1-lock");
+    let st = stack(1);
+    let init = handles_a
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+    let bid = branch_id(1);
+    handles_a
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: bid,
+            name: name("hot"),
+            source: ForkSource::Layer(init.head_layer),
+        })
+        .unwrap();
+    let snap = handles_a.history.branch_snapshot(bid).unwrap().unwrap();
+
+    // Session A acquires the per-Branch lane.
+    let (lane_a, _) = handles_a
+        .history
+        .publish_lane_unmoved(bid, snap.branch.head_commit, snap.branch.base_layer)
+        .unwrap();
+
+    // Session B prepares a fused Commit on the SAME Branch and queues on branch_key.
+    let sel_b = sel.clone();
+    let bind_b = binding.clone();
+    let snap_b = snap.clone();
+    let t_b = std::thread::spawn(move || {
+        let h_b = PostgresHandles::open_writable(&sel_b, &bind_b, CURSOR).unwrap();
+        let stg_b = Storage::new(h_b.storage.clone()).unwrap();
+        let s = stg_b.begin_save().unwrap();
+        let cand = Timing::disabled("b", |scope| {
+            construct_bytes(
+                stg_b.policy().construction(),
+                &stg_b.policy().construction().capacities(),
+                b"queued-fused-payload",
+                &mut s.sink(),
+                scope.child("content"),
+            )
+        })
+        .0
+        .unwrap()
+        .root;
+        let tail = s.finish_prepared().unwrap();
+        let req = layerfs_history::records::CommitRequest {
+            branch: bid,
+            expected_head: snap_b.branch.head_commit,
+            expected_base: snap_b.branch.base_layer,
+            expected_root: snap_b.effective_root,
+            candidate_root: cand,
+            profile: root(2),
+            scope: root(1),
+            second_parent: None,
+            meta: CommitMeta::new(CommitVia::Workspace),
+            force: false,
+            required_head: None,
+        };
+        h_b.history.committer().commit(tail.publication(), st, &req, &[])
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    // Session A executes a nested Save (updating store_totals) + Commit under its held lane.
+    let started = std::time::Instant::now();
+    let s_a = storage_a.begin_save().unwrap();
+    let cand_a = Timing::disabled("a", |scope| {
+        construct_bytes(
+            storage_a.policy().construction(),
+            &storage_a.policy().construction().capacities(),
+            b"nested-in-lane-payload",
+            &mut s_a.sink(),
+            scope.child("content"),
+        )
+    })
+    .0
+    .unwrap()
+    .root;
+    s_a.finish().unwrap();
+    let req_a = layerfs_history::records::CommitRequest {
+        branch: bid,
+        expected_head: snap.branch.head_commit,
+        expected_base: snap.branch.base_layer,
+        expected_root: snap.effective_root,
+        candidate_root: cand_a,
+        profile: root(2),
+        scope: root(1),
+        second_parent: None,
+        meta: CommitMeta::new(CommitVia::Workspace),
+        force: false,
+        required_head: None,
+    };
+    let out_a = handles_a.history.commit_branch(&req_a).unwrap();
+    assert!(matches!(out_a, CommitOutcome::Committed { .. }), "{out_a:?}");
+    drop(lane_a);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "nested write must not stall on queued fused commit: {:?}",
+        started.elapsed()
+    );
+
+    let out_b = t_b.join().unwrap();
+    assert!(
+        matches!(out_b, Err(layerfs_persistence::Fused::Race)),
+        "expected Fused::Race after A advanced head, got {out_b:?}"
+    );
+}
+
+/// #389 Round-4 R1 (Item 1): a lost reply on an upload-pool connection must
+/// stamp that pool backend's own pid as `noted` so `pass_publication_lane`
+/// resolves it cleanly instead of returning `UnknownOutcome` forever.
+#[test]
+fn round4_r1_upload_pool_lost_reply_resolves_via_pass_lane() {
+    let Some(url) = support::pg::url() else {
+        return;
+    };
+    let schema = support::pg::Schema::new(url.clone(), "r4_r1_pool_lost");
+    let binding = format!("r4-r1-pool-{}", schema.name).into_bytes();
+    let mut sel = schema.selection();
+    sel.lock_timeout_ms = 5_000;
+    let handles = Arc::new(
+        PostgresHandles::create(
+            &sel,
+            StoragePolicy::default(),
+            &HistoryCatalogConfig {
+                binding_key: binding.clone(),
+                cursor_key: CURSOR,
+                incarnation: 1,
+            },
+        )
+        .unwrap(),
+    );
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let genesis = save(&storage, b"genesis-r4-r1-pool");
+    let st = stack(1);
+    let init = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            logical: 0,
+            stack: st,
+            name: name("main"),
+            scope: root(1),
+            profile: root(2),
+            genesis_root: genesis,
+        })
+        .unwrap();
+    let b1 = branch_id(1);
+    let b2 = branch_id(2);
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: b1,
+            name: name("b1"),
+            source: ForkSource::Layer(init.head_layer),
+        })
+        .unwrap();
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: st,
+            branch: b2,
+            name: name("b2"),
+            source: ForkSource::Layer(init.head_layer),
+        })
+        .unwrap();
+
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let hash_b1 = schema
+        .name
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(b1.as_slice().iter().copied())
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) as i32;
+    let hash_b2 = schema
+        .name
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(b2.as_slice().iter().copied())
+        .fold(0x811c_9dc5_u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193)) as i32;
+    let mut locker1 = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut locker2 = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    locker1
+        .batch_execute(&format!("BEGIN; SELECT pg_advisory_xact_lock(1279672914, {hash_b1})"))
+        .unwrap();
+    locker2
+        .batch_execute(&format!("BEGIN; SELECT pg_advisory_xact_lock(1279672914, {hash_b2})"))
+        .unwrap();
+    let l2_pid: i32 = locker2.query_one("SELECT pg_backend_pid()", &[]).unwrap().get(0);
+
+    let h1 = Arc::clone(&handles);
+    let snap1 = h1.history.branch_snapshot(b1).unwrap().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let stg = Storage::new(h1.storage.clone()).unwrap();
+        let s = stg.begin_save().unwrap();
+        let cand = Timing::disabled("1", |scope| {
+            construct_bytes(stg.policy().construction(), &stg.policy().construction().capacities(), b"p1", &mut s.sink(), scope.child("c"))
+        }).0.unwrap().root;
+        let tail = s.finish_prepared().unwrap();
+        let req = layerfs_history::records::CommitRequest {
+            branch: b1, expected_head: snap1.branch.head_commit, expected_base: snap1.branch.base_layer,
+            expected_root: snap1.effective_root, candidate_root: cand, profile: root(2), scope: root(1),
+            second_parent: None, meta: CommitMeta::new(CommitVia::Workspace), force: false, required_head: None,
+        };
+        let _ = h1.history.committer().commit(tail.publication(), st, &req, &[]);
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    let h2 = Arc::clone(&handles);
+    let snap2 = h2.history.branch_snapshot(b2).unwrap().unwrap();
+    let t2 = std::thread::spawn(move || {
+        let stg = Storage::new(h2.storage.clone()).unwrap();
+        let s = stg.begin_save().unwrap();
+        let cand = Timing::disabled("2", |scope| {
+            construct_bytes(stg.policy().construction(), &stg.policy().construction().capacities(), b"p2", &mut s.sink(), scope.child("c"))
+        }).0.unwrap().root;
+        let tail = s.finish_prepared().unwrap();
+        let req = layerfs_history::records::CommitRequest {
+            branch: b2, expected_head: snap2.branch.head_commit, expected_base: snap2.branch.base_layer,
+            expected_root: snap2.effective_root, candidate_root: cand, profile: root(2), scope: root(1),
+            second_parent: None, meta: CommitMeta::new(CommitVia::Workspace), force: false, required_head: None,
+        };
+        h2.history.committer().commit(tail.publication(), st, &req, &[])
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut killed = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(row) = admin
+            .query_opt(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                &[&l2_pid],
+            )
+            .unwrap()
+        {
+            let pool_pid: i32 = row.get(0);
+            admin.execute("SELECT pg_terminate_backend($1)", &[&pool_pid]).unwrap();
+            killed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = locker1.batch_execute("ROLLBACK");
+    let _ = locker2.batch_execute("ROLLBACK");
+    t1.join().unwrap();
+    let out2 = t2.join().unwrap();
+    assert!(killed, "pooled backend should have queued on locker2");
+    assert!(
+        matches!(out2, Err(layerfs_persistence::Fused::History(layerfs_history::HistoryError::UnknownOutcome))),
+        "terminated pooled backend should produce UnknownOutcome, got {out2:?}"
+    );
+    handles.history.pass_publication_lane().expect("pass_publication_lane must resolve lost pooled backend");
 }

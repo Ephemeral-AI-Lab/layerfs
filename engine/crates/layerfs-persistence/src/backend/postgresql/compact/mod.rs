@@ -16,7 +16,6 @@
 //! [`report`] (§11) and [`run`] (the orchestration on `PostgresHandles`).
 
 mod build;
-pub(crate) mod lease;
 pub(crate) mod repack;
 mod cleanup;
 mod op;

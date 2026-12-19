@@ -39,6 +39,7 @@ pub(crate) fn repack_scratch_packs(
             &format!(
                 "SELECT p.pack_id, p.domain, p.length, p.digest \
                  FROM {scratch}.pack p \
+                 JOIN pg_temp.gc_partly_dead_pack d ON d.pack_id = p.pack_id \
                  WHERE p.length >= 256 \
                    AND EXISTS (SELECT 1 FROM {scratch}.object_location l WHERE l.pack_id = p.pack_id) \
                    AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location l \

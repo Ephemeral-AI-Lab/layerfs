@@ -512,19 +512,28 @@ pub(crate) struct Session {
 
 /// Bounded pool of lazily-opened ordinary connections for parallel uploads
 /// outside the single FIFO writer turn (#389 stage E).
+/// Small fixed cap on parallel upload connections per writable Session
+/// (#389 round-4: <= 4 so ~10 daemons stay well below default max_connections=100).
+const UPLOAD_POOL_MAX_CONNS: usize = 4;
+const UPLOAD_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const UPLOAD_REAPER_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
 pub(crate) struct UploadPool {
     max_conns: usize,
+    shared: Arc<UploadPoolShared>,
+}
+
+struct UploadPoolShared {
     inner: Mutex<UploadPoolInner>,
     available: Condvar,
 }
-
-const UPLOAD_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Default)]
 struct UploadPoolInner {
     idle: Vec<(State, std::time::Instant)>,
     total: usize,
     closed: bool,
+    reaper_started: bool,
 }
 
 impl UploadPoolInner {
@@ -549,12 +558,13 @@ impl UploadPoolInner {
 
 impl UploadPool {
     pub(crate) fn new(writable: bool) -> Self {
-        const UPLOAD_POOL_MAX_CONNS: usize = 8;
         let max_conns = if !writable { 0 } else { UPLOAD_POOL_MAX_CONNS };
         Self {
             max_conns,
-            inner: Mutex::new(UploadPoolInner::default()),
-            available: Condvar::new(),
+            shared: Arc::new(UploadPoolShared {
+                inner: Mutex::new(UploadPoolInner::default()),
+                available: Condvar::new(),
+            }),
         }
     }
 
@@ -562,9 +572,38 @@ impl UploadPool {
         self.max_conns > 0
     }
 
+    fn ensure_reaper_started(&self, guard: &mut UploadPoolInner) {
+        if guard.reaper_started || guard.closed {
+            return;
+        }
+        guard.reaper_started = true;
+        let shared = Arc::clone(&self.shared);
+        let _ = std::thread::Builder::new()
+            .name("layerfs-pg-upload-reaper".to_owned())
+            .spawn(move || loop {
+                let stale = {
+                    let Ok(g) = shared.inner.lock() else {
+                        return;
+                    };
+                    if g.closed {
+                        return;
+                    }
+                    let (mut g, _) = match shared.available.wait_timeout(g, UPLOAD_REAPER_POLL) {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    if g.closed {
+                        return;
+                    }
+                    g.reap_stale(std::time::Instant::now())
+                };
+                drop(stale);
+            });
+    }
+
     pub(crate) fn checkout(&self, connector: &Connector, timeout_ms: u64) -> Result<UploadGuard<'_>, BackendError> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(100));
-        let mut guard = self.inner.lock().map_err(|_| BackendError::Unknown)?;
+        let mut guard = self.shared.inner.lock().map_err(|_| BackendError::Unknown)?;
         loop {
             if guard.closed {
                 return Err(BackendError::Closed);
@@ -581,6 +620,7 @@ impl UploadPool {
             }
             drop(stale);
             if guard.total < self.max_conns {
+                self.ensure_reaper_started(&mut guard);
                 guard.total += 1;
                 drop(guard);
                 match connector.connect_ordinary() {
@@ -596,6 +636,16 @@ impl UploadPool {
                                 let start: Option<i64> = row.try_get(1).ok()?;
                                 Some((pid, start))
                             });
+                        // Refuse pooled execution if backend_start is unavailable (e.g. transaction pooler)
+                        // so we never risk terminating another client's backend on a lost reply.
+                        if backend.and_then(|(_, s)| s).is_none() {
+                            if let Ok(mut g) = self.shared.inner.lock() {
+                                g.total = g.total.saturating_sub(1);
+                                self.shared.available.notify_one();
+                            }
+                            let _ = driver.close();
+                            return Err(BackendError::Busy);
+                        }
                         return Ok(UploadGuard {
                             pool: self,
                             state: Some(State {
@@ -613,9 +663,9 @@ impl UploadPool {
                         });
                     }
                     Err(e) => {
-                        if let Ok(mut g) = self.inner.lock() {
+                        if let Ok(mut g) = self.shared.inner.lock() {
                             g.total = g.total.saturating_sub(1);
-                            self.available.notify_one();
+                            self.shared.available.notify_one();
                         }
                         return Err(e);
                     }
@@ -625,6 +675,7 @@ impl UploadPool {
                 return Err(BackendError::Busy);
             };
             let (next, res) = self
+                .shared
                 .available
                 .wait_timeout(guard, rem)
                 .map_err(|_| BackendError::Unknown)?;
@@ -637,7 +688,7 @@ impl UploadPool {
 
     fn checkin(&self, state: State) {
         let mut to_drop = Vec::new();
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.shared.inner.lock() {
             let now = std::time::Instant::now();
             to_drop.extend(guard.reap_stale(now));
             if !guard.closed && !state.quarantined && !state.client.is_closed() {
@@ -646,24 +697,24 @@ impl UploadPool {
                 guard.total = guard.total.saturating_sub(1);
                 to_drop.push(state);
             }
-            self.available.notify_one();
+            self.shared.available.notify_one();
         }
         drop(to_drop);
     }
 
     fn release_slot(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.shared.inner.lock() {
             guard.total = guard.total.saturating_sub(1);
-            self.available.notify_one();
+            self.shared.available.notify_one();
         }
     }
 
     pub(crate) fn close_all(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.shared.inner.lock() {
             guard.closed = true;
             let drained: Vec<State> = guard.idle.drain(..).map(|(s, _)| s).collect();
             guard.total = guard.total.saturating_sub(drained.len());
-            self.available.notify_all();
+            self.shared.available.notify_all();
             drop(guard);
             drop(drained);
         }

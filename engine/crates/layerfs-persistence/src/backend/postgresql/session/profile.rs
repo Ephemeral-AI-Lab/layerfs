@@ -112,15 +112,6 @@ impl Settings {
         )
     }
 
-    /// Shared Store-wide advisory transaction lock taken at the start of a
-    /// fused Commit (before any table/shard writes) so exclusive lane holders
-    /// (`lane_row`) exclude fused Commits without heap-lock WAL, MultiXacts,
-    /// or `store_totals <-> store_lane` lock-order deadlocks (#389 round-2 A/B).
-    pub(crate) fn store_lane_shared(schema: &str) -> String {
-        let (sl_class, sl_key) = store_lane_key(schema);
-        format!("SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key})")
-    }
-
     /// #389 stage F / round-2 D: per-Branch advisory transaction lock taken
     /// after pack/row writes and before head check/advance, avoiding tuple-lock
     /// convoys and Store-wide barrier serialization.

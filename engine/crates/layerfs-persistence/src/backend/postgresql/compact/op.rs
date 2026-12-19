@@ -225,16 +225,18 @@ pub(crate) fn mark(session: &Arc<Session>, schema: &str) -> HistoryResult<Marked
     session.run_snapshot(|tx| {
         let (mark, tuple, mut reach) = crate::history::mark_gc_reached(tx)?;
         load_live_packs(tx, &mark)?;
+        load_partly_dead_packs(tx, &mark)?;
         // §3 decides over the mark's own snapshot, never a later Store
         // total: a publication after the mark raises `pack` bytes, and
         // reading them later would flip a `none` decision into a rebuild
         // the mark never judged.
         let live = live_stored(tx, schema)?;
-        // #389 stage G: PostgreSQL compaction now repacks kept packs, so dead
-        // records inside retained packs (`dead_in_retained_packs_bytes`) are
-        // reclaimable and count toward the rebuild threshold.
-        let kept_dead = i64::try_from(mark.objects().waste().dead_in_retained_packs_bytes).unwrap_or(0);
-        let rebuild = takes_rebuild_path(tuple.stored, live.saturating_sub(kept_dead));
+        // #389 stage G / R4: count only dead bytes in retained packs that
+        // `repack_scratch_packs` can actually reclaim (length >= 256, non-delta,
+        // and not referenced as a delta base), so stores whose waste sits in
+        // non-repackable packs do not rebuild repeatedly for zero gain.
+        let repackable_dead = repackable_dead_bytes(tx, schema)?;
+        let rebuild = takes_rebuild_path(tuple.stored, live.saturating_sub(repackable_dead));
         // The visited ids and the dead set are a rebuild's inputs alone: a
         // `none` round writes its op row and clears it, and loads neither.
         if rebuild {
@@ -253,6 +255,53 @@ pub(crate) fn mark(session: &Arc<Session>, schema: &str) -> HistoryResult<Marked
 /// sums, and what the Phase A copy joins. They come from the mark's own
 /// bounded list in ascending order, a piece per statement, and are never
 /// held together here.
+
+/// Partly dead retained packs from the mark (`each_partly_dead`), loaded into
+/// a session temp table so both the rebuild threshold (`repackable_dead_bytes`)
+/// and `repack_scratch_packs` touch only packs that actually hold dead records.
+fn load_partly_dead_packs(tx: &Transaction<'_>, mark: &MarkResult) -> HistoryResult<()> {
+    tx.batch(
+        "DROP TABLE IF EXISTS pg_temp.gc_partly_dead_pack;         CREATE TEMP TABLE pg_temp.gc_partly_dead_pack(pack_id bigint PRIMARY KEY, dead_bytes bigint NOT NULL) ON COMMIT PRESERVE ROWS;",
+    )?;
+    let send = |packs: &[i64], bytes: &[i64]| -> HistoryResult<()> {
+        if packs.is_empty() {
+            return Ok(());
+        }
+        tx.typed(
+            "INSERT INTO pg_temp.gc_partly_dead_pack(pack_id, dead_bytes)              SELECT * FROM unnest($1::bigint[], $2::bigint[]) ON CONFLICT (pack_id) DO NOTHING",
+            &[&packs, &bytes],
+            packs.len() as u64 * 16,
+        )?;
+        Ok(())
+    };
+    let mut batch_ids: Vec<i64> = Vec::new();
+    let mut batch_bytes: Vec<i64> = Vec::new();
+    mark.objects().each_partly_dead(&mut |pack, dead| {
+        batch_ids.push(pack);
+        batch_bytes.push(i64::try_from(dead).unwrap_or(0));
+        if batch_ids.len() >= 1024 {
+            send(&batch_ids, &batch_bytes)?;
+            batch_ids.clear();
+            batch_bytes.clear();
+        }
+        Ok(())
+    })?;
+    send(&batch_ids, &batch_bytes)
+}
+
+fn repackable_dead_bytes(tx: &Transaction<'_>, schema: &str) -> HistoryResult<i64> {
+    let rows = tx.query(
+        &format!(
+            "SELECT coalesce(sum(d.dead_bytes), 0)::bigint              FROM pg_temp.gc_partly_dead_pack d              JOIN {schema}.pack p ON p.pack_id = d.pack_id              WHERE p.length >= 256                AND NOT EXISTS (SELECT 1 FROM {schema}.object_location l                                WHERE l.pack_id = p.pack_id AND l.ancestors IS NOT NULL AND octet_length(l.ancestors) > 0)                AND NOT EXISTS (SELECT 1 FROM {schema}.object_location o,                                     LATERAL {schema}.ancestor_entries(o.pack_id, o.ancestors) a                                WHERE o.ancestors IS NOT NULL AND octet_length(o.ancestors) > 0                                  AND a.pack_id = p.pack_id)"
+        ),
+        Vec::new(),
+    )?;
+    match rows.first() {
+        Some(row) => Ok(row.get::<i64>(0)?),
+        None => Ok(0),
+    }
+}
+
 fn load_live_packs(tx: &Transaction<'_>, mark: &MarkResult) -> HistoryResult<()> {
     tx.batch(
         "DROP TABLE IF EXISTS pg_temp.gc_live_pack;\
