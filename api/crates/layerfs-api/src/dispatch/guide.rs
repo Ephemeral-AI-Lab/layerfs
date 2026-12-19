@@ -34,6 +34,13 @@ const FAMILIES: &[(&str, &str)] = &[
     ("backup", "buckets that keep copies of sqlite Stores"),
 ];
 
+/// A file call's `expected` and `unchanged_since`: checked against the
+/// head its private Workspace binds to, and only there; a Commit that lands
+/// after the bind merges with the change, and only that merge's conflict
+/// refuses the call (`filesystem/change/run.rs`).
+const FILE_EXPECTED: &str = "refuse Conflict unless the Branch's head is this Commit when the call starts; a Commit that lands later merges, and refuses Conflict only where it cannot";
+const FILE_UNCHANGED_SINCE: &str = "refuse Conflict if a path this call changes differs from this Commit at the head the call starts on; a Commit that lands later merges, and refuses Conflict only where it cannot";
+
 /// What an argument or option means: `(call, name, words)`, where `call`
 /// is `family.call` for the words of one call and `*` for the rest.
 const ARGS: &[(&str, &str, &str)] = &[
@@ -347,7 +354,7 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "file.write",
         "create",
-        "refuse Conflict if the path exists at the head: write only a new file",
+        "refuse Conflict if the path exists when the call starts: write only a new file; one added there later refuses Conflict unless it holds the same bytes",
     ),
     ("file.blame", "line", "the first line blamed"),
     ("file.blame", "limit", "the most lines blamed"),
@@ -383,6 +390,19 @@ const ARGS: &[(&str, &str, &str)] = &[
         "from",
         "copy the path as this Branch, main or Commit holds it, read at one Commit; this Branch when left out",
     ),
+    ("file.write", "expected", FILE_EXPECTED),
+    ("file.edit", "expected", FILE_EXPECTED),
+    ("file.rm", "expected", FILE_EXPECTED),
+    ("file.mkdir", "expected", FILE_EXPECTED),
+    ("file.mv", "expected", FILE_EXPECTED),
+    ("file.cp", "expected", FILE_EXPECTED),
+    ("file.apply", "expected", FILE_EXPECTED),
+    ("file.write", "unchanged_since", FILE_UNCHANGED_SINCE),
+    ("file.edit", "unchanged_since", FILE_UNCHANGED_SINCE),
+    ("file.rm", "unchanged_since", FILE_UNCHANGED_SINCE),
+    ("file.mv", "unchanged_since", FILE_UNCHANGED_SINCE),
+    ("file.cp", "unchanged_since", FILE_UNCHANGED_SINCE),
+    ("file.apply", "unchanged_since", FILE_UNCHANGED_SINCE),
     (
         "file.cp",
         "overwrite",

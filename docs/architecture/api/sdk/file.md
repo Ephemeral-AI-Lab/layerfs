@@ -387,9 +387,9 @@ Node    await layerfs.file.write(project, branch, path, content, { mode, create,
 | `path` | text | an absolute path |
 | `content` | content | the file's bytes, text or bytes; the shell reads stdin or `--from <file>` |
 | `mode` option | text | permission bits in octal, such as 0644, spelled as `file stat` answers them; a new file is 0644 and an existing one keeps its mode |
-| `create` option | bool | refuse `Conflict` if the path exists at the head: write only a new file |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `create` option | bool | refuse `Conflict` if the path exists when the call starts: write only a new file; a file added there later refuses `Conflict` unless it holds the same bytes |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -456,8 +456,8 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 | `old_string` option | text | the text to replace; required |
 | `new_string` option | text | its replacement; required |
 | `replace_all` option | bool | replace every occurrence instead of exactly one |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -503,8 +503,8 @@ Node    await layerfs.file.rm(project, branch, path, { recursive, expected, unch
 | `branch` | name | a Branch name |
 | `path` | text | an absolute path |
 | `recursive` option | bool | remove a folder with everything in it |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -538,7 +538,7 @@ Node    await layerfs.file.mkdir(project, branch, path, { mode, expected, messag
 | `branch` | name | a Branch name |
 | `path` | text | an absolute path |
 | `mode` option | text | permission bits of the folder when it is made, in octal, such as 0755; missing parents get 0755 |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -571,8 +571,8 @@ Node    await layerfs.file.mv(project, branch, from, to, { expected, unchanged_s
 | `branch` | name | a Branch name |
 | `from` | text | the absolute path moved |
 | `to` | text | the absolute path it moves to |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -606,8 +606,8 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 | `to` | text | the absolute path of the copy |
 | `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
 | `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
@@ -667,8 +667,8 @@ Node    await layerfs.file.apply(project, branch, changes, { expected, unchanged
 | `project` | project | `<store>/<project>` |
 | `branch` | name | a Branch name |
 | `changes` | JSON | a list of changes or unified diff text. The CLI accepts the diff with `--patch <file>` or `--patch -` |
-| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit |
-| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs at the head from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) |
+| `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
+| `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
 | `message` option | text | the Commit message; `-m` in the shell; default `Apply filesystem changes` |
 
 | Answer | Keys |
