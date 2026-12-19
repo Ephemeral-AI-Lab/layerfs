@@ -78,8 +78,8 @@ fn message_two_is_one_query_frame_and_one_wait() {
     );
     assert_eq!(
         wire(&tap),
-        (1, 4, 0),
-        "upgraded: 1 connection, 4 Query frames (check + pre-check + CONCURRENTLY + convert), no extended protocol"
+        (1, 2, 0),
+        "upgraded: 1 connection, 2 Query frames (check + convert), no extended protocol"
     );
 
     tap.arm();
