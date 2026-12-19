@@ -1,4 +1,4 @@
-//! The accept loop of a test proxy or tap (#1316): a failed or hung
+//! The accept loop of a test proxy or tap (#1314, #1316): a failed or hung
 //! upstream connect fails only its own dial, and the proxy keeps accepting.
 //! A tap's connects also reach the upstream in accept order.
 //!
