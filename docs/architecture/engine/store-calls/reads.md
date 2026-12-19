@@ -21,7 +21,7 @@ name: "main" | Branch name | 66-hex Commit or Layer id
   +-- 66 hex      -> Commit | Layer                   Kind::Commit/Layer
   +-- Branch name -> head Commit, else base Layer     Kind::Branch
   v
-Snap { kind, label, node, root, tree, serial }  --> every later step reads by root
+Snap { kind, label, node, root, tree, serial }  --> later steps read by root
 ```
 
 The resolve reads the node's Commit or Layer row once: the ownership check
@@ -136,13 +136,13 @@ eviction changes only how far a page walks, never what it answers.
 ## Blame and attribution
 
 ```text
-fs.blame(path, fromLine, lineCount <= 2000)
+file.blame(path, fromLine, lineCount <= 2000)
   tip = regular file at snapshot (else NotFile)
   loop over persisted first parents, while lines lack an owner:
     versions budget (10,000) or bytes budget (64 MiB) spent -> stop, limited
     older file absent / not regular -> remaining lines owned here
     same content root               -> step back
-    both texts complete             -> bounded line LCS
+    both texts complete             -> one diff gives matches and exactness
     else                            -> equal byte prefix/suffix only (coarse)
   answer: lines[{n, text, commit, message}], versions, comparisonCoarse,
           nextLine   (within 48 KiB)
@@ -164,7 +164,7 @@ a large file does not walk the rest of it.
 | Part | Rule | Source |
 | --- | --- | --- |
 | First parents | A Commit's parent, or its base Layer; a Layer's source Commit, else its parent Layer. | [`blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs), [`operator/files.rs`](../../../../engine/crates/layerfs-store-service/src/families/operator/files.rs) |
-| Coarse comparison | A middle too large for the bounded LCS becomes one removed/added block and is disclosed (`comparisonCoarse`). | [`blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs), [`file_rows.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/file_rows.rs) |
+| Coarse comparison | For complete texts, blame uses the [line mapping and exactness](../../core/compare-and-merge/README.md) from one comparison per changed revision pair. A two-sided gap that exceeds the remaining table budget sets `comparisonCoarse` for the rest of the walk. Incomplete texts use the coarse equal-edges path. | [`blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs), [`compare/text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
 | Attribution | `includeAttribution` on a comparison runs blame per changed file under one shared budget (10,000 steps, 64 MiB); byte equality is never taken as an owner. Exhaustion is reported as incomplete coverage or `Capacity`. | [`attribution.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/attribution.rs) |
 | Rows read once | A blame, revision or `fs.list_revisions` walk reads its rows through one per-call `Rows` (#818 H1): the last 8 Commit/Layer rows are held, so a node read as a parent is not read again as the next node or for a `ref`, `comparedTo` or record; each Branch name is read once per call on the control reader (it was read on the writer's session), at most 1,024 names kept; a name met once the memo is full is read each time. Where the Store batches reads (PostgreSQL), blame's and `fs.revision`'s walks read their parent Commits with each one's serial in windows of 16, 32, 64 then 128, never more than the walk's remaining work bound (`first_parent_window`, #818 H4); a window's row that failed to read refuses only when the walk reaches it, and a node outside the window is read alone as before. SQLite reads no window. Blame takes the resolve's row and recorded Branch, keeps each owner's `ref` from the row held when the owner was assigned, and carries the older text of one comparison to the next. | [`history/rows.rs`](../../../../engine/crates/layerfs-store-service/src/history/rows.rs) |
 | One walk per node | `fs.revision` and `fs.list_revisions` read a node's path entry (and, in `fs.revision`, its serial when the entry exists) once: a node's parent side is the next node's own and is carried to it (#818 H2). A hidden parent ends the walk, so nothing is carried past it. | [`revision.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/revision.rs), [`operator/files.rs`](../../../../engine/crates/layerfs-store-service/src/families/operator/files.rs) |

@@ -17,7 +17,7 @@ use crate::{
     lookup::{self as args, Answer, Arg},
 };
 use layerfs_content::{
-    compare::{diff_exact, match_lines, EntryFacts},
+    compare::{text::match_lines_with_exactness, EntryFacts},
     object::inode_leaf::InodeKind,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -313,9 +313,9 @@ pub fn blame(
             if new.complete && old.complete {
                 let a = old.prefix.iter().map(String::as_str).collect::<Vec<_>>();
                 let b = new.prefix.iter().map(String::as_str).collect::<Vec<_>>();
-                coarse |= !diff_exact(&a, &b);
-                let mapping = match_lines(&a, &b);
-                // `match_lines` yields increasing indices; the cursor below relies on it.
+                let (mapping, exact) = match_lines_with_exactness(&a, &b);
+                coarse |= !exact;
+                // The cursor below relies on strictly increasing matched indices.
                 debug_assert!(mapping.iter().flatten().is_sorted_by(|x, y| x < y));
                 debug_assert!(pending_in_order(&tracks));
                 // Matches and unowned tracks stay in line order across revisions.
