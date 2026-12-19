@@ -119,6 +119,9 @@ pub struct Store {
     /// demand (#819's PostgreSQL read-only open): its reads plan as a
     /// PostgreSQL writer's Store plans them (#818).
     read_session_batches: bool,
+    /// The Store's small fixed pool of long-lived construct threads: started
+    /// lazily as concurrent Commits need them and joined when the Store drops.
+    pub(crate) construct_pool: super::super::workspace::commit::pipeline::ConstructPool,
     /// Dropped after the readers so SQLite can clean up WAL and SHM on its
     /// last writable close. Keep it the last field: fields drop in
     /// declaration order.
@@ -242,6 +245,7 @@ impl Store {
             mount_on_writer: false,
             last_logical: Mutex::default(),
             read_session_batches: false,
+            construct_pool: Default::default(),
             sqlite_writer: None,
         })
     }
