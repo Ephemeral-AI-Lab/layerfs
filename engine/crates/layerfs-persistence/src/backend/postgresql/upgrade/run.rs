@@ -353,6 +353,8 @@ coalesce((SELECT string_agg(encode(branch_id,'hex')||':'||coalesce(encode(head_c
 ||':'||encode(base_layer_id,'hex'),',' ORDER BY branch_id) FROM branch),'')||'|'||\
 (SELECT coalesce(sum(logical),0)::bigint||','||coalesce(sum(canonical),0)::bigint||','||coalesce(sum(stored),0)::bigint||','||coalesce(sum(metadata),0)::bigint FROM store_totals)||'|'||\
 (SELECT next_history_serial FROM history_meta WHERE id=1))";
+    // Note: `before` runs on the pre-upgrade schema (<= 6, before `history_serial_seq` exists);
+    // the post-upgrade verify block below asserts `history_serial_seq` matches `next_history_serial`.
     let mut checks = String::new();
     for (table, name) in VERSION_CHECKS {
         checks.push_str(&format!(

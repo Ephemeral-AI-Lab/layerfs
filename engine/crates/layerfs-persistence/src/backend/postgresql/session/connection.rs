@@ -518,11 +518,33 @@ pub(crate) struct UploadPool {
     available: Condvar,
 }
 
+const UPLOAD_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Default)]
 struct UploadPoolInner {
-    idle: Vec<State>,
+    idle: Vec<(State, std::time::Instant)>,
     total: usize,
     closed: bool,
+}
+
+impl UploadPoolInner {
+    fn reap_stale(&mut self, now: std::time::Instant) -> Vec<State> {
+        let mut stale = Vec::new();
+        let mut kept = Vec::with_capacity(self.idle.len());
+        for (state, returned_at) in self.idle.drain(..) {
+            if state.quarantined
+                || state.client.is_closed()
+                || now.saturating_duration_since(returned_at) >= UPLOAD_IDLE_TTL
+            {
+                self.total = self.total.saturating_sub(1);
+                stale.push(state);
+            } else {
+                kept.push((state, returned_at));
+            }
+        }
+        self.idle = kept;
+        stale
+    }
 }
 
 impl UploadPool {
@@ -554,17 +576,17 @@ impl UploadPool {
             if guard.closed {
                 return Err(BackendError::Closed);
             }
-            if let Some(state) = guard.idle.pop() {
-                if state.quarantined || state.client.is_closed() {
-                    guard.total = guard.total.saturating_sub(1);
-                    drop(state);
-                    continue;
-                }
+            let now = std::time::Instant::now();
+            let stale = guard.reap_stale(now);
+            if let Some((state, _)) = guard.idle.pop() {
+                drop(guard);
+                drop(stale);
                 return Ok(UploadGuard {
                     pool: self,
                     state: Some(state),
                 });
             }
+            drop(stale);
             if guard.total < self.max_conns {
                 guard.total += 1;
                 drop(guard);
@@ -621,15 +643,19 @@ impl UploadPool {
     }
 
     fn checkin(&self, state: State) {
+        let mut to_drop = Vec::new();
         if let Ok(mut guard) = self.inner.lock() {
+            let now = std::time::Instant::now();
+            to_drop.extend(guard.reap_stale(now));
             if !guard.closed && !state.quarantined && !state.client.is_closed() {
-                guard.idle.push(state);
+                guard.idle.push((state, now));
             } else {
                 guard.total = guard.total.saturating_sub(1);
-                drop(state);
+                to_drop.push(state);
             }
             self.available.notify_one();
         }
+        drop(to_drop);
     }
 
     fn release_slot(&self) {
@@ -642,7 +668,7 @@ impl UploadPool {
     pub(crate) fn close_all(&self) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.closed = true;
-            let drained: Vec<State> = guard.idle.drain(..).collect();
+            let drained: Vec<State> = guard.idle.drain(..).map(|(s, _)| s).collect();
             guard.total = guard.total.saturating_sub(drained.len());
             self.available.notify_all();
             drop(guard);
