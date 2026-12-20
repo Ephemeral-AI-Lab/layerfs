@@ -76,21 +76,22 @@ impl Op {
     /// A mount may start a daemon that dials it (after the reach check; a
     /// create starts none, records layout 4), a Commit reads its Branch's
     /// head and `expected` there and a status its head: [`StoreUrl::Dialled`].
-    /// A close dials it only to end the mount intents a forced unmount left
-    /// (and an unmount when it reclaims a gone daemon); where the machine
-    /// cannot dial it, a close hands them back to its caller, which ends them:
-    /// [`StoreUrl::Cleanup`]. Every other operation asks only the
-    /// Sandbox's daemon, which dials the URL its create gave it:
-    /// [`StoreUrl::Unused`].
+    /// A close dials it only to end the mount intents a forced unmount left;
+    /// where the machine cannot dial it, it hands them back to its caller,
+    /// which ends them: [`StoreUrl::Cleanup`]. Every other operation asks only
+    /// the Sandbox's daemon, which dials the URL its create gave it (an
+    /// unmount that reclaims a gone PostgreSQL daemon hands its intents back
+    /// to its caller to end there): [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
             Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
-            Self::SandboxClose | Self::Unmount => StoreUrl::Cleanup,
+            Self::SandboxClose => StoreUrl::Cleanup,
             Self::SandboxCreate
             | Self::ListWorkspaces
             | Self::Capacity
             | Self::Exec
-            | Self::ExecCancel => StoreUrl::Unused,
+            | Self::ExecCancel
+            | Self::Unmount => StoreUrl::Unused,
         }
     }
 }

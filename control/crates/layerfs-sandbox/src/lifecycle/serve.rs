@@ -860,6 +860,16 @@ pub(crate) fn clear_inside(
 /// may still be the daemon, so the close is refused `Busy`, naming it,
 /// and nothing is cleared, ended or deleted.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
+    reclaim_daemon_handed(host, store).map(drop)
+}
+
+/// [`reclaim_daemon`], returning any reclaimed Workspaces' mount intents
+/// that still need the caller's PostgreSQL Store URL
+/// (`crate::lifecycle::mount_intents::end_reclaimed`).
+pub fn reclaim_daemon_handed(
+    host: &Host,
+    store: &str,
+) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
     // a daemon record this build cannot read (an earlier build's) names
@@ -925,6 +935,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
+    let mut handed = Vec::new();
     if let Some((value, live)) = found {
         // its exact process, when it still runs, is ended; one gone, or a
         // pid that now names another process, is never signalled
@@ -938,7 +949,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         owner.delete().map_err(refusal::wire)?;
         // its owner is stopped and its folder gone: each mount intent is
         // ended once, as a Sandbox's close ends a drained Workspace's
-        crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
+        handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
@@ -950,5 +961,6 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         let _ = std::fs::remove_file(path);
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
-    crate::record::discovery::forget_daemon(&directory, store)
+    crate::record::discovery::forget_daemon(&directory, store)?;
+    Ok(handed)
 }

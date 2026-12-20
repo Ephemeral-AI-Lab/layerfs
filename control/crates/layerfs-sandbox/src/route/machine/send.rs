@@ -298,11 +298,14 @@ pub fn reach(
     };
     let create = started_store.is_some();
     let outcome = host_op(home, events, record, asked, local, &mut unreached);
-    // the mount intents a close's side could not end for want of a
-    // PostgreSQL Store URL it can dial are ended here, where PostgreSQL
-    // Store calls run, with this process's own URL
+    // the mount intents a close or unmount's side could not end for want
+    // of a PostgreSQL Store URL are ended here, where PostgreSQL Store calls
+    // run, with this process's own URL
     let outcome = match (op, outcome) {
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
+            home, record, answer,
+        )),
+        (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),
         (_, outcome) => outcome,

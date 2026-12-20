@@ -7,7 +7,9 @@
 //! delete. One it cannot end is a sentence of `left`. A close that ran
 //! without a PostgreSQL Store URL (its machine cannot dial it) hands the
 //! intents with known ids back to its caller ([`handed`]), which ends them
-//! with its own URL ([`end_handed`]). Nothing else ends a mount intent:
+//! with its own URL ([`end_handed`]); an unmount that reclaims a gone
+//! PostgreSQL daemon without a URL hands its named intents back the same way
+//! ([`handed_reclaimed`], [`end_reclaimed_handed`]). Nothing else ends a mount intent:
 //! `store compact` and the other GC calls settle only what the Store's
 //! admission proves unowned.
 use crate::record::{SandboxRecord, WorkspaceRecord};
@@ -53,44 +55,65 @@ pub(crate) fn recorded_bound(record: &WorkspaceRecord) -> Option<([u8; 32], Bran
 /// Workspaces of a daemon a later call closed (`lifecycle::serve::reclaim_daemon`):
 /// its process is stopped or proven gone and its folder deleted, which
 /// proves their mounts dead as a stopped Sandbox's runtime does
-/// ([`end`]). A Store that cannot be opened, or an intent the Store
-/// refuses, leaves its row to the Store's own admission: nothing is
-/// answered here.
-pub(crate) fn end_reclaimed(host: &Host, store: &str, bound: &[Bound]) {
+/// ([`end`]). When `store` is a PostgreSQL Store and this side carries no
+/// resolved URL for it (such as `Op::Unmount`, whose `store_url` is
+/// `Unused`), returns `bound` so the caller can end them with its own Store
+/// record ([`handed_reclaimed`], [`end_reclaimed_handed`]). A Store that
+/// cannot be opened, or an intent the Store refuses, leaves its row to the
+/// Store's own admission.
+pub(crate) fn end_reclaimed(host: &Host, store: &str, bound: &[Bound]) -> Vec<Bound> {
     if bound.is_empty() {
-        return;
+        return Vec::new();
     }
-    let open = opened(host, store);
-    let _ = end(open.as_ref().map_err(String::as_str), bound);
+    match opened(host, store) {
+        ReclaimOpen::Open(open) => {
+            let _ = end(Ok(&open), bound);
+            Vec::new()
+        }
+        ReclaimOpen::HandBack => bound.to_vec(),
+        ReclaimOpen::Skip => Vec::new(),
+    }
 }
 
-/// Store `store` as the side that closed a daemon opens it: the call's own
+enum ReclaimOpen {
+    Open(OpenArgs),
+    HandBack,
+    Skip,
+}
+
+/// How the side that closed a daemon opens Store `store`: the call's own
 /// Store with the path it resolved, else that Store's record carried by
 /// [`Host::select`], else, for a local host call that resolved no path
-/// (`built_ins::forget_gone`, which runs under the home and Store locks),
-/// the local SQLite Store from its record alone — never a remote PostgreSQL
-/// round trip under those locks. A PostgreSQL Store this machine cannot
-/// dial opens none.
-fn opened(host: &Host, store: &str) -> Result<OpenArgs, String> {
+/// (`built_ins::forget_gone` under the home and Store locks, or a forwarded
+/// `direct::host` unmount), the local SQLite Store from its record alone —
+/// never a remote PostgreSQL round trip here. Any PostgreSQL Store with no
+/// resolved URL returns `HandBack` (`reclaim_daemon` discards it so
+/// `forget_gone` does no PostgreSQL I/O under locks, while
+/// `reclaim_daemon_handed` returns it for caller-side cleanup).
+fn opened(host: &Host, store: &str) -> ReclaimOpen {
     if store == host.store && host.store_path.is_none() {
-        let record = layerfs_store::admin::record::store::StoreRecord::read(&host.home, store)
-            .map_err(|refusal| refusal.message)?
-            .ok_or_else(|| format!("no Store named {store}"))?;
+        let Ok(Some(record)) =
+            layerfs_store::admin::record::store::StoreRecord::read(&host.home, store)
+        else {
+            return ReclaimOpen::Skip;
+        };
         if record.kind().ok() == Some(StoreKind::Postgresql) {
-            return Err(
-                "PostgreSQL Store mount intents are not ended under home and Store locks"
-                    .to_owned(),
-            );
+            return ReclaimOpen::HandBack;
         }
-        return OpenArgs::of_record(&host.home, store, &record).map_err(|refusal| refusal.message);
+        return match OpenArgs::of_record(&host.home, store, &record) {
+            Ok(open) => ReclaimOpen::Open(open),
+            Err(_) => ReclaimOpen::Skip,
+        };
     }
-    let selected = host.select(store, "").map_err(|refusal| refusal.message)?;
+    let Ok(selected) = host.select(store, "") else {
+        return ReclaimOpen::Skip;
+    };
     let postgresql = (selected.store_record.as_ref())
         .is_some_and(|record| record.kind().ok() == Some(StoreKind::Postgresql));
     if postgresql && selected.postgresql.is_none() {
-        return Err("no URL of the PostgreSQL Store this machine can dial was resolved".to_owned());
+        return ReclaimOpen::HandBack;
     }
-    Ok(selected.open_args())
+    ReclaimOpen::Open(selected.open_args())
 }
 
 /// Ends, once each, the mount intents `bound` left in the Store `open`
@@ -215,6 +238,76 @@ fn taken(item: &SdkValue) -> Bound {
         path: item.get_text("path").unwrap_or_default().to_owned(),
         bound: workspace.zip(branch.map(Branch::Id)),
     }
+}
+
+/// Encodes reclaimed Workspaces' mount intents for Store `store` as a
+/// [`HANDED`] list when the executing side had no PostgreSQL Store URL
+/// (`Op::Unmount`, where `store_url` is `Unused`). Returns `None` when
+/// `bound` carries no named binding.
+pub fn handed_reclaimed(store: &str, bound: &[Bound]) -> Option<SdkValue> {
+    let items: Vec<SdkValue> = (bound.iter())
+        .filter_map(|workspace| match &workspace.bound {
+            Some((id, Branch::Named(project, branch))) => Some(SdkValue::map([
+                ("store", SdkValue::text(store)),
+                ("path", SdkValue::text(&workspace.path)),
+                ("workspace", SdkValue::text(hex(id))),
+                ("project", SdkValue::text(project)),
+                ("branch", SdkValue::text(branch)),
+            ])),
+            _ => None,
+        })
+        .collect();
+    (!items.is_empty()).then_some(SdkValue::List(items))
+}
+
+/// An unmount's `answer` for Sandbox `record` in home `home`: strips any
+/// [`HANDED`] field returned from a reclaimed PostgreSQL daemon and ends each
+/// intent once using this home's Store record ([`store_of`]), accepting only
+/// Stores that `record` owns (`record.stores()`). A Store that cannot be
+/// opened (missing saved login, unreadable record) or an intent the Store
+/// refuses is left to Store admission without refusing the unmount. Any
+/// other answer is returned as it is.
+pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValue) -> SdkValue {
+    let SdkValue::Map(fields) = answer else {
+        return answer;
+    };
+    let (handed, fields): (Vec<_>, Vec<_>) =
+        fields.into_iter().partition(|(name, _)| name == HANDED);
+    let Some((_, SdkValue::List(items))) = handed.into_iter().next() else {
+        return SdkValue::Map(fields);
+    };
+    let allowed = record.stores();
+    let mut by_store: std::collections::BTreeMap<String, Vec<Bound>> =
+        std::collections::BTreeMap::new();
+    for item in &items {
+        let Some(store) = item
+            .get_text("store")
+            .filter(|name| allowed.iter().any(|known| known == name))
+        else {
+            continue;
+        };
+        let Some(id) = item
+            .get_text("workspace")
+            .and_then(unhex)
+            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        else {
+            continue;
+        };
+        let (Some(project), Some(branch)) = (item.get_text("project"), item.get_text("branch"))
+        else {
+            continue;
+        };
+        by_store.entry(store.to_owned()).or_default().push(Bound {
+            path: item.get_text("path").unwrap_or_default().to_owned(),
+            bound: Some((id, Branch::Named(project.to_owned(), branch.to_owned()))),
+        });
+    }
+    for (store, bound) in by_store {
+        if let Ok(open) = store_of(home, &store) {
+            let _ = end(Ok(&open), &bound);
+        }
+    }
+    SdkValue::Map(fields)
 }
 
 /// Store `store` in home `home`, opened as a Store call there opens it

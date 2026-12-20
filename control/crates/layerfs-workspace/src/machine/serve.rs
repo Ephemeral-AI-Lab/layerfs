@@ -21,6 +21,7 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::daemon::{CommitControl, Reply};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
+use layerfs_sandbox::lifecycle::mount_intents::Bound;
 use layerfs_sandbox::lifecycle::registry::{sandbox, Mount};
 use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
@@ -139,7 +140,7 @@ pub fn mount(
     // first: that daemon's Workspaces are closed as placement closes them
     // (one-root §3.4a), so the same name mounts again
     if let Some(name) = name.as_ref() {
-        reclaim_if_gone(host, &directory, |record| {
+        let _ = reclaim_if_gone(host, &directory, |record| {
             record.name() == Some(name.as_str())
         })?;
     }
@@ -291,28 +292,29 @@ pub fn still_bound(
 /// record `matches` picks is definitively gone (its endpoint refuses, or
 /// another daemon answers there), its Workspaces are closed now, as
 /// placement closes them (`serve::reclaim_daemon`: their mounts detached,
-/// records removed, overlays discarded): `true` when it did. A daemon that
-/// answers, or gives no answer in time (busy), is left as it is. Under the
-/// Sandbox folder's guard, which the caller holds.
+/// records removed, overlays discarded), returning the reclaimed Store and any
+/// handed mount intents when it did. A daemon that answers, or gives no answer
+/// in time (busy), is left as it is. Under the Sandbox folder's guard, which
+/// the caller holds.
 fn reclaim_if_gone(
     host: &Host,
     directory: &std::path::Path,
     matches: impl Fn(&WorkspaceRecord) -> bool,
-) -> Result<bool, SdkRefusal> {
+) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
     use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
     let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
     let store = (records.iter())
         .find(|(_, record)| matches(record))
         .and_then(|(_, record)| record.store().map(str::to_owned));
     let Some(store) = store else {
-        return Ok(false);
+        return Ok(None);
     };
     match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
         Some(Heard::Gone(_)) => {
-            layerfs_sandbox::lifecycle::serve::reclaim_daemon(host, &store)?;
-            Ok(true)
+            let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
+            Ok(Some((store, handed)))
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 
@@ -696,8 +698,10 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        if reclaim_if_gone(host, &directory, |record| record.path() == Some(path))? {
-            return values::unmounted(&Unmounted::Closed);
+        if let Some((store, handed)) =
+            reclaim_if_gone(host, &directory, |record| record.path() == Some(path))?
+        {
+            return values::unmounted_reclaimed(&store, &handed);
         }
     }
     let state = match sandbox(host) {

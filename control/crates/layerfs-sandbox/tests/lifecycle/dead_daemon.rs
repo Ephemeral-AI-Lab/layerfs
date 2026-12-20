@@ -23,15 +23,21 @@ use layerfs_history::{
 };
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::{StoreName, HOST_ENVIRONMENT, HOST_MACHINE};
+use layerfs_home::reply::events::Events;
+use layerfs_home::reply::outcome::Outcome;
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::force_remove::local_host;
+use layerfs_sandbox::lifecycle::mount_intents::{
+    end_reclaimed_handed, handed_reclaimed, Bound, Branch, HANDED,
+};
 use layerfs_sandbox::lifecycle::serve;
 use layerfs_sandbox::record::{
-    built_ins, discovery, mount_place, DaemonRecord, Local, WorkspaceRecord,
+    built_ins, discovery, mount_place, DaemonRecord, Local, SandboxRecord, WorkspaceRecord,
 };
-use layerfs_sandbox::route::machine::{Host, Op, StoreUrl};
+use layerfs_sandbox::route::machine::send::on_machine;
+use layerfs_sandbox::route::machine::{Call, Host, Op, StoreUrl};
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::open::close::close_idle;
 use layerfs_store::admin::open::service::with_service;
@@ -410,13 +416,11 @@ fn a_dead_daemon_s_mount_intents_end_and_its_branch_removes() {
 }
 
 /// Stopping a live daemon process (`live.stop`) also ends its Workspaces'
-/// mount intents once the process is gone; `Op::Unmount` carries
-/// `StoreUrl::Cleanup` so PostgreSQL unmounts can end reclaimed intents
-/// when dialable, while `built_ins::forget_gone` skips PostgreSQL Stores
-/// under the home and Store locks.
+/// mount intents once the process is gone; `Op::Unmount` stays
+/// `StoreUrl::Unused` so an unmount never resolves or sends PostgreSQL logins.
 #[test]
-fn a_live_daemon_stopped_by_reclaim_ends_its_mount_intent_and_unmount_uses_cleanup_url() {
-    assert_eq!(Op::Unmount.store_url(), StoreUrl::Cleanup);
+fn a_live_daemon_stopped_by_reclaim_ends_its_mount_intent_and_unmount_keeps_unused_url() {
+    assert_eq!(Op::Unmount.store_url(), StoreUrl::Unused);
     let f = placed("live-stop", "s1");
     let mut alive = running();
     let seen = LocalProcess::observe(alive.id()).unwrap();
@@ -489,4 +493,158 @@ fn a_forgotten_host_daemon_s_mount_intents_end_from_the_store_s_record() {
         1,
         "another Store's mount intent ended"
     );
+}
+
+fn unmount_without_pg_url(host: Host, _call: Call) -> Outcome {
+    assert!(
+        host.postgresql.is_none(),
+        "unmount must not send a PostgreSQL selection"
+    );
+    assert!(
+        host.others.iter().all(|(_, _, pg)| pg.is_none()),
+        "unmount must not send any other Store's PostgreSQL selection"
+    );
+    let handed = [Bound {
+        path: "/w/shop".to_owned(),
+        bound: Some(([7; 32], Branch::Named("app".to_owned(), "b1".to_owned()))),
+    }];
+    Ok(SdkValue::map([
+        ("kind", t("Unmounted")),
+        (HANDED, handed_reclaimed("shop", &handed).unwrap()),
+    ]))
+}
+
+/// An unmount never builds or ships PostgreSQL logins even when another daemon
+/// in the Sandbox serves a PostgreSQL Store with no saved login, and any
+/// reclaimed intents handed back in `ending` are stripped and ended on the
+/// caller side without refusing when a Store cannot be opened.
+#[test]
+fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_intents() {
+    let f = placed("unmount-pg", HOST_ENVIRONMENT);
+    let pg = StoreRecord::from_record(
+        "pg",
+        SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", t("pg")),
+            ("kind", t("postgresql")),
+            ("url", t("postgresql://alice@db.example.com:5432/layerfs")),
+        ]),
+    );
+    pg.write(&f.home).unwrap();
+    let sandbox = SandboxRecord::from_record(
+        HOST_ENVIRONMENT,
+        SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", t(HOST_ENVIRONMENT)),
+            ("id", t(HOST_ENVIRONMENT)),
+            ("machine", t(HOST_MACHINE)),
+            (
+                "daemons",
+                SdkValue::List(vec![
+                    SdkValue::map([("store", t("shop")), ("state", t("started"))]),
+                    SdkValue::map([("store", t("pg")), ("state", t("started"))]),
+                ]),
+            ),
+        ]),
+    );
+    let build = f.home.join("build");
+    std::fs::create_dir_all(build.join("bin")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", build.join("bin").join("layerfs-daemon")).unwrap();
+    let prev_build = std::env::var_os("LAYERFS_BUILD");
+    std::env::set_var("LAYERFS_BUILD", &build);
+    let mut emit = |_| {};
+    let mut events = Events::new(&mut emit);
+    let answer = on_machine(
+        &f.home,
+        &mut events,
+        &sandbox,
+        Call::Unmount {
+            path: Some("/w/shop".to_owned()),
+            discard: Some(false),
+            force: Some(false),
+        },
+        unmount_without_pg_url,
+    );
+    match prev_build {
+        Some(value) => std::env::set_var("LAYERFS_BUILD", value),
+        None => std::env::remove_var("LAYERFS_BUILD"),
+    }
+    let answer = answer.expect("missing login for sibling PG Store must not refuse unmount");
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    assert!(
+        answer.get(HANDED).is_none(),
+        "ending field leaked: {answer:?}"
+    );
+    assert!(
+        intents(&f, 0).is_empty(),
+        "caller-side handed intent stayed"
+    );
+    assert_eq!(
+        branch_remove(&f, 0).unwrap().get_text("kind"),
+        Some("Removed")
+    );
+    // Out-of-Sandbox Store in `ending` (`docs` is not in `sandbox.stores()`)
+    // is ignored: a worker reply cannot release another Sandbox's Store.
+    let unrelated = [Bound {
+        path: "/w/docs".to_owned(),
+        bound: Some(([8; 32], Branch::Named("app".to_owned(), "b1".to_owned()))),
+    }];
+    let ignored = end_reclaimed_handed(
+        &f.home,
+        &sandbox,
+        SdkValue::map([
+            ("kind", t("Unmounted")),
+            (HANDED, handed_reclaimed("docs", &unrelated).unwrap()),
+        ]),
+    );
+    assert!(ignored.get(HANDED).is_none());
+    assert_eq!(
+        intents(&f, 1).len(),
+        1,
+        "unrelated Store intent must stay untouched"
+    );
+    // Reclaiming a gone PostgreSQL daemon via a forwarded no-path `Host`
+    // (`store_path: None`, `store_record: None`, `postgresql: None`) still
+    // hands its bound intents back; missing login on the caller side strips
+    // `ending` without refusing the unmount.
+    let pg_run = f.held[0].run.parent().unwrap().join("pg");
+    std::fs::create_dir_all(&pg_run).unwrap();
+    let pg_daemon = discovery::daemon_dir(&f.folder, "pg");
+    disk::private_dir(&pg_daemon).unwrap();
+    write_record(
+        &pg_daemon.join("record.json"),
+        &local(&f.given, &pg_run, Some((ended(), 9)))
+            .of_store("pg", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let pg_point = f.folder.join("workspaces").join("pg");
+    std::fs::create_dir_all(&pg_point).unwrap();
+    let ws_id = hex(&[99; 32]);
+    WorkspaceRecord::mounted(
+        ws_id.clone(),
+        None,
+        ("app", "pg"),
+        ("b1", pg_point.to_str().unwrap()),
+        1,
+    )
+    .write(&f.folder.join("workspace").join(format!("{ws_id}.json")))
+    .unwrap();
+    let pg_host = Host {
+        store: "pg".to_owned(),
+        store_path: None,
+        store_record: None,
+        postgresql: None,
+        ..local_host(&f.home, HOST_ENVIRONMENT).unwrap()
+    };
+    let handed = serve::reclaim_daemon_handed(&pg_host, "pg").unwrap();
+    assert_eq!(handed.len(), 1);
+    let ending = handed_reclaimed("pg", &handed).expect("handed list");
+    let stripped = end_reclaimed_handed(
+        &f.home,
+        &sandbox,
+        SdkValue::map([("kind", t("Unmounted")), (HANDED, ending)]),
+    );
+    assert_eq!(stripped.get_text("kind"), Some("Unmounted"));
+    assert!(stripped.get(HANDED).is_none());
 }
