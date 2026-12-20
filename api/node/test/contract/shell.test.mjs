@@ -26,7 +26,9 @@ const temp = (tag) => {
 
 /** One shell call: `{ status, value }` or `{ status, refused }`. */
 function shell(home, words, input) {
-  const run = spawnSync(command, words, {
+  // since a2e4fc723 the command prints readable text unless asked for JSON;
+  // the comparison is of the JSON the package answers, so ask for it
+  const run = spawnSync(command, [...words, "--json"], {
     env: { ...process.env, LAYERFS_ROOT: home },
     input: input ?? "",
     timeout: 60_000,
@@ -124,7 +126,7 @@ test("a live Store gives the same answers both ways", { skip: !existsSync(comman
     ["file", "read", "shop/api", "agent", "/b.bin"],
     ["file", "stat", "shop/api", "agent", "/README.md"],
     ["file", "list", "shop/api", "agent", "/"],
-    ["file", "grep", "shop/api", "agent", "/", "hello"],
+    ["file", "grep", "shop/api", "agent", "hello", "/"],
     ["commit", "diff", "shop/api", "agent"],
   ];
   for (const [family, call, ...positionals] of reads) {

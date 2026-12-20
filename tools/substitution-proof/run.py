@@ -27,12 +27,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
-import json
 import shutil
 import subprocess
-import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -80,24 +80,49 @@ path = "../../consumer/cross_revision.rs"
 
 
 def sh(*command: str, **kwargs) -> subprocess.CompletedProcess:
-    return subprocess.run(command, capture_output=True, text=True, **kwargs)
+    return subprocess.run(command, check=False, capture_output=True, text=True, **kwargs)
 
 
 def resolve(revision: str) -> Path:
-    """A revision is either an existing checkout or a git revision to materialize."""
+    """A revision is either an existing checkout or a git revision, exported once
+    with `git archive` into a plain tree named by its commit (no git worktree is
+    made); `.revision` in the tree names the commit."""
     path = Path(revision)
     if path.is_dir():
         return path
-    worktree = Path("/tmp/subst-revisions") / revision
-    if not worktree.is_dir():
-        worktree.parent.mkdir(parents=True, exist_ok=True)
-        result = sh("git", "-C", str(REPO), "worktree", "add", "--detach", str(worktree), revision)
-        if result.returncode != 0:
-            raise SystemExit(f"git worktree add {revision}: {result.stderr.strip()}")
-    return worktree
+    found = sh("git", "-C", str(REPO), "rev-parse", "--verify", revision + "^{commit}")
+    if found.returncode != 0:
+        raise SystemExit(f"git rev-parse {revision}: {found.stderr.strip()}")
+    commit = found.stdout.strip()
+    tree = Path("/tmp/subst-revisions") / commit
+    if (tree / ".revision").is_file():
+        return tree
+    # Extract beside it and rename into place, so a concurrent run never sees or
+    # deletes a half-extracted tree.
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=commit + ".", dir=tree.parent))
+    archive = subprocess.Popen(["git", "-C", str(REPO), "archive", commit], stdout=subprocess.PIPE)
+    extract = subprocess.run(
+        ["tar", "-x", "-C", str(staging)], stdin=archive.stdout, check=False, capture_output=True, text=True
+    )
+    archive.stdout.close()
+    if archive.wait() != 0 or extract.returncode != 0:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise SystemExit(f"git archive {revision}: {extract.stderr.strip()}")
+    (staging / ".revision").write_text(commit + "\n")
+    try:
+        staging.rename(tree)
+    except OSError:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not (tree / ".revision").is_file():
+            raise
+    return tree
 
 
 def commit_of(checkout: Path) -> str:
+    marker = checkout / ".revision"
+    if marker.is_file():
+        return marker.read_text().strip()
     return sh("git", "-C", str(checkout), "rev-parse", "HEAD").stdout.strip()
 
 

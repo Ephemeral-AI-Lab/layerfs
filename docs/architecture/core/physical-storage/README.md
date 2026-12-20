@@ -129,6 +129,20 @@ length, directory continuity, codec per lane, strictly increasing record ends.
 | One Save per handle (`Integrity("one save per storage handle")`); separate handles may save concurrently | [`save/state.rs`](../../../../core/crates/layerfs-storage/src/save/state.rs) |
 | Acknowledged batches stay published if the Save later fails; after a failed `accept` the Save is terminal (`Aborted`); dropping it unfinished invalidates the signature ring and drops the handle's kept ids and published bodies and values | [`save/operation.rs`](../../../../core/crates/layerfs-storage/src/save/operation.rs) |
 
+**A Save as a pipeline (#342, #345).** A captured Save (a Workspace Commit)
+overlaps its waves instead of running them one after another:
+
+| Stage | How | Source |
+| --- | --- | --- |
+| Encode ahead | While the Save thread admits a membership slice, the process's encode workers (`layerfs-encode`, the cores less two, at most 8, started at the first slice and kept) encode the FULL records of its new objects in slice order. Admission takes a worker's record, waits for one being encoded, or claims and encodes an unclaimed object itself, so each record is encoded once and the stored bytes are those of the serial path. A slice is a job on one queue that every Save of the process shares; leaving it stops further claims | [`prepare/ahead.rs`](../../../../core/crates/layerfs-storage/src/save/prepare/ahead.rs) |
+| Publish behind | A captured wave publishes on a publication peer, a connection the Save owns, while the Save prepares the next: up to `IN_FLIGHT` (4) waves at once, each its own transaction. Each commits only after the wave sent before it committed (`publish_captured_after`), so the Store commits them in the order one session would; a wave whose predecessor did not commit is `Cancelled` with nothing written. Until a wave lands its batch is held, so the handle's reads see it. With no peer free (`publication_peer` answers `None`, never a wait), the wave publishes on the handle | [`publish/register.rs`](../../../../core/crates/layerfs-storage/src/save/publish/register.rs), [`port/persistence.rs`](../../../../core/crates/layerfs-storage/src/port/persistence.rs) |
+| Finish | Every wave in flight lands, oldest first, before the tail publishes, an ordinal release or a failure returns; dropping the Save waits for them, so nothing it sent runs behind it, and its peers close | [`save/operation.rs`](../../../../core/crates/layerfs-storage/src/save/operation.rs) |
+
+Measured on a 1.8 GB build-output Commit against PostgreSQL (#342 bench,
+2026-12-20): full Commit 11.5 s to 4.5 s, relink 4.8 s to 2.4 s, about 10%
+more process CPU on the full Commit; concurrent Commits on one daemon (2 to
+16 Workspaces) all pass, with throughput no higher than before from 4 up.
+
 `WriteOutcome` reports inserted and reused objects, FULL and PREFIX records,
 packs, stored, metadata and canonical bytes; `Storage::save_work` returns
 invocation counts and wall time for nine Save stages

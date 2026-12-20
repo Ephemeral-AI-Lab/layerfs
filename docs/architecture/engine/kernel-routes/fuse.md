@@ -303,8 +303,8 @@ refuses any fuser source other than the fork at a full `rev`, a fuser
 from the manifest; it does not check the fork's code. A revision change updates
 the manifest, lock and this page together, is owner-approved with a native
 mount test ([code review policy](../../../policy/code-review.md)), and needs a
-fresh `prepare` before offline worktree builds, since a prepared Cargo home holds
-only the revisions it fetched.
+fresh `cargo fetch --locked` (the bundle tool's `fetch` step) before offline
+builds, since a Cargo home holds only the revisions it fetched.
 
 The earlier local-patch mechanism and its source/verification records remain
 [available at the deletion-parent snapshot](https://github.com/Ephemeral-AI-Lab/layerfs/tree/8cfb6e273470d0bb2a4ec5a9256fcf4972441eb5/engine/patches/fuser-0.18.0).

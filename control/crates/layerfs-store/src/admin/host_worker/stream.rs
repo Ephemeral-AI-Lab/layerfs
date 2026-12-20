@@ -47,13 +47,14 @@ const QUEUED: usize = 2;
 enum Item {
     /// A piece of content.
     Piece(Vec<u8>),
-    /// One `file apply` change, in the Store's form.
-    Change(SdkValue),
+    /// One `file apply` change, in the Store's form, and its index.
+    Change(SdkValue, usize),
     /// The input's end.
     End,
 }
 
 fn not_json(why: &str) -> SdkRefusal {
+    crate::admin::host_worker::write::note_not_json();
     refused("InvalidInput", format!("the input is not JSON: {why}"))
 }
 
@@ -107,7 +108,7 @@ pub(crate) fn send(
         match (kind, item) {
             (_, Item::Piece(piece)) => sender.content(&piece)?,
             (InputKind::Content, Item::End) => return sender.end_content(),
-            (_, Item::Change(change)) => send_change(change, sender)?,
+            (_, Item::Change(change, index)) => send_change(change, index, sender)?,
             (InputKind::Changes, Item::End) => return Ok(()),
         }
     }
@@ -137,7 +138,11 @@ fn split_content(mut change: SdkValue) -> Result<(SdkValue, Option<SdkValue>), S
 }
 
 /// One converted change, with a write's content streamed after it.
-fn send_change(change: SdkValue, sender: &mut StreamSender<'_>) -> Result<(), SdkRefusal> {
+fn send_change(
+    change: SdkValue,
+    index: usize,
+    sender: &mut StreamSender<'_>,
+) -> Result<(), SdkRefusal> {
     let (change, content) = split_content(change)?;
     let Some(content) = content else {
         return sender.change(change);
@@ -147,10 +152,10 @@ fn send_change(change: SdkValue, sender: &mut StreamSender<'_>) -> Result<(), Sd
         SdkValue::Text(text) => sender.content(text.as_bytes())?,
         SdkValue::Bytes(bytes) => sender.content(bytes)?,
         _ => {
-            return Err(refused(
-                "InvalidInput",
-                "write content must be text or bytes",
-            ))
+            // named by its index, as file.apply names a refused change
+            let refusal = refused("InvalidInput", "write content must be text or bytes");
+            let refusal = crate::data::file::with_index(refusal, index);
+            return Err(refusal);
         }
     }
     sender.end_content()
@@ -365,8 +370,11 @@ fn elements(
     items: &SyncSender<Result<Item, SdkRefusal>>,
 ) -> Result<(), SdkRefusal> {
     let mut input = BufReader::with_capacity(64 << 10, source);
+    let mut index = 0;
     let ended = each_element(&mut input, &mut |change| {
-        Ok(items.send(Ok(Item::Change(change))).is_ok())
+        let sent = items.send(Ok(Item::Change(change, index))).is_ok();
+        index += 1;
+        Ok(sent)
     })?;
     if ended {
         let _ = items.send(Ok(Item::End));
@@ -390,9 +398,11 @@ fn each_element(
         }
     };
     if next(input)? != Some(b'[') {
+        // a value that is not a list runs direct, which reads it whole;
+        // only a list that does not parse reaches here as no list
         return Err(refused(
             "InvalidInput",
-            "`changes` must be a list of changes",
+            "`changes` must be a list of changes or unified diff text",
         ));
     }
     input.consume(1);
@@ -401,12 +411,19 @@ fn each_element(
     } else {
         for index in 0.. {
             let element = json::read_value(input).map_err(|error| not_json(&error.0))?;
+            // the list's syntax is checked before the element, as a whole parse does
+            let separator = next(input)?;
+            match separator {
+                Some(b',' | b']') => {}
+                None => return Err(not_json("it ends inside the list")),
+                Some(_) => return Err(not_json("expected , or ] after an element")),
+            }
             let change = crate::admin::host_worker::write::store_change(element)
                 .map_err(|refusal| crate::data::file::with_index(refusal, index))?;
             if !each(change)? {
                 return Ok(false);
             }
-            match next(input)? {
+            match separator {
                 Some(b',') => input.consume(1),
                 Some(b']') => {
                     input.consume(1);

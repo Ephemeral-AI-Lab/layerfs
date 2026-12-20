@@ -157,10 +157,11 @@ exploratory performance-only default below; see
    run only their necessary regression checkpoint. This direction supersedes
    #286's older broad-harness-seal regression trigger; it does not permit reuse
    across a changed measured mechanism or relabel a historical receipt.
-5. Respect the measurement lock — it is **per worktree** (owner direction,
-   2026-09-21): builds and measurements in different worktrees do not exclude each
-   other, two runs in one worktree still never overlap, and no build may take a
-   Cargo target directory outside its own worktree. A build that overlaps a timed
+5. Respect the measurement lock — it is **per checkout** (owner direction,
+   2026-09-21; a checkout is a git clone or a LayerFS Workspace): builds and
+   measurements in different checkouts do not exclude each other, two runs in
+   one checkout still never overlap, and no build may take a Cargo target
+   directory outside its own checkout. A build that overlaps a timed
    phase is recorded as declared interference on the row rather than prevented;
    see [`measurement-isolation.md`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/792715f00a2dbfcf0cb8435ae84862cce972dc90/docs/roadmap/0.1/0.1.7/measurement-isolation.md).
    Never interrupt another owner's run.

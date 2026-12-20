@@ -15,7 +15,6 @@ from unittest.mock import patch
 import cleanup
 from cleanup_discover import discover
 from cleanup_docker import guard as guard_container, identity as container_identity, retire, same as same_container
-from cleanup_retirement import retirement_open_files
 from cleanup_archive import archive
 from cleanup_state import Refused, ensure_idle, ensure_volume_idle, git, inventory, same_volume
 
@@ -50,12 +49,7 @@ class CleanupTests(unittest.TestCase):
 
     def apply(self, action, protected=None):
         path = Path(action["path"])
-        action["snapshot"] = inventory(path, action["kind"] == "worktree")[1]
-        if action["kind"] == "worktree":
-            action["git_head"] = git(path, "rev-parse", "HEAD").decode().strip()
-            action["staged_sha256"] = hashlib.sha256(
-                git(path, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv")
-            ).hexdigest()
+        action["snapshot"] = inventory(path)[1]
         plan = {"pass_id": "fixture", "scope": {"protected_paths": protected or []}}
         with (
             patch.object(cleanup, "docker_state", return_value=[]),
@@ -151,22 +145,6 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(cache.exists())
         self.assertEqual((profile / "daemon").read_text(), "pinned binary")
         self.assertTrue((profile / "helper.py").exists())
-
-    def test_dirty_worktree_preserves_staged_and_working_versions(self):
-        tree = self.root / "linked"
-        self.git("worktree", "add", "--detach", str(tree), "HEAD")
-        file = tree / "tracked"
-        file.write_text("staged\n")
-        git(tree, "add", "tracked")
-        file.write_text("working\n")
-        (tree / "ignored-helper").write_text("helper")
-        result = self.apply(self.action(tree, "worktree"))
-        self.assertFalse(tree.exists())
-        self.assertEqual(self.git("show", result["tree"] + ":tracked"), b"working\n")
-        self.assertEqual(self.git("show", result["tree"] + ":ignored-helper"), b"helper")
-        with gzip.open(result["patches"]["staged"]["path"], "rb") as stream:
-            self.assertIn(b"+staged", stream.read())
-        self.assertEqual(self.git("rev-parse", result["head_ref"]).decode().strip(), result["head"])
 
     def test_volume_consumer_even_stopped_is_protected(self):
         stopped = {"name": "stopped", "running": False, "mounts": [{"Type": "volume", "Name": "cache"}]}
@@ -277,21 +255,6 @@ class CleanupTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cleanup.apply_plan(args), 0)
 
-    def test_authorized_discovery_selects_idle_dirty_worktree_but_protects_active(self):
-        idle = self.root / "idle"
-        active = self.root / "active"
-        self.git("worktree", "add", "--detach", str(idle), "HEAD")
-        self.git("worktree", "add", "--detach", str(active), "HEAD")
-        (idle / "uncommitted").write_text("recover me")
-        registered = {str(p): {"worktree": str(p)} for p in (self.repo, idle, active)}
-        scope, skipped = discover(
-            self.repo, {}, registered, [], [(os.getpid() + 10000, str(active / "tracked"))], "user cleanup"
-        )
-        self.assertEqual([a["path"] for a in scope["actions"]], [str(idle)])
-        self.assertEqual(skipped[0]["path"], str(active))
-        with self.assertRaises(Refused):
-            discover(self.repo, {}, registered, [], [], "")
-
     def test_discovery_keeps_unrelated_and_running_containers(self):
         def container(name, running, mounts):
             return {
@@ -308,8 +271,10 @@ class CleanupTests(unittest.TestCase):
             container("live", True, store),
             container("unrelated", False, []),
         ]
-        scope, _ = discover(self.repo, {}, {}, containers, [], "authorized")
+        scope, _ = discover(self.repo, {}, containers, [], "authorized")
         self.assertEqual([a["name"] for a in scope["actions"]], ["closed"])
+        with self.assertRaises(Refused):
+            discover(self.repo, {}, containers, [], "")
 
     def test_running_container_retirement_refuses_exec_descendant(self):
         info = {"Id": "exact", "Name": "/daemon", "Mounts": [], "State": {"Running": True}}
@@ -398,27 +363,48 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_caches_discovery_keeps_helpers_and_active_profile(self):
-        tree = self.root / "linked"
-        target = tree / "target/linux"
+        target = self.repo / "target/linux"
         profile = target / "debug"
         (profile / "deps").mkdir(parents=True)
         (target / ".rustc_info.json").write_text("{}")
         (profile / "helper").write_text("preserve")
-        registered = {str(tree): {"worktree": str(tree)}}
-        scope, _ = discover(self.repo, {}, registered, [], [], "cleanup", caches_only=True)
-        self.assertEqual(scope["actions"][0]["path"], str(profile))
+        outside = self.root / "other/target"
+        (outside / "debug/deps").mkdir(parents=True)
+        (outside / ".rustc_info.json").write_text("{}")
+        named = [self.repo / "target"]
+        scope, _ = discover(self.repo, {}, [], [], "cleanup", caches_only=True, cache_targets=named)
+        self.assertEqual([a["path"] for a in scope["actions"]], [str(profile)])
         scope, skipped = discover(
             self.repo,
             {},
-            registered,
             [],
             [(os.getpid() + 10000, str(profile / "deps/file"))],
             "cleanup",
             caches_only=True,
+            cache_targets=named,
         )
         self.assertEqual(scope["actions"], [])
         self.assertEqual(skipped[0]["kind"], "cargo-cache")
         self.assertEqual((profile / "helper").read_text(), "preserve")
+
+    def test_caches_discovery_keeps_every_target_it_was_not_given(self):
+        kept = self.repo / "target"
+        released = self.repo / "target/linux"
+        for target in (kept, released):
+            (target / "debug/deps").mkdir(parents=True, exist_ok=True)
+            (target / ".rustc_info.json").write_text("{}")
+        with self.assertRaisesRegex(Refused, "--cache-target"):
+            discover(self.repo, {}, [], [], "cleanup", caches_only=True)
+        scope, _ = discover(self.repo, {}, [], [], "cleanup", caches_only=True, cache_targets=[released])
+        self.assertEqual([a["path"] for a in scope["actions"]], [str(released / "debug")])
+        scope, _ = discover(self.repo, {}, [], [], "cleanup", caches_only=True, cache_targets=[self.root / "other"])
+        self.assertEqual(scope["actions"], [])
+        self.assertTrue((kept / "debug/deps").is_dir())
+
+    def test_repository_checkout_and_its_ancestors_are_refused(self):
+        for path in (self.repo, self.root):
+            with self.assertRaisesRegex(Refused, "control/recovery data"):
+                cleanup.validate_path(path, self.repo, self.root / "elsewhere")
 
     def test_cargo_hardlinked_siblings_are_checked_before_either_is_removed(self):
         target = self.repo / "target"
@@ -444,156 +430,6 @@ class CleanupTests(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertFalse(second.exists())
         self.assertEqual((profile / "helper").read_bytes(), b"keep")
-
-    def retired_cargo_fixture(self):
-        target = self.repo / "target"
-        profile = target / "debug"
-        cache = profile / "deps"
-        cache.mkdir(parents=True)
-        (cache / "object.o").write_bytes(b"generated")
-        (profile / "daemon").write_bytes(b"pinned")
-        (target / ".rustc_info.json").write_text("{}")
-        action = self.action(profile, "cargo-cache")
-        action.update(
-            target_root=str(target),
-            guard_path=str(profile),
-            retire_idle_sessions=True,
-            cache_snapshots={str(cache): inventory(cache)[1]},
-        )
-        return action, profile, cache
-
-    def test_retired_cargo_profile_filters_cached_vm_handles_at_plan_and_apply(self):
-        action, profile, cache = self.retired_cargo_fixture()
-        scope = self.root / "scope.json"
-        scope.write_text(json.dumps({"version": 1, "actions": [action]}))
-        self.output.rmdir()
-        args = type(
-            "Args", (), {"repo": str(self.repo), "scope": str(scope), "out": str(self.output), "reclaim_gb": 0}
-        )()
-        disk = self.root / "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
-        opened = [(4242, str(cache / "object.o")), (4242, str(disk))]
-        with (
-            patch("cleanup_retirement.Path.home", return_value=self.root),
-            patch("cleanup_retirement.run") as process,
-            patch.object(cleanup, "docker_state", return_value=[]),
-            patch.object(cleanup, "open_files", return_value=opened),
-        ):
-            process.return_value.stdout = b"4242 1 S /System/com.apple.Virtualization.VirtualMachine\n"
-            with contextlib.redirect_stdout(io.StringIO()):
-                cleanup.make_plan(args)
-            plan = json.loads((self.output / "plan.json").read_text())
-            self.assertEqual(plan["blocked"], [])
-            self.assertEqual(len(plan["actions"]), 1)
-            cleanup.apply_action(self.repo, self.output, plan, plan["actions"][0])
-        self.assertFalse(cache.exists())
-        self.assertEqual((profile / "daemon").read_bytes(), b"pinned")
-
-    def test_retired_cargo_cache_keeps_live_consumers_and_requires_opt_in(self):
-        action, profile, cache = self.retired_cargo_fixture()
-        disk = self.root / "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"
-        vm = [(4242, str(cache / "object.o")), (4242, str(disk))]
-        ordinary = [(4343, str(cache / "object.o"))]
-        bound = {"name": "live", "mounts": [{"Type": "bind", "Source": str(self.repo)}]}
-        cases = [
-            (False, vm, [[], []]),
-            (True, ordinary, [[], []]),
-            (True, vm, [[bound], [bound]]),
-            (True, vm, [[], [bound]]),
-        ]
-        with patch("cleanup_retirement.Path.home", return_value=self.root), patch("cleanup_retirement.run") as process:
-            process.return_value.stdout = (
-                b"4242 1 S /System/com.apple.Virtualization.VirtualMachine\n4343 1 S /usr/bin/active-command\n"
-            )
-            for enabled, opened, containers in cases:
-                with (
-                    self.subTest(enabled=enabled, opened=opened, containers=containers),
-                    patch.object(cleanup, "docker_state", side_effect=containers),
-                    patch.object(cleanup, "open_files", return_value=opened),
-                ):
-                    action["retire_idle_sessions"] = enabled
-                    with self.assertRaises(Refused):
-                        cleanup.apply_action(self.repo, self.output, {"scope": {}}, action)
-                    self.assertTrue((cache / "object.o").exists())
-
-    def test_nested_linked_checkout_is_removable_without_removing_invoking_checkout(self):
-        tree = self.repo / ".claude/worktrees/completed"
-        self.git("worktree", "add", "--detach", str(tree), "HEAD")
-        with patch.object(cleanup.Path, "cwd", return_value=self.repo):
-            result = self.apply(self.action(tree, "worktree"))
-        self.assertFalse(tree.exists())
-        self.assertTrue((self.repo / "tracked").exists())
-        self.assertEqual(self.git("show", result["head_ref"] + ":tracked"), b"original\n")
-
-    def test_nested_git_metadata_is_preserved_in_worktree_manifest_mapping(self):
-        tree = self.root / "linked"
-        self.git("worktree", "add", "--detach", str(tree), "HEAD")
-        nested = tree / "dependency/.git"
-        nested.mkdir(parents=True)
-        (nested / "config").write_text("nested repository recovery\n")
-        result = self.apply(self.action(tree, "worktree"))
-        manifest = json.loads(gzip.open(result["manifest"], "rb").read())
-        row = next(r for r in manifest["rows"] if r["path"] == "dependency/.git/config")
-        self.assertEqual(self.git("show", result["tree"] + ":" + row["archive_path"]), b"nested repository recovery\n")
-
-    def test_retirement_allows_idle_agent_cwd_but_preserves_busy_agent_and_open_files(self):
-        sessions = self.root / ".claude/sessions"
-        sessions.mkdir(parents=True)
-        record = sessions / "4242.json"
-        record.write_text(json.dumps({"pid": 4242, "status": "idle"}))
-        opened = [(4242, str(self.repo)), (4242, str(self.repo / "active-file"))]
-        with patch("cleanup_retirement.Path.home", return_value=self.root), patch("cleanup_retirement.run") as process:
-            process.return_value.stdout = b"4242 1 S /usr/bin/claude\n"
-            self.assertEqual(retirement_open_files(self.repo, opened, True), opened)
-            self.assertEqual(retirement_open_files(self.repo, opened[:1], True), [])
-            record.write_text(json.dumps({"pid": 4242, "status": "busy"}))
-            self.assertEqual(retirement_open_files(self.repo, opened[:1], True), opened[:1])
-
-    def test_retirement_drops_only_exited_consumers_from_old_lsof_snapshot(self):
-        sessions = self.root / ".claude/sessions"
-        sessions.mkdir(parents=True)
-        opened = [(4242, str(self.repo)), (4343, str(self.repo / "live-file"))]
-        with patch("cleanup_retirement.Path.home", return_value=self.root), patch("cleanup_retirement.run") as process:
-            process.return_value.stdout = b"4242 1 Z /usr/bin/git\n4343 1 S /usr/bin/active-command\n"
-            self.assertEqual(retirement_open_files(self.repo, opened, True), opened[1:])
-
-    def test_retirement_keeps_handles_of_virtual_machines_without_docker_backing(self):
-        opened = [(4242, str(self.repo / "in-use"))]
-        with patch("cleanup_retirement.Path.home", return_value=self.root), patch("cleanup_retirement.run") as process:
-            process.return_value.stdout = b"4242 1 S /System/com.apple.Virtualization.VirtualMachine\n"
-            self.assertEqual(retirement_open_files(self.repo, opened, True), opened)
-
-    def test_worktree_captures_current_edits_under_the_same_planned_root(self):
-        tree = self.root / "linked"
-        self.git("worktree", "add", "--detach", str(tree), "HEAD")
-        info = tree.stat()
-        action = self.action(tree, "worktree")
-        action.update(
-            snapshot={"device": info.st_dev, "inode": info.st_ino},
-            git_head=git(tree, "rev-parse", "HEAD").decode().strip(),
-            staged_sha256=hashlib.sha256(b"").hexdigest(),
-        )
-        (tree / "new-helper").write_text("latest uncommitted contents\n")
-        with (
-            patch.object(cleanup, "docker_state", return_value=[]),
-            patch.object(cleanup, "open_files", return_value=[]),
-        ):
-            result = cleanup.apply_action(self.repo, self.output, {"scope": {}, "pass_id": "fixture"}, action)
-        self.assertEqual(self.git("show", result["tree"] + ":new-helper"), b"latest uncommitted contents\n")
-        self.assertFalse(tree.exists())
-
-    def test_replaced_worktree_root_is_preserved(self):
-        tree = self.root / "linked"
-        self.git("worktree", "add", "--detach", str(tree), "HEAD")
-        info = tree.stat()
-        action = self.action(tree, "worktree")
-        action["snapshot"] = {"device": info.st_dev, "inode": info.st_ino + 1}
-        with (
-            patch.object(cleanup, "docker_state", return_value=[]),
-            patch.object(cleanup, "open_files", return_value=[]),
-        ):
-            with self.assertRaisesRegex(Refused, "root was replaced"):
-                cleanup.apply_action(self.repo, self.output, {"scope": {}}, action)
-        self.assertTrue((tree / "tracked").exists())
 
     def test_archive_preserves_extended_attributes(self):
         source = self.root / "attributed"
@@ -631,28 +467,6 @@ class CleanupTests(unittest.TestCase):
                 }
                 with self.assertRaisesRegex(Refused, "protected path"):
                     guard_container(info, {}, {"protected_paths": [str(source)]})
-
-    def test_explicit_cache_discovery_includes_primary_and_limits_scope(self):
-        other = self.root / "linked"
-        self.git("worktree", "add", "--detach", str(other), "HEAD")
-        for tree in (self.repo, other):
-            target = tree / "target"
-            (target / "debug/deps").mkdir(parents=True)
-            (target / ".rustc_info.json").write_text("{}")
-        registered = {str(p): {} for p in (self.repo, other)}
-        scope, _ = discover(
-            self.repo,
-            {},
-            registered,
-            [],
-            [],
-            "user authorized caches",
-            caches_only=True,
-            cache_worktrees=[str(self.repo)],
-        )
-        self.assertEqual([a["path"] for a in scope["actions"]], [str(self.repo / "target/debug")])
-        default, _ = discover(self.repo, {}, registered, [], [], "user authorized caches", caches_only=True)
-        self.assertEqual([a["path"] for a in default["actions"]], [str(other / "target/debug")])
 
     def test_archive_across_hash_batches_preserves_every_file(self):
         source = self.root / "many-files"

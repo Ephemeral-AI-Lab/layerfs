@@ -255,6 +255,7 @@ impl PostgresHandles {
                 storage: Arc::new(PostgresStorage {
                     session: session.clone(),
                     binding,
+                    _lease: None,
                 }),
                 acquisition: PostgresAcquisition::new(session.clone(), tables),
                 history: HistoryProvider {

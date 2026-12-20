@@ -102,6 +102,9 @@ pub fn is_cancellable(name: &str) -> bool {
     machinery::is_cancellable(name)
 }
 
+/// Whether the last CLI call's deferred `file apply` input was not JSON.
+#[doc(hidden)]
+pub use layerfs_store::admin::host_worker::write::take_input_not_json;
 /// A write input the CLI has not read yet.
 #[doc(hidden)]
 pub use layerfs_store::admin::host_worker::write::{Input as CliInput, InputKind as CliInputKind};

@@ -4,7 +4,6 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path
 import stat
 
 from cleanup_state import Refused, git, inventory
@@ -37,53 +36,15 @@ def file_hashes(repo, files, write=False):
     return result
 
 
-def archive(repo, path, output, pass_id, checkout=False):
+def archive(repo, path, output, pass_id):
     """Keep every file, symlink and empty-directory record; never use the real index."""
-    rows, snapshot = inventory(path, checkout)
+    rows, snapshot = inventory(path)
     file_rows = [r for r in rows if not stat.S_ISDIR(r["mode"])]
-    head = None
-    if checkout:
-        # Unchanged tracked source is already recoverable from the pinned HEAD.
-        # Archive raw edits, untracked files and ignored helpers, rather than
-        # re-encoding tens of thousands of immutable tracked files per checkout.
-        head = git(path, "rev-parse", "HEAD").decode().strip()
-        git(repo, "cat-file", "-e", head + "^{tree}")
-        selected = set(
-            os.fsdecode(value).rstrip("/")
-            for value in (
-                git(path, "ls-files", "--others", "-z")
-                + git(path, "diff", "HEAD", "--name-only", "-z", "--no-ext-diff", "--no-textconv")
-            ).split(b"\0")
-            if value
-        )
-        kept = []
-        for row in file_rows:
-            relative = Path(row["path"])
-            if (
-                ".git" in relative.parts
-                or row["path"] in selected
-                or any(str(parent) in selected for parent in relative.parents)
-            ):
-                kept.append(row)
-            else:
-                row["from_head"] = True
-        file_rows = kept
     regular = [r for r in file_rows if r["target"] is None]
 
     # For a single file, wrap it under its original leaf name in the recovery tree.
     def name(row):
-        raw = path.name if row["path"] == "." else row["path"]
-        # Git's index rejects .git path components. Store nested repository
-        # metadata under an encoded name and retain the original mapping.
-        parts = []
-        for part in Path(raw).parts:
-            if part.lower() == ".git":
-                part = ".cleanup-nested-git-" + hashlib.sha256(raw.encode()).hexdigest()[:20]
-            parts.append(part)
-        result = str(Path(*parts))
-        if result != raw:
-            row["archive_path"] = result
-        return result
+        return path.name if row["path"] == "." else row["path"]
 
     def source(row):
         return path if row["path"] == "." else path / row["path"]
@@ -121,8 +82,6 @@ def archive(repo, path, output, pass_id, checkout=False):
         if index.exists():
             index.unlink()
     expected = {name(r): r["oid"] for r in file_rows}
-    if len(expected) != len(file_rows):
-        raise Refused("Recovery path encoding collision")
     actual = {}
     for entry in git(repo, "ls-tree", "-r", "-z", tree).split(b"\0"):
         if entry:
@@ -132,33 +91,29 @@ def archive(repo, path, output, pass_id, checkout=False):
         raise Refused("Incomplete archive tree")
     # Re-read every regular file after archiving. Hashing is raw, without filters.
     again = file_hashes(repo, [source(r) for r in regular])
-    if again != hashes or inventory(path, checkout)[1] != snapshot:
+    if again != hashes or inventory(path)[1] != snapshot:
         raise Refused("Source changed during archival; original preserved")
     reference = f"refs/cleanup/{pass_id}/{key}"
     git(repo, "update-ref", reference, tree)
     if git(repo, "rev-parse", reference).decode().strip() != tree:
         raise Refused("Recovery reference did not resolve")
     # Preserve filesystem attributes in the verified manifest rather than
-    # refusing harmless provenance/quarantine attributes on every checkout.
+    # refusing harmless provenance/quarantine attributes on every tree.
     for row in rows:
         row["xattrs_base64"] = attributes(source(row))
-    if inventory(path, checkout)[1] != snapshot:
+    if inventory(path)[1] != snapshot:
         raise Refused("Source metadata changed during attribute capture")
     manifest = {
-        "version": 2 if checkout else 1,
+        "version": 1,
         "original_path": str(path),
         "repository": str(repo),
         "recovery_ref": reference,
         "tree": tree,
         "rows": rows,
-        "tracked_head": head,
         "snapshot": snapshot,
         "limits": "Raw bytes, symlinks, modes, ownership IDs and times recorded. "
         "Git archive does not restore empty dirs, metadata or ACLs automatically. "
-        "Restore xattrs_base64 with base64 decoding and os.setxattr. "
-        "For worktrees, restore tracked_head and staged/unstaged patches first, "
-        "then overlay raw archived edits/untracked/ignored files. Rows marked "
-        "from_head are backed by the pinned commit, not duplicated in this tree.",
+        "Restore xattrs_base64 with base64 decoding and os.setxattr.",
     }
     raw = json.dumps(manifest, sort_keys=True).encode()
     dest = output / (key + ".json.gz")
@@ -173,5 +128,4 @@ def archive(repo, path, output, pass_id, checkout=False):
         "recovery_ref": reference,
         "tree": tree,
         "snapshot": snapshot,
-        "tracked_head": head,
     }

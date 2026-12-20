@@ -30,7 +30,8 @@
 //!   (without a resend) to installed once or folded back, and its change
 //!   lands exactly once;
 //! * once the writer served again, the lost Commit's backend is gone, and
-//!   the lost Commit resolves committed: its Branch's head, exactly once.
+//!   the lost Commit resolves committed: its Branch's head, exactly once
+//!   (at most two steps may find it cut before its `COMMIT`: `resolve_lost`).
 //!
 //! At the end the chains hold exactly the Commits that were reported or
 //! resolved committed, the Store holds no other Commit row, and the tree
@@ -73,19 +74,48 @@ fn settle(workspace: &BoundWorkspace, reported: &mut Vec<CommitId>, label: &str)
 /// The lost Commit's resolution: the server committed it, so it resolves
 /// committed, it is its Branch's head on top of `old`, and the Workspace's
 /// next Commit has nothing left to publish.
+///
+/// `lose_commit` drops the last message of the flight it measured. A flight
+/// longer than that one is cut inside, before its `COMMIT` ran (seen with
+/// the `[78, 87]` flights of #345: the drop met a `DataRow`): nothing was
+/// committed. Where `early` counts such steps, the resolution must then say
+/// so, the head must still be `old` (read from the admin side), and the next
+/// Commit lands the change once; without it (calibration) it must commit.
 fn resolve_lost(
     rig: &Rig,
     lost: &BoundWorkspace,
     branch: BranchId,
     old: CommitId,
     label: &str,
+    early: Option<&mut usize>,
 ) -> CommitId {
     let resolution = lost
         .resolve_retained()
         .unwrap_or_else(|unresolved| panic!("{label}: the lost Commit: {unresolved:?}"))
         .expect("the lost Commit is retained");
     let Some(CommitOutcome::Committed { record, .. }) = resolution.outcome else {
-        panic!("{label}: the lost Commit resolved {:?}", resolution.outcome);
+        let Some(early) = early else {
+            panic!("{label}: the lost Commit resolved {:?}", resolution.outcome);
+        };
+        *early += 1;
+        let chain = rig.store.chain(branch);
+        assert!(
+            resolution.outcome.is_none() && chain[0].id == old,
+            "{label}: the lost Commit resolved {:?} with head {:?}",
+            resolution.outcome,
+            chain[0].id
+        );
+        let Verdict::Committed(id) = verdict(&commit(lost)) else {
+            panic!("{label}: the uncommitted lost change did not land");
+        };
+        let chain = rig.store.chain(branch);
+        assert_eq!(
+            (chain[0].id, chain[0].parent),
+            (id, Some(old)),
+            "{label}: the uncommitted lost change lands once"
+        );
+        println!("TESTERWR_LOSE_EARLY {label}");
+        return id;
     };
     let chain = rig.store.chain(branch);
     assert_eq!(
@@ -143,7 +173,14 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
         !alive(&rig.store, backend),
         "the lost Commit's backend {backend} outlived the reopen"
     );
-    lost_ids.push(resolve_lost(&rig, &lost, lost_branch, old, "calibration"));
+    lost_ids.push(resolve_lost(
+        &rig,
+        &lost,
+        lost_branch,
+        old,
+        "calibration",
+        None,
+    ));
     let n = window.seen;
     let flight: Vec<String> = (window.log.iter())
         .map(|(c, kind)| format!("{c}{kind}"))
@@ -151,6 +188,7 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
     println!("TESTERWR_FLIGHT {tag} N={n} {}", flight.join(" "));
 
     let mut states = std::collections::BTreeMap::<String, u64>::new();
+    let mut early = 0;
     // One half of the flight per test, so each stays well inside the
     // 2-minute ceiling on a loaded host.
     let steps = match half {
@@ -239,9 +277,22 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
             !alive(&rig.store, backend),
             "{label}: the lost Commit's backend {backend} outlived the writer's reopen"
         );
-        lost_ids.push(resolve_lost(&rig, &lost, lost_branch, old, &label));
+        lost_ids.push(resolve_lost(
+            &rig,
+            &lost,
+            lost_branch,
+            old,
+            &label,
+            Some(&mut early),
+        ));
     }
-    println!("TESTERWR_STATES {tag} N={n} {states:?}");
+    println!("TESTERWR_STATES {tag} N={n} {states:?} early={early}");
+    // A step whose lost Commit was cut before its `COMMIT` tests no reply
+    // lost after it: a few may, the sweep as a whole must not.
+    assert!(
+        early <= 2,
+        "{tag}: {early} lost Commits were cut before their COMMIT"
+    );
     assert_eq!(verdict(&commit(&workspace)), Verdict::UpToDate);
     let chain = rig.store.chain(commit_branch);
     assert_linear(&chain);
