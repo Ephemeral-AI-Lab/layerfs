@@ -271,7 +271,7 @@ workers in [Workers and reach](docs/architecture/control/machines/workers-and-re
 | Running tests outside CI (PostgreSQL-backed binaries or a full pass) | every lesson in [docs/lesson/testing/](docs/lesson/testing/) |
 | Reviewing, triaging or measuring a performance issue | the [lesson index](docs/lesson/README.md)'s symptom table, then every lesson in [docs/lesson/store-access/](docs/lesson/store-access/) and [docs/lesson/measurement/](docs/lesson/measurement/) |
 | A measurement | [measurement workflow](docs/policy/agent-measurement-policy.md), [benchmark rules](docs/policy/benchmark_rules.md), [report template](docs/policy/benchmark_agent_report.md), the owning harness contract, and every lesson in [docs/lesson/measurement/](docs/lesson/measurement/) |
-| Developing inside LayerFS (a task Branch, builds in a Sandbox, a host mount) instead of a git worktree | the [develop-in-layerfs skill](skills/develop-in-layerfs/SKILL.md), then its [Rust example](skills/develop-in-layerfs/examples/rust-layerfs.md) and [work](skills/develop-in-layerfs/references/work.md); [multi-agent](skills/develop-in-layerfs/examples/multi-agent.md) when several agents change it |
+| Developing LayerFS: a task Branch, builds in a Sandbox, a host mount (LayerFS Branches replace git worktrees) | the [develop-in-layerfs skill](skills/develop-in-layerfs/SKILL.md), then its [Rust example](skills/develop-in-layerfs/examples/rust-layerfs.md) and [work](skills/develop-in-layerfs/references/work.md); [multi-agent](skills/develop-in-layerfs/examples/multi-agent.md) when several agents change it |
 
 **Keep task Branches as the record** (owner, 2026-12-06). When developing
 inside LayerFS, do not remove finished task, probe, measurement or build
@@ -325,7 +325,7 @@ them. In short:
    writable copy, not a cold claim. Never reuse a mutated sample.
 3. **Run once, pinned and bounded.** One sample per case and arm; fresh
    append-only outputs, keeping failed, ineligible and unrun selections; pinned
-   identities; worktree-local locks and targets; a complete performance
+   identities; a lock and target private to the run; a complete performance
    command within 15 s (declared exceptions up to 25 s, independent proofs
    under 10 s), with no timeout, workload or cache change to turn a miss into
    PASS. One construction producer per Commit, capture or snapshot (Namespace
@@ -414,8 +414,7 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   commits in `origin/main..HEAD` (or the range or message file given after
   it); run it before every push and treat any finding as a blocker.
 - **Local tools are optional.** The
-  [parallel worktree launcher](docs/develop/parallel-worktrees.md) and
-  [cleanup script](docs/develop/cleanup.md) are local tools; disk thresholds,
+  [cleanup script](docs/develop/cleanup.md) is a local tool; disk thresholds,
   check cadence and cleanup authorization belong in the user's own agent
   instructions, not here.
 

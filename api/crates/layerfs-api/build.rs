@@ -1,8 +1,9 @@
 //! The build identity `home.get` compares the Linux bundle and the native
 //! daemon with: `LAYERFS_BUILD_COMMIT` and `LAYERFS_BUILD_DIRTY` as the
-//! build tools set them (`tools/worktree.py`), else unknown. Unlike the
-//! `layerfs` command's, it never asks Git, so editing a file does not
-//! rebuild the library.
+//! build sets them (`tools/linux_bundle.py` from the clone's git state; a
+//! hand-run build, such as the lab's, sets them itself), else unknown.
+//! Unlike the `layerfs` command's, it never asks Git, so editing a file
+//! does not rebuild the library.
 fn main() {
     for name in ["LAYERFS_BUILD_COMMIT", "LAYERFS_BUILD_DIRTY"] {
         println!("cargo:rerun-if-env-changed={name}");

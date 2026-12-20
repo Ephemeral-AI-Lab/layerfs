@@ -282,19 +282,26 @@ For product, API, manifest or runtime-source changes, run from the repository
 root with the root manifest:
 
 ```sh
-cargo +1.85.1 test --locked --all-targets --no-run
-# Execute the compiled tests per package under an explicit timeout <=120 s.
-cargo +1.85.1 clippy --locked --all-targets -- -D warnings
+cargo +1.85.1 test --locked --workspace --tests --no-run
+# Run the compiled test executables the change reaches, each under an explicit
+# timeout <=120 s (docs/develop/test-speed.md).
+cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
 python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-- **With the [worktree launcher](../docs/develop/parallel-worktrees.md)**, run
-  the same checks per package through `tools/worktree.py cargo` (it refuses
-  workspace aggregates): tests on Linux where they need a Linux Store or
-  mount, Clippy on macOS when the Linux build image has none.
+- **One build shape, scoped runs.** Build exactly the two commands above
+  (clippy checks `--all-targets`, examples and benches too; the test build
+  needs only `--tests`; the two build apart and both stay fixed), never
+  narrowed by `-p` or `--test` and with the repository profile
+  (`Cargo.toml`): a narrowed build resolves features differently, recompiles
+  over a hundred crates and leaves a second variant of them in the target
+  (#1344). Scope what you *run* to the change. Inside LayerFS the build
+  starts from the warm build of `main`
+  ([Rust example](../skills/develop-in-layerfs/examples/rust-layerfs.md)).
+  Tests that need a Linux Store or mount run on Linux.
 - **A bug fix** adds a test that fails on the parent commit and passes on the
   fix; run it once against the parent's source and report the result.
 - **Run once, at final identity:** the required covering checks; diagnose a
@@ -349,7 +356,7 @@ the fork's tag `v0.18.0-layerfs.1`.
 - A revision change updates the manifest, lockfile and
   [FUSE architecture page](../docs/architecture/engine/kernel-routes/fuse.md#fuser-git-dependency)
   together, needs owner approval ([code review policy](../docs/policy/code-review.md))
-  and a fresh `tools/worktree.py prepare` in each worktree.
+  and a fresh `cargo fetch --locked` wherever a build reuses a Cargo home.
 - Earlier pins, decisions, Docker acceptance and the Linux fractional
   signed-minimum FAIL stay in
   [the historical records](https://github.com/Ephemeral-AI-Lab/layerfs/tree/8cfb6e273470d0bb2a4ec5a9256fcf4972441eb5/engine/patches/fuser-0.18.0);

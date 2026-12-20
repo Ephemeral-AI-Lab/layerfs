@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -15,6 +16,8 @@ from unittest.mock import patch
 import linux_bundle as bundle
 from cleanup_state import Refused
 
+# the real ones, before setUp stubs them
+DOCKER_BUILD, EXECUTE = bundle.docker_build, bundle.execute
 CONFIG = b'{"architecture":"arm64","os":"linux"}'
 LDD = """\tlinux-vdso.so.1 (0x0000ffff925ed000)
 \tlibssl.so.3 => /lib/aarch64-linux-gnu/libssl.so.3 (0x0000ffff91a00000)
@@ -84,21 +87,17 @@ class LinuxBundleTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.worktree = self.root / "checkout"
-        self.worktree.mkdir()
-        subprocess.run(["git", "init", "-q", str(self.worktree)], check=True)
-        (self.worktree / "Cargo.toml").write_text('[workspace.package]\nversion = "9.8.7"\n')
-        self.state = self.root / "state"
-        (self.state / "leases").mkdir(parents=True)
-        (self.state / "builds").mkdir()
-        self.record = {
-            "state": str(self.state),
-            "worktree": str(self.worktree),
-            "images": {"build": "sha256:b", "sandbox": "sha256:s"},
-        }
+        self.repo = self.root / "checkout"
+        self.repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "Cargo.toml").write_text('[workspace.package]\nversion = "9.8.7"\n')
+        self.record = bundle.setup(self.repo, "sha256:b", "sha256:s")
+        self.state = Path(self.record["state"])
+        # what `fetch` leaves: the build steps run offline on it
+        (Path(self.record["cargo_home"]) / "registry").mkdir(parents=True)
         self.source = {"head": "abc", "dirty": False, "sha256": "src1", "files": {}}
         self.commands = []
-        protocol = self.worktree / "control/crates/layerfs-machine/src/route/guest/hello.rs"
+        protocol = self.repo / "control/crates/layerfs-machine/src/route/guest/hello.rs"
         protocol.parent.mkdir(parents=True)
         protocol.write_text("pub const PROTOCOL: i64 = 3;\n")
         patches = [
@@ -106,7 +105,7 @@ class LinuxBundleTests(unittest.TestCase):
             patch.object(
                 bundle,
                 "docker_build",
-                lambda record, command, extra=(), network="none": ["docker-run", *extra, *command],
+                lambda record, command, extra=(), network="none", root=False: ["docker-run", *extra, *command],
             ),
             patch.object(bundle, "execute", self.execute),
             patch.object(bundle, "arch", lambda image: "aarch64"),
@@ -119,7 +118,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.copied = LIBRARIES
 
     def fetched(self):
-        """What the `runtime` step leaves in the registration's state."""
+        """What the `runtime` step leaves in the clone's state."""
         out = bundle.runtime_dir(self.record)
         out.mkdir(parents=True)
         files = {}
@@ -133,7 +132,7 @@ class LinuxBundleTests(unittest.TestCase):
         }
         (out / "runtime.json").write_text(json.dumps({"packages": packages, "files": files}))
 
-    def execute(self, command, cwd, env=None, timeout=None, log=None):
+    def execute(self, command, cwd, timeout=None, log=None):
         self.commands.append((command, timeout))
         if command[:1] == ["docker-run"] and "sh" in command:
             export = Path(command[command.index("--mount") + 1].split("src=")[1].split(",")[0])
@@ -168,14 +167,97 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertIn("--no-default-features", cargo[1])
         self.assertTrue(all(t == 120 for _, t in self.commands))
         self.assertTrue(all(c[c.index("-j") + 1] == "6" for c in cargo))
-        steps = json.loads((self.state / "linux-bundle/debug.json").read_text())
+        steps = json.loads((self.state / "steps/debug.json").read_text())
         self.assertEqual(steps["worker"]["source"], {"head": "abc", "sha256": "src1"})
 
-    def test_quiet_in_the_main_checkout_means_two_jobs(self):
-        (self.worktree / "QUIET").write_text("")
-        self.assertEqual(bundle.jobs(self.worktree), 2)
-        (self.worktree / "QUIET").unlink()
-        self.assertEqual(bundle.jobs(self.worktree), 6)
+    def test_the_job_count_is_an_option(self):
+        record = bundle.setup(self.repo, "sha256:b", "sha256:s", jobs=2)
+        bundle.build(record, "daemon", "debug", 120)
+        command = self.commands[-1][0]
+        self.assertEqual(command[command.index("-j") + 1], "2")
+        self.assertEqual(bundle.main(["daemon", "--jobs", "0"]), 2)
+
+    def test_the_state_is_private_to_the_clone(self):
+        record = bundle.setup(self.repo)
+        self.assertEqual(Path(record["state"]), self.repo / "target/linux-bundle")
+        self.assertRegex(record["target_volume"], r"^layerfs-linux-bundle-[0-9a-f]{12}-target$")
+        self.assertNotEqual(record["target_volume"], bundle.setup(self.root / "other")["target_volume"])
+        self.assertEqual(Path(record["cargo_home"]), self.repo / "target/linux-bundle/cargo-home")
+        self.assertEqual(record["images"], {"build": "rust:1.85.1-bookworm", "sandbox": "node:24-bookworm"})
+
+    def test_fetch_comes_first_and_has_the_network(self):
+        shutil.rmtree(Path(self.record["cargo_home"]) / "registry")
+        with self.assertRaisesRegex(Refused, "linux_bundle.py fetch"):
+            bundle.build(self.record, "daemon", "debug", 120)
+        self.assertEqual(self.commands, [])
+        networks = []
+        with patch.object(
+            bundle,
+            "docker_build",
+            lambda record, command, extra=(), network="none", root=False: (
+                networks.append(network) or ["docker-run", *command]
+            ),
+        ):
+            bundle.fetch(self.record, 120)
+        command = self.commands[0][0]
+        self.assertEqual(command[1:5], ["cargo", "+" + bundle.TOOLCHAIN, "fetch", "--manifest-path"])
+        self.assertIn("--locked", command)
+        self.assertEqual(networks, ["bridge"])
+
+    def test_a_build_runs_offline_with_the_clone_s_identity_and_private_folders(self):
+        subprocess.run(["git", "-C", str(self.repo), "add", "Cargo.toml"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"],
+            check=True,
+        )
+        head = subprocess.run(
+            ["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        with (
+            patch.dict(bundle.os.environ, {}, clear=False),
+            patch.object(bundle, "target_volume", lambda record: "vol"),
+        ):
+            for name in bundle.OVERRIDES:
+                bundle.os.environ.pop(name, None)
+            command = DOCKER_BUILD(self.record, ["cargo", "build"])
+            env = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "-e")
+            self.assertEqual(env["LAYERFS_BUILD_COMMIT"], head)
+            # the protocol file is untracked: the clone differs from HEAD
+            self.assertEqual(env["LAYERFS_BUILD_DIRTY"], "true")
+            self.assertEqual((env["CARGO_HOME"], env["CARGO_TARGET_DIR"]), ("/cargo-home", "/work/target"))
+            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertEqual(command[command.index("--user") + 1], f"{bundle.os.getuid()}:{bundle.os.getgid()}")
+            mounts = [command[i + 1] for i, word in enumerate(command) if word == "--mount"]
+            self.assertIn(f"type=bind,src={self.repo},dst=/work,readonly", mounts)
+            self.assertIn("type=volume,src=vol,dst=/work/target", mounts)
+            self.assertIn(f"type=bind,src={self.record['cargo_home']},dst=/cargo-home", mounts)
+            self.assertEqual(command[-2:], ["sha256:b", "build"])
+            self.assertNotIn("--user", DOCKER_BUILD(self.record, ["sh"], root=True))
+            # a host RUSTFLAGS would replace the repository's ARMv8 profile
+            bundle.os.environ["RUSTFLAGS"] = "-C opt-level=0"
+            with self.assertRaisesRegex(Refused, "RUSTFLAGS"):
+                DOCKER_BUILD(self.record, ["cargo", "build"])
+
+    def test_a_time_limit_stops_the_command_and_says_so(self):
+        log = self.root / "out.log"
+        with self.assertRaisesRegex(Refused, "time limit"):
+            EXECUTE(["sleep", "5"], self.root, timeout=0.2, log=log)
+        with self.assertRaisesRegex(Refused, "exited 3"):
+            EXECUTE(["sh", "-c", "echo said; exit 3"], self.root, timeout=5, log=log)
+        self.assertEqual(log.read_text(), "said\n")
+
+    def test_a_target_volume_of_another_clone_is_refused(self):
+        owner = {"name": str(self.repo)}
+
+        def run(command, **kwargs):
+            labels = {bundle.VOLUME_LABEL: owner["name"]}
+            return subprocess.CompletedProcess(command, 0, json.dumps([{"Labels": labels}]), "")
+
+        with patch.object(bundle.subprocess, "run", run):
+            self.assertEqual(bundle.target_volume(self.record), self.record["target_volume"])
+            owner["name"] = "/elsewhere"
+            with self.assertRaisesRegex(Refused, "belongs to '/elsewhere'"):
+                bundle.target_volume(self.record)
 
     def test_seal_refuses_missing_or_stale_steps(self):
         dest = self.root / "build"
@@ -293,8 +375,8 @@ class LinuxBundleTests(unittest.TestCase):
         self.copied = (*LIBRARIES, "libextra.so.1")
         real = self.execute
 
-        def unowned(command, cwd, env=None, timeout=None, log=None):
-            real(command, cwd, env, timeout, log)
+        def unowned(command, cwd, timeout=None, log=None):
+            real(command, cwd, timeout, log)
             if command[:1] == ["docker-run"] and bundle.COLLECT in command:
                 export = Path(command[command.index("--mount") + 1].split("src=")[1].split(",")[0])
                 lines = (export / ".files").read_text().replace("lib/libextra.so.1\tlibc6\n", "")
@@ -385,10 +467,10 @@ class LinuxBundleTests(unittest.TestCase):
         for step in ("daemon", "worker", "helper"):
             bundle.build(self.record, step, "debug", 120)
 
-        def failing(command, cwd, env=None, timeout=None, log=None):
+        def failing(command, cwd, timeout=None, log=None):
             if command[:2] == ["docker", "save"]:
                 raise Refused("Command exited 1")
-            self.execute(command, cwd, env, timeout, log)
+            self.execute(command, cwd, timeout, log)
 
         with patch.object(bundle, "execute", failing), self.assertRaises(Refused):
             bundle.seal(self.record, "debug", None, dest, 120)
@@ -415,16 +497,14 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertEqual(first.read_bytes(), second.read_bytes())
 
     def test_a_step_s_time_limit_is_bounded(self):
-        with patch.object(bundle, "load", lambda path: self.record):
-            self.assertEqual(bundle.main(["daemon", "--resources", "r", "--timeout", "301"]), 2)
-            self.assertEqual(bundle.main(["daemon", "--resources", "r", "--timeout", "0"]), 2)
+        self.assertEqual(bundle.main(["daemon", "--timeout", "301"]), 2)
+        self.assertEqual(bundle.main(["daemon", "--timeout", "0"]), 2)
         self.assertEqual(self.commands, [])
 
     def test_seal_and_sources_need_the_build_folder(self):
         # no default place (no cache): the bundle goes beside the build's CLI
-        with patch.object(bundle, "load", lambda path: self.record):
-            for step in ("seal", "sources"):
-                self.assertEqual(bundle.main([step, "--resources", "r"]), 2)
+        for step in ("seal", "sources"):
+            self.assertEqual(bundle.main([step]), 2)
         self.assertEqual(self.commands, [])
         self.assertEqual(bundle.bundle_root(self.root / "target"), self.root / "target/bundle")
 

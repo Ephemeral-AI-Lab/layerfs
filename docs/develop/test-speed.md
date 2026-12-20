@@ -44,28 +44,36 @@ By change kind:
 | Variant | Run it in a loop only when the diff touches |
 | --- | --- |
 | Linux | `#![cfg(target_os = "linux")]` code, daemon or FUSE, the Sandbox runtime, Store locking or process paths, or the Linux bundle |
-| `--features machine` | code under `cfg(feature = "machine")`, or a target that is empty without it (`tools/ci_tests.py featured`) |
+| `--features machine` | code under `cfg(feature = "machine")`, or a target that is empty without it (`tools/ci_tests.py featured`); build it in a throwaway target, since a feature set is a second variant of the crates it reaches |
 | PostgreSQL targets | PostgreSQL Store code or the PostgreSQL calls |
 | Live tests (`LAYERFS_BUILD`, a build folder with its daemon) | daemon, Sandbox, mount, remove or intent paths |
 | Privileged FUSE mount targets | daemon or control mount code |
 | Node and MCP suites | the bindings, `calls.json` or their generators (the `--check`s are the cheap gate) |
-| Clippy | each changed package, with the features it has |
+| Clippy | the workspace, `--workspace --all-targets`, once per round (it builds check output only, apart from the test build) |
 
 ## 4. Run the selection cheaply
 
-- **One command per package and feature set, not per target.** Pass several
-  `--test <target>` flags to one `cargo test -p <package>` (or one
-  `tools/worktree.py cargo` call, which refuses workspace aggregates). Split a
-  group so each command stays under 120 s; the `SLOW` list in
-  [tools/ci_tests.py](../../tools/ci_tests.py) names the long targets.
-- **Build once with `--no-run`** for the whole selection on each platform, so
-  dependencies compile once, then run.
+- **Build the one shape, run the selection.** Build with
+  `cargo +1.85.1 test --locked --workspace --tests --no-run` and the
+  repository profile, never narrowed by `-p`, `--exclude` or `--test`: a
+  narrowed build resolves features differently, so on a warm target
+  `-p <top crate>` recompiled 131 crates and `--workspace --test <target>`
+  127, each leaving a second variant of them in the target
+  ([measurements](../../skills/develop-in-layerfs/experiments/rust-build-shape.md)).
+  The `--no-run` output names every executable; run the selected ones
+  directly (`target/debug/deps/<target>-<hash> <filter>`), each command under
+  120 s; the `SLOW` list in [tools/ci_tests.py](../../tools/ci_tests.py)
+  names the long targets. `cargo test --workspace --tests -- <filter>`
+  starts every executable, so prefer the direct run.
+- **Build once per round with `--no-run`** on each platform, then run.
 - **Skip targets that compile to nothing on the platform.** `ci_tests.py`
   detects the Linux-only marker; leave those targets out on macOS instead of
   launching them.
 - **Run the fast lane with cargo-nextest 0.9.146** (owner, 2026-12-08):
-  `cargo nextest run --workspace --exclude layerfs-node -E "$(python3
-  tools/ci_tests.py filter fast)" --build-jobs 8`. Every test is its own
+  `cargo nextest run --workspace -E "($(python3 tools/ci_tests.py filter
+  fast)) & not package(layerfs-node)" --build-jobs 8` (the filter, not
+  `--exclude`, leaves `layerfs-node` out, so nextest reuses the one build).
+  Every test is its own
   process and tests of different binaries run at once, so the lane takes about
   as long as its longest test, not the sum of its binaries:
   [.config/nextest.toml](../../.config/nextest.toml) stops a test at 120 s, and
@@ -91,9 +99,12 @@ By change kind:
 
 ## 5. Keep caches warm
 
-- **One private target per worktree for the whole round** (the
-  [worktree launcher](parallel-worktrees.md) registers it). Release it at
-  hand-off, not between loops: a cold Linux target costs a full rebuild.
+- **One warm target for the whole round.** Inside LayerFS, mount the warm
+  build of `main` and keep it mounted from the first round to the last
+  ([Rust example](../../skills/develop-in-layerfs/examples/rust-layerfs.md));
+  in a git checkout, keep its one `target/`. Never start a fresh target per
+  commit compared (main, parent, head): build them one after another in the
+  same target, which recompiles only what differs.
 - **On Docker Desktop, removing a volume frees guest space, not host space.**
   Its VM disk does not shrink, so releasing a warm target volume mid-round does
   not help host free space. Release one mid-round only for Docker guest headroom.

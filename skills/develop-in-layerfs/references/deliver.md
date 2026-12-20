@@ -217,8 +217,9 @@ layerfs file apply --caller <caller> <project> sync-<date> --patch <scratch>/syn
   on `sync-<date>` before the publish; a mode change with a `chmod` op in
   a JSON `file apply`.
 - Check it: `layerfs project export` `sync-<date>` and `diff -r --exclude
-  .git` it against `git -C <git> worktree add <scratch>/up origin/main`:
-  no differences. Then `branch publish --expected` and remove `sync-<date>`.
+  .git` it against `mkdir <scratch>/up && git -C <git> archive origin/main |
+  tar -x -C <scratch>/up`: no differences. Then `branch publish --expected`
+  and remove `sync-<date>`.
 - The Store's `/.git` stays at the import: git state lives in `<git>`.
 
 ## Export a folder
