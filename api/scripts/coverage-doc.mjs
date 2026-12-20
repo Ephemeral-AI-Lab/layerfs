@@ -111,21 +111,27 @@ export function parseCliUsage(words) {
 export function expectedCli(spec) {
   const grep = nameOf(spec) === "file.grep";
   const hasPaths = grep && spec.options.some((o) => o.name === "paths" && o.kind === "json");
+  // file glob takes its extra globs as CLI positionals after the first,
+  // "<pattern> [pattern ...]", in place of the SDK's patterns option
+  const glob = nameOf(spec) === "file.glob";
+  const hasPatterns = glob && spec.options.some((o) => o.name === "patterns" && o.kind === "json");
   const from = spec.args.some(piped);
   const options = spec.options
-    .filter((o) => (o.kind !== FUNCTION || o.name === "on_progress") && !(hasPaths && o.name === "paths"))
+    .filter((o) => (o.kind !== FUNCTION || o.name === "on_progress") && !(hasPaths && o.name === "paths") && !(hasPatterns && o.name === "patterns"))
     .map((o) => {
       const flag = o.shell ?? (grep ? GREP_FLAGS[o.name] : undefined)
         ?? { on_progress: "--progress", message: "-m msg" }[o.name]
+        ?? (grep && o.name === "ignore_case" ? "-i" : undefined)
         ?? "--" + o.name.replaceAll("_", "-");
       return flag + (o.repeat ? " ..." : "");
     });
   if (nameOf(spec) === "file.apply" && from) options.push(PATCH_USAGE);
   if (spec.call === "doctor") options.push("--fail-on");
   return {
-    positionals: spec.args.filter((a) => !piped(a)).map((a) => ({
-      name: a.name, optional: a.optional, variadic: hasPaths && a.name === "path",
-    })),
+    positionals: spec.args.filter((a) => !piped(a)).flatMap((a) => [
+      { name: a.name, optional: a.optional, variadic: hasPaths && a.name === "path" },
+      ...(hasPatterns && a.name === "pattern" ? [{ name: "pattern", optional: true, variadic: true }] : []),
+    ]),
     options,
     from,
   };
