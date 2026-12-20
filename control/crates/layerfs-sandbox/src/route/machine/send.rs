@@ -505,9 +505,6 @@ fn host_op(
                 None => (String::new(), String::new()),
             };
             let (store, project) = named(&target);
-            let others = (others.into_iter())
-                .filter_map(|(store, _, postgresql)| Some((store, postgresql?)))
-                .collect();
             // `sandbox.get`'s reads ask only the Sandbox's daemon
             // (layerfs-project#181): no run root is made, no Store lease
             // taken and no Store opened, so a polled get never holds the
@@ -720,7 +717,9 @@ pub fn in_worker(
     let record = named.then(|| on_host(store_record));
     let kind = record.as_ref().map(StoreRecord::kind).transpose()?;
     let selections = (others.iter())
-        .filter_map(|(store, _, postgresql)| Some((store.clone(), postgresql.clone()?)))
+        .map(|(store, record, postgresql)| {
+            (store.clone(), on_host(record.clone()), postgresql.clone())
+        })
         .collect::<Vec<_>>();
     // `sandbox.get`'s reads ask only the Sandbox's daemon
     // (layerfs-project#181): this side writes neither record, makes no run

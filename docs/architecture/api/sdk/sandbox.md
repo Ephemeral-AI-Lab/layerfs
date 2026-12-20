@@ -311,8 +311,11 @@ worker holds on a machine, which hands them back to the caller to end with
 the Store's own URL when it could not dial a PostgreSQL Store's), and each one it could not end is a `left`
 sentence naming why and what ends it there
 ([`mount_intents.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/mount_intents.rs)).
-Nothing else ends a mount intent: `store compact` and the other GC calls
-settle only an intent the Store's admission proves unowned.
+Outside a Workspace's own unmount and the close of a gone daemon (which ends
+its Workspaces' the same way once its process is stopped or proven gone,
+[sandboxes](../../control/sandboxes/README.md)), nothing else ends a mount
+intent: `store compact` and the other GC calls settle only an intent the
+Store's admission proves unowned.
 `outcome` (long form) is `removed`, `already_gone` (its runtime was gone, or
 it never recorded one; `left` says what may remain). A Sandbox of the
 retired docker backend is also `already_gone`: its records go, and `left`

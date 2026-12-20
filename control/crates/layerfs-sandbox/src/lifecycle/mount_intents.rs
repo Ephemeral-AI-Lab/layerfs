@@ -1,14 +1,17 @@
 //! The mount intents a forced `sandbox.remove` ends once its runtime is
-//! confirmed stopped (RC-B F1, RV5 FAIL-2). The daemon it stopped owned
-//! them, so each intent its Workspaces held is ended once, as that
-//! daemon's own unmount would have ended it: released, or marked uncertain
-//! when the Store refuses the delete. One it cannot end is a sentence of
-//! `left`. A close that ran without a PostgreSQL Store URL (its machine
-//! cannot dial it) hands the intents with known ids back to its caller
-//! ([`handed`]), which ends them with its own URL ([`end_handed`]).
-//! Nothing else ends a mount intent: `store compact` and the other GC
-//! calls settle only what the Store's admission proves unowned.
-use crate::record::SandboxRecord;
+//! confirmed stopped (RC-B F1, RV5 FAIL-2), and those a later call ends
+//! once it has closed a gone daemon, its process stopped or proven gone
+//! ([`end_reclaimed`]). The daemon it stopped owned them, so each intent
+//! its Workspaces held is ended once, as that daemon's own unmount would
+//! have ended it: released, or marked uncertain when the Store refuses the
+//! delete. One it cannot end is a sentence of `left`. A close that ran
+//! without a PostgreSQL Store URL (its machine cannot dial it) hands the
+//! intents with known ids back to its caller ([`handed`]), which ends them
+//! with its own URL ([`end_handed`]). Nothing else ends a mount intent:
+//! `store compact` and the other GC calls settle only what the Store's
+//! admission proves unowned.
+use crate::record::{SandboxRecord, WorkspaceRecord};
+use crate::route::machine::Host;
 use layerfs_history::BranchId;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_protocol::sdk::SdkValue;
@@ -38,13 +41,80 @@ pub struct Bound {
     pub bound: Option<([u8; 32], Branch)>,
 }
 
+/// The Workspace id and Branch a Workspace record keeps, when both are
+/// readable.
+pub(crate) fn recorded_bound(record: &WorkspaceRecord) -> Option<([u8; 32], Branch)> {
+    let id = unhex(record.id()?)?;
+    let branch = Branch::Named(record.project()?.to_owned(), record.branch()?.to_owned());
+    Some((id.try_into().ok()?, branch))
+}
+
+/// Ends, once each, the mount intents `bound` left in Store `store` by the
+/// Workspaces of a daemon a later call closed (`lifecycle::serve::reclaim_daemon`):
+/// its process is stopped or proven gone and its folder deleted, which
+/// proves their mounts dead as a stopped Sandbox's runtime does
+/// ([`end`]). A Store that cannot be opened, or an intent the Store
+/// refuses, leaves its row to the Store's own admission: nothing is
+/// answered here.
+pub(crate) fn end_reclaimed(host: &Host, store: &str, bound: &[Bound]) {
+    if bound.is_empty() {
+        return;
+    }
+    let open = opened(host, store);
+    let _ = end(open.as_ref().map_err(String::as_str), bound);
+}
+
+/// Store `store` as the side that closed a daemon opens it: the call's own
+/// Store with the path it resolved, else that Store's record carried by
+/// [`Host::select`], else, for a local host call that resolved no path
+/// (`built_ins::forget_gone`, which runs under the home and Store locks),
+/// the local SQLite Store from its record alone — never a remote PostgreSQL
+/// round trip under those locks. A PostgreSQL Store this machine cannot
+/// dial opens none.
+fn opened(host: &Host, store: &str) -> Result<OpenArgs, String> {
+    if store == host.store && host.store_path.is_none() {
+        let record = layerfs_store::admin::record::store::StoreRecord::read(&host.home, store)
+            .map_err(|refusal| refusal.message)?
+            .ok_or_else(|| format!("no Store named {store}"))?;
+        if record.kind().ok() == Some(StoreKind::Postgresql) {
+            return Err(
+                "PostgreSQL Store mount intents are not ended under home and Store locks"
+                    .to_owned(),
+            );
+        }
+        return OpenArgs::of_record(&host.home, store, &record).map_err(|refusal| refusal.message);
+    }
+    let selected = host.select(store, "").map_err(|refusal| refusal.message)?;
+    let postgresql = (selected.store_record.as_ref())
+        .is_some_and(|record| record.kind().ok() == Some(StoreKind::Postgresql));
+    if postgresql && selected.postgresql.is_none() {
+        return Err("no URL of the PostgreSQL Store this machine can dial was resolved".to_owned());
+    }
+    Ok(selected.open_args())
+}
+
 /// Ends, once each, the mount intents `bound` left in the Store `open`
 /// names (or the reason `open` could not be made), now that their owner is
-/// stopped. Answers a `left` sentence for each one it could not end.
+/// stopped. Opens the Store once across all entries when any has a bound
+/// identity, and answers a `left` sentence for each one it could not end.
 pub fn end(open: Result<&OpenArgs, &str>, bound: &[Bound]) -> Vec<SdkValue> {
-    (bound.iter())
-        .filter_map(|workspace| Some(not_ended(&workspace.path, &end_one(open, workspace).err()?)))
-        .collect()
+    let end_all = |open: Result<&OpenArgs, &str>| {
+        (bound.iter())
+            .filter_map(|workspace| {
+                Some(not_ended(&workspace.path, &end_one(open, workspace).err()?))
+            })
+            .collect()
+    };
+    let Ok(open) = open else {
+        return end_all(open);
+    };
+    if !bound.iter().any(|workspace| workspace.bound.is_some()) {
+        return end_all(Ok(open));
+    }
+    match layerfs_store::admin::open::service::with_service(open, |_| Ok(end_all(Ok(open)))) {
+        Ok(left) => left,
+        Err(refusal) => end_all(Err(refusal.message.as_str())),
+    }
 }
 
 /// The `left` sentence of Workspace `path`'s mount intent, not ended for
