@@ -413,7 +413,10 @@ impl MarkerIndex {
             match paths.get_mut(marker.path.as_slice()) {
                 Some(frontier) => *frontier = (*frontier).max(marker.frontier_serial),
                 None => {
-                    paths.insert(marker.path.clone().into_boxed_slice(), marker.frontier_serial);
+                    paths.insert(
+                        marker.path.clone().into_boxed_slice(),
+                        marker.frontier_serial,
+                    );
                 }
             }
         }
