@@ -11,13 +11,14 @@
 //! changes: a Commit, merge, publish, fork, mount, unmount or Workspace write.
 //!
 //! A daemon asked with `history: false` answers the Workspace half alone
-//! ([`workspaces`]): `{ kind, version, workspaces }`, for a caller that polls
-//! it and shows no history (`sandbox.get`, layerfs-project#181).
+//! ([`workspaces_for_stack`]): `{ kind, version, workspaces }`, for a caller
+//! that polls it and shows no history (`sandbox.get`, layerfs-project#181).
 use crate::history::MAIN;
 use crate::lookup::{self as args, commit_value, hex, layer_value, Answer};
 use crate::store::Store;
 use layerfs_history::{
-    BranchId, BranchSnapshot, CommitHistoryRequest, CommitId, LayerId, MAXIMUM_PAGE_RECORDS,
+    BranchId, BranchSnapshot, CommitHistoryRequest, CommitId, LayerId, LayerStackId,
+    MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::collections::btree_map::Entry;
@@ -274,19 +275,23 @@ pub fn snapshot(store: &Arc<Store>, args: &SdkValue, views: &[WorkspaceView]) ->
     Ok(versioned(args, body))
 }
 
-/// The Workspace half alone, for a caller that asked with `history: false`:
-/// this daemon's Workspaces on the project, each exactly as [`snapshot`]
-/// lists it. It reads the project's stack and, for each Branch a Workspace
-/// is mounted on, that Branch's record by id (its name and current head):
-/// no Branch page, Layer chain, Commit or Store statistic. `version` is a
-/// digest of the Workspaces alone.
-pub fn workspaces(store: &Arc<Store>, args: &SdkValue, views: &[WorkspaceView]) -> Answer {
-    let stack = super::super::args::stack(store, args)?;
+/// The Workspace half alone, for a caller that asked with `history: false`
+/// and has already read the project's stack, `stack`: this daemon's
+/// Workspaces on it, each exactly as [`snapshot`] lists it. It reads, for
+/// each Branch a Workspace is mounted on, that Branch's record by id (its
+/// name and current head): no Branch page, Layer chain, Commit or Store
+/// statistic. `version` is a digest of the Workspaces alone.
+pub fn workspaces_for_stack(
+    store: &Arc<Store>,
+    args: &SdkValue,
+    stack: LayerStackId,
+    views: &[WorkspaceView],
+) -> Answer {
     let mut names = BTreeMap::new();
     let mut items = Vec::new();
     for view in views {
         let id = view.binding.branch.id;
-        if view.binding.branch.stack != stack.id {
+        if view.binding.branch.stack != stack {
             continue;
         }
         if let Entry::Vacant(unread) = names.entry(id) {
