@@ -53,7 +53,7 @@ def host_bind_path(raw):
     return Path(raw).resolve()
 
 
-def inventory(path, checkout=False):
+def inventory(path):
     """Metadata snapshot; archive verification adds raw content hashes later."""
     path = Path(path)
     rows = []
@@ -86,28 +86,12 @@ def inventory(path, checkout=False):
         if stat.S_ISDIR(info.st_mode):
             for child in sorted(item.iterdir()):
                 if child.name == ".git":
-                    if checkout and item == path and child.is_file() and not child.is_symlink():
-                        continue
-                    if not checkout:
-                        raise Refused(f"Git metadata inside selected payload: {child}")
+                    raise Refused(f"Git metadata inside selected payload: {child}")
                 visit(child)
 
     visit(path)
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
     return rows, {"fingerprint": digest, "files": len(rows), "allocated_bytes": sum(x["allocated"] for x in rows)}
-
-
-def worktrees(repo):
-    records = []
-    for block in git(repo, "worktree", "list", "--porcelain").decode().split("\n\n"):
-        record = {}
-        for line in block.splitlines():
-            name, _, value = line.partition(" ")
-            record[name] = value
-        if "worktree" in record:
-            record["worktree"] = str(Path(record["worktree"]).resolve())
-            records.append(record)
-    return records
 
 
 def docker_state():
@@ -187,8 +171,3 @@ def ensure_volume_idle(name, protected, containers):
 def same_volume(before, after):
     keys = ("Name", "CreatedAt", "Driver", "Mountpoint", "Options", "Labels", "Scope")
     return {k: before.get(k) for k in keys} == {k: after.get(k) for k in keys}
-
-
-def allocated(path):
-    result = run(["du", "-sk", str(path)])
-    return int(result.stdout.split()[0]) * 1024

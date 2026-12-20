@@ -1,8 +1,9 @@
 //! The build identity the daemon binary carries, so a client can tell which
 //! build it is without running it (`layerfs home get`):
-//! `LAYERFS_BUILD_COMMIT` and `LAYERFS_BUILD_DIRTY` as the build tools set
-//! them (`tools/worktree.py`), else `unknown`. It never asks Git, so editing
-//! a file does not rebuild the daemon.
+//! `LAYERFS_BUILD_COMMIT` and `LAYERFS_BUILD_DIRTY` as the build sets them
+//! (`tools/linux_bundle.py` from the clone's git state; a hand-run build, such
+//! as the lab's, sets them itself), else `unknown`. It never asks Git, so
+//! editing a file does not rebuild the daemon.
 fn main() {
     for name in ["LAYERFS_BUILD_COMMIT", "LAYERFS_BUILD_DIRTY"] {
         println!("cargo:rerun-if-env-changed={name}");

@@ -26,7 +26,7 @@ new `main`, that every task mounts warm and discards. Add
 | Stores | two: `<store>` for the source, `<build-store>` for build output ([setup](../references/setup.md#1-decide)) |
 | Dependencies | the package cache in the Sandbox's `$HOME` (`cargo fetch --locked`); rebuilt when the Sandbox is recreated; nothing committed |
 | Build output | `<build-store>/<name>`, Branch `<build>`: one build of `main`, one writer |
-| Build profile | on every build against `<build-store>`: `--env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_PROFILE_DEV_STRIP=debuginfo --env CARGO_PROFILE_TEST_STRIP=debuginfo` |
+| Build profile | stripped, in the project's `Cargo.toml`: `debug = false` and `strip = "debuginfo"` under `[profile.dev]` and `[profile.test]` (LayerFS's own since #1344). A project that keeps debug info in its manifest: pass `--env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_PROFILE_TEST_DEBUG=0 --env CARGO_PROFILE_DEV_STRIP=debuginfo --env CARGO_PROFILE_TEST_STRIP=debuginfo` on every build against `<build-store>` (`<the build profile>` below) |
 | Staleness | cargo compares file times, absolute paths, flags and features: fixed mount names, the freshness step, and the same commands every time |
 | Machine and image | `docker`, image `rust:1-bookworm`; add `clippy` and `rustfmt` to the Sandbox's home when the image lacks them |
 | Never committed | `incremental/`; test executables of another variant; output of another profile or feature set |
@@ -35,6 +35,9 @@ The stripped profile drops debug info, most of every test executable
 (193 MB → 82 MB for one), and keeps symbol names: a backtrace shows
 functions, not file:line; a panic message still shows its own. When a full
 backtrace is needed, build that one test with debug on in a throwaway mount.
+Put the profile in the manifest when you can: every builder then makes the
+same variant, and a forgotten `--env` cannot add a second copy of every
+crate.
 
 ## The main build
 

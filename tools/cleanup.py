@@ -3,7 +3,6 @@
 
 import argparse
 from datetime import datetime, timezone
-import gzip
 import hashlib
 import json
 import math
@@ -23,11 +22,9 @@ from cleanup_docker import (
     inspect as inspect_container,
     retire,
 )
-from cleanup_retirement import retirement_open_files
 from cleanup_state import (
     Refused,
     absolute,
-    allocated,
     docker_state,
     ensure_idle,
     ensure_volume_idle,
@@ -38,7 +35,6 @@ from cleanup_state import (
     run,
     same_volume,
     volume_identity,
-    worktrees,
 )
 
 CACHE_DIRS = ("incremental", "deps", "build", ".fingerprint", "examples")
@@ -46,7 +42,6 @@ KINDS = {
     "cargo-cache",
     "archive-tree",
     "archive-file",
-    "worktree",
     "docker-volume",
     "docker-container",
     "discard-tree",
@@ -122,7 +117,7 @@ def eligible(action):
         raise Refused(f"Unsupported action kind: {action.get('kind')}")
 
 
-def validate_path(path, kind, repo, output, registered):
+def validate_path(path, repo, output):
     if path.is_symlink() or path == path.parent:
         raise Refused(f"Unsafe selected root: {path}")
     # Never consume the pass, Git object DB, home directory, or the invoking checkout.
@@ -133,30 +128,9 @@ def validate_path(path, kind, repo, output, registered):
     home = Path.home().resolve()
     if path == home or path in home.parents:
         raise Refused("Cannot remove the home directory or its ancestors")
-    if kind == "worktree":
-        cwd = Path.cwd().resolve()
-        if str(path) not in registered or path == repo or path == cwd or path in cwd.parents:
-            raise Refused("Only another registered, idle linked worktree can be removed")
-        if not (path / ".git").is_file() or (path / ".git").is_symlink():
-            raise Refused("Primary/independent repositories cannot be removed")
-        if "locked" in registered[str(path)]:
-            raise Refused("Worktree is locked")
-    elif any(path == Path(p) or path in Path(p).parents for p in registered):
-        raise Refused("Use the worktree action for a registered checkout")
 
 
-def observations(repo, roots, sizes=False):
-    result = []
-    for record in worktrees(repo):
-        path = Path(record["worktree"])
-        row = dict(record)
-        try:
-            row["status"] = git(path, "status", "--porcelain=v1", "--untracked-files=all").decode()
-            if sizes:
-                row["allocated_bytes_estimate"] = allocated(path)
-        except (Refused, OSError, TimeoutError) as error:
-            row["inspection_error"] = str(error)
-        result.append(row)
+def observations(roots):
     large = []
     errors = []
     skipped = {".git", "node_modules", "deps", "incremental", ".fingerprint", "build"}
@@ -176,7 +150,6 @@ def observations(repo, roots, sizes=False):
                     errors.append(str(error))
     large.sort(key=lambda row: row["allocated_bytes"], reverse=True)
     return {
-        "worktrees": result,
         "large_files": large,
         "scan_errors": errors,
         "note": "Allocation estimates may overlap or share APFS blocks. Age/size is not release authorization.",
@@ -209,36 +182,28 @@ def make_plan(args):
         "free_space": free_space(repo),
     }
     plan["reclaim_target_bytes"] = byte_target(args.reclaim_gb)
-    registered = {r["worktree"]: r for r in worktrees(repo)}
     try:
         containers, opened = docker_state(), open_files()
         write(output / "runtime.json", {"containers": containers, "open_files": opened})
     except (Refused, OSError, TimeoutError) as error:
         containers, opened = None, None
         plan["runtime_error"] = str(error)
-    cache_worktrees = [str(absolute(p)) for p in getattr(args, "cache_worktree", [])]
-    if cache_worktrees and (
-        not getattr(args, "discover_caches", False) or any(p not in registered for p in cache_worktrees)
-    ):
-        raise Refused("--cache-worktree requires --discover-caches and registered checkout paths")
     if getattr(args, "discover", False) or getattr(args, "discover_caches", False):
         if containers is None:
             raise Refused(plan["runtime_error"])
         scope, plan["discovery_skipped"] = discover(
             repo,
             scope,
-            registered,
             containers,
             opened,
             args.authorization or "",
             caches_only=getattr(args, "discover_caches", False),
-            retire_idle_sessions=getattr(args, "retire_idle_sessions", False),
-            cache_worktrees=[str(absolute(p)) for p in getattr(args, "cache_worktree", [])],
+            cache_targets=getattr(args, "cache_target", []),
         )
         plan["scope"] = scope
     write(output / "scope.json", scope)
     # A planned container removal may release its bind mount before a later
-    # worktree action. Apply still inspects the real current consumer inventory.
+    # path action. Apply still inspects the real current consumer inventory.
     retiring = {a.get("name") for a in scope.get("actions", []) if a["kind"] == "docker-container"}
     path_containers = [c for c in containers or [] if c["id"] not in retiring]
     chosen = []
@@ -263,7 +228,7 @@ def make_plan(args):
                 chosen.append({**action, "identity": volume_identity(name)})
                 continue
             path = absolute(action["path"])
-            validate_path(path, action["kind"], repo, output, registered)
+            validate_path(path, repo, output)
             paths = [path]
             if action["kind"] == "cargo-cache":
                 # Select only generated children. Direct executables/helpers remain in place.
@@ -282,13 +247,12 @@ def make_plan(args):
                 raise Refused(plan["runtime_error"])
             if action["kind"] == "archive-file" and not path.is_file():
                 raise Refused("archive-file needs a regular file")
-            if action["kind"] in {"archive-tree", "worktree", "discard-tree"} and not path.is_dir():
+            if action["kind"] in {"archive-tree", "discard-tree"} and not path.is_dir():
                 raise Refused("Archive tree must be a directory")
-            action_opened = retirement_open_files(path, opened, action.get("retire_idle_sessions", False))
-            ensure_idle(paths, pins(scope), path_containers, action_opened)
+            ensure_idle(paths, pins(scope), path_containers, opened)
             # The profile lock and open executables are outside its generated children.
             if action["kind"] == "cargo-cache":
-                ensure_idle([path], [], path_containers, action_opened)
+                ensure_idle([path], [], path_containers, opened)
                 # Cargo hard-links object files between incremental and deps.
                 # Check all siblings before removing any: unlinking one changes
                 # another's ctime even though no external writer touched it.
@@ -302,18 +266,7 @@ def make_plan(args):
                 )
                 continue
             for item in paths:
-                if action["kind"] == "worktree":
-                    info = item.stat()
-                    snapshot = {"device": info.st_dev, "inode": info.st_ino}
-                else:
-                    snapshot = inventory(item)[1]
-                selection = {**action, "path": str(item), "snapshot": snapshot, "guard_path": str(path)}
-                if action["kind"] == "worktree":
-                    selection["git_head"] = git(item, "rev-parse", "HEAD").decode().strip()
-                    selection["staged_sha256"] = hashlib.sha256(
-                        git(item, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv")
-                    ).hexdigest()
-                chosen.append(selection)
+                chosen.append({**action, "path": str(item), "snapshot": inventory(item)[1], "guard_path": str(path)})
         except (Refused, OSError, KeyError, TimeoutError) as error:
             plan["blocked"].append({"selection": action, "reason": str(error)})
     # Refuse overlapping selections rather than changing ordering semantics.
@@ -327,7 +280,7 @@ def make_plan(args):
         raise Refused("Duplicate volume selection")
     plan["actions"] = chosen
     plan["protected_presence"] = {str(p): p.exists() for p in pins(scope)}
-    write(output / "inventory.json", observations(repo, scope.get("scan_roots", []), getattr(args, "sizes", False)))
+    write(output / "inventory.json", observations(scope.get("scan_roots", [])))
     write(output / "plan.json", plan)
     print(
         json.dumps(
@@ -368,14 +321,8 @@ def apply_action(repo, output, plan, action):
     path = absolute(action["path"])
     if action["kind"] == "discard-tree" and not path.is_dir():
         raise Refused("Discard tree must be a directory")
-    registered = {r["worktree"]: r for r in worktrees(repo)}
-    validate_path(path, action["kind"], repo, output, registered)
-    ensure_idle(
-        [path],
-        pins(scope),
-        containers,
-        retirement_open_files(path, open_files(), action.get("retire_idle_sessions", False)),
-    )
+    validate_path(path, repo, output)
+    ensure_idle([path], pins(scope), containers, open_files())
     if action["kind"] == "cargo-cache":
         guard = absolute(action["guard_path"])
         if "cache_snapshots" in action:
@@ -392,12 +339,7 @@ def apply_action(repo, output, plan, action):
                     raise Refused("Cache changed since plan; preserve the whole profile")
             # One final activity inspection covers the whole profile. Its
             # generated siblings are one planned job, not a replay or refresh.
-            ensure_idle(
-                [guard],
-                pins(scope),
-                docker_state(),
-                retirement_open_files(guard, open_files(), action.get("retire_idle_sessions", False)),
-            )
+            ensure_idle([guard], pins(scope), docker_state(), open_files())
             event(output, state="removing", action=action)
             for child in children:
                 shutil.rmtree(child)
@@ -409,73 +351,19 @@ def apply_action(repo, output, plan, action):
         target = absolute(action["target_root"])
         if guard.parent != target or guard.name not in {"debug", "release"}:
             raise Refused("Invalid Cargo target profile")
-        ensure_idle(
-            [guard],
-            [],
-            containers,
-            retirement_open_files(guard, open_files(), action.get("retire_idle_sessions", False)),
-        )
-    checkout = action["kind"] == "worktree"
-    if checkout and "device" in action["snapshot"]:
-        info = path.stat()
-        if (info.st_dev, info.st_ino) != (action["snapshot"]["device"], action["snapshot"]["inode"]):
-            raise Refused("Worktree root was replaced since plan")
-    elif inventory(path, checkout)[1] != action["snapshot"]:
+        ensure_idle([guard], [], containers, open_files())
+    if inventory(path)[1] != action["snapshot"]:
         raise Refused("Path identity or contents changed since plan; make a fresh plan")
-    if checkout:
-        if git(path, "rev-parse", "HEAD").decode().strip() != action["git_head"]:
-            raise Refused("Worktree HEAD changed since plan")
-        staged = git(path, "diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv")
-        if hashlib.sha256(staged).hexdigest() != action["staged_sha256"]:
-            raise Refused("Worktree index changed since plan")
     recovery = {}
     if action["kind"] not in {"cargo-cache", "discard-tree"}:
-        if checkout:
-            if git(path, "ls-files", "--unmerged"):
-                raise Refused("Resolve or separately archive an unmerged index before removing a worktree")
-            # Preserve staged bytes even when the working file differs from the index.
-            # A worktree's raw files alone cannot recover that intermediate version.
-            head = git(path, "rev-parse", "HEAD").decode().strip()
-            status = git(path, "status", "--porcelain=v1", "--untracked-files=all").decode()
-            patches = {}
-            for label, flags in [("staged", ["--cached"]), ("unstaged", [])]:
-                data = git(path, "diff", *flags, "--binary", "--full-index", "--no-ext-diff", "--no-textconv")
-                target = output / (hashlib.sha256(str(path).encode()).hexdigest()[:20] + f"-{label}.patch.gz")
-                with gzip.open(target, "wb") as stream:
-                    stream.write(data)
-                with gzip.open(target, "rb") as stream:
-                    if stream.read() != data:
-                        raise Refused("Worktree patch readback mismatch")
-                patches[label] = {"path": str(target), "sha256": hashlib.sha256(data).hexdigest()}
-        recovery = archive(repo, path, output, plan["pass_id"], checkout)
-        if checkout:
-            recovery["head"] = head
-            recovery["head_ref"] = recovery["recovery_ref"] + "-head"
-            recovery["status"] = status
-            recovery["patches"] = patches
-            git(repo, "update-ref", recovery["head_ref"], head)
+        recovery = archive(repo, path, output, plan["pass_id"])
         event(output, state="archived", action=action, recovery=recovery)
         # Archival may take time. Refresh every ownership guard before unlinking.
-        ensure_idle(
-            [path],
-            pins(scope),
-            docker_state(),
-            retirement_open_files(path, open_files(), action.get("retire_idle_sessions", False)),
-        )
-        if inventory(path, checkout)[1] != recovery["snapshot"]:
+        ensure_idle([path], pins(scope), docker_state(), open_files())
+        if inventory(path)[1] != recovery["snapshot"]:
             raise Refused("Path changed after archival; preserve it")
-        if checkout:
-            if git(path, "rev-parse", "HEAD").decode().strip() != head:
-                raise Refused("Worktree HEAD changed during archival")
-            for label, flags in [("staged", ["--cached"]), ("unstaged", [])]:
-                data = git(path, "diff", *flags, "--binary", "--full-index", "--no-ext-diff", "--no-textconv")
-                if hashlib.sha256(data).hexdigest() != patches[label]["sha256"]:
-                    raise Refused("Worktree index or edits changed during archival")
     event(output, state="removing", action=action, recovery=recovery)
-    if checkout:
-        # --force permits backed-up edits/ignored files, but never overrides a locked tree.
-        run(["git", "-C", str(repo), "worktree", "remove", "--force", str(path)])
-    elif path.is_dir():
+    if path.is_dir():
         shutil.rmtree(path)
     else:
         path.unlink()
@@ -494,10 +382,8 @@ def apply_plan(args):
     jobs = getattr(args, "jobs", 1)
     if not 1 <= jobs <= 4:
         raise Refused("Cleanup jobs must be between 1 and 4")
-    if jobs > 1 and any(
-        a["kind"] not in {"worktree", "docker-container", "archive-tree", "archive-file"} for a in plan["actions"]
-    ):
-        raise Refused("Parallel cleanup supports disjoint archives, worktrees or containers only")
+    if jobs > 1 and any(a["kind"] not in {"docker-container", "archive-tree", "archive-file"} for a in plan["actions"]):
+        raise Refused("Parallel cleanup supports disjoint archives or containers only")
     # A pass can be attempted exactly once, including failed or interrupted passes.
     with (output / "apply.started").open("x") as stream:
         stream.write(now() + "\n")
@@ -607,38 +493,28 @@ def main():
     plan = commands.add_parser("plan", help="Inventory only; no deletion or recovery-ref writes")
     plan.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
     plan.add_argument("--scope", help="Explicit release selections and protected resources (JSON)")
-    plan.add_argument(
-        "--discover", action="store_true", help="Select idle linked worktrees and stopped LayerFS containers"
-    )
+    plan.add_argument("--discover", action="store_true", help="Select stopped LayerFS containers of this repository")
     plan.add_argument(
         "--discover-caches",
         action="store_true",
-        help="Select idle generated Cargo caches in linked worktrees, retaining binaries and helpers",
+        help="Select idle generated Cargo caches under this checkout's target/, retaining binaries and helpers",
     )
     plan.add_argument(
-        "--cache-worktree",
+        "--cache-target",
         action="append",
         default=[],
-        help="Restrict --discover-caches to this registered checkout; repeat as needed; explicitly allows the primary checkout",
-    )
-    plan.add_argument(
-        "--retire-idle-sessions",
-        action="store_true",
-        help="Allow retired checkouts held only by idle agent/shell cwd handles; active files/commands stay protected",
+        help="A Cargo target the user releases for --discover-caches (repeatable); unnamed targets are kept",
     )
     plan.add_argument("--authorization", help="User instruction authorizing discovery; no separate release file needed")
     plan.add_argument(
         "--protect-path", action="append", default=[], help="Preserve this path and overlapping resources"
     )
     plan.add_argument("--protect-container", action="append", default=[], help="Preserve exact container ID or name")
-    plan.add_argument("--sizes", action="store_true", help="Also run potentially expensive du scans of all worktrees")
     plan.add_argument("--out", required=True, help="New pass directory outside the repository")
     plan.add_argument("--reclaim-gb", type=float, default=0, help="Net host-space recovery target, decimal GB")
     apply = commands.add_parser("apply", help="Attempt a saved plan once; archive selected data before removal")
     apply.add_argument("--plan", required=True)
-    apply.add_argument(
-        "--jobs", type=int, default=1, help="Up to 4 independent archive/worktree/container jobs; default 1"
-    )
+    apply.add_argument("--jobs", type=int, default=1, help="Up to 4 independent archive/container jobs; default 1")
     args = parser.parse_args()
     try:
         if args.command == "check":
