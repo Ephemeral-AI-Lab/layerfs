@@ -77,6 +77,24 @@ pub enum InputKind {
     Changes,
 }
 
+thread_local! {
+    /// Set when a deferred `file apply` input this thread's call read is not
+    /// JSON: the CLI parsed such an input itself before, and a wrong command
+    /// line is exit 2, whichever route reads it.
+    static NOT_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Records that the deferred input is not JSON.
+pub(crate) fn note_not_json() {
+    NOT_JSON.with(|flag| flag.set(true));
+}
+
+/// Whether the last CLI call's deferred `file apply` input was not JSON;
+/// clears the record.
+pub fn take_input_not_json() -> bool {
+    NOT_JSON.with(|flag| flag.replace(false))
+}
+
 /// A CLI input not yet read: stdin or an opened `--from` file.
 pub struct Input {
     /// What it holds.
@@ -103,6 +121,7 @@ pub fn with_input<T>(input: Option<Input>, call: impl FnOnce() -> T) -> T {
             INPUT.with(|held| held.borrow_mut().take());
         }
     }
+    NOT_JSON.with(|flag| flag.set(false));
     INPUT.with(|held| *held.borrow_mut() = input);
     let _clear = Clear;
     call()
@@ -111,6 +130,36 @@ pub fn with_input<T>(input: Option<Input>, call: impl FnOnce() -> T) -> T {
 /// Whether this thread's call has a deferred input not yet taken.
 pub fn deferred() -> bool {
     INPUT.with(|held| held.borrow().is_some())
+}
+
+/// Whether a deferred file apply input starts, after JSON whitespace,
+/// with an opening bracket: only a list streams; anything else runs direct
+/// and is read whole, as the CLI reads it when it does not defer.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn starts_list(file: &std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = file.try_clone() else {
+        return false;
+    };
+    let Ok(start) = file.stream_position() else {
+        return false;
+    };
+    let mut byte = [0u8; 1];
+    let mut list = false;
+    loop {
+        match file.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if matches!(byte[0], b' ' | b'\t' | b'\n' | b'\r') => continue,
+            Ok(_) => {
+                list = byte[0] == b'[';
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = file.seek(SeekFrom::Start(start));
+    list
 }
 
 /// Reads a deferred input whole, as the direct route takes it: content as
@@ -136,25 +185,41 @@ fn materialize(input: Input, args: &mut Vec<(String, SdkValue)>) -> Result<(), S
             });
         }
         InputKind::Changes => {
+            // as the CLI reads it when it does not defer: the JSON value
+            // itself, a list or the text of a unified diff; file.apply
+            // checks it and names a refused change by its index
             let text = String::from_utf8(bytes).map_err(|_| not_json("it is not UTF-8"))?;
-            let list = match layerfs_home::json::parse(&text) {
-                Ok(SdkValue::List(list)) => list,
-                Ok(_) => {
+            let value = layerfs_home::json::parse(&text).map_err(|error| not_json(&error.0))?;
+            drop(text);
+            let value = match value {
+                SdkValue::Text(patch) => {
+                    layerfs_store_service::filesystem::change::patch::changes(&patch)?
+                }
+                other => other,
+            };
+            let changes = match value {
+                SdkValue::List(list) => SdkValue::List(
+                    list.into_iter()
+                        .enumerate()
+                        .map(|(index, change)| {
+                            store_change(change)
+                                .map_err(|e| crate::data::file::with_index(e, index))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                // JSON null is a missing argument, as the call machinery reads it
+                SdkValue::Null => {
+                    return Err(refused("InvalidInput", "file.apply: `changes` is required"))
+                }
+                _ => {
                     return Err(refused(
                         "InvalidInput",
-                        "`changes` must be a list of changes",
+                        "`changes` must be a list of changes or unified diff text",
                     ))
                 }
-                Err(error) => return Err(not_json(&error.0)),
             };
-            drop(text);
-            let changes = (list.into_iter().enumerate())
-                .map(|(index, change)| {
-                    store_change(change).map_err(|e| crate::data::file::with_index(e, index))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
             args.retain(|(name, _)| name != "changes");
-            args.push(("changes".to_owned(), SdkValue::List(changes)));
+            args.push(("changes".to_owned(), changes));
         }
     }
     Ok(())
@@ -165,6 +230,7 @@ fn input_error(error: std::io::Error) -> SdkRefusal {
 }
 
 fn not_json(why: &str) -> SdkRefusal {
+    note_not_json();
     refused("InvalidInput", format!("the input is not JSON: {why}"))
 }
 
@@ -357,7 +423,9 @@ pub(crate) fn routed(
         // refusal (a list that cannot be checked runs direct too)
         let file = input.as_ref().and_then(|held| held.file.as_ref());
         let fits = match file.map(std::fs::File::try_clone) {
-            Some(Ok(mut file)) => crate::admin::host_worker::stream::fits_worker(&mut file),
+            Some(Ok(mut file)) => {
+                starts_list(&file) && crate::admin::host_worker::stream::fits_worker(&mut file)
+            }
             _ => false,
         };
         if !fits {

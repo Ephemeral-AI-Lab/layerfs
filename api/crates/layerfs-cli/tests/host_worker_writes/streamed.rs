@@ -189,14 +189,24 @@ fn stopped_or_refused_inputs_commit_nothing() {
     warm(&home);
     let path = &home.paths.home;
     let before = commits(path, "shop/api", "work");
-    // invalid JSON after a valid change: the CLI stops before the end
-    let broken = refused(
-        path,
-        &["file", "apply", "shop/api", "work"],
-        br#"[{"op":"mkdir","path":"/q"}, {"op": "#,
-        "InvalidInput",
-    );
-    assert!(json::print(&broken).contains("not JSON"), "{broken:?}");
+    // invalid JSON after a valid change: a wrong command line (exit 2), as
+    // when the CLI reads the input itself, and nothing is committed
+    let mut child = cli(path, &["file", "apply", "shop/api", "work"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"[{"op":"mkdir","path":"/q"}, {"op": "#)
+        .unwrap();
+    let broken = finish(child);
+    assert_eq!(broken.status.code(), Some(2), "{broken:?}");
+    let err = String::from_utf8_lossy(&broken.stderr);
+    assert!(err.contains("stdin is not JSON"), "{err}");
     // a change refused while more input follows: the worker's own refusal
     let large = "w".repeat(8 << 20);
     let changes = format!(
@@ -528,5 +538,74 @@ fn writes_on_a_postgresql_store_go_to_the_worker() {
     assert_eq!(stat.get_int("size"), Some(1 << 20));
     // every write was routed, once each
     assert_eq!(routed(path), 3);
+    drain(&home);
+}
+
+#[test]
+fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
+    let home = prepare(&["work"]);
+    warm(&home);
+    let path = &home.paths.home;
+    let run = |stdin: &[u8]| {
+        let mut child = cli(path, &["file", "apply", "shop/api", "work"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        finish(child)
+    };
+    let before = commits(path, "shop/api", "work");
+    // JSON that is not JSON: a wrong command line, exit 2
+    let deep = format!("[{}{}]", "[".repeat(200), "]".repeat(200));
+    for input in [
+        "{x".to_owned(),
+        String::new(),
+        "[1".to_owned(),
+        deep,
+        r#"[{"op":"chmod","path":"/hello","mode":9223372036854775808}]"#.to_owned(),
+    ] {
+        let out = run(input.as_bytes());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{input:.40}: {err}");
+        assert!(err.contains("stdin is not JSON"), "{err}");
+    }
+    // valid JSON that is not a list: the call machinery's refusal
+    for (input, message) in [
+        (
+            r#"{"op":"mkdir","path":"/z"}"#,
+            "`changes` must be a list of changes or unified diff text",
+        ),
+        ("null", "file.apply: `changes` is required"),
+    ] {
+        let out = run(input.as_bytes());
+        assert_eq!(out.status.code(), Some(125), "{input}");
+        let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+        assert_eq!(refusal.get_text("message"), Some(message), "{input}");
+    }
+    // a refused change is named by its index, with the index in its detail
+    let out = run(br#"[{"op":"write","path":"/q.txt","content":{"base64":"not base64!"}}]"#);
+    assert_eq!(out.status.code(), Some(125));
+    let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(
+        refusal.get_text("message"),
+        Some("changes[0]: write content must be text or bytes")
+    );
+    assert_eq!(
+        refusal.get("detail").and_then(|d| d.get_int("index")),
+        Some(0)
+    );
+    assert_eq!(commits(path, "shop/api", "work"), before);
+    // a JSON string is a unified diff, as it is for the packages
+    let out = run(br#""--- /dev/null\n+++ b/deferred-patch.txt\n@@ -0,0 +1 @@\n+p\n""#);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(commits(path, "shop/api", "work"), before + 1);
+    // the refused lists went through the host worker route
+    assert!(routed(path) > 0);
     drain(&home);
 }
