@@ -435,7 +435,7 @@ fn change(
     // the call reads both first, as before, so a failed read still refuses
     // every change (SPEC D16). The control reader opens with the tree.
     let tree = std::cell::OnceCell::new();
-    let visibility = match workspace.kept_markers(node) {
+    let mut visibility = match workspace.kept_markers(node) {
         Some((serial, markers)) => Visibility::from_markers(serial, markers),
         None => {
             let visibility = Visibility::for_stack(
@@ -447,6 +447,7 @@ fn change(
             visibility
         }
     };
+    visibility.index();
     let opened = || -> Result<&(Arc<crate::store::StorePorts>, TreeTable), SdkRefusal> {
         match tree.get() {
             Some(opened) => Ok(opened),

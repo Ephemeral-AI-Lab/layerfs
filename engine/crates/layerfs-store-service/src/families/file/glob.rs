@@ -23,7 +23,8 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
     let pattern = text(args, "pattern")?;
     let globs = search::Globs::of(args)?;
     let path = optional_path(args)?;
-    let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    let mut seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    seen.index();
     // One path walk for the call (#818 R3), through its caches and memo.
     let memo = Memo::new(&cached);
     let entry = visibility::checked(&memo, &snap, &path, &seen)?;
@@ -52,7 +53,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
                 &seen,
                 query::result_page(args)?,
             )
-            .map(|value| visibility::settle(value, &seen, removed)),
+            .map(|value| visibility::with_removed_count(value, removed)),
         );
     }
     let (limit, pos) = paging(args)?;
@@ -76,6 +77,6 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             // Wide windows where a demand costs a round trip (#818 R6).
             cached.wide(),
         )
-        .map(|value| visibility::settle(value, &seen, removed)),
+        .map(|value| visibility::with_removed_count(value, removed)),
     )
 }

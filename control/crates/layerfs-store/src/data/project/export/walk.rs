@@ -131,7 +131,8 @@ pub(super) fn pin_snapshot(
     let tree = TreeTable::open(reader.as_ref(), FilesystemRootId(root)).map_err(lookup::content)?;
     // The pinned node's stack and serial, fail-closed: a marker read error
     // must refuse the export rather than export a removed path.
-    let visibility = Visibility::for_node(&service.store, node)?;
+    let mut visibility = Visibility::for_node(&service.store, node)?;
+    visibility.index();
     let comparison = if let Some((against, time)) = build {
         let base = resolve::commit(&service.store, &stack, against)?;
         if base.node() == node {
@@ -140,7 +141,11 @@ pub(super) fn pin_snapshot(
             Some(Comparison {
                 tree: TreeTable::open(reader.as_ref(), FilesystemRootId(base.root()))
                     .map_err(lookup::content)?,
-                visibility: Visibility::for_node(&service.store, base.node())?,
+                visibility: {
+                    let mut visibility = Visibility::for_node(&service.store, base.node())?;
+                    visibility.index();
+                    visibility
+                },
                 time,
             })
         }

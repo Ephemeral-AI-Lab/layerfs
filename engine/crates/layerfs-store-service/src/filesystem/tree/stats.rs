@@ -43,7 +43,8 @@ pub fn count(
     project: &str,
     path: &str,
 ) -> args::Answer {
-    let seen = Visibility::for_snap(store, snap)?;
+    let mut seen = Visibility::for_snap(store, snap)?;
+    seen.index();
     if let Some(frontier) = seen.hidden(path) {
         return Err(Visibility::refusal(path, frontier));
     }

@@ -32,7 +32,8 @@ pub fn grep(service: &StoreService, args: &SdkValue) -> Answer {
         } else {
             None
         };
-    let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    let mut seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    seen.index();
     // One path walk for the call (#818 R3), through its caches and memo.
     let memo = Memo::new(&cached);
     let first = path

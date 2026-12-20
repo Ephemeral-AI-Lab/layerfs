@@ -45,7 +45,8 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
     let cached = Cached::new(&reader)?;
     let (snap, saved) = snapshot_in(service, &stack, &cached, name)?;
     let path = optional_path(args)?;
-    let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    let mut seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    seen.index();
     let pages = ListingPages {
         source: &cached,
         decoded: DecodedPages::new(512 * 1024),
@@ -61,7 +62,7 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
             &seen,
             query::result_page(args)?,
         )
-        .map(|value| visibility::settle(value, &seen, removed))
+        .map(|value| visibility::with_removed_count(value, removed))
     } else {
         // A zero count is exact for this snapshot's listing, the contract of
         // `hidden_children`: `checked` refused a hidden directory, so only a
@@ -70,7 +71,7 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
         let filter = (removed > 0).then_some(&seen);
         positional::list(&pages, &snap, &path, entry, filter, paging(args), after).map(|value| {
             match filter {
-                Some(seen) => visibility::settle(value, seen, removed),
+                Some(_) => visibility::with_removed_count(value, removed),
                 None => {
                     debug_assert!(
                         match value.get("items") {

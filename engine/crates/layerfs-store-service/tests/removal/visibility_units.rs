@@ -43,3 +43,48 @@ fn markers_in_memory_filter_as_read_ones() {
     let none = Visibility::from_markers(0, Vec::new());
     assert_eq!((none.serial(), none.hidden("/a")), (0, None));
 }
+
+/// The many-path index answers every query as the linear scan does: exact
+/// paths, `/`-boundary ancestors, longer markers, sibling prefixes, duplicate
+/// markers at one path (the greatest frontier wins) and every serial.
+#[test]
+fn indexed_markers_answer_as_linear_markers() {
+    use layerfs_history::PathRemovalRecord;
+    use layerfs_store_service::filesystem::tree::visibility::Visibility;
+    let marker = |path: &str, frontier_serial| PathRemovalRecord {
+        path: path.as_bytes().to_vec(),
+        frontier_serial,
+        removed_ms: 0,
+    };
+    let markers = vec![
+        marker("a", 7),
+        marker("a/b", 9),
+        marker("a/b", 4),
+        marker("", 3),
+        marker("ab", 8),
+        marker("c/d/e", 5),
+    ];
+    let linear = Visibility::from_markers(7, markers.clone());
+    let mut indexed = Visibility::from_markers(7, markers);
+    indexed.index();
+    indexed.index();
+    for serial in 0..=12 {
+        for path in [
+            "/", "/a", "/a/b", "/a/b/c", "/a/bc", "/ab", "/c", "/c/d", "/c/d/e/f", "/x",
+        ] {
+            assert_eq!(
+                indexed.hidden_at(path, serial),
+                linear.hidden_at(path, serial),
+                "hidden_at {path} at {serial}"
+            );
+        }
+        let relatives: [&[u8]; 5] = [b"", b"a", b"a/b", b"/a", b"c/d/e"];
+        for relative in relatives {
+            assert_eq!(
+                indexed.hidden_relative_at(relative, serial),
+                linear.hidden_relative_at(relative, serial),
+                "hidden_relative_at {relative:?} at {serial}"
+            );
+        }
+    }
+}
