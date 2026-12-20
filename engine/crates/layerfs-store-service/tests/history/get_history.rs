@@ -6,7 +6,7 @@
 //! until what it shows moves. Normal profile.
 use crate::support;
 
-use layerfs_history::HistoryName;
+use layerfs_history::{BranchSnapshot, HistoryName, LayerStackId};
 use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_store_service::families::operator::{self, WorkspaceView};
 use std::fs;
@@ -180,5 +180,85 @@ fn the_workspaces_alone_are_the_snapshot_s_workspaces() {
     // no Workspace of the project: an empty list, still no history
     let none = operator::workspaces(&fixture.service.store, &args, &[]).unwrap();
     assert_eq!(none.get("workspaces"), Some(&SdkValue::List(Vec::new())));
+    fixture.cleanup();
+}
+
+/// `workspaces_for_stack` is [`operator::workspaces`] with the project's stack
+/// read beforehand, as the daemon's `history: false` list reads it: for the
+/// same Workspaces the same `kind`, `version` and `workspaces`, `since` that
+/// version answering `unchanged` alike, and a Workspace bound to another
+/// project left out alike.
+#[test]
+fn the_workspaces_alone_answer_alike_for_a_stack_read_beforehand() {
+    let fixture = Fixture::new("operator-workspaces-stack", |source| {
+        fs::write(source.join("seed.txt"), b"seed\n").unwrap();
+        1
+    });
+    fixture.fork("lane");
+    fixture.apply("lane", vec![write("/on-lane.txt", "lane\n")]);
+    let history = fixture.service.store.history();
+    let installed = HistoryName::new("installed").unwrap();
+    let stack = history
+        .layer_stack_named(&installed)
+        .unwrap()
+        .expect("installed stack")
+        .id;
+    let binding = |name: &str| {
+        let branch = history
+            .branch_named(stack, &HistoryName::new(name).unwrap())
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} exists"));
+        history
+            .branch_snapshot(branch.id)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{name} snapshot"))
+    };
+    let view = |n: i64, binding: BranchSnapshot| WorkspaceView {
+        workspace: format!("workspace-{n}"),
+        namespace: n,
+        binding,
+        activity: "idle",
+        mounted: true,
+        directory: Some(format!("/workspaces/{n}")),
+        dirty: Some((n as u64, 1)),
+        pending_merge: n % 2 == 1,
+        revision: Some(n),
+    };
+    // two Workspaces on one Branch and one on main, then one whose binding
+    // belongs to another project
+    let other = LayerStackId::from_authority([0xee; 16]);
+    let mut foreign = binding("lane");
+    foreign.branch.stack = other;
+    let views = [
+        view(1, binding("lane")),
+        view(2, binding("lane")),
+        view(3, binding("main")),
+        view(4, foreign),
+    ];
+    let store = &fixture.service.store;
+    let args = SdkValue::Map(vec![("project".to_owned(), SdkValue::text("installed"))]);
+    let read = operator::workspaces(store, &args, &views).unwrap();
+    let given = operator::workspaces_for_stack(store, &args, stack, &views).unwrap();
+    assert_eq!(given, read);
+    assert_eq!(format!("{given:?}"), format!("{read:?}"));
+    assert_eq!(
+        names(&given, "workspaces", "workspace"),
+        ["workspace-1", "workspace-2", "workspace-3"]
+    );
+    // `since` that version answers `unchanged` alike
+    let since = SdkValue::Map(vec![
+        ("project".to_owned(), SdkValue::text("installed")),
+        (
+            "since".to_owned(),
+            SdkValue::Text(given.get_text("version").unwrap().to_owned()),
+        ),
+    ]);
+    let same = operator::workspaces_for_stack(store, &since, stack, &views).unwrap();
+    assert_eq!(same, operator::workspaces(store, &since, &views).unwrap());
+    assert_eq!(same.get_text("kind"), Some("unchanged"));
+    // the stack given is the one listed: the other project's Workspace alone
+    let outsider = operator::workspaces_for_stack(store, &args, other, &views).unwrap();
+    assert_eq!(names(&outsider, "workspaces", "workspace"), ["workspace-4"]);
+    assert_ne!(outsider.get_text("version"), given.get_text("version"));
     fixture.cleanup();
 }

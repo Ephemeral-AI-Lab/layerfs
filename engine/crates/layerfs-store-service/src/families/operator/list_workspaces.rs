@@ -17,7 +17,8 @@ use crate::history::MAIN;
 use crate::lookup::{self as args, commit_value, hex, layer_value, Answer};
 use crate::store::Store;
 use layerfs_history::{
-    BranchId, BranchSnapshot, CommitHistoryRequest, CommitId, LayerId, MAXIMUM_PAGE_RECORDS,
+    BranchId, BranchSnapshot, CommitHistoryRequest, CommitId, LayerId, LayerStackId,
+    MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::collections::btree_map::Entry;
@@ -282,11 +283,22 @@ pub fn snapshot(store: &Arc<Store>, args: &SdkValue, views: &[WorkspaceView]) ->
 /// digest of the Workspaces alone.
 pub fn workspaces(store: &Arc<Store>, args: &SdkValue, views: &[WorkspaceView]) -> Answer {
     let stack = super::super::args::stack(store, args)?;
+    workspaces_for_stack(store, args, stack.id, views)
+}
+
+/// [`workspaces`] for a caller that has already read the project's stack,
+/// `stack`: the same answer, with the project not read again.
+pub fn workspaces_for_stack(
+    store: &Arc<Store>,
+    args: &SdkValue,
+    stack: LayerStackId,
+    views: &[WorkspaceView],
+) -> Answer {
     let mut names = BTreeMap::new();
     let mut items = Vec::new();
     for view in views {
         let id = view.binding.branch.id;
-        if view.binding.branch.stack != stack.id {
+        if view.binding.branch.stack != stack {
             continue;
         }
         if let Entry::Vacant(unread) = names.entry(id) {
