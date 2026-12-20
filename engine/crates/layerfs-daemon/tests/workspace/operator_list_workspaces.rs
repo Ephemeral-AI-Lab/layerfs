@@ -600,14 +600,27 @@ fn an_empty_project_an_unknown_one_and_an_unnamed_one_observe_no_workspace() {
     released(rig, tokens);
 }
 
+/// Sets its flag when it is dropped while its thread unwinds from a panic.
+struct RaiseOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for RaiseOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// Polls of one project while Workspaces of other projects mount and unmount
 /// beside it and one of its own is unmounted midway: every answer is a whole
 /// snapshot of the project, and the unmounted Workspace is observed no more.
 #[test]
 fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
-    /// How long the poller polls at most, so it ends whatever the other
-    /// thread does.
-    const LIMIT: Duration = Duration::from_secs(120);
+    /// How long the poller polls at most, however slowly the other thread
+    /// goes (the whole `workspace` target takes about 1 s). A panic there
+    /// stops the poller at once through `failed`; a hang there still holds
+    /// the scope until the test run's own timeout.
+    const LIMIT: Duration = Duration::from_secs(30);
     /// Mounts and unmounts the other thread makes.
     const ROUNDS: usize = 60;
     let beside = beside(5);
@@ -629,8 +642,12 @@ fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
             ))
         })
         .collect();
-    // `ours` was unmounted; the mounts and unmounts ended.
-    let (gone, ended) = (AtomicBool::new(false), AtomicBool::new(false));
+    // `ours` was unmounted; the mounts and unmounts ended, or they panicked.
+    let (gone, ended, failed) = (
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    );
     let (polls, after, broken) = (
         AtomicUsize::new(0),
         AtomicUsize::new(0),
@@ -639,6 +656,9 @@ fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
     let first = Mutex::new(String::new());
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            // Raised if this thread panics, so the poller stops at once and
+            // the scope re-raises the panic instead of polling out its limit.
+            let _raise = RaiseOnPanic(&failed);
             for round in 0..ROUNDS {
                 // a Workspace of a fifth project bound, changed and gone
                 let extra = mount(
@@ -667,9 +687,11 @@ fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
         });
         scope.spawn(|| {
             // Until the rounds end and a poll that began after the unmount
-            // has answered, however fast the host polls, within the limit.
+            // has answered, however fast the host polls, within the limit;
+            // at once if the other thread panicked.
             let deadline = Instant::now() + LIMIT;
             while Instant::now() < deadline
+                && !failed.load(Ordering::SeqCst)
                 && !(ended.load(Ordering::SeqCst) && after.load(Ordering::SeqCst) > 0)
             {
                 let was_gone = gone.load(Ordering::SeqCst);
