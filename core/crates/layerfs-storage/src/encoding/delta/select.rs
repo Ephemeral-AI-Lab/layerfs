@@ -540,11 +540,18 @@ pub(crate) fn select_after_trial(
         // - which may take a COPY/INSERT program against it (`branch`); that
         // program never competes with payload deltas, whose counts above it does
         // not touch.
-        let started = Instant::now();
-        let record = encode_full(canonical, role, input.capacities, encode, input.profile);
-        SaveProfile::charge(&mut input.profile.full_ns, started);
-        let record = record?;
-        note_stored(input.profile, &record);
+        // A record encoded ahead was counted when its caller took it.
+        let record = match input.full.take() {
+            Some(record) => record,
+            None => {
+                let started = Instant::now();
+                let record = encode_full(canonical, role, input.capacities, encode, input.profile);
+                SaveProfile::charge(&mut input.profile.full_ns, started);
+                let record = record?;
+                note_stored(input.profile, &record);
+                record
+            }
+        };
         if crate::encoding::pool::program_page::is_program_role(role) {
             return super::program_page::select(input, role, canonical, advisory, record);
         }

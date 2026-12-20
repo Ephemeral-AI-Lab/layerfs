@@ -94,9 +94,15 @@ impl Settings {
     /// `lock_timeout`; the body takes the lane row itself, after its pack
     /// bodies are sent, with [`Self::lane_row`]. A mount's GC registration
     /// (`Mode::Admit`) begins the same way and never takes the lane row.
+    ///
+    /// The server's JIT compiler is off for this transaction, as for the
+    /// mark: the rows statement's custom plans (a connection's first
+    /// executions) are estimated above `jit_above_cost`, and compiling took
+    /// ~200 ms for a statement that runs in a few (#342: 13 of a relink's
+    /// 53 registrations, 2.6 s).
     pub(crate) fn publish_begin(&self) -> String {
         format!(
-            "{}; SET LOCAL lock_timeout TO {}",
+            "{}; SET LOCAL lock_timeout TO {}; SET LOCAL jit TO off",
             self.write_begin(false),
             self.lock_timeout_ms
         )

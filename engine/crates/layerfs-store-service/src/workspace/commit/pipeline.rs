@@ -38,11 +38,11 @@ use std::{
 const BATCH_BYTES: usize = 256 * 1024;
 /// Most objects in one batch.
 const BATCH_OBJECTS: usize = 512;
-/// Messages in flight to the Save: 8 MiB of objects at the default small-file
-/// threshold, 32 MiB at its largest, as for Init's constructors. One Save wave
-/// is about 4 MiB, so the producer fills the next wave while this one is
-/// published.
-const QUEUE_SLOTS: usize = 32;
+/// Messages in flight to the Save: 32 MiB of objects at the default
+/// small-file threshold (128 MiB at its largest), two of a PostgreSQL Store's 16 MiB waves, so the
+/// producer and the Save each ride out the other's pauses instead of taking
+/// turns waiting (#342: each waited ~1.1 s of a 5.7 s Commit with 8 MiB).
+const QUEUE_SLOTS: usize = 128;
 
 /// How long a wait polls before it parks its thread.
 const POLL: Duration = Duration::from_micros(200);

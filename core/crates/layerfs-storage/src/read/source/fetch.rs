@@ -105,7 +105,7 @@ pub(crate) struct Fetch {
     pub(super) published: RefCell<Published>,
     /// A Save's last publication held for its caller's transaction
     /// (`held.rs`), served to every read before the caches and the Store.
-    pub(super) held: RefCell<Option<super::held::Held>>,
+    pub(super) held: RefCell<Vec<(u64, super::held::Held)>>,
     /// Set while a Save, or a reader that continues one, reads.
     pub(super) serve_published: Cell<bool>,
     /// Set only during a remote Save's canonical reads.
@@ -171,7 +171,7 @@ impl Fetch {
             descriptors: RefCell::new(BTreeMap::new()),
             signatures: RefCell::new(None),
             published: RefCell::new(Published::default()),
-            held: RefCell::new(None),
+            held: RefCell::new(Vec::new()),
             serve_published: Cell::new(false),
             compact_inode_packs: Cell::new(false),
             paired_inode_values: Cell::new(false),
