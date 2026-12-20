@@ -72,6 +72,7 @@ test("every call, argument and option of the table is in the typings", () => {
     "file.edit.old_string": "string | readonly string[]",
     "file.edit.new_string": "string | readonly string[]",
     "file.grep.paths": "readonly string[]",
+    "file.glob.patterns": "readonly string[]",
   };
   for (const spec of table) {
     const block = types.split(`export interface ${pascal(spec.family)}Family {\n`)[1].split("\n}\n")[0];
@@ -98,7 +99,10 @@ test("every call, argument and option of the table is in the typings", () => {
     const declared = types.slice(at + declaration.length).split("\n}\n")[0];
     const wanted = spec.options.map((opt) => {
       const key = `${spec.family}.${spec.call}.${opt.name}`;
-      const type = FILE_OPTION[key] ?? (opt.kind === "function" ? FUNCTION[opt.name] : ARGUMENT[opt.kind]);
+      // a text option the shell takes more than once (repeat) is one text
+      // or a list of them, as scripts/node-types.mjs writes it
+      const repeated = opt.kind === "text" && opt.repeat ? "string | readonly string[]" : undefined;
+      const type = FILE_OPTION[key] ?? repeated ?? (opt.kind === "function" ? FUNCTION[opt.name] : ARGUMENT[opt.kind]);
       assert.ok(type, `${spec.family}.${spec.call}: no typings for ${opt.kind} option ${opt.name}`);
       return `  ${opt.name}${opt.required ? "" : "?"}: ${type};`;
     });
