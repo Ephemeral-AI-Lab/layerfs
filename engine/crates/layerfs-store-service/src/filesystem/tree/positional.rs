@@ -209,13 +209,15 @@ pub fn stat(cached: &Cached, snap: &Snap, path: &str, entry: Option<EntryFacts>)
 /// `paging` (limit, offset) from the caller.
 ///
 /// The call's shared listing reader supplies previously decoded pages to the
-/// directory and inode lookups.
+/// directory and inode lookups. `seen` drops the hidden entries; a caller that
+/// already counted the directory's hidden children passes `None` when it found
+/// none, since then no listed entry is hidden.
 pub fn list(
     pages: &dyn AuthenticatedObjects,
     snap: &Snap,
     path: &str,
     entry: Option<EntryFacts>,
-    seen: &Visibility,
+    seen: Option<&Visibility>,
     paging: Arg<(usize, u64)>,
     mut after: Option<PathName>,
 ) -> Answer {
@@ -245,10 +247,10 @@ pub fn list(
         .map_err(args::content)?;
         let mut taken = Vec::new();
         for (name, serial) in &page.entries {
-            if seen
-                .hidden(&layerfs_content::compare::tree::join(path, name))
-                .is_some()
-            {
+            if seen.is_some_and(|seen| {
+                seen.hidden(&layerfs_content::compare::tree::join(path, name))
+                    .is_some()
+            }) {
                 continue;
             }
             if skipped < pos {
@@ -277,19 +279,16 @@ pub fn list(
                 break;
             }
             spent += cost;
-            taken.push((name, *serial));
+            taken.push((name, joined, *serial));
         }
         // The page's entries are looked up together, one descent per level.
-        let serials: Vec<u64> = taken.iter().map(|(_, serial)| *serial).collect();
+        let serials: Vec<u64> = taken.iter().map(|(_, _, serial)| *serial).collect();
         let values = snap.tree.values(pages, &serials).map_err(args::content)?;
-        for ((name, serial), value) in taken.into_iter().zip(values) {
+        for ((name, joined, serial), value) in taken.into_iter().zip(values) {
             let value = value.ok_or_else(|| args::failed("missing bound inode"))?;
             items.push(SdkValue::map([
                 ("name", SdkValue::text(name.as_str())),
-                (
-                    "path",
-                    SdkValue::text(layerfs_content::compare::tree::join(path, name)),
-                ),
+                ("path", SdkValue::text(joined)),
                 ("type", SdkValue::text(kind_name(value.kind))),
                 ("inode", SdkValue::Int(serial as i64)),
             ]));

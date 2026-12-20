@@ -61,10 +61,19 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
             &seen,
             query::result_page(args)?,
         )
+        .map(|value| visibility::settle(value, &seen, removed))
     } else {
-        positional::list(&pages, &snap, &path, entry, &seen, paging(args), after)
-    }
-    .map(|value| visibility::settle(value, &seen, removed));
+        // A zero count is exact for this snapshot's listing: `checked` refused
+        // a hidden directory, so only a child's own marker could hide an
+        // entry, and the count looked up every such marker's name.
+        let filter = (removed > 0).then_some(&seen);
+        positional::list(&pages, &snap, &path, entry, filter, paging(args), after).map(|value| {
+            match filter {
+                Some(seen) => visibility::settle(value, seen, removed),
+                None => visibility::with_removed_count(value, removed),
+            }
+        })
+    };
     results::pin(
         &service.store,
         &snap,

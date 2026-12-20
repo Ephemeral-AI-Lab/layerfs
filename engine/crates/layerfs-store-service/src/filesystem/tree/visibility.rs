@@ -373,3 +373,13 @@ pub fn settle(mut value: SdkValue, visibility: &Visibility, removed: i64) -> Sdk
     }
     value
 }
+
+/// The answer of a listing whose every entry is visible: only the top-level
+/// `removed_count` is added, as [`settle`] adds it after dropping the hidden
+/// entries, with no per-entry predicate.
+pub fn with_removed_count(mut value: SdkValue, removed: i64) -> SdkValue {
+    if let SdkValue::Map(fields) = &mut value {
+        fields.push(("removed_count".into(), SdkValue::Int(removed)));
+    }
+    value
+}
