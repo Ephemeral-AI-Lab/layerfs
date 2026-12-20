@@ -118,16 +118,23 @@ const SQLITE: &[Pin] = &[
 // the writer's startup flight (`commit_texts`), so a Commit parses none of
 // them at first use; statements are unchanged. adds 29 to 28 trips;
 // edits and one unchanged.
+// #345 (layerfs-project#342) publishes a captured wave on a publication peer
+// while the Save prepares the next: a Save of more than one wave opens one,
+// whose work the writer counts. Its backend check (one trip, one statement),
+// its first preparation of the pack and row statements (one trip) and the
+// wave's second flight (one trip: the rows wait for the previous wave) add
+// 3 trips and 1 statement to construct in edits and adds; one sends a
+// single wave on the writer, unchanged. Saved objects and roots unchanged.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[24, 28], [3, 3], [0, 0], [0, 0], [28, 41], [1, 1]],
+        work: [[27, 29], [3, 3], [0, 0], [0, 0], [31, 42], [1, 1]],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
     },
     Pin {
         scenario: "adds",
-        work: [[18, 23], [9, 9], [0, 0], [0, 0], [28, 43], [0, 0]],
+        work: [[21, 24], [9, 9], [0, 0], [0, 0], [31, 44], [0, 0]],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },

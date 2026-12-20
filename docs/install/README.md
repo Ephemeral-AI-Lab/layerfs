@@ -123,36 +123,30 @@ rest of this guide then reads `release` for `debug`.
 Skip this step if the [table above](#what-you-need) says you need only the command,
 or the command and `layerfs-daemon`.
 
-The bundle is built in Docker by [`tools/linux_bundle.py`](../../tools/linux_bundle.py),
-with build resources registered by [`tools/worktree.py`](../../tools/worktree.py).
-Registration names three Docker images and never pulls them, so pull them first.
-These public images work (tested on macOS arm64):
+The bundle is built in Docker by [`tools/linux_bundle.py`](../../tools/linux_bundle.py).
+It uses two Docker images and never pulls them, so pull them first. These public
+images work (tested on macOS arm64) and are its defaults:
 
 ```bash
 docker pull rust:1.85.1-bookworm
 docker pull node:24-bookworm
 ```
 
-| Image | What it is for |
-| --- | --- |
-| build (`rust:1.85.1-bookworm`) | builds the Linux binaries; any Debian image with Rust 1.85.1 for your machine's architecture, which names the bundle |
-| sandbox (`node:24-bookworm`) | the root Sandbox commands see, saved into the bundle; any Linux image of your architecture |
-| runtime (`node:24-bookworm`) | not used by the bundle, but `register` needs one; any local image |
+| Image | Option | What it is for |
+| --- | --- | --- |
+| build (`rust:1.85.1-bookworm`) | `--build-image` | builds the Linux binaries; any Debian image with Rust 1.85.1 for your machine's architecture, which names the bundle |
+| sandbox (`node:24-bookworm`) | `--sandbox-image` (`seal`) | the root Sandbox commands see, saved into the bundle; any Linux image of your architecture |
 
-Register the clone, fetch its dependencies, then build and seal, one command at a
-time, from the clone's folder:
+Fetch the dependencies, then build and seal, one command at a time, from the
+clone's folder:
 
 ```bash
-python3 tools/worktree.py register --worktree "$PWD" --owner "$USER" \
-  --build-image rust:1.85.1-bookworm --runtime-image node:24-bookworm \
-  --sandbox-image node:24-bookworm
-# prints the path of this clone's resources.json: use it as R below
-python3 tools/worktree.py prepare --resources R --platform linux
-python3 tools/linux_bundle.py daemon --resources R
-python3 tools/linux_bundle.py worker --resources R
-python3 tools/linux_bundle.py helper --resources R
-python3 tools/linux_bundle.py runtime --resources R
-python3 tools/linux_bundle.py seal --resources R --dest "$PWD/target"
+python3 tools/linux_bundle.py fetch
+python3 tools/linux_bundle.py daemon
+python3 tools/linux_bundle.py worker
+python3 tools/linux_bundle.py helper
+python3 tools/linux_bundle.py runtime
+python3 tools/linux_bundle.py seal --dest "$PWD/target"
 ```
 
 `--dest` must be an absolute path. On an Apple silicon Mac, the steps took
@@ -160,15 +154,17 @@ python3 tools/linux_bundle.py seal --resources R --dest "$PWD/target"
 
 Each build step stops at its time limit (120 s by default, `--timeout` up to 300).
 If a step stops there, run the same command again: Cargo keeps what it already
-built. `runtime` and `prepare` need the network; the other steps run offline.
+built. `fetch` and `runtime` need the network; the other steps run offline.
 `seal` refuses unless the three build steps built the source the clone has now.
+Cargo runs with 6 jobs; `--jobs` sets another count.
 
-The sealed bundle lands in `target/bundle/linux-<arch>/`, where the `layerfs` in
-`target/debug/` finds it. A bundle sealed from another commit is refused as
-`Unavailable`: after you pull new source, build and seal again.
-
-[Parallel worktrees](../develop/parallel-worktrees.md) explains the registration and
-its state folder (`~/.cache/layerfs-worktrees`).
+The Linux build keeps its own Cargo home and step records in `target/linux-bundle/`,
+and its Cargo target in the Docker volume `layerfs-linux-bundle-<clone hash>-target`
+(a bind mount on Docker Desktop keeps only whole seconds of the file times Cargo
+sets, which would rebuild part of the tree on every run), so the next build after a
+pull is warm. The sealed bundle lands in `target/bundle/linux-<arch>/`,
+where the `layerfs` in `target/debug/` finds it. A bundle sealed from another
+commit is refused as `Unavailable`: after you pull new source, build and seal again.
 
 ## 4. Put LayerFS on your PATH and name yourself
 
@@ -314,9 +310,10 @@ project, Branches, a Workspace and a Commit.
 ## Remove what the install made
 
 - The clone, and the LayerFS root (`~/.layerfs`, or your `LAYERFS_ROOT`).
-- From step 3: the registration's state in `~/.cache/layerfs-worktrees/<id>` and its
-  two Docker volumes, `lfs-dev-<id>-target` and `lfs-dev-<id>-cargo`
-  ([cleanup](../develop/cleanup.md)).
+- From step 3: the Docker volume `layerfs-linux-bundle-<clone hash>-target`
+  (`docker volume ls --filter label=dev.layerfs.linux-bundle.clone` lists it with
+  the clone it belongs to), and the two images you pulled; the rest is in the
+  clone's `target/linux-bundle/`.
 - From the `docker` machine: `layerfs machine stop docker`, then its container
   `layerfs-<home id>-docker`, its volume `layerfs-<home id>-docker-data` and the
   `layerfs-cache/sandbox:<digest>` image.

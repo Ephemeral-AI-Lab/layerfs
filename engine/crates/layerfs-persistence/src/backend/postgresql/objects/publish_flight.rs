@@ -20,6 +20,14 @@ use std::{collections::BTreeSet, sync::atomic::Ordering};
 /// are independently bounded by the existing publication row limit.
 const PACK_BYTES: usize = 4 * 1024 * 1024;
 
+/// [`run_ordered`] takes any validated batch (at most the publication
+/// bytes): its packs go out as several statements, each at most
+/// `STATEMENT_PACK_BYTES`, so a wave of large packs uploads before its turn
+/// to commit too, instead of uploading on the COPY path once it is (#342).
+pub(crate) fn eligible_ordered(session: &Session) -> Result<bool, BackendError> {
+    Ok(session.incarnation.load(Ordering::SeqCst) != 0 && !session.admission.held_by_caller()?)
+}
+
 pub(crate) fn eligible(session: &Session, batch: &Publication) -> Result<bool, BackendError> {
     Ok(batch
         .packs
@@ -113,6 +121,102 @@ fn send(
     })?;
     session.count_fused(outcome.is_ok());
     outcome
+}
+
+/// [`run`] as two flights of one transaction, on a publication peer (#342):
+/// `BEGIN`, the fence and the pack bodies go out at once and leave the
+/// transaction open; the lane, the rows and `COMMIT` go out only once
+/// `after`, the previous wave's publication, answers that it committed. So
+/// waves sent on several sessions upload together and commit in the order
+/// they were sent, as one session would commit them. A previous wave that
+/// did not commit, or whose outcome is unknown, rolls this one back before
+/// its rows are sent (`Cancelled`: nothing of it applied).
+pub(crate) fn run_ordered(
+    session: &Session,
+    batch: &Publication,
+    after: Option<std::sync::mpsc::Receiver<bool>>,
+) -> Result<Published, BackendError> {
+    let generation = session.incarnation.load(Ordering::SeqCst);
+    let schema = session.settings.schema.as_str();
+    let nonce = nonce();
+    let begin = format!(
+        "{}; SELECT CASE WHEN g IS NULL THEN (32768 + (g IS NULL)::int)::smallint::int \
+         ELSE 1/(g={generation})::int END FROM \
+         (SELECT (SELECT catalog_incarnation FROM {schema}.history_meta WHERE id=1) AS g) m; \
+         SELECT set_config('layerfs.attempt','{nonce}',true)",
+        session.settings.publish_begin()
+    );
+    let check = format!(
+        "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
+    );
+    let lane = format!("{check}; {}", Settings::lane_row(schema));
+    let pack_sql = PACK.replace("{s}", schema);
+    let row_sql = ROWS.replace("{s}", schema);
+    let built = pack_statements(&batch.packs).map_err(|_| BackendError::Integrity)?;
+    let pack_params: Vec<Vec<&(dyn ToSql + Sync)>> = built
+        .iter()
+        .map(|(values, _)| {
+            let mut params: Vec<&(dyn ToSql + Sync)> =
+                values.iter().map(|value| &**value).collect();
+            params.push(&nonce);
+            params
+        })
+        .collect();
+    let mut upload = vec![Request::Simple(&begin)];
+    for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
+        upload.push(Request::Statement {
+            sql: &pack_sql,
+            params,
+            bytes: pack_bytes + nonce.len() as u64,
+        });
+    }
+    let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;
+    let allow_existing = true;
+    let mut rows: Vec<&(dyn ToSql + Sync)> = row_values.iter().map(|value| &**value).collect();
+    rows.extend([&nonce as &(dyn ToSql + Sync), &allow_existing]);
+    let register = [
+        Request::Simple(&lane),
+        Request::Statement {
+            sql: &row_sql,
+            params: &rows,
+            bytes: row_bytes + nonce.len() as u64 + 1,
+        },
+        Request::Simple(&check),
+        Request::Simple("COMMIT"),
+    ];
+    // In the replies of both flights together, the rows' reply follows the
+    // upload's and the lane's.
+    let row_index = upload.len() + 1;
+    let release = barrier_leftover(schema);
+    session.decided_turn(|turn| {
+        let prepared = turn.prepare_unit(&[pack_sql.as_str(), row_sql.as_str()])?;
+        let (uploaded, trusted) =
+            turn.send_in_unit(&prepared, &upload, true, &release, |replies, trusted| {
+                let unknown = !trusted;
+                ((replies, trusted), unknown)
+            })?;
+        if !trusted || uploaded.iter().any(Result::is_err) {
+            let verdict = decide(batch, &uploaded, trusted, row_index);
+            turn.count_unit(false);
+            return Err(verdict.err().unwrap_or(BackendError::Unknown));
+        }
+        // The turn's end rolls the open transaction back.
+        if let Some(after) = after {
+            if after.recv() != Ok(true) {
+                return Err(BackendError::Cancelled);
+            }
+        }
+        let outcome =
+            turn.send_in_unit(&prepared, &register, false, &release, |replies, trusted| {
+                let mut all = uploaded;
+                all.extend(replies);
+                let verdict = decide(batch, &all, trusted, row_index);
+                let unknown = verdict == Err(BackendError::Unknown);
+                (verdict, unknown)
+            })?;
+        turn.count_unit(outcome.is_ok());
+        outcome
+    })
 }
 
 fn decide(

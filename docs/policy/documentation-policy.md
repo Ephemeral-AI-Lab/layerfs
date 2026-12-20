@@ -32,7 +32,7 @@
   updates, the measurement workflow, benchmark rules and report template, and
   the release and documentation policies.
 - `docs/develop/` is how to work on LayerFS itself: the cluster-one and
-  CAS/CDC handbooks, optimization, test speed, parallel worktrees, cleanup
+  CAS/CDC handbooks, optimization, test speed, cleanup
   and npm publishing.
 - `docs/concepts.md` and `docs/prior-art.md` explain LayerFS's ideas and
   how it relates to earlier systems.

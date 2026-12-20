@@ -6,8 +6,8 @@ mod persistence;
 pub use object_key::ObjectKey;
 pub use pack_read::persisted::PersistedPack;
 pub use persistence::{
-    GroupRead, GroupReadAnswer, PackPersistence, PersistenceError, Publication, Published,
-    PublishedPack, Reserve, Reserved,
+    previous_committed, GroupRead, GroupReadAnswer, PackPersistence, PersistenceError, Publication,
+    Published, PublishedPack, Reserve, Reserved,
 };
 
 pub use pack_read::selection::{

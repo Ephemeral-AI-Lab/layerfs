@@ -1581,6 +1581,33 @@ completion or rollback and lane cleanup withhold unused allocations. Save
 finish and final fused history publication use their respective existing
 registration paths.
 
+**Publication peers (#342, #345).** A captured Save publishes its waves on
+publication peers while it prepares the next ([physical storage](../../core/physical-storage/README.md#saves)).
+A peer is a connection of its own that shares the writer session's
+generation fence and takes the Store lane for each publication itself. The
+Save owns it through a `PublicationLease`: no other Save uses or closes it,
+and dropping the lease closes it. At most `PUBLICATION_PEERS` (4) are open
+on one writer session for every Save together; past that,
+`publication_lease` answers `None` at once and the Save publishes on the
+writer. On a peer, `run_ordered` sends `BEGIN`, the fence and the pack
+bodies (statements of at most `STATEMENT_PACK_BYTES`) at once and leaves the
+transaction open; the lane, the rows and `COMMIT` go out only once the
+previous wave's publication answers that it committed, so waves upload
+together and commit in the order they were sent. A previous wave that did
+not commit, or whose outcome is unknown, rolls the next back before its rows
+are sent. Registration runs with `SET LOCAL jit TO off`: a connection's
+first executions of the rows statement were planned above `jit_above_cost`
+and spent ~200 ms compiling a statement that runs in a few.
+
+A peer has its own admission: its publication does not queue in the writer
+session's FIFO turn, which waits with no time limit. It waits for the lane
+row under `lock_timeout`, as a writer in another process does, so another
+Save's lane hold on the same daemon that outlasts the timeout makes the
+wave `Busy` and its Save fails. A peer holds the lane row only from its lane
+statement to `COMMIT`, never while it waits for the previous wave.
+
+[Publication peers](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs)
+
 **Namespace Init's Saves (#818 I3c).** Init's three Saves (prerequisite,
 files, tree) are built with `Save::publishing_in_flights`, a flag of their
 own apart from captured output: every publication, finish included, goes

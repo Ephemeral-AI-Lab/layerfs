@@ -46,7 +46,7 @@ impl State<'_> {
         self.packer
             .flush_if_contains(&advisory, &mut self.next_pack, self.pack_end)?;
         let mut physical_candidates = advisory.clone();
-        let mut full = None;
+        let mut full = self.take_ahead(object.id())?;
         let mut ring_lost = false;
         let sig = if PackLane::for_role(object.role()) == PackLane::WholeFile {
             let sig = signature(raw_payload(object.canonical(), object.role())?);
@@ -66,13 +66,16 @@ impl State<'_> {
             if proposed
                 .is_some_and(|id| self.packer.pending(id) || self.packer.location(id).is_some())
             {
-                let record = prepare_full(
-                    object.canonical(),
-                    object.role(),
-                    &self.storage.capacities(),
-                    &mut self.compression,
-                    &mut self.profile,
-                )?;
+                let record = match full.take() {
+                    Some(record) => record,
+                    None => prepare_full(
+                        object.canonical(),
+                        object.role(),
+                        &self.storage.capacities(),
+                        &mut self.compression,
+                        &mut self.profile,
+                    )?,
+                };
                 if prefix_cannot_win(record.lane, record.record.len())
                     || self.declared_acquired(object.role(), &advisory[..declared])?
                 {
@@ -114,13 +117,15 @@ impl State<'_> {
         };
         // A pending base must have an acknowledged first-wins representation
         // before selection charges its chain cost. A concurrent winner may carry
-        // a deeper PREFIX chain than this producer's private FULL copy.
+        // a deeper PREFIX chain than this producer's private FULL copy. A
+        // captured wave is only sent here, so the waves in flight land first.
         if physical_candidates
             .iter()
             .any(|id| self.packer.location(*id).is_some())
         {
             self.flush_signatures()?;
             self.register_ready(false)?;
+            self.land()?;
         }
         let view = WaveSource {
             fetch: &self.storage.source,
