@@ -50,6 +50,11 @@ path = "tests/standalone/negotiation_flags.rs"
 name = "fuse_user"
 path = "tests/standalone/fuse_user.rs"
 
+# Installs the process's one passthrough copy cache.
+[[test]]
+name = "read_passthrough"
+path = "tests/standalone/read_passthrough.rs"
+
 # Reads the whole process's memory: no other test may share its process.
 [[test]]
 name = "idle_memory"

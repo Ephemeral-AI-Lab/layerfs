@@ -21,9 +21,11 @@
 //!
 //! An object named again after its call is fetched again by a later call, as
 //! a wave read does; within one call it is fetched once and every demand
-//! borrows it. Demands carry their object's slot, so serving a call does no
-//! search. The batcher knows nothing of what an object holds: decoding and
-//! its checks are the consumer's ([`Served`]).
+//! borrows it, lent by the provider
+//! ([`AuthenticatedObjects::lend_canonical_batch`]), so a cached object is not
+//! copied per call (#413). Demands carry their object's slot, so serving a
+//! call does no search. The batcher knows nothing of what an object holds:
+//! decoding and its checks are the consumer's ([`Served`]).
 
 use std::collections::HashMap;
 
@@ -88,7 +90,7 @@ pub struct BatchCounters {
 /// The consumer of a batcher's calls.
 pub trait Served<D> {
     /// Serves `demands` in order; each names its object's index in `objects`.
-    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, D)]) -> ContentResult<()>;
+    fn serve(&mut self, objects: &[&[u8]], demands: &[(usize, D)]) -> ContentResult<()>;
 }
 
 /// Ordered demands grouped into bounded calls; see the module documentation.
@@ -262,31 +264,29 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
     ) -> ContentResult<()> {
         let wanted: Vec<ObjectId> = group.slots.iter().map(|slot| ids[*slot]).collect();
         let payload = scope.child("mapping.payload");
-        let values = match lengths {
-            Some(_) => self
-                .reader
-                .read_canonical_batch_within(&wanted, group.bytes, payload)?,
-            None => self.reader.read_canonical_batch_scoped(&wanted, payload)?,
-        };
-        if values.len() != wanted.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: wanted.len(),
-                returned: values.len(),
-            });
-        }
-        let mut bytes = 0_usize;
-        for (slot, value) in group.slots.iter().zip(&values) {
-            if lengths.is_some_and(|lengths| lengths[*slot] != value.len()) {
-                return Err(ContentError::InvalidRecord("canonical length"));
+        let (reader, counters) = (self.reader, &mut self.counters);
+        let (slots, served) = (&group.slots, &group.served);
+        let within = lengths.map(|_| group.bytes);
+        reader.lend_canonical_batch(&wanted, within, payload, &mut |values| {
+            if values.len() != wanted.len() {
+                return Err(ContentError::BatchCardinality {
+                    requested: wanted.len(),
+                    returned: values.len(),
+                });
             }
-            bytes = bytes.saturating_add(value.len());
-        }
-        let counters = &mut self.counters;
-        counters.calls = counters.calls.saturating_add(1);
-        counters.ids = counters.ids.saturating_add(wanted.len() as u64);
-        counters.max_ids = counters.max_ids.max(wanted.len() as u64);
-        counters.max_bytes = counters.max_bytes.max(bytes as u64);
-        out.serve(&values, &group.served)?;
+            let mut bytes = 0_usize;
+            for (slot, value) in slots.iter().zip(values) {
+                if lengths.is_some_and(|lengths| lengths[*slot] != value.len()) {
+                    return Err(ContentError::InvalidRecord("canonical length"));
+                }
+                bytes = bytes.saturating_add(value.len());
+            }
+            counters.calls = counters.calls.saturating_add(1);
+            counters.ids = counters.ids.saturating_add(wanted.len() as u64);
+            counters.max_ids = counters.max_ids.max(wanted.len() as u64);
+            counters.max_bytes = counters.max_bytes.max(bytes as u64);
+            out.serve(values, served)
+        })?;
         group.clear();
         Ok(())
     }

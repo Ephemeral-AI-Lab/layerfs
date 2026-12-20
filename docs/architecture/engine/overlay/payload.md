@@ -93,6 +93,7 @@ file bytes [file_offset, file_offset+length) of this layer
 | Rule | Source |
 | --- | --- |
 | A regular file this Workspace creates is followed while every byte it gains is an append at its end; the BLAKE3 state (about 2 KiB) is kept in open state | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
+| An append of 64 KiB or more to a file a descriptor holds is queued, shared and not copied, for the engine's one hashing thread, so the WRITE does not wait for BLAKE3; at most 2 MiB per engine are queued, and a window past that bound, a smaller window or a window of a file the same job finishes is hashed by its WRITE. Finishing a digest, and copying a followed state, first waits for its queued windows; a queue nothing follows any more is dropped unhashed | [`hashing.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/hashing.rs) |
 | A write elsewhere, a cell change, a size that differs from the followed length, a second link or a removal ends the following for good | same |
 | When the last descriptor closes, `fs_digest` gets `(inode, sequence, length, digest)`; a metadata-only change at the same size moves the pin; any other row write leaves it stale | same, [`file.rs`](../../../../engine/crates/layerfs-overlay/src/custody/file.rs) |
 | Deleting an inode row deletes the digest when no row of that inode keeps its content sequence | [`inode.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/inode.rs) `drop_inode`, [`kept_rows.rs`](../../../../engine/crates/layerfs-overlay/tests/payload/kept_rows.rs) |
@@ -102,7 +103,7 @@ file bytes [file_offset, file_offset+length) of this layer
 
 | Call | One job | Source |
 | --- | --- | --- |
-| write (inside `apply`) | One `PayloadWrite` of at most `WRITE_WINDOW` (256 KiB): whole cells one slot at a time; a partial cell is one point read and one upsert | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
+| write (inside `apply`) | One `PayloadWrite` of at most `WRITE_WINDOW` (256 KiB): whole cells one slot at a time; a partial cell is one point read and one upsert. A window appended past the length of a layer that was never shrunk reads no shape, and its new rows (one per slot, at most `CELL_PUT_ROWS` = 9) are one multi-row `CELL_PUT` statement | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
 | `source_read` | Current view over an owned `BaseSource`; an orphan reads its own composition | same |
 | `read_file` | A descriptor read window (`FileRead`), valid after the descriptor closes | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | `captured_read` | Sealed view of a capture | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |

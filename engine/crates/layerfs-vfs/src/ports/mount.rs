@@ -293,4 +293,10 @@ pub trait RequestServices: Send + Sync {
     fn reserve_serial(&self) -> Result<Option<u64>, ServiceError>;
     /// Releases one publication ticket after its single reply attempt.
     fn reply_attempted(&self, publication: Publication) -> ServiceFuture<'_, ServiceReply<()>>;
+    /// The Workspace's pins of files its mount reads from local copies
+    /// ([`crate::KernelPins`]). Services without them get no read
+    /// passthrough.
+    fn pins(&self) -> Option<Arc<crate::KernelPins>> {
+        None
+    }
 }

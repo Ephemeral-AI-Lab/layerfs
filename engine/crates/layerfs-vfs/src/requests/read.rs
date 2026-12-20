@@ -18,6 +18,7 @@ pub enum ReadDataInput {
 pub struct KernelData {
     bytes: Bytes,
     logical_len: Option<u64>,
+    inherited: Option<[u8; 32]>,
 }
 enum Bytes {
     /// A file window the visit decided whole, still in its completion.
@@ -34,6 +35,11 @@ impl KernelData {
     /// The regular file's logical length from the same view as these bytes.
     pub fn logical_len(&self) -> Option<u64> {
         self.logical_len
+    }
+    /// The base root every byte was read at, when the inode had no local
+    /// row at the visit: the bytes are then the inode's content at that root.
+    pub fn inherited_root(&self) -> Option<[u8; 32]> {
+        self.inherited
     }
 
     /// One read-only owner visit copies the window's local bytes and names
@@ -105,15 +111,18 @@ impl Custody {
                 .as_ref()
                 .map(|local| local.size)
                 .or(window.length);
+            let inherited = window.local.is_none().then_some(window.root);
             return Ok(Ok(KernelData {
                 bytes: Bytes::Visit(visit),
                 logical_len,
+                inherited,
             }));
         }
         // The request's own copy: the job and its receipt are gone before any
         // provider wait.
         let window = KernelWindow::clone(visit.get());
         drop(visit);
+        let inherited = window.local.is_none().then_some(window.root);
         let base = if window.inherits(offset, link) {
             // One Store reader, admitted outside the owner job.
             Some(self.services.base().await?)
@@ -126,6 +135,7 @@ impl Custody {
             Ok(answer) => Ok(answer.map(|(data, logical_len)| KernelData {
                 bytes: Bytes::Owned(data),
                 logical_len,
+                inherited,
             })),
             Err(error) => Err(self.services.failed_base_read(error.into())),
         }

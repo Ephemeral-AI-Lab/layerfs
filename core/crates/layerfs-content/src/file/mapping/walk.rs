@@ -143,6 +143,13 @@ impl MappingWalk {
         }
     }
 
+    /// Drops the fetched pages the walk has not reached; one is fetched
+    /// again if the walk reaches it. A walk kept between reads holds no
+    /// page bytes ([`super::read::ReadStream`]).
+    pub(crate) fn shed(&mut self) {
+        self.ready = Vec::new();
+    }
+
     fn take_ready(&mut self, key: (ObjectId, bool)) -> Option<Vec<u8>> {
         let at = self.ready.iter().position(|(held, _)| *held == key)?;
         Some(self.ready.swap_remove(at).1)

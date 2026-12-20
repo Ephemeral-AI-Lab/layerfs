@@ -422,11 +422,10 @@ impl BoundWorkspace {
                 // refuses without taking the lane. The held check before the
                 // install repeats it for rows written since (#776 R3).
                 if !changed.is_empty() {
-                    let kernel = options
-                        .writeback
-                        .then_some((snapshot.scope, candidate, root));
+                    let roots = (snapshot.scope, candidate, root);
+                    let kernel = options.writeback.then_some(roots);
                     let overlap = phase(timing, "live.early", || {
-                        self.early_overlap(&changed, kernel)
+                        self.early_overlap(&changed, roots, kernel)
                     })?;
                     if !overlap.is_empty() {
                         return Err(self.live_conflict(snapshot.scope, candidate, root, &overlap));
@@ -510,12 +509,10 @@ impl BoundWorkspace {
                             // The fallback's merge gets the same unheld check
                             // before the lane as a first merge (#776 R3).
                             if !changed.is_empty() {
-                                let kernel =
-                                    options
-                                        .writeback
-                                        .then_some((snapshot.scope, root, again.root));
+                                let roots = (snapshot.scope, root, again.root);
+                                let kernel = options.writeback.then_some(roots);
                                 let overlap = phase(timing, "live.early", || {
-                                    self.early_overlap(&changed, kernel)
+                                    self.early_overlap(&changed, roots, kernel)
                                 })?;
                                 if !overlap.is_empty() {
                                     return Err(self.live_conflict(
@@ -713,11 +710,10 @@ impl BoundWorkspace {
             // overlaps what the merge changed refuses it before anything is
             // published or installed (`live.rs`).
             let held = if candidate != ours {
-                let kernel = options
-                    .writeback
-                    .then_some((snapshot.scope, ours, candidate));
+                let roots = (snapshot.scope, ours, candidate);
+                let kernel = options.writeback.then_some(roots);
                 let (hold, overlap, allowed) =
-                    phase(timing, "live", || self.hold_live(&changed, kernel))?;
+                    phase(timing, "live", || self.hold_live(&changed, roots, kernel))?;
                 if !overlap.is_empty() {
                     drop(hold);
                     drop(lane);

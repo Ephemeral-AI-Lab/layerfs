@@ -1,11 +1,7 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
 use crate::base::streams::{Binding, Sibling, SIBLING_BUDGET_DIVISOR, SIBLING_PREFETCH_MIN_CACHE};
 use crate::cache::CanonicalCache;
-use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
-use layerfs_content::file::mapping::{
-    chunk_canonical_len, decode_node_with_context, ExtentNode, FileState, CHUNK_MAGIC,
-    READ_NAVIGATION_WAVE,
-};
+use layerfs_content::file::mapping::CHUNK_MAGIC;
 use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
 };
@@ -13,7 +9,6 @@ use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
-use std::ops::Range;
 use std::sync::Arc;
 
 pub(super) const DEMAND_IDS: usize = 4096;
@@ -22,45 +17,6 @@ pub(super) const CANONICAL_BYTES: usize = 16 * 1024 * 1024;
 /// Largest object a memory-only read copies. Such a read runs inside an owner
 /// job; a larger object is left to the ordinary demand outside it.
 const RESIDENT_BYTES: usize = 64 * 1024;
-
-/// Bytes a sequential base read fetches past its window (layerfs-project
-/// #97, owner-approved 2026-11-06), so the following windows find their
-/// objects in the cache. The chunks a window lacks are demanded in one
-/// upstream batch, not one read wave at a time.
-const READ_AHEAD: u64 = 8 * 1024 * 1024;
-/// Smallest cache allowance that reads ahead: two windows, the one being
-/// read and the one fetched ahead, so a fetch never evicts the window it
-/// fetched. Read-ahead fetches only when the reader has passed the previous
-/// window, so it never holds more than these two windows per reader (owner
-/// cap: 16 MiB); an allowance follows at most one stream per two windows.
-const READ_AHEAD_CACHE: usize = 2 * READ_AHEAD as usize;
-/// Most chunks one read-ahead demand names: within [`DEMAND_IDS`] and, at
-/// the largest chunk, within [`DEMAND_BYTES`]. When a window lacks more
-/// chunks than this, it is fetched up to this many and its stream records
-/// where that stopped, so the read that passes that point reads ahead again
-/// (layerfs-project#272 P4a, owner sign-off 2026-12-04).
-const AHEAD_IDS: usize = {
-    let by_bytes = DEMAND_BYTES / chunk_canonical_len(MAXIMUM_CHUNK_BYTES);
-    if by_bytes < DEMAND_IDS {
-        by_bytes
-    } else {
-        DEMAND_IDS
-    }
-};
-/// Mapping pages one level of a read-ahead walk demands at most; the window
-/// is cut at the first page past them.
-const AHEAD_PAGES: usize = READ_NAVIGATION_WAVE;
-
-/// One mapping page a read-ahead walk reaches: its identity, whether it is
-/// the root, where it starts and the summary its parent recorded.
-struct Page {
-    id: ObjectId,
-    root: bool,
-    base: u64,
-    bytes: u64,
-    extents: u64,
-    level: u8,
-}
 
 /// Bounded cumulative object observations; no hidden namespace inventory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -111,6 +67,17 @@ pub struct ClientWork {
     /// `read_siblings_verified` fallback because the upstream provider did not
     /// supply pre-verified objects.
     pub default_verified_fallbacks: u64,
+    /// Read-aheads started in the background, behind the read that planned
+    /// them (#413).
+    pub background_read_aheads: u64,
+    /// Read-aheads fetched under custody of their own inside the read that
+    /// continues a stream, with a fresh source (#413): its first, and one
+    /// whenever no fetch behind the reads can run.
+    pub inline_read_aheads: u64,
+    /// Those of `background_read_aheads` and `inline_read_aheads` that
+    /// failed. Each was one attempt: its failure is no read's, and nothing
+    /// is retried.
+    pub read_ahead_failures: u64,
     /// The shared decoded-page cache's hits, misses, evictions and charge.
     pub decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedWork,
 }
@@ -146,16 +113,23 @@ pub trait SiblingReads: Send + Sync {
     }
 }
 
+/// Makes a source over the same Store whose demands have custody of their
+/// own, for a read-ahead that runs in the background (#413).
+pub type FreshSource = Arc<dyn Fn() -> Arc<dyn AuthenticatedObjects + Send + Sync> + Send + Sync>;
+
 /// A runtime-backed authenticated object provider with bounded immutable caching.
 /// Upstream implements its public demand-window/authority contract; allocation
 /// before upstream returns remains that provider's responsibility.
 pub struct CanonicalClient {
-    source: Arc<dyn AuthenticatedObjects + Send + Sync>,
+    pub(super) source: Arc<dyn AuthenticatedObjects + Send + Sync>,
     sibling_reads: Option<Arc<dyn SiblingReads>>,
     pub(super) cache: Arc<CanonicalCache>,
     pub(super) lengths: Option<Arc<dyn crate::FileLengths + Send + Sync>>,
     /// Answers only from the cache: no upstream demand is ever made.
     pub(super) resident: bool,
+    /// Where a background read-ahead gets its source; none reads ahead
+    /// inside the read that plans it.
+    pub(super) fresh: Option<FreshSource>,
 }
 /// The upstream of a memory-only client. It is never asked.
 struct NoUpstream;
@@ -179,6 +153,7 @@ impl CanonicalClient {
             cache,
             lengths: None,
             resident: true,
+            fresh: None,
         }
     }
     /// Selects a cache allowance. A large object can bypass cache without refusal.
@@ -215,11 +190,18 @@ impl CanonicalClient {
             cache,
             lengths,
             resident: false,
+            fresh: None,
         }
     }
     /// Supplies the admitted operation's grouped read port.
     pub fn with_sibling_reads(mut self, reads: Arc<dyn SiblingReads>) -> Self {
         self.sibling_reads = Some(reads);
+        self
+    }
+    /// Lets a sequential read fetch its stream's next window in the
+    /// background, through a source `fresh` makes for each fetch (#413).
+    pub fn with_fresh_source(mut self, fresh: FreshSource) -> Self {
+        self.fresh = Some(fresh);
         self
     }
 
@@ -388,214 +370,6 @@ impl CanonicalClient {
     /// Bounded cumulative acquisition counters and logical cache charge.
     pub fn diagnostics(&self) -> ContentResult<ClientWork> {
         self.cache.diagnostics()
-    }
-    /// What a base read of `start..end` of chunked content `root` (of
-    /// `length` bytes) should fetch ahead, if anything. A read that continues
-    /// a followed stream ([`Streams`]) and passes what it already fetched
-    /// fetches the rest of its own range and up to [`READ_AHEAD`] bytes past
-    /// it ([`Self::read_ahead`]), so the windows after it are served from the
-    /// cache; any other read fetches nothing ahead and starts a stream. What
-    /// is fetched ahead is cached like any other object, within the allowance.
-    pub(crate) fn read_through(
-        &self,
-        root: ObjectId,
-        start: u64,
-        end: u64,
-        length: u64,
-    ) -> Option<Range<u64>> {
-        if self.resident {
-            return None;
-        }
-        let mut state = self.state().ok()?;
-        let capacity = state.cache.capacity();
-        if capacity < READ_AHEAD_CACHE {
-            return None;
-        }
-        let until = state
-            .streams
-            .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
-        if end <= until {
-            return None;
-        }
-        let through = end.saturating_add(READ_AHEAD).min(length).max(end);
-        state.streams.fetched(through);
-        // At most one window of the read itself: a larger read fetches the
-        // rest of its own range on demand.
-        Some(until.max(start).max(end.saturating_sub(READ_AHEAD))..through)
-    }
-    /// Places the chunks of `range` of chunked content `state` that the
-    /// cache lacks in the cache, demanded in one upstream batch, and returns
-    /// where that stopped: `range.end`, or the first page or chunk past the
-    /// cuts. The mapping pages on the way are demanded a level at a time, at
-    /// most [`AHEAD_PAGES`] per level, and at most [`AHEAD_IDS`] chunks the
-    /// cache lacks are fetched, each named once. Nothing is written anywhere
-    /// and no fetched byte is held past the call except in the cache. A
-    /// failure fails the read that asked for it.
-    pub(crate) fn read_ahead(&self, state: FileState, range: Range<u64>) -> ContentResult<u64> {
-        let mut level = vec![Page {
-            id: state.mapping_root,
-            root: true,
-            base: 0,
-            bytes: state.logical_len,
-            extents: state.extent_count,
-            level: state.tree_level,
-        }];
-        let mut end = range.end;
-        let mut reached = Vec::new();
-        while !level.is_empty() {
-            let mut pages = Vec::with_capacity(level.len().min(AHEAD_PAGES));
-            for page in level {
-                let page_end = page
-                    .base
-                    .checked_add(page.bytes)
-                    .ok_or(ContentError::LengthOverflow)?;
-                if page_end <= range.start || page.base >= end {
-                    continue;
-                }
-                if pages.len() == AHEAD_PAGES {
-                    end = page.base;
-                    break;
-                }
-                pages.push(page);
-            }
-            let ids: Vec<ObjectId> = pages.iter().map(|page| page.id).collect();
-            let values = self.read_canonical_batch(&ids)?;
-            level = Vec::new();
-            for (page, value) in pages.iter().zip(values) {
-                let node = decode_node_with_context(&value, page.root)?;
-                if node.level() != page.level
-                    || node.logical_len() != page.bytes
-                    || node.extent_count() != page.extents
-                {
-                    return Err(ContentError::InvalidRecord("mapping page summary"));
-                }
-                match node {
-                    ExtentNode::Leaf { extents, .. } => {
-                        let mut at = page.base;
-                        for extent in extents {
-                            let next = at
-                                .checked_add(u64::from(extent.logical_length()))
-                                .ok_or(ContentError::LengthOverflow)?;
-                            if at < end && next > range.start {
-                                reached.push((at, extent.payload_object_id()));
-                            }
-                            at = next;
-                        }
-                    }
-                    ExtentNode::Branch { children, .. } => {
-                        let child_level = page
-                            .level
-                            .checked_sub(1)
-                            .ok_or(ContentError::MappingDepthExceeded)?;
-                        let (mut bytes, mut extents) = (0_u64, 0_u64);
-                        for child in children {
-                            level.push(Page {
-                                id: child.child_object_id,
-                                root: false,
-                                base: page
-                                    .base
-                                    .checked_add(bytes)
-                                    .ok_or(ContentError::LengthOverflow)?,
-                                bytes: child
-                                    .cumulative_logical_end
-                                    .checked_sub(bytes)
-                                    .ok_or(ContentError::InvalidRecord("mapping branch order"))?,
-                                extents: child
-                                    .cumulative_extent_end
-                                    .checked_sub(extents)
-                                    .ok_or(ContentError::InvalidRecord("mapping branch order"))?,
-                                level: child_level,
-                            });
-                            bytes = child.cumulative_logical_end;
-                            extents = child.cumulative_extent_end;
-                        }
-                    }
-                }
-            }
-        }
-        let mut chunks = Vec::new();
-        {
-            let (cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
-            for (at, id) in reached {
-                if cached.cache.within(id, usize::MAX) || !seen.insert(id) {
-                    continue;
-                }
-                if chunks.len() == AHEAD_IDS {
-                    end = at;
-                    break;
-                }
-                chunks.push(id);
-            }
-        }
-        self.fetch_ahead(&chunks)?;
-        Ok(end)
-    }
-    /// After a successful [`Self::read_ahead`] planned up to `planned` for
-    /// the read of `root` that ended at `read`: its stream has fetched only
-    /// up to `stop`, so the read that passes `stop` reads ahead again. A
-    /// failed read-ahead leaves the stream as [`Self::read_through`]
-    /// recorded it: nothing is retried.
-    pub(crate) fn read_ahead_stopped(&self, root: ObjectId, planned: u64, read: u64, stop: u64) {
-        if let Ok(mut state) = self.state() {
-            state.streams.stopped(root, planned, read, stop);
-        }
-    }
-    /// Demands the `ids` the cache lacks in one upstream batch and caches
-    /// them, each checked against the identity demanded for it, as any
-    /// demanded object is; a failed batch caches none.
-    pub(super) fn fetch_ahead(&self, ids: &[ObjectId]) -> ContentResult<()> {
-        let wanted: Vec<ObjectId> = {
-            let mut state = self.state()?;
-            let wanted: Vec<ObjectId> = ids
-                .iter()
-                .copied()
-                .filter(|id| !state.cache.within(*id, usize::MAX))
-                .collect();
-            if !wanted.is_empty() {
-                state.work.cache_misses =
-                    state.work.cache_misses.saturating_add(wanted.len() as u64);
-                state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
-            }
-            wanted
-        };
-        if wanted.is_empty() {
-            return Ok(());
-        }
-        // No cache lock spans transport, provider service or authentication.
-        let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
-        let fetched = self.source.read_verified_batch(&wanted)?;
-        let fallbacks =
-            layerfs_content::object::default_verified_fallbacks().saturating_sub(fallbacks_before);
-        if fetched.len() != wanted.len() {
-            return Err(ContentError::BatchCardinality {
-                requested: wanted.len(),
-                returned: fetched.len(),
-            });
-        }
-        let mut bytes = 0_usize;
-        for (id, value) in wanted.iter().zip(&fetched) {
-            check_verified(*id, value)?;
-            bytes = bytes
-                .checked_add(value.len())
-                .ok_or(ContentError::LengthOverflow)?;
-            if bytes > DEMAND_BYTES {
-                return Err(ContentError::BoundedCapacityExceeded {
-                    what: "base read-ahead bytes",
-                    limit: DEMAND_BYTES as u64,
-                    actual: bytes as u64,
-                });
-            }
-        }
-        let mut state = self.state()?;
-        let mut observed = Acquired::default();
-        for (id, value) in wanted.into_iter().zip(fetched) {
-            let evictions = state.cache.insert(id, value.as_bytes());
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
-            observed.add(value.as_bytes());
-        }
-        observed.default_verified_fallbacks = fallbacks;
-        observed.record(&mut state.work);
-        Ok(())
     }
     /// Whether this client answers from memory only.
     pub(crate) const fn is_resident(&self) -> bool {
@@ -767,9 +541,72 @@ impl AuthenticatedObjects for CanonicalClient {
             self.source.read_verified_batch_within(misses, left, scope)
         })
     }
+
+    /// A call whose objects are all cached is lent the cache's own bytes,
+    /// shared out of the cache lock instead of copied (#413), with the hits,
+    /// recency and bounds a demand of them has; a call with any miss is one
+    /// demand, as [`Self::read_canonical_batch`].
+    fn lend_canonical_batch(
+        &self,
+        ids: &[ObjectId],
+        bytes: Option<usize>,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+        serve: &mut dyn FnMut(&[&[u8]]) -> ContentResult<()>,
+    ) -> ContentResult<()> {
+        let limit = bytes.map_or(DEMAND_BYTES, |bytes| bytes.min(DEMAND_BYTES));
+        if let Some(lent) = self.lend_cached(ids, limit)? {
+            let lent: Vec<&[u8]> = lent.iter().map(|value| value.as_slice()).collect();
+            return serve(&lent);
+        }
+        let values = match bytes {
+            Some(bytes) => self.read_canonical_batch_within(ids, bytes, scope)?,
+            None => self.read_canonical_batch_scoped(ids, scope)?,
+        };
+        let lent: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+        serve(&lent)
+    }
 }
 
 impl CanonicalClient {
+    /// Every one of `ids` from the cache, shared, as [`Self::demand`] serves
+    /// a call with no miss within `limit` bytes: the same hits, recency and
+    /// refusals (#413). `None` when one is not cached, or the call is one a
+    /// demand refuses or a memory-only client would not answer: the caller
+    /// then demands them.
+    fn lend_cached(
+        &self,
+        ids: &[ObjectId],
+        limit: usize,
+    ) -> ContentResult<Option<Vec<Arc<Vec<u8>>>>> {
+        if ids.len() > DEMAND_IDS {
+            return Ok(None);
+        }
+        let mut state = self.state()?;
+        let mut bytes = 0_usize;
+        for id in ids {
+            let Some(length) = state.cache.canonical_len(*id) else {
+                return Ok(None);
+            };
+            if self.resident && length > RESIDENT_BYTES {
+                return Ok(None);
+            }
+            bytes = bytes.saturating_add(length);
+        }
+        if bytes > limit {
+            return Ok(None);
+        }
+        let (mut lent, mut remaining) = (Vec::with_capacity(ids.len()), limit);
+        for id in ids {
+            let value = state
+                .cache
+                .get_shared(*id, remaining)?
+                .ok_or(ContentError::MissingObject)?;
+            remaining -= value.len();
+            state.work.cache_hits = state.work.cache_hits.saturating_add(1);
+            lent.push(value);
+        }
+        Ok(Some(lent))
+    }
     /// One demand: hits from the cache, misses from `upstream` in one
     /// batch, the whole within `limit` canonical bytes; `upstream` is given
     /// what the hits left of it. A miss is hashed where `upstream` read it
@@ -879,7 +716,7 @@ impl CanonicalClient {
 /// A fetched object against the identity demanded for it. The object's own
 /// identity is the hash of its bytes, taken once where they were read, so
 /// nothing is hashed here.
-fn check_verified(id: ObjectId, object: &VerifiedObject) -> ContentResult<()> {
+pub(super) fn check_verified(id: ObjectId, object: &VerifiedObject) -> ContentResult<()> {
     if object.len() > CANONICAL_BYTES {
         return Err(ContentError::ObjectLimitExceeded {
             limit: CANONICAL_BYTES,
@@ -906,14 +743,14 @@ pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {
 }
 
 #[derive(Default)]
-struct Acquired {
+pub(super) struct Acquired {
     authenticated_bytes: u64,
     whole_file_bytes: u64,
     metadata: bool,
-    default_verified_fallbacks: u64,
+    pub(super) default_verified_fallbacks: u64,
 }
 impl Acquired {
-    fn add(&mut self, bytes: &[u8]) {
+    pub(super) fn add(&mut self, bytes: &[u8]) {
         self.authenticated_bytes += bytes.len() as u64;
         if layerfs_content::whole_file_payload(bytes).is_ok_and(|payload| payload.is_some()) {
             self.whole_file_bytes += bytes.len() as u64;
@@ -921,7 +758,7 @@ impl Acquired {
             self.metadata |= is_canonical_metadata(bytes);
         }
     }
-    fn record(self, work: &mut ClientWork) {
+    pub(super) fn record(self, work: &mut ClientWork) {
         work.authenticated_bytes = work
             .authenticated_bytes
             .saturating_add(self.authenticated_bytes);

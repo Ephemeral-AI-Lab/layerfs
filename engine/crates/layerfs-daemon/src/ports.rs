@@ -223,6 +223,9 @@ impl RequestServices for FilesystemPort {
             .failure()?
             .map(|error| Box::new(error) as ServiceError))
     }
+    fn pins(&self) -> Option<Arc<layerfs_vfs::KernelPins>> {
+        Some(self.0.workspace().pins().clone())
+    }
     fn base(&self) -> ServiceFuture<'_, BaseView> {
         Box::pin(async move {
             let client = self.base_client()?;

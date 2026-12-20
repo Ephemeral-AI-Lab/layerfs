@@ -2,6 +2,7 @@
 use super::{accounting::Accounting, terminal};
 use crate::{
     attributes::{refusal, Identity},
+    passthrough::Passthrough,
     RequestDisposition,
 };
 use fuser::{
@@ -25,6 +26,7 @@ pub(super) const TTL: Duration = Duration::from_secs(60);
 pub(super) enum ReadReply {
     Entry(ReplyEntry),
     Attr(ReplyAttr),
+    /// The reply, and whether it opens a directory.
     Open(ReplyOpen, bool),
     Data(ReplyData, u64, u32),
     Link(ReplyData),
@@ -60,6 +62,7 @@ impl ReadReply {
         operation: KernelReadOperation,
         identity: Identity,
         accounting: Arc<Accounting>,
+        passthrough: Arc<Passthrough>,
     ) -> RequestDisposition {
         let (reply, input) = match self {
             Self::Data(reply, offset, length) => (reply, ReadDataInput::File { offset, length }),
@@ -67,16 +70,31 @@ impl ReadReply {
             reply => {
                 return reply
                     .attributes(
-                        services, fence, mount, request, protected, handle, operation, identity,
+                        services,
+                        fence,
+                        mount,
+                        request,
+                        protected,
+                        handle,
+                        operation,
+                        identity,
                         accounting,
+                        passthrough,
                     )
                     .await
             }
+        };
+        let tee = match input {
+            ReadDataInput::File { offset, .. } => handle.map(|handle| (handle, offset)),
+            ReadDataInput::Link => None,
         };
         // Nothing is held in the engine after the visit: the reply ends it.
         match KernelData::read(services, mount, request, protected, handle, input).await {
             Ok(Ok(data)) => {
                 reply.data(data.bytes());
+                if let Some((handle, offset)) = tee {
+                    passthrough.read(handle, offset, data.bytes(), data.inherited_root());
+                }
                 RequestDisposition::Complete
             }
             Ok(Err(reason)) => {
@@ -102,7 +120,10 @@ impl ReadReply {
         operation: KernelReadOperation,
         identity: Identity,
         accounting: Arc<Accounting>,
+        passthrough: Arc<Passthrough>,
     ) -> RequestDisposition {
+        let writable = matches!(operation, KernelReadOperation::Open { writable: true, .. });
+        let opened = services.clone();
         let answer =
             match KernelRead::prepare(services, mount, request, protected, handle, operation).await
             {
@@ -143,7 +164,22 @@ impl ReadReply {
                         std::io::Error::other("successful kernel open has no handle"),
                     ))));
                 };
-                reply.opened(FileHandle(handle), open_flags());
+                if directory {
+                    reply.opened(FileHandle(handle), open_flags());
+                } else {
+                    passthrough
+                        .open(
+                            reply,
+                            &opened,
+                            mount,
+                            value.stat.serial,
+                            handle,
+                            writable,
+                            value.stat.logical_len,
+                            open_flags(),
+                        )
+                        .await;
+                }
             }
             reply => {
                 let attributes = match identity.attributes(&value.stat) {

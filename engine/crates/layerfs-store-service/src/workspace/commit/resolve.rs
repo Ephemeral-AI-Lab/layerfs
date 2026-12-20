@@ -69,7 +69,10 @@
 //!   the merged root and are committed by the next Commit after it.
 //!
 //! A default Workspace's custody keeps the behaviour above: its live check
-//! sees rows alone, and an overlap is put back as unresolved.
+//! sees rows, and an overlap is put back as unresolved. One that overlaps
+//! only files its mount reads from local copies (read passthrough) waits
+//! like the writeback install above: refused with the Commit's own
+//! `LiveConflict`, the publication known.
 use crate::store::{BoundWorkspace, CapturedConstruction, CommitFailure, CommitPhase};
 use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_history::{
@@ -379,21 +382,29 @@ impl BoundWorkspace {
             .map_err(|error| failed(format!("validate: {error:?}")))?;
         let held = match &kept.merged_over {
             Some((ours, changed)) => {
-                let kernel = kept.writeback.then_some((target.scope, *ours, candidate));
+                let roots = (target.scope, *ours, candidate);
+                let kernel = kept.writeback.then_some(roots);
                 let check = |error| failed(format!("live check: {error:?}"));
                 // Unheld first: the kernel may release what blocked it.
-                let early = self.early_overlap(changed, kernel).map_err(check)?;
+                let early = self.early_overlap(changed, roots, kernel).map_err(check)?;
                 if kept.writeback && !early.is_empty() {
                     if !self.row_overlap(changed).map_err(check)?.is_empty() {
                         return Ok(Installed::Merge);
                     }
                     return Err(self.waiting(kept, known(), *ours, candidate, &early));
                 }
-                let (hold, overlap, allowed) = self.hold_live(changed, kernel).map_err(check)?;
+                let (hold, overlap, allowed) =
+                    self.hold_live(changed, roots, kernel).map_err(check)?;
                 if kept.writeback && !overlap.is_empty() {
                     if !self.row_overlap(changed).map_err(check)?.is_empty() {
                         return Ok(Installed::Merge);
                     }
+                    drop(hold);
+                    return Err(self.waiting(kept, known(), *ours, candidate, &overlap));
+                }
+                if !overlap.is_empty() && self.row_overlap(changed).map_err(check)?.is_empty() {
+                    // Only files a mount reads from local copies: the
+                    // install waits for those opens to close.
                     drop(hold);
                     return Err(self.waiting(kept, known(), *ours, candidate, &overlap));
                 }

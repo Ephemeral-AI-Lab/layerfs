@@ -6,7 +6,7 @@ use super::{
     reply::ReadReply,
     state::KernelFilesystem,
 };
-use crate::RequestDisposition;
+use crate::{passthrough::Passthrough, RequestDisposition};
 use fuser::{
     AccessFlags, BsdFileFlags, CopyFileRangeFlags, Errno, FileHandle, Filesystem, INodeNo,
     IoctlFlags, KernelConfig, LockOwner, OpenAccMode, OpenFlags, PollEvents, PollFlags,
@@ -38,7 +38,9 @@ fn absent() -> Errno {
 
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let negotiated = crate::mount::negotiate(config, self.writeback)?;
+        let negotiated =
+            crate::mount::negotiate(config, self.writeback, self.passthrough.wanted())?;
+        self.passthrough.negotiated(negotiated.passthrough);
         self.negotiation
             .set(negotiated)
             .map_err(|_| io::Error::other("duplicate kernel initialization"))
@@ -186,6 +188,10 @@ impl Filesystem for KernelFilesystem {
         reply: ReplyEmpty,
     ) {
         let _timed = self.accounting.timed(Opcode::Release);
+        // The kernel left the handle's open mode before sending RELEASE.
+        // A copy this handle fed is filled after the close, or given up when
+        // the RELEASE goes no further.
+        let gaps = self.passthrough.released(handle.0);
         let Some((permit, reply)) =
             self.receive_reply(Opcode::Release, 0, reply, ReplyEmpty::error)
         else {
@@ -203,7 +209,11 @@ impl Filesystem for KernelFilesystem {
                     let serial =
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
                     let services = services.request(&fence)?;
-                    drop(services.close_file(mount, serial, handle.0).await?);
+                    let closed = services.close_file(mount, serial, handle.0).await;
+                    if let Some(gaps) = gaps {
+                        Passthrough::fill(gaps, &services).await;
+                    }
+                    drop(closed?);
                     Ok::<_, layerfs_vfs::ports::mount::ServiceError>(())
                 }
                 .await;
@@ -355,6 +365,19 @@ impl Filesystem for KernelFilesystem {
         let Some((serial, reply)) = self.serial(inode, reply, MutationReply::error) else {
             return;
         };
+        // A file the kernel reads from a local copy never changes size
+        // (`passthrough.rs`): refused like a writer of a running program. An
+        // admitted size change is in flight for passthrough until replied.
+        let resizing = match size {
+            Some(_) => match self
+                .passthrough
+                .resize(serial, handle.map(|handle| handle.0))
+            {
+                Ok(resizing) => resizing,
+                Err(()) => return self.refused(reply, MutationReply::error, Errno::ETXTBSY),
+            },
+            None => None,
+        };
         let mtime = match mtime {
             None => None,
             Some(TimeOrNow::Now) => Some(Stamp::Processing),
@@ -374,7 +397,7 @@ impl Filesystem for KernelFilesystem {
         // working after the last name is removed.
         let handle = handle.filter(|_| size.is_some()).map(|handle| handle.0);
         let identity = (self.identity.uid, self.identity.gid);
-        self.mutate(
+        self.mutate_holding(
             permit,
             req.unique().0,
             serial,
@@ -384,6 +407,7 @@ impl Filesystem for KernelFilesystem {
             Box::new(move |now| {
                 write::set_attributes(serial, handle.is_some(), identity, change, now)
             }),
+            resizing,
         );
     }
     fn mknod(
@@ -598,6 +622,10 @@ impl Filesystem for KernelFilesystem {
         let Some((serial, reply)) = self.serial(inode, reply, MutationReply::error) else {
             return;
         };
+        // Bytes of the file change, in flight until replied: an inode passing
+        // through stops (the kernel left passthrough mode before admitting
+        // this writer), and no open registers a copy meanwhile.
+        let writing = self.passthrough.mutating(serial);
         // The one copy of the window.
         if cached {
             self.accounting.store_unit();
@@ -608,7 +636,7 @@ impl Filesystem for KernelFilesystem {
             Position::At(offset)
         };
         let input = write::write(position, data, cached);
-        self.mutate(
+        self.mutate_holding(
             permit,
             req.unique().0,
             serial,
@@ -616,6 +644,7 @@ impl Filesystem for KernelFilesystem {
             None,
             reply,
             Box::new(move |_| input),
+            writing,
         );
     }
     fn create(
@@ -637,7 +666,7 @@ impl Filesystem for KernelFilesystem {
             [name],
             0,
             Some(writable),
-            MutationReply::Created(reply),
+            MutationReply::Created(reply, self.passthrough.clone()),
             move |parent, [name], _| Ok(MutationInput::Named(create::create(parent, name, mode))),
         );
     }

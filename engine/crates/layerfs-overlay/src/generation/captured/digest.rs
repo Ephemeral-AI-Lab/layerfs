@@ -2,8 +2,11 @@
 //!
 //! A regular file this Workspace creates is followed while every byte it
 //! gains is an append at its current end: the BLAKE3 state of its bytes so
-//! far is kept in the open state, about 2 KiB and no byte. Anything else
-//! that could change its bytes ends the following for good: a write at
+//! far is kept in the open state, about 2 KiB and no byte. A large append
+//! through a held descriptor is hashed by the engine's hashing thread, off
+//! the WRITE's critical path (`hashing.rs`); finishing the digest waits for
+//! it. Anything else that could change its bytes ends the following for
+//! good: a write at
 //! another offset, a cell change, a size that is not the followed length,
 //! a second link or a removal. When the file has no open descriptor, the
 //! digest is written to `fs_digest`, pinned to the content sequence of the
@@ -11,10 +14,12 @@
 //! time change at the same size) moves the pin to its row; every other row
 //! write leaves it behind, so a digest is only read for the row it describes.
 //! The digest leaves with the last row carrying its sequence (`drop_inode`).
+use super::hashing::Hashed;
 use crate::{
     db::integer, CapturedReader, Changes, InodeKind, Overlay, OverlayResult, StatementKind,
     WorkspaceState,
 };
+use std::sync::Arc;
 
 /// A captured file's whole-content digest and the length it describes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,11 +28,30 @@ pub struct CapturedDigest {
     pub length: u64,
 }
 
-/// The followed bytes of one file: their BLAKE3 state and their length.
-#[derive(Clone)]
+/// The followed bytes of one file: their BLAKE3 state, which may still
+/// have windows queued, and their length.
 pub(crate) struct Digesting {
-    hasher: blake3::Hasher,
+    hashed: Arc<Hashed>,
     length: u64,
+}
+impl Digesting {
+    fn new() -> Self {
+        Self {
+            hashed: Arc::new(Hashed::new()),
+            length: 0,
+        }
+    }
+}
+/// A copy (the resumable slot, or the value a finish keeps) settles the
+/// queued windows first and then follows on its own: two followed states
+/// never share a hasher.
+impl Clone for Digesting {
+    fn clone(&self) -> Self {
+        Self {
+            hashed: Arc::new(self.hashed.copy()),
+            length: self.length,
+        }
+    }
 }
 
 const PUT: &str = "INSERT INTO fs_digest(inode,sequence,length,digest) VALUES(?1,?2,?3,?4)
@@ -82,10 +106,7 @@ impl Overlay {
                     8,
                     |_| Ok(()),
                 )?;
-                (!empty.is_empty()).then(|| Digesting {
-                    hasher: blake3::Hasher::new(),
-                    length: 0,
-                })
+                (!empty.is_empty()).then(Digesting::new)
             }
             _ => None,
         };
@@ -147,6 +168,12 @@ impl Overlay {
         changes: &Changes,
         carried: &[i64],
     ) -> OverlayResult<()> {
+        // A file no descriptor holds is finished by this job, which then
+        // waits for its windows anyway: its append is hashed here.
+        let queue = match &changes.write {
+            Some(write) => self.file_opens(integer(write.serial)?) != 0,
+            None => false,
+        };
         {
             let mut open = self.open.borrow_mut();
             if let Some(serial) = changes.created {
@@ -154,13 +181,7 @@ impl Overlay {
                     inode.serial == serial && inode.kind == InodeKind::File && inode.size == 0
                 });
                 if fresh {
-                    open.digests.put(
-                        integer(serial)?,
-                        Digesting {
-                            hasher: blake3::Hasher::new(),
-                            length: 0,
-                        },
-                    );
+                    open.digests.put(integer(serial)?, Digesting::new());
                 }
             }
             if let Some((serial, _)) = &changes.cell {
@@ -170,9 +191,12 @@ impl Overlay {
                 let key = integer(write.serial)?;
                 // The running hasher is followed in place: an append extends it
                 // where it is, so a window never clones its state to advance it.
+                // The window is shared with the hashing thread, never copied.
                 if let Some(followed) = open.digests.rows.get_mut(&key) {
                     if followed.length == write.offset {
-                        followed.hasher.update(&write.data);
+                        followed
+                            .hashed
+                            .append(&write.data, queue, &self.digest_worker);
                         followed.length += write.data.len() as u64;
                     } else {
                         open.digests.remove(key);
@@ -253,17 +277,24 @@ impl Overlay {
     }
 
     /// Writes the followed digest of `serial` for the row with content
-    /// sequence `sequence`, and stops following it.
+    /// sequence `sequence`, and stops following it. The copy waits for its
+    /// queued windows, so the digest covers exactly the followed bytes.
     fn finish_digest(&self, serial: i64, sequence: i64) -> OverlayResult<()> {
         let Some(followed) = self.open.borrow().digests.rows.get(&serial).cloned() else {
             return Ok(());
         };
+        let digest = followed.hashed.digest();
         {
             let mut open = self.open.borrow_mut();
             open.digests.remove(serial);
-            open.resumable.put((), (serial, sequence, followed.clone()));
+            if digest.is_some() {
+                open.resumable.put((), (serial, sequence, followed.clone()));
+            }
         }
-        let digest = followed.hasher.finalize();
+        // Hashing failed: no digest describes the file.
+        let Some(digest) = digest else {
+            return Ok(());
+        };
         self.execute(
             StatementKind::Inode,
             PUT,

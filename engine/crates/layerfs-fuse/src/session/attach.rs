@@ -96,6 +96,7 @@ impl KernelSession {
         let negotiated = filesystem.negotiation();
         let deferred = filesystem.deferred();
         let writeouts = filesystem.writeouts();
+        let passthrough = filesystem.passthrough();
         let mut session = Self {
             mount: queue.identity(),
             directory: config.directory.clone(),
@@ -118,6 +119,7 @@ impl KernelSession {
             drain_wait: config.drain_wait,
             invalidator: None,
             writeouts,
+            passthrough,
         };
         let mut options = Config::default();
         // Kernel permission checks, not a library uid filter, decide access:

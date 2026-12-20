@@ -12,3 +12,5 @@ pub mod producer;
 pub mod resolve;
 pub mod run;
 pub mod settle;
+
+pub use live::{content_differs, fence_judged, Fenced};

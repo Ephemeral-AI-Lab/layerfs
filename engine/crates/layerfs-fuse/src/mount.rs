@@ -253,6 +253,8 @@ pub struct Negotiation {
     pub max_background: u16,
     pub congestion_threshold: u16,
     pub page_size: u32,
+    /// `FUSE_PASSTHROUGH` was selected: opens may name a backing file.
+    pub passthrough: bool,
 }
 impl Negotiation {
     /// Plain protocol version for receipts that carry no adapter type.
@@ -279,7 +281,17 @@ pub const WRITEBACK_ABSENT: &str = "kernel writeback cache not offered";
 pub fn writeback_absent(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Unsupported && error.to_string() == WRITEBACK_ABSENT
 }
-pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Result<Negotiation> {
+/// Read passthrough (`FUSE_PASSTHROUGH`, bit 37) is asked for only by a
+/// mount that wants it, never with the writeback cache (Linux 6.12 enables
+/// neither of the pair then), and only when the kernel offers it. Its
+/// `max_stack_depth` is 1: backing files must be on a filesystem that is not
+/// stacked (the Sandbox disk is ext4). Not offered is no failure: the mount
+/// serves every open as before.
+pub(crate) fn negotiate(
+    config: &mut KernelConfig,
+    writeback: bool,
+    passthrough: bool,
+) -> io::Result<Negotiation> {
     let offered = config.capabilities();
     let defaults = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
     if !offered.contains(defaults) {
@@ -298,9 +310,37 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
     } else {
         1
     };
+    // The stack depth is set first: the flag is never asked for without it.
+    // A depth the kernel ignores without the flag is reset when the flag is
+    // not offered. With passthrough the FUSE superblock's `s_stack_depth`
+    // is 1, so overlayfs stacked twice on the mount fails (the kernel's
+    // stack limit is 2). The copies directory must be on a filesystem that
+    // is not stacked itself: else `FUSE_DEV_IOC_BACKING_OPEN` fails ELOOP,
+    // the mount's `refused` is set, and that mount asks for no further
+    // backing (its opens are served as before).
+    let passthrough = passthrough
+        && !writeback
+        && config.set_max_stack_depth(1).is_ok()
+        && match config.add_capabilities(InitFlags::FUSE_PASSTHROUGH) {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = config.set_max_stack_depth(0);
+                false
+            }
+        };
+    if passthrough {
+        selected |= InitFlags::FUSE_PASSTHROUGH;
+    }
     let refused = |_| io::Error::new(io::ErrorKind::Unsupported, "kernel profile limit refused");
-    let window = layerfs_overlay::READ_WINDOW as u32;
-    config.set_max_write(window).map_err(refused)?;
+    // A WRITE carries up to one engine write window (256 KiB), so a 256 KiB
+    // `write(2)` at a page-aligned offset is one request and one job, not
+    // two. The library derives `max_pages` from the larger of the two
+    // limits (64 pages of 4 KiB). Read-ahead stays one read window.
+    let (write, window) = (
+        layerfs_overlay::WRITE_WINDOW as u32,
+        layerfs_overlay::READ_WINDOW as u32,
+    );
+    config.set_max_write(write).map_err(refused)?;
     config.set_max_readahead(window).map_err(refused)?;
     config
         .set_max_background(background)
@@ -320,10 +360,11 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         abi: config.kernel_abi(),
         offered,
         selected,
-        max_write: window,
+        max_write: write,
         max_readahead: window,
         max_background: background,
         congestion_threshold: background,
         page_size,
+        passthrough,
     })
 }

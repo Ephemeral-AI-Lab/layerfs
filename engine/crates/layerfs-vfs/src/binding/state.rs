@@ -1,6 +1,6 @@
 //! Logical Workspace binding. SQL/physical state remains in the overlay crate.
 use crate::Route;
-use crate::{serials::Serials, BaseView, CanonicalClient, Refusal};
+use crate::{serials::Serials, BaseView, CanonicalClient, KernelPins, Refusal};
 use layerfs_content::{
     filesystem::{FilesystemRootId, InodeScope},
     ContentError,
@@ -15,6 +15,8 @@ pub struct Workspace {
     route: Route,
     pub(crate) base: Arc<RwLock<BaseView>>,
     pub(crate) serials: Arc<Mutex<Serials>>,
+    /// Files a mount's kernel reads from a local copy (`pins.rs`).
+    pub(crate) pins: Arc<KernelPins>,
     operation_client: Option<Arc<CanonicalClient>>,
 }
 #[derive(Debug)]
@@ -31,7 +33,8 @@ pub enum WorkspaceError {
         actual: [u8; 32],
     },
     /// A writeback mount's kernel references these serials, which a merged
-    /// install would change under its cached size and pages: nothing was
+    /// install would change under its cached size and pages, or a mount's
+    /// kernel reads them from a local copy (`pins.rs`): nothing was
     /// installed (`install.rs`).
     KernelReferenced(Vec<u64>),
 }
@@ -84,11 +87,17 @@ impl Workspace {
             route,
             base: Arc::new(RwLock::new(base)),
             serials: Arc::new(Mutex::new(Serials::default())),
+            pins: Arc::default(),
             operation_client: None,
         }
     }
     pub const fn route(&self) -> Route {
         self.route
+    }
+    /// The files this Workspace's mount reads from local copies; shared by
+    /// every scoped view of it.
+    pub fn pins(&self) -> &Arc<KernelPins> {
+        &self.pins
     }
     /// One operation's provider over the original binding and serial owner.
     /// No new namespace, root acquisition or serial range is created. Every
@@ -103,6 +112,7 @@ impl Workspace {
             route: self.route,
             base: self.base.clone(),
             serials: self.serials.clone(),
+            pins: self.pins.clone(),
             operation_client: Some(client),
         })
     }

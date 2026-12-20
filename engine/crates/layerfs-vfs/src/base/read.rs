@@ -499,24 +499,20 @@ impl BaseRead {
         self.file.logical_len()
     }
     /// Streams the already planned range; a failed sink may contain partial data.
-    /// A sequential read of chunked content first fetches ahead into the
-    /// cache ([`CanonicalClient::read_through`],
-    /// [`CanonicalClient::read_ahead`]) and records where that stopped;
-    /// those bytes are not written. A failure there fails this read like any
-    /// other Store failure.
+    /// A read of chunked content goes through its stream
+    /// ([`CanonicalClient::read_streamed`]): it continues the stream's kept
+    /// mapping walk, and its stream reads ahead into the cache, in this read
+    /// or behind it. A failure of a read-ahead made in this read fails it
+    /// like any other Store failure.
     pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
         if self.start < self.end {
             if let Ok(Some(state)) = self.file.file_state() {
-                if let Some(ahead) = self.client.read_through(
-                    self.file.root(),
-                    self.start,
-                    self.end,
-                    self.file.logical_len(),
-                ) {
-                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
+                let root = self.file.root();
+                return Timing::disabled("base.read", |scope| {
                     self.client
-                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
-                }
+                        .read_streamed(state, root, self.start..self.end, sink, scope)
+                })
+                .0;
             }
         }
         Timing::disabled("base.read", |scope| {

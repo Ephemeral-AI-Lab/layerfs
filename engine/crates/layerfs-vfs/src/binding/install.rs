@@ -106,6 +106,14 @@ impl Workspace {
                 prepared,
             ));
         }
+        // A merge never changes the content of a file a mount's kernel reads
+        // from a local copy: the Commit's held check fenced the changed
+        // serials (but those whose content stays) against new pins
+        // (`pins.rs`); this is its last look.
+        let pinned = self.pins.pinned_fenced();
+        if !pinned.is_empty() {
+            return Err((WorkspaceError::KernelReferenced(pinned), prepared));
+        }
         // A first LOOKUP after the held check would cache the old size of a
         // file the merge changes; owner jobs are serial, so none lands
         // between this check and the install below.
@@ -127,6 +135,9 @@ impl Workspace {
         // while the original binding retains its original provider owner.
         let original_client = base.client();
         *base = prepared.next.with_client(original_client);
+        // An open that read the old base before this and pins after it is
+        // served as before (`pins.rs`).
+        self.pins.installed();
         Ok(())
     }
 }

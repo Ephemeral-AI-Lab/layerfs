@@ -183,6 +183,20 @@ mod linux {
         // before this mount existed. The refusal is written once to stderr.
         let own = Path::new(&setup.overlay).parent().and_then(Path::parent);
         let private = own.ok_or_else(|| invalid("Overlay parent"))?;
+        // Copies of committed content that read-only opens of unchanged files
+        // pass through to (layerfs-project#413), beside `fusectl` on the
+        // Sandbox's own disk, emptied here. Direct mounts only: the backing
+        // ioctl needs CAP_SYS_ADMIN. Without it every open is served as before.
+        if !user {
+            if let Err(cause) =
+                layerfs_fuse::passthrough::ContentCache::install(&private.join("copies"))
+            {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "LAYERFS_DAEMON_PASSTHROUGH_OFF {cause}"
+                );
+            }
+        }
         let control = match layerfs_fuse::mount::control_root(&private.join("fusectl")) {
             Ok(control) => control,
             Err(cause) => {

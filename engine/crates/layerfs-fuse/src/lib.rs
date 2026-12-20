@@ -10,6 +10,8 @@ pub mod fusermount;
 #[cfg(target_os = "linux")]
 pub mod mount;
 #[cfg(target_os = "linux")]
+pub mod passthrough;
+#[cfg(target_os = "linux")]
 pub mod request;
 #[cfg(target_os = "linux")]
 pub mod session;

@@ -94,6 +94,8 @@ pub struct KernelSession {
     pub(super) invalidator: Option<super::Invalidator>,
     /// Refused write-out WRITEs of a writeback mount.
     pub(super) writeouts: super::Writeouts,
+    /// Read passthrough of the mount: ended when the mount is released.
+    pub(super) passthrough: std::sync::Arc<crate::passthrough::Passthrough>,
 }
 /// Maintained observations only: no syscall, SQL job or filesystem request.
 #[derive(Clone, Copy, Debug)]

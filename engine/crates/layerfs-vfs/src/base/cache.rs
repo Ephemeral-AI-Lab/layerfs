@@ -5,7 +5,7 @@ use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
 use layerfs_content::{ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) struct State {
@@ -269,13 +269,19 @@ const EVICTED_GHOST_CHARGE: usize = 32;
 /// Store-service cache).
 const PROBATION_DIVISOR: usize = 4;
 
+/// One cached object's canonical bytes. A hit is lent as a shared reference
+/// (#413): an object evicted while a read still borrows it is freed when that
+/// read ends, so what is resident beyond the charge is at most the objects of
+/// the calls being served.
+type Shared = Arc<Vec<u8>>;
+
 pub(crate) struct Cache {
-    objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
+    objects: BTreeMap<ObjectId, (Shared, u64)>,
     /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
     /// Bounded strictly to `probation_limit` (`capacity / 4`) and evicted in
     /// insertion FIFO order; 1st demand hit marks `used = true` in place,
     /// 2nd demand hit promotes into normal LRU (`objects`).
-    probation: BTreeMap<ObjectId, (Vec<u8>, u64, bool)>,
+    probation: BTreeMap<ObjectId, (Shared, u64, bool)>,
     probation_order: BTreeMap<u64, ObjectId>,
     probation_charged: usize,
     probation_limit: usize,
@@ -483,6 +489,17 @@ impl Cache {
         self.portable.len()
     }
     pub(crate) fn get(&mut self, id: ObjectId, remaining: usize) -> ContentResult<Option<Vec<u8>>> {
+        Ok(self
+            .get_shared(id, remaining)?
+            .map(|value| Vec::clone(&value)))
+    }
+    /// [`Self::get`] without the copy: the cached bytes themselves, shared
+    /// (#413). Recency, probation and the `remaining` bound are as for `get`.
+    pub(crate) fn get_shared(
+        &mut self,
+        id: ObjectId,
+        remaining: usize,
+    ) -> ContentResult<Option<Shared>> {
         if let Some((value, age)) = self.objects.get_mut(&id) {
             if value.len() > remaining {
                 return Err(ContentError::BoundedCapacityExceeded {
@@ -496,7 +513,7 @@ impl Cache {
             self.ages.remove(&(*age, OBJECT, id));
             *age = self.epoch;
             self.ages.insert((*age, OBJECT, id), ());
-            return Ok(Some(value.clone()));
+            return Ok(Some(Arc::clone(value)));
         }
         let promote = match self.probation.get_mut(&id) {
             Some((value, _, used)) => {
@@ -510,7 +527,7 @@ impl Cache {
                 if !*used {
                     // 1st demand hit: mark used in place; keep original FIFO order.
                     *used = true;
-                    return Ok(Some(value.clone()));
+                    return Ok(Some(Arc::clone(value)));
                 }
                 true
             }
@@ -522,7 +539,7 @@ impl Cache {
             let charge = value.len() + OBJECT_CHARGE;
             self.probation_charged = self.probation_charged.saturating_sub(charge);
             self.epoch = self.epoch.saturating_add(1);
-            let out = value.clone();
+            let out = Arc::clone(&value);
             self.objects.insert(id, (value, self.epoch));
             self.ages.insert((self.epoch, OBJECT, id), ());
             return Ok(Some(out));
@@ -544,7 +561,7 @@ impl Cache {
             if value.len() > limit {
                 return Ok(None);
             }
-            let Some(out) = read(value)? else {
+            let Some(out) = read(value.as_slice())? else {
                 return Ok(None);
             };
             self.epoch = self.epoch.saturating_add(1);
@@ -555,7 +572,7 @@ impl Cache {
         }
         let outcome = match self.probation.get_mut(&id) {
             Some((value, _, used)) if value.len() <= limit => {
-                let Some(out) = read(value)? else {
+                let Some(out) = read(value.as_slice())? else {
                     return Ok(None);
                 };
                 if !*used {
@@ -599,6 +616,10 @@ impl Cache {
     pub(crate) fn insert(&mut self, id: ObjectId, value: &[u8]) -> u64 {
         self.place(id, value.len(), || value.to_vec()).unwrap_or(0)
     }
+    /// [`Self::insert`] of bytes the caller gives up: retained without a copy.
+    pub(crate) fn insert_owned(&mut self, id: ObjectId, value: Vec<u8>) -> u64 {
+        self.place(id, value.len(), || value).unwrap_or(0)
+    }
     /// Places one speculative small-file prefetch into the bounded FIFO
     /// probation segment (`<= capacity / 4`). Returns the number evicted.
     pub(crate) fn insert_probation(&mut self, id: ObjectId, value: &[u8], used: bool) -> u64 {
@@ -635,7 +656,7 @@ impl Cache {
         self.probation_charged += charge;
         self.charged += charge;
         self.probation
-            .insert(id, (value.to_vec(), self.epoch, used));
+            .insert(id, (Arc::new(value.to_vec()), self.epoch, used));
         self.probation_order.insert(self.epoch, id);
         evicted
     }
@@ -670,7 +691,7 @@ impl Cache {
         let evicted = self.make_room(charge);
         self.epoch = self.epoch.saturating_add(1);
         self.charged += charge;
-        self.objects.insert(id, (value(), self.epoch));
+        self.objects.insert(id, (Arc::new(value()), self.epoch));
         self.ages.insert((self.epoch, OBJECT, id), ());
         Some(evicted)
     }

@@ -8,13 +8,14 @@ use super::{
 };
 use crate::{
     attributes::{declined, Identity},
+    passthrough::{Mutating, Passthrough},
     request::coherence::{self, published},
     session::{Deferred, Writeouts},
     RequestDisposition, RequestOwner,
 };
 use fuser::{
-    Errno, FileAttr, FileHandle, Generation, INodeNo, ReplyAttr, ReplyCreate, ReplyEmpty,
-    ReplyEntry, ReplyWrite,
+    Errno, FileAttr, Generation, INodeNo, ReplyAttr, ReplyCreate, ReplyEmpty, ReplyEntry,
+    ReplyWrite,
 };
 use layerfs_content::filesystem::PathName;
 use layerfs_overlay::KernelMount;
@@ -28,7 +29,7 @@ use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, sync::Arc, time::SystemTime};
 pub(super) enum MutationReply {
     /// MKNOD, MKDIR, SYMLINK and LINK; LINK names the serial it must bind.
     Entry(ReplyEntry, Option<u64>),
-    Created(ReplyCreate),
+    Created(ReplyCreate, Arc<Passthrough>),
     /// SETATTR of this serial.
     Attr(ReplyAttr, u64),
     /// WRITE of this many request bytes; an `O_APPEND` write also carries
@@ -57,7 +58,8 @@ enum Composed {
     Nothing,
     Count(u32),
     Attributes(FileAttr),
-    Opened(FileAttr, u64),
+    /// Attributes, serial and handle of a created file.
+    Opened(FileAttr, u64, u64),
 }
 /// The builder runs at processing with the time assigned there.
 pub(super) type Build = Box<dyn FnOnce(Time) -> Result<MutationInput, Declined> + Send>;
@@ -66,7 +68,7 @@ impl MutationReply {
     pub fn error(self, error: Errno) {
         match self {
             Self::Entry(reply, _) => reply.error(error),
-            Self::Created(reply) => reply.error(error),
+            Self::Created(reply, _) => reply.error(error),
             Self::Attr(reply, _) => reply.error(error),
             Self::Written(reply, _, _, writeout) => {
                 if let Some(writeout) = writeout {
@@ -95,11 +97,15 @@ impl MutationReply {
             ),
             Self::Attr(_, serial) => Composed::Attributes(attributes(Some(*serial))?),
             Self::Entry(_, expected) => Composed::Attributes(attributes(*expected)?),
-            Self::Created(_) => {
+            Self::Created(..) => {
                 let handle = value
                     .file
                     .ok_or_else(|| io::Error::other("created file has no descriptor"))?;
-                Composed::Opened(attributes(Some(handle.serial()))?, handle.owner_id())
+                Composed::Opened(
+                    attributes(Some(handle.serial()))?,
+                    handle.serial(),
+                    handle.owner_id(),
+                )
             }
         })
     }
@@ -158,11 +164,16 @@ impl MutationReply {
             (Self::Entry(reply, _), Ok(Composed::Attributes(attributes))) => {
                 reply.entry(&TTL, &attributes, generation)
             }
-            (Self::Created(reply), Ok(Composed::Opened(attributes, handle))) => reply.created(
+            (
+                Self::Created(reply, passthrough),
+                Ok(Composed::Opened(attributes, serial, handle)),
+            ) => passthrough.created(
+                reply,
                 &TTL,
                 &attributes,
                 generation,
-                FileHandle(handle),
+                serial,
+                handle,
                 open_flags(),
             ),
             (reply, Ok(_)) => {
@@ -189,6 +200,22 @@ impl KernelFilesystem {
         reply: MutationReply,
         build: Build,
     ) {
+        self.mutate_holding(permit, request, protected, handle, open, reply, build, None);
+    }
+    /// [`Self::mutate`] of a file's content: `held` marks it in flight for
+    /// read passthrough until the request ends, after its reply.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mutate_holding(
+        &self,
+        permit: RequestOwner,
+        request: u64,
+        protected: u64,
+        handle: Option<u64>,
+        open: Option<bool>,
+        reply: MutationReply,
+        build: Build,
+        held: Option<Mutating>,
+    ) {
         let services = self.services.clone();
         let fence = self.fence.clone();
         let mount: KernelMount = self.queue.identity();
@@ -196,6 +223,7 @@ impl KernelFilesystem {
         self.serve(
             permit,
             Box::pin(async move {
+                let _held = held;
                 let Some(now) = time(SystemTime::now()) else {
                     reply.error(Errno::EIO);
                     return RequestDisposition::Complete;

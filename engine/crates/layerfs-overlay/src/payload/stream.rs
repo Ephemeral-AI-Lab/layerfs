@@ -55,6 +55,11 @@ impl Overlay {
         // `height == 0` is a layer that was never shrunk, so it holds no row
         // past its length and an appended window needs no shape at all.
         let unshaped = appended && layer.height == 0;
+        // The whole-cell runs of such a window, one per slot: each is a new
+        // row with no row in its way, so they go to SQLite together as one
+        // statement (`put_runs`), before any partly covered cell is read.
+        let mut runs = [(0_i64, 0_i64); sql::CELL_PUT_ROWS];
+        let mut pending = 0;
         let mut at = offset;
         while at < end {
             let cell = at - at % CELL;
@@ -74,22 +79,87 @@ impl Overlay {
                 .partial_write_cells
                 .saturating_add(u64::from(!whole));
             self.payload_work.set(observed);
-            if whole {
-                if !unshaped && at >= ahead_to {
+            if whole && unshaped {
+                // A write window touches at most `CELL_PUT_ROWS` slots; a
+                // longer caller window is put in several statements.
+                if pending == runs.len() {
+                    self.put_runs(serial, layer, offset, bytes, &runs)?;
+                    pending = 0;
+                }
+                runs[pending] = (at as i64, to as i64);
+                pending += 1;
+            } else if whole {
+                if at >= ahead_to {
                     let window = at - at % RUN + read_ahead;
                     ahead_to = (end - end % CELL).min(window);
                     ahead = self.shapes(serial, layer.gen, at as i64, ahead_to as i64)?;
                 }
                 self.write_whole(serial, layer, at as i64, source, &ahead, &mut blob)?;
             } else {
+                self.put_runs(serial, layer, offset, bytes, &runs[..pending])?;
+                pending = 0;
                 let low = (at - cell) as usize;
                 self.write_part(serial, layer, cell as i64, low, source, &mut blob)?;
             }
             at = to;
         }
+        self.put_runs(serial, layer, offset, bytes, &runs[..pending])?;
         match blob {
             Some(open) => open.close().map_err(|cause| self.failed(cause.into())),
             None => Ok(()),
+        }
+    }
+    /// New rows `[from, to)` of `bytes`, which start at `offset`, one per
+    /// slot and none in the way of another row: one `CELL_PUT` statement
+    /// for one row, one `cell_puts` statement for several.
+    fn put_runs(
+        &self,
+        serial: i64,
+        layer: &Layer,
+        offset: u64,
+        bytes: &[u8],
+        runs: &[(i64, i64)],
+    ) -> OverlayResult<()> {
+        let part = |(from, to): (i64, i64)| {
+            &bytes[(from as u64 - offset) as usize..(to as u64 - offset) as usize]
+        };
+        match runs {
+            [] => Ok(()),
+            [run] => {
+                self.execute(
+                    StatementKind::Payload,
+                    sql::CELL_PUT,
+                    &[
+                        &serial,
+                        &layer.gen,
+                        &run.0,
+                        &layer.epoch,
+                        &part(*run),
+                        &None::<Vec<u8>>,
+                    ],
+                    40 + (run.1 - run.0) as u64,
+                )?;
+                Ok(())
+            }
+            _ => {
+                let parts: Vec<&[u8]> = runs.iter().map(|run| part(*run)).collect();
+                let mut params: Vec<&dyn rusqlite::ToSql> = vec![&serial, &layer.gen, &layer.epoch];
+                for (run, part) in runs.iter().zip(&parts) {
+                    params.push(&run.0);
+                    params.push(part);
+                }
+                let bound = runs
+                    .iter()
+                    .map(|run| 16 + (run.1 - run.0) as u64)
+                    .sum::<u64>();
+                self.execute(
+                    StatementKind::Payload,
+                    sql::cell_puts(runs.len()),
+                    &params,
+                    24 + bound,
+                )?;
+                Ok(())
+            }
         }
     }
     /// Whole cells `[from, from + source.len())` inside one slot. `ahead`

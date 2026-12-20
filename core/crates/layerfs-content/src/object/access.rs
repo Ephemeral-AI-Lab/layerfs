@@ -131,6 +131,28 @@ pub trait AuthenticatedObjects {
         Ok(values)
     }
 
+    /// The objects of one payload call lent to `serve`, in request order and
+    /// with exact cardinality: [`Self::read_canonical_batch_within`] when
+    /// `bytes` is given, else [`Self::read_canonical_batch_scoped`] (#413).
+    /// `serve` borrows them only for the call. A provider that already holds
+    /// every object may lend its own bytes instead of copying them; this
+    /// default reads them and lends what it read. `serve` runs outside any
+    /// lock of the provider, so it may call the provider again.
+    fn lend_canonical_batch(
+        &self,
+        ids: &[ObjectId],
+        bytes: Option<usize>,
+        scope: TimingScope<'_>,
+        serve: &mut dyn FnMut(&[&[u8]]) -> ContentResult<()>,
+    ) -> ContentResult<()> {
+        let values = match bytes {
+            Some(bytes) => self.read_canonical_batch_within(ids, bytes, scope)?,
+            None => self.read_canonical_batch_scoped(ids, scope)?,
+        };
+        let lent: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+        serve(&lent)
+    }
+
     /// [`Self::read_canonical_batch`] as objects that carry the identity
     /// their bytes were hashed to ([`VerifiedObject`]), in demand order and
     /// with exact cardinality. The default verifies each answer against its

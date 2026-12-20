@@ -120,6 +120,9 @@ impl KernelSession {
             undrained.lane = Some(lane);
             return Err(undrained);
         }
+        // No request remains: read passthrough's pins, backing ids and gap
+        // fills end now, whoever still holds its state.
+        self.passthrough.end();
         Ok(Box::new(Drained {
             mount: self.mount,
             forced: self.forced(),

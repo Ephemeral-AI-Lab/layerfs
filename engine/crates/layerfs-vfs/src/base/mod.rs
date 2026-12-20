@@ -1,4 +1,5 @@
 //! Responsibility-scoped implementation modules and reexports.
+pub(crate) mod ahead;
 pub(crate) mod batch;
 pub(crate) mod cache;
 pub(crate) mod fetch;

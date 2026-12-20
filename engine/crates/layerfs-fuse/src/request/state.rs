@@ -5,6 +5,7 @@ use super::reply::ReadReply;
 use crate::{
     attributes::Identity,
     mount::Negotiation,
+    passthrough::Passthrough,
     session::{Deferred, Writeouts},
     DispatchError, MountRequests, RequestFuture, RequestOwner,
 };
@@ -31,6 +32,8 @@ pub struct KernelFilesystem {
     pub(super) writeback: bool,
     /// Write-out WRITEs this mount refused, by serial; writeback only.
     pub(super) writeouts: Writeouts,
+    /// Read passthrough of unchanged files and this mount's open counts.
+    pub(super) passthrough: Arc<Passthrough>,
 }
 impl KernelFilesystem {
     pub fn new(
@@ -52,6 +55,7 @@ impl KernelFilesystem {
             deferred: Deferred::default(),
             writeback,
             writeouts: Writeouts::default(),
+            passthrough: Arc::new(Passthrough::new(writeback)),
         })
     }
     pub fn negotiation(&self) -> Arc<OnceLock<Negotiation>> {
@@ -62,6 +66,9 @@ impl KernelFilesystem {
     }
     pub(crate) fn writeouts(&self) -> Writeouts {
         self.writeouts.clone()
+    }
+    pub(crate) fn passthrough(&self) -> Arc<Passthrough> {
+        self.passthrough.clone()
     }
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
@@ -181,6 +188,7 @@ impl KernelFilesystem {
         let mount = self.queue.identity();
         let identity = self.identity;
         let accounting = self.accounting.clone();
+        let passthrough = self.passthrough.clone();
         self.serve(
             permit,
             Box::pin(async move {
@@ -204,8 +212,16 @@ impl KernelFilesystem {
                 };
                 reply
                     .serve(
-                        services, fence, mount, request, protected, handle, operation, identity,
+                        services,
+                        fence,
+                        mount,
+                        request,
+                        protected,
+                        handle,
+                        operation,
+                        identity,
                         accounting,
+                        passthrough,
                     )
                     .await
             }),

@@ -46,6 +46,31 @@ pub(crate) const CELL_PUT: &str =
     "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data,validity) VALUES(?1,?2,?3,?4,?5,?6)
     ON CONFLICT(inode,generation,cell_offset) DO UPDATE SET epoch=excluded.epoch,
     data=excluded.data,validity=excluded.validity";
+/// Most new rows one [`cell_puts`] statement writes: the slots one write
+/// window can touch.
+pub(crate) const CELL_PUT_ROWS: usize = crate::WRITE_WINDOW / crate::RUN_BYTES + 1;
+/// [`CELL_PUT`] for `rows` rows of one layer in one statement, 2 to
+/// [`CELL_PUT_ROWS`]: ?1 inode, ?2 generation, ?3 epoch, then each row's
+/// offset and bytes, with no mask. One fixed text per row count, built once.
+pub(crate) fn cell_puts(rows: usize) -> &'static str {
+    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let texts = TEXTS.get_or_init(|| {
+        (0..=CELL_PUT_ROWS)
+            .map(|rows| {
+                let values: Vec<String> = (0..rows)
+                    .map(|row| format!("(?1,?2,?{},?3,?{},NULL)", 4 + 2 * row, 5 + 2 * row))
+                    .collect();
+                format!(
+                    "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data,validity) VALUES{}
+    ON CONFLICT(inode,generation,cell_offset) DO UPDATE SET epoch=excluded.epoch,
+    data=excluded.data,validity=excluded.validity",
+                    values.join(",")
+                )
+            })
+            .collect()
+    });
+    &texts[rows]
+}
 pub(crate) const CELL_DROP: &str =
     "DELETE FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset=?3";
 pub(crate) const CELLS_DROP: &str = "DELETE FROM fs_data

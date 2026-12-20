@@ -1,11 +1,19 @@
 //! Sequential read-ahead streams (#97/#272) and directory-keyed small-file
 //! sibling prefetch groups (#288 A2), kept alongside the shared cache allowance.
+use layerfs_content::file::mapping::ReadStream;
 use layerfs_content::{policy::WHOLE_FILE_CANONICAL_OVERHEAD, ObjectId};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
+    },
 };
 
+/// A step behind the reads that would leave less than this of its file
+/// reaches the end of the file instead (#413).
+const LAST_STEP_FOLD: u64 = 1024 * 1024;
 /// Small-file sibling prefetch bounds (#288 A2, disjoint from chunked read-ahead).
 pub(crate) const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
 const SIBLING_ENTRY_CHARGE: usize = 192;
@@ -20,12 +28,64 @@ pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 /// One followed stream: a read of content `root` that starts at `next`
 /// continues it. `until` is how far it has fetched: the planned end of its
 /// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
-#[derive(Clone, Copy)]
+/// succeeded. `continued` once a read continued it; `fetching` is its
+/// background fetch, the last one started (#413).
 struct Ahead {
     root: ObjectId,
     next: u64,
     until: u64,
+    continued: bool,
+    fetching: Option<Arc<Fetching>>,
+}
+
+/// One read-ahead running for a stream (#413), in the background or inside
+/// the read that continues it: the range it fetches, whether its stream was
+/// dropped (a background one then demands nothing more), and its end, which
+/// the reads of that range wait for.
+pub(crate) struct Fetching {
+    pub(crate) range: Range<u64>,
+    cancelled: AtomicBool,
+    done: Mutex<bool>,
+    ended: Condvar,
+}
+impl Fetching {
+    fn new(range: Range<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            range,
+            cancelled: AtomicBool::new(false),
+            done: Mutex::new(false),
+            ended: Condvar::new(),
+        })
+    }
+    /// Whether its stream was dropped.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    fn running(&self) -> bool {
+        !*self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The fetch ended, however it ended: its waiters go on.
+    pub(crate) fn finish(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.ended.notify_all();
+    }
+    /// Waits until the fetch has ended. Whoever runs it always ends it: its
+    /// thread behind the reads, or the read that runs it inline (`finish`
+    /// runs when either drops its fetch, even by a panic), and a fetch is
+    /// one bounded Store demand. A read never waits for a fetch it runs
+    /// itself: it takes the fetches to wait for before it registers its own.
+    pub(crate) fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self
+                .ended
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// A directory or inode serial in a particular immutable filesystem view.
@@ -82,6 +142,13 @@ impl SiblingGroup {
 #[derive(Default)]
 pub(crate) struct Streams {
     ahead: Vec<Ahead>,
+    /// Fetches still running, with their content roots: at most one per
+    /// followed stream; as many in the background in all, and the ones
+    /// reads run inline (#413).
+    running: Vec<(ObjectId, Arc<Fetching>)>,
+    /// Mapping walks kept for the reads that continue them, least recently
+    /// kept first: at most one per followed stream (#413).
+    walks: VecDeque<(ObjectId, ReadStream)>,
     sibling_groups: BTreeMap<Binding, SiblingGroup>,
     sibling_lru: BTreeMap<(u64, Binding), ()>,
     /// A singly linked inode's parent and name, within its own base.
@@ -104,20 +171,116 @@ impl Streams {
             .ahead
             .iter()
             .position(|last| last.root == root && last.next == start);
-        let until = found.map(|index| self.ahead.remove(index).until);
+        let previous = found.map(|index| self.ahead.remove(index));
+        let until = previous.as_ref().map(|last| last.until);
         self.ahead.push(Ahead {
             root,
             next: end,
             until: until.unwrap_or(end).max(end),
+            continued: previous.is_some(),
+            fetching: previous.and_then(|last| last.fetching),
         });
         let excess = self.ahead.len().saturating_sub(most.max(1));
-        self.ahead.drain(..excess);
+        // A dropped stream cancels its background fetch.
+        for dropped in self.ahead.drain(..excess) {
+            if let Some(fetching) = dropped.fetching {
+                fetching.cancel();
+            }
+        }
         until
     }
-    /// The latest read's stream has fetched up to `until`.
-    pub(crate) fn fetched(&mut self, until: u64) {
+    /// The fetches of `root` still running over any of `range`.
+    pub(crate) fn running_over(&self, root: ObjectId, range: &Range<u64>) -> Vec<Arc<Fetching>> {
+        self.running
+            .iter()
+            .filter(|(of, fetching)| {
+                *of == root && fetching.range.start < range.end && range.start < fetching.range.end
+            })
+            .map(|(_, fetching)| fetching.clone())
+            .collect()
+    }
+    /// Fetches still running.
+    pub(crate) fn running(&self) -> usize {
+        self.running.len()
+    }
+    /// Starts the background fetch of the stream of `root` that a read
+    /// ending at `end` continued, when it has none running and less than
+    /// `step` fetched past `end`: `step` bytes from where it fetched (or
+    /// from `end`), within the file's `length`. The stream then has less than
+    /// two steps fetched past `end`, and a fetch starts as soon as the one
+    /// before it ended and the reads passed it, so the reads never wait on an
+    /// idle Store. At most `most` fetches run at once. None when nothing is
+    /// to be fetched now. A step that would leave less than 1 MiB of the
+    /// file reaches its end.
+    pub(crate) fn start_fetching(
+        &mut self,
+        root: ObjectId,
+        end: u64,
+        length: u64,
+        step: u64,
+        most: usize,
+    ) -> Option<Arc<Fetching>> {
+        if self.running.len() >= most.max(1) {
+            return None;
+        }
+        let ahead = self
+            .ahead
+            .iter_mut()
+            .find(|ahead| ahead.root == root && ahead.next == end && ahead.continued)?;
+        if ahead
+            .fetching
+            .as_ref()
+            .is_some_and(|fetching| fetching.running())
+            || ahead.until.saturating_sub(end) >= step
+        {
+            return None;
+        }
+        let from = ahead.until.max(end);
+        let mut through = from.saturating_add(step).min(length);
+        if length.saturating_sub(through) < LAST_STEP_FOLD {
+            through = length;
+        }
+        if from >= through {
+            return None;
+        }
+        ahead.until = through;
+        let fetching = Fetching::new(from..through);
+        ahead.fetching = Some(fetching.clone());
+        self.running.push((root, fetching.clone()));
+        Some(fetching)
+    }
+    /// The latest read's stream fetches `range` inside that read: it has
+    /// fetched up to the range's end, and the fetch runs as the stream's
+    /// until it is [`Self::ended`], so the reads of its range wait for it
+    /// and no fetch behind them starts meanwhile (#413).
+    pub(crate) fn fetch_inline(&mut self, root: ObjectId, range: Range<u64>) -> Arc<Fetching> {
+        let fetching = Fetching::new(range.clone());
         if let Some(last) = self.ahead.last_mut() {
-            last.until = last.until.max(until);
+            last.until = last.until.max(range.end);
+            last.fetching = Some(fetching.clone());
+        }
+        self.running.push((root, fetching.clone()));
+        fetching
+    }
+    /// A fetch ended: it no longer runs.
+    pub(crate) fn ended(&mut self, fetching: &Arc<Fetching>) {
+        self.running
+            .retain(|(_, running)| !Arc::ptr_eq(running, fetching));
+    }
+    /// The walk kept by the stream of `root` whose last read ended at `next`.
+    pub(crate) fn take_walk(&mut self, root: ObjectId, next: u64) -> Option<ReadStream> {
+        let at = self
+            .walks
+            .iter()
+            .position(|(of, walk)| *of == root && walk.next() == next)?;
+        self.walks.remove(at).map(|(_, walk)| walk)
+    }
+    /// Keeps `walk` of `root` for the read that continues it; the least
+    /// recently kept walk beyond `most` is dropped.
+    pub(crate) fn keep_walk(&mut self, root: ObjectId, walk: ReadStream, most: usize) {
+        self.walks.push_back((root, walk));
+        while self.walks.len() > most.max(1) {
+            self.walks.pop_front();
         }
     }
     /// The stream that a read of `root` ending at `read` continued, with a

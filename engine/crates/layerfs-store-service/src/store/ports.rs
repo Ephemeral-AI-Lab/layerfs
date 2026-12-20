@@ -162,7 +162,15 @@ impl StorePorts {
         let client =
             CanonicalClient::with_cache(self.clone(), Some(self.clone()), self.store.cache.clone());
         Arc::new(if self.captured_reads.is_none() {
-            client.with_sibling_reads(self.clone())
+            // A mount's read-ahead runs behind the read that plans it, each
+            // fetch under fresh demand custody of its own: its failure never
+            // becomes this operation's (#413).
+            let ports = self.clone();
+            client
+                .with_sibling_reads(self.clone())
+                .with_fresh_source(Arc::new(
+                    move || -> Arc<dyn AuthenticatedObjects + Send + Sync> { ports.fresh() },
+                ))
         } else {
             client
         })

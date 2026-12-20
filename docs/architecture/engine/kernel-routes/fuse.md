@@ -44,8 +44,8 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported`. `FUSE_PASSTHROUGH` (bit 37, `max_stack_depth` 1) when the daemon installed its copy cache (a direct mount) and the mount is not writeback; not offered changes nothing ([read passthrough](#read-passthrough)) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| `max_write`; `max_readahead` | `WRITE_WINDOW` (256 KiB), so an aligned 256 KiB `write(2)` is one WRITE and one job; `READ_WINDOW` (128 KiB). The library derives `max_pages` (64 at 4 KiB pages) from the larger | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
@@ -288,7 +288,7 @@ The fork owns three changes independently of LayerFS:
 | --- | --- | --- |
 | [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
 | [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
-| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 256 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
 
 A monitor deadline returns a snapshot; it does not cancel, detach, retry or
 release the runner. Mount and connection disposition still belong to the caller.
@@ -311,6 +311,160 @@ The earlier local-patch mechanism and its source/verification records remain
 Their original verdicts, including the Linux fractional signed-minimum FAIL and
 its owner acceptance, are unchanged. Moving the source to the fork does not
 re-run or broaden those proofs.
+
+## Read passthrough
+
+[`passthrough.rs`](../../../../engine/crates/layerfs-fuse/src/passthrough.rs)
+(layerfs-project#413, experiment). A regular file of at least `MIN_BYTES`
+(1 MiB) opened read-only, with no row in its Workspace, is answered
+`FOPEN_PASSTHROUGH` on a copy of its committed content: the kernel reads the
+copy and sends no READ. The copies, one per content root, are in the
+daemon's own directory (`copies/`, beside `fusectl`, on the Sandbox's
+disk), shared by the daemon's mounts: written once under a temporary name
+and renamed when the written ranges cover the content's length (read from
+the content itself when the copy starts; nothing past it is written), never
+written again, evicted least recently used past `CACHE_BYTES` (2 GiB) but
+never while an inode uses the copy as its backing file, and emptied when
+the daemon starts. A copy outlives the mount that made it (a later mount of
+the same content reuses it) and goes at eviction or at the next daemon
+start, not at unmount. A copy starts only while its disk keeps
+`DISK_RESERVE` (1 GiB) or a tenth of the disk, whichever is more, free
+beside it and beside the bytes the copies being written still have to
+write. Negotiating passthrough sets the FUSE superblock's `s_stack_depth`
+to 1, so overlayfs stacked twice on the mount fails (the kernel allows a
+depth of 2). The copies directory must be on a filesystem that is not
+itself stacked (overlayfs, another FUSE passthrough mount): otherwise every
+`FUSE_DEV_IOC_BACKING_OPEN` fails `ELOOP`, the first such failure sets the
+mount's `refused`, and that mount asks for no further backing and serves
+every open as before. A copy whose file vanished behind the cache is
+forgotten at the next open that finds it missing, so it can be copied
+again. The cache's own file work (disk space, creating and sizing a
+temporary file) runs outside its lock, and no unlink runs on a request: a
+copy given up or evicted is renamed aside (metadata only) and unlinked on
+the cache's one unlink thread (a queue of 64; past it the unlink is done
+where it was asked for). A copy whose rename aside fails is kept, and still
+counted, rather than forgotten on disk. A copy found for an open is kept
+from eviction from that moment, under the cache's lock.
+
+**User-visible change: a writer of a file a passthrough reader holds gets
+`EIO`.** While any process has such a file open read-only through
+passthrough (a reader, a running program's binary), an open of it for
+writing fails with `EIO`, and `truncate(2)` of its path with `ETXTBSY`.
+Without passthrough both would be admitted. Once the last reader closed,
+the writer is admitted. `O_TRUNC` never reaches OPEN (`atomic_o_trunc` is
+not negotiated: it would change every mount); the kernel opens and then
+truncates through the new handle with a size SETATTR. So an
+`O_RDONLY | O_TRUNC` open (POSIX leaves it unspecified) answered with
+passthrough fails with `ETXTBSY`; it never shows stale bytes.
+
+A reader can get `EIO` too, in two narrow windows. The kernel applies an
+OPEN reply in the opener's own context: when a reader registers a copy as a
+writer is admitted, the writer's reply may be applied first and the
+reader's passthrough open fails. And after the kernel left passthrough mode
+(its last passthrough RELEASE not yet at the daemon) and admitted a writer
+that has not written yet, a reader answered from the backing fails. A
+writer admitted while the inode has a backing is not counted as a cached
+open (the kernel refuses it while in passthrough mode and sends its RELEASE
+at once), so readers in that time keep passing through instead of failing;
+it counts as cached once the backing goes, and its first WRITE stops the
+backing being answered.
+
+A copy is made from the bytes the daemon already serves. The first
+read-only open of content with no copy is answered as before; each READ
+reply of that handle whose bytes the engine read at the open's base root,
+with no local row (`KernelData::inherited_root`), is also written at its
+offset into the temporary file (at most two copies at once, a copy no
+READ reply wrote for 5 s not counted, so readers that hold files open and
+read nothing keep no other content from getting a copy; the file is
+created and sized outside the mount's lock). Whether a copy could start
+is checked from the file's size before the content's own length is read
+from the Store, so no Store read is spent on a copy that cannot start. When the written ranges cover
+the file it is renamed. When the handle (the last that feeds it) is
+released with ranges missing, those are read from the Store on a thread of
+its own only if the readers wrote at least half the file or at most
+`FILL_GAPS` (8 MiB) is missing; otherwise the copy is dropped, so a program
+that reads a few blocks of a large file never pulls the rest. The fill
+stops at its next 8 MiB block when the mount ends, and drops its Store
+client. Each complete 8 MiB block of the copy starts its write-back at once
+(`POSIX_FADV_DONTNEED` on the written range: it starts write-back of the
+range's dirty pages without waiting and drops the range's pages already
+clean), so a copy leaves no dirty pages behind for a later Commit to wait
+on. Later opens of that content pass through.
+
+| Request | Answer |
+| --- | --- |
+| Read-only open, unchanged, copy complete, no cached open of the inode, no content mutation in flight, nothing changed the inode while the open decided, no install since it read the base | `FOPEN_PASSTHROUGH`; the copy is registered (`FUSE_DEV_IOC_BACKING_OPEN`) and the serial pinned in the Workspace |
+| Read-only open while the inode has a passthrough open, nothing written to it since its backing was registered, no content mutation in flight, no cached open | The same backing id, pinned too. Decided on the inode's record, not its rows: a chmod or utimes (a metadata row) leaves it passing through |
+| Open for writing | The ordinary cached open, counted as a change of the inode before it is answered. While the inode is in passthrough mode the kernel refuses it with `EIO` (and sends its RELEASE before it returns); once the last passthrough handle closed it is admitted, even before that RELEASE reaches the daemon |
+| SETATTR size (`truncate(2)`) while the inode has a passthrough open | Refused `ETXTBSY`, unless it comes through a non-passthrough handle of the inode (a cached open, or a writer admitted beside the backing): also the SETATTR of an `O_TRUNC` open answered with passthrough |
+| Anything else (a changed file not already passing through, no copy, a cached open of the inode, a writer or write while the open decided or in flight, a pin refused during a merged Commit, an install between the open's base read and its pin, a writeback mount, a mount whose backing ioctl failed `EPERM`, `ELOOP` or `EOPNOTSUPP`, after which it asks for no other) | The ordinary cached open (`FOPEN_KEEP_CACHE`) |
+
+Linux 6.12 fails with EIO an open whose mode conflicts with its inode's
+(`fs/fuse/iomode.c`: cached and passthrough opens never coexist, every
+passthrough open of an inode names one backing file, and an open without
+`FOPEN_PASSTHROUGH` of an inode in passthrough mode is refused even with
+`FOPEN_DIRECT_IO`). Every passthrough open of an inode reads that one
+backing file (`fs/fuse/passthrough.c`), so the file must not change while
+the kernel holds it, and no writer may be given the copy. No writer is: the
+kernel refuses one while the inode is in passthrough mode, and an inode
+with a cached open is never put into that mode. A read-only open's shared
+writable mapping is refused by the kernel (EACCES). The daemon refuses a
+size change, and each passthrough open pins its serial in the Workspace
+(`layerfs_vfs::KernelPins`) until its RELEASE: a merged Commit that changes
+the *content* of a pinned file, or brings back a pinned file the Workspace
+removed (with the other side's value), is refused `LiveConflict` (code
+`Busy`, nothing published) and succeeds once the readers closed. A merge
+that changes only a pinned file's metadata (mode, times, link count) or
+removes it installs: the reader keeps its copy, as an unlinked file keeps
+its bytes. An open pins only once it decided to pass through, after its
+Store reads and under the mount's lock. A first registration counts the
+Workspace's installs before it reads the base and again once pinned, and is
+served as before when they differ: an install after the pin meets it, one
+before it is seen. An open answered from an existing backing is pinned with
+no such check: the backing's own handles hold pins of the serial, so no
+fence covers it (a fence is refused while a changed serial is pinned; an
+exempt one is not fenced) and no install changed its content meanwhile; so
+an open that began before the backing existed is still answered from it,
+never refused by the kernel. An open answered the ordinary way keeps no pin
+and refuses no Commit. While the Commit installs, the serials whose content
+it changes are fenced and their opens served as before; every merged
+install runs under such a fence ([Commit](../commit/README.md)).
+
+The `Busy` refusal lasts as long as the reader: a long-lived holder, such
+as a server that keeps a data file open or a running program (the kernel
+holds its binary open as the process's `exe_file`), keeps every merged
+Commit that changes that file's content refused until it closes the file
+or exits. A Commit of the Workspace's own changes is never refused for it.
+
+A read-only open reads the file's content outside the mount's lock and
+decides under it. Each mount counts, per inode, its open handles and the
+changes since an open began: a writer admitted (before its OPEN is
+answered) or released (after its last write), a CREATE, and each content
+mutation (a WRITE or a size change) both when it arrives and once it was
+replied; a mutation is in flight between the two, also while it waits
+behind a Commit's mutation hold. An open registers a copy only when that
+count is unchanged and nothing is in flight, so a writer that opened, wrote
+and closed meanwhile, or a path truncate admitted before the open but
+applied after its read, never leaves a copy of the old content registered.
+Unlink, link and rename change names, not a serial's content;
+preallocation and range copies answer `ENOSYS`. An inode already passing
+through stops passing through at its first WRITE (in the window before the
+last passthrough RELEASE arrives, the kernel admitted a writer).
+
+A mapping outlives its open: a mapping made through a passthrough open maps
+the copy itself, and after `close` the pin and the passthrough mode end at
+the RELEASE while the mapping still shows the bytes it mapped, like a
+`MAP_PRIVATE` view of the old content, even after a writer or a Commit
+changed the file. An evicted copy stays valid while mapped.
+
+The daemon learns that the kernel left passthrough mode only from the last
+RELEASE, which the kernel sends in the background after the close. Until it
+arrives, a path truncate is refused `ETXTBSY` and a merged Commit
+`LiveConflict` although no reader is open any more; the next try after the
+RELEASE succeeds. No kernel-visible state tells the daemon sooner, except
+an admitted writer's own handle, which SETATTR honours. When the session
+releases the mount (its drain completed), the mount's pins, backing ids and
+gap fills end, whoever still holds the mount's state.
 
 ## Related
 

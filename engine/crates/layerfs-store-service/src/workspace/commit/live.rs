@@ -27,21 +27,41 @@
 //! `LiveConflict`: after a publication the Commit is published and the
 //! Workspace not advanced, and its retained custody installs it at a later
 //! Commit once the kernel no longer references the file (`resolve.rs`).
+//!
+//! A file a mount's kernel reads from a local copy (read passthrough,
+//! `layerfs_vfs::KernelPins`) refuses the same way on every Workspace when
+//! the merge changes its content: a pinned changed serial that is a regular
+//! file in our root and has another content root (or kind) in the merged
+//! one overlaps in both checks. A pinned serial whose metadata alone
+//! changes (mode, times, link count), or that the merge removes, does not:
+//! the reader keeps reading its copy, which is still the file's content, or
+//! the content an unlinked file keeps. Only the pinned serials are read from
+//! the two roots, so a Workspace with no passthrough reader reads nothing.
+//! The held check also fences the changed serials, but those exempt ones,
+//! for the length of the hold, so no open pins one before the install; the
+//! install's owner job checks the fenced pins once more.
+//!
+//! The refusal stays while such a reader is open: a long-lived holder (a
+//! server, or a running program whose binary the kernel holds open as its
+//! `exe_file`) keeps a merged Commit that changes that file's content Busy
+//! until it closes the file or exits.
 use crate::store::{BoundWorkspace, CommitError};
 use crate::{MutationHold, OwnerError};
 use layerfs_content::{
     compare::{inode_differences, tree::locate, DifferenceWork, TreeTable},
     filesystem::FilesystemRootId,
-    object::inode_leaf::InodeKind,
+    object::inode_leaf::{InodeKind, InodeValue},
     AuthenticatedObjects, ObjectId,
 };
-use layerfs_vfs::WorkspaceError;
+use layerfs_vfs::{KernelPins, PinFence, WorkspaceError};
 use std::{
     collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 
+/// Times the held check judges newly pinned serials before it fences.
+const FENCE_ROUNDS: usize = 4;
 /// Paths a `LiveConflict` names, at most.
 pub const LIVE_CONFLICT_PATHS: usize = 16;
 /// Directories one path search lists, at most.
@@ -55,13 +75,21 @@ const RELEASE_WAIT: Duration = Duration::from_millis(100);
 /// Between two looks at the released references.
 const RELEASE_POLL: Duration = Duration::from_millis(2);
 
-/// For a writeback Workspace, the Store scope and the two roots whose
-/// regular files the kernel reference check reads: our own constructed root
-/// and the merged one. `None` for every other Workspace.
-pub(super) type KernelRoots = Option<(ObjectId, FilesystemRootId, FilesystemRootId)>;
+/// The Store scope and the two roots a merged install compares: our own
+/// constructed root and the merged one.
+pub(super) type Roots = (ObjectId, FilesystemRootId, FilesystemRootId);
+/// For a writeback Workspace, the [`Roots`] whose regular files the kernel
+/// reference check reads. `None` for every other Workspace.
+pub(super) type KernelRoots = Option<Roots>;
 /// A held check: the hold, the overlapping serials and, for a writeback
 /// Workspace, the changed serials the kernel may keep referencing.
-pub(super) type HeldLive = (MutationHold, Vec<u64>, Option<Arc<[u64]>>);
+pub(super) type HeldLive = (LiveHold, Vec<u64>, Option<Arc<[u64]>>);
+/// The Workspace's mutations held and, without overlap, the changed serials
+/// fenced against new passthrough pins, until dropped (the fence first).
+pub(super) struct LiveHold {
+    _fence: Option<PinFence>,
+    _hold: MutationHold,
+}
 
 /// Serials whose stored inode value (content, metadata, link count, a
 /// directory's listing) differs between two roots, or that only one holds,
@@ -91,6 +119,70 @@ pub(super) fn changed_serials(
     )
     .map_err(CommitError::from)?;
     Ok(changed)
+}
+
+/// How [`fence_judged`] ended: the install's fence, or the pinned serials
+/// that refuse it (never empty).
+#[derive(Debug)]
+pub enum Fenced {
+    /// The install's fence, lifted when dropped.
+    Held(PinFence),
+    /// The pinned serials the refusal names.
+    Refused(Vec<u64>),
+}
+
+/// Fences `changed` (sorted) for a merged install, exempting pinned serials
+/// whose content the merge leaves (`judge` returns those of its argument
+/// whose content it changes). A pin taken while one round is judged is
+/// judged in the next; after [`FENCE_ROUNDS`] rounds one last try either
+/// fences or refuses. No path out of here leaves the install unfenced: a
+/// merged install with no fence would let an open of a serial whose content
+/// it changes pin and register the old copy before the swap. A refusal
+/// names the pinned serials whose content changes when there are any, else
+/// the pinned ones not yet judged (readers kept pinning faster than they
+/// were judged).
+pub fn fence_judged<E>(
+    pins: &Arc<KernelPins>,
+    changed: &[u64],
+    mut judge: impl FnMut(&[u64]) -> Result<Vec<u64>, E>,
+) -> Result<Fenced, E> {
+    let mut exempt = Vec::new();
+    for _ in 0..FENCE_ROUNDS {
+        match pins.fence(changed, &exempt) {
+            Ok(fenced) => return Ok(Fenced::Held(fenced)),
+            Err(pinned) => {
+                let content = judge(&pinned)?;
+                if !content.is_empty() {
+                    return Ok(Fenced::Refused(content));
+                }
+                exempt = union(&exempt, &pinned);
+            }
+        }
+    }
+    match pins.fence(changed, &exempt) {
+        Ok(fenced) => Ok(Fenced::Held(fenced)),
+        Err(pinned) => {
+            let content = judge(&pinned)?;
+            Ok(Fenced::Refused(if content.is_empty() {
+                pinned
+            } else {
+                content
+            }))
+        }
+    }
+}
+
+/// Whether a pinned serial's value in our root (`before`) and in the merged
+/// root (`after`) differ in content: another kind or content root, or a
+/// serial the merge brings back. A removal (`after` absent) does not.
+pub fn content_differs(before: Option<&InodeValue>, after: Option<&InodeValue>) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            after.kind != before.kind || after.content_root != before.content_root
+        }
+        (None, Some(_)) => true,
+        (_, None) => false,
+    }
 }
 
 /// The sorted union of two sorted serial lists.
@@ -209,18 +301,60 @@ impl BoundWorkspace {
         Ok(found)
     }
 
+    /// The serials of `pinned` (sorted) whose content the merge changes:
+    /// one the merged root holds as another kind or with another content
+    /// root than our root does, or that our root no longer holds and the
+    /// merged one does (our Workspace removed the file while a reader held
+    /// it; the merge brings it back with the other side's value, and a new
+    /// lookup would reach the inode the kernel still reads from its copy).
+    /// A metadata change and a removal pass. Reads only those serials of
+    /// the two roots; nothing when none is pinned.
+    fn content_changed(
+        &self,
+        pinned: &[u64],
+        (scope, ours, merged): Roots,
+    ) -> Result<Vec<u64>, CommitError> {
+        if pinned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ports = self.store.ports(scope);
+        let reader = &*ports;
+        let before = TreeTable::open(reader, ours)
+            .map_err(CommitError::from)?
+            .values(reader, pinned)
+            .map_err(CommitError::from)?;
+        let after = TreeTable::open(reader, merged)
+            .map_err(CommitError::from)?
+            .values(reader, pinned)
+            .map_err(CommitError::from)?;
+        Ok(pinned
+            .iter()
+            .zip(before.into_iter().zip(after))
+            .filter(|(_, (before, after))| content_differs(before.as_ref(), after.as_ref()))
+            .map(|(serial, _)| *serial)
+            .collect())
+    }
+
     /// The unheld check before the lane ([`Self::live_overlap`]). On a
     /// writeback mount whose only overlap is files the kernel references
     /// but holds no descriptor or mapping of, those references are first
     /// released ([`Self::release_kernel`]), every one of them, however many
     /// (only the refusal names at most `LIVE_CONFLICT_PATHS`); released,
-    /// the held check decides. Anything else refuses as found.
+    /// the held check decides. Anything else refuses as found, a changed
+    /// file a mount reads from a local copy too.
     pub(super) fn early_overlap(
         &self,
         changed: &[u64],
+        roots: Roots,
         kernel: KernelRoots,
     ) -> Result<Vec<u64>, CommitError> {
-        let rows = self.row_overlap(changed)?;
+        let mut rows = self.row_overlap(changed)?;
+        let pinned = self.content_changed(&self.workspace.pins().pinned(changed), roots)?;
+        if !pinned.is_empty() {
+            rows = union(&rows, &pinned);
+            rows.truncate(LIVE_CONFLICT_PATHS);
+            return Ok(rows);
+        }
         let Some(roots) = kernel else {
             return Ok(rows);
         };
@@ -286,7 +420,8 @@ impl BoundWorkspace {
     }
 
     /// Holds this Workspace's mutations, then checks the active rows against
-    /// `changed` ([`Self::live_overlap`]). Returns the hold, the
+    /// `changed` ([`Self::live_overlap`]) and, without overlap, fences them
+    /// against passthrough pins: a pinned one overlaps. Returns the hold, the
     /// overlapping serials and, for a writeback Workspace, the sorted
     /// changed serials the kernel may keep referencing (none a regular
     /// file): the hold stops mutations, not a first LOOKUP, so the install
@@ -295,6 +430,7 @@ impl BoundWorkspace {
     pub(super) fn hold_live(
         &self,
         changed: &[u64],
+        roots: Roots,
         kernel: KernelRoots,
     ) -> Result<HeldLive, CommitError> {
         let hold = self
@@ -302,8 +438,22 @@ impl BoundWorkspace {
             .hold_mutations(self.route())
             .map_err(CommitError::Owner)?;
         let mut allowed = Vec::new();
-        let found = self.overlap_allowing(changed, kernel, &mut allowed)?;
+        let mut found = self.overlap_allowing(changed, kernel, &mut allowed)?;
         allowed.sort_unstable();
+        let mut fence = None;
+        if found.is_empty() {
+            match fence_judged(self.workspace.pins(), changed, |pinned| {
+                self.content_changed(pinned, roots)
+            })? {
+                Fenced::Held(fenced) => fence = Some(fenced),
+                Fenced::Refused(serials) => found = serials,
+            }
+            found.truncate(LIVE_CONFLICT_PATHS);
+        }
+        let hold = LiveHold {
+            _fence: fence,
+            _hold: hold,
+        };
         Ok((hold, found, kernel.map(|_| allowed.into())))
     }
 

@@ -731,6 +731,79 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 
+/// #413: a descriptor write of a whole write window (256 KiB, wider than a
+/// read window) appended at the file's end is one transaction whose eight
+/// new payload rows go to SQLite as one statement, and reads back exactly.
+#[test]
+fn an_appended_write_window_is_one_payload_statement_and_reads_back() {
+    let b = Bench::new("kernel-visit-write-window");
+    b.route();
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let serial = b.workspace.next_serial(&b.allocator).unwrap();
+    let creating = |facts: &VisitFacts| KernelVisitRequest {
+        open: Some(true),
+        ..named(mount, 7, create(1, "window"), Some(serial), T1, facts)
+    };
+    let Ok(JobOutcome::Needs(needs)) = mutate(&b, empty(), creating(&VisitFacts::default())).result
+    else {
+        panic!("a cold create was decided")
+    };
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(&b.workspace.base().unwrap(), &needs, None)
+        .unwrap();
+    let outcome = mutate(&b, empty(), creating(&facts));
+    let Ok(JobOutcome::Applied { publication, .. }) = outcome.result else {
+        panic!("the create was not published: {outcome:?}")
+    };
+    b.overlay.reply_attempted(publication).unwrap();
+    let file = outcome.file.expect("the created file is open");
+    let window = layerfs_overlay::WRITE_WINDOW;
+    let bytes: Vec<u8> = (0..3 * window + 1_000).map(|at| (at % 253) as u8).collect();
+    let write = |request, from: usize, to: usize| {
+        let before = b.overlay.diagnostics();
+        let outcome = mutate(
+            &b,
+            resident(&b),
+            KernelVisitRequest {
+                mount,
+                request,
+                serial,
+                handle: Some(file.owner_id()),
+                input: KernelInput::Write {
+                    position: Position::At(from as u64),
+                    data: bytes[from..to].into(),
+                    cached: false,
+                },
+                open: None,
+                now: T2,
+                fresh: None,
+                facts: Arc::new(VisitFacts::default()),
+            },
+        );
+        let Ok(JobOutcome::Applied { publication, .. }) = outcome.result else {
+            panic!("the window was not published: {outcome:?}")
+        };
+        b.overlay.reply_attempted(publication).unwrap();
+        b.overlay.diagnostics().since(&before)
+    };
+    for (request, from) in [(8, 0), (9, window)] {
+        let work = write(request, from, from + window);
+        let payload = work.statements[StatementKind::Payload as usize];
+        assert_eq!((payload.executions, payload.direct_rows_changed), (1, 8));
+        assert_eq!(work.statements[StatementKind::Begin as usize].executions, 1);
+    }
+    // A short append, then a window that starts inside its cell: partly
+    // covered edges around the batched whole cells.
+    write(10, 2 * window, 2 * window + 1_000);
+    write(11, 2 * window + 1_000, 3 * window + 1_000);
+    assert!(
+        b.content(serial) == bytes,
+        "the windows read back differently"
+    );
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
 #[test]
 fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() {
     let b = Bench::new("kernel-visit-mutation");

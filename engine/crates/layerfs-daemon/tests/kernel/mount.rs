@@ -142,7 +142,7 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     const LOOPS: u16 = layerfs_fuse::RECEIVE_SLOTS as u16;
     assert_eq!(receipt.loops, LOOPS);
     assert_eq!(receipt.abi_major, 7);
-    assert_eq!((receipt.max_write, receipt.max_readahead), (131072, 131072));
+    assert_eq!((receipt.max_write, receipt.max_readahead), (262144, 131072));
     assert_eq!(
         (receipt.max_background, receipt.congestion_threshold),
         (1, 1)
