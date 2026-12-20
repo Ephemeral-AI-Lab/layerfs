@@ -308,16 +308,16 @@ fn dirty(service: &Service, token: WorkspaceToken) {
 /// Whether `answer` is a whole snapshot of `HOME` for a poll that began while
 /// `ours` was bound (`gone` false) or after its unmount answered: only the
 /// project's two Workspaces, each once; `theirs` observed throughout; `ours`
-/// listed and observed, or absent, while its unmount is under way, and never
-/// observed once that unmount answered.
+/// listed or absent while its unmount is under way, and absent once that
+/// unmount answered (its registry entry departs before the reply).
 fn whole(answer: &SdkValue, gone: bool) -> Result<(), String> {
     if answer.get_text("kind") != Some("ok") {
         return Err(format!("the kind is not ok: {answer:?}"));
     }
     let mut ids = order(answer);
     ids.sort();
-    let unique = ids.len() == rows(answer).len();
     ids.dedup();
+    let unique = ids.len() == rows(answer).len();
     let (mine, yours) = (hex(&id(OURS).to_bytes()), hex(&id(THEIRS).to_bytes()));
     if !unique || ids.iter().any(|id| id != &mine && id != &yours) {
         return Err(format!("not the project's Workspaces alone: {answer:?}"));
@@ -329,12 +329,10 @@ fn whole(answer: &SdkValue, gone: bool) -> Result<(), String> {
         }
     };
     observed(find(answer, THEIRS), THEIRS)?;
-    match find(answer, OURS) {
-        Some(row) if gone && row.get("revision") != Some(&SdkValue::Null) => {
-            Err(format!("ours is unmounted yet observed: {answer:?}"))
-        }
-        _ => Ok(()),
+    if gone && find(answer, OURS).is_some() {
+        return Err(format!("ours is unmounted yet listed: {answer:?}"));
     }
+    Ok(())
 }
 
 /// One Workspace on each of `projects` projects, then every project listed:
@@ -607,8 +605,9 @@ fn an_empty_project_an_unknown_one_and_an_unnamed_one_observe_no_workspace() {
 /// snapshot of the project, and the unmounted Workspace is observed no more.
 #[test]
 fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
-    /// Polls at most, so the poller ends whatever the other thread does.
-    const POLLS: usize = 20_000;
+    /// How long the poller polls at most, so it ends whatever the other
+    /// thread does.
+    const LIMIT: Duration = Duration::from_secs(120);
     /// Mounts and unmounts the other thread makes.
     const ROUNDS: usize = 60;
     let beside = beside(5);
@@ -667,7 +666,12 @@ fn polls_of_a_project_stay_whole_through_unmounts_beside_them() {
             ended.store(true, Ordering::SeqCst);
         });
         scope.spawn(|| {
-            while !ended.load(Ordering::SeqCst) && polls.load(Ordering::SeqCst) < POLLS {
+            // Until the rounds end and a poll that began after the unmount
+            // has answered, however fast the host polls, within the limit.
+            let deadline = Instant::now() + LIMIT;
+            while Instant::now() < deadline
+                && !(ended.load(Ordering::SeqCst) && after.load(Ordering::SeqCst) > 0)
+            {
                 let was_gone = gone.load(Ordering::SeqCst);
                 let answer = list(
                     service,
