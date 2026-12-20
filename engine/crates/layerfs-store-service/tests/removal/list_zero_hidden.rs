@@ -5,8 +5,9 @@
 //! per-entry filter, so each boundary of that count is pinned: a direct
 //! child's marker at, above and below the snapshot, a hidden child recreated
 //! and then deleted above the frontier, a marker below a listed child, a name
-//! that prefixes its sibling, another project's markers, the refusals, and a
-//! damaged object.
+//! that prefixes its sibling, a stale marker on the listed folder itself, a
+//! marker in a folder whose name the listed folder's name prefixes, another
+//! project's markers, the refusals, and a damaged object.
 use crate::{installed, support};
 
 use layerfs_content::{
@@ -543,6 +544,97 @@ fn a_hidden_directory_refuses_removed_and_a_bad_cursor_refuses_invalid_input() {
         let mut absent = vec![("path", text("/absent"))];
         absent.extend(extra);
         assert_eq!(message(absent), expected);
+    }
+    fixture.cleanup();
+}
+
+/// A marker on the listed folder itself, stale once the folder is made again
+/// above its frontier, hides nothing in it or below it: the count is zero, so
+/// the `pagePos` and `afterName` pages skip their filter, and they list
+/// exactly the new entries, as the numbered arm does. `main`, older than the
+/// frontier, still holds the folder hidden.
+#[test]
+fn a_stale_marker_on_the_listed_folder_itself_hides_nothing_in_it() {
+    let fixture = Fixture::new("list-stale-folder", |source| {
+        fs::create_dir_all(source.join("target")).unwrap();
+        for name in ["old-a", "old-b"] {
+            fs::write(source.join("target").join(name), "").unwrap();
+        }
+        3
+    });
+    fixture.fork("work");
+    let frontier = hide(&fixture, "/target");
+    assert_eq!(frontier, serial(&fixture, "work"));
+    let mut changes = vec![operation("mkdir", "/target/sub")];
+    changes.extend((0..6).map(|index| write(&format!("/target/n{index}"), "n\n")));
+    changes.push(write("/target/sub/deep", "d\n"));
+    fixture.apply("work", changes);
+    assert!(serial(&fixture, "work") > frontier);
+
+    let expected: Vec<String> = (0..6)
+        .map(|index| format!("/target/n{index}"))
+        .chain(["/target/sub".to_owned()])
+        .collect();
+    for paging in [Paging::Position, Paging::AfterName, Paging::Numbered] {
+        let pages = walk(&fixture, "work", "/target", 2, paging);
+        assert_eq!(listed(&pages), expected, "{paging:?}: {pages:?}");
+        assert_eq!(removed(&pages), vec![0; 4], "{paging:?}");
+    }
+    // Below the folder the stale marker governs as an ancestor: nothing hidden.
+    for paging in [Paging::Position, Paging::AfterName] {
+        let pages = walk(&fixture, "work", "/target/sub", 1, paging);
+        assert_eq!(listed(&pages), ["/target/sub/deep"], "{paging:?}");
+        assert_eq!(removed(&pages), [0], "{paging:?}");
+    }
+
+    let refusal = list(
+        &fixture,
+        vec![("branch", text("main")), ("path", text("/target"))],
+    )
+    .expect_err("main holds the hidden folder");
+    assert_eq!(refusal.code, "Removed", "{refusal:?}");
+    fixture.cleanup();
+}
+
+/// A marker in a sibling folder whose name the listed folder's name
+/// prefixes, `/target2/f001` or `/target-x/f001` beside `/target/f001`, is no
+/// direct child of `/target`: it counts zero there, so the `pagePos` and
+/// `afterName` pages skip their filter and list every entry, as the numbered
+/// arm does; in its own folder it hides and counts.
+#[test]
+fn a_marker_in_a_folder_the_listed_name_prefixes_counts_zero() {
+    let fixture = Fixture::new("list-prefix-folder", |source| {
+        for folder in ["target", "target2", "target-x"] {
+            fs::create_dir_all(source.join(folder)).unwrap();
+            for name in ["f000", "f001", "f002"] {
+                fs::write(source.join(folder).join(name), "").unwrap();
+            }
+        }
+        12
+    });
+    fixture.fork("work");
+    let head = serial(&fixture, "work");
+    for path in ["/target2/f001", "/target-x/f001"] {
+        assert!(hide(&fixture, path) >= head, "{path} is active at the head");
+    }
+
+    let expected = ["/target/f000", "/target/f001", "/target/f002"];
+    for paging in [Paging::Position, Paging::AfterName, Paging::Numbered] {
+        let pages = walk(&fixture, "work", "/target", 2, paging);
+        assert_eq!(listed(&pages), expected, "{paging:?}: {pages:?}");
+        assert_eq!(removed(&pages), [0, 0], "{paging:?}");
+    }
+    for folder in ["/target2", "/target-x"] {
+        let there = fixture.call(
+            "file.list",
+            vec![("branch", text("work")), ("path", text(folder))],
+        );
+        assert_eq!(
+            paths(&there),
+            [format!("{folder}/f000"), format!("{folder}/f002")],
+            "{folder}: {there:?}"
+        );
+        assert_eq!(there.get_int("removed_count"), Some(1), "{folder}");
     }
     fixture.cleanup();
 }

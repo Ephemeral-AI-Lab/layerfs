@@ -185,6 +185,12 @@ impl Visibility {
     /// matched hidden entries at any depth (`hidden_matches`). Each call
     /// therefore counts exactly the entries its own result would omit.
     ///
+    /// A zero must be exact: when this answers 0, no child that `dir` binds
+    /// is hidden at this snapshot's serial. `file.list` relies on it to skip
+    /// the per-entry marker check of its `pagePos` and `afterName` pages, so
+    /// an undercount would list removed entries there (debug builds check
+    /// every entry such a page lists).
+    ///
     /// The caller has already resolved a visible path through [`checked`].
     /// Only a direct child's own marker can hide it because a governing
     /// ancestor would also hide the directory, and a marker whose frontier
