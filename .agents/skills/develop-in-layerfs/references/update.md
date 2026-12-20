@@ -56,8 +56,7 @@ git -C <clone> merge --ff-only <target>
 
 - On Linux and WSL2, build the binaries the
   [install guide](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md#2-clone-and-build) lists.
-- With a sealed Linux bundle, build and seal it again with the clone's
-  `resources.json`
+- With a sealed Linux bundle, build and seal it again
   ([step 3](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/install/README.md#3-seal-the-linux-bundle-when-you-need-it)):
   a bundle sealed from another commit is refused `Unavailable`.
 - Then the swap: `layerfs machine start <machine>` for each machine you use.
@@ -102,17 +101,21 @@ replaces the `layerfs` every program on this computer runs.
 
 ```bash
 I=$(layerfs --version --json | jq -r .commit)    # the installed commit; stop if .dirty
-git -C <clone> worktree add --detach <scratch>/lfs-feature "$I" || exit
-(cd <scratch>/lfs-feature && CARGO_TARGET_DIR=<clone>/target cargo +1.85.1 build --locked -p layerfs-cli --features tls)
-git -C <clone> worktree remove <scratch>/lfs-feature
+mkdir <scratch>/lfs-feature && git -C <clone> archive "$I" | tar -x -C <scratch>/lfs-feature || exit
+(cd <scratch>/lfs-feature && LAYERFS_BUILD_COMMIT="$I" LAYERFS_BUILD_DIRTY=false CARGO_TARGET_DIR=<clone>/target cargo +1.85.1 build --locked -p layerfs-cli --features tls)
+rm -rf <scratch>/lfs-feature
 layerfs --version --json    # the same .commit, .dirty false, .features lists tls
 ```
 
-- The worktree builds the installed commit even when the clone has moved
-  on since; `CARGO_TARGET_DIR` puts the command where it was
+- The archive holds the installed commit even when the clone has moved
+  on since, and has no `.git`, so the two variables give the command its
+  identity; `CARGO_TARGET_DIR` puts the command where it was
   (`<clone>/target/debug/layerfs`) and reuses what is already compiled
   (29 s on macOS for `tls`, 2026-12-13). Keep a copy of the old command
   first if you may want it back.
+- This `-p layerfs-cli --features tls` build is the host install, not a
+  check: it is a separate variant on purpose and never goes into a kept
+  build Branch, where checks use the one workspace build shape.
 - For up to a minute afterwards, calls that go through this host's worker
   may be refused `Unavailable` with "host worker hello does not match this
   home, protocol or executable; wait for its idle exit": the running worker

@@ -46,6 +46,6 @@ Core follows the engine guide's
 [production size and responsibility rules](../engine/AGENTS.md#production-file-size-and-responsibility)
 and [checks](../engine/AGENTS.md#checks-and-completion), and the root guide's
 [rules you must not break](../AGENTS.md#rules-you-must-not-break). Build and
-test through the selected worktree's registered private resources from the
-root manifest. For docs-only changes verify local links/anchors, status,
-claims and whitespace; Rust/runtime checks do not apply.
+test from the root manifest with its one build shape. For docs-only changes
+verify local links/anchors, status, claims and whitespace; Rust/runtime
+checks do not apply.

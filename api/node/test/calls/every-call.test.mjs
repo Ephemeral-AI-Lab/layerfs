@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import layerfs, { client, table, families, LayerFSError } from "../../src/index.js";
 
-process.env.LAYERFS_CALLER ??= "layerfs-node-test";
+// the rows below name this caller, so an inherited LAYERFS_CALLER must not win
+process.env.LAYERFS_CALLER = "layerfs-node-test";
 
 const hostMachine = process.platform === "darwin" ? "macos-host" : "linux-host";
 const temp = (tag) => {

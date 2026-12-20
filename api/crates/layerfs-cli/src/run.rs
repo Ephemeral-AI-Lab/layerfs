@@ -255,7 +255,16 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     let exits = call.name() == "workspace.exec";
     let value = match outcome {
         Err(refusal) => {
-            return crate::signals::answered(output::refusal(&refusal, switches.detail, text))
+            // a deferred `file apply` input that is not JSON is a wrong
+            // command line, as when the CLI reads it itself
+            if layerfs_api::take_input_not_json() {
+                let why = refusal
+                    .message
+                    .strip_prefix("the input is not JSON: ")
+                    .unwrap_or(&refusal.message);
+                return wrong_call(call, format!("stdin is not JSON: {why}"));
+            }
+            return crate::signals::answered(output::refusal(&refusal, switches.detail, text));
         }
         Ok(value) => value,
     };

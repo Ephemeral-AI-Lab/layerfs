@@ -53,10 +53,10 @@ Front-end problems: none.
 | `project.init` | project, folder | timeout, on_progress() | yes | yes (--progress) | admin |
 | `project.list` | - | store, limit, cursor | yes | yes | admin |
 | `project.get` | project | - | yes | yes | admin |
-| `project.stats` | project | branch, at | yes | yes | admin |
+| `project.stats` | project | branch, at, path | yes | yes | admin |
 | `project.doctor` | project | on_progress() | yes | yes (--progress) | admin |
 | `project.verify` | project | on_progress() | yes | yes (--progress) | admin |
-| `project.export` | project, destination | branch, at, build_against, on_progress() | yes | yes (--progress) | admin |
+| `project.export` | project, destination | branch, at, path, build_against, on_progress() | yes | yes (--progress) | admin |
 | `project.delete` | project | - | yes | yes | admin |
 | `project.hide_path` | project, path | - | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | admin |

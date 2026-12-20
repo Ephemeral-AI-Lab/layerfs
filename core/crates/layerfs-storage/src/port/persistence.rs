@@ -126,6 +126,19 @@ impl fmt::Display for PersistenceError {
 }
 impl std::error::Error for PersistenceError {}
 
+/// Waits for the previous wave's answer ([`PackPersistence::publish_captured_after`]):
+/// `Ok` once it committed (or with none), refused `Cancelled` otherwise.
+pub fn previous_committed(
+    after: Option<std::sync::mpsc::Receiver<bool>>,
+) -> Result<(), PersistenceError> {
+    match after.map(|after| after.recv()) {
+        None | Some(Ok(true)) => Ok(()),
+        Some(_) => Err(PersistenceError::Refused {
+            status: "Cancelled".to_owned(),
+        }),
+    }
+}
+
 /// Committed immutable physical storage. Each call is one attempt, with no recovery loop.
 pub trait PackPersistence: Send + Sync {
     /// Reads the persisted profile once per C2 handle.
@@ -336,6 +349,31 @@ pub trait PackPersistence: Send + Sync {
     /// history lane and before finish. Providers may select a bounded flight.
     fn publish_captured(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         self.publish(batch)
+    }
+    /// A handle on a connection of its own, for one Save, that publishes
+    /// captured waves while this one keeps reading, so a captured Save
+    /// publishes several waves while it prepares the next (#342). Waves on
+    /// different peers may commit in any order. The Save owns what this
+    /// returns: no other Save uses it, and dropping it closes the
+    /// connection. A provider may cap how many are open at once for every
+    /// Save on this handle together; past the cap, or with no peers at all,
+    /// `None` at once (never a wait): publish on this handle.
+    fn publication_peer(&self) -> Result<Option<Arc<dyn PackPersistence>>, PersistenceError> {
+        Ok(None)
+    }
+    /// [`Self::publish_captured`] for a wave sent on a publication peer while
+    /// earlier waves are still in flight: `after` answers once the previous
+    /// wave's publication ended, whether it committed. This wave commits
+    /// only after one that committed and never after one that did not
+    /// (refused `Cancelled`, nothing written), so waves commit in the order
+    /// they were sent. A provider may upload before `after` answers.
+    fn publish_captured_after(
+        &self,
+        batch: &Publication,
+        after: Option<std::sync::mpsc::Receiver<bool>>,
+    ) -> Result<Published, PersistenceError> {
+        previous_committed(after)?;
+        self.publish_captured(batch)
     }
     /// Publishes the held tail of captured Commit before binding continuation,
     /// with the ordinary standalone publication's outcome and custody.

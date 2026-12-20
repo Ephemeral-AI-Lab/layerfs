@@ -151,7 +151,7 @@ doctor's to report; this call answers the facts. `matches` compares a part
 with the build making the call: false when the commits differ, true when
 they are equal and both trees were clean, null when either commit is unknown
 or a tree was dirty. The build's commit is the one the build tools set
-(`LAYERFS_BUILD_COMMIT`, `tools/worktree.py`); a plain `cargo build` names
+(`LAYERFS_BUILD_COMMIT`, `tools/linux_bundle.py`); a plain `cargo build` names
 none, so its answers are null. The daemon's commit is the text after
 `layerfs-build-identity:` in its file, stamped by its build script the same
 way; `tools/linux_bundle.py` writes the bundle's `source.dirty`. A mismatch

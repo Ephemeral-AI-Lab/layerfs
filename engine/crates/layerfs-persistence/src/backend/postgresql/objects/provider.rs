@@ -15,6 +15,9 @@ pub struct PostgresStorage {
     /// The binding key the open's check read (#819 P-B: a held session's
     /// readiness check compares it again).
     pub(crate) binding: Vec<u8>,
+    /// On a publication peer, the Save's hold on it (#342): dropping this
+    /// handle closes the peer and frees its place. `None` on the writer.
+    pub(crate) _lease: Option<super::super::session::publication::PublicationLease>,
 }
 
 impl PostgresStorage {
@@ -444,6 +447,40 @@ impl PackPersistence for PostgresStorage {
         match super::publish_flight::eligible(&self.session, batch)? {
             true => super::publish_flight::run(&self.session, batch).map_err(Into::into),
             false => self.publish(batch),
+        }
+    }
+
+    /// A thread that holds the lane publishes inside it, on this session.
+    fn publication_peer(
+        &self,
+    ) -> Result<Option<Arc<dyn layerfs_storage::port::PackPersistence>>, PersistenceError> {
+        if self.session.admission.held_by_caller()? {
+            return Ok(None);
+        }
+        let Some(lease) = self.session.publication_lease()? else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(PostgresStorage {
+            session: Arc::clone(lease.session()),
+            binding: self.binding.clone(),
+            _lease: Some(lease),
+        })))
+    }
+
+    fn publish_captured_after(
+        &self,
+        batch: &Publication,
+        after: Option<std::sync::mpsc::Receiver<bool>>,
+    ) -> Result<Published, PersistenceError> {
+        publication::validate(batch, self.publication_bytes())?;
+        match super::publish_flight::eligible_ordered(&self.session)? {
+            true => {
+                super::publish_flight::run_ordered(&self.session, batch, after).map_err(Into::into)
+            }
+            false => {
+                layerfs_storage::port::previous_committed(after)?;
+                self.publish(batch)
+            }
         }
     }
 

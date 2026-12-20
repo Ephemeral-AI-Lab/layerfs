@@ -23,17 +23,25 @@ The namespaces backend reads a docker-archive with uncompressed layers, named by
 its config digest (#527). Docker with the containerd store saves gzip layers, so
 `seal` rewrites `docker save`'s output into that shape, one layer at a time.
 
-The binaries are built in Docker with this worktree's warm, private Linux target
-from its launcher registration (tools/worktree.py, docs/develop/parallel-worktrees.md).
-Each step is its own command, ended at its time limit (120 s by default, 300 s at
-most), so no build runs long:
+The binaries are built in Docker, in the build image (`--build-image`, Rust 1.85.1;
+`rust:1.85.1-bookworm` by default), with the clone mounted read-only, a Linux
+Cargo home in `target/linux-bundle/cargo-home/` and a Linux Cargo target in the
+Docker volume `layerfs-linux-bundle-<clone hash>-target`: both private to the
+clone and kept warm from build to build. Docker never pulls an image here: pull
+the two images first. Each step is its own command, ended at its time limit (120 s
+by default, 300 s at most), so no build runs long:
 
-    python3 tools/linux_bundle.py daemon --resources R
-    python3 tools/linux_bundle.py worker --resources R
-    python3 tools/linux_bundle.py helper --resources R
-    python3 tools/linux_bundle.py runtime --resources R
-    python3 tools/linux_bundle.py seal --resources R --dest <build>
-    python3 tools/linux_bundle.py sources --resources R --dest <build>
+    python3 tools/linux_bundle.py fetch
+    python3 tools/linux_bundle.py daemon
+    python3 tools/linux_bundle.py worker
+    python3 tools/linux_bundle.py helper
+    python3 tools/linux_bundle.py runtime
+    python3 tools/linux_bundle.py seal --dest <build>
+    python3 tools/linux_bundle.py sources --dest <build>
+
+`fetch` downloads the locked dependencies into that Cargo home (network); the
+three build steps then run offline. A step ended by its time limit is run again:
+Cargo keeps what it finished.
 
 `<build>` is the build folder whose CLI uses the bundle (one root, builds beside
 their CLI): a `layerfs` at `<build>/<bin>/layerfs` takes `<build>/bundle/linux-<arch>/`
@@ -43,16 +51,17 @@ required: there is no default place (no cache), and a process that is no CLI nam
 the same folder with `LAYERFS_BUILD`.
 
 `runtime` is the one step with network: it downloads the two static packages with
-the build image's apt (over https, signatures checked by apt) into the
-registration's state, once; it does not depend on the source. `sources` (network
+the build image's apt (over https, signatures checked by apt) into
+`target/linux-bundle/runtime/`, once; it does not depend on the source. `sources` (network
 too, after `seal`) downloads the exact Debian source packages `SOURCES` names into
 `<build>/bundle/sources/`, to publish beside a release; it resumes
 where a time limit ended it.
 
 Each build step records the source inputs it built. `seal` refuses unless all three
 built the inputs the tree has now; it exports the binaries, saves the image, writes
-bundle.json and swaps the finished folder into place. Cargo runs with -j 6, or -j 2
-while a QUIET file exists in the main checkout.
+bundle.json and swaps the finished folder into place. Cargo runs with `--jobs`
+(6 by default). Every build sets LAYERFS_BUILD_COMMIT and LAYERFS_BUILD_DIRTY from
+the clone's git state: the daemon's and the API's build.rs record them.
 """
 
 import argparse
@@ -63,6 +72,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -70,23 +80,33 @@ import time
 import tomllib
 import urllib.request
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 
 from cleanup_state import Refused
-from worktree_resources import (
-    TOOLCHAIN,
-    digest,
-    docker_build,
-    execute,
-    inputs,
-    lease,
-    load,
-    operation,
-    timestamp,
-    write,
-)
 
+ROOT = Path(__file__).resolve().parents[1]
+TOOLCHAIN = "1.85.1"
+BUILD_IMAGE = "rust:1.85.1-bookworm"
+SANDBOX_IMAGE = "node:24-bookworm"
+JOBS = 6
+# the source a build step built: `seal` refuses unless every step built what the clone has now
+INPUTS = (
+    ".cargo",
+    "Cargo.toml",
+    "Cargo.lock",
+    "core/crates",
+    "engine/crates",
+    "control/crates",
+    "api/crates",
+    "api/node",
+    "api/package.json",
+)
+# a host build setting that would replace the repository's ARMv8 profile (.cargo/config.toml)
+OVERRIDES = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTFLAGS", "RUSTC")
+# names the clone that owns a Linux target volume
+VOLUME_LABEL = "dev.layerfs.linux-bundle.clone"
 ARCHIVE = "sandbox-image.tar"
 BINARIES = ("layerfs", "layerfs-daemon", "layerfs-sandbox-helper")
 STEPS = {
@@ -125,32 +145,205 @@ beside LayerFS releases, and Debian keeps every version at {snapshot}.
 LIMIT = 300
 
 
+def setup(repo, build_image=BUILD_IMAGE, sandbox_image=SANDBOX_IMAGE, jobs=JOBS):
+    """What a step works with: the clone, its private Linux state in
+    `target/linux-bundle/` (Cargo home, step records, the fetched runtime
+    programs, logs), the Docker volume of its Linux Cargo target, the two images
+    and Cargo's job count."""
+    repo = Path(repo).resolve()
+    state = repo / "target" / "linux-bundle"
+    clone = hashlib.sha256(os.fsencode(repo)).hexdigest()[:12]
+    return {
+        "repo": str(repo),
+        "state": str(state),
+        "target_volume": f"layerfs-linux-bundle-{clone}-target",
+        "cargo_home": str(state / "cargo-home"),
+        "images": {"build": build_image, "sandbox": sandbox_image},
+        "jobs": jobs,
+    }
+
+
+def timestamp():
+    return datetime.now(UTC).isoformat()
+
+
+def write(path, value):
+    path = Path(path)
+    temp = path.with_name(path.name + ".new-" + uuid.uuid4().hex)
+    temp.write_text(json.dumps(value, indent=2) + "\n")
+    temp.replace(path)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(data)
+    return h.hexdigest()
+
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", str(repo), *args], check=False, capture_output=True, text=True)
+    if done.returncode:
+        raise Refused(f"git {args[0]} in {repo}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def operation(record, name):
+    """A new folder for one step's log and receipt."""
+    path = Path(record["state"]) / "logs" / (name + "-" + uuid.uuid4().hex)
+    path.mkdir(mode=0o700, parents=True)
+    return path
+
+
+def identity(record):
+    """The build identity the daemon's and the API's build.rs record."""
+    for name in OVERRIDES:
+        if os.environ.get(name):
+            raise Refused(f"unset {name}: the build uses the repository's ARMv8 profile (.cargo/config.toml)")
+    return {
+        "LAYERFS_BUILD_COMMIT": git(record["repo"], "rev-parse", "HEAD"),
+        "LAYERFS_BUILD_DIRTY": str(bool(git(record["repo"], "status", "--porcelain"))).lower(),
+    }
+
+
+def target_volume(record):
+    """The clone's Linux Cargo target, made on first use and owned by this user.
+    A Docker volume, not a folder in the clone: a Docker Desktop bind mount keeps
+    only whole seconds of a file time a program sets, so Cargo's dep-info files
+    look older than the build-script outputs beside them and every run rebuilds
+    those crates and all that depend on them (measured 2026-12-20, #1344)."""
+    name = record["target_volume"]
+    found = subprocess.run(
+        ["docker", "volume", "inspect", name], check=False, capture_output=True, text=True, timeout=30
+    )
+    if found.returncode == 0:
+        owner = (json.loads(found.stdout)[0].get("Labels") or {}).get(VOLUME_LABEL)
+        if owner != record["repo"]:
+            raise Refused(f"the Docker volume {name} belongs to {owner!r}, not to this clone")
+        return name
+    create = ["docker", "volume", "create", "--label", f"{VOLUME_LABEL}={record['repo']}", name]
+    subprocess.run(create, check=True, capture_output=True, timeout=30)
+    own = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--mount", f"type=volume,src={name},dst=/t"]
+    own += ["--entrypoint", "chown", record["images"]["build"], f"{os.getuid()}:{os.getgid()}", "/t"]
+    subprocess.run(own, check=True, capture_output=True, timeout=60)
+    return name
+
+
+def docker_build(record, command, extra=(), network="none", root=False):
+    """`command` in the build image: the clone read-only at /work, its Linux target
+    at /work/target and its Cargo home at /cargo-home. Cargo runs as this user, so
+    what it writes in the clone is the user's; `root` is for apt and dpkg."""
+    Path(record["cargo_home"]).mkdir(parents=True, exist_ok=True)
+    volume = target_volume(record)
+    env = {**identity(record), "CARGO_HOME": "/cargo-home", "CARGO_TARGET_DIR": "/work/target"}
+    user = [] if root else ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+    return [
+        "docker",
+        "run",
+        "--rm",
+        "--pull",
+        "never",
+        "--network",
+        network,
+        "--mount",
+        f"type=bind,src={record['repo']},dst=/work,readonly",
+        "--mount",
+        f"type=volume,src={volume},dst=/work/target",
+        "--mount",
+        f"type=bind,src={record['cargo_home']},dst=/cargo-home",
+        # an anonymous volume (ext4 in the Docker VM, removed with the container):
+        # a Store opened under the temp folder needs a filesystem LayerFS
+        # supports, and the image's own /tmp is overlayfs
+        "--mount",
+        "type=volume,dst=/tmp",
+        *[v for k, value in env.items() for v in ("-e", k + "=" + value)],
+        *user,
+        *extra,
+        "-w",
+        "/work",
+        "--entrypoint",
+        command[0],
+        record["images"]["build"],
+        *command[1:],
+    ]
+
+
+def execute(command, cwd, timeout=None, log=None):
+    """Runs one command into its log (never buffered in memory), ended at its time
+    limit. A `docker run` gets a name, so the limit stops the container and not
+    only its client; it is removed either way, and its log stays."""
+    name = None
+    if command[:2] == ["docker", "run"]:
+        name = "layerfs-linux-bundle-" + uuid.uuid4().hex[:12]
+        command = [*command[:2], "--name", name, *command[2:]]
+    try:
+        with Path(log).open("wb") if log else open(os.devnull, "wb") as stream:
+            process = subprocess.Popen(
+                command, cwd=cwd, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True
+            )
+            try:
+                status = process.wait(timeout=timeout)
+            except BaseException as error:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if isinstance(error, subprocess.TimeoutExpired):
+                    raise Refused(f"the step's time limit ({timeout} s) ended it; run it again to go on ({log})")
+                raise
+    finally:
+        if name:
+            subprocess.run(["docker", "rm", "--force", "--volumes", name], check=False, capture_output=True, timeout=30)
+    if status:
+        raise Refused(f"the command exited {status}; read {log}")
+
+
+def inputs(record):
+    """The build's source: every input file's sha256, their hash, and git's HEAD
+    and whether the inputs differ from it."""
+    root = Path(record["repo"])
+    result = {}
+    for relative in INPUTS:
+        source = root / relative
+        paths = []
+        if source.is_file():
+            paths.append(source)
+        else:
+            for base, dirs, files in os.walk(source):
+                if any((Path(base) / d).is_symlink() for d in dirs):
+                    raise Refused("source folder links need explicit handling: " + base)
+                dirs[:] = [
+                    d for d in dirs if not d.startswith("target") and d not in {"node_modules", ".git", "__pycache__"}
+                ]
+                paths.extend(Path(base) / name for name in sorted(files))
+        for path in paths:
+            if path.is_symlink():
+                raise Refused("build inputs need explicit handling of source links: " + str(path))
+            result[str(path.relative_to(root))] = digest(path)
+    encoded = json.dumps(result, sort_keys=True).encode()
+    return {
+        "head": git(root, "rev-parse", "HEAD"),
+        "dirty": bool(git(root, "status", "--porcelain", "--", *INPUTS)),
+        "files": result,
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
 def bundle_root(dest):
     """`<dest>/bundle/`, where a CLI of the build folder `dest` finds its bundle."""
     return Path(dest) / "bundle"
 
 
-def version(worktree):
-    manifest = tomllib.loads((Path(worktree) / "Cargo.toml").read_text())
+def version(repo):
+    manifest = tomllib.loads((Path(repo) / "Cargo.toml").read_text())
     return manifest["workspace"]["package"]["version"]
 
 
-def protocol(worktree):
-    source = Path(worktree) / "control/crates/layerfs-machine/src/route/guest/hello.rs"
+def protocol(repo):
+    source = Path(repo) / "control/crates/layerfs-machine/src/route/guest/hello.rs"
     match = re.search(r"pub const PROTOCOL: i64 = (\d+);", source.read_text())
     if not match:
         raise Refused("the worker protocol constant could not be read")
     return int(match[1])
-
-
-def jobs(worktree):
-    common = subprocess.run(
-        ["git", "-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    return 2 if (Path(common).parent / "QUIET").exists() else 6
 
 
 def arch(image):
@@ -175,7 +368,7 @@ def cargo_command(step, profile, job_count):
 
 
 def steps_file(record, profile):
-    return Path(record["state"]) / "linux-bundle" / (profile + ".json")
+    return Path(record["state"]) / "steps" / (profile + ".json")
 
 
 def read_steps(record, profile):
@@ -183,19 +376,33 @@ def read_steps(record, profile):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def fetch(record, timeout):
+    """Downloads the locked dependencies into the clone's Linux Cargo home, so the
+    build steps run offline; run again, it fetches only what is missing."""
+    command = ["cargo", "+" + TOOLCHAIN, "fetch", "--manifest-path", "Cargo.toml", "--locked"]
+    receipt = operation(record, "fetch")
+    started = time.monotonic()
+    fetch = docker_build(record, command, network="bridge")
+    execute(fetch, record["repo"], timeout=timeout, log=receipt / "output.log")
+    seconds = round(time.monotonic() - started, 1)
+    write(receipt / "receipt.json", {"status": "fetched", "command": command, "seconds": seconds, "at": timestamp()})
+    print(f"fetch: dependencies in {record['cargo_home']} in {seconds} s ({receipt})")
+
+
 def build(record, step, profile, timeout):
-    """One package, in the worktree's Linux target; records the inputs it built."""
+    """One package, in the clone's Linux target; records the inputs it built."""
+    if not (Path(record["cargo_home"]) / "registry").is_dir():
+        raise Refused("fetch the dependencies first: python3 tools/linux_bundle.py fetch")
     before = inputs(record)
-    command = cargo_command(step, profile, jobs(record["worktree"]))
-    with lease(record, "linux"):
-        receipt = operation(record, "bundle-" + step)
-        started = time.monotonic()
-        execute(docker_build(record, command), record["worktree"], timeout=timeout, log=receipt / "output.log")
-        seconds = round(time.monotonic() - started, 1)
+    command = cargo_command(step, profile, record["jobs"])
+    receipt = operation(record, "bundle-" + step)
+    started = time.monotonic()
+    execute(docker_build(record, command), record["repo"], timeout=timeout, log=receipt / "output.log")
+    seconds = round(time.monotonic() - started, 1)
     if inputs(record) != before:
         raise Refused(f"the source changed while {step} built; build it again")
     path = steps_file(record, profile)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     steps = read_steps(record, profile)
     source = {"head": before["head"], "sha256": before["sha256"]}
     steps[step] = {"source": source, "command": command, "seconds": seconds, "at": timestamp()}
@@ -205,7 +412,7 @@ def build(record, step, profile, timeout):
 
 
 def runtime_dir(record):
-    return Path(record["state"]) / "linux-bundle" / RUNTIME
+    return Path(record["state"]) / RUNTIME
 
 
 FETCH = r"""set -eu
@@ -229,7 +436,7 @@ chown -R "$uid:$gid" /out
 
 def fetch_runtime(record, timeout):
     """Downloads the runtime layer's static programs with the build image's apt
-    into the registration's state: `<state>/linux-bundle/runtime/{bash,busybox}`
+    into the clone's state: `target/linux-bundle/runtime/{bash,busybox}`
     and `runtime.json` naming each package's version and .deb sha256."""
     out = runtime_dir(record)
     stage = out.with_name("." + RUNTIME + ".partial-" + uuid.uuid4().hex)
@@ -238,8 +445,10 @@ def fetch_runtime(record, timeout):
         receipt = operation(record, "bundle-runtime")
         packages = [package for package, _ in STATIC.values()]
         command = ["sh", "-c", FETCH, "sh", str(os.getuid()), str(os.getgid()), *packages]
-        fetch = docker_build(record, command, ["--mount", f"type=bind,src={stage},dst=/out"], network="bridge")
-        execute(fetch, record["worktree"], timeout=timeout, log=receipt / "output.log")
+        fetch = docker_build(
+            record, command, ["--mount", f"type=bind,src={stage},dst=/out"], network="bridge", root=True
+        )
+        execute(fetch, record["repo"], timeout=timeout, log=receipt / "output.log")
         versions = {}
         for line in (stage / "packages").read_text().splitlines():
             package, version, sha, field = (line.split("\t") + [""])[:4]
@@ -470,25 +679,26 @@ def seal(record, profile, image, dest, timeout):
     stage = parent / ("." + name + ".partial-" + uuid.uuid4().hex)
     stage.mkdir(mode=0o755)
     try:
-        with lease(record, "linux"):
-            receipt = operation(record, "bundle-seal")
-            script = 'set -eu; p=$1; u=$2; g=$3; shift 3; for f in "$@"; do cp "/work/target/$p/$f" "/export/$f"; '
-            script += 'chown "$u:$g" "/export/$f"; done'
-            export = docker_build(
-                record,
-                ["sh", "-c", script, "sh", profile, str(os.getuid()), str(os.getgid()), *BINARIES],
-                ["--mount", f"type=bind,src={stage},dst=/export"],
-            )
-            execute(export, record["worktree"], timeout=timeout, log=receipt / "export.log")
-            collect = docker_build(
-                record,
-                ["sh", "-c", COLLECT, "sh", profile, str(os.getuid()), str(os.getgid())],
-                ["--mount", f"type=bind,src={stage},dst=/export"],
-            )
-            execute(collect, record["worktree"], timeout=timeout, log=receipt / "runtime.log")
-            saved = stage / ".saved.tar"
-            save = ["docker", "save", "-o", str(saved), image]
-            execute(save, record["worktree"], timeout=timeout, log=receipt / "save.log")
+        receipt = operation(record, "bundle-seal")
+        script = 'set -eu; p=$1; u=$2; g=$3; shift 3; for f in "$@"; do cp "/work/target/$p/$f" "/export/$f"; '
+        script += 'chown "$u:$g" "/export/$f"; done'
+        export = docker_build(
+            record,
+            ["sh", "-c", script, "sh", profile, str(os.getuid()), str(os.getgid()), *BINARIES],
+            ["--mount", f"type=bind,src={stage},dst=/export"],
+            root=True,
+        )
+        execute(export, record["repo"], timeout=timeout, log=receipt / "export.log")
+        collect = docker_build(
+            record,
+            ["sh", "-c", COLLECT, "sh", profile, str(os.getuid()), str(os.getgid())],
+            ["--mount", f"type=bind,src={stage},dst=/export"],
+            root=True,
+        )
+        execute(collect, record["repo"], timeout=timeout, log=receipt / "runtime.log")
+        saved = stage / ".saved.tar"
+        save = ["docker", "save", "-o", str(saved), image]
+        execute(save, record["repo"], timeout=timeout, log=receipt / "save.log")
         config = docker_archive(saved, stage / ARCHIVE, stage)
         saved.unlink()
         # a guest and the docker worker read it as root through a mount
@@ -498,11 +708,11 @@ def seal(record, profile, image, dest, timeout):
         files.update(layer)
         manifest = {
             "hash": bundle_hash(files),
-            "version": version(record["worktree"]),
+            "version": version(record["repo"]),
             "platform": name,
             "profile": profile,
             "image": config,
-            "protocol": protocol(record["worktree"]),
+            "protocol": protocol(record["repo"]),
             "runtime": bundle_hash({f: files[f] for f in BINARIES}),
             "sandbox_runtime": sandbox_runtime,
             "saved_from": image,
@@ -650,10 +860,20 @@ def docker_archive(saved, out, scratch):
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    cli.add_argument("step", choices=[*STEPS, RUNTIME, "seal", "sources"])
-    cli.add_argument("--resources", required=True, help="the worktree's resources.json from tools/worktree.py")
+    cli.add_argument("step", choices=["fetch", *STEPS, RUNTIME, "seal", "sources"])
+    cli.add_argument(
+        "--build-image",
+        default=BUILD_IMAGE,
+        help=f"the local Debian image with Rust {TOOLCHAIN} the binaries are built in; its architecture "
+        "names the bundle (default: %(default)s)",
+    )
+    cli.add_argument(
+        "--sandbox-image",
+        default=SANDBOX_IMAGE,
+        help="the local image saved into the bundle as the root Sandbox commands see (seal; default: %(default)s)",
+    )
+    cli.add_argument("--jobs", type=int, default=JOBS, help="Cargo's job count (default: %(default)s)")
     cli.add_argument("--profile", choices=["debug", "release"], default="debug")
-    cli.add_argument("--image", help="the Sandbox image to save (default: the registration's sandbox image)")
     cli.add_argument(
         "--dest",
         default=None,
@@ -666,10 +886,16 @@ def main(argv=None):
         if not 0 < args.timeout <= LIMIT:
             raise Refused(f"a step's time limit is in (0, {LIMIT}] seconds")
         if args.step in ("seal", "sources") and not args.dest:
-            raise Refused(f"{args.step} needs --dest <build folder>: the bundle goes to <dest>/bundle/, beside the build's CLI")
-        record = load(args.resources)
-        if args.step == "seal":
-            seal(record, args.profile, args.image, args.dest, args.timeout)
+            raise Refused(
+                f"{args.step} needs --dest <build folder>: the bundle goes to <dest>/bundle/, beside the build's CLI"
+            )
+        if args.jobs < 1:
+            raise Refused("--jobs is 1 or more")
+        record = setup(ROOT, args.build_image, args.sandbox_image, args.jobs)
+        if args.step == "fetch":
+            fetch(record, args.timeout)
+        elif args.step == "seal":
+            seal(record, args.profile, None, args.dest, args.timeout)
         elif args.step == RUNTIME:
             fetch_runtime(record, args.timeout)
         elif args.step == "sources":
@@ -677,6 +903,10 @@ def main(argv=None):
         else:
             build(record, args.step, args.profile, args.timeout)
     except Refused as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    except (OSError, subprocess.CalledProcessError) as error:
+        # A missing docker, or a docker command that failed outside a build step.
         print(f"refused: {error}", file=sys.stderr)
         return 2
     return 0

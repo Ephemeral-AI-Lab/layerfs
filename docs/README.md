@@ -101,7 +101,6 @@
 - [Cluster-one handbook](develop/cluster_one_handbook.md) and [CAS/CDC/delta handbook](develop/cas_cdc_deltaencoding_handbook.md): the core algorithms with engine Persistence and Project Init
 - [Optimization](develop/optimization.md): the binding performance-engineering rules, the working procedure (diagnostic groups, counters, scaling checks, candidate list) and the per-iteration checklist
 - [Test speed-ups](develop/test-speed.md): loop runs scoped to the diff, the full run once at final identity, grouped test commands and warm caches
-- [Parallel worktree development](develop/parallel-worktrees.md): private Cargo resources, prepared dependencies, pinned SDK builds, and per-run Docker E2E state
 - [Development workspace cleanup](develop/cleanup.md): ownership checks, verified recovery, evidence retention, and disk-space reporting
 - [Publishing the LayerFS packages to npm](develop/npm-release.md): `@layerfs/node` and `@layerfs/cli`: release build, tarball checks, the first prerelease, verification and rollback
 

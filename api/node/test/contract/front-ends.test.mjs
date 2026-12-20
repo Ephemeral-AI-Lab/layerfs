@@ -84,7 +84,9 @@ function runCli(ctx) {
   return steps.map((step) => {
     if (step.cli === "skip") return { skipped: true };
     const { words, input } = cliWords(specs.get(step.call), step, ctx);
-    const run = spawnSync(command, words, { env: { ...process.env, LAYERFS_ROOT: ctx.home }, input: input ?? "", timeout: 60_000 });
+    // the command prints readable text by default since a2e4fc723; the
+    // comparison is of JSON, so ask for it (a usage error stays text)
+    const run = spawnSync(command, [...words, "--json"], { env: { ...process.env, LAYERFS_ROOT: ctx.home }, input: input ?? "", timeout: 60_000 });
     assert.equal(run.error, undefined, `${step.id}: ${run.error}`);
     const lines = run.stderr.toString().trim().split("\n");
     if (run.status === 0) return { ok: decode(run.stdout.toString()) };
@@ -259,11 +261,11 @@ test("contract: the command reads content from --from and a text option from --N
   const message = join(homes.cli.folder, "message.txt");
   writeFileSync(content, Buffer.from([0, 255, 1]));
   writeFileSync(message, "from a file ☃");
-  const words = ["file", "write", P, "agent", "/from.bin", "--from", content, "--message-from", message, "--detail"];
+  const words = ["file", "write", P, "agent", "/from.bin", "--from", content, "--message-from", message, "--detail", "--json"];
   const run = spawnSync(command, words, { env, encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(JSON.parse(run.stdout).message, "from a file ☃");
-  const stat = spawnSync(command, ["file", "stat", P, "agent", "/from.bin"], { env, encoding: "utf8" });
+  const stat = spawnSync(command, ["file", "stat", P, "agent", "/from.bin", "--json"], { env, encoding: "utf8" });
   assert.equal(JSON.parse(stat.stdout).size, 3);
   // no such file is a wrong command line, before any call
   const none = spawnSync(command, ["file", "write", P, "agent", "/never.bin", "--from", join(homes.cli.folder, "nope")], { env, encoding: "utf8" });

@@ -175,7 +175,14 @@ impl<'a> Save<'a> {
         }
         state.flush_signatures()?;
         drop(closing);
-        state.register_ready(hold)
+        let held = state.register_ready(hold)?;
+        // Nothing stays in flight past the finish: its caller may take the
+        // lane next, which the peer's publication would wait for.
+        state.land()?;
+        // An idle handle holds only its own connection (#342): this Save's
+        // peers close; no other Save's are touched.
+        state.peers.fill(None);
+        Ok(held)
     }
     /// After every batch was acknowledged: the unused pack ids and the kept
     /// ordinal prefix stay with the handle (#768).
@@ -224,6 +231,16 @@ impl Drop for Save<'_> {
             let state = self.state.get_mut();
             state.candidates.invalidate();
             state.storage.source.invalidate_signatures();
+            // Waves still in flight end first. Only an unknown outcome makes
+            // the writes uncertain: a refused wave (one cancelled after an
+            // earlier wave failed, too) wrote nothing.
+            while let Some(mut flight) = state.in_flight.pop_front() {
+                if flight.wait() == Err(crate::port::PersistenceError::Uncertain) {
+                    state.write_uncertain = true;
+                }
+                state.storage.source.release_held_one(flight.key);
+            }
+            state.peers.fill(None);
             // A Save that failed, refused or never finished keeps no
             // published bodies or values for the next (#768). Unless one of
             // its writes ended uncertain, its unused ids (from the first it

@@ -3,10 +3,20 @@ use super::super::state::State;
 use crate::{
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
-    port::{Publication, PublishedPack},
+    port::{PackPersistence, PersistenceError, Publication, Published, PublishedPack},
 };
 use layerfs_content::ObjectId;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Captured publications a Save keeps in flight at once, each on a
+/// publication peer of its own (#342): four connections reached the
+/// measured upload ceiling of the Store path (129 MB/s; eight, 131 MB/s).
+/// The PostgreSQL Store caps a writer session's publication peers at the
+/// same four (`PUBLICATION_PEERS`), for all its Saves together: past them a
+/// Save publishes on the writer.
+pub(crate) const IN_FLIGHT: usize = 4;
+
 impl State<'_> {
     fn pack_cost(&self, pack: &PublishedPack) -> StorageResult<(usize, u64)> {
         let cost = self.storage.source.metadata.publication_pack_cost(pack)?;
@@ -187,7 +197,26 @@ impl State<'_> {
             physical_bytes += body_bytes;
             batch.objects.push(*location);
         }
-        let pending_signatures: Vec<_> = self.signatures.borrow().values().copied().collect();
+        // A ring row a wave in flight carries commits with that wave (or the
+        // Save fails with it): it is not sent again.
+        let flying: BTreeSet<(usize, u64)> = self
+            .in_flight
+            .iter()
+            .flat_map(|flight| {
+                flight
+                    .batch
+                    .signatures
+                    .iter()
+                    .map(|row| (row.slot, row.stamp))
+            })
+            .collect();
+        let pending_signatures: Vec<_> = self
+            .signatures
+            .borrow()
+            .values()
+            .copied()
+            .filter(|row| !flying.contains(&(row.slot, row.stamp)))
+            .collect();
         for row in pending_signatures {
             if !members.contains_key(&row.object_id) && self.packer.pending(row.object_id) {
                 continue;
@@ -247,6 +276,8 @@ impl State<'_> {
             || batch.release_ordinals.is_some()
         {
             if hold {
+                // The tail is published after every wave in flight landed.
+                self.land()?;
                 // Served whole to this handle's reads until it is published
                 // or dropped (`read/held.rs`): the Store does not have it.
                 let sealed = self
@@ -281,6 +312,37 @@ impl State<'_> {
         captured_tail: bool,
     ) -> StorageResult<()> {
         self.storage.source.note(|c| c.publish += 1);
+        // A captured wave publishes on a publication peer while the Save
+        // prepares the next ones, up to IN_FLIGHT at once, each its own
+        // transaction (#342). Each commits only after the wave sent before
+        // it committed (`publish_captured_after`), so the Store commits them
+        // in this order, as one session would: every committed object's
+        // references and base are committed first. The tail, an ordinal
+        // release and every other Save land everything first and publish
+        // here.
+        if self.captured_output && !captured_tail && batch.release_ordinals.is_none() {
+            while self.in_flight.len() >= IN_FLIGHT {
+                self.land_oldest()?;
+            }
+            let slot = (0..IN_FLIGHT)
+                .find(|slot| self.in_flight.iter().all(|flight| flight.slot != *slot))
+                .ok_or(StorageError::Integrity("publication slot"))?;
+            // This Save's own peer for the slot, opened on first use. None
+            // free (another Save holds them) or none at all: publish here.
+            let peer = match self.peers[slot].clone() {
+                Some(peer) => Some(peer),
+                None => {
+                    let opened = self.storage.source.metadata.publication_peer();
+                    let opened = self.written(opened)?;
+                    self.peers[slot].clone_from(&opened);
+                    opened
+                }
+            };
+            if let Some(peer) = peer {
+                return self.send(std::mem::take(batch), members.clone(), peer, slot);
+            }
+        }
+        self.land()?;
         let result = {
             let _work = self.storage.work.span(super::super::Stage::Metadata);
             let provider = &self.storage.source.metadata;
@@ -297,6 +359,75 @@ impl State<'_> {
             self.unapplied_release = None;
         }
         self.settle(batch, members, &result.lost)
+    }
+    /// Sends `batch` on `peer` and returns at once. Until it lands, the
+    /// batch is held (`read/held.rs`), so this handle's reads find its
+    /// locations, bodies and values as the Store will have them.
+    fn send(
+        &mut self,
+        batch: Publication,
+        members: Members,
+        peer: Arc<dyn PackPersistence>,
+        slot: usize,
+    ) -> StorageResult<()> {
+        let sealed = self
+            .packer
+            .ready
+            .iter()
+            .map(|ready| (ready.pack.info().pack_id, ready.pack.info()))
+            .collect();
+        let key = self.storage.source.hold(&batch, &sealed)?;
+        let sent = batch.clone();
+        // This wave commits after the one sent before it; the next, after it.
+        let (done, next) = std::sync::mpsc::channel();
+        let after = self.wave_chain.replace(next);
+        let reply = std::thread::Builder::new()
+            .name("layerfs-save-publish".to_owned())
+            .spawn(move || {
+                let published = peer.publish_captured_after(&sent, after);
+                let _ = done.send(published.is_ok());
+                published
+            });
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(_) => {
+                self.storage.source.release_held_one(key);
+                return Err(StorageError::Integrity("publication thread"));
+            }
+        };
+        self.in_flight.push_back(InFlight {
+            reply: Some(reply),
+            batch,
+            members,
+            slot,
+            key,
+        });
+        Ok(())
+    }
+    /// Waits for every wave in flight, oldest first, and settles each.
+    pub(crate) fn land(&mut self) -> StorageResult<()> {
+        while !self.in_flight.is_empty() {
+            self.land_oldest()?;
+        }
+        // Nothing in flight: the next wave waits for none.
+        self.wave_chain = None;
+        Ok(())
+    }
+    /// Waits for the oldest wave in flight and settles it as an
+    /// acknowledged publication.
+    fn land_oldest(&mut self) -> StorageResult<()> {
+        let Some(mut flight) = self.in_flight.pop_front() else {
+            return Ok(());
+        };
+        let result = {
+            let _work = self.storage.work.span(super::super::Stage::Metadata);
+            flight.wait()
+        };
+        self.storage.source.release_held_one(flight.key);
+        let result = self.written(result)?;
+        let batch = std::mem::take(&mut flight.batch);
+        let members = std::mem::take(&mut flight.members);
+        self.settle(&batch, &members, &result.lost)
     }
     /// What an acknowledged publication of `batch` leaves: `lost` (ids a
     /// location of which was already stored) compared with the winners, the
@@ -353,8 +484,16 @@ impl State<'_> {
             source.keep_captured_ring_winners(batch, &lost);
         }
         counted(&mut self.outcome, batch, members, &lost);
+        // A wave settles after later waves were prepared, which may have put
+        // a newer row in the same slot: that one is still to be published.
+        let mut signatures = self.signatures.borrow_mut();
         for row in &batch.signatures {
-            self.signatures.borrow_mut().remove(&row.slot);
+            if signatures
+                .get(&row.slot)
+                .is_some_and(|kept| kept.stamp == row.stamp)
+            {
+                signatures.remove(&row.slot);
+            }
         }
         Ok(())
     }
@@ -363,6 +502,31 @@ impl State<'_> {
 /// Each registered member's location, references and whether it is a
 /// prefix record.
 pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, bool)>;
+
+/// A captured wave sent on the publication peer, not yet acknowledged.
+pub(crate) struct InFlight {
+    reply: Option<std::thread::JoinHandle<Result<Published, PersistenceError>>>,
+    batch: Publication,
+    members: Members,
+    /// The publication peer it was sent on, and its held key.
+    slot: usize,
+    pub(crate) key: u64,
+}
+impl InFlight {
+    /// The publication's outcome; unknown if its thread ended without one.
+    pub(crate) fn wait(&mut self) -> Result<Published, PersistenceError> {
+        match self.reply.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(result)) => result,
+            _ => Err(PersistenceError::Uncertain),
+        }
+    }
+}
+impl Drop for InFlight {
+    /// A Save never leaves its publication running behind it.
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
 
 /// A sealed batch held from publication, and its members.
 pub(crate) struct Held {

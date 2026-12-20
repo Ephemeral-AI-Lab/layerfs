@@ -59,6 +59,12 @@ impl State<'_> {
         self.flush_signatures()?;
         drop(flush);
         self.register_ready(false)?;
+        // Held objects are selected against their bases' acknowledged
+        // representations (`select/representation.rs`): a captured wave is
+        // only sent above, so the waves in flight land first.
+        if !self.deferred.is_empty() {
+            self.land()?;
+        }
         self.readmit_deferred()
     }
     /// Seals the lanes that hold the bases of the held objects, so the next
@@ -105,6 +111,9 @@ impl State<'_> {
         if objects.is_empty() {
             return Ok(());
         }
+        // Shared with the encode workers, which may still hold a slice of
+        // it after admission leaves (`ahead.rs`).
+        let objects: std::sync::Arc<[FinalizedObject]> = objects.into();
         self.storage.source.begin_demand(false);
         let mut prepared = BTreeMap::<ObjectId, usize>::new();
         let mut start = 0;
@@ -140,23 +149,28 @@ impl State<'_> {
             // never needs. When the provider batches chains (#758), the
             // objects are admitted a page at a time: one group read holds
             // their bases' chains, consumed before the next.
-            let mut index = start;
-            while index < end {
-                let admission = self.storage.work.span(super::super::Stage::Admission);
-                let pages = bases[index - start..].iter().map(Vec::as_slice);
-                let next = match self.storage.source.page(pages, &mut self.packs)? {
-                    0 => end,
-                    covered => index + covered,
-                };
-                let page = &bases[index - start..next - start];
-                self.verify_bases(&objects[index..next], page)?;
-                for at in index..next {
-                    self.prepare_bases(&objects[at..next], &page[at - index..])?;
-                    self.admit(&objects, at, &mut prepared)?;
+            // Workers encode the slice's FULL records while it is admitted
+            // (`ahead.rs`).
+            self.with_encode_ahead(&objects, start..end, |state| {
+                let mut index = start;
+                while index < end {
+                    let admission = state.storage.work.span(super::super::Stage::Admission);
+                    let pages = bases[index - start..].iter().map(Vec::as_slice);
+                    let next = match state.storage.source.page(pages, &mut state.packs)? {
+                        0 => end,
+                        covered => index + covered,
+                    };
+                    let page = &bases[index - start..next - start];
+                    state.verify_bases(&objects[index..next], page)?;
+                    for at in index..next {
+                        state.prepare_bases(&objects[at..next], &page[at - index..])?;
+                        state.admit(&objects, at, &mut prepared)?;
+                    }
+                    drop(admission);
+                    index = next;
                 }
-                drop(admission);
-                index = next;
-            }
+                Ok(())
+            })?;
             start = end;
         }
         Ok(())

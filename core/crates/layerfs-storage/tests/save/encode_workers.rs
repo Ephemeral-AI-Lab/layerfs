@@ -1,0 +1,98 @@
+//! FULL records are encoded on the process's encode workers while a Save
+//! admits each slice (#342, #345). Through the public Save: concurrent Saves
+//! share the workers and every object reads back whole, and the workers
+//! start once and stay, however many Saves and slices follow.
+use crate::metadata::MemoryMetadata;
+use crate::support;
+use layerfs_content::{FinalizedConsumer, FinalizedObject, ObjectRole};
+use layerfs_storage::Storage;
+use std::sync::Arc;
+
+const FILE_BYTES: usize = 128 * 1024 - 1;
+
+fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
+    support::noise(FILE_BYTES * (count + seed))
+        .chunks_exact(FILE_BYTES)
+        .skip(seed)
+        .map(|bytes| {
+            FinalizedObject::new(
+                ObjectRole::WholeFile,
+                support::assembled_small_object(bytes),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+fn save(storage: &Storage, objects: &[FinalizedObject]) {
+    let save = storage.begin_save().unwrap();
+    let mut sink = save.captured_sink();
+    for object in objects {
+        sink.accept(object.clone()).unwrap();
+    }
+    save.finish().unwrap();
+}
+
+/// Every object reads back whole from a fresh handle on the Store.
+fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject]) {
+    let reader = Storage::new(store.clone()).unwrap();
+    let ids: Vec<_> = objects.iter().map(FinalizedObject::id).collect();
+    let read = reader.reader().unwrap().read_objects(&ids).unwrap();
+    let expected: Vec<_> = objects.iter().map(|o| o.canonical().to_vec()).collect();
+    assert!(read == expected, "objects read back differ");
+}
+
+/// The process's encode workers, by thread name; None without `/proc`.
+fn encode_threads() -> Option<usize> {
+    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+    Some(
+        tasks
+            .filter_map(Result::ok)
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .is_ok_and(|name| name.trim() == "layerfs-encode")
+            })
+            .count(),
+    )
+}
+
+#[test]
+fn concurrent_saves_share_the_encode_workers_and_store_every_object() {
+    let store = Arc::new(MemoryMetadata::default());
+    let sets: Vec<Vec<FinalizedObject>> = (0..4).map(|at| payloads(40, at * 40)).collect();
+    std::thread::scope(|scope| {
+        for objects in &sets {
+            let store = store.clone();
+            scope.spawn(move || save(&Storage::new(store).unwrap(), objects));
+        }
+    });
+    for objects in &sets {
+        reads_back(&store, objects);
+    }
+}
+
+#[test]
+fn the_encode_workers_start_once_and_stay() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let first = payloads(40, 0);
+    save(&storage, &first);
+    let Some(started) = encode_threads() else {
+        // No /proc to count threads by name: the Save itself is the check.
+        reads_back(&store, &first);
+        return;
+    };
+    assert!((1..=8).contains(&started), "{started} encode workers");
+    let mut all = first;
+    for round in 1..4 {
+        let objects = payloads(40, round * 40);
+        save(&storage, &objects);
+        assert_eq!(
+            encode_threads(),
+            Some(started),
+            "no Save starts workers of its own"
+        );
+        all.extend(objects);
+    }
+    reads_back(&store, &all);
+}

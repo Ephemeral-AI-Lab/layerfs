@@ -30,7 +30,9 @@ pub(super) struct Held {
 }
 
 impl Fetch {
-    /// Serves `batch` to this handle's reads until [`Self::release_held`].
+    /// Serves `batch` to this handle's reads until [`Self::release_held`],
+    /// or [`Self::release_held_one`] with the key returned. Several batches
+    /// may be held at once: a Save's publications in flight (#342).
     /// A row may name a pack an earlier batch of the same finish published
     /// (the batch split at a transaction bound inside that pack): its
     /// descriptor comes from `sealed`, the finish's sealed packs, and only
@@ -39,7 +41,7 @@ impl Fetch {
         &self,
         batch: &Publication,
         sealed: &BTreeMap<i64, PackInfo>,
-    ) -> StorageResult<()> {
+    ) -> StorageResult<u64> {
         let mut held = Held::default();
         for pack in &batch.packs {
             let info = pack.info();
@@ -71,23 +73,32 @@ impl Fetch {
         for row in &batch.inode_values {
             held.values.insert(row.ordinal, row.value);
         }
-        *self.held.borrow_mut() = Some(held);
-        Ok(())
+        let mut all = self.held.borrow_mut();
+        let key = all.iter().map(|(key, _)| key + 1).max().unwrap_or(0);
+        all.push((key, held));
+        Ok(key)
     }
-    /// Stops serving the held publication: it was published (its entries
-    /// are the Store's now) or dropped.
+    /// Stops serving every held publication: each was published (its
+    /// entries are the Store's now) or dropped.
     pub(crate) fn release_held(&self) {
-        *self.held.borrow_mut() = None;
+        self.held.borrow_mut().clear();
+    }
+    /// Stops serving the held publication `key`.
+    pub(crate) fn release_held_one(&self, key: u64) {
+        self.held.borrow_mut().retain(|(held, _)| *held != key);
     }
     /// Takes the held locations of `missing` out of it.
     pub(super) fn held_locations(&self, missing: &mut BTreeSet<ObjectId>) -> Vec<LocatedObject> {
         let held = self.held.borrow();
-        let Some(held) = held.as_ref() else {
+        if held.is_empty() {
             return Vec::new();
-        };
+        }
         let found: Vec<LocatedObject> = missing
             .iter()
-            .filter_map(|id| held.locations.get(id).copied())
+            .filter_map(|id| {
+                held.iter()
+                    .find_map(|(_, held)| held.locations.get(id).copied())
+            })
             .collect();
         for row in &found {
             missing.remove(&row.location.object_id);
@@ -98,14 +109,14 @@ impl Fetch {
     pub(super) fn held_body(&self, id: i64) -> Option<(PackInfo, Arc<Vec<u8>>)> {
         self.held
             .borrow()
-            .as_ref()
-            .and_then(|held| held.bodies.get(&id).cloned())
+            .iter()
+            .find_map(|(_, held)| held.bodies.get(&id).cloned())
     }
     /// A held inode value.
     pub(super) fn held_value(&self, ordinal: u32) -> Option<[u8; INODE_VALUE_BYTES]> {
         self.held
             .borrow()
-            .as_ref()
-            .and_then(|held| held.values.get(&ordinal).copied())
+            .iter()
+            .find_map(|(_, held)| held.values.get(&ordinal).copied())
     }
 }

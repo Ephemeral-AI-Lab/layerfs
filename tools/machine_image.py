@@ -24,8 +24,7 @@ import uuid
 from pathlib import Path
 
 from cleanup_state import Refused
-from linux_bundle import BINARIES, bundle_hash, protocol
-from worktree_resources import digest, write
+from linux_bundle import BINARIES, bundle_hash, digest, protocol, write
 
 PAYLOAD = Path(__file__).with_name("machine_image_guest")
 ARCHES = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64"}

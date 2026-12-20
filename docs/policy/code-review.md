@@ -165,8 +165,8 @@ again.
 | `Tier:` line | R | R | R | R |
 | [Agent review report for the current head](#contributor-agent-review-report) | C: contributor PR requiring code review | C: same | C: same | C: same |
 | `Production LOC: <before> -> <after> (delta <±n>)` per commit, with scope and method | R | R | R | R |
-| Tests: `cargo +1.85.1 test --locked … --no-run`, then each selection under a ≤120 s wall timeout | R | R | R | C: Rust changed |
-| `clippy --locked --all-targets -- -D warnings` and `fmt --all -- --check` on the changed packages (not `layerfs-node`, which the owner keeps out) | R | R | R | C: Rust changed |
+| Tests: `cargo +1.85.1 test --locked --workspace --tests --no-run` (the one build shape, never narrowed by `-p`, `--exclude` or `--test`), then the test executables the change reaches, each under a ≤120 s wall timeout ([test speed](../develop/test-speed.md)) | R | R | R | C: Rust changed |
+| `clippy --locked --workspace --all-targets -- -D warnings` and `fmt --all -- --check`; a finding only in `layerfs-node` does not block (the owner keeps it out) | R | R | R | C: Rust changed |
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the affected `ci_tests.py` mount targets in a fresh container with `/dev/fuse` | C: reachable from a mount | R for fuse, nfs, daemon, vfs, overlay | C: Sandbox backend, daemon channel | — |
 | [Performance measurement and explanation](#performance-review) | C: any condition below fails or is uncertain | C: same | C: same | C: same |
@@ -277,7 +277,7 @@ GitHub deletes a merged PR's head branch automatically ("Automatically
 delete head branches" is on). If another open PR uses that branch as its
 base, retarget it before merging. Push follow-up work to a new branch, not
 to a merged one. Deleting a GitHub branch does not touch anyone's local
-branch or worktree: each owner runs `git fetch --prune` and removes their
+branch or checkout: each owner runs `git fetch --prune` and removes their
 own.
 
 ### Removing branches

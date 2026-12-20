@@ -12,8 +12,6 @@
   },
   "scripts": {
     "build:native": "node scripts/native-addon.mjs",
-    "build:isolated": "python3 ../tools/worktree.py build",
-    "test:isolated": "python3 ../tools/worktree.py run",
     "gen:types": "node scripts/node-types.mjs"
   }
 }

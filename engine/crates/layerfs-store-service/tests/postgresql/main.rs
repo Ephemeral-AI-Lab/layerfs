@@ -1,6 +1,8 @@
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
+mod commit_bench;
+mod concurrent_commits;
 mod custody;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
