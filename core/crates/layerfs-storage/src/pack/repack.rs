@@ -24,13 +24,13 @@ use std::borrow::Cow;
 
 use crate::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use crate::encoding::delta::edge::RecordDirectory;
+use crate::encoding::framed_record_count;
 use crate::error::{StorageError, StorageResult};
 use crate::pack::assemble::{
     assemble_consuming, build_group, frame_group_bounded, WHOLE_FILE_GROUP_BODY_LIMIT,
 };
 use crate::pack::audit::validate_records;
 use crate::pack::layout::{group_view, parse_header, EncodedGroup, GroupCodec, PackLane};
-use crate::policy::{RECORD_COUNT_LIMIT, SINGLETON_PACK_LIMIT};
 
 /// One pack rebuilt from the records its caller kept.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -246,53 +246,30 @@ fn check(
 /// Proves a group that kept some of its records holds exactly those `kept`, in
 /// that order, each one byte-identical to the record it was copied from.
 ///
-/// The record directory is walked once: each end offset is read and checked at
-/// the record it ends. Asking the framing reader for every record instead
-/// scans the whole directory again per record.
+/// The group directory is validated whole once, by the one validator of a
+/// directory ([`framed_record_count`]); the records are then sliced by one walk
+/// over its end offsets. Asking [`framed_record`](crate::encoding::framed_record)
+/// for each record instead validates the whole directory again per record.
 fn check_partial_group(group: &[u8], kept: &[usize], source: &Kept<'_>) -> StorageResult<()> {
-    if group.len() < 4 {
-        return Err(StorageError::Integrity("group framing"));
-    }
-    let count = u32::from_le_bytes(
-        group[..4]
-            .try_into()
-            .map_err(|_| StorageError::Integrity("group record count"))?,
-    ) as usize;
-    if !(1..=RECORD_COUNT_LIMIT).contains(&count)
-        || group.len() > SINGLETON_PACK_LIMIT
-        || count != kept.len()
-    {
+    let count = framed_record_count(group)?;
+    if count != kept.len() {
         return Err(StorageError::Integrity("group record directory"));
     }
+    let area = 4 + 4 * count;
     let ends = group
-        .get(4..4 + 4 * count)
+        .get(4..area)
         .ok_or(StorageError::Integrity("group record directory"))?;
-    let area_start = 4 + ends.len();
-    let area_length = group
-        .len()
-        .checked_sub(area_start)
-        .ok_or(StorageError::Integrity("group record area"))?;
     let mut previous = 0;
-    for (position, record) in kept.iter().enumerate() {
-        let (start, end) = source.directory.range(*record)?;
-        let boundary = u32::from_le_bytes(
-            ends[4 * position..4 * position + 4]
-                .try_into()
-                .map_err(|_| StorageError::Integrity("record end"))?,
-        ) as usize;
-        if boundary <= previous || boundary > area_length {
-            return Err(StorageError::Integrity("record end ordering"));
-        }
-        let rebuilt = group
-            .get(area_start + previous..area_start + boundary)
+    for (end, record) in ends.chunks_exact(4).zip(kept) {
+        let end = u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as usize;
+        let copied = group
+            .get(area + previous..area + end)
             .ok_or(StorageError::Integrity("record range"))?;
-        previous = boundary;
-        if rebuilt != &source.old[start..end] {
+        previous = end;
+        let (start, stop) = source.directory.range(*record)?;
+        if copied != &source.old[start..stop] {
             return Err(StorageError::Integrity("repacked record bytes"));
         }
-    }
-    if previous != area_length {
-        return Err(StorageError::Integrity("record area length"));
     }
     Ok(())
 }
