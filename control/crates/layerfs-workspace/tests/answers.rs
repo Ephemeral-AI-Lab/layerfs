@@ -311,6 +311,19 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
         kept.detail.get_text("fix"),
         Some("layerfs sandbox remove box --force")
     );
+    // the host environment is never removed: its refusal names no such fix
+    // and says its daemon releases the Workspace only when it exits
+    let host = still_bound(refused(false), "host", &bound);
+    assert_eq!(host.detail.get_text("fix"), None, "{host:?}");
+    assert!(
+        host.message.contains("stays bound in the host environment")
+            && host
+                .detail
+                .get("next")
+                .and_then(|next| next.get_text("workspace"))
+                == Some(id.as_str()),
+        "{host:?}"
+    );
 }
 
 /// A refused unmount's `fix`: an unreported write-out failure names the
