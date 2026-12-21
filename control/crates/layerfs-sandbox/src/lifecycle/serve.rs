@@ -847,16 +847,29 @@ pub(crate) fn clear_inside(
 /// folder (every overlay in it, whatever it holds: nothing refuses
 /// because one holds changes), then its records and those of its
 /// Workspaces, under the Sandbox folder's guard, which the caller holds
-/// (`route::place`). Its Store's mount intents are not ended here: nothing
-/// proves its mounts dead to the Store. A Workspace record this build
-/// cannot read is left as it is; a daemon record this build cannot read
-/// ends no process and deletes no folder, and only it goes. Its process is
+/// (`route::place`). Once its process is stopped or proven gone and its
+/// folder deleted, each of those Workspaces' mount intents is ended once on
+/// its Store (`crate::lifecycle::mount_intents::end_reclaimed`), as a
+/// Sandbox's close ends a drained Workspace's; one the Store refuses stays.
+/// A Workspace record this build cannot read is left as it is; a daemon
+/// record this build cannot read ends no process, deletes no folder and
+/// ends no mount intent, and only it goes. Its process is
 /// looked at first, before anything is touched (review F2): a recorded pid
 /// that now names another process means the daemon is gone (never
 /// signalled, its folder deleted); a process that cannot be read at all
 /// may still be the daemon, so the close is refused `Busy`, naming it,
 /// and nothing is cleared, ended or deleted.
 pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
+    reclaim_daemon_handed(host, store).map(drop)
+}
+
+/// [`reclaim_daemon`], returning any reclaimed Workspaces' mount intents
+/// that still need the caller's PostgreSQL Store URL
+/// (`crate::lifecycle::mount_intents::end_reclaimed`).
+pub fn reclaim_daemon_handed(
+    host: &Host,
+    store: &str,
+) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
     let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
     // a daemon record this build cannot read (an earlier build's) names
@@ -879,11 +892,25 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             }
         }
     };
-    let (records, points): (Vec<_>, Vec<_>) = (crate::record::discovery::workspaces(&directory)?)
+    let workspaces = (crate::record::discovery::workspaces(&directory)?)
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
-        .map(|(path, workspace)| (path, workspace.path().map(std::path::PathBuf::from)))
+        .collect::<Vec<_>>();
+    let (records, points): (Vec<_>, Vec<_>) = (workspaces.iter())
+        .map(|(path, workspace)| (path.clone(), workspace.path().map(std::path::PathBuf::from)))
         .unzip();
+    // each one's mount intent, ended once its daemon is stopped or proven gone
+    let bound = (workspaces.iter())
+        .filter_map(|(path, workspace)| {
+            crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
+                crate::lifecycle::mount_intents::Bound {
+                    path: (workspace.path().map(str::to_owned))
+                        .unwrap_or_else(|| path.display().to_string()),
+                    bound: Some(bound),
+                }
+            })
+        })
+        .collect::<Vec<_>>();
     // its mounts first (the engine no longer clears the shared mount home
     // when a daemon starts): a failure keeps every record that names them
     let points: Vec<_> = points.into_iter().flatten().collect();
@@ -908,6 +935,7 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             )
         })?;
     }
+    let mut handed = Vec::new();
     if let Some((value, live)) = found {
         // its exact process, when it still runs, is ended; one gone, or a
         // pid that now names another process, is never signalled
@@ -919,6 +947,9 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
             None => crate::record::reopen::recorded_daemon(host, id, &value)?.stopped(),
         };
         owner.delete().map_err(refusal::wire)?;
+        // its owner is stopped and its folder gone: each mount intent is
+        // ended once, as a Sandbox's close ends a drained Workspace's
+        handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
@@ -930,5 +961,6 @@ pub fn reclaim_daemon(host: &Host, store: &str) -> Result<(), SdkRefusal> {
         let _ = std::fs::remove_file(path);
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
-    crate::record::discovery::forget_daemon(&directory, store)
+    crate::record::discovery::forget_daemon(&directory, store)?;
+    Ok(handed)
 }

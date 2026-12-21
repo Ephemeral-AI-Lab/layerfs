@@ -110,7 +110,11 @@ pub fn call(
         } => {
             let path = serve::by_name(&host, path.as_deref())?;
             let (discard, force) = (discard.unwrap_or(false), force.unwrap_or(false));
-            serve::unmount(&host, path.as_deref(), discard, force)
+            serve::unmount(&host, path.as_deref(), discard, force).map(|answer| {
+                layerfs_sandbox::lifecycle::mount_intents::end_reclaimed_handed(
+                    &home, record, answer,
+                )
+            })
         }
         Call::Status {
             ref path,

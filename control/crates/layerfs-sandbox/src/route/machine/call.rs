@@ -75,12 +75,13 @@ impl Op {
     /// What it does with a PostgreSQL Store's URL on the side that runs it.
     /// A mount may start a daemon that dials it (after the reach check; a
     /// create starts none, records layout 4), a Commit reads its Branch's
-    /// head and `expected` there and a status its head: [`StoreUrl::Dialled`]. A close dials it only to end the mount
-    /// intents a forced unmount left; where the machine cannot dial it, it
-    /// hands them back to its caller, which ends them:
-    /// [`StoreUrl::Cleanup`]. Every other operation asks only the
-    /// Sandbox's daemon, which dials the URL its create gave it:
-    /// [`StoreUrl::Unused`].
+    /// head and `expected` there and a status its head: [`StoreUrl::Dialled`].
+    /// A close dials it only to end the mount intents a forced unmount left;
+    /// where the machine cannot dial it, it hands them back to its caller,
+    /// which ends them: [`StoreUrl::Cleanup`]. Every other operation asks only
+    /// the Sandbox's daemon, which dials the URL its create gave it (an
+    /// unmount that reclaims a gone PostgreSQL daemon hands its intents back
+    /// to its caller to end there): [`StoreUrl::Unused`].
     pub fn store_url(self) -> StoreUrl {
         match self {
             Self::Mount | Self::Commit | Self::Status => StoreUrl::Dialled,
@@ -338,10 +339,11 @@ pub struct Host {
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.
     pub reach_hint: Option<String>,
-    /// The resolved servers of the Sandbox's other daemons' PostgreSQL
+    /// The full records and resolved servers of the Sandbox's other daemons'
     /// Stores (records layout 4, D3), by Store name, never written: a
-    /// Workspace call runs on its Workspace's Store ([`Host::select`]).
-    pub others: Vec<(String, PgSelection)>,
+    /// Workspace call runs on its Workspace's Store ([`Host::select`]), even
+    /// on a worker whose disk holds only a thin Store record.
+    pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
 }
 
 impl Host {
@@ -357,23 +359,27 @@ impl Host {
 
     /// The request on Store `store` and its project `project` (records
     /// layout 4: a Workspace call runs on its Workspace's Store): the
-    /// request itself when it names that Store, else that Store's record
-    /// as this side keeps it, its path, and its server when the caller
-    /// sent it among [`Self::others`]. A Store this side has no record of
-    /// is `NoSuchStore`.
+    /// request itself when it names that Store, else the full record and
+    /// server the caller sent among [`Self::others`] (falling back to that
+    /// Store's record as this side keeps it) and its path. A Store neither
+    /// carried nor recorded on this side is `NoSuchStore`.
     pub fn select(&self, store: &str, project: &str) -> Result<Host, SdkRefusal> {
         let mut host = self.clone();
         host.project = project.to_owned();
         if store == self.store {
             return Ok(host);
         }
-        let record = StoreRecord::read(&self.home, store)?.ok_or_else(|| {
-            layerfs_home::reply::outcome::refused(
-                "NoSuchStore",
-                format!("no Store named {store} on this side"),
-            )
-        })?;
-        let postgresql = (self.others.iter()).find(|(name, _)| name == store);
+        let other = (self.others.iter()).find(|(name, _, _)| name == store);
+        let record = match other {
+            Some((_, record, _)) => record.clone(),
+            None => StoreRecord::read(&self.home, store)?.ok_or_else(|| {
+                layerfs_home::reply::outcome::refused(
+                    "NoSuchStore",
+                    format!("no Store named {store} on this side"),
+                )
+            })?,
+        };
+        let postgresql = other.and_then(|(_, _, selection)| selection.clone());
         host.store_path = Some(match record.kind() {
             Ok(layerfs_protocol::StoreKind::Postgresql) => record
                 .postgresql_key(&self.home, store)
@@ -385,7 +391,7 @@ impl Host {
         });
         host.store = store.to_owned();
         host.store_record = Some(record);
-        host.postgresql = postgresql.map(|(_, selection)| selection.clone());
+        host.postgresql = postgresql;
         Ok(host)
     }
 }

@@ -235,6 +235,22 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
     ])
 }
 
+/// `sandbox.unmount` after reclaiming a gone daemon: `Unmounted`, carrying
+/// any PostgreSQL mount intents handed back to the caller ([`HANDED`]) when
+/// the executing side had no Store URL.
+pub fn unmounted_reclaimed(
+    store: &str,
+    handed: &[layerfs_sandbox::lifecycle::mount_intents::Bound],
+) -> Result<SdkValue, SdkRefusal> {
+    match layerfs_sandbox::lifecycle::mount_intents::handed_reclaimed(store, handed) {
+        Some(ending) => Ok(SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            (layerfs_sandbox::lifecycle::mount_intents::HANDED, ending),
+        ])),
+        None => unmounted(&Unmounted::Closed),
+    }
+}
+
 /// `sandbox.unmount`: Unmounted, or the `Dirty` refusal naming the paths.
 pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
     match answer {

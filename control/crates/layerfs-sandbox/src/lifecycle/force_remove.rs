@@ -4,7 +4,7 @@
 //! machine, its Stores and saved history stay. A forced `machine.stop` of
 //! a machine no provider holds stops each Sandbox's runtime the same way
 //! ([`local_host`], `Recorded::stop_now`).
-use crate::lifecycle::mount_intents::{Bound, Branch};
+use crate::lifecycle::mount_intents::{recorded_bound, Bound};
 use crate::route::machine::{Deploy, Host, Message};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -183,12 +183,4 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         ),
         ("left", SdkValue::List(left)),
     ]))
-}
-
-/// The Workspace id and Branch name a Workspace record keeps, when both
-/// are readable.
-fn recorded_bound(record: &crate::record::WorkspaceRecord) -> Option<([u8; 32], Branch)> {
-    let id = layerfs_protocol::sdk::unhex(record.id()?)?;
-    let branch = Branch::Named(record.project()?.to_owned(), record.branch()?.to_owned());
-    Some((id.try_into().ok()?, branch))
 }

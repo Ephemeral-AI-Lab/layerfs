@@ -298,11 +298,14 @@ pub fn reach(
     };
     let create = started_store.is_some();
     let outcome = host_op(home, events, record, asked, local, &mut unreached);
-    // the mount intents a close's side could not end for want of a
-    // PostgreSQL Store URL it can dial are ended here, where PostgreSQL
-    // Store calls run, with this process's own URL
+    // the mount intents a close or unmount's side could not end for want
+    // of a PostgreSQL Store URL are ended here, where PostgreSQL Store calls
+    // run, with this process's own URL
     let outcome = match (op, outcome) {
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
+            home, record, answer,
+        )),
+        (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),
         (_, outcome) => outcome,
@@ -505,9 +508,6 @@ fn host_op(
                 None => (String::new(), String::new()),
             };
             let (store, project) = named(&target);
-            let others = (others.into_iter())
-                .filter_map(|(store, _, postgresql)| Some((store, postgresql?)))
-                .collect();
             // `sandbox.get`'s reads ask only the Sandbox's daemon
             // (layerfs-project#181): no run root is made, no Store lease
             // taken and no Store opened, so a polled get never holds the
@@ -720,7 +720,9 @@ pub fn in_worker(
     let record = named.then(|| on_host(store_record));
     let kind = record.as_ref().map(StoreRecord::kind).transpose()?;
     let selections = (others.iter())
-        .filter_map(|(store, _, postgresql)| Some((store.clone(), postgresql.clone()?)))
+        .map(|(store, record, postgresql)| {
+            (store.clone(), on_host(record.clone()), postgresql.clone())
+        })
         .collect::<Vec<_>>();
     // `sandbox.get`'s reads ask only the Sandbox's daemon
     // (layerfs-project#181): this side writes neither record, makes no run
