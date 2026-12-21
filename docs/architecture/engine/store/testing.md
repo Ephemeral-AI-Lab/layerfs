@@ -162,12 +162,24 @@ psql "$LAYERFS_TEST_POSTGRES_URL" -c 'CREATE EXTENSION IF NOT EXISTS amcheck;'
 `store.database.relations.summary` is `Unknown` too. That is missing coverage,
 not corruption, but the PostgreSQL compaction tests assert that a rebuilt Store
 audits cleanly with no `Fail` or `Unknown` observation. On a fresh cluster that
-never created the extension, the five `clean()` assertions in
-`postgresql_compact.rs` fail with exactly that finding; the
-`assert_doctor_clean` assertions in `postgresql_compact_fixtures.rs` depend on
-it too. `pgstattuple` is the companion contrib module; the current diagnostic
-calls only `amcheck`, but a full run creates both so the scratch server
-matches the qualified setup.
+never created the extension, 28 tests fail with exactly that finding: 20
+`compact::` tests of the `postgresql_gc` target on their `clean()` assertion,
+its six `compact_fixtures::` tests that assert the full doctor passes, and the
+two `doctor_physical::` amcheck tests of `postgresql_diagnostic`.
+`pgstattuple` is the companion contrib module; the current diagnostic calls
+only `amcheck`, but a full run creates both so the scratch server matches the
+qualified setup.
+
+An extension belongs to one database. A run that gives each test target its
+own database (one `CREATE DATABASE` per target, as a run of each test in its
+own process does) creates both in `template1` first, so that every database
+created afterwards has them:
+
+```bash
+psql 'host=127.0.0.1 port=5432 user=postgres dbname=template1 sslmode=disable' \
+  -c 'CREATE EXTENSION IF NOT EXISTS amcheck;' \
+  -c 'CREATE EXTENSION IF NOT EXISTS pgstattuple;'
+```
 
 A SQLite-only run does not need any of this. When
 `LAYERFS_TEST_POSTGRES_URL` is set, the harness asks `psql` whether the
@@ -215,17 +227,19 @@ service.
 
 ### The physical doctor's extra servers
 
-`postgresql_doctor_physical` needs two servers beyond the primary:
+The `doctor_physical::` tests of the `postgresql_diagnostic` target need two
+servers beyond the primary:
 
 | Variable | What it must be |
 | --- | --- |
 | `LAYERFS_TEST_POSTGRES_MISSING_URL` | a second database (or server) where `amcheck` is **not** installed; the test asserts that the missing extension is `Unknown` and that the doctor did not install it |
 | `LAYERFS_TEST_POSTGRES_REPLICA_URL` | a physical standby of the primary, in recovery (`pg_is_in_recovery()` is true), with the test's schema replicated within 5 s |
 
-Create the amcheck-free database on the same scratch server, for example:
+Create the amcheck-free database on the same scratch server, from `template0`
+so that it lacks the extensions even when `template1` has them, for example:
 
 ```bash
-psql "$LAYERFS_TEST_POSTGRES_URL" -c 'CREATE DATABASE layerfs_no_amcheck'
+psql "$LAYERFS_TEST_POSTGRES_URL" -c 'CREATE DATABASE layerfs_no_amcheck TEMPLATE template0'
 LAYERFS_TEST_POSTGRES_MISSING_URL='host=127.0.0.1 port=5432 user=postgres dbname=layerfs_no_amcheck sslmode=disable'
 ```
 
@@ -244,7 +258,8 @@ the SQLite Store suites still run and still need the supported filesystem.
 
 ### Compaction tests and per-test bindings
 
-The T9 PostgreSQL compaction suite (`postgresql_compact.rs`) gives every test
+The T9 PostgreSQL compaction suite (the `compact` module of the
+`postgresql_gc` target) gives every test
 its own catalog binding, `postgresql-compact-<tag>`. PostgreSQL advisory locks
 are scoped to the database, not the schema, so two tests that shared a binding would
 exclude each other while running in parallel even though each owns its schema.
@@ -266,12 +281,13 @@ that covers every PostgreSQL case is set up like this:
   `host=127.0.0.1 port=5432 user=postgres dbname=postgres sslmode=disable`.
   Each PostgreSQL test creates and drops its own database or schema, so
   nothing outlives the run.
-- `amcheck` and `pgstattuple` created in that database first, then
+- `amcheck` and `pgstattuple` created in that database first (in `template1`
+  when each target gets its own database, see above), then
   `LAYERFS_TEST_EXPECT_AMCHECK=1`, so `postgresql_diagnostic` asserts the
   full-mode relation summary is `Pass`. A server without the extension then
-  fails at `CREATE EXTENSION` with its name, instead of as five `Unknown`
-  findings inside the compaction suite.
-- `postgresql_doctor_physical` runs too; its extra cases need
+  fails at `CREATE EXTENSION` with its name, instead of as 28 test
+  failures on `Unknown` findings.
+- `postgresql_diagnostic`'s `doctor_physical::` tests run too; their extra cases need
   `LAYERFS_TEST_POSTGRES_MISSING_URL` and `LAYERFS_TEST_POSTGRES_REPLICA_URL`
   and print `NOT_RUN` without them (see above).
 
@@ -288,7 +304,7 @@ PostgreSQL cases print `NOT_RUN` and only the SQLite suites run.
 | `NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset` | no PostgreSQL server | expected; set the variable to run those cases |
 | `NOT_RUN: pg_stat_statements is not preloaded (E55000 …)` | the measurement targets read server statement counts, and `CREATE EXTENSION` alone does not load the library | add `pg_stat_statements` to `shared_preload_libraries` on the scratch server to measure; otherwise those targets skip and the rest of the suites stay green |
 | `store.database.relations=Unknown` and a compaction test fails on `clean` | `amcheck` was never created in the test database | `CREATE EXTENSION IF NOT EXISTS amcheck;`, then re-run; the harness warns when `psql` can see it is missing |
-| `NOT_RUN: LAYERFS_TEST_POSTGRES_MISSING_URL is unset` (or `…_REPLICA_URL`) from `postgresql_doctor_physical` | the physical target's extra cases need an amcheck-free database and a physical standby; without them those cases skip | expected in the full sweep; set both (see [the physical doctor's extra servers](#the-physical-doctors-extra-servers)) and run that target separately for the physical coverage |
+| `NOT_RUN: LAYERFS_TEST_POSTGRES_MISSING_URL is unset` (or `…_REPLICA_URL`) from `postgresql_diagnostic`'s `doctor_physical::` tests | the physical tests' extra cases need an amcheck-free database and a physical standby; without them those cases skip | expected in the full sweep; set both (see [the physical doctor's extra servers](#the-physical-doctors-extra-servers)) and run that target separately for the physical coverage |
 | `error: TLS support is disabled` or psql prompts for a password | the fixtures use `NoTls` and read the conninfo only | put `password=…` in the connection string and use `sslmode=disable` on a private route |
 | `fatal: unable to access 'https://github.com/…/fuser.git'` or a TLS error | the pinned `fuser` git dependency could not be fetched | the harness sets `CARGO_NET_GIT_FETCH_WITH_CLI=true` and `GIT_SSL_NO_VERIFY=true`; check egress to `github.com` |
 | `has mode 0755 … fix with chmod 700` | a left-over Store directory with group/other access | remove the named directory; the guard never changes permissions |
