@@ -11,6 +11,7 @@ use crate::{
     port::PublishedPack,
 };
 use layerfs_content::{ObjectId, ObjectRole};
+use std::{cell::Cell, collections::HashMap};
 
 pub(crate) struct Member {
     pub(crate) id: ObjectId,
@@ -42,11 +43,37 @@ pub(crate) struct Sealed {
     pub(crate) pack: PublishedPack,
     pub(super) members: Vec<(ObjectLocation, Member)>,
 }
+/// Where one of the packer's members is (#414). Every member is in exactly
+/// one place: a lane's open group, that lane's queue, or a ready pack.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// Not sealed yet: in `lane`'s open group, or framed in its queue.
+    Pending {
+        lane: PackLane,
+        queued: bool,
+        length: usize,
+    },
+    /// Sealed into a ready pack at this location.
+    Ready(ObjectLocation),
+}
+/// This Save's unregistered objects: open groups, queued groups and ready
+/// packs. `index` names every member of all three, so a lookup is one hash
+/// probe instead of a walk over them (#414); it changes exactly where a
+/// member moves (`push`, `seal_lane`, `place`, `clear_ready`), and a failed
+/// seal or flush, which may drop members it had taken, rebuilds it from the
+/// containers. It holds no more members than they do.
 pub(crate) struct Packer {
-    pub(crate) groups: [Group; 4],
+    groups: [Group; 4],
     queued: [Queue; 4],
-    pub(crate) ready: Vec<Sealed>,
+    ready: Vec<Sealed>,
+    index: HashMap<ObjectId, Slot>,
+    /// Position in `ready` of each ready pack.
+    packs: HashMap<i64, usize>,
     pub(crate) group_ns: u64,
+    /// Lookups of this Save's own objects, and the members they compared
+    /// (#414, `IndexProfile`).
+    pub(crate) lookups: Cell<u64>,
+    pub(crate) steps: Cell<u64>,
 }
 impl Packer {
     pub(crate) fn new() -> Self {
@@ -54,45 +81,142 @@ impl Packer {
             groups: std::array::from_fn(|_| Group::default()),
             queued: std::array::from_fn(|_| Queue::default()),
             ready: Vec::new(),
+            index: HashMap::new(),
+            packs: HashMap::new(),
             group_ns: 0,
+            lookups: Cell::new(0),
+            steps: Cell::new(0),
         }
+    }
+    fn count(&self, steps: usize) {
+        self.lookups.set(self.lookups.get() + 1);
+        self.steps.set(self.steps.get() + steps as u64);
+    }
+    fn slot(&self, id: ObjectId) -> Option<Slot> {
+        self.count(1);
+        self.index.get(&id).copied()
     }
     pub(crate) fn unfinished(&self) -> bool {
         self.groups.iter().any(|group| !group.records.is_empty())
             || self.queued.iter().any(|queue| queue.lane.is_some())
     }
+    /// Whether the packer holds `id`: open, queued or in a ready pack.
+    pub(crate) fn holds(&self, id: ObjectId) -> bool {
+        self.slot(id).is_some()
+    }
     pub(crate) fn pending(&self, id: ObjectId) -> bool {
-        self.groups
-            .iter()
-            .any(|g| g.members.iter().any(|m| m.id == id))
-            || self
-                .queued
-                .iter()
-                .flat_map(|queue| &queue.groups)
-                .any(|g| g.members.iter().any(|m| m.id == id))
+        self.pending_length(id).is_some()
     }
     /// Canonical length of a member not sealed yet, read without sealing.
     pub(crate) fn pending_length(&self, id: ObjectId) -> Option<usize> {
-        self.groups
-            .iter()
-            .flat_map(|g| &g.members)
-            .chain(
-                self.queued
-                    .iter()
-                    .flat_map(|queue| &queue.groups)
-                    .flat_map(|g| &g.members),
-            )
-            .find(|m| m.id == id)
-            .map(|m| m.length)
+        match self.slot(id)? {
+            Slot::Pending { length, .. } => Some(length),
+            Slot::Ready(_) => None,
+        }
     }
     pub(crate) fn location(&self, id: ObjectId) -> Option<ObjectLocation> {
-        self.ready
-            .iter()
-            .flat_map(|p| &p.members)
-            .find(|(l, _)| l.object_id == id)
-            .map(|(l, _)| *l)
+        match self.slot(id)? {
+            Slot::Ready(location) => Some(location),
+            Slot::Pending { .. } => None,
+        }
+    }
+    /// `lane`'s open group.
+    pub(crate) fn group(&self, lane: PackLane) -> &Group {
+        &self.groups[lane.index()]
+    }
+    /// Appends one record and its member to `lane`'s open group. A member the
+    /// packer already holds is `Integrity`: admission places an object once.
+    pub(crate) fn push(
+        &mut self,
+        lane: PackLane,
+        record: Vec<u8>,
+        member: Member,
+    ) -> StorageResult<()> {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(member.id) else {
+            return Err(StorageError::Integrity("save object packed twice"));
+        };
+        slot.insert(Slot::Pending {
+            lane,
+            queued: false,
+            length: member.length,
+        });
+        let group = &mut self.groups[lane.index()];
+        group.payload += record.len();
+        group.canonical += member.length;
+        group.records.push(record);
+        group.members.push(member);
+        Ok(())
+    }
+    /// The sealed packs not registered yet, in sealing order.
+    pub(crate) fn ready(&self) -> &[Sealed] {
+        &self.ready
+    }
+    /// The ready pack `pack_id`.
+    pub(crate) fn sealed(&self, pack_id: i64) -> Option<&Sealed> {
+        self.packs.get(&pack_id).map(|at| &self.ready[*at])
+    }
+    /// Forgets the ready packs once registration took them.
+    pub(crate) fn clear_ready(&mut self) {
+        for sealed in std::mem::take(&mut self.ready) {
+            for (location, _) in &sealed.members {
+                self.index.remove(&location.object_id);
+            }
+        }
+        self.packs.clear();
+    }
+    /// Rebuilds the index from the containers after a failed seal or flush.
+    fn reindex(&mut self) {
+        self.index.clear();
+        self.packs.clear();
+        for lane in PackLane::ALL {
+            for member in &self.groups[lane.index()].members {
+                self.index.insert(
+                    member.id,
+                    Slot::Pending {
+                        lane,
+                        queued: false,
+                        length: member.length,
+                    },
+                );
+            }
+            for framed in &self.queued[lane.index()].groups {
+                for member in &framed.members {
+                    self.index.insert(
+                        member.id,
+                        Slot::Pending {
+                            lane,
+                            queued: true,
+                            length: member.length,
+                        },
+                    );
+                }
+            }
+        }
+        for (at, sealed) in self.ready.iter().enumerate() {
+            self.packs.insert(sealed.pack.info().pack_id, at);
+            for (location, _) in &sealed.members {
+                self.index
+                    .insert(location.object_id, Slot::Ready(*location));
+            }
+        }
+    }
+    fn checked<T>(&mut self, result: StorageResult<T>) -> StorageResult<T> {
+        if result.is_err() {
+            self.reindex();
+        }
+        result
     }
     pub(crate) fn seal(
+        &mut self,
+        lane: PackLane,
+        codec: &mut CompressionWorkspace,
+        next: &mut i64,
+        end: i64,
+    ) -> StorageResult<()> {
+        let sealed = self.seal_lane(lane, codec, next, end);
+        self.checked(sealed)
+    }
+    fn seal_lane(
         &mut self,
         lane: PackLane,
         codec: &mut CompressionWorkspace,
@@ -138,6 +262,16 @@ impl Packer {
         {
             self.flush(next, end)?;
         }
+        for member in &pending.members {
+            self.index.insert(
+                member.id,
+                Slot::Pending {
+                    lane,
+                    queued: true,
+                    length: member.length,
+                },
+            );
+        }
         let queue = &mut self.queued[lane.index()];
         queue.lane = Some(lane);
         queue.bytes += bytes;
@@ -151,6 +285,25 @@ impl Packer {
         }
         Ok(())
     }
+    /// The lanes holding one of `ids` in their open group (`queued` false)
+    /// or their queue (`queued` true). Sealing or flushing one lane moves no
+    /// other lane's members, so the answer stays right lane after lane.
+    fn lanes(&self, ids: &[ObjectId], queued: bool) -> [bool; 4] {
+        let mut lanes = [false; 4];
+        self.lookups.set(self.lookups.get() + 1);
+        self.steps.set(self.steps.get() + ids.len() as u64);
+        for id in ids {
+            if let Some(Slot::Pending {
+                lane, queued: q, ..
+            }) = self.index.get(id)
+            {
+                if *q == queued {
+                    lanes[lane.index()] = true;
+                }
+            }
+        }
+        lanes
+    }
     pub(crate) fn seal_pending(
         &mut self,
         ids: &[ObjectId],
@@ -159,12 +312,9 @@ impl Packer {
         end: i64,
     ) -> StorageResult<usize> {
         let mut forced = 0;
+        let open = self.lanes(ids, false);
         for lane in PackLane::ALL {
-            if self.groups[lane.index()]
-                .members
-                .iter()
-                .any(|m| ids.contains(&m.id))
-            {
+            if open[lane.index()] {
                 self.seal(lane, codec, next, end)?;
                 forced += 1;
             }
@@ -178,20 +328,19 @@ impl Packer {
         next: &mut i64,
         end: i64,
     ) -> StorageResult<()> {
+        let queued = self.lanes(ids, true);
         for lane in PackLane::ALL {
-            if self.queued[lane.index()]
-                .groups
-                .iter()
-                .any(|g| g.members.iter().any(|m| ids.contains(&m.id)))
-            {
-                self.flush_lane(lane, next, end)?;
+            if queued[lane.index()] {
+                let flushed = self.flush_lane(lane, next, end);
+                self.checked(flushed)?;
             }
         }
         Ok(())
     }
     pub(crate) fn flush(&mut self, next: &mut i64, end: i64) -> StorageResult<()> {
         for lane in PackLane::ALL {
-            self.flush_lane(lane, next, end)?;
+            let flushed = self.flush_lane(lane, next, end);
+            self.checked(flushed)?;
         }
         Ok(())
     }
@@ -267,20 +416,20 @@ impl Packer {
         let mut members = Vec::new();
         for (group_number, group) in member_groups.into_iter().enumerate() {
             for (record_number, member) in group.into_iter().enumerate() {
-                members.push((
-                    ObjectLocation {
-                        object_id: member.id,
-                        role: member.role,
-                        canonical_length: member.length,
-                        pack_id,
-                        group_number,
-                        record_number,
-                        base: member.base,
-                    },
-                    member,
-                ));
+                let location = ObjectLocation {
+                    object_id: member.id,
+                    role: member.role,
+                    canonical_length: member.length,
+                    pack_id,
+                    group_number,
+                    record_number,
+                    base: member.base,
+                };
+                self.index.insert(member.id, Slot::Ready(location));
+                members.push((location, member));
             }
         }
+        self.packs.insert(pack_id, self.ready.len());
         self.ready.push(Sealed { pack, members });
         Ok(())
     }

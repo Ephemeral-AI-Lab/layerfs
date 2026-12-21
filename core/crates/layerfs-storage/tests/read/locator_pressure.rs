@@ -222,7 +222,7 @@ fn a_network_batched_reader_prefers_an_authoritative_inode_locator_at_the_same_b
 }
 
 #[test]
-fn a_captured_full_ring_winner_keeps_one_extra_clock_pass() {
+fn an_open_save_answers_its_ring_winner_without_a_locate() {
     let object = |raw: &[u8]| {
         FinalizedObject::new(ObjectRole::WholeFile, support::assembled_small_object(raw)).unwrap()
     };
@@ -303,10 +303,9 @@ fn a_captured_full_ring_winner_keeps_one_extra_clock_pass() {
             vec![winner.canonical().to_vec()]
         );
 
-        let mut expected = vec![vec![miss]];
-        if !captured {
-            expected.push(vec![winner.id()]);
-        }
-        assert_eq!(*provider.asked.lock().unwrap(), expected);
+        // #414: the open Save's window answers its winner, captured or not
+        // (before, only a captured winner's extra clock pass kept it, and
+        // a plain Save's winner was located again: 2 → 1 locates).
+        assert_eq!(*provider.asked.lock().unwrap(), vec![vec![miss]]);
     }
 }

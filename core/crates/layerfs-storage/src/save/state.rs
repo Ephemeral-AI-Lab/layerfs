@@ -162,6 +162,10 @@ pub(super) struct State<'a> {
     pub(super) chain_total: ChainCounters,
     pub(super) delta: DeltaCounters,
     pub(super) profile: SaveProfile,
+    /// The handle's locates by site when this Save began (#414).
+    pub(super) locates_start: crate::save::LocateSites,
+    /// The handle's Store waits when this Save began (#414).
+    pub(super) waits_start: crate::save::PortWaits,
     pub(super) outcome: WriteOutcome,
     pub(super) next_pack: i64,
     pub(super) pack_end: i64,
@@ -221,6 +225,8 @@ impl<'a> State<'a> {
             chain_total: ChainCounters::default(),
             delta: DeltaCounters::default(),
             profile: SaveProfile::default(),
+            locates_start: storage.source.locate_sites(),
+            waits_start: storage.source.port_waits(),
             outcome: WriteOutcome::default(),
             unapplied_release: None,
             write_uncertain: false,

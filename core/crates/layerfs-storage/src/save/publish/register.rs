@@ -4,6 +4,7 @@ use crate::{
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
     port::{PackPersistence, PersistenceError, Publication, Published, PublishedPack},
+    save::select::counters::LocateSite,
 };
 use layerfs_content::ObjectId;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,20 +38,23 @@ impl State<'_> {
     /// ([`super::PreparedTail`], #768). An empty last batch is not held.
     pub(crate) fn register_ready(&mut self, hold: bool) -> StorageResult<Option<Held>> {
         let _work = self.storage.work.span(super::super::Stage::Publication);
+        let storage = self.storage;
+        let _site = storage.source.locate_site(LocateSite::Register);
         // Every reference to an unframed member forces its owning lane to seal.
         // Repeating this bounded closure walk discovers prerequisites of those seals;
-        // it never repeats an engine operation.
+        // it never repeats an engine operation. A pass leaves none of the ids
+        // it names pending, so the next looks only at the packs it sealed.
+        let mut walked = 0;
         loop {
-            let needed: Vec<_> = self
-                .packer
-                .ready
+            let needed: Vec<_> = self.packer.ready()[walked..]
                 .iter()
                 .flat_map(|p| &p.members)
                 .flat_map(|(_, m)| m.references.iter().copied())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let before = self.packer.ready.len();
+            let before = self.packer.ready().len();
+            walked = before;
             let forced = self.packer.seal_pending(
                 &needed,
                 &mut self.compression,
@@ -60,13 +64,13 @@ impl State<'_> {
             self.storage
                 .source
                 .note(|c| c.forced_seals += forced as u64);
-            if self.packer.ready.len() == before {
+            if self.packer.ready().len() == before {
                 break;
             }
         }
         let members: Members = self
             .packer
-            .ready
+            .ready()
             .iter()
             .flat_map(|p| &p.members)
             .map(|(l, m)| (l.object_id, (*l, m.references.clone(), m.base.is_some())))
@@ -154,9 +158,7 @@ impl State<'_> {
             let (location, _, _) = &members[&id];
             let sealed = self
                 .packer
-                .ready
-                .iter()
-                .find(|p| p.pack.info().pack_id == location.pack_id)
+                .sealed(location.pack_id)
                 .ok_or(StorageError::Integrity("registered pack missing"))?;
             let added_pack = !packs.contains(&location.pack_id);
             let (added_rows, body_bytes) = if added_pack {
@@ -185,9 +187,7 @@ impl State<'_> {
             if added_pack {
                 let sealed = self
                     .packer
-                    .ready
-                    .iter()
-                    .find(|p| p.pack.info().pack_id == location.pack_id)
+                    .sealed(location.pack_id)
                     .ok_or(StorageError::Integrity("registered pack missing"))?;
                 batch.packs.push(sealed.pack.clone());
                 packs.insert(location.pack_id);
@@ -282,7 +282,7 @@ impl State<'_> {
                 // or dropped (`read/held.rs`): the Store does not have it.
                 let sealed = self
                     .packer
-                    .ready
+                    .ready()
                     .iter()
                     .map(|ready| (ready.pack.info().pack_id, ready.pack.info()))
                     .collect();
@@ -292,7 +292,7 @@ impl State<'_> {
                 self.acknowledge(&mut batch, &members)?;
             }
         }
-        self.packer.ready.clear();
+        self.packer.clear_ready();
         // Ordinary dependency bodies name sealed immutable packs. Publication
         // changes locator winners, not these bytes; keep bounded bodies across
         // waves. The private pooled tail still releases its own cache on append.
@@ -372,7 +372,7 @@ impl State<'_> {
     ) -> StorageResult<()> {
         let sealed = self
             .packer
-            .ready
+            .ready()
             .iter()
             .map(|ready| (ready.pack.info().pack_id, ready.pack.info()))
             .collect();
@@ -453,6 +453,8 @@ impl State<'_> {
             }
         }
         if !lost.is_empty() {
+            let storage = self.storage;
+            let _site = storage.source.locate_site(LocateSite::Lost);
             self.depths = crate::encoding::delta::select::DepthCache::new();
             let ids: Vec<_> = lost.iter().copied().collect();
             let expected = ids
@@ -480,9 +482,7 @@ impl State<'_> {
         let source = &self.storage.source;
         let keep_payloads = self.captured_output && source.metadata.batched_chain_reads();
         source.published(batch, &lost, keep_payloads)?;
-        if keep_payloads {
-            source.keep_captured_ring_winners(batch, &lost);
-        }
+        source.keep_ring_winners(batch, &lost);
         counted(&mut self.outcome, batch, members, &lost);
         // A wave settles after later waves were prepared, which may have put
         // a newer row in the same slot: that one is still to be published.

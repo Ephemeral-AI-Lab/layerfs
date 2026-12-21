@@ -31,23 +31,13 @@ impl Source for WaveSource<'_> {
         }
     }
     fn pack_bytes(&self, id: i64) -> StorageResult<Vec<u8>> {
-        match self
-            .packer
-            .ready
-            .iter()
-            .find(|sealed| sealed.pack.info().pack_id == id)
-        {
+        match self.packer.sealed(id) {
             Some(sealed) => Ok(sealed.pack.body().as_ref().clone()),
             None => self.fetch.pack_bytes(id),
         }
     }
     fn validate_cached_pack(&self, info: crate::location::PackInfo) -> StorageResult<()> {
-        if let Some(sealed) = self
-            .packer
-            .ready
-            .iter()
-            .find(|sealed| sealed.pack.info().pack_id == info.pack_id)
-        {
+        if let Some(sealed) = self.packer.sealed(info.pack_id) {
             if sealed.pack.info() != info {
                 return Err(crate::StorageError::Integrity(
                     "private sealed descriptor changed",
@@ -64,12 +54,7 @@ impl Source for WaveSource<'_> {
         groups: &[usize],
         whole_for_reuse: bool,
     ) -> StorageResult<crate::encoding::PackAcquisition> {
-        if let Some(sealed) = self
-            .packer
-            .ready
-            .iter()
-            .find(|sealed| sealed.pack.info().pack_id == id)
-        {
+        if let Some(sealed) = self.packer.sealed(id) {
             return Ok(crate::encoding::PackAcquisition::Whole {
                 info: Some(sealed.pack.info()),
                 body: sealed.pack.body().as_ref().clone(),

@@ -24,9 +24,12 @@ impl<'a> Save<'a> {
         let _work = storage.work.span(super::Stage::Begin);
         // The bodies and values earlier Saves on this handle published stay
         // (bounded) for this Save's reads (#768).
+        let state = State::new(storage)?;
+        // The rows its publications win are kept for its own demands (#414).
+        storage.source.open_window();
         Ok(Self {
             work_start,
-            state: RefCell::new(State::new(storage)?),
+            state: RefCell::new(state),
             terminal: Cell::new(false),
             join_metadata_reads: false,
             captured: Cell::new(false),
@@ -192,6 +195,27 @@ impl<'a> Save<'a> {
         state.outcome.pool = state.pool_stats;
         state.outcome.delta = state.delta;
         state.profile.group_ns += state.packer.group_ns;
+        let locates = state
+            .storage
+            .source
+            .locate_sites()
+            .since(state.locates_start);
+        let waits = state.storage.source.port_waits().since(state.waits_start);
+        let (window_hits, window_peak_bytes) = state.storage.source.close_window(true);
+        let (ring_hits, ring_filled, ring_peak_bytes) = state.storage.source.close_ring();
+        let own = state.storage.source.close_own_packs();
+        let (lookups, steps) = (state.packer.lookups.get(), state.packer.steps.get());
+        let index = &mut state.profile.index;
+        index.locates = locates;
+        index.waits = waits;
+        index.packer_lookups += lookups;
+        index.packer_steps += steps;
+        index.window_hits += window_hits;
+        index.window_peak_bytes = window_peak_bytes;
+        index.ring_hits += ring_hits;
+        index.ring_filled += ring_filled;
+        index.ring_peak_bytes = ring_peak_bytes;
+        index.own = own;
         state.storage.work.close(self.work_start, state.profile);
         self.finished.set(true);
         state.outcome
@@ -248,6 +272,9 @@ impl Drop for Save<'_> {
             // or its owner returns the ordinals before an orderly drop.
             state.storage.kept.set(state.unused_rest());
             state.storage.source.forget_published();
+            state.storage.source.close_window(false);
+            state.storage.source.close_ring();
+            state.storage.source.close_own_packs();
         }
     }
 }
