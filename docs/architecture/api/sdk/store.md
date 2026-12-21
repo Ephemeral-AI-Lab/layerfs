@@ -362,10 +362,23 @@ On a connected Store `connect` changes its address, user, password or
 the server must be reached with the result and hold the same Store (its
 `binding`) before anything is saved. The Store's open connections in this
 process are closed; a running Sandbox keeps the connection it started with.
-Short `{"ok":true}`, long `outcome` `updated`. A connect that is saved,
-first or not, records its check as this computer's reach (`store get`'s
-`reach`: `ok` and how long the check took), as `store doctor` does; a
-refused connect records nothing. Attachments are kept: each
+Then, as a first connect does, the projects the schema holds that this home
+has no record of become its project records: those another home made since
+this one connected (#1372). Only missing records are added: a project
+already recorded is left as it is, its `stack` too, so one another home
+removed and made again under the same name is not matched again here. The
+schema is listed with no lock held and the Store's record read again under
+the home lock: when it was disconnected or connected to another database
+meanwhile, nothing is recorded. A schema of an older format that `store
+upgrade` brings forward records none and answers as before (the upgrade
+records them). Any other failure
+there refuses the connect with its own code, saying the update was saved
+and the projects not recorded. Short `{"ok":true}`, or `projects` (and
+`projects_count`) when it recorded any; long `outcome` `updated`. A connect
+that is saved, first or not, records its check as this computer's reach
+(`store get`'s `reach`: `ok` and how long the check took), as `store doctor`
+does; a refused connect records nothing, except that one refused only at
+recording projects keeps its saved update and reach. Attachments are kept: each
 attached machine dials the new address and login from its next connection.
 So a change of the address, user or password is checked from every
 attached machine too, one after another, after this computer's check and
@@ -408,6 +421,7 @@ Store's saved one is used when none is given. Input refusals (`InvalidInput`,
 | `Exists` | a sqlite Store of that name, or another Store of this home with that database's id |
 | `Unavailable` | no server answered, the server refused the login or the database, or the address holds another Store; `step` says which |
 | `Conflict` | an attached machine does not reach a new address or login (`machines`); the Store was disconnected or connected to another database meanwhile |
+| the failure's own | an update was saved, but the projects made in the Store since could not be recorded ("was updated, but the projects made in it since were not recorded") |
 
 Run on macOS (`macos-host`) against a local `postgres:17`, with a debug build:
 
