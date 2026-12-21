@@ -60,6 +60,11 @@ Narrowing or changing the build, on a fresh mount of C:
 
 **C as the default:** one build of `main`, stripped, test executables kept,
 `incremental/` deleted, saved once per new `main`; task builds discard.
+Revised 2026-12-21: saved at most once a day, and a task keeps its build
+mount through its rounds; the "0.1–0.3 GB per `main` move" above and the
+"~136 MB per save" in the Reflection are superseded by the measured
+0.47–0.97 GB per `main`-build Save after a `main` move; 136 MB holds for a
+one-crate change ([Build Save reuse](build-save-reuse.md)).
 
 - A kept build exists so that a fresh mount is warm. A gives that up for the
   test suite: every fresh check recompiles every test crate, as long as a

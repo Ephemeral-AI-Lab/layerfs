@@ -143,8 +143,10 @@ required trait method without telling the pieces.
   write replaces the other's work. Pieces meet only through merges; a lead
   who shares a Branch anyway follows rules 3 and 9
   ([SKILL.md](../SKILL.md#rules)).
-- **Two builds into one build Branch:** give each piece its own, or take
-  turns.
+- **Two builds in one Sandbox:** a second `<build>-target` in a Sandbox is
+  refused `Exists`. Each piece keeps its `<build>-target` in its own
+  Sandbox; pieces never save builds
+  ([Rust example](rust-layerfs.md#a-tasks-build)).
 - **A piece cannot see another's uncommitted work.** The other commits and
   reports its head first.
 - **Never rebuild a conflicted file with `git merge-file --union`:** it

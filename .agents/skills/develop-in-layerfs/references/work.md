@@ -143,7 +143,7 @@ exit $rc
 | Profile (from the record) | What to do |
 | --- | --- |
 | committed dependencies | after a merge that changed the lockfile, install again in the Sandbox and commit the install |
-| build output kept | build into a build Branch with fixed mount names ([Rust example](../examples/rust-layerfs.md)) |
+| build output kept | mount the main build Branch under fixed mount names, build, and discard; only the main build's writer saves ([Rust example](../examples/rust-layerfs.md)) |
 
 - **Fixed names keep a build warm.** A compiler's records include absolute
   paths. A Workspace's path follows its name alone,
@@ -159,9 +159,9 @@ exit $rc
   with `--discard`.
 - **Prune before the Commit.** Ask the build tool which artifacts the next
   build reuses, delete the rest, then commit.
-- **One warm build Branch per builder.** Builds along one Branch share
-  almost all their storage; independent builds of the same source share
-  little, because compiled output differs by path and flags.
+- **One main build Branch that tasks mount and discard.** Builds along one
+  Branch share almost all their storage; independent builds of the same
+  source share little, because compiled output differs by path and flags.
 
 ## Freshness
 
@@ -191,6 +191,16 @@ the first after a merge.
    paths, page with `--cursor`, or clean the output.
 3. Never `workspace commit` the source mount after touching it: the Commit
    can record time-only changes. Unmount it `--discard`.
+4. Output kept mounted from round to round (a task's build): `<built>` is
+   the source of the build that mount came from, not the build Branch's
+   current head, and each round also touches every path that differs from
+   any earlier round's source. `commit diff` lists time-only changes
+   (`mtime`) too, so a file that `file` calls change back to `<built>`'s
+   bytes is listed from `<built>` already; the earlier rounds catch a file a
+   merge restored to `<built>`'s bytes and time (not reproduced), whose kept
+   output was built from the task's version. Every file the task changed
+   then rebuilds each round: the cost of staying correct
+   ([Rust example](../examples/rust-layerfs.md#a-tasks-build)).
 
 ## Test
 
@@ -345,6 +355,9 @@ one for the same work.
    which caller.
 3. `layerfs workspace list --project <project>`: a mount left by the old
    session. Unmount it only if it was that session's and its work is
-   committed; otherwise ask.
+   committed; otherwise ask. A task's `<build>-target` is mounted from
+   the build Store: find it with `layerfs workspace list --project
+   <build-store>/<name> --by <old caller>`; it holds only build output:
+   discard it.
 4. Take newer `main`, then go on. The new session has a new caller; the
    Branch keeps one writer at a time.
