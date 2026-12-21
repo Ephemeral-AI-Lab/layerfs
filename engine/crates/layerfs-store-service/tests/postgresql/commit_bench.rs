@@ -81,6 +81,11 @@ fn postgresql_commit_bench() {
         .unwrap();
         let overlay = dir.join("overlay");
         std::fs::create_dir_all(&overlay).unwrap();
+        // As a daemon assembles it: merges and Saves spill beside the
+        // overlay (#414).
+        opened
+            .store
+            .set_merge_scratch(layerfs_persistence::MergeScratch::local(overlay.clone()));
         let owner = Owner::start(
             &overlay.join("overlay.sqlite"),
             layerfs_overlay::ProfileConfig::default(),

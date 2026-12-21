@@ -3,12 +3,14 @@ pub mod acquisition;
 pub(crate) mod object_key;
 pub(crate) mod pack_read;
 mod persistence;
+mod spill;
 pub use object_key::ObjectKey;
 pub use pack_read::persisted::PersistedPack;
 pub use persistence::{
     previous_committed, GroupRead, GroupReadAnswer, PackPersistence, PersistenceError, Publication,
     Published, PublishedPack, Reserve, Reserved,
 };
+pub use spill::{PackSpill, PackSpills};
 
 pub use pack_read::selection::{
     PackRange, PackRangeBodies, PackReadChoice, PackReadPlan, PersistedPackRanges,

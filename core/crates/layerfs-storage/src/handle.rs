@@ -67,6 +67,14 @@ impl Storage {
         self.keeps_ordinals = true;
         self
     }
+    /// Saves of this handle spill the packs they drop from memory to
+    /// `spills` (#414, [`crate::policy::SAVE_SPILL_BYTES`]) and read them
+    /// back from there; without it they read them from the Store again.
+    #[must_use]
+    pub fn spilling_packs(mut self, spills: Arc<dyn crate::port::PackSpills>) -> Self {
+        self.source.spills = Some(spills);
+        self
+    }
     /// A Workspace Commit's kept producer holds authoritative inode locators
     /// through repeated walks on a backend that batches remote chain reads.
     #[must_use]
