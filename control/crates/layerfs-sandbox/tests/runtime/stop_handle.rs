@@ -137,12 +137,11 @@ fn a_command_cancelled_before_its_handle_was_told_ends_as_it_starts() {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = base.join("daemon.sh");
-    std::fs::write(
+    crate::script::write(
         &daemon,
         "#!/bin/sh\n[ \"$1\" = --config ] && [ -f \"$2\" ] || exit 3\necho \"LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\"\nexec /bin/sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let wait = Duration::from_secs(10);
     let mut sandbox = Local::process(base.join("root"))
         .unwrap()
@@ -216,12 +215,11 @@ fn stub_sandbox(tag: &str) -> (std::path::PathBuf, layerfs_sandbox::process::San
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemon = base.join("daemon.sh");
-    std::fs::write(
+    crate::script::write(
         &daemon,
         "#!/bin/sh\n[ \"$1\" = --config ] && [ -f \"$2\" ] || exit 3\necho \"LAYERFS_DAEMON_LISTEN 127.0.0.1:40404\"\nexec /bin/sleep 60\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let sandbox = Local::process(base.join("root"))
         .unwrap()
         .naming(tag)

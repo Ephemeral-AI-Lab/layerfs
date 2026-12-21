@@ -3,7 +3,6 @@
 //! needs an Engine.
 use layerfs_sandbox::image::copy::docker::Docker;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 const SCRIPT: &str = r#"#!/bin/sh
@@ -47,8 +46,7 @@ impl Standin {
     pub fn new(dir: &Path) -> Self {
         fs::create_dir_all(dir.join("images")).unwrap();
         let program = dir.join("docker");
-        fs::write(&program, SCRIPT).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::script::write(&program, SCRIPT, 0o755);
         fs::write(dir.join("rootfs_size"), "0\n").unwrap();
         Self {
             dir: dir.to_owned(),

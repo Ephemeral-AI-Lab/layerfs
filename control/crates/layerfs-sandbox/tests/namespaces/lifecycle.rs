@@ -79,16 +79,15 @@ impl Fixture {
         }
         fs::write(store.join("sealed.sqlite"), b"stub").unwrap();
         let daemon = base.join("stub-daemon");
-        fs::write(
+        crate::script::write(
             &daemon,
-            format!(
+            &format!(
                 "#!/bin/sh\necho LAYERFS_DAEMON_LISTEN 127.0.0.1:{PORT}\nexec /bin/sleep 300\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let helper = helper();
-        fs::copy(&helper, base.join("layerfs-sandbox-helper")).unwrap();
+        crate::script::copy(&helper, &base.join("layerfs-sandbox-helper"));
         let archive = image(&base);
         Self {
             base,
