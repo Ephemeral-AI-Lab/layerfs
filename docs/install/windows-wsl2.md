@@ -8,9 +8,8 @@ Windows, run LayerFS **inside WSL2**, where it runs as a standard Linux host
 (`linux-host`) with kernel FUSE mounts and, as root, Linux `namespaces`
 Sandboxes.
 
-Every command, kernel check and refusal below was verified inside WSL2 at the
-commit listed in [What was tested](#what-was-tested), except where a row or
-note states `NOT_RUN`.
+[What was tested](#what-was-tested) records the results at `11ab049e0`.
+The setup steps below follow the current source.
 
 ## What was tested
 
@@ -76,7 +75,7 @@ note states `NOT_RUN`.
 
    ```bash
    sudo apt-get update
-   sudo apt-get install -y build-essential pkg-config libssl-dev fuse3
+   sudo apt-get install -y build-essential pkg-config libssl-dev fuse3 git
    ```
 
    - `fuse3` installs the setuid `/usr/bin/fusermount3` helper required by
@@ -103,31 +102,34 @@ Clone the repository onto WSL2's **Linux ext4 filesystem** (for example
 ```bash
 git clone https://github.com/Ephemeral-AI-Lab/layerfs.git ~/layerfs
 cd ~/layerfs
-cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon
+cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox \
+  --bin layerfs --bin layerfs-daemon --bin layerfs-sandbox-helper --features layerfs-cli/tls
 ```
 
-Add `-p layerfs-sandbox --bin layerfs-sandbox-helper` if you also plan to run
-root `linux-host` `namespaces` Sandboxes. Add `--release` for optimized
-binaries (`target/release/`).
+For local Store, project, Branch and file calls, the CLI is enough.
+For the host mount below or a Sandbox, **build the Linux bundle** too.
+Even in host mode, [Linux runs the bundle's daemon](../architecture/control/machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from).
+On x86_64, `target/debug/layerfs` looks for it at
+`target/bundle/linux-x86_64/layerfs-daemon`.
+
+With Docker and Python 3.11 or newer available inside WSL2, follow
+[step 3 of the install guide](README.md#3-seal-the-linux-bundle-when-you-need-it)
+in `~/layerfs`. Start with the image pulls and finish with
+`python3 tools/linux_bundle.py seal --dest "$PWD/target"`.
 
 ## 3. Run as a non-root user (Store, files and host-mode FUSE)
 
-Keep `LAYERFS_ROOT` on WSL2's Linux ext4 filesystem (such as the default
-`~/.layerfs` or `/tmp/demo`), never under `/mnt/c/...`:
+Every call needs a caller. Set it before `home init` and keep `LAYERFS_ROOT`
+on WSL2's Linux ext4 filesystem (such as the default `~/.layerfs` or
+`/tmp/demo`), never under `/mnt/c/...`:
 
 ```bash
 export PATH="$HOME/layerfs/target/debug:$PATH"
+export LAYERFS_CALLER="user_$USER"
 export LAYERFS_ROOT=/tmp/demo
 
 layerfs home init
 ```
-
-On Linux (including WSL2), `linux-host` runs the daemon of the sealed Linux
-bundle beside the `layerfs` you run: `bundle/linux-x86_64/layerfs-daemon`
-next to its `bin/` (for `target/debug/layerfs`, `target/bundle/linux-x86_64/`).
-There is no cache place and no record chooses another daemon; when building
-from source, seal one there with `python3 tools/linux_bundle.py seal --dest
-target` ([Workers and reach](../architecture/control/machines/workers-and-reach.md#where-the-bundle-and-the-host-daemon-come-from)).
 
 Then run the standard workflow:
 
@@ -239,8 +241,8 @@ then `git -C <checkout> rm --cached -r -q . && git -C <checkout> reset
 
 Host mode (`--host`) needs no root and is enough for local development. Full
 `namespaces` Sandboxes on `linux-host` (mount, PID, IPC and network
-namespaces, cgroup v2 `cgroup.kill`, and seccomp) require root and three
-WSL2-specific prerequisites:
+namespaces, cgroup v2 `cgroup.kill`, and seccomp) require root and the following
+prerequisites:
 
 1. **cgroup v2 with `memory` and `pids` controllers** — provided by
    `[boot] systemd=true` in `/etc/wsl.conf`. Verify:
@@ -266,7 +268,8 @@ WSL2-specific prerequisites:
 
    ```bash
    sudo mkdir -p -m 755 /tmp/layerfs-root
-   sudo LAYERFS_ROOT=/tmp/layerfs-root layerfs home init
+   sudo LAYERFS_ROOT=/tmp/layerfs-root "$HOME/layerfs/target/debug/layerfs" \
+     home init --caller "user_$USER"
    ```
 
 4. **A Sandbox rootfs image** — `sandbox create` on `linux-host` needs either
@@ -296,7 +299,7 @@ sudo unshare --net bash -euo pipefail -c '
 | `workspace mount --host --path /mnt/c/...` refuses `InvalidInput` with `mount target ... is on a 9p filesystem` (before #1206: `fusermount3: mounting over filesystem type 0x01021997 is forbidden`) | fusermount3 mounts on no 9p folder, and WSL2's Windows drives are 9p | Mount on an empty folder on WSL2's Linux filesystem (e.g. under `~`), or leave out `--path` |
 | `PermissionDenied` (`Access is denied`) when opening a mounted `--host` Workspace from Windows Explorer or PowerShell via `\\wsl.localhost\<distro>\...` | Host mode mounts FUSE as your Linux user without `allow_other` by default ([`mount.rs`](../../engine/crates/layerfs-fuse/src/mount.rs)); WSL2's `plan9` server runs as `root` (uid `0`, switching only its filesystem uid to your user per request), which the kernel FUSE driver then refuses | Mount with `--allow-other` ([Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs)), or work from inside WSL2 (WSL terminal, `layerfs workspace exec`, or VS Code / editor **Remote - WSL**, which runs as your Linux user) |
 | `--allow-other` refused `Unsupported`: `/etc/fuse.conf does not hold user_allow_other` | `fusermount3` grants `allow_other` to an ordinary user only with that setting | Add the line as [Opening a host mount from Windows programs](#opening-a-host-mount-from-windows-programs) shows (it ends the file's last line first), then mount again |
-| `no sealed Linux bundle at <dir>` or `no LayerFS daemon at <dir>/layerfs-daemon` | Building from source puts `layerfs-daemon` in `target/debug/` or `target/release/`, with no sealed bundle beside it | Seal one into the build folder with `python3 tools/linux_bundle.py seal --dest <build folder>` (`target` for a cargo build), which puts it at `bundle/linux-x86_64/` beside the build's `bin/`, the `<dir>` the message names |
+| `no sealed Linux bundle at <dir>` or `no LayerFS daemon at <dir>/layerfs-daemon` | Cargo builds the binaries. The Linux bundle requires a separate build | Follow [step 3 of the install guide](README.md#3-seal-the-linux-bundle-when-you-need-it) in `~/layerfs`. Seal with the absolute path `--dest "$PWD/target"` |
 | `home doctor` reports `machine:docker error ... /var/run/docker.sock does not answer` | Docker Desktop is stopped or its WSL2 integration is disabled for this distro | Expected when using only `linux-host` / `--host`. To use the `docker` machine, enable Docker Desktop's WSL2 integration for your distro and provide a sealed Linux bundle |
 | `sandbox create` refuses with `net.ipv4.ip_forward=0` | WSL2 starts with IPv4 forwarding disabled | Run `sudo sysctl -w net.ipv4.ip_forward=1` |
 | `sandbox create` on `docker` refuses `Unavailable` with `the forward chain FORWARD of table ip filter drops what it does not accept` | Docker Engine inside WSL2 sets the `FORWARD` policy to drop, and LayerFS never changes another table | Add the two `DOCKER-USER` rules of [Use `docker` Sandboxes](README.md#use-docker-sandboxes) with the `nf_tables` iptables (`sudo apt-get install -y iptables`); add them again after `wsl --shutdown` |
