@@ -5,8 +5,8 @@
 #![allow(dead_code)]
 use layerfs_machine::platform::{Bundle, Lasting, Platform, Spec, Tools};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -46,14 +46,25 @@ impl Scratch {
     /// `$SCRATCH` is the scratch folder. A provider command runs with the
     /// tools' search path as its `PATH` (only the stand-ins here), so the
     /// body also finds the system's own commands (`sleep`, `cat`).
+    ///
+    /// A child `sh` writes it, never a descriptor of this process (#1365):
+    /// a test on another thread that starts a process forks a copy of every
+    /// open descriptor into its child, held until that child execs, and on
+    /// Linux a script that some process holds open for writing cannot be
+    /// run (`ETXTBSY`, "Text file busy").
     pub fn tool(&self, name: &str, body: &str) {
         let path = self.bin().join(name);
         let script = format!(
             "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\nSCRATCH='{}'\necho \"{name} $*\" >> \"$SCRATCH/calls.log\"\n{body}\n",
             self.dir.display()
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrote = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$0" && chmod 755 "$0""#])
+            .arg(&path)
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(wrote.success(), "writing the stand-in {name}: {wrote}");
     }
 
     /// Tools that find only the stand-ins.
