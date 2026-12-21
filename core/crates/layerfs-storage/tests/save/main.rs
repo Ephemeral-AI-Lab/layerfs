@@ -13,6 +13,7 @@ mod metadata;
 mod overlapped_waves;
 mod own_index;
 mod own_packs;
+mod pack_spill;
 mod paged_reads;
 mod resolved_reads;
 mod ring_prefix_admission;

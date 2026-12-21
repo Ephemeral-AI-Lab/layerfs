@@ -123,6 +123,9 @@ pub(crate) struct Fetch {
     pub(super) ring: RefCell<super::ring::Ring>,
     /// The packs the open Save published, kept (`own_packs.rs`, #414).
     pub(super) own: RefCell<super::own_packs::OwnPacks>,
+    /// Where a Save spills the packs it drops from memory, when the handle
+    /// has a local spill folder (#414).
+    pub(crate) spills: Option<Arc<dyn crate::port::PackSpills>>,
     /// The step whose locates are counted now (#414).
     pub(super) site: Cell<crate::save::select::counters::LocateSite>,
     /// Locate statements and ids by site, cumulative for the handle.
@@ -170,6 +173,7 @@ impl Fetch {
             window: RefCell::default(),
             ring: RefCell::default(),
             own: RefCell::default(),
+            spills: None,
             waits: Cell::default(),
             site: Cell::new(crate::save::select::counters::LocateSite::Other),
             sites: Cell::default(),
@@ -289,14 +293,19 @@ impl Fetch {
         Restore(&self.bind_pages, self.bind_pages.replace(true))
     }
     /// A body a Save of this handle published, to a Save or a reader that
-    /// continues one, validated as a fetched one would be.
+    /// continues one, validated as a fetched one would be: held, published,
+    /// kept by the open Save, or in its spill (`own_packs.rs`, which
+    /// authenticates what it reads back).
     /// A held body (`held.rs`) is served to every read.
     pub(super) fn published_body(&self, id: i64) -> StorageResult<Option<(PackInfo, Vec<u8>)>> {
         let found = match self.held_body(id) {
             Some(held) => Some(held),
             None if self.serve_published.get() => {
                 let published = self.published.borrow().get(id).cloned();
-                published.or_else(|| self.own_body(id))
+                match published {
+                    Some(found) => Some(found),
+                    None => self.own_body(id)?,
+                }
             }
             None => None,
         };
@@ -348,7 +357,8 @@ impl Fetch {
         }
         cache.insert_as(row.location.object_id, row, hinted);
     }
-    /// Whether [`Self::published_body`] would serve pack `id`.
+    /// Whether [`Self::published_body`] would serve pack `id` from memory
+    /// (a spilled pack is not counted: see `Fetch::own_ids`).
     pub(super) fn published_has(&self, id: i64) -> bool {
         self.held_body(id).is_some()
             || self.serve_published.get()
@@ -640,7 +650,7 @@ impl Fetch {
             validate_frame(info, &body)?;
             self.remember_pack(info)?;
             self.note(|c| c.pack_read_bytes += body.len() as u64);
-            self.keep_read_pack(info, &body);
+            self.keep_read_pack(info, &body)?;
             packs.insert(info.pack_id, body)?;
         }
         Ok(())
@@ -826,7 +836,7 @@ impl Source for Fetch {
                 let whole =
                     self.whole_reply(info.pack_id == id, "selected whole binding", info, body)?;
                 if let crate::encoding::PackAcquisition::Whole { body, .. } = &whole {
-                    self.keep_read_pack(info, body);
+                    self.keep_read_pack(info, body)?;
                 }
                 self.note(|c| {
                     c.whole_selected += 1;

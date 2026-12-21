@@ -95,6 +95,33 @@ pub const SAVE_RING_LOCATORS: usize = 8_192;
 /// many bytes and read from the Store again. The bodies are the
 /// publication's own, so nothing is copied; freed when the Save ends.
 pub const SAVE_OWN_PACK_BYTES: usize = 16 * 1024 * 1024;
+/// Bytes of the packs a Save dropped past [`SAVE_OWN_PACK_BYTES`] that it
+/// keeps in its local spill (#414, `port::PackSpill`): the bodies are on the
+/// disk of the process doing the Save, not in memory (its page cache is
+/// 2 MiB), so a pack proposed again long after it left memory is read
+/// there instead of from the Store. 2 GiB reaches about 26,000 packs of
+/// 80 KB back, past the oldest ring base a 19 GB Commit read (16,384 packs).
+/// It is a bound, not an error: past it the Save spills no more packs,
+/// serves those it spilled, and reads a later dropped pack from the Store.
+/// The spill goes when the Save ends.
+pub const SAVE_SPILL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Packs one Save's spill holds, a bound as [`SAVE_SPILL_BYTES`] is: it
+/// keeps the Save's table of spilled packs (about 80 bytes each) at most
+/// about 5 MiB however small the packs are.
+pub const SAVE_SPILL_PACKS: usize = 65_536;
+/// Bytes of every Save's spill in one process together, a bound as
+/// [`SAVE_SPILL_BYTES`] is: concurrent Saves of one daemon share the folder
+/// with its Workspaces' overlays and merge spills. Counted in file bytes:
+/// each pack's bytes plus what its pages add (8 KiB and about 0.1%: about
+/// 10% on an 80 KiB pack, under 1% on a 1 MiB one).
+pub const SPILL_PROCESS_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Free bytes a spill's disk must keep: a Save decides to spill only when
+/// the disk has what every spill in the process may still write
+/// ([`SPILL_PROCESS_BYTES`] less what they hold) and this much more free.
+/// Pack spills then write into it at most one pack (about 16 MiB) per
+/// spilling Save, charged but not yet written when another decides; other
+/// users of the folder (overlays, merge spills) are not counted.
+pub const SPILL_FREE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 /// Absent marks a Save keeps within one wave (#414): the wave's membership
 /// answers, cleared at each wave's start ([`crate::Storage`] demands), so a
 /// wave of more objects than one locate page keeps the marks of its first

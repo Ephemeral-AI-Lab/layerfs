@@ -332,7 +332,21 @@ impl Store {
                 .ok_or(layerfs_storage::port::PersistenceError::BackendUnavailable)?,
         };
         self.counts.producers.fetch_add(1, Ordering::Relaxed);
-        Storage::with_reservations(writer, self.reservations)
+        let storage = Storage::with_reservations(writer, self.reservations)?;
+        // A Save over a PostgreSQL writer (batched chain reads) may spill the
+        // packs it drops from memory into this process's merge spill folder,
+        // so it reads them back there instead of from the Store (#414). A
+        // Store without the folder, or a SQLite Store (it reads its packs
+        // locally), Saves as before.
+        let spills = self
+            .merge_scratch
+            .get()
+            .filter(|_| self.batched_chain_reads())
+            .and_then(layerfs_persistence::MergeScratch::pack_spills);
+        Ok(match spills {
+            Some(spills) => storage.spilling_packs(spills),
+            None => storage,
+        })
     }
     /// Runs one merge over fresh build records, kept by this process and
     /// spilled past their resident bound to a private file in the merge

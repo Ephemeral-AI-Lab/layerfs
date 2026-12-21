@@ -542,6 +542,157 @@ fn a_tmpfs_spill_directory_is_refused() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// #414: a Save's pack spill is a nameless file of the same container in
+/// the same folder: each open is its own empty file, it answers the bytes
+/// put exactly, its bytes count in the process budget until it drops, a
+/// put past that budget is not taken, and it goes when dropped. No folder,
+/// no spill; no room for the process budget and the floor (counting what
+/// the spills hold), or a folder gone since assembly, a Save that does not
+/// spill, and one with room that does; a folder that cannot be used or
+/// examined, a refusal that names the pack spill.
+#[test]
+fn a_pack_spill_is_a_private_nameless_file_of_one_save() {
+    use layerfs_persistence::internals::{
+        pack_spill_bytes as spill_bytes, pack_spill_label, pack_spill_room as room,
+        pack_spills_within as within,
+    };
+    use layerfs_storage::policy::{SPILL_FREE_FLOOR_BYTES, SPILL_PROCESS_BYTES};
+    let t = Temp::new("pack-spill");
+    let spills = MergeScratch::local(t.path().to_path_buf())
+        .pack_spills()
+        .unwrap();
+    assert_eq!(spills.limit(), layerfs_storage::policy::SAVE_SPILL_BYTES);
+    // First what needs no free space. A Save decides against what the whole
+    // process budget may still write: no disk has room for a budget of half
+    // the address space.
+    let huge = within(&MergeScratch::local(t.path().to_path_buf()), usize::MAX / 2).unwrap();
+    assert!(huge.open().unwrap().is_none(), "no room for the budget");
+    assert!(MergeScratch::default().pack_spills().is_none());
+    // A path that is there but is no folder fails the Save, naming the
+    // pack spill. These folders live apart from `t`, which must hold no
+    // name when the spills open.
+    let paths = Temp::new("pack-spill-paths");
+    let file = paths.join("file");
+    std::fs::write(&file, b"").unwrap();
+    let Some(spills_in_file) = MergeScratch::local(file.clone()).pack_spills() else {
+        panic!("a file on a local disk passes assembly");
+    };
+    let Err(PersistenceError::Refused { status }) = spills_in_file.open() else {
+        panic!("a spill folder that is a file refuses");
+    };
+    assert!(
+        status.starts_with("Unavailable: the pack spill in "),
+        "{status}"
+    );
+    // A folder that cannot be examined (a path through what is now a file:
+    // ENOTDIR) fails the Save too; only a folder that is gone is "off".
+    let parent = paths.join("parent");
+    std::fs::create_dir_all(parent.join("sub")).unwrap();
+    let under_file = MergeScratch::local(parent.join("sub"))
+        .pack_spills()
+        .unwrap();
+    std::fs::remove_dir_all(&parent).unwrap();
+    std::fs::write(&parent, b"").unwrap();
+    let Err(PersistenceError::Refused { status }) = under_file.open() else {
+        panic!("a spill folder that cannot be examined refuses");
+    };
+    assert!(
+        status.starts_with("Unavailable: the pack spill in "),
+        "{status}"
+    );
+    // Decided at open: a folder removed since assembly spills nothing.
+    let gone = paths.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let removed = MergeScratch::local(gone.clone()).pack_spills().unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    assert!(removed.open().unwrap().is_none());
+    // The room is the unused budget and the floor; a spill file names
+    // itself the pack spill in its refusals.
+    let floor = u128::from(SPILL_FREE_FLOOR_BYTES);
+    assert_eq!(room(0, 4 << 30) - room(300 << 20, 4 << 30), 300 << 20);
+    assert_eq!(room(4 << 30, 4 << 30), floor);
+    assert_eq!(room(0, 4 << 30), (4u128 << 30) + floor);
+    assert_eq!(pack_spill_label(t.path()).unwrap(), "pack spill");
+    // The decision keeps the floor: a budget the disk has free, less half
+    // a GiB, leaves too little beyond it.
+    let free = || {
+        let disk = nix::sys::statvfs::statvfs(t.path()).unwrap();
+        u128::from(disk.blocks_available()) * u128::from(disk.fragment_size())
+    };
+    if free() > 1 << 30 {
+        let short = (free() - (512 << 20)) as usize;
+        let floored = within(&MergeScratch::local(t.path().to_path_buf()), short).unwrap();
+        assert!(floored.open().unwrap().is_none(), "the floor is kept free");
+    } else {
+        eprintln!("NOT_RUN: the floor check needs 1 GiB free");
+    }
+    // A Save spills only when the disk has the unused process budget and
+    // the floor free; deciding not to with that much free is a failure.
+    let Some(mut a) = spills.open().unwrap() else {
+        let free = free();
+        let room =
+            (SPILL_PROCESS_BYTES - spill_bytes()) as u128 + u128::from(SPILL_FREE_FLOOR_BYTES);
+        assert!(
+            free < room,
+            "decided not to spill with {free} free, room {room}"
+        );
+        eprintln!("NOT_RUN: {free} bytes free, under the {room} a Save needs to spill");
+        return;
+    };
+    let mut b = spills.open().unwrap().unwrap();
+    assert!(names(t.path()).is_empty(), "spill files have no name");
+    let before = spill_bytes();
+    let body: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    assert!(a.put(7, &body).unwrap());
+    assert!(a.put(-1, b"").unwrap());
+    assert!(spill_bytes() >= before + body.len());
+    assert_eq!(a.get(7).unwrap(), Some(body));
+    assert_eq!(a.get(-1).unwrap(), Some(Vec::new()));
+    assert_eq!(a.get(8).unwrap(), None);
+    assert_eq!(b.get(7).unwrap(), None, "one file per Save");
+    drop((a, b));
+    assert!(names(t.path()).is_empty());
+    assert_eq!(
+        spill_bytes(),
+        before,
+        "a dropped spill gives its budget back"
+    );
+    // The process budget, charged in file bytes: two packs of 200,000
+    // bytes fit in 405,000 by their bytes, not by what their pages take, so
+    // the second is not taken, and that is no error.
+    let small = within(
+        &MergeScratch::local(t.path().to_path_buf()),
+        before + 405_000,
+    )
+    .unwrap();
+    let mut c = small.open().unwrap().unwrap();
+    let body = vec![3u8; 200_000];
+    assert!(c.put(1, &body).unwrap());
+    assert!(!c.put(2, &body).unwrap(), "past the process budget");
+    assert_eq!(c.get(1).unwrap(), Some(body));
+    assert_eq!(c.get(2).unwrap(), None);
+    drop(c);
+    assert_eq!(spill_bytes(), before);
+    // The room a Save needs counts what the spills hold: with 64 MiB held, a budget that
+    // leaves 32 MiB too little when nothing is held leaves enough.
+    let mut held = spills.open().unwrap().unwrap();
+    let pack = vec![5u8; 16 << 20];
+    for id in 0..4 {
+        assert!(held.put(id, &pack).unwrap());
+    }
+    let free_then = free();
+    let budget = (free_then - u128::from(SPILL_FREE_FLOOR_BYTES)) as usize + (32 << 20);
+    let counted = within(&MergeScratch::local(t.path().to_path_buf()), budget).unwrap();
+    let decided = counted.open().unwrap();
+    if free().abs_diff(free_then) > 32 << 20 {
+        eprintln!("NOT_RUN: free space moved by more than 32 MiB during the held-bytes check");
+    } else {
+        assert!(decided.is_some(), "held bytes leave room for the rest");
+    }
+    drop((decided, held));
+    assert_eq!(spill_bytes(), before);
+}
+
 /// A writable open of a SQLite Store removes the merge records an older
 /// build's merge left in the Store file once their owner is idle past the
 /// lease (`MERGE_LEASE`), and keeps a live owner's. No merge of this build

@@ -25,10 +25,32 @@ pub use crate::backend::sqlite::compact::{
 };
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
+pub use crate::storage::pack_spill::{room as pack_spill_room, spilled_bytes as pack_spill_bytes};
 pub use crate::upgrade::chain::{
     check_chain as upgrade_check_chain, plan as upgrade_plan, run as upgrade_run,
     Step as UpgradeStep,
 };
+
+/// [`crate::MergeScratch::pack_spills`] with a process budget of
+/// `process_bytes` instead of `SPILL_PROCESS_BYTES` (#414).
+pub fn pack_spills_within(
+    scratch: &crate::MergeScratch,
+    process_bytes: usize,
+) -> Option<std::sync::Arc<dyn layerfs_storage::port::PackSpills>> {
+    scratch.pack_spills_within(process_bytes)
+}
+
+/// What a new pack spill file in `directory` names itself in its refusals
+/// (#414: "pack spill", not "merge spill").
+pub fn pack_spill_label(
+    directory: &std::path::Path,
+) -> Result<&'static str, layerfs_storage::port::PersistenceError> {
+    let folder = crate::storage::pack_spill::PackSpillFolder {
+        directory: directory.into(),
+        process_bytes: 0,
+    };
+    folder.file().map(|file| file.spill.what())
+}
 
 /// Last recorded failure from a Store's SQLite WAL checkpointer thread, if any.
 #[cfg(feature = "store-fault")]

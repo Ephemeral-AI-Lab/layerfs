@@ -232,6 +232,22 @@ pub struct OwnPacksProfile {
     pub read_ages: [u64; 6],
     /// The most bytes kept at once.
     pub peak_bytes: u64,
+    /// Packs dropped from memory and written to the Save's spill.
+    pub spilled: u64,
+    /// Their bytes.
+    pub spilled_bytes: u64,
+    /// Reads the spill answered.
+    pub spill_hits: u64,
+    /// Their bytes.
+    pub spill_read_bytes: u64,
+    /// Saves whose spill reached a bound (its bytes or packs, or the
+    /// process's bytes) and took no more packs.
+    pub spill_over: u64,
+    /// Saves that decided not to spill (the folder gone, or too little free
+    /// space): they read dropped packs from the Store.
+    pub spill_off: u64,
+    /// The most bytes the spill held at once.
+    pub spill_peak_bytes: u64,
 }
 impl OwnPacksProfile {
     fn add(&mut self, other: Self) {
@@ -253,6 +269,13 @@ impl OwnPacksProfile {
             *sum += more;
         }
         self.peak_bytes = self.peak_bytes.max(other.peak_bytes);
+        self.spilled += other.spilled;
+        self.spilled_bytes += other.spilled_bytes;
+        self.spill_hits += other.spill_hits;
+        self.spill_read_bytes += other.spill_read_bytes;
+        self.spill_over += other.spill_over;
+        self.spill_off += other.spill_off;
+        self.spill_peak_bytes = self.spill_peak_bytes.max(other.spill_peak_bytes);
     }
 }
 impl IndexProfile {
