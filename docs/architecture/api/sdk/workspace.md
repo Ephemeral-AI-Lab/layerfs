@@ -326,15 +326,39 @@ over NFS (macOS `macos-host`) or the kernel does not offer the capability,
 with no fallback, and releases the bind first; a bind it cannot release
 (the Workspace has changes) is `released: false`, and the refusal then names
 the Workspace (`next.workspace`) and a `fix` that ends it with a forced
-`sandbox remove`, since no Workspace handle names an unmounted, unrecorded
+`sandbox remove` (none in the host environment, which `sandbox remove` never
+removes), since no Workspace handle names an unmounted, unrecorded
 Workspace.
+
+**A refused attach.** The daemon's definite refusal of the attach (any
+control code but `Unknown`: the kernel mount failed, as when `fusermount3`
+cannot determine the caller's username; the name's mount point is still
+there; its mount lane is full) leaves the Workspace the call just bound
+never mounted: no kernel mount exists, nothing was written to it and no
+`workspace/<id>.json` records it. The call sends one discarding `Unmount`
+for it on the same connection, which releases the bind and its overlay, and
+answers `Failed` with the daemon's own message and `detail.phase`
+([`machine/mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)):
+a control code is not a call's, so the daemon's `Busy` for a mount point in
+use stays `Failed`. An unmount refused `Missing` at its admission found
+nothing bound (the daemon holds no such Workspace) and answers the same.
+When that unmount is refused otherwise or fails, it is not sent
+again: the Workspace stays bound, and the refusal says so, names it
+(`next.workspace`), reports the release failure (preserving `attempted:
+true` if the unmount's outcome was not settled) and says how the binding
+ends: `layerfs sandbox remove <sandbox> --force` (also as `fix`) in a
+Sandbox; in the host environment, which is never removed, only its daemon's
+exit (it does not end itself while it holds a binding). When the attach's
+outcome is not known (an `Unknown` refusal, a lost reply, custody the
+daemon kept), no unmount is sent: the Workspace stays bound, and the
+refusal says so and names it (`next.workspace`).
 
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Exists` | a Workspace of that name is mounted in the Sandbox | `fix` names `--name` |
 | `InvalidInput` | the Branch is `main`, or its default name is empty or reserved; both or neither of `--sandbox` and `--host`; `--path` or `--allow-other` without `--host`, or a `--path` that is not an existing empty directory the caller owns (each before any effect) | `fix`: `layerfs branch fork <project> <name> main` for `main` |
 | `Capacity` | the Store's daemon in the Sandbox already holds K Workspaces (16 unless `--workspaces` or the machine's setting says otherwise) | a host mount's `fix` raises the host machine's `--workspaces` |
-| `Failed` | the name's mount point is still there: an earlier mount of that name was not released (a forced unmount's leftover; the daemon's attach refuses it before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)), and the Workspace stays bound, not attached | mount under another `--name`; a daemon start clears leftover empty points |
+| `Failed` | the daemon refused the attach and the new Workspace, never mounted, was released by one discarding `Unmount` (above), in the daemon's own words: as when the name's mount point is still there (a forced unmount's leftover; refused before any kernel effect, [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs)); or the Workspace stays bound instead, when that release was refused or failed or the attach's outcome is not known, which the message says | for a mount point still there, mount under another `--name` (a daemon start clears leftover empty points); when a Workspace stays bound, `next.workspace` names it, and a refused or failed release adds `fix: layerfs sandbox remove <sandbox> --force` in a Sandbox |
 | `Unsupported` | `--host` on Windows or as root, and `--host --writeback` or `--allow-other` on macOS (NFS), each before any effect; `--allow-other` when `/etc/fuse.conf` lacks `user_allow_other` (the daemon's refusal at `attach:allow-other`, before any kernel effect: add the line, then mount again); `--writeback` on a Sandbox that serves its Workspaces over NFS (refused by the caller from the Sandbox's record, before any daemon starts or anything is bound, [`route/send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs)), or where the kernel does not offer the writeback cache (the daemon's refusal); a Sandbox of an earlier build (layout 3) | mount without `--writeback`; remove and create an earlier build's Sandbox |
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
