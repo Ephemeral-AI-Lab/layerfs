@@ -18,7 +18,7 @@ use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{failed, with_next, Outcome};
 use layerfs_home::reply::values::required;
-use layerfs_protocol::daemon::{CommitControl, Reply};
+use layerfs_protocol::daemon::CommitControl;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
 use layerfs_sandbox::lifecycle::mount_intents::Bound;
@@ -80,7 +80,11 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// Branch is the daemon's `NoSuchProject` or `NoSuchBranch`. `writeback`
 /// asks the daemon for the kernel's writeback cache, and `allow_other`
 /// (#1207) for a host mount other identities enter; its `Unsupported`
-/// refusal of either is the call's answer. `force` lets the placement end a daemon
+/// refusal of either is the call's answer. An attach the daemon definitely
+/// refuses leaves the Workspace the call just bound never mounted: the call
+/// releases it with one discarding unmount and answers the refusal without
+/// it, unless that unmount fails or the attach's outcome is not known; the
+/// refusal then names the Workspace that stays bound (`mount_failure`). `force` lets the placement end a daemon
 /// that gave no answer in time (one-root §3.4a) or a host daemon of
 /// another build that serves Workspaces, closing them (§3.4). A refusal
 /// after the placement says a
@@ -199,27 +203,19 @@ pub fn mount(
         // incarnation or the Sandbox tombstone can prove the mount dead.
         let home = layerfs_store::data::project::record::discovery::home_of(Some(&host.home))?;
         let place = layerfs_sandbox::record::mount_place(&home, &directory, sandbox)?;
-        workspace(&mut control)
+        let mut api = workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
             .with_allow_other(allow_other)
-            .at_target(target.map(str::to_owned))
-            .mount_named(
-                id,
-                (project, branch),
-                name.as_ref().map(WorkspaceName::as_str),
-            )
+            .at_target(target.map(str::to_owned));
+        api.mount_named(
+            id,
+            (project, branch),
+            name.as_ref().map(WorkspaceName::as_str),
+        )
+        .map_err(|failure| super::mount_failure::finish_mount_failure(&mut api, sandbox, failure))
     };
-    let mounted = mounted.map_err(|failure| match (&failure.bound, &failure.failure.cause) {
-        // the daemon's lookup refusal, nothing bound: the call's answer
-        (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => placed(refusal.clone()),
-        // its refusal of a writeback or allow_other attach (`Unsupported`),
-        // after which it released the bind unless that Workspace has changes
-        (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
-            placed(still_bound(refusal.clone(), sandbox, bound))
-        }
-        _ => placed(refusal::mount_failure(failure)),
-    })?;
+    let mounted = mounted.map_err(placed)?;
     let mut value = values::mounted(&mounted, branch);
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("sandbox".to_owned(), SdkValue::text(state.id.as_str())));
@@ -263,30 +259,7 @@ pub fn mount(
     Ok(value)
 }
 
-/// A refused writeback attach whose bind the daemon kept (`released:
-/// false`: the Workspace has changes): the refusal says so, names the
-/// Workspace (`next.workspace`, its id) and how to end it. It is bound but
-/// not mounted and not recorded, so no Workspace handle names it; only a
-/// forced `sandbox remove` ends it, discarding its changes with the rest
-/// of the Sandbox.
-pub fn still_bound(
-    refusal: SdkRefusal,
-    sandbox: &str,
-    bound: &layerfs_sandbox::BoundWorkspace,
-) -> SdkRefusal {
-    if refusal.detail.get("released") != Some(&SdkValue::Bool(false)) {
-        return refusal;
-    }
-    let id = layerfs_protocol::sdk::hex(&bound.token.workspace.to_bytes());
-    let mut refusal = with_next(refusal, "workspace", SdkValue::text(&id));
-    refusal.message.push_str(&format!(
-        "; Workspace {id} stays bound in Sandbox {sandbox} with changes, not mounted: no Workspace handle names it, and `layerfs sandbox remove {sandbox} --force` ends it, discarding its changes and every other Workspace of that Sandbox"
-    ));
-    layerfs_home::reply::outcome::with_fix(
-        refusal,
-        format!("layerfs sandbox remove {} --force", shell_word(sandbox)),
-    )
-}
+pub use super::mount_failure::still_bound;
 
 /// One-root §3.4a: when the recorded daemon of the Store of the Workspace
 /// record `matches` picks is definitively gone (its endpoint refuses, or

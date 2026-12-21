@@ -1,5 +1,7 @@
 /// The Workspace unmount a Sandbox close runs.
 pub mod drain;
+/// What a mount answers when its bind or attach failed.
+mod mount_failure;
 #[doc(hidden)]
 pub mod serve;
 /// Workspace answers as the JavaScript SDK shows them.

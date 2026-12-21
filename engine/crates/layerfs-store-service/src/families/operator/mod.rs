@@ -5,4 +5,4 @@ pub mod files;
 pub mod list_workspaces;
 pub mod storage;
 pub use dispatch::dispatch;
-pub use list_workspaces::{snapshot, workspaces, WorkspaceView};
+pub use list_workspaces::{snapshot, workspaces_for_stack, WorkspaceView};

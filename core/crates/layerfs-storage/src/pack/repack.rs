@@ -24,7 +24,7 @@ use std::borrow::Cow;
 
 use crate::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use crate::encoding::delta::edge::RecordDirectory;
-use crate::encoding::framed_record;
+use crate::encoding::framed_record_count;
 use crate::error::{StorageError, StorageResult};
 use crate::pack::assemble::{
     assemble_consuming, build_group, frame_group_bounded, WHOLE_FILE_GROUP_BODY_LIMIT,
@@ -238,11 +238,37 @@ fn check(
             }
             continue;
         }
-        for (position, record) in kept.iter().enumerate() {
-            let (start, end) = source.directory.range(*record)?;
-            if framed_record(group, position)? != &source.old[start..end] {
-                return Err(StorageError::Integrity("repacked record bytes"));
-            }
+        check_partial_group(group, kept, source)?;
+    }
+    Ok(())
+}
+
+/// Proves a group that kept some of its records holds exactly those `kept`, in
+/// that order, each one byte-identical to the record it was copied from.
+///
+/// The group directory is validated whole once, by the one validator of a
+/// directory ([`framed_record_count`]); the records are then sliced by one walk
+/// over its end offsets. Asking [`framed_record`](crate::encoding::framed_record)
+/// for each record instead validates the whole directory again per record.
+fn check_partial_group(group: &[u8], kept: &[usize], source: &Kept<'_>) -> StorageResult<()> {
+    let count = framed_record_count(group)?;
+    if count != kept.len() {
+        return Err(StorageError::Integrity("group record directory"));
+    }
+    let area = 4 + 4 * count;
+    let ends = group
+        .get(4..area)
+        .ok_or(StorageError::Integrity("group record directory"))?;
+    let mut previous = 0;
+    for (end, record) in ends.chunks_exact(4).zip(kept) {
+        let end = u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as usize;
+        let copied = group
+            .get(area + previous..area + end)
+            .ok_or(StorageError::Integrity("record range"))?;
+        previous = end;
+        let (start, stop) = source.directory.range(*record)?;
+        if copied != &source.old[start..stop] {
+            return Err(StorageError::Integrity("repacked record bytes"));
         }
     }
     Ok(())

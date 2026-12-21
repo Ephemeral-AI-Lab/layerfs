@@ -9,6 +9,7 @@ use crate::{
     location::{ObjectLocation, Source},
     policy::READ_OBJECT_LIMIT,
     read::hint_failure,
+    save::select::counters::LocateSite,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,8 +97,12 @@ impl State<'_> {
             .flat_map(|(object, base)| [object.id(), *base])
             .collect();
         let ids: Vec<ObjectId> = ids.into_iter().collect();
-        for slice in ids.chunks(READ_OBJECT_LIMIT / 2) {
-            self.storage.source.locate(slice)?;
+        {
+            let storage = self.storage;
+            let _site = storage.source.locate_site(LocateSite::Readmit);
+            for slice in ids.chunks(READ_OBJECT_LIMIT / 2) {
+                self.storage.source.locate(slice)?;
+            }
         }
         for (object, base) in &held {
             self.place(object, Some(*base))?;
@@ -125,7 +130,20 @@ impl State<'_> {
             // before their pages are admitted, each then located alone.
             let membership = self.storage.work.span(super::super::Stage::Membership);
             let (end, ids) = demand(&objects, start);
-            self.storage.source.locate(&ids)?;
+            // The slice is cut as before; the ids this Save holds itself are
+            // answered from memory, not located (#414).
+            let named = ids.len();
+            let ids: Vec<ObjectId> = ids
+                .into_iter()
+                .filter(|id| !self.packer.holds(*id) && !self.deferred.holds(*id))
+                .collect();
+            self.profile.index.membership_own += (named - ids.len()) as u64;
+            self.profile.index.membership_located += ids.len() as u64;
+            {
+                let storage = self.storage;
+                let _site = storage.source.locate_site(LocateSite::Membership);
+                self.storage.source.locate(&ids)?;
+            }
             // The stored bases, none of them private to the Save, of each
             // object that is not stored itself (an exact reuse reads none).
             let fetch = &self.storage.source;
@@ -225,7 +243,12 @@ impl State<'_> {
             signatures: &self.signatures,
             values: &self.values,
         };
-        if let Some(location) = view.location(object.id(), i64::MAX)? {
+        let reused = {
+            let storage = self.storage;
+            let _site = storage.source.locate_site(LocateSite::Admission);
+            view.location(object.id(), i64::MAX)?
+        };
+        if let Some(location) = reused {
             // Exact reuse trusts the content address (owner, 2026-10-19;
             // #352 record 034 A-1): the id is the hash of the canonical
             // bytes, so a stored object with this id, role and length is

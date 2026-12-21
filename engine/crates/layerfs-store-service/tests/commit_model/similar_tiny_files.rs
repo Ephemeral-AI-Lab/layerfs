@@ -112,7 +112,8 @@ const SQLITE: &[Pin] = &[
     },
     Pin {
         scenario: "commit.families",
-        counts: [[0, 0, 35, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
+        // #414: writer statements 35 → 34.
+        counts: [[0, 0, 34, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 2,
         storage: [159, 35, 124, 3, 16_327],
         depths: [30, 120, 0],
@@ -142,7 +143,8 @@ const POSTGRESQL: &[Pin] = &[
     },
     Pin {
         scenario: "commit.families",
-        counts: [[0, 15, 18, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
+        // #414: writer round trips 15 → 14, statements 18 → 17.
+        counts: [[0, 14, 17, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 2,
         storage: [159, 35, 124, 3, 16_327],
         depths: [30, 120, 0],

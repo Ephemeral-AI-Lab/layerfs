@@ -3,6 +3,7 @@
 //! is open and dropped with it.
 
 use super::super::Fetch;
+use crate::save::select::counters::PortWait;
 use crate::{
     error::StorageError,
     location::{LocatedChains, LocatedObject},
@@ -86,11 +87,15 @@ impl Fetch {
         chains: &mut LocatedChains,
     ) -> Result<(), PersistenceError> {
         if self.refused.borrow().is_none() {
-            return self.metadata.locate_chains(page, rows, chains);
+            return self.waited(PortWait::Locate, || {
+                self.metadata.locate_chains(page, rows, chains)
+            });
         }
         let mut unpacked = Vec::new();
-        self.metadata
-            .locate_chains_each(page, rows, chains, &mut unpacked)?;
+        self.waited(PortWait::Locate, || {
+            self.metadata
+                .locate_chains_each(page, rows, chains, &mut unpacked)
+        })?;
         if let Some(refused) = self.refused.borrow_mut().as_mut() {
             refused.unpacked.extend(unpacked);
         }

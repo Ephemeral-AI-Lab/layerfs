@@ -61,10 +61,32 @@ pub fn list(service: &StoreService, args: &SdkValue) -> Answer {
             &seen,
             query::result_page(args)?,
         )
+        .map(|value| visibility::settle(value, &seen, removed))
     } else {
-        positional::list(&pages, &snap, &path, entry, &seen, paging(args), after)
-    }
-    .map(|value| visibility::settle(value, &seen, removed));
+        // A zero count is exact for this snapshot's listing, the contract of
+        // `hidden_children`: `checked` refused a hidden directory, so only a
+        // child's own marker could hide an entry, and the count looked up
+        // every such marker's name. Debug builds check each listed entry.
+        let filter = (removed > 0).then_some(&seen);
+        positional::list(&pages, &snap, &path, entry, filter, paging(args), after).map(|value| {
+            match filter {
+                Some(seen) => visibility::settle(value, seen, removed),
+                None => {
+                    debug_assert!(
+                        match value.get("items") {
+                            Some(SdkValue::List(items)) => items.iter().all(|item| {
+                                item.get_text("path")
+                                    .is_some_and(|path| seen.hidden(path).is_none())
+                            }),
+                            _ => true,
+                        },
+                        "file.list counted no hidden child of {path} but lists a hidden entry"
+                    );
+                    visibility::with_removed_count(value, removed)
+                }
+            }
+        })
+    };
     results::pin(
         &service.store,
         &snap,

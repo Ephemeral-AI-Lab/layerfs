@@ -370,10 +370,7 @@ impl State<'_> {
         slice
             .filter(|&at| objects[at].role() != ObjectRole::InodeLeaf)
             .filter(|&at| seen.insert(objects[at].id()))
-            .filter(|&at| {
-                let id = objects[at].id();
-                !self.packer.pending(id) && self.packer.location(id).is_none()
-            })
+            .filter(|&at| !self.packer.holds(objects[at].id()))
             .filter(|&at| self.deferred.canonical(objects[at].id()).is_none())
             .filter(|&at| fetch.located(std::iter::once(objects[at].id())).is_empty())
             .collect()
@@ -391,7 +388,13 @@ impl State<'_> {
         let capacities = self.storage.capacities();
         let result = with_workers(Pool::process(), objects, todo, capacities, |shared| {
             self.ahead = shared.cloned();
-            admit(self)
+            let admitted = admit(self);
+            if let Some(shared) = shared {
+                let index = &mut self.profile.index;
+                index.ahead_by_workers += shared.by_workers.load(Ordering::Relaxed) as u64;
+                index.ahead_by_save += shared.by_save.load(Ordering::Relaxed) as u64;
+            }
+            admitted
         });
         self.ahead = None;
         result
