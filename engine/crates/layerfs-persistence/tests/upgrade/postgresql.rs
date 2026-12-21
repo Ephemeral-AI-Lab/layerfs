@@ -18,7 +18,7 @@ use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use support::pg::fixture::{FixtureDb, SCHEMA};
+use support::pg::fixture::{database_url, FixtureDb, SCHEMA};
 use support::upgrade::{fixtures, hex, manifest_branches, steps, unhex};
 
 fn run(
@@ -549,4 +549,41 @@ fn a_cancel_racing_commit_follows_the_server() {
         }
     }
     eprintln!("upgraded {} cancelled {}", seen.0, seen.1);
+}
+
+/// `LAYERFS_TEST_POSTGRES_URL` may be a URL or libpq keywords; the fixture
+/// names its own database in the same form, so neither asks the server for a
+/// database called `<base> dbname=<fixture>`. Needs no server.
+#[test]
+fn the_fixture_database_url_keeps_either_form() {
+    assert_eq!(
+        database_url(
+            "postgresql://postgres@10.0.0.2:5432/postgres?sslmode=disable",
+            "lfs804_t_1"
+        ),
+        "postgresql://postgres@10.0.0.2:5432/lfs804_t_1?sslmode=disable"
+    );
+    assert_eq!(
+        database_url("postgres://u:p@db/base", "lfs804_t_1"),
+        "postgres://u:p@db/lfs804_t_1"
+    );
+    assert_eq!(
+        database_url("postgresql://db:5432", "lfs804_t_1"),
+        "postgresql://db:5432/lfs804_t_1"
+    );
+    assert_eq!(
+        database_url(
+            "host=10.0.0.2 port=5432 user=postgres dbname=postgres sslmode=disable",
+            "lfs804_t_1"
+        ),
+        "host=10.0.0.2 port=5432 user=postgres dbname=postgres sslmode=disable dbname=lfs804_t_1"
+    );
+    for url in [
+        "postgresql://postgres@10.0.0.2:5432/postgres?sslmode=disable",
+        "host=10.0.0.2 port=5432 user=postgres dbname=postgres sslmode=disable",
+    ] {
+        let config: postgres::Config = database_url(url, "lfs804_t_1").parse().unwrap();
+        assert_eq!(config.get_dbname(), Some("lfs804_t_1"), "{url}");
+        assert_eq!(config.get_user(), Some("postgres"), "{url}");
+    }
 }

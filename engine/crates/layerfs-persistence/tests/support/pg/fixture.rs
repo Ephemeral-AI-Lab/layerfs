@@ -13,6 +13,26 @@ pub struct FixtureDb {
 /// The Store schema the fixture holds.
 pub const SCHEMA: &str = "layerfs";
 
+/// The connection string of database `name` on the server `admin` names, in
+/// the form `admin` takes (`LAYERFS_TEST_POSTGRES_URL` may be either): a
+/// `postgres://` URL gets `name` as its path, keeping its query; a libpq
+/// key/value string gains a final `dbname`, which wins.
+pub fn database_url(admin: &str, name: &str) -> String {
+    if admin.starts_with("postgres://") || admin.starts_with("postgresql://") {
+        let (base, query) = match admin.split_once('?') {
+            Some((base, query)) => (base, format!("?{query}")),
+            None => (admin, String::new()),
+        };
+        let authority = base.find("://").expect("a PostgreSQL URL") + 3;
+        match base[authority..].find('/') {
+            Some(at) => format!("{}/{name}{query}", &base[..authority + at]),
+            None => format!("{base}/{name}{query}"),
+        }
+    } else {
+        format!("{admin} dbname={name}")
+    }
+}
+
 impl FixtureDb {
     /// Restores `postgresql/v3/store.sql` into database `lfs804_<tag>_<pid>`.
     pub fn restore(admin: &str, tag: &str) -> Self {
@@ -30,7 +50,7 @@ impl FixtureDb {
         client
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .unwrap();
-        let url = format!("{admin} dbname={name}");
+        let url = database_url(admin, &name);
         let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         let dump = std::fs::read_to_string(
             super::super::upgrade::fixtures()
