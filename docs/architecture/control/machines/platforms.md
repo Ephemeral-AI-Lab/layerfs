@@ -93,6 +93,17 @@ runs `namespaces` Sandboxes inside it, as a VM's worker does.
      macOS: -p 127.0.0.1::7070            LISTEN 0.0.0.0:7070
      Linux: --network host --add-host host.docker.internal:host-gateway
                                           LISTEN 127.0.0.1:<free port>
+            -v /run/systemd/resolve:/run/systemd/resolve:ro
+                                          (only when the host has it: the
+                                          upstream servers of systemd-resolved's
+                                          stub for the Sandboxes' resolver file;
+                                          the client's folder, so a Linux client
+                                          is taken to run the Engine itself, as
+                                          --network host already is: Docker
+                                          Desktop for Linux and Docker
+                                          Desktop's WSL2 integration are not
+                                          designed; Docker Engine inside a
+                                          WSL2 distribution is a Linux host)
      -v <vm>-data:/layerfs/data -v <bundle>:/layerfs/bundle:ro
      --tmpfs /layerfs/state:mode=0700
      -e LAYERFS_WORKER_LOG=/layerfs/data/log/worker.log

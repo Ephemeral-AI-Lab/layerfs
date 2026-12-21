@@ -19,6 +19,14 @@ const LOAD: Duration = Duration::from_secs(300);
 
 /// The label that marks a container as a machine's worker.
 const ROLE: &str = "layerfs.role=machine-worker";
+/// systemd-resolved's folder on a Linux host. Its `resolv.conf` lists the
+/// upstream servers a Sandbox's resolver file takes when `/etc/resolv.conf`
+/// names only the stub `127.0.0.53` (`layerfs-sandbox`'s
+/// `network::resolver`). A `--network host` worker is given the host's
+/// `/etc/resolv.conf` as it is, the stub, so the folder is bound read-only
+/// at the same path (#1357): the folder, not the file, since
+/// systemd-resolved replaces the file by a rename a file bind would not see.
+const RESOLVED: &str = "/run/systemd/resolve";
 /// The container's main process makes the data volume's folders as a VM
 /// guest's preparation does (`setup::worker`, without its user-namespace
 /// limit) and the worker's log as every launcher does
@@ -145,6 +153,7 @@ pub(crate) fn start(spec: &Spec, bundle: &Bundle) -> Result<Running, MachineErro
         false => format!("LAYERFS_WORKER_LISTEN=0.0.0.0:{WORKER_PORT}"),
     };
     let publish = format!("127.0.0.1::{WORKER_PORT}");
+    let resolved = format!("{RESOLVED}:{RESOLVED}:ro");
     #[rustfmt::skip]
     let mut args = vec![
         "run", "-d", "--pull", "never", "--name", &spec.vm_name, "--init",
@@ -163,6 +172,11 @@ pub(crate) fn start(spec: &Spec, bundle: &Bundle) -> Result<Running, MachineErro
         args.extend([
             "--network", "host", "--add-host", "host.docker.internal:host-gateway",
         ]);
+        // a host without systemd-resolved has no such folder, and its
+        // `/etc/resolv.conf` names its servers itself
+        if Path::new(RESOLVED).is_dir() {
+            args.extend(["-v", &resolved]);
+        }
     } else {
         args.extend(["-p", &publish]);
     }
