@@ -173,6 +173,9 @@ pub struct CommitSuccess {
     pub merge: Option<MergeReport>,
     pub saved: WriteOutcome,
     pub storage: Diagnostics,
+    /// The Save's stage walls and selection profile, as its handle
+    /// recorded them (`Storage::save_work`); diagnostics, not a contract.
+    pub save: Option<layerfs_storage::save::SaveWork>,
     /// `None` when an unchanged Workspace answered UpToDate without one.
     pub capture: Option<Capture>,
     /// The product constructor's receipt; None under a caller's constructor.

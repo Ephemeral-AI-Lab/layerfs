@@ -4,7 +4,6 @@ use layerfs_content::{ObjectId, ObjectRole};
 use std::{cell::Cell, collections::BTreeMap, ops::Bound};
 
 const SECOND_CHANCE: u8 = 1;
-const RING_WINNER_CHANCES: u8 = 2;
 /// Pooled inode reads can rediscover the same ancestors in several waves.
 const INODE_CHANCES: u8 = 3;
 
@@ -31,18 +30,6 @@ pub(crate) struct EvictionWork {
 impl LocatorCache {
     pub(super) fn retain_inodes(&mut self) {
         self.prefer_inodes = true;
-    }
-    pub(super) fn keeps_ring_winners(&self) -> bool {
-        self.prefer_inodes
-    }
-    /// One initial extra pass for a newly acknowledged ring base. Ordinary
-    /// lookup credit can sustain but never renew this bonus.
-    pub(super) fn keep_ring_winner(&self, location: crate::location::ObjectLocation) {
-        if let Some(entry) = self.entries.get(&location.object_id) {
-            if !entry.hinted && entry.row.location == location {
-                entry.chances.set(RING_WINNER_CHANCES);
-            }
-        }
     }
     fn chances(&self, role: ObjectRole, hinted: bool) -> u8 {
         if self.prefer_inodes
