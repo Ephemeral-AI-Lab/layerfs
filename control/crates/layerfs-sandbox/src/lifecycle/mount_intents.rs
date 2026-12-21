@@ -134,9 +134,18 @@ pub fn end(open: Result<&OpenArgs, &str>, bound: &[Bound]) -> Vec<SdkValue> {
     if !bound.iter().any(|workspace| workspace.bound.is_some()) {
         return end_all(Ok(open));
     }
-    match layerfs_store::admin::open::service::with_service(open, |_| Ok(end_all(Ok(open)))) {
-        Ok(left) => left,
-        Err(refusal) => end_all(Err(refusal.message.as_str())),
+    // the Store opened once for them all: once they ran, their own answer
+    // stands, even when the Store's close after them fails (a failed open
+    // ends none, and says why for each)
+    let mut left = None;
+    let opened = layerfs_store::admin::open::service::with_service(open, |_| {
+        left = Some(end_all(Ok(open)));
+        Ok(())
+    });
+    match (left, opened) {
+        (Some(left), _) => left,
+        (None, Err(refusal)) => end_all(Err(refusal.message.as_str())),
+        (None, Ok(())) => Vec::new(),
     }
 }
 
