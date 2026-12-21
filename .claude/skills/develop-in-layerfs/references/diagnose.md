@@ -19,9 +19,14 @@ once; nothing in LayerFS retries. Add `--caller <caller>` to every call.
 
 ## Doctors
 
-A doctor only reads: it takes no lock and changes nothing. Each finding has
-a severity, the thing it is about, and a `fix` naming the call that clears
-it. `error` is what makes calls fail; `warning` is left over or out of date.
+A doctor reports problems without settling operations or deleting leftovers.
+A PostgreSQL reachability check can take the Store's record lock to save
+the result in the local `observed.json` file for `store get`.
+
+An `error` means the affected node is unusable. A `warning` means it is
+still usable. The short report includes `fix` only for a proven remedy.
+For an error or warning, use `--detail` to see the `remedy` or, when there
+is none, `no_fix_reason`.
 
 | Doctor | Checks |
 | --- | --- |
