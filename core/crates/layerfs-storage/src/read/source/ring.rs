@@ -82,27 +82,27 @@ impl Fetch {
         (ring.hits, ring.filled_ids, ring.peak_bytes)
     }
     /// After an acknowledged publication: keeps the winners of the non-lost
-    /// FULL files it admitted to the ring.
+    /// FULL files it carried that the Save admitted to the ring (`ringed`,
+    /// `State::settle`).
     pub(crate) fn keep_ring_winners(
         &self,
         batch: &crate::port::Publication,
         lost: &BTreeSet<ObjectId>,
+        ringed: &BTreeSet<ObjectId>,
     ) {
         let mut ring = self.ring.borrow_mut();
-        if !ring.open || batch.signatures.is_empty() {
+        if !ring.open || ringed.is_empty() {
             return;
         }
-        let indexed: BTreeSet<_> = batch.signatures.iter().map(|row| row.object_id).collect();
         for row in &batch.objects {
             if row.role != layerfs_content::ObjectRole::WholeFile
                 || row.base.is_some()
-                || !indexed.contains(&row.object_id)
+                || !ringed.contains(&row.object_id)
                 || lost.contains(&row.object_id)
             {
                 continue;
             }
-            let pack = batch.packs.iter().map(|pack| pack.info());
-            if let Some(pack) = pack.clone().find(|info| info.pack_id == row.pack_id) {
+            if let Some(pack) = self.published_pack(batch, row.pack_id) {
                 ring.keep(LocatedObject {
                     location: *row,
                     pack,

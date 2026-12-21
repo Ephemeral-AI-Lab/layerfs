@@ -196,31 +196,20 @@ impl Fetch {
     }
     /// After an acknowledged publication: keeps its metadata packs and the
     /// WholeFile-lane packs that hold a FULL file it admitted to the
-    /// similarity ring (only those are proposed as bases; a pack read back
-    /// is kept again whatever it holds), and notes every pack's lane and
-    /// order. A FULL file this Save lost keeps no pack: no locator names it.
+    /// similarity ring (`ring`, `State::settle`: only those are proposed
+    /// as bases; a pack read back is kept again whatever it holds), and
+    /// notes every pack's lane and order. A FULL file this Save lost keeps
+    /// no pack: no locator names it.
     pub(super) fn keep_own_packs(
         &self,
         batch: &crate::port::Publication,
-        lost: &std::collections::BTreeSet<layerfs_content::ObjectId>,
+        ring: &std::collections::BTreeSet<i64>,
     ) -> StorageResult<()> {
         let mut own = self.own.borrow_mut();
         if !own.open {
             return Ok(());
         }
         let spills = self.spills.as_deref();
-        let indexed: std::collections::BTreeSet<_> =
-            batch.signatures.iter().map(|row| row.object_id).collect();
-        let ring: HashSet<i64> = batch
-            .objects
-            .iter()
-            .filter(|row| {
-                row.base.is_none()
-                    && indexed.contains(&row.object_id)
-                    && !lost.contains(&row.object_id)
-            })
-            .map(|row| row.pack_id)
-            .collect();
         for pack in &batch.packs {
             let info = pack.info();
             let lane = layout::parse_header(pack.body())?.lane;
