@@ -456,3 +456,97 @@ fn an_object_published_in_an_earlier_wave_is_not_stored_again() {
     assert_eq!(outcome.inserted, 4, "{outcome:?}");
     read_back(metadata, &[again]);
 }
+
+/// A whole file of 45,000 incompressible bytes for any number of
+/// families, `version` bytes apart from the family's others. A wave of
+/// them reaches a publication's canonical bytes (4 MiB less one byte by
+/// default) after 93 files, far below its 512 objects: past 8 KiB a file
+/// on average does (past 32 KiB on PostgreSQL's 16 MiB).
+fn large_file(family: usize, version: u8) -> FinalizedObject {
+    let mut raw = random((1 << 41) + family as u64, 45_000);
+    raw[100] ^= version;
+    raw[44_950] ^= version;
+    FinalizedObject::new(ObjectRole::WholeFile, support::assembled_small_object(&raw)).unwrap()
+}
+
+#[test]
+fn a_wave_split_over_publications_keeps_every_ring_base() {
+    // At the default wave size, a wave of large FULL files is cut at a
+    // publication's canonical bytes, and the packs its lanes carried from
+    // the wave before push its ready packs past them: its publication
+    // splits, the ring rows in the last part. The FULL files of the
+    // earlier parts are ring entries all the same: a later version
+    // proposes each as its base with no locate, and reads none of their
+    // packs back from the Store.
+    let families = 280;
+    let first: Vec<_> = (0..families).map(|family| large_file(family, 1)).collect();
+    let second: Vec<_> = (0..families).map(|family| large_file(family, 2)).collect();
+    let metadata = Arc::new(metadata::MemoryMetadata::default());
+    let storage = Storage::new(metadata.clone()).unwrap();
+    let mut objects = first.clone();
+    objects.extend((0..policy::SAVE_PUBLISHED_LOCATORS + 2_048).map(chunk));
+    objects.extend(second.iter().cloned());
+    let save = storage.begin_save().unwrap();
+    for object in &objects {
+        save.accept(object.clone()).unwrap();
+    }
+    let outcome = save.finish().unwrap();
+    let index = last_save(&storage);
+    {
+        use std::hash::{Hash, Hasher};
+        let state = metadata.state.lock().unwrap();
+        // The case: publications carried first versions whose ring rows a
+        // later one carried, and first versions whose pack an earlier one
+        // carried.
+        let ids: BTreeSet<ObjectId> = first.iter().map(FinalizedObject::id).collect();
+        let (mut apart, mut packless) = (0, 0);
+        for batch in &state.registrations {
+            let rows: BTreeSet<_> = batch.signatures.iter().map(|row| row.object_id).collect();
+            let packs: BTreeSet<_> = batch.packs.iter().map(|pack| pack.info().pack_id).collect();
+            for row in batch
+                .objects
+                .iter()
+                .filter(|row| ids.contains(&row.object_id))
+            {
+                apart += usize::from(!rows.contains(&row.object_id));
+                packless += usize::from(!packs.contains(&row.pack_id));
+            }
+        }
+        eprintln!("first versions apart from their ring rows {apart}, from their packs {packless}");
+        assert!(apart > 0 && packless > 0, "no wave split");
+        // What is stored does not depend on it: each second version
+        // against its first.
+        for (first, second) in first.iter().zip(&second) {
+            assert_eq!(state.objects[&second.id()].base, Some(first.id()));
+        }
+        let mut stored = std::collections::hash_map::DefaultHasher::new();
+        for (id, row) in &state.objects {
+            (
+                id,
+                row.pack_id,
+                row.group_number,
+                row.record_number,
+                row.base,
+            )
+                .hash(&mut stored);
+        }
+        for (id, pack) in &state.packs {
+            (id, pack.body.as_slice()).hash(&mut stored);
+        }
+        eprintln!(
+            "stored {:016x}: {} objects, {} full, {} prefix, {} packs, {} bytes",
+            stored.finish(),
+            outcome.inserted,
+            outcome.full_records,
+            outcome.prefix_records,
+            outcome.packs,
+            outcome.stored_bytes
+        );
+    }
+    assert_eq!(outcome.prefix_records, families as u64, "{outcome:?}");
+    // Every pack the Save kept is still in memory.
+    assert_eq!(index.own.dropped, 0, "{index:#?}");
+    assert_eq!(index.locates.proposal.statements, 0, "{index:#?}");
+    assert_eq!(index.own.own_reads, [0; 4], "{index:#?}");
+    read_back(metadata, &objects);
+}

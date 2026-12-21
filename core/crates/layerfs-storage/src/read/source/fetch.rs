@@ -209,11 +209,14 @@ impl Fetch {
     /// ones were invalidated by the caller and are located again. Its
     /// metadata pack bodies are kept for its own later reads. A remote
     /// captured Save may also keep payload packs with acknowledged winners.
+    /// `ring_packs` names the packs holding a FULL file the Save admitted
+    /// to the similarity ring (`State::settle`).
     pub(crate) fn published(
         &self,
         batch: &crate::port::Publication,
         lost: &BTreeSet<ObjectId>,
         keep_payloads: bool,
+        ring_packs: &BTreeSet<i64>,
     ) -> StorageResult<()> {
         let infos: BTreeMap<i64, PackInfo> = batch
             .packs
@@ -227,6 +230,7 @@ impl Fetch {
             let Some(pack) = infos
                 .get(&row.pack_id)
                 .copied()
+                .or_else(|| self.published_pack(batch, row.pack_id))
                 .filter(|_| !lost.contains(&id))
             else {
                 self.locators.borrow_mut().remove(&id);
@@ -242,7 +246,7 @@ impl Fetch {
             self.keep_published(crate::location::LocatedObject { location, pack });
         }
         self.published_directories(&batch.packs);
-        self.keep_own_packs(batch, lost)?;
+        self.keep_own_packs(batch, ring_packs)?;
         let mut published = self.published.borrow_mut();
         for pack in &batch.packs {
             let info = pack.info();
@@ -254,6 +258,22 @@ impl Fetch {
             published.value(row.ordinal, row.value);
         }
         Ok(())
+    }
+    /// The descriptor of pack `id`, which `batch` carries or, when a wave
+    /// split over several publications, an earlier one of them carried
+    /// with its first member (#1382): kept since by [`Self::remember_pack`].
+    /// None if that cache was cleared since; the row is then located again.
+    pub(crate) fn published_pack(
+        &self,
+        batch: &crate::port::Publication,
+        id: i64,
+    ) -> Option<PackInfo> {
+        batch
+            .packs
+            .iter()
+            .map(|pack| pack.info())
+            .find(|info| info.pack_id == id)
+            .or_else(|| self.descriptors.borrow().get(&id).copied())
     }
     /// Forgets every published body and value, and a held publication: a
     /// Save on this handle did not finish.
