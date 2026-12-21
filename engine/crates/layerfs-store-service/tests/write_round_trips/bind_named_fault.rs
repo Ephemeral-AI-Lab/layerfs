@@ -101,7 +101,9 @@ fn alive(store: &TestStore, pid: i32) -> bool {
 struct Run {
     window: Window,
     error: Option<String>,
-    /// Rows and the admission backend's keys right after the armed bind.
+    /// Rows and the admission backend's keys right after the armed bind;
+    /// when the writer was reopened, its keys once that backend ended (or
+    /// the bound ran out), since it gives them back only when it exits.
     rows: i64,
     keys: i64,
     rebound: bool,
@@ -164,6 +166,14 @@ fn run(store: &TestStore, proxy: &FaultProxy, name: &str, target: Option<(u64, F
         .reopens;
     let writer_alive =
         reopens == 0 || !wait_until(Duration::from_secs(10), || !alive(store, writer));
+    // Its keys go only when that backend exits, which lags the cut or the
+    // kill under load: read them again once it ended. A backend still
+    // there after the bound keeps its keys here and fails the check.
+    let keys_now = if reopens == 0 {
+        keys_now
+    } else {
+        keys(store, &[writer])
+    };
     let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
     let observed = Run {
         window,
