@@ -21,7 +21,9 @@ use layerfs_sandbox::{
 ///   the attempt, and a Workspace that was never mounted holds no work. One
 ///   discarding `Unmount` on the connection the mount used releases it, and
 ///   the call answers `Failed` in the daemon's own words (#1342). An
-///   unmount that fails or is refused is not sent again;
+///   unmount refused `Missing` at admission ([`absent`]) found nothing
+///   bound and answers the same. An unmount that fails or is refused
+///   otherwise is not sent again;
 /// - anything else: the attach's outcome is not known (a lost reply, an
 ///   answer this call cannot read, `Unknown`), or the daemon kept its
 ///   custody. Nothing more is sent to a Workspace that may own a kernel
@@ -50,10 +52,10 @@ pub(crate) fn finish_mount_failure(
             // control code is not a call's (`Busy` there is a mount point in
             // use, not a daemon to wait for)
             match api.unmount_checked(bound.token, true) {
-                Ok(_) => SdkRefusal {
-                    code: "Failed".to_owned(),
-                    ..refusal::failure(failure.failure)
-                },
+                Ok(_) => released(failure),
+                // the daemon holds no such Workspace: as released as an
+                // `Unmounted` answer, and nothing is left to end
+                Err(release) if absent(&release) => released(failure),
                 Err(release) => stays_bound(sandbox, &id, failure, Some(release)),
             }
         }
@@ -141,6 +143,24 @@ fn stays_bound(
         refusal,
         format!("layerfs sandbox remove {} --force", shell_word(sandbox)),
     )
+}
+
+/// The answer of a mount whose Workspace was released after its attach
+/// was refused: `Failed` in the daemon's words and phase.
+fn released(failure: Box<MountFailure>) -> SdkRefusal {
+    SdkRefusal {
+        code: "Failed".to_owned(),
+        ..refusal::failure(failure.failure)
+    }
+}
+
+/// The release unmount's refusal says the daemon holds no Workspace of
+/// that token: `Missing` at its admission, a settled release, as
+/// `workspace.unmount` reads it too. A `Missing` after admission (a Close
+/// that failed) is not.
+fn absent(release: &OperationFailure) -> bool {
+    matches!(&release.cause, OperationCause::Remote(refused)
+        if refused.code == ControlCode::Missing && refused.phase == "admission")
 }
 
 /// The Workspace `bound` names, as a refusal shows it (64 hex digits).

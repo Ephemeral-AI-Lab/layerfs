@@ -340,7 +340,9 @@ for it on the same connection, which releases the bind and its overlay, and
 answers `Failed` with the daemon's own message and `detail.phase`
 ([`machine/mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)):
 a control code is not a call's, so the daemon's `Busy` for a mount point in
-use stays `Failed`. When that unmount is refused or fails, it is not sent
+use stays `Failed`. An unmount refused `Missing` at its admission found
+nothing bound (the daemon holds no such Workspace) and answers the same.
+When that unmount is refused otherwise or fails, it is not sent
 again: the Workspace stays bound, and the refusal says so, names it
 (`next.workspace`), reports the release failure (preserving `attempted:
 true` if the unmount's outcome was not settled) and says how the binding

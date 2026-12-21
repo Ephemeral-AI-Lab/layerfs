@@ -55,6 +55,8 @@ enum Attach {
 #[derive(Clone, Copy)]
 enum Release {
     Ok,
+    /// `Missing` at admission: the daemon holds no such Workspace.
+    Absent,
     Refused,
     Drop,
 }
@@ -158,6 +160,9 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                 ));
                 match release {
                     Release::Ok => Reply::Unmounted(control.token),
+                    Release::Absent => {
+                        refused(ControlCode::Missing, "admission", "Workspace absent")
+                    }
                     Release::Refused => {
                         refused(ControlCode::Failed, "unmount:admission", RELEASE_REFUSED)
                     }
@@ -365,16 +370,19 @@ fn asked(sent: &Sent) -> (Vec<String>, String) {
 /// The daemon definitely refused the attach: the call releases the Workspace
 /// it just bound with one discarding unmount and answers `Failed` in the
 /// daemon's words and phase, whatever the daemon's own control code, without
-/// the Workspace staying bound or the refusal saying so.
+/// the Workspace staying bound or the refusal saying so. An unmount the
+/// daemon refuses `Missing` at admission found nothing bound and answers the
+/// same, with no `fix`.
 #[test]
 fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
-    for (tag, sandbox, code, phase, said) in [
+    for (tag, sandbox, code, phase, said, release) in [
         (
             "release",
             "s1",
             ControlCode::Failed,
             "attach:mount",
             USERNAME,
+            Release::Ok,
         ),
         (
             "release-host",
@@ -382,6 +390,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             ControlCode::Failed,
             "attach:mount",
             USERNAME,
+            Release::Ok,
         ),
         (
             "release-busy",
@@ -389,14 +398,18 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             ControlCode::Busy,
             "attach:directory",
             POINT,
+            Release::Ok,
+        ),
+        (
+            "release-absent",
+            "s1",
+            ControlCode::Failed,
+            "attach:mount",
+            USERNAME,
+            Release::Absent,
         ),
     ] {
-        let (home, sent, answer) = mount(
-            tag,
-            sandbox,
-            Attach::Refused(code, phase, said),
-            Release::Ok,
-        );
+        let (home, sent, answer) = mount(tag, sandbox, Attach::Refused(code, phase, said), release);
         let refused = answer.expect_err("the mount is refused");
         let (sent, id) = asked(&sent);
         assert_eq!(
@@ -421,6 +434,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             refused.message.contains(said) && !refused.message.contains("stays bound"),
             "{tag}: {refused:?}"
         );
+        assert_eq!(refused.detail.get_text("fix"), None, "{tag}: {refused:?}");
         assert!(discovery::workspaces(&paths::sandbox_dir(&home, sandbox))
             .unwrap()
             .is_empty());
@@ -483,7 +497,7 @@ fn a_refused_release_names_the_workspace_that_stays_bound() {
                     "{tag}: {refused:?}"
                 );
             }
-            Release::Ok => unreachable!(),
+            Release::Ok | Release::Absent => unreachable!(),
         }
         let fix = refused.detail.get_text("fix");
         if sandbox == "host" {
