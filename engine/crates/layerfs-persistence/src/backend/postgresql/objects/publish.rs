@@ -38,6 +38,7 @@ use std::collections::BTreeSet;
 pub(crate) const COPY: &str =
     "COPY pack (pack_id,domain,digest,length,body,directory) FROM STDIN (FORMAT binary)";
 
+#[allow(dead_code)]
 pub(crate) fn packs(tx: &Transaction<'_>, packs: &[PublishedPack]) -> Result<(), BackendError> {
     let directories = packs.iter().map(directory).collect::<Result<Vec<_>, _>>()?;
     tx.copy_in(
@@ -71,6 +72,7 @@ pub(crate) fn packs(tx: &Transaction<'_>, packs: &[PublishedPack]) -> Result<(),
 
 /// A pack's directory copy: its header and group directory,
 /// `body[0..body_offset)`, as the reader's group plan takes it.
+#[allow(dead_code)]
 fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
     let body = pack.body();
     let header = layout::parse_header(body).map_err(|_| BackendError::Integrity)?;
@@ -79,6 +81,7 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 }
 
 /// The whole publication: bodies, then the lane row, then the rows.
+#[allow(dead_code)]
 pub(crate) fn run(tx: &Transaction<'_>, batch: &Publication) -> Result<Published, BackendError> {
     if !batch.packs.is_empty() {
         packs(tx, &batch.packs)?;
@@ -209,6 +212,20 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
         let id = id.ok_or(BackendError::Integrity)?;
         inserted.insert(ObjectId::from_bytes(&id).map_err(|_| BackendError::Integrity)?);
     }
+    // #389 R5: if an in-batch base lost `ON CONFLICT` and its pack kept no live
+    // locator in this batch, clear `ancestors` on any inserted delta whose
+    // in-batch chain named that base, using only the batch's own ids (unique
+    // `object_id` index, no `pack_id` scan, zero work in the normal case).
+    let clear_ids = super::publish_flight::r5_clear_ids_from_inserted(objects, &inserted);
+    if !clear_ids.is_empty() {
+        let clear_bytes: Vec<&[u8]> = clear_ids.iter().map(|id| id.as_slice()).collect();
+        tx.typed(
+            "UPDATE object_location SET ancestors = NULL \
+             WHERE object_id = ANY($1::bytea[]) AND ancestors IS NOT NULL",
+            &[&clear_bytes],
+            (clear_bytes.len() as u64) * 32,
+        )?;
+    }
     Ok(Published {
         lost: objects
             .iter()
@@ -216,4 +233,27 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
             .map(|o| o.object_id)
             .collect(),
     })
+}
+
+/// Inserts pack bodies idempotently (`ON CONFLICT (pack_id) DO NOTHING`) inside
+/// a lock-free `Mode::Stage` transaction (#389 stage C), so large pack body WAL
+/// flushes before `store_lane` is acquired.
+pub(crate) fn packs_idempotent(
+    tx: &Transaction<'_>,
+    packs: &[PublishedPack],
+) -> Result<(), BackendError> {
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let built =
+        super::publish_flight::pack_statements(packs).map_err(|_| BackendError::Integrity)?;
+    let sql = "INSERT INTO pack (pack_id,domain,digest,length,body,directory) \
+               SELECT * FROM unnest($1::bigint[],$2::bigint[],$3::bytea[],$4::bigint[],$5::bytea[],$6::bytea[]) \
+               ON CONFLICT (pack_id) DO NOTHING";
+    for (values, bytes) in built {
+        let params: Vec<&(dyn postgres::types::ToSql + Sync)> =
+            values.iter().map(|v| v.as_ref()).collect();
+        tx.typed(sql, &params, bytes)?;
+    }
+    Ok(())
 }

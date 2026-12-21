@@ -96,6 +96,8 @@ fn golden_upgrade_keeps_every_head_and_commit_in_two_round_trips() {
         ("golden4u", "postgresql/v4/4-upgraded", 4, "4-upgraded"),
         ("golden5", "postgresql/v5", 5, "5"),
         ("golden5u", "postgresql/v5/5-upgraded", 5, "5-upgraded"),
+        ("golden6", "postgresql/v6", 6, "6"),
+        ("golden6u", "postgresql/v6/6-upgraded", 6, "6-upgraded"),
     ] {
         golden(&admin, tag, folder, from, variant);
     }
@@ -122,8 +124,8 @@ fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
     eprintln!("upgrade took {:?}", started.elapsed());
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(report.engine, "postgresql");
-    assert_eq!((report.format_before, report.format_after), (from, 6));
-    assert_eq!(report.steps, steps(from, 6));
+    assert_eq!((report.format_before, report.format_after), (from, 7));
+    assert_eq!(report.steps, steps(from, 7));
     assert!(report.warnings.is_empty());
     assert_eq!(
         report.work,
@@ -140,7 +142,7 @@ fn golden(admin: &str, tag: &str, folder: &str, from: i64, variant: &str) {
     let format = postgresql_format(&db.url, SCHEMA).unwrap();
     assert_eq!(
         (format.version, format.status),
-        (Some(6), FormatStatus::Current)
+        (Some(7), FormatStatus::Current)
     );
 
     let handles = PostgresHandles::open_read_only(&selection(&db), &binding(&db), [1; 32]).unwrap();
@@ -352,7 +354,7 @@ fn refusals_change_nothing() {
     for (tag, version, word) in [
         ("v2", 2, "schema version 2"),
         ("v1", 1, "schema version 1"),
-        ("newer", 7, "newer than this build"),
+        ("newer", 8, "newer than this build"),
     ] {
         let UpgradeError::Unsupported(text) =
             refused(&admin, tag, &set_version(version), unsupported)
@@ -559,7 +561,7 @@ fn a_cancel_racing_commit_follows_the_server() {
             .get(0);
         match answer {
             Ok(report) => {
-                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 6));
+                assert_eq!((report.outcome, version), (UpgradeOutcome::Upgraded, 7));
                 seen.0 += 1;
             }
             Err(UpgradeError::Stopped) => {
@@ -570,4 +572,44 @@ fn a_cancel_racing_commit_follows_the_server() {
         }
     }
     eprintln!("upgraded {} cancelled {}", seen.0, seen.1);
+}
+
+/// #389 stage A: upgrading a schema-6 Store whose `object_location` contains a
+/// duplicate `object_id` is refused before building the unique index and
+/// drops zero rows.
+#[test]
+fn upgrade_v6_to_v7_refuses_duplicate_object_id() {
+    let Some(admin) = support::pg::url() else {
+        return;
+    };
+    let db = FixtureDb::restore_from(&admin, "dup_obj_v6", "postgresql/v6");
+    db.client()
+        .batch_execute(
+            "INSERT INTO object_location              (pack_id, canonical_length, role, group_number, record_number, object_id, ancestors)              SELECT pack_id, canonical_length, role, group_number, record_number, object_id, ancestors              FROM object_location LIMIT 1",
+        )
+        .unwrap();
+    let digest = db.digest();
+    let count_before: i64 = db
+        .client()
+        .query_one("SELECT count(*) FROM object_location", &[])
+        .unwrap()
+        .get(0);
+    let err = run(&db, &AtomicBool::new(false)).0.unwrap_err();
+    assert!(
+        matches!(&err, UpgradeError::Failed(msg) if msg.contains("object_location_object_id")),
+        "expected duplicate object_id refusal, got {err:?}"
+    );
+    let version: i64 = db
+        .client()
+        .query_one("SELECT schema_version FROM history_meta", &[])
+        .unwrap()
+        .get(0);
+    let count_after: i64 = db
+        .client()
+        .query_one("SELECT count(*) FROM object_location", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(version, 6);
+    assert_eq!(count_after, count_before);
+    assert_eq!(db.digest(), digest);
 }

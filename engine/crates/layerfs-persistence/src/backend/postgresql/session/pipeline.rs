@@ -691,3 +691,48 @@ fn lost(state: &mut State, error: BackendError) -> BackendError {
     }
     error
 }
+
+impl Session {
+    /// Runs a pipelined flight on a `#1346` publication peer session outside
+    /// the daemon's FIFO writer turn, sharing the `PUBLICATION_PEERS` budget
+    /// and full peer session handling (lost replies, reopen, `#813` pooler
+    /// detection). Falls back to the main writer when all peer slots are busy.
+    pub(crate) fn pipeline_on_upload<T>(
+        &self,
+        requests: &[Request<'_>],
+        release: &str,
+        judge: impl FnOnce(Vec<Result<Reply, Refusal>>, bool) -> (T, bool),
+    ) -> Result<T, BackendError> {
+        if !self.writable {
+            return Err(BackendError::ReadOnly);
+        }
+        if self
+            .state
+            .try_lock()
+            .map(|s| s.quarantined || s.client.is_closed())
+            .unwrap_or(false)
+        {
+            return self.pipeline_judged(requests, release, judge);
+        }
+        let lease = match self.publication_lease() {
+            Ok(Some(lease)) => lease,
+            Ok(None) | Err(_) => {
+                return self.pipeline_judged(requests, release, judge);
+            }
+        };
+        let peer = lease.session();
+        let res = peer.pipeline_judged(requests, release, judge);
+        if let Ok(mut peer_state) = peer.state.lock() {
+            if !peer_state.lost.is_empty() {
+                if let Ok(mut main) = self.state.lock() {
+                    for mut entry in peer_state.lost.drain(..) {
+                        entry.noted = Some(entry.backend.0);
+                        main.lost.push(entry);
+                    }
+                }
+            }
+        }
+        drop(lease);
+        res
+    }
+}

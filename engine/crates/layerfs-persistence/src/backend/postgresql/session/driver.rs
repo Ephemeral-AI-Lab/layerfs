@@ -416,6 +416,7 @@ impl Driver {
     }
     /// One `COPY … FROM STDIN (FORMAT binary)` started (its CopyInResponse
     /// awaited); the rows are written and finished through [`CopyRows`].
+    #[allow(dead_code)]
     pub(crate) fn copy_in(
         &mut self,
         statement: &Statement,
@@ -691,11 +692,13 @@ impl Ordinary {
 /// runtime (the synchronous client's `BinaryCopyInWriter`, which wraps the
 /// same tokio-postgres writer). A copy dropped without [`Self::finish`] is
 /// aborted: its `CopyFail` goes out with the next request.
+#[allow(dead_code)]
 pub(crate) struct CopyRows<'a> {
     runtime: &'a tokio::runtime::Runtime,
     writer: Pin<Box<tokio_postgres::binary_copy::BinaryCopyInWriter>>,
 }
 
+#[allow(dead_code)]
 impl CopyRows<'_> {
     /// Writes one row; the writer sends its buffer once past 4 KiB.
     pub(crate) fn write(&mut self, values: &[&(dyn ToSql + Sync)]) -> Result<(), postgres::Error> {
@@ -839,4 +842,14 @@ fn resolved_config(
             .port(address.port());
     }
     Ok(config)
+}
+
+impl Driver {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Ordinary(ordinary) => ordinary.client.is_closed(),
+            Self::Diagnostic(diagnostic) => diagnostic.client.is_closed(),
+            Self::Closed => true,
+        }
+    }
 }

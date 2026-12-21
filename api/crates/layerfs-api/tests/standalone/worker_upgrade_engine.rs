@@ -364,12 +364,12 @@ fn needs_w1_a_current_postgresql_store_answers_current() {
     let answer = outcome.expect("a current PostgreSQL Store is current");
     assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
     assert_eq!(answer.get_text("engine"), Some("postgresql"));
-    assert_eq!(answer.get_int("format_after"), Some(6));
+    assert_eq!(answer.get_int("format_after"), Some(7));
     assert!(phases.first().is_none_or(|p| p == "check"), "{phases:?}");
     assert!(StoreRecord::of(&home, "shop").unwrap().op().is_none());
     let format = get_format(&home);
     assert_eq!(format.get_text("status"), Some("current"), "{format:?}");
-    assert_eq!(format.get_int("version"), Some(6));
+    assert_eq!(format.get_int("version"), Some(7));
 }
 
 /// The captured SQLite fixtures (`fixtures/store-formats`), never edited:

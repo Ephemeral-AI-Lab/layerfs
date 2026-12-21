@@ -436,15 +436,15 @@ role that can read its own backends' starts (the default) never meets it.
 | `Mode` | `BEGIN` | Lane row | Used by |
 | --- | --- | --- | --- |
 | `Read` | `REPEATABLE READ READ ONLY` | no | history reads, policy, signatures |
-| `Write` | `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | `FOR UPDATE` and the lane barrier; nested in the held lane: the barrier key shared and a lane check in the `COMMIT` round trip | history writes, allocation, acquisition writes |
+| `Write` | `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | Store advisory key (shared for per-Branch writes, exclusive for Store-wide mutations); nested in a held per-Branch lane: no `store_lane FOR UPDATE` (#389) | history writes, allocation, acquisition writes |
 | `Stage` | `READ COMMITTED` + `synchronous_commit` | no | schema create |
-| `Publish` | as `Write` | `FOR UPDATE` and the lane barrier after the pack bodies; nested: as a nested `Write` | one Save publication, up to 16 MiB − 1 |
+| `Publish` | as `Write` | lock-free (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, sharded `store_totals`; compaction is excluded by the Store GC key, #389) | one Save publication, up to 16 MiB − 1 |
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
 | `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
 | `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
 | `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
-| Fused | as `Write`, sent in one pipelined message with the generation fence and a per-attempt token | `FOR UPDATE` and the lane barrier in the transaction itself, never nested in a held lane | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
+| Fused | as `Write`, sent in one pipelined message with the generation fence and a per-attempt token | Store advisory key shared + per-Branch advisory key (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`) after lock-free Packs/Hints and before Rows; never `store_lane FOR UPDATE` (#389) | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
 
 Source: [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs),
 [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/profile.rs).
@@ -681,8 +681,8 @@ paths that can observe a compaction swap (spec §5.2, §10):
 A mismatch is `StaleStore`: nothing was written and the caller reopens the
 Store. A transaction whose check reads no generation (no `history_meta` row,
 or a value that does not parse) is `Integrity`, and it is rolled back first
-like a mismatch: a `Write` holds the lane row from its `BEGIN`, so leaving it
-open on a pooled connection would hold every later writer (#776 P7). A
+like a mismatch: leaving a `Write` open on a pooled connection would hold its
+advisory keys and row locks across later writers (#776 P7). A
 rollback that fails quarantines the connection and answers `Unknown`.
 
 ```text
@@ -690,9 +690,9 @@ rollback that fails quarantines the connection and answers `Unknown`.
    validate(batch)                               shared bounds, no SQL
    BEGIN; SET LOCAL ...                          ids already reserved:
    COPY BINARY pack bodies                       no lane needed yet
-   SELECT 1 FROM store_lane ... FOR UPDATE;      (skipped if nested: the
-     lane barrier                                 barrier key is held
-                                                  shared from BEGIN)
+   -- lock-free in schema 7 (#389): no store_lane FOR UPDATE;
+   -- UNIQUE(object_id) + ON CONFLICT DO NOTHING serializes same-id rows
+   -- and the Store GC key keeps compaction out of live mounts/merges.
    one statement: INSERT locations ... RETURNING, totals, inode value
      blocks, released ordinals (past a keeping handle's kept 128, #768),
      signatures
@@ -1709,7 +1709,7 @@ statements in [`sql/postgresql/fused`](../../../../engine/crates/layerfs-persist
     lock_timeout; set_config('layerfs.attempt', <nonce>, true);
     generation fence 1/(catalog_incarnation = G)             simple text
  2  pack bodies, INSERT ... FROM unnest                      only with packs
- 3  attempt check; store_lane FOR UPDATE; barrier lock+unlock simple text
+ 3  attempt check; Store key shared + per-Branch advisory key simple text
  4  the Branch at the expected head and base (branch_snapshot filters), its
     root as expected, project_epoch.epoch kept in layerfs.epoch
  5  the publication's rows (publish_rows, checked)           only with rows
@@ -1788,7 +1788,7 @@ A `COMMIT` the backend made is then found by the attempt
 (`commit_lost_before_lane.rs`).
 
 The fence statement holds `AccessShareLock` on `history_meta` until
-`COMMIT`; the lane row and the barrier are taken by the transaction itself,
+`COMMIT`; the Store advisory key (shared) and per-Branch advisory key are taken by the transaction itself,
 on the writer connection (the held-lane connection is not used); the epoch
 is read under the lane at step 4 and re-checked `FOR SHARE` last. A race
 (`Fused::Race`) wrote nothing: the Store service publishes the held tail
@@ -1944,7 +1944,7 @@ authoritative row ([physical storage](../../core/physical-storage/README.md)).
 | Captured Commit joined metadata read (#815 Stage 1 experiment) | The Save canonical-object read can append [a whole-pack selection](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/chain/whole_packs.sql) to a root locate for two or more uncached object IDs. A candidate pack has only requested FULL inode/directory metadata rows, uses ordinary sized or pages framing, and has no resident groups or body. PostgreSQL returns at most 256 KiB of deduplicated whole bodies per root statement. The client verifies each descriptor and whole-pack digest, validates the requested group framing, and checks decoded canonical identities as in the original body path. Pack formats outside the selection, remaining bodies and pooled inode values use their ordinary reads. A failed joined statement ends the attempt. The same Save read barrier and existing connection are used. | [Storage admission](../../../../core/crates/layerfs-storage/src/read/source/joined.rs) |
 | Group reads | `read_groups` answers every read in one statement per 2 MiB of returned bytes through the multi-range `substring` reader (`objects::read::ranges`; ranges under 8 KiB apart are fetched as one span and cut in the statement): a ranged read's ranges, and a whole read's body as one range, authenticated against the descriptor it named; answers in request order, an absent pack `Missing`. `batched_chain_reads` is true, so core pages every demand (reads and Save slices) into such calls, with a handle's own published chains in the same pages | same |
 | Locate | the plain locate statement is [`locate.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/locate.sql); the bench's `b8_locate.sql` is the same text | [`metadata/locations.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/metadata/locations.rs) |
-| Compaction | The rebuild copies `ancestors` and `directory` with their rows, keeping pack ids and positions, so every list stays valid. Before the swap, `verify_ancestors` counts scratch rows whose list is malformed or names a pack or group the scratch Store lacks, and a non-zero count fails the round with `Integrity("compaction ancestor lists")`. A future repack that moves records must rewrite the lists. The table fingerprint includes TOAST reloptions | [`compact/build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/build.rs), [`compact/op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/op.rs) |
+| Compaction | The rebuild copies `ancestors` and `directory` with their rows; kept-pack repacking (#389 stage G) may rewrite retained pack bodies and locator coordinates inside the offline scratch schema swapped under a generation fence, so every list stays valid. Before the swap, `verify_ancestors` counts scratch rows whose list is malformed or names a pack or group the scratch Store lacks, and a non-zero count fails the round with `Integrity("compaction ancestor lists")`. A future repack that moves records must rewrite the lists. The table fingerprint includes TOAST reloptions | [`compact/build.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/build.rs), [`compact/op.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/compact/op.rs) |
 | Freezing | `pack`, its TOAST relation and `object_location` are insert-only, so they set `autovacuum_freeze_min_age = 0` and `autovacuum_vacuum_insert_scale_factor = 0.05`: inserted pages freeze early instead of in one wraparound pass | [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
 | Doctor | `store.catalog.chain_lists` (unrecorded lists), and in a full audit `store.catalog.chain_entries` (malformed lists or entries naming no stored pack or group) and `store.catalog.chain_hints` (a first entry naming no matching row, or a list whose rest is not that row's list) | [`check/catalog.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/catalog.rs), [`check/store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs) |
 
@@ -2040,7 +2040,7 @@ before. A flat directory of 10,000 files places in 3 units of 3 round trips
 ```text
  release of the last operation                    one Write transaction
                                                   (a flight: `dispose`)
-   SELECT 1 FROM store_lane ... FOR UPDATE
+   SELECT pg_advisory_xact_lock(store_key)       (Store-wide lane for compaction/swap)
    DELETE the record; no other record left?
      SAVEPOINT; SET LOCAL lock_timeout 2 s
      LOCK init_operation, init_entry, init_host_file
@@ -2079,7 +2079,7 @@ nothing.
 
 ## Format upgrade
 
-`upgrade_postgresql` (#804 §5.2) brings a schema-3, schema-4 or schema-5
+`upgrade_postgresql` (#804 §5.2, #389) brings a schema-3, schema-4, schema-5 or schema-6
 Store to schema 6 in place, through step 3 → 4 (below), step 4 → 5 (#1104:
 `ADD COLUMN author` with its 1 to 255 byte CHECK, the version CHECKs and
 rows moved to 5, the frozen schema-5 source and definition recorded; it

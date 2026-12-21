@@ -54,10 +54,14 @@ fn swap(store: &TestStore, locked: &str) -> Option<i64> {
         );
         return None;
     }
+    tx.execute(
+        "UPDATE history_meta SET catalog_incarnation = catalog_incarnation + 1 WHERE id = 1",
+        &[],
+    )
+    .unwrap();
     let serial: i64 = tx
         .query_one(
-            "UPDATE history_meta SET catalog_incarnation = catalog_incarnation + 1 WHERE id = 1 \
-             RETURNING next_history_serial",
+            "SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END::bigint FROM history_serial_seq",
             &[],
         )
         .unwrap()
