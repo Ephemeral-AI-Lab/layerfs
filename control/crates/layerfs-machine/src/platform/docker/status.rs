@@ -1,7 +1,8 @@
 //! `docker` on macOS and Linux: one worker container, `<vm_name>`, started
 //! detached and privileged (the port of `docker/macos.js`; D-8). It mounts the
-//! Store volume `<vm_name>-data` at `/layerfs/data` and the bundle read-only;
-//! never the host home or Docker's socket. Its worker listens behind a secret on a port published to
+//! Store volume `<vm_name>-data` at `/layerfs/data` and the bundle read-only,
+//! and on a Linux host that has it systemd-resolved's `/run/systemd/resolve`
+//! read-only (#1357); never the host home or Docker's socket. Its worker listens behind a secret on a port published to
 //! the host's loopback only. The secret is written into a private tmpfs after
 //! the container starts, so it is in no command line and no container config.
 use super::cli::{docker, engine_version};
