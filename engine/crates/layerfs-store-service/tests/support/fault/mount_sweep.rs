@@ -56,7 +56,9 @@ struct Run {
     error: Option<String>,
     /// Live intent rows of the Branch after the armed call.
     rows: i64,
-    /// Session keys the writer's backend held after the armed call.
+    /// Session keys the writer's backend held after the armed call; when
+    /// the writer was reopened, once that backend ended (or the bound ran
+    /// out), since it gives its keys back only when it exits.
     keys: i64,
     /// Whether the old writer's backend still ran after the next mount
     /// (waited for, bounded, when the writer was reopened).
@@ -224,6 +226,14 @@ fn check_now(
     // A reopened writer closed its old connection: its backend ends.
     let writer_alive =
         reopens == 0 || !wait_until(Duration::from_secs(10), || !alive(store, writer));
+    // Its keys go only when that backend exits, which lags the cut or the
+    // kill under load: read them again once it ended. A backend still
+    // there after the bound keeps its keys here and fails the check.
+    let held = if reopens == 0 {
+        held
+    } else {
+        keys(store, writer)
+    };
     Run {
         window,
         ok,
