@@ -4,15 +4,15 @@
 use super::metadata::MemoryMetadata;
 use layerfs_content::{
     construct_bytes_with_predecessor, ConstructionPolicy, ContentResult, FinalizedConsumer,
-    FinalizedObject, ObjectId, PredecessorBase,
+    FinalizedObject, ObjectId, ObjectRole, PredecessorBase,
 };
 use layerfs_storage::{
     location::{
         ChainMember, InodeValueRow, LocatedChain, LocatedChains, LocatedObject, PackDirectory,
-        SignatureRow,
+        PackDomain, SignatureRow,
     },
     pack::layout,
-    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES},
+    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, PACK_LIMIT},
     port::*,
     Storage,
 };
@@ -54,6 +54,13 @@ pub struct ChainProvider {
     pub before_publish: Mutex<Option<Step>>,
     /// The next chain locate fails with this, once.
     pub fail_locate: Mutex<Option<PersistenceError>>,
+    /// Joined locates return the whole eligible packs their rows name that
+    /// are not resident, as the PostgreSQL provider does.
+    pub joined: bool,
+    /// The resident list of every joined locate, in call order.
+    pub residents: Mutex<Vec<Vec<i64>>>,
+    /// Every pack whose body it sent, by any read or a joined locate.
+    pub sent: Mutex<Vec<i64>>,
 }
 impl ChainProvider {
     pub fn new(inner: Arc<MemoryMetadata>) -> Self {
@@ -72,7 +79,57 @@ impl ChainProvider {
             asked: Mutex::new(Vec::new()),
             before_publish: Mutex::new(None),
             fail_locate: Mutex::new(None),
+            joined: false,
+            residents: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
         }
+    }
+    /// A joined locate's bodies: each pack a row names (a Save demand's
+    /// only for inode and directory roles; metadata unless `all`), ordinary
+    /// sized or paged, not resident, while they fit [`PACK_LIMIT`] together.
+    fn joined_packs(
+        &self,
+        rows: &[LocatedObject],
+        resident: &[i64],
+        all: bool,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        bodies.clear();
+        self.residents.lock().unwrap().push(resident.to_vec());
+        if !self.joined {
+            return Ok(());
+        }
+        let state = self.inner.state.lock().unwrap();
+        let (mut total, mut sent) = (0, BTreeSet::new());
+        for row in rows {
+            let info = row.pack;
+            let eligible = all
+                || info.domain == PackDomain::Metadata
+                    && matches!(
+                        row.location.role,
+                        ObjectRole::InodeLeaf
+                            | ObjectRole::InodeBranch
+                            | ObjectRole::DirectoryLeaf
+                            | ObjectRole::DirectoryBranch
+                    );
+            let body = &state.packs[&info.pack_id].body;
+            let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            if !eligible
+                || resident.contains(&info.pack_id)
+                || !matches!(
+                    version,
+                    layout::VERSION_ORDINARY_SIZED | layout::VERSION_ORDINARY_PAGES
+                )
+                || total + info.length > PACK_LIMIT
+                || !sent.insert(info.pack_id)
+            {
+                continue;
+            }
+            total += info.length;
+            self.sent.lock().unwrap().push(info.pack_id);
+            bodies.push(PersistedPack::authenticate(info, body.as_ref().clone())?);
+        }
+        Ok(())
     }
     pub fn calls(&self, name: &str) -> usize {
         let calls = self.inner.calls.lock().unwrap();
@@ -146,11 +203,36 @@ impl PackPersistence for ChainProvider {
         }
         Ok(())
     }
+    fn locate_chains_with_packs(
+        &self,
+        roots: &[ObjectId],
+        resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        self.locate_chains(roots, rows, chains)?;
+        self.joined_packs(rows, resident, false, bodies)
+    }
+    fn locate_chains_with_all_packs(
+        &self,
+        roots: &[ObjectId],
+        resident: &[i64],
+        rows: &mut Vec<LocatedObject>,
+        chains: &mut LocatedChains,
+        bodies: &mut Vec<PersistedPack>,
+    ) -> Result<(), PersistenceError> {
+        self.locate_chains(roots, rows, chains)?;
+        self.joined_packs(rows, resident, true, bodies)
+    }
     fn read_groups(
         &self,
         reads: &[GroupRead],
         out: &mut Vec<GroupReadAnswer>,
     ) -> Result<(), PersistenceError> {
+        let mut sent = self.sent.lock().unwrap();
+        sent.extend(reads.iter().map(|read| read.pack.pack_id));
+        drop(sent);
         self.inner
             .calls
             .lock()
@@ -244,6 +326,7 @@ impl PackPersistence for ChainProvider {
         ids: &[i64],
         out: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
+        self.sent.lock().unwrap().extend_from_slice(ids);
         self.inner.read_packs(ids, out)
     }
     fn read_pack_selection(
@@ -251,6 +334,7 @@ impl PackPersistence for ChainProvider {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<PersistedPackRead, PersistenceError> {
+        self.sent.lock().unwrap().push(id);
         self.inner.read_pack_selection(id, plan)
     }
     fn read_scoped_pack(
@@ -258,6 +342,7 @@ impl PackPersistence for ChainProvider {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
+        self.sent.lock().unwrap().push(id);
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(

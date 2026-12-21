@@ -17,8 +17,10 @@
 //! `BENCH_PHASE` line per Commit phase (wall summed over its calls, from the
 //! phase marks, which every phase reaches), one `BENCH_NODE` line per timing
 //! node name (wall summed over the recorded tree, which keeps at most 1,024
-//! nodes, so later nodes may be missing: `BENCH_TREE` says when) and the
-//! Store's storage diagnostics.
+//! nodes, so later nodes may be missing: `BENCH_TREE` says when), the
+//! Store's storage diagnostics and `BENCH_SAVE`: the Save's stage walls
+//! and selection profile, with its locates by call site and packer lookups
+//! (#414).
 use layerfs_content::filesystem::PathName;
 use layerfs_history::{
     BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
@@ -556,6 +558,9 @@ fn commit(workspace: &BoundWorkspace, label: &str) {
         }
     }
     println!("BENCH_STORAGE {label} {:?}", success.storage);
+    if let Some(save) = &success.save {
+        println!("BENCH_SAVE {label} {save:?}");
+    }
     if let Some(namespace) = &success.namespace {
         println!("BENCH_CONSTRUCTION {label} {:?}", namespace.work);
     }

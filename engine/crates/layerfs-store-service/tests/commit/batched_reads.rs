@@ -98,7 +98,8 @@ const SQLITE: &[Pin] = &[
     },
     Pin {
         scenario: "adds",
-        work: [[0, 61], [0, 10], [0, 14], [0, 7], [0, 116], [0, 0]],
+        // #414: construct statements 61 → 60, total 116 → 115.
+        work: [[0, 60], [0, 10], [0, 14], [0, 7], [0, 115], [0, 0]],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },
@@ -128,13 +129,19 @@ const SQLITE: &[Pin] = &[
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[27, 29], [3, 3], [0, 0], [0, 0], [31, 42], [1, 1]],
+        // #414: construct [27, 29] (main) → [18, 20] (round 1) → [19, 21],
+        // total [31, 42] (main) → [22, 33] (round 1) → [23, 34]: the bounded
+        // ring fill follows one lone proposal locate.
+        work: [[19, 21], [3, 3], [0, 0], [0, 0], [23, 34], [1, 1]],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
     },
     Pin {
         scenario: "adds",
-        work: [[21, 24], [9, 9], [0, 0], [0, 0], [31, 44], [0, 0]],
+        // #414: construct [21, 24] (main) → [17, 20] (round 1) → [18, 21],
+        // total [31, 44] (main) → [27, 40] (round 1) → [28, 41]: the bounded
+        // ring fill follows one lone proposal locate.
+        work: [[18, 21], [9, 9], [0, 0], [0, 0], [28, 41], [0, 0]],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },

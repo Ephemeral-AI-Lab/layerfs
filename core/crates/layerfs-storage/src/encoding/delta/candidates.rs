@@ -394,6 +394,19 @@ impl Candidates {
         })
     }
 
+    /// The entries the ring still holds that were admitted before the
+    /// current Save began, oldest first: objects earlier Saves published
+    /// (#414), none once the ring was invalidated.
+    pub fn earlier_entries(&self) -> Vec<ObjectId> {
+        let Some(floor) = self.save_floor else {
+            return Vec::new();
+        };
+        let first = self.stamp.saturating_sub(SLOTS as u64 - 1).max(1);
+        (first..=floor)
+            .filter_map(|stamp| self.slots[slot_of(stamp)].map(|entry| entry.id))
+            .collect()
+    }
+
     /// Records one admitted object.
     pub fn insert(&mut self, id: ObjectId, signature: [u64; 8]) {
         if signature[0] == EMPTY {

@@ -14,4 +14,6 @@ pub use work::{SaveHistory, SaveWork, StageWork};
 pub(crate) use work::{Stage, Work};
 
 pub(crate) use prepare::batch::PendingBatch;
-pub use select::counters::{PoolCounters, SaveProfile};
+pub use select::counters::{
+    IndexProfile, LocateSites, OwnPacksProfile, PoolCounters, PortWaits, SaveProfile, SiteLocates,
+};

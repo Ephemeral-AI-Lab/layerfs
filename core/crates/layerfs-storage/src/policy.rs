@@ -75,6 +75,32 @@ pub const GROUP_CANONICAL_BYTES_LIMIT: u64 = 512 * 1024;
 /// demands a page's children at once. This is the declared ceiling for that
 /// demand, and the C1 provider inherits it.
 pub const READ_OBJECT_LIMIT: usize = 4_096;
+/// Locators a Save keeps of the rows its own acknowledged publications won
+/// (#414), newest first. They answer the Save's later demands for its own
+/// published objects with no locate and without flooding the shared
+/// locator cache. 14,336 rows is the most a hash table of 32,768 buckets
+/// holds without growing (a full table with removed rows is rehashed in
+/// place while at most half full), about 200 bytes a bucket with the
+/// queue: at most about 7 MiB a Save (`IndexProfile::window_peak_bytes`
+/// reports it), freed when it ends.
+pub const SAVE_PUBLISHED_LOCATORS: usize = 14_336;
+/// Locators a Save keeps of the similarity ring's FULL files, the bases its
+/// proposals name (#414): one per ring slot, so no proposal locates its
+/// base. About 1.4 MiB of rows and 1.3 MiB of index a Save, freed when it
+/// ends (`IndexProfile::ring_peak_bytes`).
+pub const SAVE_RING_LOCATORS: usize = 8_192;
+/// Packs a Save published that it keeps in memory for its own later reads
+/// (#414): its WholeFile-lane and metadata packs, the bases of its ring
+/// proposals and of its own later metadata, oldest dropped first past this
+/// many bytes and read from the Store again. The bodies are the
+/// publication's own, so nothing is copied; freed when the Save ends.
+pub const SAVE_OWN_PACK_BYTES: usize = 16 * 1024 * 1024;
+/// Absent marks a Save keeps within one wave (#414): the wave's membership
+/// answers, cleared at each wave's start ([`crate::Storage`] demands), so a
+/// wave of more objects than one locate page keeps the marks of its first
+/// pages. Past it the marks are dropped whole, as a reader's are past
+/// [`READ_OBJECT_LIMIT`]. About 3 MiB at most.
+pub const SAVE_ABSENT_MARKS: usize = 16 * READ_OBJECT_LIMIT;
 /// Total returned canonical bytes in one read wave, counting repeated demands.
 pub const READ_CANONICAL_BYTES_LIMIT: usize = 32 * 1024 * 1024;
 /// Canonical bytes a whole-file object adds over its raw payload: the 13-byte

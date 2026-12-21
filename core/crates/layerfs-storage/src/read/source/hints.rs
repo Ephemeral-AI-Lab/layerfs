@@ -10,6 +10,7 @@ use super::{
     fetch::{bad_position, check_info},
     units::GroupPlan,
 };
+use crate::save::select::counters::PortWait;
 use crate::{
     encoding::{delta::read::cached_base, PackAcquisition, PackCache, PackUnit},
     error::{StorageError, StorageResult},
@@ -418,8 +419,11 @@ impl Fetch {
         if !self.trust_hints.get() {
             return Vec::new();
         }
-        let cached =
-            |id: &ObjectId| self.locators.borrow().holds(id) || self.absent.borrow().contains(id);
+        let cached = |id: &ObjectId| {
+            self.locators.borrow().holds(id)
+                || self.window_holds(id)
+                || self.absent.borrow().contains(id)
+        };
         let missing: BTreeSet<_> = level.iter().filter(|id| !cached(id)).collect();
         if missing.is_empty() {
             return Vec::new();
@@ -562,7 +566,9 @@ impl Fetch {
             c.pack_misses += reads.len() as u64;
         });
         let mut answers = Vec::new();
-        self.metadata.read_groups_classified(&reads, &mut answers)?;
+        self.waited(PortWait::Group, || {
+            self.metadata.read_groups_classified(&reads, &mut answers)
+        })?;
         if answers.len() != reads.len() {
             return Err(StorageError::Integrity("metadata pack cardinality/bytes"));
         }
@@ -731,11 +737,16 @@ impl Fetch {
         }
         let mut answers = Vec::new();
         if compact_inode_packs || per_object {
-            self.metadata.read_groups_classified(&reads, &mut answers)?;
+            self.waited(PortWait::Group, || {
+                self.metadata.read_groups_classified(&reads, &mut answers)
+            })?;
         } else {
             let hinted_only = planned.iter().any(|(_, own)| !own);
             let mut ordinary = Vec::new();
-            match self.metadata.read_groups(&reads, &mut ordinary) {
+            let read = self.waited(PortWait::Group, || {
+                self.metadata.read_groups(&reads, &mut ordinary)
+            });
+            match read {
                 Err(PersistenceError::Missing | PersistenceError::Malformed) if hinted_only => {
                     self.forget_hints();
                     return self.stale().map(|()| covered);
