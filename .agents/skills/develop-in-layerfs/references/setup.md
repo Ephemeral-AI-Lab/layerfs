@@ -62,7 +62,8 @@ import: each step needs the one before.
 2. **Machine.** `layerfs machine list --with live`; `layerfs machine start
    <machine>` for one that is stopped. If `docker` cannot start, the Docker
    engine is not running (Docker Desktop, OrbStack or Colima on macOS;
-   `dockerd` or Docker Desktop on Linux and WSL2): ask the user to start
+   `dockerd` on Linux and inside a WSL2 distribution; Docker Desktop for
+   Linux and its WSL2 integration are not designed): ask the user to start
    it. For another VM:
    `layerfs machine create <name> apple-container|lima --cpus 4 --memory 8G
    --disk 60G`, then `machine start <name>`. Read the budgets:

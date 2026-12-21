@@ -85,8 +85,12 @@ Ubuntu:
 systemd=true
 ```
 
-For Docker, use Docker Engine inside the distribution or Docker Desktop's WSL2
-integration. [Run LayerFS on Windows with WSL2](windows-wsl2.md) has the
+For Docker, use Docker Engine inside the distribution: the `docker` machine's
+worker shares the host's network there, as on any Linux host. Docker Desktop's
+WSL2 integration runs the Engine in a VM of its own, which the `docker` machine
+on Linux is not designed for
+([platforms](../architecture/control/machines/platforms.md#docker-platformdocker)).
+[Run LayerFS on Windows with WSL2](windows-wsl2.md) has the
 kernel checks, what was tested and the WSL2 troubleshooting table.
 
 ## 2. Clone and build
