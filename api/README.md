@@ -73,14 +73,14 @@ error that says how to build it. `npm --prefix api run gen:types` regenerates
 ### Package and install
 
 Each artifact is for the OS, CPU and C library it was built on (a Linux build
-needs at least the glibc of its build host). Install the files you build, here
-into `$OUT`; publishing is in
-[front ends: packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release):
+needs at least the glibc of its build host). Set `$OUT` to the absolute path
+of an existing directory for the tarball. For publishing, see
+[front ends: packaging and release](../docs/architecture/api/front-ends/README.md#packaging-and-release).
 
 ```bash
 npm --prefix api run build:native                           # node/layerfs.node
-(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.0-rc.1.tgz
-npm install "$OUT/layerfs-node-2.0.0-rc.1.tgz"                   # in an empty project
+(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.0.tgz
+npm install "$OUT/layerfs-node-2.0.0.tgz"                   # in an empty project
 
 cargo +1.85.1 build --release --locked -p layerfs-cli       # target/release/layerfs, one file
 ```
