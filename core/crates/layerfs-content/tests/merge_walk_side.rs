@@ -1500,6 +1500,175 @@ fn rules_from_theirs() {
     );
 }
 
+// A path one side changed and the other replaced with a new inode (removed,
+// then made again, as `file rm` and `file write --create` do). Every walk
+// keeps the change: a walk of the changing side once bound the path to the
+// changed serial without writing its record, and the merge refused with
+// `invalid record: binding kind` in one argument order.
+
+/// What `path` holds in a merged tree: the dump's kind and body.
+fn held(pool: &Pool, root: FilesystemRootId, path: &str) -> Option<String> {
+    let prefix = format!("{path} ");
+    dump(pool, root)
+        .into_iter()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+}
+
+/// The dump's kind and body of `body`, for [`held`].
+fn shown(body: &Body) -> (&'static str, String) {
+    match body {
+        Body::Dir => ("Directory", String::new()),
+        Body::File(bytes) => (
+            "RegularFile",
+            format!("{:?}", String::from_utf8_lossy(bytes)),
+        ),
+        Body::Link(target) => (
+            "Symlink",
+            format!("-> {:?}", String::from_utf8_lossy(target)),
+        ),
+    }
+}
+
+/// Merges `left` as ours with `right` as theirs over [`seed`], then
+/// mirrored, walking ours, theirs and the smaller side. Each merge
+/// completes with `conflicts` at `path`, and `path` holds `expected` when
+/// one is given; the walks agree ([`same_merge`]).
+fn replaced(
+    name: &str,
+    left: Change,
+    right: Change,
+    path: &str,
+    expected: Option<Body>,
+    conflicts: &[ConflictKind],
+) {
+    for (label, ours_change, theirs_change) in [("", left, right), (" mirrored", right, left)] {
+        let name = format!("{name}{label}");
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs, WalkSide::Smaller] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours)
+                .unwrap_or_else(|error| panic!("{name}, walking {walk:?}: {error}"));
+            if let Some(body) = &expected {
+                let (kind, body) = shown(body);
+                let line = held(&pool, merged.outcome.root, path);
+                assert!(
+                    line.as_deref()
+                        .is_some_and(|line| line.starts_with(&format!("{kind} "))
+                            && line.ends_with(&format!(" {body}"))),
+                    "{name}, walking {walk:?}: {path} holds {line:?}, not {kind} {body}"
+                );
+            }
+            let found: Vec<(&str, ConflictKind)> = conflict_kinds(&merged);
+            let wanted: Vec<(&str, ConflictKind)> =
+                conflicts.iter().map(|kind| (path, *kind)).collect();
+            assert_eq!(found, wanted, "{name}, walking {walk:?}: conflicts");
+        }
+        same_merge(&name, &pool, roots, RulesFrom::Ours);
+    }
+}
+
+#[test]
+fn an_edited_file_written_again_with_the_base_bytes() {
+    replaced(
+        "edit, written again",
+        |m| {
+            m.write("/top.txt", "t\nours\n2\n");
+        },
+        |m| {
+            m.rm("/top.txt").write("/top.txt", "t\n1\n2\n");
+        },
+        "/top.txt",
+        Some(Body::File(b"t\nours\n2\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn an_edited_file_written_again_with_another_edit() {
+    replaced(
+        "edit, written again edited apart",
+        |m| {
+            m.write("/a/f.txt", "one\n2\n3\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt").write("/a/f.txt", "1\n2\n3\n4\nfive\n");
+        },
+        "/a/f.txt",
+        Some(Body::File(b"one\n2\n3\n4\nfive\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn an_edited_file_written_again_with_a_conflicting_edit() {
+    replaced(
+        "edit, written again edited alike",
+        |m| {
+            m.write("/a/f.txt", "1\n2\nours\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt").write("/a/f.txt", "1\n2\ntheirs\n4\n5\n");
+        },
+        "/a/f.txt",
+        None,
+        &[ConflictKind::Content],
+    );
+}
+
+#[test]
+fn a_retargeted_symlink_made_again_with_the_base_target() {
+    replaced(
+        "retarget, made again",
+        |m| {
+            m.retarget("/s", "b/y.txt");
+        },
+        |m| {
+            m.rm("/s").symlink("/s", "a/f.txt");
+        },
+        "/s",
+        Some(Body::Link(b"b/y.txt".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_folder_added_to_made_again_with_the_base_names() {
+    replaced(
+        "folder added to, made again",
+        |m| {
+            m.write("/c/o.txt", "o\n");
+        },
+        |m| {
+            m.rm("/c").mkdir("/c").write("/c/z.txt", "z\n");
+        },
+        "/c/o.txt",
+        Some(Body::File(b"o\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_linked_file_edited_and_written_again_unlinked() {
+    replaced(
+        "linked edit, written again",
+        |m| {
+            m.write("/h1", "edited\n");
+        },
+        |m| {
+            m.rm("/h2").rm("/h1").write("/h1", "linked\n");
+        },
+        "/h1",
+        Some(Body::File(b"edited\n".to_vec())),
+        &[],
+    );
+}
+
 /// splitmix64.
 struct Random(u64);
 
@@ -1858,6 +2027,48 @@ fn the_lane_names_on_the_side_it_walks() {
         "recorded bindings named every path: {:?}",
         outcome.naming
     );
+}
+
+/// The lane walks theirs to the end, so it meets [`replaced`]'s case on
+/// either side: a file one side edited and the other wrote again with the
+/// base's bytes keeps the edit.
+#[test]
+fn the_lane_keeps_an_edit_the_other_side_wrote_again() {
+    fn edit(m: &mut Model) {
+        m.write("/top.txt", "t\nours\n2\n");
+    }
+    fn again(m: &mut Model) {
+        m.rm("/top.txt").write("/top.txt", "t\n1\n2\n");
+    }
+    for (label, ours_change, theirs_change) in [
+        ("", edit as Change, again as Change),
+        (" mirrored", again, edit),
+    ] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &theirs]);
+        let outcome = lane(&pool, roots, &hints, WalkSide::Theirs)
+            .unwrap_or_else(|error| panic!("lane{label}: {error:?}"));
+        assert_eq!(outcome.walked, Side::Theirs, "lane{label}");
+        assert!(
+            outcome.conflicts.is_empty(),
+            "lane{label}: {:?}",
+            outcome.conflicts
+        );
+        let line = held(&pool, outcome.root, "/top.txt");
+        assert!(
+            line.as_deref()
+                .is_some_and(|line| line.starts_with("RegularFile ")
+                    && line.ends_with(" \"t\\nours\\n2\\n\"")),
+            "lane{label}: /top.txt holds {line:?}"
+        );
+    }
 }
 
 /// A bounded merge cannot choose its side: the probe is not bounded.
