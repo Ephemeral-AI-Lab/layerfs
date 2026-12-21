@@ -15,7 +15,7 @@ when the user asks.
 
 | Project | Stores | Dependencies | Build output |
 | --- | --- | --- | --- |
-| **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main`, test executables kept, saved once per new `main`; every task mounts it warm and discards ([Rust](../examples/rust-layerfs.md)) |
+| **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main`, test executables kept, saved after `main` moves, at most once a day; every task mounts it warm, keeps it through its rounds and discards it ([Rust](../examples/rust-layerfs.md)) |
 | **Node / TypeScript** | one | `node_modules` committed | rebuilt per mount ([TypeScript](../examples/node-typescript.md)) |
 
 Other languages take the choices below. Python, for example: one Store;
@@ -175,7 +175,7 @@ home of its own on the Sandbox's disk.
 | Profile | What is kept | Example |
 | --- | --- | --- |
 | **Committed dependencies** | source and installed dependencies, installed in the Sandbox on `setup`; reinstall after any merge that changed the lockfile | [TypeScript](../examples/node-typescript.md) |
-| **Build output kept** | output in a second Store: one build Branch of `main` in `<build-store>/<name>`, saved once per new `main` by one writer, fixed mount names; task builds mount it and discard | [Rust](../examples/rust-layerfs.md) |
+| **Build output kept** | output in a second Store: one build Branch of `main` in `<build-store>/<name>`, saved after `main` moves (at most once a day) by one writer, fixed mount names; task builds mount it and discard, never save | [Rust](../examples/rust-layerfs.md) |
 
 A project for build output: import a folder holding only a README as
 `<build-store>/<name>`, the source project's name in the build Store, then
@@ -278,7 +278,7 @@ Store ([why two](../experiments/rust-build-shape.md#decision)):
    agent guide that names the old one.
 
 **Move a Rust build to the current shape** (stripped profile, test
-executables kept, saved once per `main`): build a new build Branch with the
+executables kept, saved at most once a day): build a new build Branch with the
 [main build](../examples/rust-layerfs.md#the-main-build) and point the
 record at it. Old build Branches stay as they are; their mounts would be cold
 for the new profile anyway.

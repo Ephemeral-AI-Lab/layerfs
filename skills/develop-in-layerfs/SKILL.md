@@ -81,7 +81,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | `<ws>` | a Workspace, `<sandbox>:<name>` | `work:fix-parser` |
 | `<machine>` | a machine name | `docker` |
 | `<commit>` | a Commit id, or a prefix of 8 or more characters | `3290782a` |
-| `<build>` | a build Branch, named after its builder, not the task | `b1` |
+| `<build>` | the build Branch of `main` that tasks mount and discard, never named after a task | `b1` |
 | `<scratch>` | your own scratch folder on this computer (absolute) | `/tmp/agent-1` |
 
 ## The caller
@@ -122,20 +122,30 @@ The user decides. Propose these with their cost, and record the answers
   ([Rust example](examples/rust-layerfs.md)).
 - **Rust (cargo): already decided.** Two Stores, one for the source and one
   for build output, and one stripped build of `main` with its test
-  executables kept, saved once per new `main`, that every task mounts warm
-  and discards. Propose it as the default; do not measure the alternatives
-  again. On LayerFS's own 23-crate workspace (2026-12-13) a check with no
-  change took 5 s on a fresh mount (466 s with the test executables
-  pruned), and each new `main` stored about 136 MB; time your own first
-  build and record it ([Rust example](examples/rust-layerfs.md),
-  [measurements](experiments/rust-build-shape.md)).
+  executables kept, saved after `main` moves, at most once a day on a busy
+  project. Every task mounts it warm, keeps that mount from its first build
+  to its last, and discards it: a task never saves its build. Propose it as
+  the default; do not measure the alternatives again. On LayerFS's own
+  23-crate workspace a check with no change took 5 s on a fresh mount (466 s
+  with the test executables pruned, 2026-12-13); a Save stored 136 MB after
+  a one-crate change (2026-12-13), and 0.47–0.97 GB after 11 hours to four
+  days of merges (2026-12-17). Most merges reach a low crate, which relinks
+  nearly every test executable: over half of 55 merges would each rewrite
+  at least 75% of them, and a day of merges about 97% (estimated), so a
+  Save after every merge repeats most of a Save's work many times a day.
+  Time your own first build and record it
+  ([Rust example](examples/rust-layerfs.md),
+  [measurements](experiments/rust-build-shape.md),
+  [Save cadence](experiments/build-save-reuse.md)).
 
 ## Rules
 
 1. **Commit what must be kept.** Mounts and Sandboxes are disposable: their
    uncommitted work ends with them, and a machine restart closes every mount
-   in the Sandbox. Commit often; unmount at the end of every step; a mount
-   costs under a second. Delete what the next build will not reuse
+   in the Sandbox. Commit often; unmount at the end of every step (a task's
+   build mount ends with the task:
+   [Rust example](examples/rust-layerfs.md#a-tasks-build)); a mount costs
+   under a second. Delete what the next build will not reuse
    *before* committing; a Commit keeps what it recorded.
 2. **A `file` call sees Commits only; a mount sees its Branch only at its
    next commit.** After `file` edits, run `workspace commit <ws> -m sync` or
@@ -150,8 +160,9 @@ The user decides. Propose these with their cost, and record the answers
 4. **Every build on reused output starts with the freshness step.** After a
    merge or fork, changed files can look older than the build output, and a
    build tool that compares file times takes stale output as fresh. Touch
-   what changed since the last build, in the source mount; never
-   `workspace commit` that mount afterwards
+   what changed since the last build (and, on output kept mounted from
+   round to round, since any earlier round's source), in the source mount;
+   never `workspace commit` that mount afterwards
    ([work](references/work.md#freshness)).
 5. **Test a little per change, everything once per new `main`.** Per change:
    a compile check and one filtered test target. The full suite: once after

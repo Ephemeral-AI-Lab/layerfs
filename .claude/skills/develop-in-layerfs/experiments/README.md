@@ -6,7 +6,8 @@ default before changing it; add one when you measure a new choice.
 
 | Experiment | Question | Decision | Applied in |
 | --- | --- | --- | --- |
-| [Rust build shape](rust-build-shape.md) (2026-12-13) | How to keep a large Rust workspace's build warm and small: one Store or two; prune test executables, keep them, or keep them stripped? | two Stores; one stripped `main` build with test executables, saved once per `main`; task builds discard | [setup](../references/setup.md#1-decide), [Rust example](../examples/rust-layerfs.md) |
+| [Build Save reuse](build-save-reuse.md) (2026-12-21) | How often should the `main` build be saved, and should a task save its build between rounds? | save the `main` build at most once a day; a task never saves, it keeps its build mount through its rounds and discards it once | [SKILL Defaults](../SKILL.md#defaults), [The main build](../examples/rust-layerfs.md#the-main-build), [A task's build](../examples/rust-layerfs.md#a-tasks-build), [Save or discard](../examples/rust-layerfs.md#save-or-discard), [setup](../references/setup.md#1-decide) |
+| [Rust build shape](rust-build-shape.md) (2026-12-13) | How to keep a large Rust workspace's build warm and small: one Store or two; prune test executables, keep them, or keep them stripped? | two Stores; one stripped `main` build with test executables, saved after `main` moves (at most daily since 2026-12-21); task builds discard | [setup](../references/setup.md#1-decide), [Rust example](../examples/rust-layerfs.md) |
 | [Share main's build](share-main-build.md) (2026-12-12) | Does building a piece over a build of `main` save time? | merge the piece onto `main`, build over the shared build | [Rust example](../examples/rust-layerfs.md#take-newer-main) |
 
 ## An experiment page
