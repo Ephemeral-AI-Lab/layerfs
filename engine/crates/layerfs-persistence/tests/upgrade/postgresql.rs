@@ -21,6 +21,27 @@ use std::time::{Duration, Instant};
 use support::pg::fixture::{FixtureDb, SCHEMA};
 use support::upgrade::{fixtures, hex, manifest_branches, steps, unhex};
 
+#[test]
+fn fixture_selects_its_own_database() {
+    for admin in [
+        "host=localhost user=test dbname=base sslmode=disable",
+        "postgresql://test@localhost/base?sslmode=disable",
+        "postgres://test@localhost",
+        "postgresql://test@localhost/base",
+        "postgresql://test@localhost/base?",
+        "postgresql://test@localhost/base?sslmode=disable&",
+        "postgresql://test@localhost/?dbname=base&sslmode=disable",
+    ] {
+        let original: postgres::Config = admin.parse().unwrap();
+        let url = support::pg::fixture::database_url(admin, "lfs804_test");
+        let fixture: postgres::Config = url.parse().unwrap();
+        assert_eq!(fixture.get_dbname(), Some("lfs804_test"), "{admin}");
+        assert_eq!(fixture.get_user(), original.get_user());
+        assert_eq!(fixture.get_hosts(), original.get_hosts());
+        assert_eq!(fixture.get_ssl_mode(), original.get_ssl_mode());
+    }
+}
+
 fn run(
     db: &FixtureDb,
     cancel: &AtomicBool,

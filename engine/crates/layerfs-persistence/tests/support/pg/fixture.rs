@@ -13,6 +13,21 @@ pub struct FixtureDb {
 /// The Store schema the fixture holds.
 pub const SCHEMA: &str = "layerfs";
 
+/// Select the per-test database on the admin connection.
+pub fn database_url(admin: &str, name: &str) -> String {
+    // The driver applies the last dbname, even after a URL path or query.
+    let separator = if admin.starts_with("postgresql://") || admin.starts_with("postgres://") {
+        match admin.split_once('?') {
+            None => "?",
+            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+            Some(_) => "&",
+        }
+    } else {
+        " "
+    };
+    format!("{admin}{separator}dbname={name}")
+}
+
 impl FixtureDb {
     /// Restores `postgresql/v3/store.sql` into database `lfs804_<tag>_<pid>`.
     pub fn restore(admin: &str, tag: &str) -> Self {
@@ -30,7 +45,7 @@ impl FixtureDb {
         client
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .unwrap();
-        let url = format!("{admin} dbname={name}");
+        let url = database_url(admin, &name);
         let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         let dump = std::fs::read_to_string(
             super::super::upgrade::fixtures()
