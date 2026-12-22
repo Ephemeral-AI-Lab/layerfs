@@ -219,13 +219,12 @@ the first after a merge.
 - **Bound every run** with the project's own timeout; `workspace cancel` a
   run that hangs.
 - **Before chasing a failure, run the same test on `main`.** `main` cannot
-  be mounted, so fork a check Branch, run it, unmount, and remove the
-  Branch:
+  be mounted, so fork a check Branch, run it and unmount; the Branch
+  stays:
 
   ```bash
   layerfs branch fork --caller <caller> <project> check-<n> main
   # mount check-<n>, run the one test, unmount --discard
-  layerfs branch remove --caller <caller> <project> check-<n>
   ```
 
   A failure that also happens on `main`, or comes from the environment (a

@@ -69,7 +69,7 @@ is refused.
 | `branch list <project> [--prefix P]` | Branches and heads |
 | `branch merge <project> <into> <from> [--into <new>] [--expected <commit>] -m M` | merges `<from>` into `<into>`, or into a new Branch with `--into`; `main` changes only by publish |
 | `branch publish <project> <branch> [--at <commit>] --expected <main's head>` | moves `main` to that Commit; never `--force` |
-| `branch remove <project> <branch>` | only a plumbing Branch you made |
+| `branch remove <project> <branch>` | only when the user asks: every Branch, plumbing included, is kept |
 | `commit list <project> <branch> [--limit N]` | message, caller, time of the Commits made since the Branch forked; a fresh fork has none, and older history is on the Branch it forked from |
 | `commit get <project> <commit> [--branch B]` | one Commit; `--branch` refuses unless it is in that Branch's history. `--detail` adds stored bytes and `base`: the Branch's fork point, the same on all its Commits, not the head a write started from (that is `parent`) |
 | `commit diff <project> <ref> [--from <ref>] [--path P] [--with patch]` | changed paths, 100 a page (`--limit` up to 1000, `--cursor`); `--with patch` for the text |

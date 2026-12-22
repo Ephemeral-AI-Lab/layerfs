@@ -68,10 +68,8 @@ are known before the delivery message is written.
    - **A git upstream: [open the pull request](#open-the-pull-request)**
      from `<task>-pub`. Publish nothing.
 
-`<task>` stays as the record. `<task>-pub` (and a review round's
-`<task>-pub-N`) is plumbing: once published, or once its pull request is
-merged and `main` is synced, you may remove it unless the project keeps
-every Branch.
+`<task>` stays as the record, and so do `<task>-pub` and a review round's
+`<task>-pub-N`: never remove a Branch.
 
 ## When delivery fails
 
@@ -161,7 +159,6 @@ git -C <dir> pull --ff-only origin main
 layerfs workspace commit --caller <caller> host:sync-<date> -m "sync from upstream $(git -C <dir> rev-parse HEAD)" || exit
 layerfs workspace unmount --caller <caller> host:sync-<date> --discard
 layerfs branch publish --caller <caller> <project> sync-<date> --expected "$H" || exit
-layerfs branch remove --caller <caller> <project> sync-<date>
 ```
 
 - `--ff-only`: a plain pull can make a merge commit by itself.
