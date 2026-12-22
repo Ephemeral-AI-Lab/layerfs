@@ -406,9 +406,8 @@ fn pack_values(packs: &[PublishedPack]) -> Result<(Vec<Value<'_>>, u64), Fused> 
     ))
 }
 
-/// The 22 columns of `publish_rows`, as `objects::publish::rows` binds them.
+/// The 19 columns of `publish_rows`, as `objects::publish::rows` binds them.
 pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u64), Fused> {
-    use crate::backend::postgresql::objects::publish::prefix;
     let objects = &batch.objects;
     let column = |f: fn(&layerfs_storage::location::ObjectLocation) -> i64| -> Vec<i64> {
         objects.iter().map(f).collect()
@@ -477,25 +476,7 @@ pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u6
         Box::new(
             objects
                 .iter()
-                .map(|o| prefix(&o.object_id))
-                .collect::<Vec<_>>(),
-        ),
-        Box::new(
-            signatures
-                .iter()
-                .map(|r| prefix(&r.object_id))
-                .collect::<Vec<_>>(),
-        ),
-        Box::new(
-            objects
-                .iter()
                 .map(|o| o.base.as_ref().map(|b| b.as_bytes().to_vec()))
-                .collect::<Vec<_>>(),
-        ),
-        Box::new(
-            objects
-                .iter()
-                .map(|o| o.base.as_ref().map(prefix))
                 .collect::<Vec<_>>(),
         ),
     ];

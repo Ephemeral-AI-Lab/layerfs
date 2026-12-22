@@ -490,7 +490,6 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
     }
 
     let obj_id = [0x42u8; 32];
-    let prefix_key = i64::from_be_bytes(obj_id[..8].try_into().unwrap());
     let publish_sql = include_str!("../../sql/postgresql/metadata/publish_rows.sql");
     let barrier = Arc::new(std::sync::Barrier::new(2));
 
@@ -521,10 +520,7 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
             let signed: Vec<&[u8]> = vec![];
             let digests: Vec<&[u8]> = vec![];
             let lasts: Vec<i64> = vec![];
-            let keys: Vec<i64> = vec![prefix_key];
-            let signed_keys: Vec<i64> = vec![];
             let bases: Vec<Option<&[u8]>> = vec![None];
-            let base_keys: Vec<Option<i64>> = vec![None];
 
             barrier.wait();
             // Intentionally does NOT lock store_lane: schema UNIQUE + ON CONFLICT
@@ -533,28 +529,9 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
                 .query(
                     publish_sql,
                     &[
-                        &ids,
-                        &roles,
-                        &lengths,
-                        &packs,
-                        &groups,
-                        &records,
-                        &stored,
-                        &metadata,
-                        &ordinals,
-                        &bodies,
-                        &first,
-                        &count,
-                        &release,
-                        &slots,
-                        &stamps,
-                        &signed,
-                        &digests,
-                        &lasts,
-                        &keys,
-                        &signed_keys,
-                        &bases,
-                        &base_keys,
+                        &ids, &roles, &lengths, &packs, &groups, &records, &stored, &metadata,
+                        &ordinals, &bodies, &first, &count, &release, &slots, &stamps, &signed,
+                        &digests, &lasts, &bases,
                     ],
                 )
                 .expect("publish_rows with ON CONFLICT must not error");

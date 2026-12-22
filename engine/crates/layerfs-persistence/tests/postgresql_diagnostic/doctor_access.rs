@@ -228,7 +228,10 @@ fn live_constraint_trigger_and_index_damage_cannot_hide_behind_saved_schema_text
             "ALTER TABLE {}.pack DISABLE TRIGGER pack_immutable",
             f.selection.schema
         ),
-        format!("DROP INDEX {}.object_location_prefix", f.selection.schema),
+        format!(
+            "DROP INDEX {}.object_location_object_id",
+            f.selection.schema
+        ),
     ] {
         f.admin.batch_execute(&mutation).unwrap();
         let reader = f.reader();

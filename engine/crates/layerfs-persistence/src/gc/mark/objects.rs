@@ -473,11 +473,7 @@ fn mark_recorded(
     let mut reached: Sorter<super::super::spill::records::Edge> = Sorter::new(
         &space,
         EDGE_SORT_BYTES,
-        if mechanics.locators_by_signed_prefix() {
-            super::super::spill::records::edges_by_signed_prefix
-        } else {
-            super::super::spill::records::edges_by_bytes
-        },
+        super::super::spill::records::edges_by_bytes,
     );
     let mut history = KeptHistory::default();
     history::each(tx, |node, root| {
