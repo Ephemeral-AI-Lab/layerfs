@@ -206,6 +206,7 @@ impl Shared {
                 continue;
             }
             let mut profile = SaveProfile::default();
+            let started = Instant::now();
             let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 encode_full(
                     object.canonical(),
@@ -219,7 +220,10 @@ impl Shared {
             // and the region's next user builds a new one in it.
             let panicked = encoded.is_err();
             let encoded = encoded.unwrap_or(Err(StorageError::Integrity("encode worker")));
-            *lock(&slot.record) = Some(encoded.map(|record| (record, profile)));
+            *lock(&slot.record) = Some(encoded.map(|record| {
+                SaveProfile::charge(&mut profile.full_ns, started);
+                (record, profile)
+            }));
             self.by_workers.fetch_add(1, Ordering::Relaxed);
             {
                 let _guard = lock(&self.ready);
@@ -409,12 +413,24 @@ impl State<'_> {
         };
         let started = Instant::now();
         let taken = shared.take(id);
-        SaveProfile::charge(&mut self.profile.full_ns, started);
+        let elapsed = started.elapsed().as_nanos() as u64;
+        self.profile.full_ns = self.profile.full_ns.saturating_add(elapsed);
         match taken {
             Taken::Absent | Taken::Inline => Ok(None),
             Taken::Record(encoded) => {
+                self.profile.off_thread.wait_ns =
+                    self.profile.off_thread.wait_ns.saturating_add(elapsed);
                 let (record, profile) = encoded?;
-                self.profile.diag.probe_ns += profile.diag.probe_ns;
+                self.profile.off_thread.encode_ns = self
+                    .profile
+                    .off_thread
+                    .encode_ns
+                    .saturating_add(profile.full_ns);
+                self.profile.diag.probe_ns = self
+                    .profile
+                    .diag
+                    .probe_ns
+                    .saturating_add(profile.diag.probe_ns);
                 if record.is_stored() {
                     self.profile.stored_records = self.profile.stored_records.saturating_add(1);
                 }

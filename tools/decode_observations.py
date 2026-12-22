@@ -217,6 +217,17 @@ PAGES = [
     "untouched_subtrees",
     "peak_scratch_bytes",
 ]
+SAVE_STAGES = [
+    "begin",
+    "membership",
+    "admission",
+    "flush",
+    "publication",
+    "metadata",
+    "pack_reserve",
+    "ordinal_reserve",
+    "finish_close",
+]
 
 # section -> (name, fields, how the index is named)
 SECTIONS = {
@@ -328,10 +339,40 @@ SECTIONS = {
             "backing_calls",
             "backing_keys",
             "backing_ns",
+            "file_chunk_ns",
         ],
         None,
     ),
     16: ("commit_storage", STORAGE, None),
+    40: (
+        "commit_save",
+        [f"{stage}_{field}" for stage in SAVE_STAGES for field in ("calls", "wall_ns")]
+        + [
+            "handoff_accept_ns",
+            "handoff_wait_ns",
+            "handoff_blocked_ns",
+            "handoff_read_wait_ns",
+            "full_ns",
+            "delta_ns",
+            "group_ns",
+            "stored_records",
+            "resolve_cost_ns",
+            "resolve_eligible_ns",
+            "resolve_acquire_ns",
+            "diag_probe_ns",
+            "off_thread_encode_ns",
+            "off_thread_wait_ns",
+            "off_thread_publish_ns",
+            "off_thread_published",
+            "locates",
+            "locate_ns",
+            "pack_reads",
+            "pack_read_ns",
+            "group_reads",
+            "group_read_ns",
+        ],
+        None,
+    ),
     17: ("content_objects", ["objects_read", "read_waves", "bytes_read", "objects_emitted", "bytes_emitted"], None),
     18: ("content_directories", PAGES, None),
     19: ("content_inodes", PAGES, None),

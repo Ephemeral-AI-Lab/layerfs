@@ -188,6 +188,7 @@ impl Run {
         let work = CapturedFileWork {
             bind_ns: 0,
             source_ns: 0,
+            chunk_ns: 0,
             ..attempt.custody.work
         };
         assert_eq!(work.normalized_edits, edits.len() as u64, "{label}");

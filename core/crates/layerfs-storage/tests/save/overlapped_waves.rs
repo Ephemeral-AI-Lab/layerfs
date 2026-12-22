@@ -281,6 +281,36 @@ fn captured(storage: &Storage, objects: &[FinalizedObject]) -> Result<(), Storag
     save.finish().map(|_| ())
 }
 
+/// The profile counts each publication the peer acknowledged, with the wall
+/// of its call (#343).
+#[test]
+fn the_profile_counts_the_peers_publications_and_their_call_walls() {
+    const SLOW: Duration = Duration::from_millis(20);
+    let store = Arc::new(MemoryMetadata::default());
+    let (handle, script) = Peered::new(store.clone());
+    script
+        .steps
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| Step::Slow(SLOW)));
+    let storage = Storage::new(handle).unwrap();
+    let objects = payloads(240, 0);
+    captured(&storage, &objects).unwrap();
+    let sent = script.sent.load(Ordering::SeqCst);
+    let history = storage.save_work();
+    let off_thread = history.recent[(history.completed as usize - 1) % 4]
+        .selection
+        .off_thread;
+    println!("PEER_PROFILE sent={sent} {off_thread:?}");
+    assert!(sent >= 3, "fixture: {sent} waves on the peer");
+    assert_eq!(off_thread.published, sent as u64);
+    assert!(
+        off_thread.publish_ns >= 3 * SLOW.as_nanos() as u64,
+        "{off_thread:?}"
+    );
+    reads_back(&store, &objects);
+}
+
 #[test]
 fn captured_waves_publish_on_the_peer_while_the_next_is_prepared() {
     let store = Arc::new(MemoryMetadata::default());

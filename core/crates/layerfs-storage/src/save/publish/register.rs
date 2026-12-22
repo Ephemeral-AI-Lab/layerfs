@@ -384,9 +384,11 @@ impl State<'_> {
         let reply = std::thread::Builder::new()
             .name("layerfs-save-publish".to_owned())
             .spawn(move || {
+                let started = std::time::Instant::now();
                 let published = peer.publish_captured_after(&sent, after);
+                let wall_ns = started.elapsed().as_nanos() as u64;
                 let _ = done.send(published.is_ok());
-                published
+                published.map(|row| (row, wall_ns))
             });
         let reply = match reply {
             Ok(reply) => reply,
@@ -424,7 +426,18 @@ impl State<'_> {
             flight.wait()
         };
         self.storage.source.release_held_one(flight.key);
-        let result = self.written(result)?;
+        // A failed or uncertain flight is never counted as published.
+        let result = match result {
+            Ok((row, wall_ns)) => {
+                let row = self.written(Ok(row))?;
+                self.profile.off_thread.publish_ns =
+                    self.profile.off_thread.publish_ns.saturating_add(wall_ns);
+                self.profile.off_thread.published =
+                    self.profile.off_thread.published.saturating_add(1);
+                row
+            }
+            Err(error) => self.written(Err(error))?,
+        };
         let batch = std::mem::take(&mut flight.batch);
         let members = std::mem::take(&mut flight.members);
         self.settle(&batch, &members, &result.lost)
@@ -531,7 +544,7 @@ pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, boo
 
 /// A captured wave sent on the publication peer, not yet acknowledged.
 pub(crate) struct InFlight {
-    reply: Option<std::thread::JoinHandle<Result<Published, PersistenceError>>>,
+    reply: Option<std::thread::JoinHandle<Result<(Published, u64), PersistenceError>>>,
     batch: Publication,
     members: Members,
     /// The publication peer it was sent on, and its held key.
@@ -540,7 +553,7 @@ pub(crate) struct InFlight {
 }
 impl InFlight {
     /// The publication's outcome; unknown if its thread ended without one.
-    pub(crate) fn wait(&mut self) -> Result<Published, PersistenceError> {
+    pub(crate) fn wait(&mut self) -> Result<(Published, u64), PersistenceError> {
         match self.reply.take().map(std::thread::JoinHandle::join) {
             Some(Ok(result)) => result,
             _ => Err(PersistenceError::Uncertain),

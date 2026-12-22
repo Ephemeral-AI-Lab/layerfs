@@ -1,5 +1,5 @@
 //! Explicit per-control numeric observations of existing counters only.
-pub(crate) use super::schema::{commit_parts, namespace_values, storage_values};
+pub(crate) use super::schema::{commit_parts, namespace_values, save_values, storage_values};
 
 use super::super::connection::slots::SlotClass;
 use super::super::Application;

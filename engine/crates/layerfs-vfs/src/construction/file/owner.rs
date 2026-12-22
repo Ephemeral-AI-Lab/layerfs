@@ -53,6 +53,11 @@ pub struct CapturedFileWork {
     /// and reading its runs (payload and committed bytes). Observations only.
     pub bind_ns: u64,
     pub source_ns: u64,
+    /// Nanoseconds between two whole-file runs, spent by the consumer on the
+    /// run it was handed: chunking, hashing, mapping and accepting it. Raw
+    /// wall, an observation only; a changed base file built from indexed
+    /// edits reads no whole-file runs and reports zero.
+    pub chunk_ns: u64,
 }
 /// Exact retained reader, record scope and first-original errors for caller fences.
 /// This value and its Drop perform no reader/operation release or retry.
@@ -274,6 +279,8 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             input,
             position: 0,
             sealed: false,
+            exited: None,
+            gap_ns: 0,
         };
         let base = self
             .base
@@ -288,8 +295,15 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         let offered = view
             .as_ref()
             .map(|view| PredecessorBase::new(client.as_ref(), view.root()));
-        construct_runs_with_predecessor(policy, capacities, &mut runs, offered, consumer, scope)
-            .map(|result| result.file)
+        let result = construct_runs_with_predecessor(
+            policy, capacities, &mut runs, offered, consumer, scope,
+        );
+        let gap_ns = runs.finish();
+        {
+            let mut owner = self.shared.borrow_mut();
+            owner.work.chunk_ns = owner.work.chunk_ns.saturating_add(gap_ns);
+        }
+        result.map(|result| result.file)
     }
     fn bind(
         &mut self,
@@ -427,18 +441,20 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 scope,
             )
         } else {
-            construct_runs(
-                policy,
-                capacities,
-                &mut Complete {
-                    input,
-                    position: 0,
-                    sealed: true,
-                },
-                consumer,
-                scope,
-            )
-            .map(|result| result.file)
+            let mut runs = Complete {
+                input,
+                position: 0,
+                sealed: true,
+                exited: None,
+                gap_ns: 0,
+            };
+            let result = construct_runs(policy, capacities, &mut runs, consumer, scope);
+            let gap_ns = runs.finish();
+            {
+                let mut owner = self.shared.borrow_mut();
+                owner.work.chunk_ns = owner.work.chunk_ns.saturating_add(gap_ns);
+            }
+            result.map(|result| result.file)
         }
     }
     fn into_custody(self) -> CapturedFileCustody {

@@ -15,8 +15,36 @@ pub struct SaveProfile {
     pub resolve: ResolveProfile,
     /// Codec probe work.
     pub diag: DiagnosticProfile,
+    /// Work of other threads during this Save; its times overlap the
+    /// Save thread's and are never added to them.
+    pub off_thread: OffThreadProfile,
     /// Where this Save's locates went and what its own bookkeeping did.
     pub index: IndexProfile,
+}
+/// Off-thread worker and publication-peer wall sums for one Save.
+///
+/// Worker `encode_ns` and peer `publish_ns` are summed across background
+/// threads and may overlap Save-thread wall times; never add them to
+/// Save-thread stage walls.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OffThreadProfile {
+    /// Summed worker wall of `encode_full` for records admission took.
+    pub encode_ns: u64,
+    /// Save-thread wall across `shared.take(id)` when a worker record is
+    /// taken (subset of `full_ns`; includes immediate takes).
+    pub wait_ns: u64,
+    /// Summed publication-peer call wall of `publish_captured_after` (excludes thread spawn/join).
+    pub publish_ns: u64,
+    /// Publications acknowledged from a publication peer.
+    pub published: u64,
+}
+impl OffThreadProfile {
+    fn add(&mut self, other: Self) {
+        self.encode_ns = self.encode_ns.saturating_add(other.encode_ns);
+        self.wait_ns = self.wait_ns.saturating_add(other.wait_ns);
+        self.publish_ns = self.publish_ns.saturating_add(other.publish_ns);
+        self.published = self.published.saturating_add(other.published);
+    }
 }
 /// One locate call site's statements and the ids they sent.
 #[derive(Clone, Copy, Debug, Default)]
@@ -322,6 +350,7 @@ impl SaveProfile {
         self.resolve.eligible_ns += other.resolve.eligible_ns;
         self.resolve.acquire_ns += other.resolve.acquire_ns;
         self.diag.probe_ns += other.diag.probe_ns;
+        self.off_thread.add(other.off_thread);
         self.index.add(other.index);
     }
 
