@@ -74,6 +74,18 @@ fn rows(fixture: &Fixture, table: &str) -> i64 {
         .unwrap()
 }
 
+/// Every path marker of the installed Store: its path and its frontier.
+fn markers(fixture: &Fixture) -> Vec<(Vec<u8>, i64)> {
+    let connection = rusqlite::Connection::open(&fixture.host.config.path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT path, frontier_serial FROM path_removed ORDER BY path")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
 fn merge(fixture: &Fixture, left: &str, right: &str, name: &str) -> Result<SdkValue, SdkRefusal> {
     fixture.try_call(
         "branch.merge",
@@ -277,6 +289,7 @@ fn a_merge_and_a_removal_started_together_never_leave_the_path_visible() {
         fixture.apply(&left, vec![write(&format!("/l-{round}"), "l\n")]);
         fixture.apply(&right, vec![write(&format!("/r-{round}"), "r\n")]);
 
+        let before = markers(&fixture);
         // A deterministic barrier starts the merge and the removal together.
         let barrier = std::sync::Barrier::new(2);
         let (merge_result, remove_result) = std::thread::scope(|scope| {
@@ -294,15 +307,29 @@ fn a_merge_and_a_removal_started_together_never_leave_the_path_visible() {
         });
 
         // The loser retries: a removal refused by the live merge (or its
-        // operation) is repeated after it, and a merge refused by the epoch
-        // fence is repeated with the marker in place.
+        // operation), or because the whole merge landed after the removal
+        // checked the project's heads (`Conflict`; `path_checked_heads.rs`
+        // forces that order), is repeated after it, and a merge refused by
+        // the epoch fence is repeated with the marker in place.
         if let Err(refusal) = &remove_result {
-            assert!(
-                matches!(
-                    refusal.code.as_str(),
-                    "MountsActive" | "Busy" | "Unresolved"
-                ),
-                "round {round}: {refusal:?}"
+            match refusal.code.as_str() {
+                "MountsActive" | "Busy" | "Unresolved" => {}
+                "Conflict" => {
+                    assert!(
+                        refusal.message.contains("project heads"),
+                        "round {round}: {refusal:?}"
+                    );
+                    assert!(
+                        merge_result.is_ok(),
+                        "round {round}: no merge landed, yet a head moved: {merge_result:?}"
+                    );
+                }
+                _ => panic!("round {round}: {refusal:?}"),
+            }
+            assert_eq!(
+                markers(&fixture),
+                before,
+                "round {round}: a refused removal wrote a marker: {refusal:?}"
             );
             remove(&fixture, "/a");
         }
