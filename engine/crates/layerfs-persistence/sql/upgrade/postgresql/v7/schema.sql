@@ -279,4 +279,4 @@ CREATE TABLE file_digest (
 
 CREATE SEQUENCE history_serial_seq START WITH 1;
 CREATE SEQUENCE binding_hint_seq START WITH 1;
-GRANT USAGE, SELECT ON SEQUENCE history_serial_seq, binding_hint_seq TO PUBLIC;
+GRANT SELECT ON SEQUENCE history_serial_seq, binding_hint_seq TO PUBLIC;

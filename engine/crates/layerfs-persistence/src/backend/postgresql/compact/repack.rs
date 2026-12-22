@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// A live location row of a pack being repacked: its object id, group and record.
+type LiveRow = (Vec<u8>, i16, i16);
+
 /// Bytes reclaimed from repacked kept packs inside `{scratch}`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RepackStats {
@@ -23,6 +26,7 @@ pub struct RepackStats {
 /// `pack_immutable` trigger is attached at swap time).
 pub(crate) fn repack_scratch_packs(
     session: &Arc<Session>,
+    schema: &str,
     scratch: &str,
 ) -> HistoryResult<RepackStats> {
     // Create a temporary index on scratch object_location(pack_id) so per-pack
@@ -45,7 +49,7 @@ pub(crate) fn repack_scratch_packs(
                    AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location l \
                                    WHERE l.pack_id = p.pack_id AND l.ancestors IS NOT NULL AND octet_length(l.ancestors) > 0) \
                    AND NOT EXISTS (SELECT 1 FROM {scratch}.object_location d, \
-                                        LATERAL ancestor_entries(d.pack_id, d.ancestors) a \
+                                        LATERAL {schema}.ancestor_entries(d.pack_id, d.ancestors) a \
                                    WHERE d.ancestors IS NOT NULL AND octet_length(d.ancestors) > 0 \
                                      AND a.pack_id = p.pack_id) \
                  ORDER BY p.pack_id"
@@ -76,7 +80,7 @@ pub(crate) fn repack_scratch_packs(
     let mut stats = RepackStats::default();
 
     for (pack_id, domain, old_len, stored_digest) in candidates {
-        let (body, live_rows): (Vec<u8>, Vec<(Vec<u8>, i16, i16)>) = stage(session, |tx| {
+        let (body, live_rows): (Vec<u8>, Vec<LiveRow>) = stage(session, |tx| {
             let prows = tx.query(
                 &format!("SELECT body FROM {scratch}.pack WHERE pack_id = $1"),
                 vec![Param::I64(pack_id)],
@@ -108,11 +112,14 @@ pub(crate) fn repack_scratch_packs(
             continue;
         }
 
+        // A pack that cannot be rebuilt exactly (its body differs from its
+        // digest, a locator names a group or record it does not hold, or two
+        // objects name one record) is kept whole, as SQLite does: the round
+        // still collects everything else, and the next one does not stop on
+        // the same pack.
         let actual_digest = Sha256::digest(&body);
         if actual_digest.as_slice() != stored_digest.as_slice() {
-            return Err(HistoryError::Integrity(
-                "repack source pack digest mismatch",
-            ));
+            continue;
         }
 
         let header = parse_header(&body)
@@ -126,21 +133,25 @@ pub(crate) fn repack_scratch_packs(
                 valid = false;
                 break;
             }
+            let named = by_group_rec.entry((g, r)).or_default();
+            if !named.is_empty() {
+                valid = false;
+                break;
+            }
+            named.push(oid.clone());
             keep[g].push(r);
-            by_group_rec.entry((g, r)).or_default().push(oid.clone());
         }
         if !valid {
             continue;
         }
         for recs in &mut keep {
             recs.sort_unstable();
-            recs.dedup();
         }
 
         let repacked = match retain_records(&body, &keep, &mut compression, &mut decompression) {
             Ok(Some(rep)) => rep,
             Ok(None) => continue,
-            Err(_) => return Err(HistoryError::Integrity("repack retain_records failed")),
+            Err(_) => continue,
         };
         let new_len = i64::try_from(repacked.body.len())
             .map_err(|_| HistoryError::Integrity("repack length overflow"))?;
@@ -205,9 +216,9 @@ pub(crate) fn repack_scratch_packs(
                     "UPDATE {scratch}.object_location l \
                      SET group_number = u.g::smallint, record_number = u.r::smallint \
                      FROM unnest($1::bytea[], $2::bigint[], $3::bigint[]) u(o, g, r) \
-                     WHERE l.object_id = u.o RETURNING 1"
+                     WHERE l.object_id = u.o AND l.pack_id = $4 RETURNING 1"
                 ),
-                &[&oids, &ngs, &nrs],
+                &[&oids, &ngs, &nrs, &pack_id],
                 (expected_len as u64) * 48,
             )?;
             if l_upd.len() != expected_len {

@@ -264,7 +264,7 @@ fn recognize_6(context: &mut Context) -> Result<Option<&'static str>, UpgradeErr
     if context.version != 6 {
         return Ok(None);
     }
-    if matches!(context.check.meta_version, 3 | 4 | 5) {
+    if matches!(context.check.meta_version, 3..=5) {
         let variant = match context.upgraded {
             true => frozen::VARIANTS_6[1],
             false => frozen::VARIANTS_6[0],
@@ -293,7 +293,7 @@ fn apply_6(context: &mut Context) -> Result<(), UpgradeError> {
          ALTER TABLE store_totals DROP CONSTRAINT store_totals_id_check;
          ALTER TABLE store_totals ADD CONSTRAINT store_totals_id_check CHECK (id BETWEEN 1 AND 64);
          INSERT INTO store_totals (id) SELECT g FROM generate_series(2, 64) g ON CONFLICT (id) DO NOTHING;
-         GRANT USAGE, SELECT ON SEQUENCE history_serial_seq, binding_hint_seq TO PUBLIC;
+         GRANT SELECT ON SEQUENCE history_serial_seq, binding_hint_seq TO PUBLIC;
          CREATE OR REPLACE FUNCTION add_logical() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN UPDATE store_totals SET logical = logical + NEW.logical WHERE id = 1 + (abs(pg_backend_pid()) % 64); RETURN NULL; END $$;
 ",

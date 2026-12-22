@@ -146,7 +146,9 @@ pub fn disarm(store: &TestStore, target: Target) {
         .unwrap();
 }
 
-/// Everything a Commit could have written, read with admin SQL.
+/// Everything a Commit could have written, read with admin SQL. The serial
+/// sequence (#389) is left out: `nextval` is not transactional, so a refused
+/// Commit may take a value, and serials may have gaps.
 pub fn written(store: &TestStore) -> String {
     store
         .admin()
@@ -158,7 +160,6 @@ pub fn written(store: &TestStore) -> String {
              (SELECT count(*) FROM inode_value_block)::text || '/' || \
              (SELECT count(*) FROM content_signature)::text || '/' || \
              (SELECT count(*) FROM binding_hint_block)::text || '/' || \
-             (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM history_serial_seq)::text || '/' || \
              (SELECT coalesce(sum(canonical),0)::bigint::text || ':' || coalesce(sum(stored),0)::bigint::text || ':' || coalesce(sum(metadata),0)::bigint::text \
               FROM store_totals) || '/' || \
              (SELECT string_agg(encode(branch_id, 'hex') || '=' || \

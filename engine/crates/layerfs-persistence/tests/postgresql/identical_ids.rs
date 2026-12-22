@@ -877,8 +877,7 @@ fn stage_f_concurrent_branches_with_concurrent_branch_removal() {
 
 /// #389 stage G: PostgreSQL compaction repacks kept packs that hold dead
 /// records (`kept_waste`), shrinking physical pack bytes while preserving
-/// byte-identical reads of every live object, and enforces the Snapshot Rule
-/// and orphan grace period.
+/// byte-identical reads of every live object.
 #[test]
 fn stage_g_repack_reclaims_kept_waste_and_preserves_live_reads() {
     let Some(url) = support::pg::url() else {

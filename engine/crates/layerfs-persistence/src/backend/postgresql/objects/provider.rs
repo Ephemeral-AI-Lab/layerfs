@@ -446,9 +446,10 @@ impl PackPersistence for PostgresStorage {
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
-        // #389 stage D: both pack upload and locator registration are lock-free
-        // (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, no `store_lane`), so
-        // they commit atomically in one `Mode::Admit` transaction.
+        // #389 stage D: no lane row. Pack ids were reserved, so the bodies go
+        // by binary COPY with no conflict to meet; locations use schema 7's
+        // `UNIQUE (object_id)` with `ON CONFLICT DO NOTHING`. Both commit
+        // atomically in one `Mode::Admit` transaction.
         let mode = if self.session.admission.held_by_caller().unwrap_or(false) {
             Mode::Write
         } else {
@@ -456,7 +457,7 @@ impl PackPersistence for PostgresStorage {
         };
         self.session.run_as::<_, PersistenceError>(mode, |tx| {
             if !batch.packs.is_empty() {
-                super::publish::packs_idempotent(tx, &batch.packs)?;
+                super::publish::packs(tx, &batch.packs)?;
             }
             super::publish::rows(tx, batch).map_err(Into::into)
         })

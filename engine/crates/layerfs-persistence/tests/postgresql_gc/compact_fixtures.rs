@@ -774,6 +774,21 @@ fn object_count(schema: &Schema, id: ObjectId) -> i64 {
         .get(0)
 }
 
+/// Whether a pack row's body is its recorded length and SHA-256 digest.
+fn pack_body_consistent(schema: &Schema, pack: i64) -> bool {
+    schema
+        .client()
+        .query_one(
+            &format!(
+                "SELECT digest = sha256(body) AND length = octet_length(body) FROM {}.pack WHERE pack_id=$1",
+                schema.selection.schema
+            ),
+            &[&pack],
+        )
+        .expect("pack body")
+        .get(0)
+}
+
 fn pack_length(schema: &Schema, pack: i64) -> u64 {
     let length = schema
         .client()
@@ -1489,17 +1504,29 @@ fn the_rebuild_report_and_markers_hold_on_postgresql() {
     }
     for (pack, length) in &live_lengths {
         assert_eq!(pack_row(schema, *pack), 1, "live pack {pack} stays");
+        if *pack == ids.shared_pack {
+            continue;
+        }
         assert_eq!(
             pack_length(schema, *pack),
             *length,
-            "AC-41: the swap copies the row and moves no pack bytes"
+            "AC-41: a pack with no dead record is copied, its bytes unmoved"
         );
     }
-    // The retained pack keeps the unreached group: repacking is out of 2.0.
+    // #389 stage G: the retained pack is repacked in place. The dead group is
+    // cut out, the live group keeps its pack id, and the body still matches
+    // its digest and length.
     assert_eq!(pack_of(schema, ids.live_group), Some(ids.shared_pack));
     assert_eq!(object_count(schema, ids.live_group), 1);
     assert_eq!(object_count(schema, ids.dead_group), 0);
-    assert_eq!(pack_length(schema, ids.shared_pack), ids.shared_pack_length);
+    assert!(
+        pack_length(schema, ids.shared_pack) < ids.shared_pack_length,
+        "the repack cuts the dead group out of the retained pack"
+    );
+    assert!(
+        pack_body_consistent(schema, ids.shared_pack),
+        "the repacked body matches its digest and length"
+    );
     // AC-17: a copied pack keeps its identity.
     for (id, pack) in &ids.delta_chain {
         assert_eq!(

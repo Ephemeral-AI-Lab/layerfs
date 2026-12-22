@@ -167,9 +167,9 @@ impl Session {
     /// unknown outcome quarantined. A wait that reaches the timeout is `Busy`.
     ///
     /// While a connection a quarantine closed may still have a backend, the
-    /// lane alone proves nothing: a fused Commit sends its packs before it
-    /// takes the lane row, so a backend still inserting them when the reply
-    /// was lost would take the lane and commit after this pass. So first
+    /// lane alone proves nothing: since #389 Commits and publications take
+    /// per-Branch advisory keys, not the lane row, so a backend still running
+    /// when the reply was lost would commit after this pass. So first
     /// every such backend is ended ([`Self::end_lost_backends`]), whether
     /// the session is still quarantined or was reopened since; a `COMMIT`
     /// one already made is then found by the caller's read, and one it had

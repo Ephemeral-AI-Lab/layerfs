@@ -4,26 +4,26 @@
 //!
 //! The requests, in order:
 //!
-//! 1. `BEGIN READ COMMITTED`; `SET LOCAL` search_path, synchronous_commit and
-//!    lock_timeout; `set_config('layerfs.attempt', nonce, true)`; the
-//!    generation fence `1/(catalog_incarnation = G)`; and
-//!    `pg_advisory_xact_lock_shared(store_lane_key)` (simple text). Acquiring
-//!    the shared store-lane advisory lock before any `pack`/`rows`/`store_totals`
-//!    write keeps a strict lock order (`store_lane_key` -> `store_totals` ->
-//!    `branch_key`) so concurrent exclusive Store-lane holders never deadlock.
+//! 1. `BEGIN READ COMMITTED`; `SET LOCAL` search_path, synchronous_commit,
+//!    lock_timeout and jit; `set_config('layerfs.attempt', nonce, true)` and the
+//!    generation fence `1/(catalog_incarnation = G)` (simple text).
 //! 2. The pack bodies: `INSERT ... FROM unnest`, binary (only with packs),
 //!    one statement per run of at most one ordinary pack's bytes
-//!    ([`pack_statements`]), executed before any per-Branch lock.
-//! 3. The publication's rows (`publish_rows`, checked; only with rows),
-//!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
-//! 4. The binding hint blocks via `binding_hint_seq` (only with hints),
-//!    executed before the per-Branch lock since they do not depend on head.
-//! 5. The attempt check and per-Branch exclusive advisory lock
-//!    `pg_advisory_xact_lock(branch_key)` (simple text), serializing only
-//!    Commits targeting the same Branch.
-//! 6. The Branch at the expected head and base (the `branch_snapshot`
+//!    ([`pack_statements`]), before any lock.
+//! 3. The binding hint blocks via `binding_hint_seq` (only with hints),
+//!    before any lock: they do not depend on the head.
+//! 4. The attempt check, `pg_advisory_xact_lock_shared(store_lane_key)` and
+//!    the per-Branch `pg_advisory_xact_lock(branch_key)` (simple text): only
+//!    Commits to the same Branch wait for each other. The lock order is
+//!    Store key, Branch key, then the `store_totals` shard (step 6), so an
+//!    exclusive Store-lane holder never deadlocks with a Commit.
+//! 5. The Branch at the expected head and base (the `branch_snapshot`
 //!    filters), its root as expected, and `project_epoch.epoch` kept in
 //!    `set_config('layerfs.epoch', .., true)`: one statement, one snapshot.
+//!    Checked before the rows, so a Commit whose head moved leaves without
+//!    publishing under the Branch key.
+//! 6. The publication's rows (`publish_rows`, checked; only with rows),
+//!    updating a PID-sharded `store_totals` row (`id = 1 + abs(pg_backend_pid()) % 64`).
 //! 7. The next serial (`history_serial_seq`) and the Commit insert with its
 //!    attempt and author, one statement.
 //! 8. The Commit's lineage, the parent's line read in SQL (with `ON CONFLICT`
@@ -42,11 +42,11 @@
 //! | Request | Refusal | Outcome |
 //! | --- | --- | --- |
 //! | 1 | `22012` (generation moved) | `StaleStore` |
-//! | 3 | `55P03`, `40P01` (lock wait) | `Busy` |
-//! | 4 | `22012` (Branch moved, absent or retired; root differs) | race |
-//! | 4 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
-//! | 5 | `22012` (an object already stored: a lost identity) | race |
-//! | 5 | `22003` (a value block or signature refused) | `Integrity` |
+//! | 4, 6 | `55P03`, `40P01` (lock wait) | `Busy` |
+//! | 5 | `22012` (Branch moved, absent or retired; root differs) | race |
+//! | 5 | `22003` (no `project_epoch` row) | `Conflict("project epoch")` |
+//! | 6 | `22012` (an object already stored: a lost identity) | race |
+//! | 6 | `22003` (a value block or signature refused) | `Integrity` |
 //! | 7 | `22012` (the Commit identity exists) | race |
 //! | 8, 9 | `22012` (no parent line; the Branch moved) | race |
 //! | 10 | `22012` (the epoch moved or its row went) | `Conflict("project epoch")` |
@@ -61,11 +61,10 @@
 //! outcome is decided, and an unknown one quarantines the session, while
 //! the session's lock is still held (`Session::pipeline_judged`).
 //!
-//! A refusal or cancel after the barrier's lock and before its unlock leaves
-//! the key held at session level (#776 P6), which the `COMMIT` does not end:
-//! on the failure path only, before the verdict and any fallback, the
-//! session releases such a leftover (`barrier_leftover`, one more round
-//! trip). An accepted message runs no such scan.
+//! The message takes no barrier key (#389). On the failure path only, before
+//! the verdict and any fallback, the session still runs the leftover release
+//! (`barrier_leftover`, one more round trip), which finds nothing to release
+//! after a fused message. An accepted message runs no such scan.
 use crate::backend::error::BackendError;
 use crate::backend::postgresql::objects::publish_flight::{
     bytes, optional, pack_statements, row_values, Value, PACK, ROWS,
@@ -198,11 +197,20 @@ pub(crate) fn commit(
     // each Branch commits in ONE pipelined transaction (1 WAL flush, shared across
     // all concurrent Branches via PostgreSQL group commit). When concurrent writers
     // hit the same daemon, `upload_pool` runs them in parallel outside the FIFO turn.
-    let parallel_branch_commit = session.upload_pool_enabled() && session.is_writer_busy();
     // Keep same-Branch Commits inside one daemon strictly ordered so two
     // Workspaces on the same Branch never race each other on `upload_pool`.
-    let branch_turn = session.branch_turn(request.branch.as_slice());
-    let _branch_guard = branch_turn.lock().unwrap_or_else(|p| p.into_inner());
+    let branch_turn = session.branch_turns.turn(request.branch.as_slice());
+    let mut branch_guard = branch_turn.lock().unwrap_or_else(|p| p.into_inner());
+    // Decided under the turn. A peer when the writer is busy, so Commits of
+    // different Branches run side by side; but a Branch that raced within the
+    // hot window stays on the writer: on peers a hot Branch made about half of
+    // main's Commits (#389: 16 writers on one Branch from 4 daemons).
+    // A Commit inside a turn this thread holds stays on the writer, where the
+    // nested-turn check applies (as for a pipelined publication).
+    let parallel_branch_commit = session.upload_pool_enabled()
+        && session.is_writer_busy()
+        && !session.admission.held_by_caller().unwrap_or(true)
+        && !crate::backend::postgresql::session::publication::BranchTurns::hot(&branch_guard);
     message.simple(Step::Begin);
     if let Some(batch) = tail {
         for (values, bound) in pack_statements(&batch.packs)? {
@@ -221,14 +229,11 @@ pub(crate) fn commit(
         );
     }
     // Strict lock order everywhere (#389 round-3 item 2):
-    // Packs/Hints (lock-free) -> Store key shared -> Branch key -> Rows/totals shards.
+    // Packs/Hints (lock-free) -> Store key shared -> Branch key -> Head ->
+    // Rows/totals shards. The head is checked first under the Branch key, as
+    // before #389: a writer whose head moved leaves before its rows, so a hot
+    // Branch never holds its key for a publication that rolls back.
     message.simple(Step::Lane);
-    if let Some(batch) = tail {
-        let (values, bound) = row_values(batch)?;
-        let mut values = with(values, &nonce);
-        values.push(Box::new(false));
-        message.statement(Step::Rows, qualified(ROWS), values, bound);
-    }
     let (branch, stack, base) = (
         request.branch.as_slice(),
         record.stack.as_slice(),
@@ -248,6 +253,12 @@ pub(crate) fn commit(
         ],
         17 + 17 + 33 + 33 + 32 + 32,
     );
+    if let Some(batch) = tail {
+        let (values, bound) = row_values(batch)?;
+        let mut values = with(values, &nonce);
+        values.push(Box::new(false));
+        message.statement(Step::Rows, qualified(ROWS), values, bound);
+    }
     // The 17 row values, then the attempt (#776 R1) and the author
     // (#1104): the serial is the statement's own `next_history_serial`.
     let mut row = crate::history::commit_insert_params(&record, 0)?;
@@ -335,6 +346,9 @@ pub(crate) fn commit(
             .map_err(|error| Fused::History(error.into()))?
     };
     session.count_fused(matches!(outcome, Ok(())));
+    if matches!(outcome, Err(Decision::Race)) {
+        *branch_guard = Some(std::time::Instant::now());
+    }
     match outcome {
         Ok(()) => Ok(CommitOutcome::Committed {
             record: Box::new(record),

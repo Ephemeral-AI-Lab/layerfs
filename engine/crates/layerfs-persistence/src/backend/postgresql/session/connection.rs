@@ -500,7 +500,7 @@ pub(crate) struct Session {
     /// its own through a [`super::publication::PublicationLease`]. Kept so that `close` closes
     /// them and `diagnostics` counts their work.
     pub(crate) publication_peers: Arc<Mutex<Vec<std::sync::Weak<Session>>>>,
-    pub(crate) branch_turns: Mutex<HashMap<Vec<u8>, Arc<Mutex<()>>>>,
+    pub(crate) branch_turns: super::publication::BranchTurns,
     /// Publication peers open now, against
     /// [`super::publication::PUBLICATION_PEERS`].
     pub(crate) publication_open: Arc<AtomicUsize>,
@@ -510,9 +510,9 @@ pub(crate) struct Session {
     /// Deferred #813 transaction-pooler probe `(opened_pid, nonce)` checked
     /// by `open_mount_peer` in its initial `read_backend` query (#274 WS5C).
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
-    /// Whether `Session::close` has been called, refusing lazy peer creation.
-    pub(crate) publication_idle: Arc<Mutex<Vec<(Arc<Session>, Instant)>>>,
+    pub(crate) publication_idle: super::publication::IdlePeers,
     pub(crate) publication_reaper: AtomicBool,
+    /// Whether `Session::close` has been called, refusing lazy peer creation.
     pub(crate) closed: Arc<AtomicBool>,
 }
 
@@ -569,22 +569,6 @@ impl Session {
             .unwrap_or(true)
     }
 
-    /// Returns the per-Branch mutex keeping same-Branch Commits ordered inside
-    /// one daemon even when parallel peers run different Branches concurrently.
-    pub(crate) fn branch_turn(&self, branch: &[u8]) -> Arc<Mutex<()>> {
-        let mut map = self
-            .branch_turns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.len() > 64 {
-            map.retain(|k, v| Arc::strong_count(v) > 1 || k.as_slice() == branch);
-        }
-        Arc::clone(
-            map.entry(branch.to_vec())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
-    }
-
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -624,7 +608,7 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
-            branch_turns: Mutex::new(HashMap::new()),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
@@ -678,7 +662,7 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
-            branch_turns: Mutex::new(HashMap::new()),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
@@ -929,7 +913,7 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
-            branch_turns: Mutex::new(HashMap::new()),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),

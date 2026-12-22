@@ -119,7 +119,7 @@ impl Settings {
     }
 
     /// #389 stage F / round-2 D: per-Branch advisory transaction lock taken
-    /// after pack/row writes and before head check/advance, avoiding tuple-lock
+    /// after the pack writes and before the head check and the rows, avoiding tuple-lock
     /// convoys and Store-wide barrier serialization.
     pub(crate) fn branch_lane_row(schema: &str, branch: &[u8]) -> String {
         let (sl_class, sl_key) = store_lane_key(schema);

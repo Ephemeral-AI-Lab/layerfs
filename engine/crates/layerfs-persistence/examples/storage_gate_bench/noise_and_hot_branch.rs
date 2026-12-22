@@ -18,6 +18,12 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+/// One statement of a pipelined transaction, and whether it has finished.
+type PipelinedStep<'a> = (
+    Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + 'a>>,
+    bool,
+);
+
 use sha2::{Digest, Sha256};
 
 const SCHEMA_V7: &str = include_str!("../../sql/postgresql/schema/store.sql");
@@ -484,7 +490,7 @@ fn run_commit_worker(
                     // Old CAS mode: lock branch row, check expected head, fail if moved
                     client.batch_execute(&format!(
                         "SELECT 1 FROM {schema}.branch WHERE branch_id = decode('{}','hex') FOR NO KEY UPDATE",
-                        branch_id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                        branch_id.iter().fold(String::new(), |hex, b| hex + &format!("{b:02x}"))
                     ))?;
                     let cur_head: Option<Vec<u8>> = client
                         .query_one(
@@ -547,15 +553,9 @@ fn run_commit_worker(
     stats
 }
 
-struct NoisePipeline<'a>(
-    Vec<(
-        Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + 'a>>,
-        bool,
-    )>,
-    Option<tokio_postgres::Error>,
-);
+struct NoisePipeline<'a>(Vec<PipelinedStep<'a>>, Option<tokio_postgres::Error>);
 
-impl<'a> Future for NoisePipeline<'a> {
+impl Future for NoisePipeline<'_> {
     type Output = Result<(), tokio_postgres::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -735,7 +735,7 @@ fn run_commit_worker_pipelined(
                 let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_full);
                 let f_end = client.execute(&end_stmt, &[]);
 
-                let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                let futs: Vec<PipelinedStep<'_>> = vec![
                     (Box::pin(async { f_begin.await.map(|_| ()) }), false),
                     (Box::pin(async { f_sl.await.map(|_| ()) }), false),
                     (Box::pin(async { f_pack.await.map(|_| ()) }), false),
@@ -755,7 +755,7 @@ fn run_commit_worker_pipelined(
                 let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_slim);
                 let f_end = client.execute(&end_stmt, &[]);
 
-                let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                let futs: Vec<PipelinedStep<'_>> = vec![
                     (Box::pin(async { f_begin.await.map(|_| ()) }), false),
                     (Box::pin(async { f_sl.await.map(|_| ()) }), false),
                     (Box::pin(async { f_pack.await.map(|_| ()) }), false),
@@ -774,7 +774,7 @@ fn run_commit_worker_pipelined(
                     let f_pack = client.execute(&pack_stmt, &pack_params);
                     let f_rows = client.execute(&rows_stmt, &row_params);
                     let f_br = client.execute(&br_lock_stmt, &br_params);
-                    let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                    let futs: Vec<PipelinedStep<'_>> = vec![
                         (Box::pin(async { f_begin.await.map(|_| ()) }), false),
                         (Box::pin(async { f_sl.await.map(|_| ()) }), false),
                         (Box::pin(async { f_pack.await.map(|_| ()) }), false),
@@ -789,7 +789,7 @@ fn run_commit_worker_pipelined(
                         tokio::time::sleep(Duration::from_micros(merge_us)).await;
                         let f_commit = client.query_one(&commit_lock_first_stmt, &commit_params_full);
                         let f_end = client.execute(&end_stmt, &[]);
-                        let futs: Vec<(Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>, bool)> = vec![
+                        let futs: Vec<PipelinedStep<'_>> = vec![
                             (Box::pin(async { f_commit.await.map(|_| ()) }), false),
                             (Box::pin(async { f_end.await.map(|_| ()) }), false),
                         ];
@@ -1138,14 +1138,14 @@ pub fn run(args: &[String]) {
     } else {
         let old_n4 = noise == "n4-old";
         let old_n3 = noise == "n3-old";
-        for w in 0..small_writers {
+        for (w, branch) in branches.iter().enumerate().take(small_writers) {
             let h = std::thread::spawn({
                 let (u, s, p, l, b, st, sb, eb) = (
                     url.clone(),
                     schema.clone(),
                     project_id.clone(),
                     base_layer_id.clone(),
-                    branches[w].clone(),
+                    branch.clone(),
                     stop.clone(),
                     start_bar.clone(),
                     end_bar.clone(),

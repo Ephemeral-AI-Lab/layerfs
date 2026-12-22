@@ -97,6 +97,12 @@ impl FusedCounts {
     fn note_race(&self, branch: layerfs_history::BranchId) {
         let now = Instant::now();
         if let Ok(mut map) = self.hot_branches.lock() {
+            // A daemon that touches many Branches keeps only recent racers.
+            if map.len() >= 64 {
+                map.retain(|_, state| {
+                    now.saturating_duration_since(state.last_race) <= HOT_BRANCH_WINDOW
+                });
+            }
             let entry = map.entry(branch).or_insert(HotBranchState {
                 races: 0,
                 last_race: now,

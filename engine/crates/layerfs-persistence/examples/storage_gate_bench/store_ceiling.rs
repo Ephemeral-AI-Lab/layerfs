@@ -20,6 +20,12 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+/// One statement of a pipelined transaction, and whether it has finished.
+type PipelinedStep<'a> = (
+    Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + 'a>>,
+    bool,
+);
+
 use sha2::{Digest, Sha256};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::NoTls;
@@ -471,7 +477,7 @@ pub fn run(args: &[String]) {
     let mut existing_base_packs: Vec<i64> = Vec::new();
     let need_base = cfg.prepopulate_objects > 0 || cfg.read_lookups > 0 || cfg.delta_base_reads > 0;
     if need_base {
-        let base_pack_count = cfg.delta_base_reads.max(1).min(32);
+        let base_pack_count = cfg.delta_base_reads.clamp(1, 32);
         let base_body = vec![0x5Au8; cfg.pack_bytes.max(4096)];
         let base_digest = Sha256::digest(&base_body).to_vec();
         let base_dir = base_body[..24].to_vec();
@@ -929,6 +935,7 @@ fn verify_invariants(admin: &mut postgres::Client, schema: &str) -> (bool, i64, 
     (row.get(0), row.get(1), row.get(2), row.get(3))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker(
     mode: Mode,
     url: &str,
@@ -1268,10 +1275,7 @@ async fn run_worker(
         let f_end = client.execute(&commit_tx_stmt, &[]);
 
         // Drive all 12 statements concurrently in ONE pipelined TCP round-trip!
-        let futs: Vec<(
-            Pin<Box<dyn Future<Output = Result<(), tokio_postgres::Error>> + '_>>,
-            bool,
-        )> = if mode == Mode::V6Main {
+        let futs: Vec<PipelinedStep<'_>> = if mode == Mode::V6Main {
             vec![
                 (Box::pin(async { f_begin.await.map(|_| ()) }), false),
                 (Box::pin(async { f_fence.await.map(|_| ()) }), false),

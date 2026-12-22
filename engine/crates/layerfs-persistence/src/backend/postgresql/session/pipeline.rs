@@ -696,7 +696,8 @@ impl Session {
     /// Runs a pipelined flight on a `#1346` publication peer session outside
     /// the daemon's FIFO writer turn, sharing the `PUBLICATION_PEERS` budget
     /// and full peer session handling (lost replies, reopen, `#813` pooler
-    /// detection). Falls back to the main writer when all peer slots are busy.
+    /// detection). Falls back to the main writer when all peer slots are busy
+    /// or the message does not fit the parallel byte budget.
     pub(crate) fn pipeline_on_upload<T>(
         &self,
         requests: &[Request<'_>],
@@ -714,9 +715,21 @@ impl Session {
         {
             return self.pipeline_judged(requests, release, judge);
         }
+        let bytes = requests
+            .iter()
+            .map(|request| match request {
+                Request::Statement { bytes, .. } => *bytes,
+                Request::Simple(_) => 0,
+            })
+            .sum();
+        // Past the parallel byte budget the message waits for the writer.
+        let Some(claim) = super::publication::ParallelBytes::claim(bytes) else {
+            return self.pipeline_judged(requests, release, judge);
+        };
         let lease = match self.publication_lease() {
             Ok(Some(lease)) => lease,
             Ok(None) | Err(_) => {
+                drop(claim);
                 return self.pipeline_judged(requests, release, judge);
             }
         };
