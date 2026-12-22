@@ -14,7 +14,7 @@
 use crate::lifecycle::{run, unavailable, Fixture};
 use layerfs_os::process::LocalProcess;
 use layerfs_sandbox::{namespaces::Sandbox, Daemon, LaunchRequest, Runtime, SANDBOX_MOUNTS};
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 /// A stub daemon: mounts a tmpfs at `SANDBOX_MOUNTS/<its setup's text>`
 /// with a marker in it, says its listener line and sleeps. The shell stays
@@ -77,8 +77,7 @@ fn two_stores_daemons_share_one_sandbox_and_end_alone_or_together() {
         return;
     }
     let fixture = Fixture::new("daemons");
-    fs::write(&fixture.daemon, STUB).unwrap();
-    fs::set_permissions(&fixture.daemon, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::script::write(&fixture.daemon, STUB, 0o755);
     let provider = fixture.provider().unwrap();
     let launched = fixture.launch(&provider, "two").unwrap();
     let inner = launched.inner().expect("the inner init stage").pid;

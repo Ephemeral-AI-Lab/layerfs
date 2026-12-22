@@ -156,6 +156,15 @@ python3 tools/linux_bundle.py seal --dest "$PWD/target"
 `--dest` must be an absolute path. On an Apple silicon Mac, the steps took
 14 s to 45 s each and the bundle is about 1.4 GB.
 
+The bundle and the programs built for it record the commit they were built
+from and whether the tree differed from it: git's `HEAD` and `git status`.
+To build a tree whose git is not its source, such as a LayerFS export or a
+`git archive` of a commit, set `LAYERFS_BUILD_COMMIT` (the full commit) and
+`LAYERFS_BUILD_DIRTY` (`true` or `false`); git is then not asked. Set the
+same pair for every step above, `seal` included (it refuses steps built as
+another commit), and for the host build of `layerfs-cli` and `layerfs-daemon`
+in step 2, so the command and the bundle name the same commit.
+
 Each build step stops at its time limit (120 s by default, `--timeout` up to 300).
 If a step stops there, run the same command again: Cargo keeps what it already
 built. `fetch` and `runtime` need the network; the other steps run offline.

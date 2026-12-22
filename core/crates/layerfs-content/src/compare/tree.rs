@@ -18,7 +18,7 @@ use crate::filesystem::tree::directory::read::{list_after, visit_after, Director
 use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::format::{CompactDirectory, CompactInodes};
 use crate::filesystem::tree::pages::DirectoryRoot;
-use crate::object::inode_leaf::{InodeKind, InodeValue};
+use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Names one listing request returns.
@@ -104,9 +104,7 @@ pub fn same_value(left: &InodeValue, right: &InodeValue) -> bool {
         && left.metadata_root == right.metadata_root
 }
 
-/// Semantic equality of two values: the strict [`same_value`] check, then —
-/// when only the metadata forms differ — the decoded portable values, so a
-/// root-form row and an inline row of the same logical metadata compare equal.
+/// Semantic equality of two values, including opaque metadata attributes.
 pub fn same_inode(
     reader: &dyn AuthenticatedObjects,
     left: &InodeValue,
@@ -119,36 +117,34 @@ pub fn same_inode(
     if left.kind != right.kind || left.content_root != right.content_root {
         return Ok(false);
     }
-    Ok(crate::filesystem::tree::attribute::read_portable(
+    same_metadata(
         reader,
-        left.metadata_root,
         left.kind,
-        work,
-    )? == crate::filesystem::tree::attribute::read_portable(
-        reader,
+        left.metadata_root,
         right.metadata_root,
-        right.kind,
         work,
-    )?)
+    )
 }
 
-/// Whether two metadata fields decode to the same portable value, with the
-/// strict byte fast path first. Use where the form may differ but the value
-/// must mean the same thing.
+/// Whether two metadata fields have the same portable and opaque attributes.
+/// Rooted forms use canonical tree identity. A mixed pair can be equal only
+/// when the tree contains exactly the two keys represented inline.
 pub fn same_metadata(
     reader: &dyn AuthenticatedObjects,
-    kind: crate::object::inode_leaf::InodeKind,
-    left: crate::object::inode_leaf::InodeMetadata,
-    right: crate::object::inode_leaf::InodeMetadata,
+    kind: InodeKind,
+    left: InodeMetadata,
+    right: InodeMetadata,
     work: &mut crate::filesystem::tree::attribute::AttributeReadWork,
 ) -> ContentResult<bool> {
     if left == right {
         return Ok(true);
     }
-    Ok(
-        crate::filesystem::tree::attribute::read_portable(reader, left, kind, work)?
-            == crate::filesystem::tree::attribute::read_portable(reader, right, kind, work)?,
-    )
+    let (root, inline) = match (left, right) {
+        (InodeMetadata::Root(root), InodeMetadata::Inline(inline))
+        | (InodeMetadata::Inline(inline), InodeMetadata::Root(root)) => (root, inline),
+        _ => return Ok(false),
+    };
+    crate::filesystem::tree::attribute::read::matches_inline(reader, root, kind, inline, work)
 }
 
 /// Every inode whose value differs between two roots, in serial order.
@@ -692,7 +688,7 @@ pub fn root_changes(
         };
         if before.kind == InodeKind::Directory && after.kind == InodeKind::Directory {
             // When the content roots agree, inode_changes already compared
-            // the portable metadata. Binding changes take precedence at a
+            // the metadata. Binding changes take precedence at a
             // path where the directory was moved or replaced.
             if before.metadata_root != after.metadata_root
                 && !entries.contains_key(path)

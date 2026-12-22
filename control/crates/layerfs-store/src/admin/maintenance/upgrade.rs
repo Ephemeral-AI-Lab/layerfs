@@ -218,7 +218,7 @@ pub fn upgrade_with(
     // a PostgreSQL Store connected while its format was older has no
     // project records yet: the upgraded schema now lists them
     let found = match postgres {
-        true => crate::backend::postgresql::connect::record_projects(home, store),
+        true => crate::backend::postgresql::connect::record_projects(home, store).map(|_| ()),
         false => Ok(()),
     };
     Ok([cleaned, projects, found]

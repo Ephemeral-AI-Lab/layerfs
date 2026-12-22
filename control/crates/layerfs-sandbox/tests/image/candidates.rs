@@ -95,13 +95,11 @@ fn a_docker_failure_never_fails_the_listing() {
     assert!(rows.is_empty());
     let scratch = Scratch::new("candidates-down");
     let script = scratch.base.join("docker");
-    std::fs::write(
+    crate::script::write(
         &script,
         "#!/bin/sh\necho 'Cannot connect to the Docker daemon at unix:///x. Is the docker daemon running?' >&2\nexit 1\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let (docker, _) = candidates(&Docker::at(Some(script), None), "arm64", None, &[]);
     assert_eq!(docker.get_text("reason"), Some("not-running"));
     assert!(docker

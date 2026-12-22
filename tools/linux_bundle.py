@@ -60,8 +60,11 @@ where a time limit ended it.
 Each build step records the source inputs it built. `seal` refuses unless all three
 built the inputs the tree has now; it exports the binaries, saves the image, writes
 bundle.json and swaps the finished folder into place. Cargo runs with `--jobs`
-(6 by default). Every build sets LAYERFS_BUILD_COMMIT and LAYERFS_BUILD_DIRTY from
-the clone's git state: the daemon's and the API's build.rs record them.
+(6 by default). Every build sets LAYERFS_BUILD_COMMIT and LAYERFS_BUILD_DIRTY: the
+daemon's and the API's build.rs record them, and bundle.json's `source` names the
+same. They come from the clone's git state, or, when the caller sets both, from the
+caller, and git is not asked: a tree whose git is not its source (a LayerFS export,
+a `git archive`) is built that way.
 """
 
 import argparse
@@ -196,15 +199,31 @@ def operation(record, name):
     return path
 
 
+def given_identity():
+    """The caller's build identity, `(commit, dirty)`, when it sets LAYERFS_BUILD_COMMIT;
+    else None. Checked as the daemon's and the API's build.rs check it: a full 40-hex
+    commit, and LAYERFS_BUILD_DIRTY `true` or `false` beside it."""
+    if "LAYERFS_BUILD_COMMIT" not in os.environ:
+        return None
+    commit, dirty = os.environ["LAYERFS_BUILD_COMMIT"], os.environ.get("LAYERFS_BUILD_DIRTY")
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", commit):
+        raise Refused(f"LAYERFS_BUILD_COMMIT must be a full 40-hex commit, not {commit!r}")
+    if dirty not in ("true", "false"):
+        raise Refused("LAYERFS_BUILD_DIRTY must be true or false beside LAYERFS_BUILD_COMMIT")
+    return commit, dirty == "true"
+
+
 def identity(record):
-    """The build identity the daemon's and the API's build.rs record."""
+    """The build identity the daemon's and the API's build.rs record: the caller's,
+    else the clone's git HEAD and whether anything in the clone differs from it."""
     for name in OVERRIDES:
         if os.environ.get(name):
             raise Refused(f"unset {name}: the build uses the repository's ARMv8 profile (.cargo/config.toml)")
-    return {
-        "LAYERFS_BUILD_COMMIT": git(record["repo"], "rev-parse", "HEAD"),
-        "LAYERFS_BUILD_DIRTY": str(bool(git(record["repo"], "status", "--porcelain"))).lower(),
-    }
+    commit, dirty = given_identity() or (
+        git(record["repo"], "rev-parse", "HEAD"),
+        bool(git(record["repo"], "status", "--porcelain")),
+    )
+    return {"LAYERFS_BUILD_COMMIT": commit, "LAYERFS_BUILD_DIRTY": str(dirty).lower()}
 
 
 def target_volume(record):
@@ -298,8 +317,8 @@ def execute(command, cwd, timeout=None, log=None):
 
 
 def inputs(record):
-    """The build's source: every input file's sha256, their hash, and git's HEAD
-    and whether the inputs differ from it."""
+    """The build's source: every input file's sha256, their hash, and the commit
+    and whether the inputs differ from it: the caller's identity, else git's."""
     root = Path(record["repo"])
     result = {}
     for relative in INPUTS:
@@ -320,9 +339,13 @@ def inputs(record):
                 raise Refused("build inputs need explicit handling of source links: " + str(path))
             result[str(path.relative_to(root))] = digest(path)
     encoded = json.dumps(result, sort_keys=True).encode()
+    head, dirty = given_identity() or (
+        git(root, "rev-parse", "HEAD"),
+        bool(git(root, "status", "--porcelain", "--", *INPUTS)),
+    )
     return {
-        "head": git(root, "rev-parse", "HEAD"),
-        "dirty": bool(git(root, "status", "--porcelain", "--", *INPUTS)),
+        "head": head,
+        "dirty": dirty,
         "files": result,
         "sha256": hashlib.sha256(encoded).hexdigest(),
     }
@@ -404,7 +427,7 @@ def build(record, step, profile, timeout):
     path = steps_file(record, profile)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     steps = read_steps(record, profile)
-    source = {"head": before["head"], "sha256": before["sha256"]}
+    source = {"head": before["head"], "dirty": before["dirty"], "sha256": before["sha256"]}
     steps[step] = {"source": source, "command": command, "seconds": seconds, "at": timestamp()}
     write(path, steps)
     write(receipt / "receipt.json", {"status": "built", "step": step, **steps[step]})
@@ -672,6 +695,14 @@ def seal(record, profile, image, dest, timeout):
     stale = [s for s in STEPS if steps[s]["source"]["sha256"] != now["sha256"]]
     if stale:
         raise Refused("the source changed since these steps built; build them again: " + ", ".join(stale))
+    # the binaries carry the identity they were built with: bundle.json must name that one
+    built_as = {s: (steps[s]["source"].get("head"), steps[s]["source"].get("dirty")) for s in STEPS}
+    other = [s for s in STEPS if built_as[s] != (now["head"], now["dirty"])]
+    if other:
+        raise Refused(
+            "these steps were built as another commit or dirty state than the source's now"
+            " (LAYERFS_BUILD_COMMIT, LAYERFS_BUILD_DIRTY or git); build them again: " + ", ".join(other)
+        )
     image = image or record["images"]["sandbox"]
     name = "linux-" + arch(record["images"]["build"])
     parent = bundle_root(dest)
