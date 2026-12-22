@@ -17,7 +17,7 @@ pub use super::verify::decode::decode_references;
 pub use crate::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
 pub use access::{
     default_verified_fallbacks, lengths_known_or_asked, verify_default_fallback,
-    AuthenticatedObjects,
+    AuthenticatedObjects, SharedSlice,
 };
 pub use codec::{
     canonical_len, decode_bytes_object, encode_bytes_object, encode_bytes_object_to, BYTES_KIND,

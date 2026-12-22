@@ -8,6 +8,7 @@
 
 use std::io::Write;
 use std::ops::Range;
+use std::sync::Arc;
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -15,12 +16,12 @@ use crate::error::{ContentError, ContentResult};
 use crate::file::content::{self, FileContent};
 use crate::file::mapping::{self, FileState};
 use crate::object::batch::ReadBudget;
-use crate::object::{AuthenticatedObjects, ObjectId};
+use crate::object::{AuthenticatedObjects, ObjectId, SharedSlice};
 
 /// Immutable, already-authenticated base of one operation.
 pub struct FileView {
     root: ObjectId,
-    canonical: Vec<u8>,
+    canonical: Arc<Vec<u8>>,
     content: FileContent,
 }
 
@@ -34,7 +35,7 @@ impl FileView {
         scope.run(|open| {
             let canonical = open
                 .child("edit.base_read")
-                .run(|_| reader.read_canonical(root))?;
+                .run(|_| reader.read_canonical_shared(root))?;
             Self::from_canonical(root, canonical)
         })
     }
@@ -42,7 +43,11 @@ impl FileView {
     /// Classifies a base root already read: `canonical` must be the
     /// authenticated canonical bytes of `root`, as a provider returned them,
     /// for a caller that read several roots in one demand.
-    pub fn from_canonical(root: ObjectId, canonical: Vec<u8>) -> ContentResult<Self> {
+    pub fn from_canonical(
+        root: ObjectId,
+        canonical: impl Into<Arc<Vec<u8>>>,
+    ) -> ContentResult<Self> {
+        let canonical = canonical.into();
         let content = content::classify(&canonical)?;
         Ok(Self {
             root,
@@ -95,6 +100,34 @@ impl FileView {
         }
     }
 
+    /// A logical range of a whole-file base, as a slice of the body this view
+    /// holds and shares with the provider that answered it (#393): `None`
+    /// for a chunked base, whose bytes lie in its chunks. The range is
+    /// checked as [`Self::read_range_within`] checks it.
+    pub fn whole_file_slice(&self, range: Range<u64>) -> ContentResult<Option<SharedSlice>> {
+        match self.content {
+            FileContent::WholeFile { .. } => {}
+            FileContent::Chunked(_) => return Ok(None),
+        }
+        if range.start > range.end || range.end > self.logical_len() {
+            return Err(ContentError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                length: self.logical_len(),
+            });
+        }
+        let payload = self
+            .whole_file_bytes()?
+            .ok_or(ContentError::WrongLogicalRole)?;
+        let at = self.canonical.len() - payload.len();
+        SharedSlice::new(
+            self.canonical.clone(),
+            at + range.start as usize..at + range.end as usize,
+        )
+        .map(Some)
+        .ok_or(ContentError::InvalidRecord("whole-file range"))
+    }
+
     /// Reads one logical base range, appending it to `sink`.
     ///
     /// The caller supplies the timing scope the navigation and payload waves run
@@ -108,6 +141,40 @@ impl FileView {
         scope: &TimingScope<'_, Active>,
     ) -> ContentResult<()> {
         self.read_range_within(reader, range, sink, ReadBudget::STREAM, scope)
+    }
+
+    /// Reads one logical range as shared bodies: one for a whole file, one
+    /// per demanded chunk range for a chunked file. The range is checked as
+    /// [`Self::read_range_within`] checks it.
+    pub fn read_shared_range(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<Vec<SharedSlice>> {
+        if range.start > range.end || range.end > self.logical_len() {
+            return Err(ContentError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                length: self.logical_len(),
+            });
+        }
+        if range.start == range.end {
+            return Ok(Vec::new());
+        }
+        match self.content {
+            FileContent::WholeFile { .. } => {
+                let slice = self
+                    .whole_file_slice(range)?
+                    .ok_or(ContentError::WrongLogicalRole)?;
+                Ok(vec![slice])
+            }
+            FileContent::Chunked(state) => {
+                let mut output = Vec::new();
+                mapping::read_shared_range(reader, state, range, &mut output, scope)?;
+                Ok(output)
+            }
+        }
     }
 
     /// [`Self::read_range`] within `budget`: [`ReadBudget::SMALL`] for a

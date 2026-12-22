@@ -116,7 +116,7 @@ impl Source for Rows {
             .ok_or(StorageError::Integrity("pack"))?;
         Ok(PackAcquisition::Whole {
             info: Some(pack.info),
-            body: pack.body.to_vec(),
+            body: Arc::new(pack.body.to_vec()),
         })
     }
     fn inode_values(&self, ordinals: &[u32]) -> StorageResult<Vec<[u8; 73]>> {

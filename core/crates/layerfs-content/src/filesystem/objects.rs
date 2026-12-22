@@ -11,6 +11,7 @@
 
 use crate::error::ContentResult;
 use crate::object::{AuthenticatedObjects, FinalizedConsumer, FinalizedObject, ObjectId};
+use std::sync::Arc;
 
 /// Objects one authenticated read wave may demand through a filesystem operation.
 ///
@@ -120,8 +121,8 @@ impl<'a> FilesystemObjects<'a> {
     }
 
     /// Reads one authenticated canonical object and charges it.
-    pub fn read(&mut self, id: ObjectId) -> ContentResult<Vec<u8>> {
-        let canonical = self.reader.read_canonical(id)?;
+    pub fn read(&mut self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
+        let canonical = self.reader.read_canonical_shared(id)?;
         self.note_read(1, canonical.len() as u64);
         Ok(canonical)
     }
@@ -133,7 +134,7 @@ impl<'a> FilesystemObjects<'a> {
     /// rather than whatever slice a caller happens to pass. The provider's own
     /// ceiling is the same figure, so a wave this boundary accepts is one the
     /// storage side accepts too.
-    pub fn read_batch(&mut self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+    pub fn read_batch(&mut self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         self.read_from(self.reader, ids)
     }
 
@@ -141,14 +142,14 @@ impl<'a> FilesystemObjects<'a> {
         &mut self,
         reader: &'a dyn AuthenticatedObjects,
         ids: &[ObjectId],
-    ) -> ContentResult<Vec<Vec<u8>>> {
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         if ids.len() > MAXIMUM_READ_DEMANDS {
             return Err(crate::error::ContentError::ObjectLimitExceeded {
                 limit: MAXIMUM_READ_DEMANDS,
                 actual: ids.len(),
             });
         }
-        let values = reader.read_canonical_batch(ids)?;
+        let values = reader.read_canonical_shared_batch(ids)?;
         if values.len() != ids.len() {
             return Err(crate::error::ContentError::BatchCardinality {
                 requested: ids.len(),
@@ -163,7 +164,7 @@ impl<'a> FilesystemObjects<'a> {
     }
 
     /// Reads a bounded cohort of known base pages.
-    pub(crate) fn read_base_pages(&mut self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+    pub(crate) fn read_base_pages(&mut self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         self.read_from(self.base_reader(), ids)
     }
 
@@ -186,8 +187,9 @@ impl<'a> FilesystemObjects<'a> {
 
 /// Reads namespace pages already authenticated and held for the exact base,
 /// then sends only misses to the ordinary provider. It does not admit
-/// canonical bytes into the resident cache. Accepted Save reads use a
-/// separate capability.
+/// canonical bytes into the resident cache: a page the base holds is lent as
+/// the body its cache holds (#393). Accepted Save reads use a separate
+/// capability.
 pub struct BasePageReader<'a> {
     cache: &'a dyn AuthenticatedObjects,
     provider: &'a dyn AuthenticatedObjects,
@@ -201,17 +203,15 @@ impl<'a> BasePageReader<'a> {
     ) -> Self {
         Self { cache, provider }
     }
-}
 
-const BASE_RESIDENT_BYTES: usize = 2 * 1024 * 1024;
-
-impl AuthenticatedObjects for BasePageReader<'_> {
-    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+    /// `ids` from the resident base, within `bound` canonical bytes, the rest
+    /// from the ordinary provider.
+    fn shared(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         let bound = ids
             .len()
             .saturating_mul(crate::filesystem::limits::MAXIMUM_PAGE_BYTES)
             .min(BASE_RESIDENT_BYTES);
-        let values = self.cache.cached_canonical_batch(ids, bound)?;
+        let values = self.cache.cached_canonical_shared_batch(ids, bound)?;
         if values.len() != ids.len() {
             return Err(crate::ContentError::BatchCardinality {
                 requested: ids.len(),
@@ -226,7 +226,7 @@ impl AuthenticatedObjects for BasePageReader<'_> {
         let mut fetched = if missing.is_empty() {
             Vec::new()
         } else {
-            self.provider.read_canonical_batch(&missing)?
+            self.provider.read_canonical_shared_batch(&missing)?
         }
         .into_iter();
         if fetched.len() != missing.len() {
@@ -245,10 +245,27 @@ impl AuthenticatedObjects for BasePageReader<'_> {
         }
         Ok(result)
     }
+}
+
+const BASE_RESIDENT_BYTES: usize = 2 * 1024 * 1024;
+
+impl AuthenticatedObjects for BasePageReader<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        Ok(self.shared(ids)?.into_iter().map(owned).collect())
+    }
+
+    fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        self.shared(ids)
+    }
 
     fn decoded_pages(&self) -> Option<&super::tree::pages::decoded::DecodedPages> {
         self.cache.decoded_pages()
     }
+}
+
+/// A shared body as the owned bytes an ordinary read answers.
+fn owned(body: Arc<Vec<u8>>) -> Vec<u8> {
+    Arc::try_unwrap(body).unwrap_or_else(|body| body.as_ref().clone())
 }
 
 /// Coarse phase scopes for one filesystem operation.

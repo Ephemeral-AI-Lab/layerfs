@@ -6,7 +6,10 @@ use layerfs_content::file::mapping::{
     decode_file_state, emit_file_state, ExtentBuilder, PageCache, RangeCursor, MAX_ENTRIES,
     READ_NAVIGATION_CACHE_PAGES,
 };
-use layerfs_content::{read_all, read_range, ConstructionPolicy, ContentError, ObjectRole};
+use layerfs_content::{
+    read_all, read_range, ConstructionPolicy, ContentError, FileView, ObjectRole,
+};
+use std::sync::Arc;
 use support::{
     build_file, disabled_scope, mapping_page_sizes, noise, patterned, read_back, repeat,
     CountingStore, MemoryStore, PoisonedStore,
@@ -122,6 +125,68 @@ fn whole_file_root_rejects_a_range_beyond_its_payload() {
     assert!(matches!(
         error,
         ContentError::InvalidRange { length: 1000, .. }
+    ));
+}
+
+/// A whole-file view answers a range as a slice of the body it was opened
+/// with, and with the bytes a range read emits; a chunked view has none.
+#[test]
+fn whole_file_slice_is_a_range_of_the_body_it_shares() {
+    let (store, constructed) = build_file(&patterned(1_000));
+    let body = Arc::new(store.canonical(constructed.root).unwrap().to_vec());
+    let view = FileView::from_canonical(constructed.root, Arc::clone(&body)).unwrap();
+    for range in [0..1_000, 2..6, 998..1_000, 4..4] {
+        let slice = view.whole_file_slice(range.clone()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(slice.body(), &body), "range {range:?}");
+        let mut emitted = Vec::new();
+        disabled_scope(|scope| view.read_range(&store, range.clone(), &mut emitted, scope))
+            .unwrap();
+        assert_eq!(slice.as_slice(), emitted, "range {range:?}");
+    }
+    let inverted = std::ops::Range { start: 7, end: 3 };
+    for range in [inverted, 0..1_001] {
+        assert!(
+            matches!(
+                view.whole_file_slice(range.clone()),
+                Err(ContentError::InvalidRange { .. })
+            ),
+            "range {range:?}"
+        );
+    }
+    let (store, constructed, _) = chunked(200_000);
+    let chunks = FileView::from_canonical(
+        constructed.root,
+        store.canonical(constructed.root).unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(chunks.whole_file_slice(0..4).unwrap().is_none());
+
+    let whole = disabled_scope(|scope| view.read_shared_range(&store, 2..6, scope)).unwrap();
+    assert_eq!(whole.len(), 1);
+    assert!(Arc::ptr_eq(whole[0].body(), &body));
+    let shared =
+        disabled_scope(|scope| chunks.read_shared_range(&store, 0..40_000, scope)).unwrap();
+    let flattened: Vec<u8> = shared
+        .iter()
+        .flat_map(|slice| slice.as_slice().iter().copied())
+        .collect();
+    let mut legacy = Vec::new();
+    disabled_scope(|scope| chunks.read_range(&store, 0..40_000, &mut legacy, scope)).unwrap();
+    assert_eq!(flattened, legacy);
+    for (base, len) in [(&view, view.logical_len()), (&chunks, chunks.logical_len())] {
+        let empty =
+            disabled_scope(|scope| base.read_shared_range(&store, len..len, scope)).unwrap();
+        assert!(empty.is_empty());
+        assert!(matches!(
+            disabled_scope(|scope| base.read_shared_range(&store, len + 1..len + 1, scope)),
+            Err(ContentError::InvalidRange { .. })
+        ));
+    }
+    assert!(matches!(
+        disabled_scope(|scope| {
+            chunks.read_shared_range(&store, std::ops::Range { start: 7, end: 3 }, scope)
+        }),
+        Err(ContentError::InvalidRange { .. })
     ));
 }
 

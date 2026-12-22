@@ -17,7 +17,7 @@ pub(crate) fn run(tx: &Transaction<'_>, batch: &Publication) -> Result<Published
     // Both actual limits constrain one statement. SQL size is bounded conservatively.
     let limit = tx
         .input_limit(6, 192, 32)?
-        .min(layerfs_storage::policy::BATCH_OBJECT_LIMIT);
+        .min(Transaction::STATEMENT_ROW_LIMIT);
     let mut remaining = batch.objects.as_slice();
     while !remaining.is_empty() {
         // Stable powers of two reuse prepared statements without padding rows.
@@ -94,7 +94,7 @@ fn write_packs(tx: &Transaction<'_>, packs: &[PublishedPack]) -> Result<(), Back
     const ROW: &str = "(?,?,?,?,?)";
     let limit = tx
         .input_limit(5, PREFIX.len(), ROW.len() + 1)?
-        .min(layerfs_storage::policy::BATCH_OBJECT_LIMIT);
+        .min(Transaction::STATEMENT_ROW_LIMIT);
     let mut remaining = packs;
     while !remaining.is_empty() {
         // rusqlite's safe BLOB binding copies into SQLite. Keep the aggregate

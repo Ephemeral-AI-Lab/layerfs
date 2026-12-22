@@ -7,7 +7,7 @@ use crate::{
         assemble_consuming, build_group,
         layout::{self, EncodedGroup, PackLane},
     },
-    policy::{BATCH_OBJECT_LIMIT, PACK_LIMIT},
+    policy::PACK_LIMIT,
     port::PublishedPack,
 };
 use layerfs_content::{ObjectId, ObjectRole};
@@ -39,6 +39,9 @@ struct Queue {
     bytes: usize,
     rows: usize,
 }
+/// The most member rows the queues hold at once: a page of its own, apart
+/// from the pending wave's object bound.
+const PACK_QUEUE_ROW_LIMIT: usize = 512;
 pub(crate) struct Sealed {
     pub(crate) pack: PublishedPack,
     pub(super) members: Vec<(ObjectLocation, Member)>,
@@ -237,7 +240,7 @@ impl Packer {
             lane,
             PackLane::Ordinary | PackLane::Chunk | PackLane::WholeFile
         ) && bytes <= PACK_LIMIT
-            && rows <= BATCH_OBJECT_LIMIT;
+            && rows <= PACK_QUEUE_ROW_LIMIT;
         // Independent lanes share the original single queue's byte/row budget.
         // Charge each live lane's framing too; a lane switch need not seal the
         // preceding partially filled pack or allocate a larger buffering window.
@@ -258,7 +261,7 @@ impl Packer {
         let queued_rows: usize = self.queued.iter().map(|queue| queue.rows).sum();
         if !queueable
             || charged.saturating_add(bytes).saturating_add(framing) > PACK_LIMIT
-            || queued_rows.saturating_add(rows) > BATCH_OBJECT_LIMIT
+            || queued_rows.saturating_add(rows) > PACK_QUEUE_ROW_LIMIT
         {
             self.flush(next, end)?;
         }

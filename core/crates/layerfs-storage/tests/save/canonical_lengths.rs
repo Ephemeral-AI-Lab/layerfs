@@ -4,7 +4,7 @@
 //! it acquires a pack.
 use crate::metadata;
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
-use layerfs_storage::{Storage, StorageError};
+use layerfs_storage::{policy, Storage, StorageError};
 use std::sync::Arc;
 
 /// `count` distinct objects of `size` bytes each.
@@ -118,19 +118,33 @@ fn finish_after(between: Between) -> (Vec<(&'static str, usize)>, usize) {
     let metadata = stored(&stored_objects);
     let storage = Storage::new(metadata.clone()).unwrap();
     let save = storage.begin_save().unwrap();
-    // More than one batch of 512: the first batch's objects move into the
-    // packer, the rest stay pending.
-    let pending = objects(600, 2_500);
+    // More than one batch: the first batch's objects move into the packer,
+    // the rest stay pending.
+    let pending = objects(600.max(policy::BATCH_OBJECT_LIMIT + 1), 2_500);
     for object in &pending {
         save.accept(object.clone()).unwrap();
     }
-    let ids: Vec<ObjectId> = pending
+    let limit = storage.capacities().read_objects - stored_objects.len();
+    let sampled: Vec<&FinalizedObject> = if pending.len() <= limit {
+        pending.iter().collect()
+    } else {
+        let head = limit / 2;
+        let tail = limit - head;
+        pending
+            .iter()
+            .take(head)
+            .chain(pending[pending.len() - tail..].iter())
+            .collect()
+    };
+    let ids: Vec<ObjectId> = sampled
         .iter()
+        .copied()
         .chain(&stored_objects)
         .map(FinalizedObject::id)
         .collect();
-    let expected: Vec<usize> = pending
+    let expected: Vec<usize> = sampled
         .iter()
+        .copied()
         .chain(&stored_objects)
         .map(FinalizedObject::canonical_len)
         .collect();

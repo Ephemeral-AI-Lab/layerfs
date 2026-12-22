@@ -10,7 +10,7 @@ use layerfs_content::filesystem::{
     PathName, Resolved, SymlinkTarget,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, FileView};
+use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, FileView, SharedSlice};
 use layerfs_telemetry::timer::Timing;
 use std::{io::Write, sync::Arc};
 
@@ -335,7 +335,7 @@ impl BaseView {
         if value.kind != InodeKind::Symlink {
             return Err(ContentError::WrongLogicalRole);
         }
-        SymlinkTarget::decode(&self.client.read_canonical(value.content_root)?)
+        SymlinkTarget::decode(&self.client.read_canonical_shared(value.content_root)?)
     }
     pub fn stat(&self, serial: u64) -> WorkspaceResult<BaseStat> {
         self.stat_with_lengths(serial, self.client.as_ref())
@@ -359,7 +359,7 @@ impl BaseView {
         let logical_len = match value.kind {
             InodeKind::RegularFile => lengths.file_length(value.content_root)?,
             InodeKind::Symlink => {
-                SymlinkTarget::decode(&self.client.read_canonical(value.content_root)?)?
+                SymlinkTarget::decode(&self.client.read_canonical_shared(value.content_root)?)?
                     .as_bytes()
                     .len() as u64
             }
@@ -384,16 +384,16 @@ impl BaseView {
             .flatten();
         (Some(value), length)
     }
-    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) when
-    /// this view uses a memory-only client. Returns `Ok(None)` when absent,
-    /// oversized, or chunked; errors propagate.
+    /// A range of a resident whole-file payload (`<= 64 KiB`), as a slice of
+    /// the cached body, when this view uses a memory-only client. Returns
+    /// `Ok(None)` when absent, oversized, or chunked; errors propagate.
     pub(crate) fn resident_whole_file(
         &self,
         serial: u64,
         value: InodeValue,
         offset: u64,
         length: u32,
-    ) -> ContentResult<Option<(Vec<u8>, u64)>> {
+    ) -> ContentResult<Option<(SharedSlice, u64)>> {
         if value.kind != InodeKind::RegularFile || length > 128 * 1024 {
             return Ok(None);
         }
@@ -504,7 +504,7 @@ impl BaseRead {
     /// [`CanonicalClient::read_ahead`]) and records where that stopped;
     /// those bytes are not written. A failure there fails this read like any
     /// other Store failure.
-    pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
+    fn prepare(&self) -> ContentResult<()> {
         if self.start < self.end {
             if let Ok(Some(state)) = self.file.file_state() {
                 if let Some(ahead) = self.client.read_through(
@@ -519,10 +519,35 @@ impl BaseRead {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
+        self.prepare()?;
         Timing::disabled("base.read", |scope| {
             self.file
                 .read_range(self.client.as_ref(), self.start..self.end, sink, scope)
         })
         .0
+    }
+    /// The planned range as one reply body (#393). One demanded range is
+    /// retained as its shared body; several are flattened once for the reply.
+    pub fn shared(&self) -> ContentResult<SharedSlice> {
+        self.prepare()?;
+        let mut slices = Timing::disabled("base.read", |scope| {
+            self.file
+                .read_shared_range(self.client.as_ref(), self.start..self.end, scope)
+        })
+        .0?;
+        if slices.len() == 1 {
+            return slices
+                .pop()
+                .ok_or(ContentError::InvalidRecord("shared reply"));
+        }
+        let mut data = Vec::with_capacity(self.length() as usize);
+        for slice in slices {
+            data.extend_from_slice(slice.as_slice());
+        }
+        Ok(data.into())
     }
 }

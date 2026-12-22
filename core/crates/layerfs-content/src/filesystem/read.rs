@@ -83,7 +83,7 @@ impl<'a> FilesystemRead<'a> {
         reader: &'a dyn AuthenticatedObjects,
         root: FilesystemRootId,
     ) -> ContentResult<Self> {
-        let canonical = reader.read_canonical(root.0)?;
+        let canonical = reader.read_canonical_shared(root.0)?;
         Ok(Self {
             reader,
             root: FilesystemRoot::decode(&canonical)?,
@@ -246,7 +246,9 @@ impl<'a> FilesystemRead<'a> {
         if resolved.value.kind != InodeKind::Symlink {
             return Err(ContentError::WrongLogicalRole);
         }
-        let canonical = self.reader.read_canonical(resolved.value.content_root)?;
+        let canonical = self
+            .reader
+            .read_canonical_shared(resolved.value.content_root)?;
         SymlinkTarget::decode(&canonical)
     }
 
@@ -278,7 +280,7 @@ impl<'a> FilesystemRead<'a> {
         if value.kind != InodeKind::Symlink {
             return Err(ContentError::WrongLogicalRole);
         }
-        SymlinkTarget::decode(&self.reader.read_canonical(value.content_root)?)
+        SymlinkTarget::decode(&self.reader.read_canonical_shared(value.content_root)?)
     }
 
     /// Reads one attribute value with an explicit byte bound.

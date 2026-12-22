@@ -21,10 +21,19 @@
 //! read the bytes and verify each against its id; a provider that already
 //! hashes what it returns, as the Store bridge does, overrides them and
 //! hands that result on, so the bytes are hashed once.
+//!
+//! A reader that keeps what it read, a cache above a provider, asks the
+//! `read_canonical_shared_*` forms instead (#393). They answer the same
+//! bytes as one reference-counted body, so a reader that finds an object
+//! there takes a reference to it and copies nothing. Their defaults wrap
+//! what the ordinary forms return; a provider that hands back fresh bytes
+//! implements none of them.
 
 use layerfs_telemetry::timer::TimingScope;
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::sync::Arc;
 
 use crate::error::{ContentError, ContentResult};
 use crate::object::{ObjectId, VerifiedObject};
@@ -48,6 +57,43 @@ pub fn verify_default_fallback(
 ) -> ContentResult<VerifiedObject> {
     DEFAULT_VERIFIED_FALLBACKS.with(|count| count.set(count.get().saturating_add(1)));
     VerifiedObject::verify(expected, bytes)
+}
+
+/// A range of one canonical body, shared with every other holder of it
+/// (#393): a reply keeps the bytes its object was read into, which the
+/// provider's cache holds too, instead of a copy of the range.
+#[derive(Clone, Debug)]
+pub struct SharedSlice {
+    body: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl SharedSlice {
+    /// `range` of `body`, or `None` when the range leaves the body.
+    pub fn new(body: Arc<Vec<u8>>, range: Range<usize>) -> Option<Self> {
+        body.get(range.clone())?;
+        Some(Self { body, range })
+    }
+
+    /// The range's bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.body[self.range.clone()]
+    }
+
+    /// The whole body the range is a slice of.
+    pub fn body(&self) -> &Arc<Vec<u8>> {
+        &self.body
+    }
+}
+
+impl From<Vec<u8>> for SharedSlice {
+    fn from(body: Vec<u8>) -> Self {
+        let end = body.len();
+        Self {
+            body: Arc::new(body),
+            range: 0..end,
+        }
+    }
 }
 
 /// Reads authenticated canonical objects for a construction or a logical read.
@@ -127,8 +173,96 @@ pub trait AuthenticatedObjects {
         scope: TimingScope<'_>,
     ) -> ContentResult<Vec<Vec<u8>>> {
         let values = self.read_canonical_batch_scoped(ids, scope)?;
-        within(&values, bytes)?;
+        within(values.iter().map(|value| value.len()), bytes)?;
         Ok(values)
+    }
+
+    /// [`Self::read_canonical_batch`] as bodies every reader of them shares
+    /// (#393). A provider that keeps what it read overrides this and hands on
+    /// its own body; the default wraps the body the read returned.
+    fn read_canonical_shared_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        Ok(self
+            .read_canonical_batch(ids)?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+
+    /// [`Self::read_canonical_batch_scoped`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn read_canonical_shared_batch_scoped(
+        &self,
+        ids: &[ObjectId],
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        Ok(self
+            .read_canonical_batch_scoped(ids, scope)?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+
+    /// [`Self::cached_canonical_batch`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn cached_canonical_shared_batch(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+    ) -> ContentResult<Vec<Option<Arc<Vec<u8>>>>> {
+        Ok(self
+            .cached_canonical_batch(ids, bytes)?
+            .into_iter()
+            .map(|value| value.map(Arc::new))
+            .collect())
+    }
+
+    /// [`Self::read_canonical_batch_within`] as [`Self::read_canonical_shared_batch`]
+    /// gives the bodies.
+    fn read_canonical_shared_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Vec<Arc<Vec<u8>>>> {
+        let values = self.read_canonical_batch_within(ids, bytes, scope)?;
+        Ok(values.into_iter().map(Arc::new).collect())
+    }
+
+    /// [`Self::read_canonical`] as [`Self::read_canonical_shared_batch`] gives
+    /// the bodies.
+    fn read_canonical_shared(&self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
+        let mut values = self.read_canonical_shared_batch(std::slice::from_ref(&id))?;
+        if values.len() != 1 {
+            return Err(ContentError::BatchCardinality {
+                requested: 1,
+                returned: values.len(),
+            });
+        }
+        values.pop().ok_or(ContentError::BatchCardinality {
+            requested: 1,
+            returned: 0,
+        })
+    }
+
+    /// [`Self::read_canonical_scoped`] as [`Self::read_canonical_shared_batch_scoped`]
+    /// gives the bodies.
+    fn read_canonical_shared_scoped(
+        &self,
+        id: ObjectId,
+        scope: TimingScope<'_>,
+    ) -> ContentResult<Arc<Vec<u8>>> {
+        let mut values =
+            self.read_canonical_shared_batch_scoped(std::slice::from_ref(&id), scope)?;
+        if values.len() != 1 {
+            return Err(ContentError::BatchCardinality {
+                requested: 1,
+                returned: values.len(),
+            });
+        }
+        values.pop().ok_or(ContentError::BatchCardinality {
+            requested: 1,
+            returned: 0,
+        })
     }
 
     /// [`Self::read_canonical_batch`] as objects that carry the identity
@@ -253,11 +387,10 @@ fn verified(ids: &[ObjectId], values: Vec<Vec<u8>>) -> ContentResult<Vec<Verifie
         .collect()
 }
 
-/// Refuses `values` whose canonical bytes add up to more than `bytes`.
-fn within(values: &[Vec<u8>], bytes: usize) -> ContentResult<()> {
-    let total = values
-        .iter()
-        .try_fold(0_usize, |total, value| total.checked_add(value.len()))
+/// Refuses values whose canonical bytes add up to more than `bytes`.
+fn within(mut lengths: impl Iterator<Item = usize>, bytes: usize) -> ContentResult<()> {
+    let total = lengths
+        .try_fold(0_usize, |total, length| total.checked_add(length))
         .ok_or(ContentError::LengthOverflow)?;
     if total > bytes {
         return Err(ContentError::ObjectLimitExceeded {
