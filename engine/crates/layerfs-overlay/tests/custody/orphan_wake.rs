@@ -257,6 +257,69 @@ fn lookup_and_unlink(db: &Overlay, mount: KernelMount, source: BaseSource, seria
     db.reply_attempted(p).unwrap();
 }
 
+/// FORGET can release the last lookup after capture but before construction
+/// acquires its reader. The first release job and later maintenance turns
+/// must both leave the sealed inode and all its payload intact.
+#[test]
+fn forget_before_the_first_reader_preserves_the_sealed_file() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([174; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let mut file = File::new(&db, source, 7, Vec::new());
+    // More cells than a single retirement page can drop.
+    let bytes = vec![0x5a; READ_WINDOW];
+    file.write(0, &bytes);
+    db.release_base_source(source).unwrap();
+    let capture = db.capture().unwrap();
+
+    let source = db.acquire_base_source(2).unwrap();
+    lookup_and_unlink(&db, mount, source, 7, bytes.len() as u64);
+    db.release_base_source(source).unwrap();
+    db.kernel_forget(mount, 7, 1).unwrap();
+    assert!(idle(&db));
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    let inode = db.reader_inode(reader, 7).unwrap().expect("sealed inode");
+    assert_eq!((inode.nlink, inode.size), (1, bytes.len() as u64));
+    let read = db.read_captured(reader, 7, 0, READ_WINDOW as u32).unwrap();
+    assert!(read.unwrap().data == bytes, "lost sealed bytes");
+    assert_eq!(db.inode(7).unwrap().unwrap().nlink, 0);
+
+    db.release_captured_reader(reader).unwrap();
+    assert!(idle(&db));
+    assert!(db.captured_read(capture, 7, 0, 1).unwrap().is_some());
+    db.install(capture, [175; 32]).unwrap();
+    assert!(idle(&db));
+    let end = db.resources().unwrap().counts;
+    assert_eq!((end.payload_cells, end.maintenance_targets), (0, 0));
+}
+
+#[test]
+fn retirement_wakes_when_a_capture_ends_without_a_reader() {
+    for closed in [false, true] {
+        let temp = Temp::new();
+        let db = temp.db();
+        db.open_workspace([176; 32]).unwrap();
+        let (file, capture, _) = sealed(&db, false);
+        let open = unlink(&db, &file, true).unwrap();
+        db.close_file(open).unwrap();
+        assert!(idle(&db));
+        let held = db.resources().unwrap().counts;
+        assert_eq!((held.payload_cells, held.maintenance_targets), (1, 1));
+
+        if closed {
+            db.close().unwrap();
+            db.release_closed_capture(capture).unwrap();
+        } else {
+            db.resolve_failed_capture(capture).unwrap();
+        }
+        assert!(idle(&db));
+        let end = db.resources().unwrap().counts;
+        assert_eq!((end.payload_cells, end.maintenance_targets), (0, 0));
+    }
+}
+
 #[test]
 fn deferred_orphan_across_commit_generation_move_and_generation_held() {
     // 1) Commit (capture + install) while a deferred orphan exists, then FORGET.

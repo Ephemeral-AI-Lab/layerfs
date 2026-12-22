@@ -1,5 +1,5 @@
 //! Backed ready work with bounded indexed turns and no lifetime-sized roster.
-use crate::{db::integer, Overlay, OverlayError, OverlayResult, ReclaimStep, StatementKind};
+use crate::{Overlay, OverlayError, OverlayResult, ReclaimStep, StatementKind};
 
 pub(crate) const FOLD: i64 = 1;
 pub(crate) const WAKE_ORPHAN: i64 = 8;
@@ -227,22 +227,5 @@ impl Overlay {
                 },
             }))
         })
-    }
-    pub(crate) fn wake_generation(&self, generation: u64) -> OverlayResult<()> {
-        let gen = integer(generation)?;
-        if gen != 0 && !self.generation_held(gen)? {
-            // Only enqueue here: one last-owner release must not update the
-            // arbitrarily many serial-retirement targets for this generation.
-            self.execute(
-                StatementKind::Reclaim,
-                "INSERT INTO cleanup_task(kind,resource,target) VALUES(9,0,?1)
-                 ON CONFLICT(kind,resource,target) DO UPDATE SET cursor=0,aux=-1,ready=1",
-                &[&gen],
-                16,
-            )?;
-            self.maintenance_ready.set(true);
-            self.wake_orphan_sources(gen)?;
-        }
-        Ok(())
     }
 }

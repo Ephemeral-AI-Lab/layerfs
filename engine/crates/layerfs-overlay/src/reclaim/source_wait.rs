@@ -6,20 +6,27 @@ pub(crate) const GENERATION_WINDOW: &str =
     WHERE target=?1 AND kind IN(1,3,7) AND (kind,resource)>(?2,?3)
     ORDER BY kind,resource LIMIT 64";
 impl Overlay {
-    /// Whether an orphan that reads layer `gen` must still wait for it: a
-    /// capture has not settled it, or a captured reader holds it. Parking and
-    /// waking share this one rule.
+    /// Sealing protects the generation even before the first reader is
+    /// acquired. Migration and retirement must wait for both owners.
     pub(crate) fn orphan_source_awaited(&self, gen: i64) -> OverlayResult<bool> {
         Ok(self.state()?.captured.is_some_and(|g| g.0 == gen) || self.generation_held(gen)?)
     }
-    pub(crate) fn wake_orphan_sources(&self, gen: i64) -> OverlayResult<()> {
-        // Orphans woken while the layer is awaited wait again at their next
-        // turn, and the rows they leave keep this wake pending: the drain after
-        // the job that settled the capture never ends. The release that ends
-        // the wait wakes them (`wake_generation`).
+    /// Called on capture settlement and reader release, in either order.
+    /// Waking earlier would let a parked orphan perpetually requeue itself.
+    pub(crate) fn wake_generation(&self, gen: i64) -> OverlayResult<()> {
         if self.orphan_source_awaited(gen)? {
             return Ok(());
         }
+        // Only enqueue here: one last-owner release must not update the
+        // arbitrarily many serial-retirement targets for this generation.
+        self.execute(
+            StatementKind::Reclaim,
+            "INSERT INTO cleanup_task(kind,resource,target) VALUES(9,0,?1)
+             ON CONFLICT(kind,resource,target) DO UPDATE SET cursor=0,aux=-1,ready=1",
+            &[&gen],
+            16,
+        )?;
+        self.maintenance_ready.set(true);
         if self
             .open
             .borrow()

@@ -395,7 +395,7 @@ impl Overlay {
         page: Page,
         known: &mut Retiring,
     ) -> OverlayResult<Step> {
-        if (!known.free && self.generation_held(gen)?)
+        if (!known.free && self.orphan_source_awaited(gen)?)
             || match orphan {
                 Some(orphan) => orphan.holds(gen),
                 None => self.orphan_holds(serial, gen)?,

@@ -154,7 +154,7 @@ impl Overlay {
                 .captured
                 .remove(reader.owner, |held| *held == reader)?;
             self.captured_reference(c.generation.0, false)?;
-            self.wake_generation(c.generation.0 as u64)?;
+            self.wake_generation(c.generation.0)?;
             Ok(())
         })
     }

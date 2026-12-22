@@ -105,10 +105,16 @@ last reference goes   finish_release: up to one step's page inline,
 | 4 | `STALE` | Shrink | Deletes stale cells beyond the boundary |
 | 5 | `STEPS` | Shrink | Deletes dominated staircase rows |
 | 6 | `OPERATION_RECORD` | `release_operation` | Deletes one envelope of an operation's records |
-| 7 | `SERIAL_RETIRE` | Unlink of an unheld file | Retires one serial's layer |
-| 8 | `WAKE_ORPHAN` | A capture settled, or a generation wake | Makes up to 64 orphans parked on that layer ready |
-| 9 | `WAKE_GENERATION` | Last captured-reader release | Makes parked generation items ready |
+| 7 | `SERIAL_RETIRE` | Unlink of an unheld file or release of an orphan layer | Retires one serial's layer |
+| 8 | `WAKE_ORPHAN` | Last capture or reader release | Makes up to 64 orphans parked on that layer ready |
+| 9 | `WAKE_GENERATION` | Last capture or reader release | Makes up to 64 parked generation items ready |
 | 12 | `STALE_PIECES` | Shrink of a referenced layer | Deletes a page of pieces the shrink hid |
+
+Both inline and queued `SERIAL_RETIRE` stop before dropping any bytes or
+inode metadata while a capture or its readers hold the generation. This
+includes the gap between sealing and acquiring the first reader. Install,
+failed capture resolution, closed capture release and reader release all
+check the same condition. The final release queues the bounded wake.
 
 The schema allows kinds 1 to 12; source uses no 10 or 11. A `FOLD` or
 `RETIRE` item whose generation a captured reader holds is set `ready = 0`

@@ -80,6 +80,74 @@ fn text(workspace: &BoundWorkspace, path: &str) -> String {
     String::from_utf8(live::live(workspace, path).unwrap()).unwrap()
 }
 
+/// An editor replaces the file after the seal but before the first
+/// captured reader. The old lookup leaves in that same window.
+#[test]
+fn save_over_before_the_first_reader_keeps_the_captured_edit() {
+    use layerfs_content::filesystem::PathName;
+    use layerfs_vfs::{KernelReadDecision, KernelReadOperation, Need, VisitFacts};
+
+    tmp();
+    let fixture = support::Fixture::new("capture-save-over", base);
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 92, "lane");
+    live::change(&workspace, &[Change::Write("/a.txt", b"ALPHA\n")]);
+
+    let route = workspace.route();
+    let op = workspace.operation().unwrap();
+    let base = op.workspace().base().unwrap();
+    let root = base.root().root_inode().serial();
+    let mount = op.overlay().kernel_mount(route, root).unwrap();
+    let name = PathName::new("a.txt").unwrap();
+    let mut facts = VisitFacts::default();
+    facts
+        .supply(
+            &base,
+            &[Need::Inode(root), Need::Name(root, name.clone())],
+            None,
+        )
+        .unwrap();
+    let lookup = KernelReadOperation::Lookup { parent: root, name };
+    let visit = op
+        .workspace()
+        .kernel_read_visit(op.resident(), mount, root, None, lookup, facts.into())
+        .unwrap();
+    let result = op
+        .overlay()
+        .kernel_observe_visit(route, Box::new(visit))
+        .unwrap();
+    let Some(KernelReadDecision::Value(found)) = &result.decision else {
+        panic!("lookup failed: {result:?}");
+    };
+    let serial = found.inode.serial;
+    drop(op);
+
+    let window = handle(&workspace);
+    commit_with_window(&workspace, "producer", move || {
+        live::change(window, &[Change::SaveOver("/a.txt", b"replacement\n")]);
+        window
+            .operation()
+            .unwrap()
+            .overlay()
+            .kernel_forget(route, mount, serial, 1)
+            .unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        live::committed(&fixture, "lane", "/a.txt").as_deref(),
+        Some("ALPHA\n")
+    );
+    assert_eq!(text(&workspace, "/a.txt"), "replacement\n");
+    workspace.commit_captured(&options()).unwrap();
+    assert_eq!(
+        live::committed(&fixture, "lane", "/a.txt").as_deref(),
+        Some("replacement\n")
+    );
+    fixture.owner.client().kernel_revoke(route, mount).unwrap();
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
 /// `touch F`; the other side commits a longer F; this side's Commit merges
 /// and installs it. F must read whole, not cut at its old length, and the
 /// next Commit has nothing to publish.
