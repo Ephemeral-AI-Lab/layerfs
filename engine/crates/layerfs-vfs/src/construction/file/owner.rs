@@ -53,10 +53,10 @@ pub struct CapturedFileWork {
     /// and reading its runs (payload and committed bytes). Observations only.
     pub bind_ns: u64,
     pub source_ns: u64,
-    /// Nanoseconds between two whole-file runs, spent by the consumer on the
-    /// run it was handed: chunking, hashing, mapping and accepting it. Raw
-    /// wall, an observation only; a changed base file built from indexed
-    /// edits reads no whole-file runs and reports zero.
+    /// Nanoseconds the consumer spent on a whole file outside its reads, after
+    /// each run and after the last: chunking, hashing, mapping and accepting
+    /// it. Raw wall, an observation only; a changed base file built from
+    /// indexed edits reads no whole-file runs and reports zero.
     pub chunk_ns: u64,
 }
 /// Exact retained reader, record scope and first-original errors for caller fences.

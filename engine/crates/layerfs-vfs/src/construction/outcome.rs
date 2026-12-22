@@ -136,9 +136,9 @@ pub struct CapturedNamespaceWork {
     pub backing_calls: u64,
     pub backing_keys: u64,
     pub backing_ns: u64,
-    /// Sum of the changed files' `chunk_ns`: the consumer's wall between two
-    /// whole-file runs (chunking, hashing, mapping and accepting), inside
-    /// `file_ns`. Raw wall, an observation only.
+    /// Sum of the changed files' `chunk_ns`: the consumer's wall outside the
+    /// reads of whole-file runs (chunking, hashing, mapping and accepting),
+    /// inside `file_ns`. Raw wall, an observation only.
     pub file_chunk_ns: u64,
 }
 /// Exact retained reader, operation owner and first-original failure for the

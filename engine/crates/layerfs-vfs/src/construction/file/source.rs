@@ -194,15 +194,17 @@ pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + OverlayOperationReco
     /// Whether the runs follow a sealed context record, checked again before
     /// the stream ends. A base-less file on the direct route has none.
     pub sealed: bool,
-    /// Set as a run is handed out, so the consumer's work on it (chunking,
-    /// hashing and accepting) is charged to `gap_ns` at the next call.
+    /// Set as a run or the end is handed out, so the consumer's work after it
+    /// (chunking, hashing and accepting) is charged to `gap_ns` at the next
+    /// call, or by [`Self::finish`] after the last one.
     pub exited: Option<Instant>,
-    /// Wall between two runs the consumer spent outside this source.
+    /// Wall the consumer spent outside this source after each run and the end.
     pub gap_ns: u64,
 }
 impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Complete<'_, '_, P> {
-    /// `gap_ns` once the consumer stopped calling early; the final `End`
-    /// call already settled a run that reached the end of the file.
+    /// `gap_ns` once the construction returned, with the consumer's work since
+    /// its last call: a small file is hashed and accepted, and a chunked one
+    /// finishes its last chunk and mapping, only after the end.
     pub fn finish(&mut self) -> u64 {
         if let Some(exited) = self.exited.take() {
             self.gap_ns = self.gap_ns.saturating_add(nanos(exited));
@@ -222,6 +224,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
             if self.sealed {
                 context::verify(self.input.shared, self.input.context)?;
             }
+            self.exited = Some(Instant::now());
             return Ok(FileRun::End);
         }
         let run = self.input.run(

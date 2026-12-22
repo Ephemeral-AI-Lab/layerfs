@@ -195,12 +195,10 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
         assert_eq!(a.logical_len, b.logical_len, "serial {serial}: length");
         assert_eq!(a.logical_len, expected.len() as u64);
         assert_eq!(old.ids, new.ids, "serial {serial}: emitted objects");
-        // An empty file reads no run; a multi-chunk file always spans
-        // enough work to advance the monotonic clock past zero.
+        // A multi-chunk file always spans enough work to advance the
+        // monotonic clock past zero; a tiny one may not.
         for work in [by_records.custody.work, by_direct.custody.work] {
-            if expected.is_empty() {
-                assert_eq!(work.chunk_ns, 0, "serial {serial}");
-            } else if *serial == dense {
+            if *serial == dense {
                 assert!(work.chunk_ns > 0, "serial {serial}");
             }
         }
@@ -241,6 +239,23 @@ fn a_consumer_that_refuses_inside_a_file_leaves_its_wall_counted() {
     assert!(matches!(refused.result, Err(ContentError::OutputRejected)));
     let work = refused.custody.work;
     println!("REFUSED_CHUNK {work:?}");
+    assert!(work.chunk_ns >= pause.as_nanos() as u64, "{work:?}");
+    case.release(refused.custody, false);
+}
+
+/// A file below the whole-file threshold is hashed and accepted only after
+/// its last run: that work is in its wall too (#343).
+#[test]
+fn a_small_files_consumer_wall_is_counted_after_its_last_run() {
+    let case = Case::new();
+    let serial = create(&case, "small");
+    case.write(serial, 0, &[7; 60_000]);
+    let (reader, scope) = case.captured(501);
+    let pause = Duration::from_millis(20);
+    let refused = direct(&case, reader, scope, serial, &mut Refusing(pause));
+    assert!(matches!(refused.result, Err(ContentError::OutputRejected)));
+    let work = refused.custody.work;
+    println!("SMALL_CHUNK {work:?}");
     assert!(work.chunk_ns >= pause.as_nanos() as u64, "{work:?}");
     case.release(refused.custody, false);
 }
