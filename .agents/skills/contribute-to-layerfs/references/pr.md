@@ -176,8 +176,8 @@ new head, at least of what changed, and replace the report.
 
 A maintainer merges it ([maintainer](maintainer.md)). Then
 [sync `main`](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream):
-the Store's `main` takes the merge, and `<task>-pub` is plumbing you may
-remove. `<task>` stays as the record.
+the Store's `main` takes the merge. `<task>` and `<task>-pub` stay as the
+record.
 
 ## When it fails
 

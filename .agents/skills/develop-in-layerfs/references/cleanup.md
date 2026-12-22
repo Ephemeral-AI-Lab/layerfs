@@ -18,16 +18,15 @@ and the record kept. Add `--caller <caller>` to every call.
    disk until unmount.
 5. **Remove only Sandboxes you made** and nobody else uses; say which you
    left running and why.
-6. **Remove your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
-   `check-…`) once their step is done; a pull request's `<task>-pub` once
-   it is merged and `main` is synced.
+6. **Keep your plumbing Branches** (`<task>-pub`, `push-…`, `sync-…`,
+   `check-…`): never remove a Branch. Name the ones you made in the report.
 7. **Report:** the task Branch and its head Commit, the checks and their
    results, anything still running, anything you could not resolve.
 
 ## Keep the record
 
-- **Task Branches stay**, after delivery too. Only the user removes one.
-  Never remove another agent's Branch.
+- **Every Branch stays**, task and plumbing, after delivery too. Only the
+  user removes one.
 - **No compaction, verify or upgrade.** `store compact`, `store verify` and
   `store upgrade` are the user's. Compaction and verify read the whole
   Store and can take hours on a large one; propose them with the Store's
