@@ -96,6 +96,8 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
         ("created_at", created),
         ("merged_from", take(&merged, "head")),
         ("displaced", take(answer, "displacedHead")),
+        // null unless the long form was asked for
+        ("timings", take(answer, "timings")),
     ])
 }
 

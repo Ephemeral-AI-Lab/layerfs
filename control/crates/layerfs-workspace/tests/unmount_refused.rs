@@ -5,12 +5,13 @@
 //! record.
 //!
 //! Nothing runs: a stand-in daemon answers Hello and Status, refuses a
-//! normal Unmount and every Commit `Failed`, ends a discarding Unmount, and
-//! records what it was sent.
+//! normal Unmount and an untraced Commit `Failed`, answers a traced Commit
+//! (`--detail`) beside its timing, ends a discarding Unmount,
+//! and records what it was sent.
 use layerfs_content::ObjectId;
 use layerfs_history::{
-    BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
-    WorkspaceId,
+    BranchId, BranchRecord, BranchSnapshot, CommitId, CommitOutcome, HistoryName, LayerId,
+    LayerStackId, WorkspaceId,
 };
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
@@ -162,6 +163,27 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                 note("commit");
                 Reply::Refused(refusal("commit:writeback"))
             }
+            Request::Observed {
+                traced: true,
+                request,
+                ..
+            } => match *request {
+                // `--detail`: the Commit's own reply beside its telemetry
+                Request::Commit(_) => {
+                    note("detail");
+                    Reply::Observed {
+                        reply: Box::new(Reply::Committed(CommitOutcome::UpToDate {
+                            head: None,
+                            root: ObjectId::for_bytes(b"unmount refused root"),
+                        })),
+                        telemetry: SdkValue::map([(
+                            "timing",
+                            SdkValue::map([("nodes", SdkValue::List(vec![commit_node()]))]),
+                        )]),
+                    }
+                }
+                _ => break,
+            },
             Request::EndSession => Reply::SessionEnded,
             _ => break,
         };
@@ -293,6 +315,16 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     (home, sent)
 }
 
+/// The daemon's timing node of a Commit that took 123 microseconds.
+fn commit_node() -> SdkValue {
+    SdkValue::List(vec![
+        SdkValue::text("commit"),
+        SdkValue::Int(-1),
+        SdkValue::Int(123),
+        SdkValue::text("ok"),
+        SdkValue::Bool(false),
+    ])
+}
 fn unmount(home: &Path, discard: bool) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
@@ -303,7 +335,7 @@ fn unmount(home: &Path, discard: bool) -> Result<SdkValue, SdkRefusal> {
         },
     )
 }
-fn commit(home: &Path) -> Result<SdkValue, SdkRefusal> {
+fn commit(home: &Path, detail: bool) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
         Call::Commit {
@@ -311,6 +343,7 @@ fn commit(home: &Path) -> Result<SdkValue, SdkRefusal> {
             force: None,
             expected: None,
             caller: None,
+            detail,
         },
     )
 }
@@ -334,7 +367,7 @@ fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
             ("Failed".to_owned(), Some(phase.to_owned())),
             "{refused:?}"
         );
-        let committed = commit(&home);
+        let committed = commit(&home, false);
         assert_eq!(
             phase_of(&committed),
             ("Failed".to_owned(), Some("commit:writeback".to_owned())),
@@ -384,7 +417,7 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
             ("Unknown".to_owned(), Some(phase.to_owned())),
             "{refused:?}"
         );
-        let committed = commit(&home);
+        let committed = commit(&home, false);
         assert_eq!(
             phase_of(&committed),
             ("Failed".to_owned(), Some("commit:writeback".to_owned())),
@@ -406,4 +439,25 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
             .retain(|(directory, _), _| !directory.starts_with(&home));
         std::fs::remove_dir_all(home).unwrap();
     }
+}
+
+/// `--detail`: the Commit travels as one traced observation, and the
+/// timing the daemon answers beside it becomes the answer's `timings`, which
+/// the call's row keeps beside the Commit's own answer.
+#[test]
+fn a_detailed_commit_is_answered_with_its_timings() {
+    let (home, sent) = mounted(ControlCode::Failed, "unmount:kernel");
+    let answered = commit(&home, true).unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["detail"]);
+    assert_eq!(answered.get_text("kind"), Some("UpToDate"), "{answered:?}");
+    let timings = answered.get("timings").expect("timings");
+    assert_eq!(timings.get_int("total_us"), Some(123), "{answered:?}");
+    let row = layerfs_workspace::answers::committed(&answered);
+    assert_eq!(row.get("timings"), Some(timings), "{row:?}");
+    assert_eq!(row.get("unchanged"), Some(&SdkValue::Bool(true)), "{row:?}");
+    SANDBOXES
+        .lock()
+        .unwrap()
+        .retain(|(directory, _), _| !directory.starts_with(&home));
+    std::fs::remove_dir_all(home).unwrap();
 }

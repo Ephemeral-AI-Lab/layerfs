@@ -326,7 +326,10 @@ Commit has no deadline or cancellation of its own; the no-change `UpToDate`
 shortcut runs before any construct thread is started, so a Store whose
 Commits were all `UpToDate` has none. Traced, the producer's own
 `construct` tree is attached below `captured.namespace`, beside `save.accept`
-(the Commit thread's time accepting objects and answering reads).
+(the Commit thread's time accepting objects and answering reads). That tree
+grows with the changed files, as a merge's does with its entries, so all
+phases of a Commit together attach at most 768 of the recording's 1,024
+nodes and the rest is left for the phases after them.
 
 One producer per Commit, and the Store's bounded construct pool (at most 4
 threads), hold by construction, and no setting or environment variable changes

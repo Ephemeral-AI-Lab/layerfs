@@ -14,7 +14,7 @@ use layerfs_protocol::sdk::SdkValue;
 use layerfs_storage::encoding::delta::select::DepthHistogram;
 use layerfs_telemetry::timer::{
     waits::{self, WAITS, WAIT_NAMES},
-    Active, NodeOutcome, Timing, TimingNode, TimingReport, TimingScope,
+    Active, NodeOutcome, Timing, TimingNode, TimingReport, TimingScope, MAX_NODES,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -26,6 +26,10 @@ use std::{
 const REPORTS: usize = 16;
 /// Most timing nodes one reply carries; the rest are counted as omitted.
 const NODES: usize = 256;
+/// Most nodes the phases of one root attach from the roots finished inside
+/// them. Those trees grow with the changed files and the merged entries; the
+/// rest of the recording is left for the phases that run after them.
+const ATTACHED: usize = MAX_NODES - NODES;
 
 /// Shortest wait reported as a `wait.*` node.
 const WAIT_NODE: Duration = Duration::from_micros(50);
@@ -35,6 +39,8 @@ thread_local! {
     /// Wait already reported by a node on this thread, by kind.
     static ATTRIBUTED: Cell<[u64; WAITS]> = const { Cell::new([0; WAITS]) };
     static FINISHED: RefCell<Vec<TimingReport>> = const { RefCell::new(Vec::new()) };
+    /// Nodes the phases of the running root may still attach.
+    static ROOM: Cell<usize> = const { Cell::new(ATTACHED) };
     /// The caller's SQL counter reader, while it attributes SQL work to phases.
     static SQL_PROBE: RefCell<Option<SqlProbe>> = const { RefCell::new(None) };
     /// Each finished phase's SQL work, in finishing order.
@@ -161,7 +167,9 @@ pub fn timed<T, E>(
     }
     let (result, report) = Timing::record(name, |scope| {
         let mark = WaitMark::now();
+        let outer = ROOM.replace(ATTACHED);
         let result = operation(scope);
+        ROOM.set(outer);
         mark.attach(scope);
         result
     });
@@ -173,7 +181,39 @@ pub fn timed<T, E>(
     result
 }
 
-/// One phase below `scope`. Roots finished inside it are attached beneath it.
+/// `report` cut to the nodes the running root's phases may still attach, in
+/// pre-order as a recording clips; `None`, which marks the phase incomplete,
+/// when there are none left.
+fn within_room(report: TimingReport) -> Option<TimingReport> {
+    fn cut(node: &TimingNode, room: &mut usize) -> Option<TimingNode> {
+        *room = room.checked_sub(1)?;
+        let mut kept = TimingNode::new(node.name().to_owned(), node.elapsed())
+            .with_outcome(node.outcome())
+            .with_incomplete(node.is_incomplete());
+        for child in node.children() {
+            let Some(child) = cut(child, room) else {
+                return Some(kept.with_incomplete(true));
+            };
+            kept.push_child(child);
+        }
+        Some(kept)
+    }
+    let mut room = ROOM.get();
+    let kept = match room.checked_sub(report.node_count()) {
+        Some(left) => {
+            room = left;
+            Some(report)
+        }
+        None => (report.root())
+            .and_then(|root| cut(root, &mut room))
+            .map(TimingReport::from_root),
+    };
+    ROOM.set(room);
+    kept
+}
+
+/// One phase below `scope`. Roots finished inside it are attached beneath it,
+/// at most [`ATTACHED`] nodes of them for all phases of one root.
 pub fn phase<T, E>(
     scope: &TimingScope<'_, Active>,
     name: &'static str,
@@ -202,7 +242,7 @@ pub fn phase<T, E>(
                 FINISHED.with_borrow_mut(|finished| finished.split_off(mark.min(finished.len())));
             inner
                 .into_iter()
-                .for_each(|report| phase.attach(Some(report)));
+                .for_each(|report| phase.attach(within_room(report)));
             waited.attach(phase);
         }
         result

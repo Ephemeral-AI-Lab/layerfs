@@ -1364,7 +1364,10 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   first 20) and `overwritten_count` past those; long: `outcome`, `branch`,
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
-  `created_at`, `merged_from`, `displaced`. A change to a modification
+  `created_at`, `merged_from`, `displaced` and `timings`: where the
+  Commit's time went, in microseconds (`total_us`; `phases`, one after
+  another; `producer`, `save` and `background`, at the same time).
+  A change to a modification
   time alone (`touch`) is saved like any other change
   (layerfs-project#387).
   `--expected C` refuses `Conflict` unless the Branch's head is `C`, a
