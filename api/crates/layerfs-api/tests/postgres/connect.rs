@@ -311,8 +311,13 @@ fn a_missing_database_is_a_refused_session() {
     let home = tempdir("missing");
     home::open(&home).unwrap();
     let (url, login) = login(&url);
-    let (server, _) = url.rsplit_once('/').unwrap();
-    let missing = format!("{server}/lfs_no_such_database");
+    // the same server and query (`sslmode`, say), another database
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let (server, _) = path.rsplit_once('/').unwrap();
+    let missing = match query {
+        "" => format!("{server}/lfs_no_such_database"),
+        query => format!("{server}/lfs_no_such_database?{query}"),
+    };
     let mut args = vec![("store", t("gone")), ("url", t(&missing))];
     args.extend(login);
     let args = SdkValue::Map(

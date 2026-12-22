@@ -76,7 +76,8 @@ fn connected(home: &Path, name: &str, url: &str, extra: &[(&str, SdkValue)], pas
     }
 }
 
-/// A machine record of `platform` (nothing runs).
+/// A machine record of `platform` (nothing runs), its VM named as this
+/// home names one (`MachineRecord::provider_name` refuses any other name).
 #[cfg(feature = "machine")]
 fn machine(home: &Path, name: &str, platform: &str) {
     write_record(
@@ -84,7 +85,13 @@ fn machine(home: &Path, name: &str, platform: &str) {
         &SdkValue::map([
             ("name", t(name)),
             ("platform", t(platform)),
-            ("vm_name", t(&format!("layerfs-test-{name}"))),
+            (
+                "vm_name",
+                t(&layerfs_machine::record::machine::vm_name(
+                    &layerfs_home::disk::opened(home).unwrap().id,
+                    name,
+                )),
+            ),
         ]),
     )
     .unwrap();
@@ -477,9 +484,10 @@ fn attach_and_detach_refuse_what_is_not_theirs() {
         refusal(&home, "store.attach", &on("pg", "ghost")).code,
         "NotFound"
     );
-    // lima does not share this host's loopback on macOS: the Store is
-    // connected again with an address the machine reaches; nothing is
-    // recorded
+    // lima runs on macOS hosts only. There it does not share this host's
+    // loopback: the Store is connected again with an address the machine
+    // reaches; nothing is recorded. On any other host `sandbox_allowed`
+    // refuses lima first, and the `Err` arm checks that refusal
     let lima = layerfs_machine::platform::sandbox_allowed(
         layerfs_machine::platform::Platform::Lima,
         layerfs_machine::platform::HostOs::current(),
@@ -487,7 +495,7 @@ fn attach_and_detach_refuse_what_is_not_theirs() {
     );
     let loopback = refusal(&home, "store.attach", &on("pg", "dev"));
     match lima {
-        Ok(()) if cfg!(target_os = "macos") => {
+        Ok(()) => {
             assert_eq!(loopback.code, "Unsupported", "{loopback:?}");
             assert!(
                 loopback.message.contains("host.lima.internal")
@@ -497,7 +505,6 @@ fn attach_and_detach_refuse_what_is_not_theirs() {
                 "{loopback:?}"
             );
         }
-        Ok(()) => {}
         Err(reason) => assert!(loopback.message.ends_with(reason), "{loopback:?}"),
     }
     let record = home::read_record(&paths::store_record(&home, "pg"))

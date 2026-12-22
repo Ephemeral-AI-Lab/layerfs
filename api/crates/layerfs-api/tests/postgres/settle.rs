@@ -69,7 +69,16 @@ fn postgresql_torn_init_reads_do_not_settle_and_writes_forward_fork_or_remove() 
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL / LAYERFS_TEST_PG_URL unset");
         return;
     };
-    let admin_config: Config = base_url.parse().expect("valid PostgreSQL URL");
+    let given_password = std::env::var("LAYERFS_TEST_POSTGRES_PASSWORD")
+        .ok()
+        .or_else(|| std::env::var("LAYERFS_TEST_PG_PASSWORD").ok());
+    let mut admin_config: Config = base_url.parse().expect("valid PostgreSQL URL");
+    // LAYERFS_TEST_PG_URL names its user but no password: it comes apart.
+    // A password given apart wins over one in the URL, for the admin
+    // connection as for the Store's login below
+    if let Some(password) = &given_password {
+        admin_config.password(password);
+    }
     let database = format!("lfs_pg_settle_{}", std::process::id());
     let mut admin = admin_config.connect(NoTls).unwrap();
     let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"));
@@ -82,10 +91,7 @@ fn postgresql_torn_init_reads_do_not_settle_and_writes_forward_fork_or_remove() 
     };
 
     let pg = TestPostgres::with_database(&base_url, &database);
-    let password = std::env::var("LAYERFS_TEST_POSTGRES_PASSWORD")
-        .ok()
-        .or_else(|| std::env::var("LAYERFS_TEST_PG_PASSWORD").ok())
-        .unwrap_or_else(|| pg.password.clone());
+    let password = given_password.unwrap_or_else(|| pg.password.clone());
 
     let mut home = tempdir("pg-settle");
     home::open(&home).unwrap();
