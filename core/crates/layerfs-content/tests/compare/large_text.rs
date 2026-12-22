@@ -42,6 +42,28 @@ fn side(diff: &[DiffLine], skip: LineOp) -> Vec<&str> {
 }
 
 #[test]
+fn conflict_locations_include_line_breaks_in_marker_labels() {
+    for labels in [["a\nb", "c"], ["a", "b\r\nc\n"], ["a\n", "b\nc"]] {
+        let merged = merge3("1\nx\n2\ny\n3", "A\nx\nB\ny\nC", "D\nx\nE\ny\nF", labels);
+        let openings: Vec<_> = merged
+            .text
+            .split('\n')
+            .enumerate()
+            .filter_map(|(i, line)| line.starts_with("<<<<<<< ").then_some(i + 1))
+            .collect();
+        assert_eq!(openings.len(), 3);
+        assert_eq!(
+            merged.hunks.iter().map(|h| h.line).collect::<Vec<_>>(),
+            openings
+        );
+        assert!(merged.text.contains(&format!(
+            "<<<<<<< {}\nA\n=======\nD\n>>>>>>> {}",
+            labels[0], labels[1]
+        )));
+    }
+}
+
+#[test]
 fn distant_edits_past_the_table_bound_merge_cleanly() {
     // Lines 200 to 1300 are a 1101-line middle: 1102² cells exceed one table.
     let base = numbered(2000);

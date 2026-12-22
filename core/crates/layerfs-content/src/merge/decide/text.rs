@@ -190,7 +190,12 @@ impl Write for Measure {
     fn push(&mut self, parts: &[&str]) {
         self.bytes +=
             usize::from(self.lines > 0) + parts.iter().map(|part| part.len()).sum::<usize>();
-        self.lines += 1;
+        // A label is written inline and may itself contain line breaks; each
+        // one ends an extra output line, so the next hunk's line stays right.
+        self.lines += 1 + parts
+            .iter()
+            .map(|part| part.matches('\n').count())
+            .sum::<usize>();
     }
 
     fn extend_range(&mut self, index: &LineIndex<'_>, range: Range<usize>) {
@@ -220,7 +225,12 @@ impl Write for Output {
         for part in parts {
             self.text.push_str(part);
         }
-        self.lines += 1;
+        // A label is written inline and may itself contain line breaks; each
+        // one ends an extra output line, so the next hunk's line stays right.
+        self.lines += 1 + parts
+            .iter()
+            .map(|part| part.matches('\n').count())
+            .sum::<usize>();
     }
 
     /// Writes whole lines of one side: the text between the first line's
