@@ -163,9 +163,10 @@ pub fn password_changed(record: &StoreRecord) -> (bool, SdkValue) {
 }
 
 /// `store.connect`'s answer for `record`: `outcome` (`connected` or
-/// `updated`), the projects found on a first connect (the first 20 names,
-/// and the count only when there were more), the address, the user, the
-/// setting and the attached machines; never the password.
+/// `updated`), the projects found on a first connect or newly recorded by
+/// an update (the first 20 names, and the count only when there were more),
+/// the address, the user, the setting and the attached machines; never the
+/// password.
 pub fn answer(record: &StoreRecord, outcome: &str, projects: Option<&[String]>) -> SdkValue {
     let (names, count) = match projects {
         Some(found) => layerfs_home::reply::values::shown_names(found),
@@ -359,23 +360,39 @@ fn upgradable(refusal: &SdkRefusal) -> bool {
 }
 
 /// Records the projects connected Store `name`'s schema holds that this
-/// home has no record of, as a first connect does: after `store upgrade` of
-/// a Store connected while its format was older (and so with no projects).
-/// A project already recorded is left as it is.
-pub fn record_projects(home_dir: &Path, name: &str) -> Result<()> {
+/// home has no record of, as a first connect does, and answers their names:
+/// after `store upgrade` of a Store connected while its format was older
+/// (and so with no projects), and after a connect of the connected Store,
+/// for the projects another home made since (#1372). A project already
+/// recorded is left as it is, its `stack` too. The Store is listed with no
+/// lock held, over one read session; under the home lock its record is
+/// read again, and when it is gone or names another database (a disconnect
+/// or a connect of the name meanwhile) nothing is written and none
+/// answered.
+pub fn record_projects(home_dir: &Path, name: &str) -> Result<Vec<String>> {
     let record = StoreRecord::of(home_dir, name)?;
     let open = OpenArgs::of_record(home_dir, name, &record)?;
-    let listed = crate::admin::open::service::with_service(&open, |service| {
-        listing::listed(service, false)
-    })?;
+    // a listing only reads: one checked read session, no writer and no
+    // overlay folder
+    let service = crate::admin::open::service::open_postgres_read(&open)?;
+    let listed = listing::listed(&service, false);
+    let _ = service.close();
+    let listed = listed?;
     let _lock = layerfs_home::lock::home::take(home_dir)?;
+    let mut recorded = Vec::new();
+    let still =
+        StoreRecord::read(home_dir, name)?.is_some_and(|now| now.binding() == record.binding());
+    if !still {
+        return Ok(recorded);
+    }
     for project in listed {
         if ProjectRecord::read(home_dir, name, &project.name)?.is_none() {
             let stack = SdkValue::text(hex(&project.stack.to_bytes()));
             ProjectRecord::found(name, &project.name, stack).write(home_dir)?;
+            recorded.push(project.name);
         }
     }
-    Ok(())
+    Ok(recorded)
 }
 
 /// A dry run's answer: `{ ok, outcome: tested, store, url, here, machines
@@ -520,7 +537,11 @@ impl Update {
     /// connected to another database meanwhile; this process's open
     /// sessions on it are closed. A running Sandbox keeps the connection
     /// it started with. Once saved, the check's reach is this computer's
-    /// (`here`).
+    /// (`here`). Then the projects its schema holds that this home has no
+    /// record of are recorded and answered (#1372, [`record_projects`]): a
+    /// schema of an older format that `store upgrade` brings forward records
+    /// none and answers as before; any other failure there is refused, the
+    /// update staying saved.
     pub fn save(mut self, home_dir: &Path, request: &StoreConnect) -> Outcome {
         let name = request.store.as_str();
         let here = std::mem::replace(&mut self.here, Ok(SdkValue::Null));
@@ -580,7 +601,22 @@ impl Update {
         drop((store_lock, home_lock));
         crate::admin::host_worker::postgresql::retire(home_dir, name, replaced.as_deref());
         crate::admin::status::observed::record(home_dir, name, None, &reach);
-        Ok(answer(&current, "updated", None))
+        // projects another home made since this one connected (#1372); a
+        // schema of an older format lists none until `store upgrade`
+        let recorded = match record_projects(home_dir, name) {
+            Ok(recorded) => recorded,
+            Err(refusal) if upgradable(&refusal) => Vec::new(),
+            Err(mut refusal) => {
+                refusal.message = format!(
+                    "Store {name} was updated, but the projects made in it since were \
+                     not recorded: {}",
+                    crate::admin::record::intent::cause_words(&refusal.message)
+                );
+                return Err(refusal);
+            }
+        };
+        let recorded = (!recorded.is_empty()).then_some(recorded.as_slice());
+        Ok(answer(&current, "updated", recorded))
     }
 }
 
