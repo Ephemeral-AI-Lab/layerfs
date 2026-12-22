@@ -23,7 +23,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
     let pattern = text(args, "pattern")?;
     let globs = search::Globs::of(args)?;
     let path = optional_path(args)?;
-    let seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
+    let mut seen = visibility::Visibility::load(&service.store, &stack, &snap, saved.removals)?;
     // One path walk for the call (#818 R3), through its caches and memo.
     let memo = Memo::new(&cached);
     let entry = visibility::checked(&memo, &snap, &path, &seen)?;
@@ -34,6 +34,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             "page cannot be combined with patterns, include, exclude or ignoreCase",
         ));
     }
+    seen.index();
     // The count covers the filtered query before pagination.
     let removed =
         seen.hidden_matches(&memo, &snap, &path, &globs, |path| filters.excluded(path))?;
@@ -52,7 +53,7 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
                 &seen,
                 query::result_page(args)?,
             )
-            .map(|value| visibility::settle(value, &seen, removed)),
+            .map(|value| visibility::with_removed_count(value, removed)),
         );
     }
     let (limit, pos) = paging(args)?;
@@ -76,6 +77,6 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             // Wide windows where a demand costs a round trip (#818 R6).
             cached.wide(),
         )
-        .map(|value| visibility::settle(value, &seen, removed)),
+        .map(|value| visibility::with_removed_count(value, removed)),
     )
 }

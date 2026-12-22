@@ -51,7 +51,8 @@ impl Tree {
             Named::Node(_) => short(node),
             Named::Main | Named::Branch(_) => format!("{at}@{}", short(node)),
         };
-        let visibility = Visibility::for_snap(store, &snap)?;
+        let mut visibility = Visibility::for_snap(store, &snap)?;
+        visibility.index();
         Ok(Self {
             reader,
             snap,

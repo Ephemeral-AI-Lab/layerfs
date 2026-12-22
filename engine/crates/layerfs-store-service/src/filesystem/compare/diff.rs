@@ -325,8 +325,10 @@ pub(crate) fn changes(
     .map_err(args::content)?;
     // §4.3: a hidden entry is absent on its own side, so a removed path is an
     // \`Added\`/\`Removed\` change, never a spurious \`Modified\`.
-    let left_seen = Visibility::for_snap(store, left)?;
-    let right_seen = Visibility::for_snap(store, right)?;
+    let mut left_seen = Visibility::for_snap(store, left)?;
+    left_seen.index();
+    let mut right_seen = Visibility::for_snap(store, right)?;
+    right_seen.index();
     emit(&memo, &mut walk, &request, &left_seen, &right_seen)
 }
 

@@ -19,7 +19,7 @@ use layerfs_content::AuthenticatedObjects;
 use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{HistoryError, LayerStackId, LayerStackRecord, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// True for a provider whose catalog bodies return `Unsupported`; every
@@ -40,6 +40,9 @@ pub const HIDDEN_WINDOW: usize = 64;
 pub struct Visibility {
     serial: u64,
     markers: Vec<PathRemovalRecord>,
+    /// Built by [`Self::index`] for a call that checks many paths: each marker
+    /// path once, with its highest frontier.
+    indexed: Option<HashMap<Box<[u8]>, u64>>,
 }
 
 impl Visibility {
@@ -56,7 +59,11 @@ impl Visibility {
         removals: root::Removals,
     ) -> Result<Self, SdkRefusal> {
         match removals {
-            Ok(Some((serial, markers))) => Ok(Self { serial, markers }),
+            Ok(Some((serial, markers))) => Ok(Self {
+                serial,
+                markers,
+                indexed: None,
+            }),
             Ok(None) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) if unsupported(&error) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) => Err(lookup::published(error)),
@@ -70,6 +77,7 @@ impl Visibility {
             None => Ok(Self {
                 serial: snap.serial,
                 markers: Vec::new(),
+                indexed: None,
             }),
         }
     }
@@ -81,6 +89,7 @@ impl Visibility {
             None => Ok(Self {
                 serial: 0,
                 markers: Vec::new(),
+                indexed: None,
             }),
         }
     }
@@ -107,7 +116,11 @@ impl Visibility {
             Err(error) if unsupported(&error) => Vec::new(),
             Err(error) => return Err(lookup::published(error)),
         };
-        Ok(Self { serial, markers })
+        Ok(Self {
+            serial,
+            markers,
+            indexed: None,
+        })
     }
 
     /// The filter over markers and a node position the caller already holds,
@@ -115,7 +128,11 @@ impl Visibility {
     /// the node's `history_serial`; a node without one, or a provider that
     /// keeps no markers, passes 0 and none, as [`Self::for_node`] reads them.
     pub fn from_markers(serial: u64, markers: Vec<PathRemovalRecord>) -> Self {
-        Self { serial, markers }
+        Self {
+            serial,
+            markers,
+            indexed: None,
+        }
     }
 
     /// The node's `history_serial`, or 0 for a provider that keeps none. A
@@ -134,17 +151,47 @@ impl Visibility {
         self.serial
     }
 
+    /// Indexes the markers for a call that checks many paths, so each check
+    /// reads the path and its `/`-boundary ancestors instead of every marker.
+    /// Idempotent; a call with no marker builds nothing. The index lasts as
+    /// long as this `Visibility` and is never kept past the call.
+    pub fn index(&mut self) {
+        if self.indexed.is_some() || self.markers.is_empty() {
+            return;
+        }
+        let mut map: HashMap<Box<[u8]>, u64> = HashMap::with_capacity(self.markers.len());
+        for marker in &self.markers {
+            if let Some(frontier) = map.get_mut(marker.path.as_slice()) {
+                *frontier = (*frontier).max(marker.frontier_serial);
+            } else {
+                map.insert(marker.path.as_slice().into(), marker.frontier_serial);
+            }
+        }
+        self.indexed = Some(map);
+    }
+
     /// The governing frontier for a relative path: the maximum marker frontier
     /// over the path and its `/`-boundary ancestors, if any marker applies.
     fn frontier(&self, relative: &[u8]) -> Option<u64> {
-        if relative.is_empty() {
+        if relative.is_empty() || self.markers.is_empty() {
             return None;
         }
-        self.markers
-            .iter()
-            .filter(|marker| layerfs_history::catalog::path::governs(&marker.path, relative))
-            .map(|marker| marker.frontier_serial)
-            .max()
+        let Some(index) = &self.indexed else {
+            return self
+                .markers
+                .iter()
+                .filter(|marker| layerfs_history::catalog::path::governs(&marker.path, relative))
+                .map(|marker| marker.frontier_serial)
+                .max();
+        };
+        let slashes = (0..relative.len()).filter(|&at| relative[at] == b'/');
+        let mut best: Option<u64> = None;
+        for prefix in std::iter::once(relative).chain(slashes.map(|at| &relative[..at])) {
+            if let Some(&frontier) = index.get(prefix) {
+                best = Some(best.map_or(frontier, |current| current.max(frontier)));
+            }
+        }
+        best
     }
 
     /// The governing frontier when the entry at `relative` (without the leading
@@ -359,30 +406,9 @@ pub fn refuse(path: &str, visibility: &Visibility) -> Option<SdkRefusal> {
         .map(|frontier| Visibility::refusal(path, frontier))
 }
 
-/// Replaces a list or glob answer: hidden entries are dropped and the one
-/// top-level `removed_count` is the caller's page-independent total.
-pub fn settle(mut value: SdkValue, visibility: &Visibility, removed: i64) -> SdkValue {
-    if let SdkValue::Map(fields) = &mut value {
-        if let Some((_, SdkValue::List(items))) = fields.iter_mut().find(|(k, _)| k == "items") {
-            items.retain(|item| {
-                let path = match item {
-                    SdkValue::Text(path) => path.clone(),
-                    other => other
-                        .get_text("path")
-                        .map(str::to_owned)
-                        .unwrap_or_default(),
-                };
-                path.is_empty() || visibility.hidden(&path).is_none()
-            });
-        }
-        fields.push(("removed_count".into(), SdkValue::Int(removed)));
-    }
-    value
-}
-
-/// The answer of a listing whose every entry is visible: only the top-level
-/// `removed_count` is added, as [`settle`] adds it after dropping the hidden
-/// entries, with no per-entry predicate.
+/// The answer of a list or glob, whose collector already dropped every hidden
+/// entry: the one top-level `removed_count` is the caller's page-independent
+/// total, added with no per-entry predicate.
 pub fn with_removed_count(mut value: SdkValue, removed: i64) -> SdkValue {
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("removed_count".into(), SdkValue::Int(removed)));

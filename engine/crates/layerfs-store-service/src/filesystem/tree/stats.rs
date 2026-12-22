@@ -43,10 +43,11 @@ pub fn count(
     project: &str,
     path: &str,
 ) -> args::Answer {
-    let seen = Visibility::for_snap(store, snap)?;
+    let mut seen = Visibility::for_snap(store, snap)?;
     if let Some(frontier) = seen.hidden(path) {
         return Err(Visibility::refusal(path, frontier));
     }
+    seen.index();
     // Breadth first, a frontier of folders a demand (#1303): it lists at
     // most the budget and one more, the entry that shows the count stopped.
     let cached = Cached::new(reader)?;

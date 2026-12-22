@@ -107,11 +107,12 @@ fn added(
     request: &Request,
 ) -> Result<(Vec<SdkValue>, SdkValue)> {
     let scope = request.scope.as_deref().unwrap_or("/");
-    let seen = Visibility::for_snap(store, to)?;
+    let mut seen = Visibility::for_snap(store, to)?;
     let exists = root::entry(reader, &to.tree, scope)?.is_some();
     if !exists || seen.hidden(scope).is_some() {
         return Ok((Vec::new(), SdkValue::Null));
     }
+    seen.index();
     let mut walk = Walker::after(reader, to, scope, request.cursor.as_deref())?;
     let (mut items, mut spent, mut budget) = (
         Vec::new(),

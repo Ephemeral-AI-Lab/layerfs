@@ -435,7 +435,7 @@ fn change(
     // the call reads both first, as before, so a failed read still refuses
     // every change (SPEC D16). The control reader opens with the tree.
     let tree = std::cell::OnceCell::new();
-    let visibility = match workspace.kept_markers(node) {
+    let mut visibility = match workspace.kept_markers(node) {
         Some((serial, markers)) => Visibility::from_markers(serial, markers),
         None => {
             let visibility = Visibility::for_stack(
@@ -608,6 +608,9 @@ fn change(
         return Ok(result.map(|()| (replaced, preview)));
     }
     if let (Ok(()), Some(since)) = (&result, since) {
+        if since.root != base.effective_root && !changed.is_empty() {
+            visibility.index();
+        }
         let (reader, head) = opened()?;
         let sides = super::guard::Sides {
             reader,
