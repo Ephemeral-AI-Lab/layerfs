@@ -347,7 +347,11 @@ one read and one write, and nothing is taken while it is held
 
 Waits are readiness waits, not retries. Within one process, calls take
 turns before the file lock (a `flock` belongs to the open file
-description); a thread that holds the home lock takes it again at once.
+description); a thread that holds the home lock takes it again at once,
+however the home is spelled. Takes meet by the device and inode of
+`layerfs.lock`, which a take opens (making the home folder and the file
+when missing) before it waits; a take under the spelling this thread
+already holds opens nothing.
 
 ### Names
 
