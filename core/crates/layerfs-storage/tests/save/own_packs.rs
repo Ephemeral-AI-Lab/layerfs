@@ -579,6 +579,10 @@ fn a_wave_is_counted_by_the_bound_that_ended_it() {
     // Full by bytes first, so fewer than `objects` a wave: two waves and a
     // tail of one.
     let a_wave = (bytes / state(0, 9_000).canonical_len() as u64) as usize;
+    assert!(
+        a_wave < objects as usize,
+        "the byte bound must end a wave before the object bound: {a_wave} objects of 9,000 bytes"
+    );
     assert_eq!(wave_ends(a_wave * 2 + 1, 9_000), (0, 2, 1));
     // Both bounds at one accept: the object bound is the one counted.
     let (page, header) = (bytes / objects, state(0, 8_000).canonical_len() - 8_000);

@@ -76,9 +76,10 @@ impl PendingBatch {
         Ok(None)
     }
 
-    /// Takes every held object, releasing their allocations to the caller:
-    /// the Save's finish tail when any is held.
-    pub fn drain(&mut self) -> Vec<FinalizedObject> {
+    /// Takes every held object at the Save's finish, releasing their
+    /// allocations to the caller, and counts them as its tail wave when any
+    /// is held. A bound's wave is taken by [`Self::push`] instead.
+    pub fn drain_finish_tail(&mut self) -> Vec<FinalizedObject> {
         self.canonical_bytes = 0;
         if !self.objects.is_empty() {
             self.finish_tail_waves += 1;

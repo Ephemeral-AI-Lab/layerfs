@@ -143,7 +143,7 @@ impl<'a> Save<'a> {
                 && self.join_metadata_reads
                 && storage.source.metadata.batched_chain_reads(),
         );
-        let objects = state.pending.drain();
+        let objects = state.pending.drain_finish_tail();
         // The last wave is published below, with the sealed tail. Objects
         // held for a base of this Save (#810) are selected before it, after
         // one publication of those bases.

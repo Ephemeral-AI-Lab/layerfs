@@ -15,6 +15,11 @@ pub(crate) struct Transaction<'a> {
     owner: &'a Session,
 }
 impl Transaction<'_> {
+    /// The most rows one multi-row statement binds, below the variable and
+    /// SQL-length caps of [`Self::input_limit`]: a power of two, so the
+    /// statement pages repeat their shapes and reuse prepared statements.
+    /// Its own bound, not the Save's pending-wave object bound.
+    pub(crate) const STATEMENT_ROW_LIMIT: usize = 512;
     pub(crate) fn layout(&self) -> crate::SqlitePackLayout {
         self.owner.layout
     }
@@ -31,9 +36,6 @@ impl Transaction<'_> {
     pub(crate) fn reclamation_enabled(&self) -> bool {
         self.owner.profile.auto_vacuum == 2
     }
-    /// The most rows one multi-row statement binds: a page of SQLite's
-    /// own, apart from the Save's pending-wave object bound.
-    pub(crate) const STATEMENT_ROW_LIMIT: usize = 512;
     pub(crate) fn input_limit(
         &self,
         bindings: usize,
