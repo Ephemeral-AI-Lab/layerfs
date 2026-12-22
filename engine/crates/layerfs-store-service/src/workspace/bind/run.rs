@@ -411,7 +411,7 @@ pub fn checked_base(
     )?
     .ok_or(ContentError::InvalidRecord("missing filesystem root inode"))?;
     value.validate(true)?;
-    decode_directory_page(&client.read_canonical(value.content_root)?)?;
+    decode_directory_page(&client.read_canonical_shared(value.content_root)?)?;
     read_portable(
         client.as_ref(),
         value.metadata_root,

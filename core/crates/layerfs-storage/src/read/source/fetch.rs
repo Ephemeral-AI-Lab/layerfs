@@ -312,12 +312,11 @@ impl Fetch {
     pub(crate) fn binding_pages(&self) -> Restore<'_> {
         Restore(&self.bind_pages, self.bind_pages.replace(true))
     }
-    /// A body a Save of this handle published, to a Save or a reader that
-    /// continues one, validated as a fetched one would be: held, published,
-    /// kept by the open Save, or in its spill (`own_packs.rs`, which
-    /// authenticates what it reads back).
-    /// A held body (`held.rs`) is served to every read.
-    pub(super) fn published_body(&self, id: i64) -> StorageResult<Option<(PackInfo, Vec<u8>)>> {
+    /// Shared published, held, own, or spilled pack body (`#393`).
+    pub(super) fn published_body(
+        &self,
+        id: i64,
+    ) -> StorageResult<Option<(PackInfo, Arc<Vec<u8>>)>> {
         let found = match self.held_body(id) {
             Some(held) => Some(held),
             None if self.serve_published.get() => {
@@ -335,7 +334,7 @@ impl Fetch {
         validate_frame(info, &body)?;
         self.remember_pack(info)?;
         self.note(|c| c.pack_hits += 1);
-        Ok(Some((info, body.as_ref().clone())))
+        Ok(Some((info, body)))
     }
     pub(crate) fn invalidate_signatures(&self) {
         *self.signatures.borrow_mut() = None;
@@ -720,14 +719,14 @@ impl Fetch {
         packs.reserve(&cohort)?;
         self.metadata_packs(&wanted, packs)
     }
-    fn payload(&self, info: PackInfo) -> StorageResult<Vec<u8>> {
+    fn payload(&self, info: PackInfo) -> StorageResult<Arc<Vec<u8>>> {
         if let Some((held, body)) = self.held_body(info.pack_id) {
             if held != info {
                 return Err(StorageError::Integrity("payload descriptor"));
             }
             validate_frame(info, &body)?;
             self.note(|c| c.pack_hits += 1);
-            return Ok(body.as_ref().clone());
+            return Ok(body);
         }
         self.note(|c| {
             c.payload_reads += 1;
@@ -745,7 +744,7 @@ impl Fetch {
         let (_, body) = row.into_parts();
         self.note(|c| c.payload_read_bytes += body.len() as u64);
         validate_frame(info, &body)?;
-        Ok(body)
+        Ok(Arc::new(body))
     }
     /// A whole pack a reply returned: refused as `reason` unless it is the
     /// one asked for (`bound`), else its descriptor is kept and its frame
@@ -764,7 +763,7 @@ impl Fetch {
         validate_frame(info, &body)?;
         Ok(crate::encoding::PackAcquisition::Whole {
             info: Some(info),
-            body,
+            body: Arc::new(body),
         })
     }
 }
@@ -786,7 +785,7 @@ impl Source for Fetch {
         let info = self.descriptors.borrow().get(&id).copied();
         if let Some(info) = info {
             if info.domain == PackDomain::Payload {
-                return self.payload(info);
+                return self.payload(info).map(super::held::owned);
             }
         } else {
             return Err(StorageError::Integrity("pack descriptor missing"));
@@ -795,6 +794,7 @@ impl Source for Fetch {
         self.metadata_packs(&[id], &mut packs)?;
         packs
             .remove(&id)
+            .map(super::held::owned)
             .ok_or(StorageError::Integrity("metadata pack missing"))
     }
     fn validate_cached_pack(&self, info: PackInfo) -> StorageResult<()> {

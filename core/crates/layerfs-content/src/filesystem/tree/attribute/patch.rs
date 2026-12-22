@@ -196,7 +196,7 @@ impl PageCursor {
             let Some((id, expected)) = self.pending.pop() else {
                 return Ok(());
             };
-            let canonical = reader.read_canonical(id)?;
+            let canonical = reader.read_canonical_shared(id)?;
             work.base_pages = work.base_pages.saturating_add(1);
             let page = decode_checked(&canonical, expected.as_ref())?;
             match page {

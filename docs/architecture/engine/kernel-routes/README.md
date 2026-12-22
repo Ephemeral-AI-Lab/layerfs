@@ -88,7 +88,7 @@ stops: a stopped mount starts nothing new and still gives back what it holds.
 | Type or module | Kernel requests | Source |
 | --- | --- | --- |
 | `KernelRead` | LOOKUP, GETATTR, OPEN, OPENDIR; holds nothing after its visits (a LOOKUP also carries the directory it named, and a refused LOOKUP the directory row its own job read) | [`lookup.rs`](../../../../engine/crates/layerfs-vfs/src/requests/lookup.rs) |
-| `KernelData` | READ, READLINK | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/requests/read.rs) |
+| `KernelData` | READ, READLINK; one reply body: a resident whole file's or a single chunk's slice of the cached body, or bytes the reply owns (a local window, a link target, a multi-part chunked range flattened for the single-slice reply). Dropping it, after the reply or without one, releases the body (layerfs-project#393) | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/requests/read.rs) |
 | `KernelMutation` | Every changing request; holds one `Publication` ticket until `replied` | [`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/requests/mutation.rs) |
 | `DirectoryStream` | READDIR; only accepted names become valid offsets | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/requests/directory.rs) |
 | `create` | CREATE, MKNOD (regular only), MKDIR, SYMLINK; mode masked to `0o7777` | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/requests/create.rs) |

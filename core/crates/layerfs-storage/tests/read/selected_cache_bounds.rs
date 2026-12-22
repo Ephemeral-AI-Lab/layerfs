@@ -12,6 +12,7 @@ use layerfs_storage::{
     StorageError, StorageResult,
 };
 use std::cell::Cell;
+use std::sync::Arc;
 struct Plan<'a>(&'a [usize]);
 impl PackReadPlan for Plan<'_> {
     fn select(
@@ -89,7 +90,7 @@ impl Source for Input {
             let (info, body) = row.into_parts();
             return Ok(PackAcquisition::Whole {
                 info: Some(info),
-                body,
+                body: Arc::new(body),
             });
         }
         let acquired =

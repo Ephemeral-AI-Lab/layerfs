@@ -120,3 +120,8 @@ impl Fetch {
             .find_map(|(_, held)| held.values.get(&ordinal).copied())
     }
 }
+
+/// A shared pack body as owned bytes for [`crate::location::Source::pack_bytes`].
+pub(super) fn owned(body: Arc<Vec<u8>>) -> Vec<u8> {
+    Arc::try_unwrap(body).unwrap_or_else(|body| body.as_ref().clone())
+}

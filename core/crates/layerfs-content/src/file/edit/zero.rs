@@ -82,8 +82,8 @@ impl ZeroEvidence {
             Self::summary(&node, summary)?;
             node
         } else {
-            let canonical =
-                reader.read_canonical_scoped(summary.id, scope.child("mapping.zero_navigate"))?;
+            let canonical = reader
+                .read_canonical_shared_scoped(summary.id, scope.child("mapping.zero_navigate"))?;
             let node = decode_node_with_context(&canonical, root)?;
             Self::summary(&node, summary)?;
             // Invalid summaries cannot evict or poison the existing memo.
@@ -189,7 +189,8 @@ impl ZeroEvidence {
                 _ => Err(ContentError::InvalidRecord("zero chunk witness")),
             };
         }
-        let canonical = reader.read_canonical_scoped(id, scope.child("mapping.zero_payload"))?;
+        let canonical =
+            reader.read_canonical_shared_scoped(id, scope.child("mapping.zero_payload"))?;
         let value = crate::object::decode_bytes_object(&canonical)?;
         let payload = decode_chunk_payload(value)?;
         let selected = payload

@@ -61,7 +61,7 @@ pub fn lookup_many(
             return Err(ContentError::MappingDepthExceeded);
         }
         let ids = level.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
-        let pages = reader.read_canonical_batch(&ids)?;
+        let pages = reader.read_canonical_shared_batch(&ids)?;
         if pages.len() != ids.len() {
             return Err(ContentError::BatchCardinality {
                 requested: ids.len(),

@@ -13,6 +13,7 @@ use crate::{
     ObjectId, ObjectRole,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Kind of the one record that marks a record scope as used.
 pub(crate) const SCOPE_KIND: u32 = 10;
@@ -109,14 +110,15 @@ impl<'a> Engine<'a> {
             _ => Ok(object),
         }
     }
-    /// One stored mapping page's canonical bytes, through this operation's page
-    /// memo, so a page the edit already read is not demanded again.
-    pub fn read_page(&mut self, id: ObjectId) -> ContentResult<Vec<u8>> {
-        if let Some(canonical) = self.pages.get(id) {
-            return Ok(canonical.to_vec());
+    /// One stored mapping page's canonical body, through this operation's page
+    /// memo, so a page the edit already read is not demanded again: a page the
+    /// memo holds is lent, not copied (#393).
+    pub fn read_page(&mut self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
+        if let Some(canonical) = self.pages.shared(id) {
+            return Ok(canonical);
         }
         self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);
-        let canonical = self.reader.read_canonical(id)?;
+        let canonical = self.reader.read_canonical_shared(id)?;
         self.pages.insert(id, canonical.clone());
         Ok(canonical)
     }
@@ -127,7 +129,7 @@ impl<'a> Engine<'a> {
                     Node::from_canonical(decode_node_with_context(canonical, root)?, false)
                 } else {
                     self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);
-                    let canonical = self.reader.read_canonical(id)?;
+                    let canonical = self.reader.read_canonical_shared(id)?;
                     let node =
                         Node::from_canonical(decode_node_with_context(&canonical, root)?, false);
                     Self::check_summary(&node, summary)?;
