@@ -799,31 +799,6 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
-    /// Release the owner's intent after publication. A definite delete refusal
-    /// cannot undo the change. Retain the row outside admission instead.
-    ///
-    /// # Errors
-    ///
-    /// A lost release reply keeps its original uncertainty.
-    fn gc_release_published(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
-        match self.gc_release(op_id) {
-            Ok(()) => Ok(()),
-            Err(error) if error.unknown() => {
-                let _ = self.gc_mark_uncertain(op_id);
-                Err(error)
-            }
-            Err(_) => {
-                if self
-                    .gc_release_done(op_id, "owner published; delete refused")
-                    .is_err()
-                {
-                    let _ = self.gc_mark_uncertain(op_id);
-                }
-                Ok(())
-            }
-        }
-    }
-
     /// Marks one admission intent uncertain, so a later call reports
     /// `Unresolved` until its owner settles it. Returns `false` when no live
     /// or uncertain row has the op (none, or one already retained `done`).

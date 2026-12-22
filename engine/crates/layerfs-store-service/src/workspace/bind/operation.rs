@@ -77,14 +77,9 @@ impl BoundWorkspace {
     /// which a refused release has already marked uncertain), and nothing
     /// with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
-        layerfs_persistence::one_call(|| self.close_once(false))
+        layerfs_persistence::one_call(|| self.close_once())
     }
-
-    pub(crate) fn close_published(&self) -> Result<(), crate::store::CloseError> {
-        layerfs_persistence::one_call(|| self.close_once(true))
-    }
-
-    fn close_once(&self, published: bool) -> Result<(), crate::store::CloseError> {
+    fn close_once(&self) -> Result<(), crate::store::CloseError> {
         if let Err(error) = self.owner.close(self.route()) {
             // The Workspace stays bound; its idle producer handle stays too,
             // but returns its kept ordinals first, as it would at a close
@@ -98,7 +93,6 @@ impl BoundWorkspace {
         self.producer.hand_to(&self.store.idle_producer);
         let reader = self.store.close_reader(self.identity);
         let intent = match self.gc_op {
-            Some(op) if published => self.store.history().gc_release_published(&op),
             Some(op) => crate::history::gc_admission::release_or_mark(self.store.history(), &op),
             None => Ok(()),
         };

@@ -328,6 +328,18 @@ fn a_changed_row_outside_the_window_keeps_the_backing_answer() {
     assert!(history.layer_stack(stack()).unwrap().is_none());
 }
 
+/// #1415: an Init that published its project answers it when only the release
+/// of its admission is refused; the refusal is definite, so nothing is unknown.
+#[test]
+fn a_refused_release_does_not_refuse_a_published_init() {
+    let fixture = Fixture::new(1);
+    let mut history = MemoryHistory::default();
+    history.refuse_release = true;
+    let acquisition = MemoryAcquisition::default();
+    attempt(&fixture, &acquisition, &history).expect("the published project");
+    assert!(history.layer_stack(stack()).unwrap().is_some());
+}
+
 /// F43R4-2: an Init whose admission registration or release loses its answer
 /// reports `UnknownOutcomeOp` naming the project, the Init phase and the
 /// durable operation, so the control's `project.add` maps it to the standard

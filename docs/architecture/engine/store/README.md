@@ -186,15 +186,6 @@ A PostgreSQL Store has no profile; its write setting is `synchronous_commit`.
 
 ## Limits and failures
 
-After a private file Commit, merge, publish, Branch removal or project Init
-has succeeded, a definite refusal to delete the owner's admission row leaves
-the published result intact. The owner records the same operation as `done`
-through `gc_release_done`. Admission ignores that row and PostgreSQL releases
-its session keys. If that write also fails, the owner attempts to mark the
-row uncertain for settlement. A lost release reply remains unknown. No path
-replays the delete or the publication. A closed private Workspace gives back
-its slot and retires its overlay even if intent cleanup reports an error.
-
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Platform for SQLite | macOS or Linux; elsewhere `BackendUnavailable` | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |

@@ -166,7 +166,7 @@ pub fn commit(
                     Ok(())
                 });
                 if let Err(refusal) = guard {
-                    close(service, &workspace)?;
+                    close(service, &workspace);
                     return Err(refusal);
                 }
             }
@@ -185,7 +185,7 @@ pub fn commit(
         Ok(result) => result,
         Err(error) if error.code == "Unknown" => return Err(error),
         Err(error) => {
-            close(service, &workspace)?;
+            close(service, &workspace);
             return Err(error);
         }
     };
@@ -243,17 +243,13 @@ pub fn commit(
                     _ => None,
                 }
                 .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
-                close(service, &workspace)?;
+                close(service, &workspace);
                 return Err(refusal);
             }
             return Err(service.retain(workspace, failure));
         }
     };
-    crate::telemetry::timed("files.close", |_| {
-        service
-            .release_private(&workspace, outcome.history.is_some())
-            .map_err(args::failed)
-    })?;
+    close(service, &workspace);
     // The Branch moved since the private binding and changed a path this call
     // changed too: nothing was published, as for a Workspace Commit.
     let Some(history) = outcome.history else {
@@ -671,12 +667,9 @@ fn open_tree(
     Ok((reader, tree.map_err(args::content)?))
 }
 
-/// Closes the call's private Workspace and discards its overlay.
-fn close(
-    service: &StoreService,
-    workspace: &crate::store::BoundWorkspace,
-) -> Result<(), SdkRefusal> {
-    crate::telemetry::timed("files.close", |_| {
-        service.release(workspace).map_err(args::failed)
-    })
+/// Closes the call's private Workspace and discards its overlay. The call has
+/// its own answer by now, a landed Commit or a refusal, and a failure to clean
+/// up after it says nothing about that, so it never replaces it.
+fn close(service: &StoreService, workspace: &crate::store::BoundWorkspace) {
+    let _ = crate::telemetry::timed("files.close", |_| service.release(workspace));
 }
