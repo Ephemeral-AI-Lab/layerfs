@@ -8,7 +8,8 @@
 //! in memory already and its size is bounded by the publication's own row
 //! and byte bounds, so it is indexed whole and consulted before the caches
 //! and the Store. A held location found here is kept in the locator cache as
-//! a Store answer would be.
+//! a Store answer would be. The bodies a Save of the handle published are
+//! served from here too ([`Fetch::published_body`]), the held one first.
 use super::fetch::Fetch;
 use crate::{
     error::StorageResult,
@@ -111,6 +112,35 @@ impl Fetch {
             .borrow()
             .iter()
             .find_map(|(_, held)| held.bodies.get(&id).cloned())
+    }
+    /// A body a Save of this handle published, to a Save or a reader that
+    /// continues one, validated as a fetched one would be: held, published,
+    /// kept by the open Save, or in its spill (`own_packs.rs`, which
+    /// authenticates what it reads back).
+    /// A held body ([`Self::held_body`]) is served to every read. The body
+    /// is the one its holder keeps, shared and not copied (#393).
+    pub(super) fn published_body(
+        &self,
+        id: i64,
+    ) -> StorageResult<Option<(PackInfo, Arc<Vec<u8>>)>> {
+        let found = match self.held_body(id) {
+            Some(held) => Some(held),
+            None if self.serve_published.get() => {
+                let published = self.published.borrow().get(id).cloned();
+                match published {
+                    Some(found) => Some(found),
+                    None => self.own_body(id)?,
+                }
+            }
+            None => None,
+        };
+        let Some((info, body)) = found else {
+            return Ok(None);
+        };
+        super::fetch::validate_frame(info, &body)?;
+        self.remember_pack(info)?;
+        self.note(|c| c.pack_hits += 1);
+        Ok(Some((info, body)))
     }
     /// A held inode value.
     pub(super) fn held_value(&self, ordinal: u32) -> Option<[u8; INODE_VALUE_BYTES]> {

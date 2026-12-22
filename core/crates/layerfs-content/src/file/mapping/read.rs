@@ -141,6 +141,14 @@ impl PageCache {
         self.0.peek(&id).cloned()
     }
 
+    /// The body of the page `id` this cache holds, shared with it, now its
+    /// most recently used, as [`Self::get`] makes it: a page one operation
+    /// reaches again and again (the root a positional hint descends from)
+    /// stays while later pages come and go (#393).
+    pub fn shared_touch(&mut self, id: ObjectId) -> Option<Arc<Vec<u8>>> {
+        self.0.touch(&id).cloned()
+    }
+
     /// Holds one page, evicting the least recently used one when full.
     pub fn insert(&mut self, id: ObjectId, canonical: impl Into<Arc<Vec<u8>>>) {
         self.0.begin();

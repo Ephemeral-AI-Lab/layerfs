@@ -50,7 +50,7 @@ impl Published {
             }
         }
     }
-    fn get(&self, id: i64) -> Option<&(PackInfo, Arc<Vec<u8>>)> {
+    pub(super) fn get(&self, id: i64) -> Option<&(PackInfo, Arc<Vec<u8>>)> {
         self.bodies.iter().find(|(info, _)| info.pack_id == id)
     }
     fn insert(&mut self, info: PackInfo, body: Arc<Vec<u8>>) {
@@ -311,30 +311,6 @@ impl Fetch {
     /// program-page bases, until the guard drops.
     pub(crate) fn binding_pages(&self) -> Restore<'_> {
         Restore(&self.bind_pages, self.bind_pages.replace(true))
-    }
-    /// Shared published, held, own, or spilled pack body (`#393`).
-    pub(super) fn published_body(
-        &self,
-        id: i64,
-    ) -> StorageResult<Option<(PackInfo, Arc<Vec<u8>>)>> {
-        let found = match self.held_body(id) {
-            Some(held) => Some(held),
-            None if self.serve_published.get() => {
-                let published = self.published.borrow().get(id).cloned();
-                match published {
-                    Some(found) => Some(found),
-                    None => self.own_body(id)?,
-                }
-            }
-            None => None,
-        };
-        let Some((info, body)) = found else {
-            return Ok(None);
-        };
-        validate_frame(info, &body)?;
-        self.remember_pack(info)?;
-        self.note(|c| c.pack_hits += 1);
-        Ok(Some((info, body)))
     }
     pub(crate) fn invalidate_signatures(&self) {
         *self.signatures.borrow_mut() = None;

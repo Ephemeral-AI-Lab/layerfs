@@ -112,9 +112,10 @@ impl<'a> Engine<'a> {
     }
     /// One stored mapping page's canonical body, through this operation's page
     /// memo, so a page the edit already read is not demanded again: a page the
-    /// memo holds is lent, not copied (#393).
+    /// memo holds is lent, not copied, and is now its most recently used
+    /// (#393).
     pub fn read_page(&mut self, id: ObjectId) -> ContentResult<Arc<Vec<u8>>> {
-        if let Some(canonical) = self.pages.shared(id) {
+        if let Some(canonical) = self.pages.shared_touch(id) {
             return Ok(canonical);
         }
         self.counters.nodes_read = self.counters.nodes_read.saturating_add(1);

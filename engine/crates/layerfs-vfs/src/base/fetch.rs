@@ -20,7 +20,7 @@ use std::sync::Arc;
 pub(super) const DEMAND_IDS: usize = 4096;
 pub(super) const DEMAND_BYTES: usize = 32 * 1024 * 1024;
 
-/// Largest object a memory-only read copies. Such a read runs inside an owner
+/// Largest object a memory-only read answers. Such a read runs inside an owner
 /// job; a larger object is left to the ordinary demand outside it.
 const RESIDENT_BYTES: usize = 64 * 1024;
 
@@ -600,11 +600,17 @@ impl CanonicalClient {
         observed.record(&mut state.work);
         Ok(())
     }
-
+    /// Whether this client answers from memory only.
     pub(crate) const fn is_resident(&self) -> bool {
         self.resident
     }
-
+    /// Answers one bounded slice of a resident whole-file payload (`<= 64 KiB`)
+    /// as a range of the cached body, shared and not copied (#393), with the
+    /// payload's length, without touching the Store. Counts as a demand hit
+    /// (participating in probation promotion) and advances sequential sibling
+    /// tracking when `offset == 0 && length > 0`. Returns `Ok(None)` if not
+    /// resident, larger than `RESIDENT_BYTES`, or chunked; framing errors
+    /// propagate instead of being swallowed.
     pub(crate) fn resident_whole_file_slice(
         &self,
         binding: Binding,
@@ -743,6 +749,8 @@ impl AuthenticatedObjects for CanonicalClient {
         self.read_canonical_shared_batch(ids)
     }
 
+    /// Cached objects' lengths without a copy; the misses asked of the
+    /// provider in one lookup (#272). A memory-only client has no answer.
     fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
         if self.resident {
             return Ok(None);
@@ -813,6 +821,11 @@ impl CanonicalClient {
         Ok(values)
     }
 
+    /// One demand: hits from the cache, misses from `upstream` in one
+    /// batch, the whole within `limit` canonical bytes; `upstream` is given
+    /// what the hits left of it. A miss is hashed where `upstream` read it
+    /// and only compared with the identity demanded for it here. A hit is
+    /// the cached body itself, shared and not copied (#393).
     fn demand(
         &self,
         ids: &[ObjectId],

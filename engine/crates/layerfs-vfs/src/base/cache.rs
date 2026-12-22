@@ -703,6 +703,8 @@ impl Cache {
     }
 }
 
+/// A shared body as the owned bytes a `Vec` caller takes: the body itself
+/// when nothing else holds it, else one copy (#393).
 pub(crate) fn owned(body: Arc<Vec<u8>>) -> Vec<u8> {
     Arc::try_unwrap(body).unwrap_or_else(|body| body.as_ref().clone())
 }

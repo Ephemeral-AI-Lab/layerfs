@@ -26,12 +26,12 @@ pub struct PackCacheWork {
     /// Highest retained body-byte count, including the isolated singleton exception.
     pub peak_bytes: usize,
 }
-/// One reader/save's owned bodies. Ordinary retention is at most 2 MiB and
+/// One reader/save's bodies. Ordinary retention is at most 2 MiB and
 /// READ_OBJECT_LIMIT entries. An oversized singleton is isolated and bounded by
-/// SINGLETON_PACK_LIMIT. No body is shared with another operation or setup. A
-/// pack this handle's Save published is the body that Save's own records hold
-/// (#393): the charge counts it here, and releasing it here leaves the body
-/// to its other holders.
+/// SINGLETON_PACK_LIMIT. The cache is never shared with another operation or
+/// setup; a body in it may be: a pack this handle's Save published is the body
+/// that Save's own records hold (#393). The charge counts it here, and
+/// releasing it here leaves the body to its other holders.
 #[derive(Debug, Default)]
 pub struct PackCache {
     entries: BTreeMap<(i64, Option<usize>), Entry>,
