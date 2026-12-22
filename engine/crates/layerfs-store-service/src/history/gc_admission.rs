@@ -377,22 +377,23 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
-    /// Releases the intent, reporting a failed delete.
+    /// Releases the intent after publication, preserving a lost reply.
     pub fn release(mut self) -> Result<(), SdkRefusal> {
         self.released = true;
         if !self.admitted {
             return Ok(());
         }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => Err(lookup::history_in(
-                error,
-                self.scope_kind,
-                &self.entity,
-                Some(&self.phase),
-                Some(&self.op_id),
-            )),
-        }
+        self.catalog
+            .gc_release_published(&self.op_id)
+            .map_err(|error| {
+                lookup::history_in(
+                    error,
+                    self.scope_kind,
+                    &self.entity,
+                    Some(&self.phase),
+                    Some(&self.op_id),
+                )
+            })
     }
 }
 

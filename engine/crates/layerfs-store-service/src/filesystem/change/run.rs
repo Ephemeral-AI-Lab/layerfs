@@ -249,7 +249,11 @@ pub fn commit(
             return Err(service.retain(workspace, failure));
         }
     };
-    close(service, &workspace)?;
+    crate::telemetry::timed("files.close", |_| {
+        service
+            .release_private(&workspace, outcome.history.is_some())
+            .map_err(args::failed)
+    })?;
     // The Branch moved since the private binding and changed a path this call
     // changed too: nothing was published, as for a Workspace Commit.
     let Some(history) = outcome.history else {

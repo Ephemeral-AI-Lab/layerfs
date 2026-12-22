@@ -434,15 +434,7 @@ impl InitAdmission<'_> {
         if !self.admitted {
             return Ok(());
         }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => {
-                // The owner cannot settle its row; mark it uncertain so a
-                // later call reports `Unresolved` and its owner can adopt it.
-                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                Err(error)
-            }
-        }
+        self.catalog.gc_release_published(&self.op_id)
     }
 }
 

@@ -55,14 +55,16 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     } else {
         (None, None)
     };
-    // Release on every exit path after a successful registration. A failed
-    // delete marks the row uncertain instead of leaving it `live`, so a later
-    // call reports `Unresolved` rather than a permanent `Busy`.
     let removed = catalog
         .gc_remove_branch(branch.id, removed_ms, &intent)
         .map_err(|error| args::history_in(error, GcScopeKind::Branch, entity, phase, durable));
     let settled = if admitted {
-        crate::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+        let release = if removed.is_ok() {
+            catalog.gc_release_published(&intent.op_id)
+        } else {
+            crate::history::gc_admission::release_or_mark(catalog, &intent.op_id)
+        };
+        release
             .map_err(|error| args::history_in(error, GcScopeKind::Branch, entity, phase, durable))
     } else {
         Ok(())

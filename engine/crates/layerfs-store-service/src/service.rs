@@ -363,11 +363,30 @@ impl StoreService {
 
     /// Closes a private Workspace and retires its overlay namespace.
     pub fn release(&self, workspace: &BoundWorkspace) -> Result<(), String> {
-        workspace.close().map_err(|e| format!("{e:?}"))?;
+        self.release_private(workspace, false)
+    }
+
+    pub(crate) fn release_private(
+        &self,
+        workspace: &BoundWorkspace,
+        published: bool,
+    ) -> Result<(), String> {
+        let closed = if published {
+            workspace.close_published()
+        } else {
+            workspace.close()
+        };
+        // An intent error occurs after both owner and reader have closed.
+        if let Err(error) = &closed {
+            if !matches!(error, crate::store::CloseError::Intent(_)) {
+                return Err(format!("{error:?}"));
+            }
+        }
         self.bound.fetch_sub(1, Ordering::AcqRel);
         self.owner()?
             .retire_namespace(workspace.route().namespace())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        closed.map_err(|error| format!("{error:?}"))
     }
 
     /// Keeps a private Workspace whose Commit outcome is uncertain, with its

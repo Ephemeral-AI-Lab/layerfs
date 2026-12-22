@@ -592,13 +592,14 @@ pub(crate) mod fault {
         }
     }
 
-    /// A writer catalog whose registration is refused `Unsupported(reason)`:
+    /// With no reason, registration succeeds and release alone answers Busy.
+    /// Otherwise registration is refused `Unsupported(reason)`:
     /// the PostgreSQL provider's own reason on a transaction-pooled
     /// connection (§5.2), or the trait default's `NO_ADMISSION` of a catalog
     /// without admission.
     pub struct Pooled {
         pub inner: std::sync::Arc<dyn HistoryCatalog>,
-        pub reason: &'static str,
+        pub reason: Option<&'static str>,
     }
 
     impl HistoryCatalog for Pooled {
@@ -625,16 +626,29 @@ pub(crate) mod fault {
             reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         }
 
-        fn gc_register(&self, _intent: &GcIntent) -> HistoryResult<()> {
-            Err(HistoryError::Unsupported(self.reason))
+        fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {
+            match self.reason {
+                Some(reason) => Err(HistoryError::Unsupported(reason)),
+                None => self.inner.gc_register(intent),
+            }
+        }
+
+        fn gc_release(&self, _op: &[u8; 16]) -> HistoryResult<()> {
+            assert!(self.reason.is_none(), "unadmitted operation released");
+            Err(HistoryError::Busy)
+        }
+
+        forward! {
+            gc_release_done(op: &[u8; 16], evidence: &str) -> HistoryResult<bool>;
+            gc_remove_branch(branch: BranchId, ms: i64, intent: &GcIntent) -> HistoryResult<()>;
         }
     }
 }
 
 /// A Store over `host`'s SQLite file whose writer catalog is [`fault::Pooled`].
-fn pooled_store(
+fn fault_store(
     host: &installed::Fixture,
-    reason: &'static str,
+    reason: Option<&'static str>,
 ) -> std::sync::Arc<layerfs_store_service::store::Store> {
     use layerfs_persistence::SqliteHandles;
     use layerfs_store_service::store::{ReaderFactory, Store, StoreReader};
@@ -670,6 +684,78 @@ fn pooled_store(
     )
 }
 
+#[test]
+fn applied_file_survives_busy_release_and_the_branch_can_be_removed() {
+    let mut fixture = Fixture::new("apply-release-busy", |source| {
+        fs::write(source.join("a"), "old").unwrap();
+        1
+    });
+    fixture.fork("work");
+    let faulty = fault_store(&fixture.host, None);
+    let original = std::mem::replace(&mut fixture.service.store, faulty);
+    fixture.apply("work", vec![support::write("/a", "new")]);
+    assert_eq!(
+        original
+            .history()
+            .gc_done_intents(0, 2)
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    fixture.service.store = original;
+    let read = fixture.call(
+        "file.read",
+        vec![("branch", text("work")), ("path", text("/a"))],
+    );
+    assert_eq!(read.get_text("text"), Some("new"));
+    let stack = lookup::project(&fixture.service.store, "installed").unwrap();
+    branch_remove::remove(&fixture.service.store, &stack, "work").unwrap();
+    fixture.cleanup();
+}
+
+#[test]
+fn merge_and_removal_survive_busy_release_without_holding_admission() {
+    let mut fixture = Fixture::new("merge-release-busy", |source| {
+        fs::write(source.join("a"), "a").unwrap();
+        1
+    });
+    fixture.fork("left");
+    fixture.fork("right");
+    fixture.apply("right", vec![support::write("/b", "b")]);
+    let faulty = fault_store(&fixture.host, None);
+    let original = std::mem::replace(&mut fixture.service.store, faulty);
+    fixture.call(
+        "branch.merge",
+        vec![
+            ("branch", text("left")),
+            ("with", text("right")),
+            ("name", text("merged")),
+        ],
+    );
+    let stack = lookup::project(&original, "installed").unwrap();
+    let merged = lookup::branch(&original, &stack, "merged").unwrap();
+    let removed = branch_remove::remove(&fixture.service.store, &stack, "merged").unwrap();
+    assert_eq!(removed.get_text("kind"), Some("Removed"));
+    assert_eq!(
+        original
+            .history()
+            .gc_done_intents(0, 3)
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    for (kind, id) in [
+        (GcScopeKind::Project, stack.id.as_slice()),
+        (GcScopeKind::Branch, merged.id.as_slice()),
+    ] {
+        assert!(original.history().gc_intents(kind, id).unwrap().is_empty());
+    }
+    fixture.service.store = original;
+    fixture.cleanup();
+}
+
 /// #768, #776 C1: a provider whose registration is refused with its own
 /// `Unsupported` (PostgreSQL on a transaction pooler, §5.2) refuses the
 /// mount; only a catalog without admission (`NO_ADMISSION`) mounts with no
@@ -691,7 +777,7 @@ fn a_pooled_registration_refuses_the_mount() {
         workspace: WorkspaceId::from_authority([n; 32]).unwrap(),
     };
 
-    let store = pooled_store(&host, "transaction-pooled PostgreSQL connection");
+    let store = fault_store(&host, Some("transaction-pooled PostgreSQL connection"));
     let refused = store
         .bind(owner.client(), request(31))
         .err()
@@ -709,7 +795,7 @@ fn a_pooled_registration_refuses_the_mount() {
     assert_eq!(refused.phase, BindPhase::Snapshot);
     drop(store);
 
-    let store = pooled_store(&host, layerfs_history::error::NO_ADMISSION);
+    let store = fault_store(&host, Some(layerfs_history::error::NO_ADMISSION));
     let bound = store
         .bind(owner.client(), request(32))
         .expect("a provider without admission mounts")
