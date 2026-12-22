@@ -416,12 +416,10 @@ fn each_runtime_refuses_another_backends_options_and_records() {
 
 /// A stand-in daemon that announces a listener and waits to be stopped.
 fn stand_in_daemon(root: &Root, port: u16) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let binary = root.0.join("daemon");
     let script =
         format!("#!/bin/sh\necho LAYERFS_DAEMON_LISTEN 127.0.0.1:{port}\nexec /bin/sleep 30\n");
-    std::fs::write(&binary, script).unwrap();
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::script::write(&binary, &script, 0o755);
     binary
 }
 
