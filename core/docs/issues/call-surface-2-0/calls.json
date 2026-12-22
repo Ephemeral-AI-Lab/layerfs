@@ -9209,11 +9209,14 @@
        "file",
        "size"
       ],
-      "sometimes": []
+      "sometimes": [
+       "unchanged"
+      ]
      },
      "long": [
       "file",
       "size",
+      "unchanged",
       "outcome",
       "store",
       "bucket",
@@ -9226,7 +9229,7 @@
       "short": [
        "{\"file\":\"shop\",\"size\":213263952}"
       ],
-      "long": "{\"file\":\"shop\",\"size\":213263952,\"outcome\":\"created\",\"store\":\"shop\",\"bucket\":\"r2-main\",\"object\":\"shop/store.sqlite\",\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\"}"
+      "long": "{\"file\":\"shop\",\"size\":213263952,\"unchanged\":false,\"outcome\":\"created\",\"store\":\"shop\",\"bucket\":\"r2-main\",\"object\":\"shop/store.sqlite\",\"sha256\":\"8888888888888888888888888888888888888888888888888888888888888888\",\"heads_sha256\":\"9999999999999999999999999999999999999999999999999999999999999999\"}"
      },
      "dropped": [
       {
