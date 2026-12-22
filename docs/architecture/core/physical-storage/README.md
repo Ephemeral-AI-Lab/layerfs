@@ -158,8 +158,12 @@ the Store calls its handle waited on (locates, pack reads, group reads) with
 their wall,
 the membership ids it held itself, packer lookups and the members they
 compared, encode-ahead records by worker and by the Save, window and ring
-hits and bytes, and its kept packs (`OwnPacksProfile`: hits, Store pack
-reads by site, origin, lane and age, repeats) (#414; a Commit returns its Save's as `CommitSuccess::save`)
+hits and bytes, its kept packs (`OwnPacksProfile`: hits, Store pack reads
+by site, origin, lane and age, repeats; #414; a Commit returns its Save's
+as `CommitSuccess::save`), and its preparation waves by what ended each
+(`object_bound_waves`, `byte_bound_waves`, `finish_tail_waves`: the object
+bound is named where both bounds held at one accept, and the tail is the
+batch the finish drained, when it held any; #346)
 ([`save/work.rs`](../../../../core/crates/layerfs-storage/src/save/work.rs)).
 Two things are called seal: a group/pack seal inside a Save, and the Store
 seal (`SqliteHandles::seal`,

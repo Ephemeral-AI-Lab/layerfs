@@ -31,6 +31,9 @@ impl Transaction<'_> {
     pub(crate) fn reclamation_enabled(&self) -> bool {
         self.owner.profile.auto_vacuum == 2
     }
+    /// The most rows one multi-row statement binds: a page of SQLite's
+    /// own, apart from the Save's pending-wave object bound.
+    pub(crate) const STATEMENT_ROW_LIMIT: usize = 512;
     pub(crate) fn input_limit(
         &self,
         bindings: usize,

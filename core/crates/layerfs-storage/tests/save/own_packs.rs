@@ -550,3 +550,39 @@ fn a_wave_split_over_publications_keeps_every_ring_base() {
     assert_eq!(index.own.own_reads, [0; 4], "{index:#?}");
     read_back(metadata, &objects);
 }
+
+/// The waves of a Save of `count` objects of `raw` bytes: those the object
+/// bound, the byte bound and the finish tail ended.
+fn wave_ends(count: usize, raw: usize) -> (u64, u64, u64) {
+    let storage = Storage::new(Arc::new(metadata::MemoryMetadata::default())).unwrap();
+    let objects: Vec<_> = (0..count).map(|n| state(n as u64, raw)).collect();
+    save(&storage, &objects);
+    let index = last_save(&storage);
+    (
+        index.object_bound_waves,
+        index.byte_bound_waves,
+        index.finish_tail_waves,
+    )
+}
+
+#[test]
+fn a_wave_is_counted_by_the_bound_that_ended_it() {
+    let capacities = Storage::new(Arc::new(metadata::MemoryMetadata::default()))
+        .unwrap()
+        .capacities();
+    let (objects, bytes) = (capacities.batch_objects as u64, capacities.batch_bytes);
+    // Full by count alone: a bound ends a wave when the next object arrives,
+    // so the last objects always stay for the finish tail.
+    assert_eq!(wave_ends(0, 16), (0, 0, 0));
+    assert_eq!(wave_ends(objects as usize, 16), (0, 0, 1));
+    assert_eq!(wave_ends((objects * 2 + 3) as usize, 16), (2, 0, 1));
+    // Full by bytes first, so fewer than `objects` a wave: two waves and a
+    // tail of one.
+    let a_wave = (bytes / state(0, 9_000).canonical_len() as u64) as usize;
+    assert_eq!(wave_ends(a_wave * 2 + 1, 9_000), (0, 2, 1));
+    // Both bounds at one accept: the object bound is the one counted.
+    let (page, header) = (bytes / objects, state(0, 8_000).canonical_len() - 8_000);
+    let raw = (page - header as u64) as usize;
+    assert_eq!(state(0, raw).canonical_len() as u64, page);
+    assert_eq!(wave_ends(objects as usize + 1, raw), (1, 0, 1));
+}
