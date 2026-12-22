@@ -1342,7 +1342,17 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   machine the command starts from its Sandbox image's own environment
   (its `ENV` lines, as `docker run` gives them: `rust:1.85.1-bookworm`
   puts `cargo` on `PATH`), with `HOME` the Sandbox's `/layerfs/home`;
-  `--env` replaces any of them. `--stdin`
+  `--env` replaces any of them. On macOS `macos-host`, caller variables are
+  cleared except `PATH` and `HOME` stays the Sandbox's `tmp/`, while
+  `RUSTUP_HOME`, `CARGO_HOME`, `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`,
+  `npm_config_userconfig`, `npm_config_cache` and `npm_config_cache_dir` are
+  forwarded, and the host's global `pnpm/rc` (or default `~/Library/pnpm/store`)
+  is provided as global fallback so project `.npmrc` and `--env` overrides keep
+  precedence (note: an explicit relative `store-dir` in user `.npmrc` still
+  resolves relative to the project directory). If you run `pnpm` directly in
+  your host terminal inside a mounted Workspace rather than via
+  `workspace exec`, set `pnpm config set store-dir ~/Library/pnpm/store` once
+  so `pnpm` does not create `.pnpm-store/` in the Workspace root. `--stdin`
   gives the command this process's stdin, read whole (Node and Python:
   text or bytes); without it the command reads `/dev/null`. `--stream`
   writes the output to this process's stdout and stderr and prints no

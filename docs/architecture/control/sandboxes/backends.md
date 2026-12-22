@@ -351,8 +351,17 @@ Sandbox's `tmp/`, and from there reads and writes every file that user can,
 on the host's own filesystem, including the LayerFS home and this
 Sandbox's `daemon.setup`, and uses the host's network. It gets this
 process's search path and, when present, the user's `RUSTUP_HOME`,
-`CARGO_HOME` and `GIT_CONFIG_GLOBAL`, and nothing else of the caller's
-environment
+`CARGO_HOME`, `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`, `npm_config_userconfig`,
+`npm_config_cache`, `npm_config_cache_dir`, and `npm_config_store_dir` only
+when explicitly set in the caller/host environment (or when `~/.npmrc` uses
+`~/...` without a project `.npmrc` `store-dir`), while the host's global
+`pnpm/rc` (`$XDG_CONFIG_HOME/pnpm/rc` ahead of the OS user `pnpm/rc`) or
+platform default pnpm store (`<HOME>/Library/pnpm/store` on macOS) is written
+to the Sandbox `tmp/`'s global `pnpm/rc` so project `.npmrc` keeps precedence
+over host defaults and cross-volume Workspaces do not create `.pnpm-store`
+in their root, and nothing else of the caller's environment; explicit
+`request.environment` entries (matching `npm_config_*` case-insensitively)
+override any of them
 ([`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/exec.rs),
 [`lifecycle/boot.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/boot.rs) `start_named`).
 

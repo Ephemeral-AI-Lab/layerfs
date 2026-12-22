@@ -170,7 +170,19 @@ $ layerfs sandbox remove tests --progress
 - `workspace exec` answers `exit_code`, and `stdout` and `stderr` when not
   empty; the shell exits with the command's own code. With `--stream` the
   shell writes the output instead. Past 1 MiB a stream answers its last
-  1 MiB and names the file that holds all of it.
+  1 MiB and names the file that holds all of it. On macOS, `workspace exec`
+  forwards your Rust, Git, npm/pnpm (`~/.npmrc`, `~/.npm`, `~/Library/pnpm/store`,
+  `~/Library/Caches/pnpm`) and SSH agent (`SSH_AUTH_SOCK`) locations while
+  keeping `HOME` isolated to the Sandbox's `tmp/`; project `.npmrc` and `--env`
+  overrides keep precedence over host defaults, and a relative `store-dir` in
+  user `.npmrc` resolves relative to the project directory.
+- **Using `pnpm` directly in a host terminal (macOS).** Because a mounted
+  Workspace is its own volume and hard links to `~/Library/pnpm/store` cannot
+  cross volumes, running `pnpm install` directly in your own shell inside a
+  mounted Workspace falls back to creating `.pnpm-store/` in the Workspace
+  root unless `store-dir` is explicitly configured. Run
+  `pnpm config set store-dir ~/Library/pnpm/store` once on your Mac so direct
+  host-shell `pnpm` commands do not pollute `workspace status` and `workspace commit`.
 - `workspace commit` saves the Workspace's changes to its Branch, merging
   first if the Branch moved since the mount; `--force` publishes over a
   moved head instead. Nothing commits or unmounts for you.
