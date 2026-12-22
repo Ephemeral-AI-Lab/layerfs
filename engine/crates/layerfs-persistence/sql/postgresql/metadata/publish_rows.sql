@@ -1,10 +1,10 @@
 WITH RECURSIVE src AS MATERIALIZED (
-SELECT n.*,EXISTS (SELECT 1 FROM object_location x WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint=n.k AND x.object_id=n.i OFFSET 0) AS lost 
-FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bigint[],$21::bytea[],$22::bigint[]) n(i,r,l,p,g,c,k,b,bk)), 
+SELECT n.*,EXISTS (SELECT 1 FROM object_location x WHERE x.object_id=n.i OFFSET 0) AS lost 
+FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bytea[]) n(i,r,l,p,g,c,b)), 
 lists(i,a,d) AS (
 SELECT s.i,CASE WHEN s.b IS NULL THEN ''::bytea ELSE (SELECT ancestor_entry(w.z,w.g,w.c,w.m)||w.a FROM (
 SELECT ((x.pack_id-s.p)<<1)#((x.pack_id-s.p)>>63) AS z,x.group_number::bigint AS g,x.record_number::bigint AS c,x.canonical_length::bigint-1 AS m,x.ancestors AS a 
-FROM object_location x WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint=s.bk AND x.object_id=s.b OFFSET 0) w) END,1 
+FROM object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1 
 FROM src s WHERE NOT s.lost AND (s.b IS NULL OR NOT EXISTS (SELECT 1 FROM src t WHERE t.i=s.b AND NOT t.lost)) 
 UNION ALL 
 SELECT s.i,ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src t ON t.i=l.i JOIN src s ON s.b=t.i AND NOT s.lost, 
@@ -28,6 +28,6 @@ ON CONFLICT(slot) DO UPDATE SET stamp=excluded.stamp,object_id=excluded.object_i
 WHERE excluded.stamp>=content_signature.stamp) 
 SELECT object_id FROM ins 
 UNION ALL SELECT NULL::bytea WHERE (SELECT count(*) FROM values_)<>cardinality($9::bigint[]) 
-UNION ALL SELECT NULL::bytea WHERE EXISTS (SELECT 1 FROM unnest($16::bytea[],$20::bigint[]) s(i,k) 
+UNION ALL SELECT NULL::bytea WHERE EXISTS (SELECT 1 FROM unnest($16::bytea[]) s(i) 
 WHERE NOT EXISTS (SELECT 1 FROM unnest($1::bytea[]) b(i) WHERE b.i=s.i) 
-AND NOT EXISTS (SELECT 1 FROM object_location x WHERE ('x'||encode(substring(x.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint=s.k AND x.object_id=s.i OFFSET 0))
+AND NOT EXISTS (SELECT 1 FROM object_location x WHERE x.object_id=s.i OFFSET 0))

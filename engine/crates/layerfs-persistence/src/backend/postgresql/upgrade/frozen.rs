@@ -8,7 +8,9 @@
 //! the schema-5 source and the two column definitions the step produces
 //! from either schema-4 order (`author` appended last). Step 5 -> 6 renames
 //! `author` to `caller` in place, so the schema-6 column definitions are the
-//! schema-5 ones with that one line renamed in the same place. Shipped texts
+//! schema-5 ones with that one line renamed in the same place. Steps 6 -> 7
+//! and 7 -> 8 change indexes, sequences and rows only, so schemas 7 and 8
+//! keep schema 6's column definitions. Shipped texts
 //! copied once and never edited (rule 9).
 use sha2::Digest;
 
@@ -45,6 +47,9 @@ const V6_UPGRADED_COLUMNS: &str =
 /// `object_location`); its GC, acquisition and column definitions match
 /// schema 6's.
 const V7_SCHEMA: &str = include_str!("../../../../sql/upgrade/postgresql/v7/schema.sql");
+/// Schema 8's Store tables (#1417: `object_location_prefix` dropped); its
+/// GC, acquisition and column definitions match schema 7's.
+const V8_SCHEMA: &str = include_str!("../../../../sql/upgrade/postgresql/v8/schema.sql");
 
 /// The recorded-source variant step 3 -> 4 accepts.
 pub(crate) const VARIANT: &str = "25c261b205";
@@ -58,6 +63,9 @@ pub(crate) const VARIANTS_5: [&str; 2] = ["5", "5-upgraded"];
 /// The variants step 6 -> 7 accepts: a schema-6 Store a schema-6 build
 /// created, and one the chain brought to schema 6 through step 3 -> 4.
 pub(crate) const VARIANTS_6: [&str; 2] = ["6", "6-upgraded"];
+/// The variants step 7 -> 8 accepts: a schema-7 Store a schema-7 build
+/// created, and one the chain brought to schema 7 through step 3 -> 4.
+pub(crate) const VARIANTS_7: [&str; 2] = ["7", "7-upgraded"];
 
 /// The version CHECKs the step drops and re-adds, by their generated names.
 pub(crate) const VERSION_CHECKS: [(&str, &str); 2] = [
@@ -170,4 +178,19 @@ pub(crate) fn source_v7(acquisition: bool) -> String {
 /// adding the unique index on `object_location(object_id)` adds no column).
 pub(crate) fn columns_v7(acquisition: bool, upgraded: bool) -> String {
     columns_v6(acquisition, upgraded)
+}
+
+/// The schema-8 source step 7 -> 8 records: what a fresh schema-8 Store
+/// records.
+pub(crate) fn source_v8(acquisition: bool) -> String {
+    match acquisition {
+        true => format!("{V8_SCHEMA}{V3_GC}{V3_ACQUISITION}"),
+        false => format!("{V8_SCHEMA}{V3_GC}"),
+    }
+}
+
+/// The live column definition step 7 -> 8 leaves (identical to schema 7's:
+/// dropping an index removes no column).
+pub(crate) fn columns_v8(acquisition: bool, upgraded: bool) -> String {
+    columns_v7(acquisition, upgraded)
 }
