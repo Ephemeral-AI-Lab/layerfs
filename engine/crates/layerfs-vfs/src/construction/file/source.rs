@@ -194,9 +194,29 @@ pub(super) struct Complete<'s, 'a, P: OverlayCapturedRuns + OverlayOperationReco
     /// Whether the runs follow a sealed context record, checked again before
     /// the stream ends. A base-less file on the direct route has none.
     pub sealed: bool,
+    /// Set as a run or the end is handed out, so the consumer's work after it
+    /// (chunking, hashing and accepting) is charged to `gap_ns` at the next
+    /// call, or by [`Self::finish`] after the last one.
+    pub exited: Option<Instant>,
+    /// Wall the consumer spent outside this source after each run and the end.
+    pub gap_ns: u64,
+}
+impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Complete<'_, '_, P> {
+    /// `gap_ns` once the construction returned, with the consumer's work since
+    /// its last call: a small file is hashed and accepted, and a chunked one
+    /// finishes its last chunk and mapping, only after the end.
+    pub fn finish(&mut self) -> u64 {
+        if let Some(exited) = self.exited.take() {
+            self.gap_ns = self.gap_ns.saturating_add(nanos(exited));
+        }
+        self.gap_ns
+    }
 }
 impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Complete<'_, '_, P> {
     fn read_run(&mut self, output: &mut [u8]) -> ContentResult<FileRun> {
+        if let Some(exited) = self.exited.take() {
+            self.gap_ns = self.gap_ns.saturating_add(nanos(exited));
+        }
         // The caller checked the sealed context before the first run; it is
         // checked again before the stream may end, so no file completes over
         // a context that changed underneath it.
@@ -204,6 +224,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
             if self.sealed {
                 context::verify(self.input.shared, self.input.context)?;
             }
+            self.exited = Some(Instant::now());
             return Ok(FileRun::End);
         }
         let run = self.input.run(
@@ -219,6 +240,7 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
                 FileRun::End => 0,
             })
             .ok_or(ContentError::LengthOverflow)?;
+        self.exited = Some(Instant::now());
         Ok(run)
     }
 }

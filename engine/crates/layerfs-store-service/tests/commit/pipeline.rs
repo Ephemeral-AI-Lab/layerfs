@@ -235,6 +235,35 @@ fn pipelined_commit_matches_single_thread() {
     host.cleanup();
 }
 
+/// The receipt holds both threads' hand-over walls and the Save's stage
+/// walls (#343): observations beside the result, never part of it.
+#[test]
+fn a_pipelined_commit_reports_its_handoff_and_save_stage_walls() {
+    tmp();
+    let fixture = support::Fixture::new("pipe-profile", base);
+    fixture.fork("lane");
+    let workspace = bind(&fixture, 44);
+    write(&workspace, &[("big.bin", 0, &random(4 * MIB, 23))]);
+    let committed = workspace.commit_captured(&options()).unwrap();
+    let namespace = committed.namespace.as_ref().expect("constructor ran");
+    assert!(
+        namespace.work.expect("producer work").file_chunk_ns > 0,
+        "a chunked file reads whole-file runs"
+    );
+    let handoff = namespace.handoff;
+    let save = committed.save.as_ref().expect("the Save ran");
+    println!(
+        "PIPELINE_PROFILE handoff={handoff:?} stages={:?}",
+        save.stages
+    );
+    assert!(handoff.accept_ns > 0 && handoff.wait_ns > 0, "{handoff:?}");
+    for stage in save.stages {
+        assert!(stage.calls == 0 || stage.wall_ns > 0, "{stage:?}");
+    }
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
 /// From the start of `construct` a second connection holds the Store's
 /// write lock; the guard ends it.
 struct Locked {

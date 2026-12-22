@@ -223,6 +223,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 &mut owner.work.file_source_ns,
                 attempt.custody.work.source_ns,
             );
+            add(&mut owner.work.file_chunk_ns, attempt.custody.work.chunk_ns);
         }
         match attempt.result {
             Ok(file) => {

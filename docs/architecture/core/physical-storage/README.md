@@ -165,6 +165,18 @@ as `CommitSuccess::save`), and its preparation waves by what ended each
 bound is named where both bounds held at one accept, and the tail is the
 batch the finish drained, when it held any; #346)
 ([`save/work.rs`](../../../../core/crates/layerfs-storage/src/save/work.rs)).
+The same profile's `OffThreadProfile` holds what other threads did while the
+Save thread ran its stages: the summed encode wall of the records admission
+took from encode workers (`encode_ns`) and the Save thread's own wall across
+those takes (`wait_ns`, a part of `full_ns`, immediate takes included), and
+the call wall (`publish_ns`) and count (`published`) of the publications
+publication peers acknowledged. A publication that failed or is uncertain is
+counted nowhere. These walls overlap the Save thread's stages and each
+other: a stage's `wall_ns` is the Save thread's own, and no off-thread sum
+adds to it
+([`select/counters.rs`](../../../../core/crates/layerfs-storage/src/save/select/counters.rs),
+[`prepare/ahead.rs`](../../../../core/crates/layerfs-storage/src/save/prepare/ahead.rs),
+[`publish/register.rs`](../../../../core/crates/layerfs-storage/src/save/publish/register.rs)).
 Two things are called seal: a group/pack seal inside a Save, and the Store
 seal (`SqliteHandles::seal`,
 [`config/sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs)),

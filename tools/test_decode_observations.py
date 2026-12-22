@@ -73,7 +73,7 @@ class DecoderTests(unittest.TestCase):
         self.assertFalse(decoded[2]["complete"], "no footer means incomplete")
 
     def test_every_named_section_matches_its_source_width(self):
-        widths = {1: 15, 2: 17, 13: 61, 15: 47, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11}
+        widths = {1: 15, 2: 17, 13: 61, 15: 48, 16: 42, 22: 20, 26: 47, 28: 28, 29: 42, 30: 34, 32: 11, 40: 40}
         for section, width in widths.items():
             self.assertEqual(len(decode_observations.SECTIONS[section][1]), width, section)
 
@@ -92,12 +92,19 @@ class DecoderTests(unittest.TestCase):
 
     def test_commit_namespace_decodes_old_and_current_lengths(self):
         # The 31-value layout predates window_jobs and the phase times, the
-        # 35-value one the values and update splits (#352 record 033); all stay
-        # decodable, older records lacking the newer names.
+        # 35-value one the values and update splits (#352 record 033), the
+        # 47-value one the whole-file chunk wall (#343); all stay decodable,
+        # older records lacking the newer names.
         old = list(range(31))
         new = list(range(35))
         split = list(range(47))
-        lines = [*group(7), row(7, 15, 0, old), *group(8), row(8, 15, 0, new), *group(9), row(9, 15, 0, split)]
+        current = list(range(48))
+        lines = [
+            *group(7), row(7, 15, 0, old),
+            *group(8), row(8, 15, 0, new),
+            *group(9), row(9, 15, 0, split),
+            *group(13), row(13, 15, 0, current),
+        ]
         decoded = {g["call"]: g["sections"]["commit_namespace"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[7]["fresh_points"], 30)
         for name in ["window_jobs", "normalize_ns", "values_ns", "update_ns"]:
@@ -110,7 +117,25 @@ class DecoderTests(unittest.TestCase):
         self.assertNotIn("unnamed", decoded[8])
         self.assertEqual(decoded[9]["inode_page_ns"], 35)
         self.assertEqual(decoded[9]["backing_ns"], 46)
+        self.assertNotIn("file_chunk_ns", decoded[9])
         self.assertNotIn("unnamed", decoded[9])
+        self.assertEqual(decoded[13]["file_chunk_ns"], 47)
+        self.assertNotIn("unnamed", decoded[13])
+
+    def test_commit_save_decodes_its_forty_named_values(self):
+        lines = [*group(20), row(20, 40, 0, list(range(40))), *group(21), row(21, 40, 0, [], available=False)]
+        decoded = {g["call"]: g["sections"]["commit_save"] for g in decode_observations.decode(lines, {})}
+        self.assertEqual(len(decoded[20]), 40)
+        for name, value in [
+            ("begin_calls", 0),
+            ("finish_close_wall_ns", 17),
+            ("handoff_accept_ns", 18),
+            ("off_thread_published", 33),
+            ("group_read_ns", 39),
+        ]:
+            self.assertEqual(decoded[20][name], value, name)
+        self.assertNotIn("unnamed", decoded[20])
+        self.assertIsNone(decoded[21], "unavailable stays null, never zero")
 
     def test_immutable_cache_decodes_old_and_current_lengths(self):
         # The 10-value layout predates Lane A counters (#288 A0); both stay

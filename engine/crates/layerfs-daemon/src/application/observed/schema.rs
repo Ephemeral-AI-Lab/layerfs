@@ -214,40 +214,59 @@ pub(super) fn sql<W: Write>(
     rows.row(section, index, Some(&values))?;
     Ok(())
 }
-/// The Commit construction receipt and storage diagnostics an outcome holds.
+/// The Commit construction receipt, storage diagnostics and Save work an
+/// outcome holds.
 pub(crate) fn commit_parts(
     outcome: &Result<Success, Failure>,
 ) -> (
     Option<&crate::store::CapturedConstruction>,
     Option<&layerfs_storage::Diagnostics>,
+    Option<&layerfs_storage::save::SaveWork>,
 ) {
     match outcome {
         Ok(success) => success
             .commit
             .as_ref()
-            .map(|commit| (commit.namespace.as_ref(), Some(&commit.storage)))
-            .unwrap_or((None, None)),
-        Err(Failure::Commit(failed)) => (failed.namespace.as_ref(), failed.storage.as_ref()),
+            .map(|commit| {
+                (
+                    commit.namespace.as_ref(),
+                    Some(&commit.storage),
+                    commit.save.as_ref(),
+                )
+            })
+            .unwrap_or((None, None, None)),
+        Err(Failure::Commit(failed)) => (failed.namespace.as_ref(), failed.storage.as_ref(), None),
         Err(Failure::After { original, .. }) => original
             .commit
             .as_ref()
-            .map(|commit| (commit.namespace.as_ref(), Some(&commit.storage)))
-            .unwrap_or((None, None)),
-        _ => (None, None),
+            .map(|commit| {
+                (
+                    commit.namespace.as_ref(),
+                    Some(&commit.storage),
+                    commit.save.as_ref(),
+                )
+            })
+            .unwrap_or((None, None, None)),
+        _ => (None, None, None),
     }
 }
 pub(super) fn construction<W: Write>(
     rows: &mut Records<'_, W>,
     outcome: &Result<Success, Failure>,
 ) -> io::Result<()> {
-    let (namespace, storage) = commit_parts(outcome);
+    let (namespace, storage, save) = commit_parts(outcome);
     if let Some(w) = namespace.and_then(|namespace| namespace.work) {
         rows.row(15, 0, Some(&namespace_values(&w)))?;
     } else {
         rows.row(15, 0, None)?;
     }
     self::storage(rows, 16, 0, storage)?;
-    content(rows, namespace.and_then(|namespace| namespace.counters))
+    content(rows, namespace.and_then(|namespace| namespace.counters))?;
+    let handoff = namespace
+        .map(|namespace| namespace.handoff)
+        .unwrap_or_default();
+    let values = save.map(|save| save_values(save, handoff));
+    rows.row(40, 0, values.as_ref().map(|values| &values[..]))
 }
 fn content<W: Write>(
     rows: &mut Records<'_, W>,
@@ -388,10 +407,65 @@ fn storage<W: Write>(
     }
     Ok(())
 }
+/// The Commit's Save work, in section 40 order: its nine stages' calls and
+/// walls, the pipeline's hand-off walls, its selection profile, then the
+/// Store calls the Save thread waited on. Off-thread and producer walls
+/// overlap the stages and each other; none of these adds up to another.
+pub(crate) fn save_values(
+    save: &layerfs_storage::save::SaveWork,
+    handoff: crate::store::CommitHandoff,
+) -> [u64; 40] {
+    let [begin, membership, admission, flush, publication, metadata, pack_reserve, ordinal_reserve, finish_close] =
+        save.stages;
+    let p = &save.selection;
+    let w = &p.index.waits;
+    [
+        begin.calls,
+        begin.wall_ns,
+        membership.calls,
+        membership.wall_ns,
+        admission.calls,
+        admission.wall_ns,
+        flush.calls,
+        flush.wall_ns,
+        publication.calls,
+        publication.wall_ns,
+        metadata.calls,
+        metadata.wall_ns,
+        pack_reserve.calls,
+        pack_reserve.wall_ns,
+        ordinal_reserve.calls,
+        ordinal_reserve.wall_ns,
+        finish_close.calls,
+        finish_close.wall_ns,
+        handoff.accept_ns,
+        handoff.wait_ns,
+        handoff.blocked_ns,
+        handoff.read_wait_ns,
+        p.full_ns,
+        p.delta_ns,
+        p.group_ns,
+        p.stored_records,
+        p.resolve.cost_ns,
+        p.resolve.eligible_ns,
+        p.resolve.acquire_ns,
+        p.diag.probe_ns,
+        p.off_thread.encode_ns,
+        p.off_thread.wait_ns,
+        p.off_thread.publish_ns,
+        p.off_thread.published,
+        w.locates,
+        w.locate_ns,
+        w.pack_reads,
+        w.pack_read_ns,
+        w.group_reads,
+        w.group_read_ns,
+    ]
+}
 /// Captured namespace work, in section 15 order. Fields are only appended:
 /// a record of 31 values predates window_jobs and the three phase times, one
-/// of 35 the values and update splits.
-pub(crate) fn namespace_values(w: &layerfs_vfs::CapturedNamespaceWork) -> [u64; 47] {
+/// of 35 the values and update splits, one of 47 the whole-file chunk wall.
+pub(crate) fn namespace_values(w: &layerfs_vfs::CapturedNamespaceWork) -> [u64; 48] {
     [
         w.inode_rows,
         w.entry_rows,
@@ -440,6 +514,7 @@ pub(crate) fn namespace_values(w: &layerfs_vfs::CapturedNamespaceWork) -> [u64; 
         w.backing_calls,
         w.backing_keys,
         w.backing_ns,
+        w.file_chunk_ns,
     ]
 }
 /// Storage diagnostics, in section 16 and 29 order.

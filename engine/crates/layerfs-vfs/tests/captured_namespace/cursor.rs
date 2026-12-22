@@ -442,7 +442,7 @@ fn work_follows_the_change_and_not_the_installed_base() {
             work.values_record_ns,
         ) = (0, 0, 0);
         (work.update_record_ns, work.update_capture_ns) = (0, 0);
-        (work.update_emit_ns, work.backing_ns) = (0, 0);
+        (work.update_emit_ns, work.backing_ns, work.file_chunk_ns) = (0, 0, 0);
         work
     };
     assert_eq!(

@@ -20,8 +20,8 @@ pub use super::workspace::bind::request::{
     NamedBindRequest,
 };
 pub use super::workspace::commit::outcome::{
-    CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitPhase, CommitSuccess,
-    MergeReport, ReleasedOwner,
+    CapturedConstruction, CommitError, CommitFailure, CommitHandoff, CommitOptions, CommitPhase,
+    CommitSuccess, MergeReport, ReleasedOwner,
 };
 pub use super::workspace::commit::resolve::{Resolution, Unresolved};
 pub use handle::{MergeCounters, ReuseWork, SaveCounters, Store, StoreWork};
