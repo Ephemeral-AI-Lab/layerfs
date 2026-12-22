@@ -111,11 +111,15 @@ one hash of each line, so its time grows with its cells, not with how long
 the lines are; a smaller table compares lines directly, and its other
 side's lines at most 64 times each. A side too large to read whole is
 judged text by its first 8,000 bytes, as git does: a large binary stays
-`binary`. `merge3` matches lines by their operations alone and writes the
-merged text once, so its memory is the three inputs, the merged text, the
-lines a conflict copies into its hunk, and a few dozen bytes a line. With
-both bounds no merge holds more than the costliest one before #1265: `merge_text_cost` measures every shape at both
-bounds and holds them to the 180 MiB that 1 MiB of empty lines took then.
+`binary`. `merge3` indexes the lines of each side at their byte offsets, 4
+bytes a line, matches the base to each side into a table of 4 bytes a base
+line without holding the operations, and sizes the merged text before it
+writes it, so its memory is the three inputs, the merged text, the lines a
+conflict copies into its hunk, 4 bytes a line of each side and 4 more a
+base line for each of its two matches. With both bounds no merge holds more
+than the costliest one before #1265: `merge_text_cost` measures every shape
+at both bounds and holds them to the 180 MiB that 1 MiB of empty lines took
+then.
 
 ## Last writer wins
 
@@ -272,7 +276,8 @@ folder.
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines
-matched on both sides (`match_lines`) split the texts into chunks.
+matched on both sides, by the mapping `match_lines` gives at 4 bytes an
+entry, split the texts into chunks.
 
 ```text
  chunk changed on one side      -> that side's lines
