@@ -3,6 +3,7 @@ use super::lookup::Custody;
 use super::ReadFailure;
 use crate::ports::mount::{RequestServices, ServiceError, ServiceReply};
 use crate::{KernelReadOperation, KernelWindow, Refusal};
+use layerfs_content::SharedSlice;
 use layerfs_overlay::{KernelMount, OverlayError, CELL_BYTES, READ_WINDOW};
 use std::sync::Arc;
 
@@ -14,7 +15,9 @@ pub enum ReadDataInput {
 
 /// The bytes of one READ or READLINK reply. Its request holds nothing in the
 /// engine: no source, reader or lease was recorded, so nothing is released
-/// after the reply and dropping this value is all that ends it.
+/// after the reply and dropping this value is all that ends it. A reply
+/// owns its body or shares it with the cache it was read through (#393);
+/// either way the drop is the release.
 pub struct KernelData {
     bytes: Bytes,
     logical_len: Option<u64>,
@@ -22,13 +25,14 @@ pub struct KernelData {
 enum Bytes {
     /// A file window the visit decided whole, still in its completion.
     Visit(ServiceReply<Arc<KernelWindow>>),
-    Owned(Vec<u8>),
+    /// One body, shared or owned.
+    Owned(SharedSlice),
 }
 impl KernelData {
     pub fn bytes(&self) -> &[u8] {
         match &self.bytes {
             Bytes::Visit(window) => window.get().whole(false).unwrap_or_default(),
-            Bytes::Owned(data) => data,
+            Bytes::Owned(data) => data.as_slice(),
         }
     }
     /// The regular file's logical length from the same view as these bytes.

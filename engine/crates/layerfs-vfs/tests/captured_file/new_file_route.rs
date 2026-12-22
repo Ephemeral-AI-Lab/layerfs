@@ -13,6 +13,7 @@ use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     CapturedFileAttempt, CapturedFileEdits, Operation, OverlayOperationRecords, Position, WriteData,
 };
+use std::time::Duration;
 
 /// The base file the fixture commits, and its bytes.
 const BASE_FILE: u64 = 8;
@@ -34,7 +35,7 @@ fn direct(
     reader: layerfs_overlay::CapturedReader,
     scope: IndexedOperationRecordScope,
     serial: u64,
-    emitted: &mut Emitted,
+    emitted: &mut dyn FinalizedConsumer,
 ) -> CapturedFileAttempt {
     let policy = ConstructionPolicy::frozen_default();
     Timing::disabled("direct-route", |timing| {
@@ -86,6 +87,25 @@ fn create(case: &Case, name: &str) -> u64 {
     .unwrap()
     .serial
 }
+/// Refuses the first object it is handed, after a pause.
+struct Refusing(Duration);
+impl FinalizedConsumer for Refusing {
+    fn accept(&mut self, _: FinalizedObject) -> ContentResult<()> {
+        std::thread::sleep(self.0);
+        Err(ContentError::OutputRejected)
+    }
+}
+/// A multi-chunk file of the fixture, written through the Workspace.
+fn dense(case: &Case, name: &str) -> (u64, Vec<u8>) {
+    let bytes: Vec<u8> = (0..300_000_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let serial = create(case, name);
+    for (at, window) in bytes.chunks(65_536).enumerate() {
+        case.write(serial, (at * 65_536) as u64, window);
+    }
+    (serial, bytes)
+}
 
 #[test]
 fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
@@ -114,13 +134,7 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
     bytes[70_000..70_012].copy_from_slice(b"after a hole");
     files.push((sparse, bytes));
     // Dense and multi-chunk.
-    let dense = create(&case, "dense");
-    let bytes: Vec<u8> = (0..300_000_u32)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
-        .collect();
-    for (at, window) in bytes.chunks(65_536).enumerate() {
-        case.write(dense, (at * 65_536) as u64, window);
-    }
+    let (dense, bytes) = dense(&case, "dense");
     files.push((dense, bytes));
     // A piece claimed from committed content, between new bytes.
     let piece = create(&case, "piece");
@@ -181,6 +195,13 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
         assert_eq!(a.logical_len, b.logical_len, "serial {serial}: length");
         assert_eq!(a.logical_len, expected.len() as u64);
         assert_eq!(old.ids, new.ids, "serial {serial}: emitted objects");
+        // A multi-chunk file always spans enough work to advance the
+        // monotonic clock past zero; a tiny one may not.
+        for work in [by_records.custody.work, by_direct.custody.work] {
+            if *serial == dense {
+                assert!(work.chunk_ns > 0, "serial {serial}");
+            }
+        }
         case.oracle(b.root, expected, None);
         // The direct route wrote, read and left no record in its scope.
         let left = case
@@ -203,5 +224,38 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
     assert!(refused.result.is_err());
     assert!(refused.custody.failure.is_some());
     assert!(ignored.ids.is_empty());
+    case.release(refused.custody, false);
+}
+
+/// The wall is settled once the consumer stops calling early: the run handed
+/// out before the refusal keeps the consumer's own pause (#343).
+#[test]
+fn a_consumer_that_refuses_inside_a_file_leaves_its_wall_counted() {
+    let case = Case::new();
+    let (serial, _) = dense(&case, "refused");
+    let (reader, scope) = case.captured(500);
+    let pause = Duration::from_millis(20);
+    let refused = direct(&case, reader, scope, serial, &mut Refusing(pause));
+    assert!(matches!(refused.result, Err(ContentError::OutputRejected)));
+    let work = refused.custody.work;
+    println!("REFUSED_CHUNK {work:?}");
+    assert!(work.chunk_ns >= pause.as_nanos() as u64, "{work:?}");
+    case.release(refused.custody, false);
+}
+
+/// A file below the whole-file threshold is hashed and accepted only after
+/// its last run: that work is in its wall too (#343).
+#[test]
+fn a_small_files_consumer_wall_is_counted_after_its_last_run() {
+    let case = Case::new();
+    let serial = create(&case, "small");
+    case.write(serial, 0, &[7; 60_000]);
+    let (reader, scope) = case.captured(501);
+    let pause = Duration::from_millis(20);
+    let refused = direct(&case, reader, scope, serial, &mut Refusing(pause));
+    assert!(matches!(refused.result, Err(ContentError::OutputRejected)));
+    let work = refused.custody.work;
+    println!("SMALL_CHUNK {work:?}");
+    assert!(work.chunk_ns >= pause.as_nanos() as u64, "{work:?}");
     case.release(refused.custody, false);
 }

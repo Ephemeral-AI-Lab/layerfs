@@ -1348,18 +1348,14 @@ fn store_upgrade_and_the_format_section_are_the_specification_s() {
     assert_eq!(stopped.detail.get("where"), Some(&SdkValue::Null));
 }
 
-/// `workspace.commit --detail`: the per-stage Commit timers a traced Commit
-/// answered are the long form's `stages`, as answered; the short form leaves
-/// them out.
+/// `workspace.commit --detail`: a traced Commit's `timings` are in the long
+/// form, as answered; the short form leaves them out.
 #[test]
-fn a_commit_s_stages_are_in_its_long_form_only() {
+fn a_commit_s_timings_are_in_its_long_form_only() {
     let form = layerfs_api::find("workspace.commit").unwrap().form.unwrap();
     let full = layerfs_workspace::answers::committed(&SdkValue::map([
         ("kind", SdkValue::text("UpToDate")),
-        (
-            "stages",
-            SdkValue::map([("commit_wall_ns", SdkValue::Int(123))]),
-        ),
+        ("timings", SdkValue::map([("total_us", SdkValue::Int(123))])),
     ]));
     let long = layerfs_api::shape::shape(
         "workspace.commit",
@@ -1368,13 +1364,13 @@ fn a_commit_s_stages_are_in_its_long_form_only() {
         full.clone(),
         &asked(true, &[]),
     );
-    assert_eq!(keys(&long).last(), Some(&"stages"), "{long:?}");
+    assert_eq!(keys(&long).last(), Some(&"timings"), "{long:?}");
     assert!(
-        json::print(&long).contains(r#""stages":{"commit_wall_ns":123}"#),
+        json::print(&long).contains(r#""timings":{"total_us":123}"#),
         "{long:?}"
     );
     let short = layerfs_api::shape::shape("workspace.commit", form, &[], full, &asked(false, &[]));
-    assert!(short.get("stages").is_none(), "{short:?}");
+    assert!(short.get("timings").is_none(), "{short:?}");
 }
 
 /// S1 (Ephemeral-AI-Lab/layerfs#896): the doctors and trees calls.json
@@ -1392,7 +1388,7 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 32: `file glob`'s object rows and `--patterns`, `commit get`'s short
     // `root`, `file read --limit` past 2000 and `file grep -i`;
     // 33: `workspace exec` without `--stream` or output functions (#1274);
-    // 34: `workspace.commit --detail` answers `stages` (layerfs-project#343)
+    // 34: `workspace.commit --detail` answers `timings` (layerfs-project#343)
     assert_eq!(spec.get_int("version"), Some(34));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");

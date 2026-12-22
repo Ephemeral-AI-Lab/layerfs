@@ -181,10 +181,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             fields.extend(force.map(|f| ("force", SdkValue::Bool(f))));
             fields.extend(expected.as_deref().map(|e| ("expected", text(e))));
             fields.extend(caller.as_deref().map(|a| ("caller", text(a))));
-            // only when asked: a default Commit's frame is as before
-            if *detail {
-                fields.push(("detail", SdkValue::Bool(true)));
-            }
+            fields.extend(detail.then_some(("detail", SdkValue::Bool(true))));
         }
         Call::Unmount {
             path,

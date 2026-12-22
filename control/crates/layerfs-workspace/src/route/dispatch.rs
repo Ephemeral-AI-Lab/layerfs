@@ -65,7 +65,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
             ..
         } => {
             let force = force.unwrap_or(false);
-            let commit = (force, detail, expected.as_deref(), caller.as_deref());
+            let commit = (force, expected.as_deref(), caller.as_deref(), detail);
             workspace::commit(&host, path.as_deref(), commit)
         }
         Call::Unmount { discard, force, .. } => workspace::unmount(

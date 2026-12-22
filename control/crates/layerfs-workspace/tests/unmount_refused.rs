@@ -6,7 +6,7 @@
 //!
 //! Nothing runs: a stand-in daemon answers Hello and Status, refuses a
 //! normal Unmount and an untraced Commit `Failed`, answers a traced Commit
-//! (`--detail`) beside per-stage Commit timers, ends a discarding Unmount,
+//! (`--detail`) beside its timing, ends a discarding Unmount,
 //! and records what it was sent.
 use layerfs_content::ObjectId;
 use layerfs_history::{
@@ -177,8 +177,8 @@ fn serve(stream: TcpStream, code: ControlCode, phase: &'static str, seen: &Sent)
                             root: ObjectId::for_bytes(b"unmount refused root"),
                         })),
                         telemetry: SdkValue::map([(
-                            "save",
-                            SdkValue::map([("commit_wall_ns", SdkValue::Int(123))]),
+                            "timing",
+                            SdkValue::map([("nodes", SdkValue::List(vec![commit_node()]))]),
                         )]),
                     }
                 }
@@ -315,6 +315,16 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     (home, sent)
 }
 
+/// The daemon's timing node of a Commit that took 123 microseconds.
+fn commit_node() -> SdkValue {
+    SdkValue::List(vec![
+        SdkValue::text("commit"),
+        SdkValue::Int(-1),
+        SdkValue::Int(123),
+        SdkValue::text("ok"),
+        SdkValue::Bool(false),
+    ])
+}
 fn unmount(home: &Path, discard: bool) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
@@ -432,18 +442,18 @@ fn a_custody_refusal_leaves_the_next_call_reaching_the_daemon() {
 }
 
 /// `--detail`: the Commit travels as one traced observation, and the
-/// per-stage Commit timers the daemon answers beside it are the answer's
-/// `stages`, which the call's row keeps beside the Commit's own answer.
+/// timing the daemon answers beside it becomes the answer's `timings`, which
+/// the call's row keeps beside the Commit's own answer.
 #[test]
-fn a_detailed_commit_is_answered_with_its_stages() {
+fn a_detailed_commit_is_answered_with_its_timings() {
     let (home, sent) = mounted(ControlCode::Failed, "unmount:kernel");
     let answered = commit(&home, true).unwrap();
     assert_eq!(*sent.lock().unwrap(), ["detail"]);
     assert_eq!(answered.get_text("kind"), Some("UpToDate"), "{answered:?}");
-    let stages = SdkValue::map([("commit_wall_ns", SdkValue::Int(123))]);
-    assert_eq!(answered.get("stages"), Some(&stages), "{answered:?}");
+    let timings = answered.get("timings").expect("timings");
+    assert_eq!(timings.get_int("total_us"), Some(123), "{answered:?}");
     let row = layerfs_workspace::answers::committed(&answered);
-    assert_eq!(row.get("stages"), Some(&stages), "{row:?}");
+    assert_eq!(row.get("timings"), Some(timings), "{row:?}");
     assert_eq!(row.get("unchanged"), Some(&SdkValue::Bool(true)), "{row:?}");
     SANDBOXES
         .lock()

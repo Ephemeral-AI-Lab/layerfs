@@ -7,11 +7,14 @@ use crate::common;
 use crate::harness;
 use common::name;
 use harness::{create, resize, write, Bench, T1};
-use layerfs_content::filesystem::SymlinkTarget;
+use layerfs_content::object::encode_bytes_object;
+use layerfs_content::{filesystem::SymlinkTarget, FileView};
+use layerfs_content::{AuthenticatedObjects, FinalizedObject, ObjectRole};
 use layerfs_overlay::{
     Inode, InodeKind, KernelDecision, KernelMount, OverlayError, StatementKind, StoredCounts,
     WorkspaceState, READ_WINDOW,
 };
+use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     CanonicalCache, CanonicalClient, KernelWindow, Operation, Refusal, WorkspaceError,
 };
@@ -211,8 +214,9 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
         (Ok(SMALL.to_vec()), true)
     );
     // Now serial 2's whole-file payload (<= 64 KiB) is cached: a subsequent
-    // visit replies directly from memory in one copy without taking the base
-    // (A4), while chunked serial 8 still leaves the visit undecided.
+    // visit replies directly from memory, as a slice of the cached body,
+    // without taking the base (A4), while chunked serial 8 still leaves the
+    // visit undecided.
     let window = visit(&b, resident(&b), mount, 2, 0, 4096);
     assert_eq!(window.whole(false), Some(SMALL));
     assert_eq!(
@@ -317,6 +321,113 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
     expect[5000..5011].copy_from_slice(b"LOCAL-BYTES");
     assert_eq!(b.content(8), expect);
     assert_eq!(b.content(2), SMALL[..4]);
+}
+
+/// The one body a planned read answers carries the bytes `emit` writes: for
+/// a whole-file base a slice of the cached body, for a chunked one the
+/// assembled range (#393).
+#[test]
+fn a_planned_read_answers_one_body_with_the_emitted_bytes() {
+    let b = Bench::new("kernel-data-reply-body");
+    let base = b.workspace.base().unwrap();
+    let end = b.fixture.bytes.len() as u64;
+    let whole = SMALL.len() as u64;
+    for (serial, ranges) in [
+        (2, [0..whole, 2..6, whole - 2..whole, 4..4]),
+        (
+            8,
+            [0..4096, 30_000..70_000, end - 10..end, end + 5..end + 50],
+        ),
+    ] {
+        for range in ranges {
+            let length = (range.end - range.start) as u32;
+            let plan = base.plan_read(serial, range.start, length).unwrap();
+            let mut emitted = Vec::new();
+            plan.emit(&mut emitted).unwrap();
+            assert_eq!(
+                plan.shared().unwrap().as_slice(),
+                emitted,
+                "{serial} {range:?}"
+            );
+        }
+    }
+    let root = base.inode(2).unwrap().value.content_root;
+    let body = resident(&b).read_canonical_shared(root).unwrap();
+    let slice = base.plan_read(2, 2, 4).unwrap().shared().unwrap();
+    assert!(Arc::ptr_eq(slice.body(), &body));
+
+    let memory = resident(&b);
+    let root = base.inode(8).unwrap().value.content_root;
+    let view = Timing::disabled("chunk-view", |scope| {
+        FileView::open(memory.as_ref(), root, scope.child("view"))
+    })
+    .0
+    .unwrap();
+    let mut cursor = view.extents().unwrap();
+    let extent = Timing::disabled("chunk-extent", |scope| cursor.next(memory.as_ref(), scope))
+        .0
+        .unwrap()
+        .unwrap();
+    assert_eq!(extent.chunk_offset, 0);
+    let body = memory.read_canonical_shared(extent.chunk).unwrap();
+    let slice = base
+        .plan_read(8, extent.offset, extent.length)
+        .unwrap()
+        .shared()
+        .unwrap();
+    assert!(Arc::ptr_eq(slice.body(), &body));
+}
+
+/// A reply a resident whole file answered keeps the cache's own body (#393):
+/// two reads lend one body, the body outlives its eviction while the reply
+/// holds it, and the reply's drop is what releases it.
+#[test]
+fn a_resident_window_keeps_the_cached_body_until_it_drops() {
+    let b = Bench::new("kernel-data-shared-body");
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    hold(&b, mount, 2, InodeKind::File);
+    let base = b.workspace.base().unwrap();
+    base.stat(2).unwrap();
+    let memory = resident(&b);
+    let root = base.inode(2).unwrap().value.content_root;
+
+    let mut read = Vec::new();
+    base.plan_read(2, 0, 4096).unwrap().emit(&mut read).unwrap();
+    assert_eq!(read, SMALL);
+    let body = memory.read_canonical_shared(root).unwrap();
+    assert!(Arc::ptr_eq(
+        &body,
+        &memory.read_canonical_shared(root).unwrap()
+    ));
+    let (len, weak) = (body.len(), Arc::downgrade(&body));
+    drop(body);
+
+    let window = visit(&b, memory.clone(), mount, 2, 2, 4);
+    assert_eq!(window.whole(false), Some(&SMALL[2..6]));
+    // More than the whole allowance of other objects: everything cached
+    // goes, the file's body, the most recently used, among the last.
+    for round in 0..9_u16 {
+        let mut staged = b.cache.constructed().unwrap();
+        for tag in 0..31_u16 {
+            let mut value = vec![0; 16 * 1024];
+            value[..2].copy_from_slice(&(round * 31 + tag).to_be_bytes());
+            let bytes = encode_bytes_object(&value).unwrap();
+            staged.offer(&FinalizedObject::new(ObjectRole::InodeLeaf, bytes).unwrap());
+        }
+        b.cache.admit_constructed(staged).unwrap();
+    }
+    assert!(
+        memory.read_canonical_shared(root).is_err(),
+        "the cache gave the body up"
+    );
+    assert_eq!(weak.upgrade().map(|body| body.len()), Some(len));
+    drop(window);
+    assert!(weak.upgrade().is_none(), "the reply's drop released it");
+    let window = visit(&b, empty(), mount, 2, 0, 4096);
+    assert_eq!(
+        reply(&b, window, 2, 0, 4096, false),
+        (Ok(SMALL.to_vec()), true)
+    );
 }
 
 #[test]

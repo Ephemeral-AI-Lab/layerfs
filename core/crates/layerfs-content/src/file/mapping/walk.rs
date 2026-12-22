@@ -24,6 +24,7 @@ use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::codec::decode_node_with_context;
 use crate::file::mapping::node::{ExtentNode, ExtentSlice, FileState, NodeSummary};
 use crate::object::ObjectId;
+use std::sync::Arc;
 
 /// Where a walk's mapping pages come from.
 pub(crate) trait PageSource {
@@ -31,18 +32,18 @@ pub(crate) trait PageSource {
     fn width(&self) -> usize;
     /// The canonical pages `wanted` names, in order; each is an identity and
     /// whether it is the tree's root.
-    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Vec<u8>>>;
+    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Arc<Vec<u8>>>>;
 }
 
 /// One page per call, from a closure given the page's identity and whether it
 /// is the tree's root.
 pub(crate) struct SinglePage<F>(pub(crate) F);
 
-impl<F: FnMut(ObjectId, bool) -> ContentResult<Vec<u8>>> PageSource for SinglePage<F> {
+impl<F: FnMut(ObjectId, bool) -> ContentResult<Arc<Vec<u8>>>> PageSource for SinglePage<F> {
     fn width(&self) -> usize {
         1
     }
-    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Vec<u8>>> {
+    fn pages(&mut self, wanted: &[(ObjectId, bool)]) -> ContentResult<Vec<Arc<Vec<u8>>>> {
         wanted
             .iter()
             .map(|(id, root)| (self.0)(*id, *root))
@@ -65,6 +66,8 @@ impl Entry {
     }
 }
 
+type ReadyPage = ((ObjectId, bool), Arc<Vec<u8>>);
+
 /// The frontier of one forward pass; see the module documentation.
 pub(crate) struct MappingWalk {
     /// Pending subtrees, the next one last.
@@ -72,7 +75,7 @@ pub(crate) struct MappingWalk {
     leaf: std::vec::IntoIter<ExtentSlice>,
     position: u64,
     /// Fetched pages the walk has not reached yet.
-    ready: Vec<((ObjectId, bool), Vec<u8>)>,
+    ready: Vec<ReadyPage>,
 }
 
 impl MappingWalk {
@@ -143,7 +146,7 @@ impl MappingWalk {
         }
     }
 
-    fn take_ready(&mut self, key: (ObjectId, bool)) -> Option<Vec<u8>> {
+    fn take_ready(&mut self, key: (ObjectId, bool)) -> Option<Arc<Vec<u8>>> {
         let at = self.ready.iter().position(|(held, _)| *held == key)?;
         Some(self.ready.swap_remove(at).1)
     }
@@ -155,7 +158,7 @@ impl MappingWalk {
         entry: Entry,
         until: u64,
         source: &mut dyn PageSource,
-    ) -> ContentResult<Vec<u8>> {
+    ) -> ContentResult<Arc<Vec<u8>>> {
         let width = source.width().max(1);
         let level = entry.summary.level;
         let mut wanted = vec![entry.key()];

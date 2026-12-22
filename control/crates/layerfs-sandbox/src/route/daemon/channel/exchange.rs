@@ -196,16 +196,14 @@ impl Control {
     }
 }
 fn matches_reply(request: &Request, reply: &Reply) -> bool {
-    let traced = matches!(request, Request::Observed { traced: true, .. });
+    // only a traced request is answered with telemetry, around the reply it
+    // would have had; without it when the two do not fit one record
+    let reply = match (request, reply) {
+        (Request::Observed { traced: true, .. }, Reply::Observed { reply, .. }) => reply.as_ref(),
+        (_, reply) => reply,
+    };
     let Ok(request) = request.without_observation() else {
         return false;
-    };
-    // Only a traced observation is answered `Reply::Observed`: the operation's
-    // own reply beside its telemetry (the daemon answers plain when that
-    // telemetry fits no frame).
-    let reply = match reply {
-        Reply::Observed { reply, .. } if traced => reply.as_ref(),
-        reply => reply,
     };
     match (request, reply) {
         (_, Reply::Refused(_)) => true,

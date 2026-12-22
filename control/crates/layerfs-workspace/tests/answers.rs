@@ -93,26 +93,6 @@ fn an_unchanged_fresh_fork_names_its_fork_layer() {
     assert_eq!(unchanged.get("unchanged"), Some(&SdkValue::Bool(true)));
 }
 
-/// A `--detail` Commit's per-stage timers are its row's `stages`; a Commit
-/// answered without them has `stages` null.
-#[test]
-fn a_commit_s_stages_are_its_detailed_answer_s_else_null() {
-    let stages = SdkValue::map([("commit_wall_ns", SdkValue::Int(123))]);
-    let answer = SdkValue::map([
-        ("kind", SdkValue::text("UpToDate")),
-        ("stages", stages.clone()),
-    ]);
-    assert_eq!(answers::committed(&answer).get("stages"), Some(&stages));
-    let SdkValue::Map(mut fields) = answer else {
-        unreachable!()
-    };
-    fields.pop();
-    assert_eq!(
-        answers::committed(&SdkValue::Map(fields)).get("stages"),
-        Some(&SdkValue::Null)
-    );
-}
-
 fn status(base: SdkValue, head: SdkValue, moved: SdkValue) -> SdkValue {
     answers::status(
         &SdkValue::map([

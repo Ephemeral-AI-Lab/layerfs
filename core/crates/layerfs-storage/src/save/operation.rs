@@ -143,7 +143,7 @@ impl<'a> Save<'a> {
                 && self.join_metadata_reads
                 && storage.source.metadata.batched_chain_reads(),
         );
-        let objects = state.pending.drain();
+        let objects = state.pending.drain_finish_tail();
         // The last wave is published below, with the sealed tail. Objects
         // held for a base of this Save (#810) are selected before it, after
         // one publication of those bases.
@@ -205,6 +205,9 @@ impl<'a> Save<'a> {
         let (ring_hits, ring_filled, ring_peak_bytes) = state.storage.source.close_ring();
         let own = state.storage.source.close_own_packs();
         let (lookups, steps) = (state.packer.lookups.get(), state.packer.steps.get());
+        let object_bound_waves = state.pending.object_bound_waves;
+        let byte_bound_waves = state.pending.byte_bound_waves;
+        let finish_tail_waves = state.pending.finish_tail_waves;
         let index = &mut state.profile.index;
         index.locates = locates;
         index.waits = waits;
@@ -216,6 +219,9 @@ impl<'a> Save<'a> {
         index.ring_filled += ring_filled;
         index.ring_peak_bytes = ring_peak_bytes;
         index.own = own;
+        index.object_bound_waves = object_bound_waves;
+        index.byte_bound_waves = byte_bound_waves;
+        index.finish_tail_waves = finish_tail_waves;
         state.storage.work.close(self.work_start, state.profile);
         self.finished.set(true);
         state.outcome

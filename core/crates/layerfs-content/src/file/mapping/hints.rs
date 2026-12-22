@@ -23,12 +23,14 @@ use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::codec::decode_node_with_context;
 use crate::file::mapping::node::{ExtentNode, FileState};
 use crate::object::ObjectId;
+use std::sync::Arc;
 
 /// Branch pages one [`PageHints::collect`] reads before it stops collecting.
 pub const PAGE_HINT_BRANCH_READS: usize = 64;
 
-/// Reads one stored mapping page's canonical bytes; `true` marks the root.
-pub type PageRead<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Vec<u8>>;
+/// Reads one stored mapping page's canonical bytes, as the body its reader
+/// shares; `true` marks the root.
+pub type PageRead<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Arc<Vec<u8>>>;
 
 /// The stored page at `level` holding logical offset `start` in the mapping
 /// `state` opens, or `None` when that tree has no such page.
