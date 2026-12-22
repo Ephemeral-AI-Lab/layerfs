@@ -6,9 +6,7 @@
 //! ([`probe`]) and hands them to this session's checkpoint thread once its
 //! turn ends. The thread copies the log into the Store file with
 //! `PRAGMA wal_checkpoint(PASSIVE)` on its own connection once the uncopied
-//! bytes pass an adaptive threshold between 512 KiB and 4 MiB. A passive
-//! checkpoint never waits and takes no lock a writer holds for its whole
-//! transaction.
+//! bytes pass an adaptive threshold between 512 KiB and 4 MiB.
 //!
 //! Any checkpoint, NOOP included, reads the wal-index header; when that read
 //! meets a commit's half-written header, SQLite takes the WAL write lock for
@@ -18,9 +16,9 @@
 //! lane. Counting there, not on the thread, also keeps the decision
 //! independent of how many of the session's writers are queued.
 //!
-//! After 250 ms without a committed write, the thread makes a PASSIVE attempt
-//! without the writer lane, then takes that lane without waiting for one
-//! `PRAGMA wal_checkpoint(TRUNCATE)` attempt.
+//! Both background passes try the writer lane once before PASSIVE, which
+//! reads the same header. After 250 ms without a committed write, the idle
+//! pass keeps that lane through TRUNCATE and sync-mode restoration.
 //! A held lane or reader leaves the frames valid and the log as it is; a later
 //! committed write starts a new maintenance cycle, not a replay of the failed
 //! checkpoint. The session stays open throughout.
@@ -184,6 +182,13 @@ pub(crate) fn probe(connection: &Connection) -> Result<CheckpointOutcome, String
     )
 }
 
+/// An explicit checkpoint can hold the lane while waiting for the pass
+/// mutex, so the background thread must never wait for the lane.
+fn checkpoint_lane(path: &Path) -> Result<Option<Writer>, String> {
+    injected!(Writer::try_acquire(path), CheckpointLaneError)
+        .map_err(|error| format!("writer lane: {error:?}"))
+}
+
 /// Restores the checkpoint connection's ordinary-pass sync mode before the
 /// writer lane or pass guard is released, including during an unwind. A
 /// restoration failure is returned to the outer operation for recording.
@@ -191,9 +196,6 @@ struct FullfsyncRestore<'a> {
     connection: &'a Connection,
     work: &'a RefCell<super::connection::SqlWork>,
     error: &'a RefCell<Option<String>>,
-    // Field drop follows this guard's Drop, so the lane is released only
-    // after the restoration attempt, including unwind and restoration error.
-    writer: Option<Writer>,
 }
 
 impl Drop for FullfsyncRestore<'_> {
@@ -352,6 +354,9 @@ impl Checkpointer {
                             if uncopied <= *threshold {
                                 return Ok(());
                             }
+                            let Some(writer) = checkpoint_lane(&path)? else {
+                                return Ok(());
+                            };
                             #[cfg(feature = "store-fault")]
                             crate::backend::fault::hit(
                                 crate::backend::fault::FaultPoint::CheckpointPass,
@@ -368,6 +373,7 @@ impl Checkpointer {
                                     CheckpointPassiveError
                                 ),
                             )?;
+                            drop(writer);
                             // Frames left by expected contention stay valid
                             // for the next committed write's maintenance cycle.
                             *threshold = injected!(log_threshold(&path), CheckpointThresholdError)
@@ -394,11 +400,14 @@ impl Checkpointer {
                             if bytes == 0 {
                                 return Ok(());
                             }
-                            let mut restore = FullfsyncRestore {
+                            let Some(_writer) = checkpoint_lane(&path)? else {
+                                return Ok(());
+                            };
+                            // Drop the restore guard before releasing the lane.
+                            let _restore = FullfsyncRestore {
                                 connection: &connection,
                                 work: &work,
                                 error: &restore_error,
-                                writer: None,
                             };
                             // The idle PASSIVE also uses F_FULLFSYNC on macOS:
                             // it may copy frames that a sub-threshold routine
@@ -413,8 +422,6 @@ impl Checkpointer {
                                 CheckpointArmError
                             )
                             .map_err(|error| format!("checkpoint_fullfsync=1: {error:?}"))?;
-                            // Copy before taking the directory lane, leaving
-                            // TRUNCATE with no frame copy or file sync to do.
                             let passive = checkpoint_result(
                                 "PASSIVE",
                                 injected!(
@@ -432,14 +439,6 @@ impl Checkpointer {
                             if passive.busy != 0 {
                                 return Ok(());
                             }
-                            // TRUNCATE takes SQLite's WAL write lock. Only a
-                            // held lane is expected; acquisition errors are recorded.
-                            restore.writer =
-                                match injected!(Writer::try_acquire(&path), CheckpointLaneError) {
-                                    Ok(Some(writer)) => Some(writer),
-                                    Ok(None) => return Ok(()),
-                                    Err(error) => return Err(format!("writer lane: {error:?}")),
-                                };
                             #[cfg(feature = "store-fault")]
                             crate::backend::fault::hit(
                                 crate::backend::fault::FaultPoint::CheckpointIdle,

@@ -328,10 +328,8 @@ fn polling_reads_do_not_postpone_the_quiet_truncate() {
 }
 
 /// Writers that keep this Session's queue occupied still have the log copied
-/// while they write: each write counts the log under its own turn and lane,
-/// so the routine pass never waits for the queue to empty. `Busy` from a
-/// writer meeting that unlaned PASSIVE is the documented known limit and is
-/// not what this test checks.
+/// while they write. Each reserve must succeed even as routine passes copy
+/// frames between writes.
 #[test]
 fn queued_writers_do_not_starve_routine_checkpoints() {
     let temp = Temp::new("background-checkpoint-queued");
@@ -341,13 +339,13 @@ fn queued_writers_do_not_starve_routine_checkpoints() {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..5_000 {
-                    match handles.storage.reserve(Reserve {
-                        packs: 1,
-                        ordinals: 0,
-                    }) {
-                        Ok(_) | Err(layerfs_storage::port::PersistenceError::Busy) => {}
-                        Err(error) => panic!("reserve: {error:?}"),
-                    }
+                    handles
+                        .storage
+                        .reserve(Reserve {
+                            packs: 1,
+                            ordinals: 0,
+                        })
+                        .unwrap();
                 }
             });
         }

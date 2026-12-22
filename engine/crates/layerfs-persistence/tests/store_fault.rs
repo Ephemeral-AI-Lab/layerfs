@@ -299,20 +299,29 @@ fn sqlite_checkpointer_records_each_unexpected_operation_error() {
 }
 
 #[test]
-fn sqlite_idle_passive_precedes_writer_lane() {
+fn sqlite_idle_writer_lane_precedes_passive() {
+    assert_lane_precedes_passive("checkpointer-idle-lane-before-passive", 64 * 1024);
+}
+
+#[test]
+fn sqlite_routine_writer_lane_precedes_passive() {
+    assert_lane_precedes_passive("checkpointer-routine-lane-before-passive", 2 << 20);
+}
+
+fn assert_lane_precedes_passive(name: &str, bytes: usize) {
     let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let temp = Temp::new("checkpointer-idle-passive-before-lane");
+    let temp = Temp::new(name);
     let path = temp.join("store.sqlite");
     let handles = sqlite_store(&path);
     let storage = Storage::new(handles.storage.clone()).expect("storage");
     let _passive = arm_error(FaultPoint::CheckpointPassiveError);
     let _lane = arm_error(FaultPoint::CheckpointLaneError);
-    save_bytes(&storage, &random_bytes(64 * 1024));
+    save_bytes(&storage, &random_bytes(bytes));
     let recorded = wait_checkpointer_failure(&handles);
-    assert!(recorded.contains("PASSIVE: Unknown"), "{recorded}");
+    assert!(recorded.contains("writer lane: Unknown"), "{recorded}");
     assert!(
-        !recorded.contains("writer lane"),
-        "PASSIVE must run before lane acquisition: {recorded}"
+        !recorded.contains("PASSIVE"),
+        "lane failure must skip PASSIVE: {recorded}"
     );
 }
 
