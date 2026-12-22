@@ -1,5 +1,5 @@
 //! Backed ready work with bounded indexed turns and no lifetime-sized roster.
-use crate::{db::integer, Overlay, OverlayError, OverlayResult, ReclaimStep, StatementKind};
+use crate::{Overlay, OverlayError, OverlayResult, ReclaimStep, StatementKind};
 
 pub(crate) const FOLD: i64 = 1;
 pub(crate) const WAKE_ORPHAN: i64 = 8;
@@ -228,9 +228,11 @@ impl Overlay {
             }))
         })
     }
-    pub(crate) fn wake_generation(&self, generation: u64) -> OverlayResult<()> {
-        let gen = integer(generation)?;
-        if gen != 0 && !self.generation_held(gen)? {
+    /// Makes ready what waited for `gen`, once nothing awaits it: the job that
+    /// settles its capture and the last reader's release both call this, and
+    /// the later of the two wakes.
+    pub(crate) fn wake_generation(&self, gen: i64) -> OverlayResult<()> {
+        if gen != 0 && !self.generation_awaited(gen)? {
             // Only enqueue here: one last-owner release must not update the
             // arbitrarily many serial-retirement targets for this generation.
             self.execute(
