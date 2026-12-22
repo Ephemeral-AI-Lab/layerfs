@@ -200,6 +200,13 @@ pub struct IndexProfile {
     pub ring_filled: u64,
     /// The most bytes the ring locators allocated.
     pub ring_peak_bytes: u64,
+    /// Preparation waves the pending batch's object bound ended (#346).
+    pub object_bound_waves: u64,
+    /// Waves its byte bound ended; where both bounds held, the object bound
+    /// is the one counted.
+    pub byte_bound_waves: u64,
+    /// Waves that were the batch the Save drained at its finish.
+    pub finish_tail_waves: u64,
     /// The packs the Save published and kept for its own reads.
     pub own: OwnPacksProfile,
 }
@@ -293,6 +300,9 @@ impl IndexProfile {
         self.ring_hits += other.ring_hits;
         self.ring_filled += other.ring_filled;
         self.ring_peak_bytes = self.ring_peak_bytes.max(other.ring_peak_bytes);
+        self.object_bound_waves += other.object_bound_waves;
+        self.byte_bound_waves += other.byte_bound_waves;
+        self.finish_tail_waves += other.finish_tail_waves;
         self.own.add(other.own);
     }
 }

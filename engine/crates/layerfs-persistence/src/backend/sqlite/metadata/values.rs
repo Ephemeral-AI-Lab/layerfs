@@ -86,7 +86,7 @@ pub(crate) fn write(tx: &Transaction<'_>, rows: &[InodeValueRow]) -> Result<(), 
     let blocks = encode(rows)?;
     let limit = tx
         .input_limit(3, 512, 16)?
-        .min(layerfs_storage::policy::BATCH_OBJECT_LIMIT);
+        .min(Transaction::STATEMENT_ROW_LIMIT);
     let mut remaining = blocks.as_slice();
     while !remaining.is_empty() {
         // Stable powers of two reuse prepared statements without padding rows.

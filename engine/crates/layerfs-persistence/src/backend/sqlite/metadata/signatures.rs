@@ -53,7 +53,7 @@ pub(crate) fn write(
     const ROW: &str = "(?,?,?,?)";
     let limit = tx
         .input_limit(4, PREFIX.len() + SUFFIX.len(), ROW.len() + 1)?
-        .min(layerfs_storage::policy::BATCH_OBJECT_LIMIT);
+        .min(Transaction::STATEMENT_ROW_LIMIT);
     for page in rows.chunks(limit) {
         let sql = format!(
             "{}{}{}",
