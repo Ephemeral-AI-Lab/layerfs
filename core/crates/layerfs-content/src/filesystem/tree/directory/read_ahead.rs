@@ -14,6 +14,7 @@
 //! operation, exactly as a failed point read did, with no retry and no
 //! fallback to point reads.
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::MAXIMUM_PAGE_BYTES;
@@ -30,7 +31,7 @@ pub(crate) struct RootsAhead {
     /// Each row's base root, by row position in the window.
     wanted: Vec<Option<ObjectId>>,
     /// Pages read and not yet taken, with their row positions, in row order.
-    pages: VecDeque<(usize, Vec<u8>)>,
+    pages: VecDeque<(usize, Arc<Vec<u8>>)>,
     /// The first row position no grouped demand has covered yet.
     covered: usize,
 }
@@ -45,14 +46,14 @@ impl RootsAhead {
         }
     }
 
-    /// The base root page of row `row`, if it named one. Rows take their
-    /// pages in strictly increasing order; a row's first take of a page not
-    /// yet read reads the next group.
+    /// The base root page of row `row`, if it named one, as the body the base
+    /// holds (#393). Rows take their pages in strictly increasing order; a
+    /// row's first take of a page not yet read reads the next group.
     pub(crate) fn take(
         &mut self,
         objects: &mut FilesystemObjects<'_>,
         row: usize,
-    ) -> ContentResult<Option<Vec<u8>>> {
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
         if self.wanted.get(row).copied().flatten().is_none() {
             return Ok(None);
         }

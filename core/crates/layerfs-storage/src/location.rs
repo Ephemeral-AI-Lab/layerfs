@@ -4,6 +4,7 @@
 use crate::error::StorageResult;
 use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
 use layerfs_content::{ObjectId, ObjectRole};
+use std::sync::Arc;
 
 /// One stored object's descriptor and physical location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,7 +171,7 @@ pub trait Source {
     ) -> StorageResult<crate::encoding::PackAcquisition> {
         Ok(crate::encoding::PackAcquisition::Whole {
             info: None,
-            body: self.pack_bytes(pack_id)?,
+            body: Arc::new(self.pack_bytes(pack_id)?),
         })
     }
     /// Validates a retained descriptor against this Source's immutable view.

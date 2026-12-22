@@ -793,6 +793,11 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
 
     read_file(450);
     read_file(451); // Leave the new eight-file batch's siblings unread.
+    let batches = cache.diagnostics().unwrap().payload_batches;
+    let first = client.read_canonical_shared(file_roots[452]).unwrap();
+    let second = client.read_canonical_shared(file_roots[452]).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(cache.diagnostics().unwrap().payload_batches, batches);
     let before_pressure = cache.diagnostics().unwrap().speculative_unused_evictions;
     let object =
         layerfs_content::object::encode_bytes_object(&vec![0; allowance - 100 * 1024]).unwrap();

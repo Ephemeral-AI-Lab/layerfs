@@ -12,6 +12,7 @@ use crate::filesystem::tree::pages::format::{CompactDirectory, CompactInodes, Fo
 use crate::filesystem::tree::pages::merge::Changes;
 use crate::filesystem::tree::pages::page::{empty_page, Engine, LeafObserver, SortedWork};
 use crate::object::ObjectId;
+use std::sync::Arc;
 
 impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
     /// Merges one optional base tree with strictly sorted final changes.
@@ -19,7 +20,7 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
     pub(crate) fn apply_root(
         objects: &'o mut FilesystemObjects<'e>,
         root: Option<ObjectId>,
-        fetched: Option<Vec<u8>>,
+        fetched: Option<Arc<Vec<u8>>>,
         source: impl Iterator<Item = ContentResult<(F::Key, Option<F::Value>)>>,
         scratch_limit: usize,
         observe: &mut LeafObserver<'_, F>,
@@ -169,7 +170,7 @@ pub fn apply_directory_changes(
 /// of a point read; a base without them is read as before.
 pub(crate) fn apply_directory_root(
     objects: &mut FilesystemObjects<'_>,
-    base: Option<(DirectoryRoot, Option<Vec<u8>>)>,
+    base: Option<(DirectoryRoot, Option<Arc<Vec<u8>>>)>,
     changes: impl Iterator<Item = ContentResult<(crate::filesystem::name::path::PathName, Option<u64>)>>,
     scratch_limit: usize,
     observe: &mut dyn FnMut(Option<u64>, Option<u64>) -> ContentResult<()>,
@@ -184,7 +185,7 @@ type DirectoryChangeObserver<'a> = dyn FnMut(&crate::filesystem::name::path::Pat
 
 pub(crate) fn apply_directory_root_observed(
     objects: &mut FilesystemObjects<'_>,
-    base: Option<(DirectoryRoot, Option<Vec<u8>>)>,
+    base: Option<(DirectoryRoot, Option<Arc<Vec<u8>>>)>,
     changes: impl Iterator<Item = ContentResult<(crate::filesystem::name::path::PathName, Option<u64>)>>,
     scratch_limit: usize,
     observe: &mut DirectoryChangeObserver<'_>,

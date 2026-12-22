@@ -178,7 +178,7 @@ impl FilesystemTopology {
                 table: None,
             });
         };
-        let canonical = reader.read_canonical(base.0)?;
+        let canonical = reader.read_canonical_shared(base.0)?;
         let root = FilesystemRoot::decode(&canonical)?;
         if root.scope() != scope {
             return Err(ContentError::ScopeMismatch {

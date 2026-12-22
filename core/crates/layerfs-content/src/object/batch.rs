@@ -9,7 +9,8 @@
 //!   provider for their canonical lengths once
 //!   ([`AuthenticatedObjects::canonical_lengths`]) and cuts calls by exact
 //!   bytes, at most [`ReadBudget::bytes`] each, which the provider checks
-//!   before it fetches ([`AuthenticatedObjects::read_canonical_batch_within`]);
+//!   before it fetches
+//!   ([`AuthenticatedObjects::read_canonical_shared_batch_within`]);
 //!   an object reported longer than that budget is refused before any call,
 //!   and every returned object's length must equal the length reported;
 //! - a provider that reports no lengths, and a lookahead of at most
@@ -26,6 +27,7 @@
 //! its checks are the consumer's ([`Served`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -88,7 +90,7 @@ pub struct BatchCounters {
 /// The consumer of a batcher's calls.
 pub trait Served<D> {
     /// Serves `demands` in order; each names its object's index in `objects`.
-    fn serve(&mut self, objects: &[Vec<u8>], demands: &[(usize, D)]) -> ContentResult<()>;
+    fn serve(&mut self, objects: &[Arc<Vec<u8>>], demands: &[(usize, D)]) -> ContentResult<()>;
 }
 
 /// Ordered demands grouped into bounded calls; see the module documentation.
@@ -263,10 +265,13 @@ impl<'a, D: Copy> ObjectBatcher<'a, D> {
         let wanted: Vec<ObjectId> = group.slots.iter().map(|slot| ids[*slot]).collect();
         let payload = scope.child("mapping.payload");
         let values = match lengths {
-            Some(_) => self
+            Some(_) => {
+                self.reader
+                    .read_canonical_shared_batch_within(&wanted, group.bytes, payload)?
+            }
+            None => self
                 .reader
-                .read_canonical_batch_within(&wanted, group.bytes, payload)?,
-            None => self.reader.read_canonical_batch_scoped(&wanted, payload)?,
+                .read_canonical_shared_batch_scoped(&wanted, payload)?,
         };
         if values.len() != wanted.len() {
             return Err(ContentError::BatchCardinality {

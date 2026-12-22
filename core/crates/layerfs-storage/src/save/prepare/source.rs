@@ -57,7 +57,7 @@ impl Source for WaveSource<'_> {
         if let Some(sealed) = self.packer.sealed(id) {
             return Ok(crate::encoding::PackAcquisition::Whole {
                 info: Some(sealed.pack.info()),
-                body: sealed.pack.body().as_ref().clone(),
+                body: sealed.pack.body().clone(),
             });
         }
         self.fetch.acquire_groups(id, groups, whole_for_reuse)

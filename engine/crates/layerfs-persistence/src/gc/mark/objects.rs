@@ -809,7 +809,7 @@ impl Source for ClosureSource<'_> {
                 self.note_whole_body(pack_id, u64::try_from(body.len()).unwrap_or(u64::MAX));
                 Ok(PackAcquisition::Whole {
                     info: Some(info),
-                    body,
+                    body: Arc::new(body),
                 })
             }
             AcquiredPackRead::Units(row) => {

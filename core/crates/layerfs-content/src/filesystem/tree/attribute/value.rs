@@ -69,7 +69,7 @@ pub fn read_value(
     maximum_bytes: usize,
 ) -> ContentResult<Vec<u8>> {
     use crate::file::mapping::{decode_file_state, read_range};
-    let canonical = reader.read_canonical(root)?;
+    let canonical = reader.read_canonical_shared(root)?;
     let state = decode_file_state(&canonical)?;
     let length = usize::try_from(state.logical_len).map_err(|_| ContentError::LengthOverflow)?;
     if length > maximum_bytes {

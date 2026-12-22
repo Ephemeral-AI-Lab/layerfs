@@ -11,7 +11,7 @@ use crate::{
 };
 use layerfs_content::{
     object::inode_leaf::{InodeKind as BaseKind, InodeValue},
-    ContentError,
+    ContentError, SharedSlice,
 };
 use layerfs_overlay::{InodeKind, KernelMount, LocalRead, Overlay, OverlayError, OverlayResult};
 use std::{fmt, sync::Arc};
@@ -38,9 +38,10 @@ pub struct KernelWindow {
     pub base: Option<InodeValue>,
     /// And that regular file's length, when memory remembered it.
     pub length: Option<u64>,
-    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) answered
-    /// directly inside the owner visit without acquiring a Store reader.
-    resident_data: Option<Vec<u8>>,
+    /// A resident whole-file payload (`<= 64 KiB`) answered directly inside
+    /// the owner visit without acquiring a Store reader: a slice of the
+    /// cached body, which this window keeps alive while it lives (#393).
+    resident_data: Option<SharedSlice>,
     /// Any non-residency content error observed while checking the resident
     /// whole-file payload, propagated by `finish` instead of swallowed.
     resident_error: Option<ContentError>,
@@ -117,8 +118,8 @@ impl KernelDataVisit {
                         self.offset,
                         self.length,
                     ) {
-                        Ok(Some((bytes, total))) => {
-                            resident_data = Some(bytes);
+                        Ok(Some((slice, total))) => {
+                            resident_data = Some(slice);
                             length = Some(total);
                         }
                         Ok(None) => {}
@@ -137,7 +138,8 @@ impl KernelDataVisit {
         })
     }
 }
-type WindowBytes = (Vec<u8>, Option<u64>);
+/// The reply's bytes and, for a regular file, the logical length of their view.
+type WindowBytes = (SharedSlice, Option<u64>);
 
 const NO_BASE: ContentError = ContentError::InvalidRecord("kernel window without its base");
 impl KernelWindow {
@@ -172,7 +174,7 @@ impl KernelWindow {
             {
                 Some(&local.data)
             }
-            None if !link => self.resident_data.as_deref(),
+            None if !link => self.resident_data.as_ref().map(SharedSlice::as_slice),
             _ => None,
         }
     }
@@ -191,9 +193,11 @@ impl KernelWindow {
             }
         }
     }
-    /// The reply, or its refusal. `base` is the Workspace's base over an
-    /// admitted Store reader and is required when the window `inherits`; it
-    /// is read at the root the visit named, never at a later one.
+    /// The reply, or its refusal, as the bytes of one owned buffer; the
+    /// request's reply takes the same window's body without that copy.
+    /// `base` is the Workspace's base over an admitted Store reader and is
+    /// required when the window `inherits`; it is read at the root the visit
+    /// named, never at a later one.
     pub fn finish(
         self,
         base: Option<&BaseView>,
@@ -203,10 +207,13 @@ impl KernelWindow {
         link: bool,
     ) -> WorkspaceResult<Result<Vec<u8>, Refusal>> {
         self.finish_with_len(base, serial, offset, length, link)
-            .map(|answer| answer.map(|(bytes, _)| bytes))
+            .map(|answer| answer.map(|(bytes, _)| bytes.as_slice().to_vec()))
     }
 
     /// The bytes and, for a regular file, the logical length of their view.
+    /// The bytes are one body: a resident whole-file slice, which the cache
+    /// shares (#393); or bytes this reply owns, among them a chunked range,
+    /// whose chunks a single-slice reply assembles.
     pub(crate) fn finish_with_len(
         mut self,
         base: Option<&BaseView>,
@@ -240,21 +247,28 @@ impl KernelWindow {
         Ok(Ok(match (self.local, self.base, link) {
             (Some(local), _, false) => {
                 let logical_len = local.size;
-                (file_window(base, serial, local)?, Some(logical_len))
+                (file_window(base, serial, local)?.into(), Some(logical_len))
             }
-            (Some(local), _, true) => (link_target(base, serial, local)?.as_bytes().to_vec(), None),
+            (Some(local), _, true) => (
+                link_target(base, serial, local)?.as_bytes().to_vec().into(),
+                None,
+            ),
             (None, _, true) => (
-                base.ok_or(NO_BASE)?.readlink(serial)?.as_bytes().to_vec(),
+                base.ok_or(NO_BASE)?
+                    .readlink(serial)?
+                    .as_bytes()
+                    .to_vec()
+                    .into(),
                 None,
             ),
             (None, Some(value), false) => match base {
                 Some(base) => {
                     let plan = base.plan_file(serial, value, offset, length)?;
-                    let mut data = Vec::with_capacity(plan.length() as usize);
-                    plan.emit(&mut data)?;
-                    (data, Some(plan.logical_len()))
+                    (plan.shared()?, Some(plan.logical_len()))
                 }
-                None if self.length.is_some_and(|end| offset >= end) => (Vec::new(), self.length),
+                None if self.length.is_some_and(|end| offset >= end) => {
+                    (Vec::new().into(), self.length)
+                }
                 None => return Err(NO_BASE.into()),
             },
             (None, None, false) => return Err(NO_BASE.into()),
