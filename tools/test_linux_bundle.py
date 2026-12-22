@@ -17,7 +17,8 @@ import linux_bundle as bundle
 from cleanup_state import Refused
 
 # the real ones, before setUp stubs them
-DOCKER_BUILD, EXECUTE = bundle.docker_build, bundle.execute
+DOCKER_BUILD, EXECUTE, SOURCE = bundle.docker_build, bundle.execute, bundle.inputs
+IDENTITY = ("LAYERFS_BUILD_COMMIT", "LAYERFS_BUILD_DIRTY")
 CONFIG = b'{"architecture":"arm64","os":"linux"}'
 LDD = """\tlinux-vdso.so.1 (0x0000ffff925ed000)
 \tlibssl.so.3 => /lib/aarch64-linux-gnu/libssl.so.3 (0x0000ffff91a00000)
@@ -168,7 +169,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertTrue(all(t == 120 for _, t in self.commands))
         self.assertTrue(all(c[c.index("-j") + 1] == "6" for c in cargo))
         steps = json.loads((self.state / "steps/debug.json").read_text())
-        self.assertEqual(steps["worker"]["source"], {"head": "abc", "sha256": "src1"})
+        self.assertEqual(steps["worker"]["source"], {"head": "abc", "dirty": False, "sha256": "src1"})
 
     def test_the_job_count_is_an_option(self):
         record = bundle.setup(self.repo, "sha256:b", "sha256:s", jobs=2)
@@ -217,7 +218,7 @@ class LinuxBundleTests(unittest.TestCase):
             patch.dict(bundle.os.environ, {}, clear=False),
             patch.object(bundle, "target_volume", lambda record: "vol"),
         ):
-            for name in bundle.OVERRIDES:
+            for name in (*bundle.OVERRIDES, *IDENTITY):
                 bundle.os.environ.pop(name, None)
             command = DOCKER_BUILD(self.record, ["cargo", "build"])
             env = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "-e")
@@ -237,6 +238,44 @@ class LinuxBundleTests(unittest.TestCase):
             bundle.os.environ["RUSTFLAGS"] = "-C opt-level=0"
             with self.assertRaisesRegex(Refused, "RUSTFLAGS"):
                 DOCKER_BUILD(self.record, ["cargo", "build"])
+
+    def test_the_caller_s_identity_replaces_git_s(self):
+        # a tree whose git is not its source: git would answer another commit, or none
+        commit = "8840f7eb4a89e6e1f1748b024a239e5cd4c8f44e"
+
+        def no_git(repo, *args):
+            raise AssertionError("git asked: " + " ".join(args))
+
+        with (
+            patch.dict(bundle.os.environ, {"LAYERFS_BUILD_COMMIT": commit, "LAYERFS_BUILD_DIRTY": "false"}),
+            patch.object(bundle, "git", no_git),
+            patch.object(bundle, "target_volume", lambda record: "vol"),
+        ):
+            for name in bundle.OVERRIDES:
+                bundle.os.environ.pop(name, None)
+            command = DOCKER_BUILD(self.record, ["cargo", "build"])
+            env = dict(command[i + 1].split("=", 1) for i, word in enumerate(command) if word == "-e")
+            self.assertEqual((env["LAYERFS_BUILD_COMMIT"], env["LAYERFS_BUILD_DIRTY"]), (commit, "false"))
+            source = SOURCE(self.record)
+            self.assertEqual((source["head"], source["dirty"]), (commit, False))
+            bundle.os.environ["LAYERFS_BUILD_DIRTY"] = "true"
+            self.assertIs(SOURCE(self.record)["dirty"], True)
+
+    def test_a_caller_s_identity_is_checked_as_build_rs_checks_it(self):
+        commit = "8840f7eb4a89e6e1f1748b024a239e5cd4c8f44e"
+        for given, refusal in (
+            ({"LAYERFS_BUILD_COMMIT": commit[:12], "LAYERFS_BUILD_DIRTY": "false"}, "full 40-hex"),
+            ({"LAYERFS_BUILD_COMMIT": "", "LAYERFS_BUILD_DIRTY": "false"}, "full 40-hex"),
+            ({"LAYERFS_BUILD_COMMIT": commit}, "true or false"),
+            ({"LAYERFS_BUILD_COMMIT": commit, "LAYERFS_BUILD_DIRTY": "no"}, "true or false"),
+        ):
+            with self.subTest(given=given), patch.dict(bundle.os.environ, given):
+                if "LAYERFS_BUILD_DIRTY" not in given:
+                    bundle.os.environ.pop("LAYERFS_BUILD_DIRTY", None)
+                with self.assertRaisesRegex(Refused, refusal):
+                    bundle.identity(self.record)
+                with self.assertRaisesRegex(Refused, refusal):
+                    SOURCE(self.record)
 
     def test_a_time_limit_stops_the_command_and_says_so(self):
         log = self.root / "out.log"
@@ -270,6 +309,20 @@ class LinuxBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "daemon, worker, helper"):
             bundle.seal(self.record, "debug", None, dest, 120)
         self.assertFalse(dest.exists() and any(dest.rglob("*")), "nothing placed")
+
+    def test_seal_refuses_steps_built_as_another_identity(self):
+        # the same files, sealed as another commit or dirty state than the binaries carry
+        dest = self.root / "build"
+        for step in ("daemon", "worker", "helper"):
+            bundle.build(self.record, step, "debug", 120)
+        self.fetched()
+        for head, dirty in (("def", False), ("abc", True)):
+            self.source = {"head": head, "dirty": dirty, "sha256": "src1", "files": {}}
+            with self.subTest(head=head, dirty=dirty), self.assertRaisesRegex(Refused, "daemon, worker, helper"):
+                bundle.seal(self.record, "debug", None, dest, 120)
+        self.assertFalse(dest.exists() and any(dest.rglob("*")), "nothing placed")
+        self.source = {"head": "abc", "dirty": False, "sha256": "src1", "files": {}}
+        self.assertTrue((bundle.seal(self.record, "debug", None, dest, 120) / "bundle.json").is_file())
 
     def test_seal_places_the_bundle_and_replaces_an_old_one(self):
         dest = self.root / "build"
