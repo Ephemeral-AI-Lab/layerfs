@@ -155,13 +155,13 @@ pub fn visit_keys_counted(
 }
 
 /// In-order leaf cursor over one attribute tree, bounded by one leaf at a time.
-struct PageCursor {
+pub(super) struct PageCursor {
     pending: Vec<(ObjectId, Option<(u8, AttributeKey)>)>,
     leaf: std::vec::IntoIter<AttributeEntry>,
 }
 
 impl PageCursor {
-    fn new(
+    pub(super) fn new(
         reader: &dyn AuthenticatedObjects,
         root: ObjectId,
         work: &mut AttributePatchWork,
@@ -174,8 +174,19 @@ impl PageCursor {
         Ok(cursor)
     }
 
+    /// A cursor over a tree whose root page the caller already read and
+    /// decoded (#1395): that page is not read again.
+    pub(super) fn from_root(page: AttributePage, work: &mut AttributePatchWork) -> Self {
+        let mut cursor = Self {
+            pending: Vec::new(),
+            leaf: Vec::new().into_iter(),
+        };
+        cursor.load(page, work);
+        cursor
+    }
+
     /// Next entry in key order, or `None` at the end of the tree.
-    fn next(
+    pub(super) fn next(
         &mut self,
         reader: &dyn AuthenticatedObjects,
         work: &mut AttributePatchWork,
@@ -199,20 +210,25 @@ impl PageCursor {
             let canonical = reader.read_canonical_shared(id)?;
             work.base_pages = work.base_pages.saturating_add(1);
             let page = decode_checked(&canonical, expected.as_ref())?;
-            match page {
-                AttributePage::Leaf { entries, .. } => {
-                    work.base_entries = work.base_entries.saturating_add(entries.len() as u64);
-                    self.leaf = entries.into_iter();
-                }
-                AttributePage::Branch {
-                    level, children, ..
-                } => {
-                    for (key, child) in children.into_iter().rev() {
-                        self.pending.push((child, Some((level - 1, key))));
-                    }
+            self.load(page, work);
+        }
+        Ok(())
+    }
+
+    /// Takes a leaf's entries, or queues a branch's children in key order.
+    fn load(&mut self, page: AttributePage, work: &mut AttributePatchWork) {
+        match page {
+            AttributePage::Leaf { entries, .. } => {
+                work.base_entries = work.base_entries.saturating_add(entries.len() as u64);
+                self.leaf = entries.into_iter();
+            }
+            AttributePage::Branch {
+                level, children, ..
+            } => {
+                for (key, child) in children.into_iter().rev() {
+                    self.pending.push((child, Some((level - 1, key))));
                 }
             }
         }
-        Ok(())
     }
 }

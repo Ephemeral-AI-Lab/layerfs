@@ -3,6 +3,7 @@
 pub mod build;
 pub mod codec;
 pub mod keys;
+pub(crate) mod merge;
 pub mod patch;
 pub mod portable;
 pub mod read;
