@@ -20,8 +20,10 @@ use std::rc::Rc;
 
 use layerfs_content::compare::BindingHints;
 use layerfs_content::filesystem::construction::reference_count::backing::FileBacking;
+use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
-    portable_root, read_portable, AttributeReadWork, PortableMetadata,
+    build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
+    AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
@@ -190,6 +192,9 @@ struct Node {
     mtime: i64,
     /// Metadata stored as a root (#360) instead of inline.
     root_form: bool,
+    /// Opaque attributes `user.<name>` by name; any puts the metadata in
+    /// root form (#1395).
+    attributes: BTreeMap<String, String>,
 }
 
 /// A tree by serial: what each serial holds and what each directory binds.
@@ -227,6 +232,7 @@ impl Model {
             mode: 0o755,
             mtime: model.clock,
             root_form: false,
+            attributes: BTreeMap::new(),
         };
         model.nodes.insert(ROOT, root);
         model.dirs.insert(ROOT, BTreeMap::new());
@@ -285,6 +291,7 @@ impl Model {
             mode,
             mtime,
             root_form: false,
+            attributes: BTreeMap::new(),
         };
         self.nodes.insert(serial, node);
         self.bind(path, serial);
@@ -368,6 +375,16 @@ impl Model {
         self
     }
 
+    /// Sets the opaque attribute `user.<name>`, or removes it with `None`.
+    fn attr(&mut self, path: &str, name: &str, value: Option<&str>) -> &mut Self {
+        let attributes = &mut self.node(path).attributes;
+        match value {
+            Some(value) => attributes.insert(name.to_owned(), value.to_owned()),
+            None => attributes.remove(name),
+        };
+        self
+    }
+
     fn reachable(&self) -> BTreeSet<u64> {
         let mut seen = BTreeSet::from([ROOT]);
         let mut stack = vec![ROOT];
@@ -404,12 +421,34 @@ fn metadata(pool: &Pool, kind: InodeKind, node: &Node) -> InodeMetadata {
         mtime_seconds: node.mtime,
         mtime_nanoseconds: 0,
     };
-    if !node.root_form {
+    if !node.root_form && node.attributes.is_empty() {
         return InodeMetadata::Inline(portable);
     }
     let mut sink = pool.clone();
     let mut objects = FilesystemObjects::new(pool, &mut sink);
-    let root = portable_root(pool, &mut objects, kind, portable, None).expect("metadata root");
+    let (mode, mtime) = (
+        portable.mode_bytes(kind).expect("mode"),
+        portable.mtime_bytes().expect("mtime"),
+    );
+    let fields = [
+        ("portable", "mode", &mode[..]),
+        ("portable", "mtime", &mtime[..]),
+    ]
+    .into_iter()
+    .chain(
+        node.attributes
+            .iter()
+            .map(|(name, value)| ("user", name.as_str(), value.as_bytes())),
+    );
+    let entries: Vec<ContentResult<AttributeEntry>> = fields
+        .map(|(domain, name, value)| {
+            Ok(AttributeEntry {
+                key: AttributeKey::new(domain.to_owned(), name.as_bytes().to_vec())?,
+                value_root: emit_value(&mut objects, value)?,
+            })
+        })
+        .collect();
+    let (root, _) = build_attribute_tree(&mut objects, entries.into_iter()).expect("metadata root");
     InodeMetadata::Root(root)
 }
 
@@ -602,6 +641,22 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
                 InodeMetadata::Inline(_) => "inline",
                 InodeMetadata::Root(_) => "root",
             };
+            let mut attributes = String::new();
+            if let InodeMetadata::Root(root) = value.metadata_root {
+                visit_keys(pool, root, |key, stored| {
+                    if !key.is_portable() {
+                        let bytes = read_value(pool, *stored, 64)?;
+                        attributes += &format!(
+                            " {}.{}={}",
+                            key.domain(),
+                            String::from_utf8_lossy(key.key()),
+                            String::from_utf8_lossy(&bytes)
+                        );
+                    }
+                    Ok(())
+                })
+                .expect("attributes");
+            }
             let body = match value.kind {
                 InodeKind::Directory => String::new(),
                 InodeKind::RegularFile => {
@@ -625,7 +680,7 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
                 _ => String::new(),
             };
             format!(
-                "{path} {:?} {:o} {}.{} {form} {body}{link}",
+                "{path} {:?} {:o} {}.{} {form}{attributes} {body}{link}",
                 value.kind, portable.mode, portable.mtime_seconds, portable.mtime_nanoseconds
             )
         })
@@ -1213,6 +1268,269 @@ fn a_too_large_and_a_mode_conflict_keep_todays_order() {
         if walk == WalkSide::Theirs {
             assert_eq!(merged.outcome.walked, Side::Theirs);
         }
+    }
+}
+
+// #1395: opaque attributes merge key by key.
+
+/// [`seed`], with `/a/f.txt` in root form holding the opaque attributes
+/// `gone`, `kept`, `ours` and `theirs`; `/b/y.txt` stays inline.
+fn seed_attributes(model: &mut Model) {
+    seed(model);
+    model
+        .attr("/a/f.txt", "gone", Some("base"))
+        .attr("/a/f.txt", "kept", Some("base"))
+        .attr("/a/f.txt", "ours", Some("base"))
+        .attr("/a/f.txt", "theirs", Some("base"));
+}
+
+/// [`seed_attributes`], with 80 more long attributes on `/a/f.txt`: its
+/// tree no longer fits one page, so a merge walks a branch root and several
+/// leaves, with keys before, among and after the long ones.
+fn seed_many_attributes(model: &mut Model) {
+    seed_attributes(model);
+    for n in 0..80 {
+        let name = format!("pad{n:02}{}", "p".repeat(190));
+        model.attr("/a/f.txt", &name, Some("base"));
+    }
+}
+
+/// Merges `left` as ours with `right` as theirs over [`seed_attributes`],
+/// then mirrored, walking each side. Every path must hold what applying
+/// ours' change and then theirs' gives (both sides keep `/a/f.txt`'s bytes,
+/// so theirs is the decided entry and wins a key changed two ways), with
+/// `conflicts` at `/a/f.txt`.
+fn merges_as_both_applied(name: &str, left: Change, right: Change, conflicts: &[ConflictKind]) {
+    merges_as_both_applied_over(name, seed_attributes, left, right, conflicts);
+}
+
+/// [`merges_as_both_applied`] over `seed`.
+fn merges_as_both_applied_over(
+    name: &str,
+    seed: Change,
+    left: Change,
+    right: Change,
+    conflicts: &[ConflictKind],
+) {
+    check(name, seed, left, right);
+    for (label, ours_change, theirs_change) in [("", left, right), (" mirrored", right, left)] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let mut both = base.clone();
+        ours_change(&mut both);
+        theirs_change(&mut both);
+        let want = dump(&pool, tree(&pool, &both, None));
+        let wanted: Vec<_> = conflicts.iter().map(|kind| ("/a/f.txt", *kind)).collect();
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            let found = dump(&pool, merged.outcome.root);
+            assert_eq!(found, want, "{name}{label}, walking {walk:?}");
+            assert_eq!(
+                conflict_kinds(&merged),
+                wanted,
+                "{name}{label}, walking {walk:?}"
+            );
+        }
+    }
+}
+
+/// Both sides change `/a/f.txt`'s metadata: each side its own attribute and
+/// one the same way, ours removes one and theirs changes the mode. Ours adds
+/// an attribute to `/b/y.txt`, inline in the base, and theirs changes its
+/// mode. Every change is kept, with no conflict.
+#[test]
+fn attribute_changes_on_both_sides_merge_key_by_key() {
+    merges_as_both_applied(
+        "attributes key by key",
+        |m| {
+            m.attr("/a/f.txt", "ours", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", "same", Some("both"))
+                .attr("/b/y.txt", "new", Some("ours"));
+        },
+        |m| {
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "theirs", Some("theirs"))
+                .attr("/a/f.txt", "same", Some("both"))
+                .chmod("/b/y.txt", 0o600);
+        },
+        &[],
+    );
+}
+
+/// Both sides change `/a/f.txt`'s mode and the attribute `kept` two ways;
+/// ours removes `gone` and theirs changes it; each side changes its own
+/// attribute. `mode` then `attribute` conflict at `/a/f.txt`, the decided
+/// entry's (theirs') mode and values are kept, and each side's own change
+/// is merged.
+#[test]
+fn an_attribute_changed_two_ways_conflicts() {
+    merges_as_both_applied(
+        "attributes two ways",
+        |m| {
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "kept", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", "ours", Some("ours"));
+        },
+        |m| {
+            m.chmod("/a/f.txt", 0o755)
+                .attr("/a/f.txt", "kept", Some("theirs"))
+                .attr("/a/f.txt", "gone", Some("theirs"))
+                .attr("/a/f.txt", "theirs", Some("theirs"));
+        },
+        &[ConflictKind::Mode, ConflictKind::Attribute],
+    );
+}
+
+/// The changes of [`attribute_changes_on_both_sides_merge_key_by_key`] and
+/// one long attribute changed on each side, over a tree rooted at a branch
+/// page: every change is kept, with no conflict.
+#[test]
+fn attribute_changes_across_pages_merge_key_by_key() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed_many_attributes(&mut base);
+    let node = base.node("/a/f.txt").clone();
+    let InodeMetadata::Root(root) = metadata(&pool, InodeKind::RegularFile, &node) else {
+        panic!("/a/f.txt in root form");
+    };
+    let page = pool.read_canonical(root).expect("root page");
+    assert!(matches!(
+        decode_attribute_page(&page).expect("page"),
+        AttributePage::Branch { .. }
+    ));
+    merges_as_both_applied_over(
+        "attributes across pages",
+        seed_many_attributes,
+        |m| {
+            let name = format!("pad40{}", "p".repeat(190));
+            m.attr("/a/f.txt", "ours", Some("ours"))
+                .attr("/a/f.txt", "gone", None)
+                .attr("/a/f.txt", &name, Some("ours"));
+        },
+        |m| {
+            let name = format!("pad70{}", "p".repeat(190));
+            m.chmod("/a/f.txt", 0o600)
+                .attr("/a/f.txt", "theirs", Some("theirs"))
+                .attr("/a/f.txt", &name, Some("theirs"));
+        },
+        &[],
+    );
+}
+
+/// Both sides add one attribute to `/a/f.txt` with different values: an
+/// `attribute` conflict, the decided entry's (theirs') value kept, and
+/// ours' own addition merged.
+#[test]
+fn an_attribute_added_two_ways_conflicts() {
+    merges_as_both_applied(
+        "attribute added two ways",
+        |m| {
+            m.attr("/a/f.txt", "new", Some("ours"))
+                .attr("/a/f.txt", "ours", Some("ours"));
+        },
+        |m| {
+            m.attr("/a/f.txt", "new", Some("theirs"));
+        },
+        &[ConflictKind::Attribute],
+    );
+}
+
+/// One side rewrites `/a/f.txt` and changes `kept`; the other changes
+/// `kept` another way and `theirs`. The side that rewrote is the decided
+/// entry, ours or theirs, so its `kept` is kept with an `attribute`
+/// conflict, and the other side's `theirs` is merged.
+#[test]
+fn the_decided_entry_keeps_its_value_on_either_side() {
+    fn rewriter(m: &mut Model) {
+        m.rewrite("/a/f.txt", "f rewritten\n")
+            .attr("/a/f.txt", "kept", Some("rewriter"));
+    }
+    fn other(m: &mut Model) {
+        m.attr("/a/f.txt", "kept", Some("other"))
+            .attr("/a/f.txt", "theirs", Some("other"));
+    }
+    check("decided entry", seed_attributes, rewriter, other);
+    let sides: [(&str, Change, Change); 2] = [
+        ("ours decided", rewriter, other),
+        ("theirs decided", other, rewriter),
+    ];
+    for (label, ours_change, theirs_change) in sides {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed_attributes(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        for walk in [WalkSide::Ours, WalkSide::Theirs] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            let found = dump(&pool, merged.outcome.root);
+            let line = found
+                .iter()
+                .find(|line| line.starts_with("/a/f.txt "))
+                .expect("/a/f.txt");
+            for wanted in [" user.kept=rewriter", " user.theirs=other"] {
+                assert!(line.contains(wanted), "{label}, walking {walk:?}: {line}");
+            }
+            assert_eq!(
+                conflict_kinds(&merged),
+                [("/a/f.txt", ConflictKind::Attribute)],
+                "{label}, walking {walk:?}"
+            );
+        }
+    }
+}
+
+/// Both sides change the folder `/a`'s attribute `kept` two ways and each
+/// adds its own: a folder reports no `attribute` conflict, as it reports
+/// no `mode` one, keeps one side's `kept` and merges both own attributes.
+#[test]
+fn a_folder_attribute_changed_two_ways_is_no_conflict() {
+    fn folder(m: &mut Model) {
+        seed(m);
+        m.attr("/a", "kept", Some("base"));
+    }
+    fn left(m: &mut Model) {
+        m.attr("/a", "kept", Some("ours"))
+            .attr("/a", "ours", Some("ours"));
+    }
+    fn right(m: &mut Model) {
+        m.attr("/a", "kept", Some("theirs"))
+            .attr("/a", "theirs", Some("theirs"));
+    }
+    check("folder attribute", folder, left, right);
+    let pool = Pool::default();
+    let mut base = Model::new();
+    folder(&mut base);
+    let mut ours = base.fork(10_000, 2_000_000);
+    left(&mut ours);
+    let mut theirs = base.fork(20_000, 3_000_000);
+    right(&mut theirs);
+    let roots = roots(&pool, &base, &ours, &theirs);
+    for walk in [WalkSide::Ours, WalkSide::Theirs] {
+        let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+        let found = dump(&pool, merged.outcome.root);
+        let line = found
+            .iter()
+            .find(|line| line.starts_with("/a "))
+            .expect("/a");
+        for wanted in [" user.ours=ours", " user.theirs=theirs"] {
+            assert!(line.contains(wanted), "walking {walk:?}: {line}");
+        }
+        assert!(
+            line.contains(" user.kept=ours") || line.contains(" user.kept=theirs"),
+            "walking {walk:?}: {line}"
+        );
+        assert!(conflict_kinds(&merged).is_empty(), "walking {walk:?}");
     }
 }
 

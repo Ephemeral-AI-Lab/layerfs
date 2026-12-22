@@ -43,7 +43,7 @@ serials follow the walk. Three rules keep the rest equal:
 | --- | --- |
 | Naming | A decision is named on ours' tree where ours holds the serial, else on theirs'. Paths, `.lww` matches and conflicts are the same either way. The lane names on the side it walks (theirs): its ours is a Workspace's tree, which recorded bindings do not name. |
 | Metadata | Two metadata forms of one value merge in ours/theirs order, not `from`/`into` order. |
-| Order | Conflicts at one path are sorted by kind with a mode conflict last, then hunks: today's order, the content decision then the metadata merge. |
+| Order | Conflicts at one path are sorted by kind with the metadata conflicts (`mode`, then `attribute`) last, then hunks: today's order, the content decision then the metadata merge. |
 
 Some cases only a walk of ours decides as today. A walk of theirs (outside
 the lane) stops at the first one and the merge walks ours instead. The
@@ -187,23 +187,37 @@ else by breadth-first `locate` ([Compare and merge](README.md#naming-changed-ino
 
 ## Metadata
 
-A serial both sides changed merges mode and mtime field by field
-([`metadata.rs`](../../../../core/crates/layerfs-content/src/merge/decide/metadata.rs)):
+A serial both sides changed merges its metadata key by key
+([`metadata.rs`](../../../../core/crates/layerfs-content/src/merge/decide/metadata.rs),
+[`attribute/merge.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/attribute/merge.rs)):
 
-| Field changed by | Result |
+| Key changed by | Result |
 | --- | --- |
 | neither / only `into` | `into`'s value |
 | only `from` | `from`'s value |
-| both | the decided entry's value |
+| both, the same way | that value |
+| both, two ways | the decided entry's value |
 
-Modes changed differently on both sides of a non-directory are a `mode`
-conflict. Metadata is compared as the whole attribute set (`same_inode`),
-so root and inline forms of equal metadata are no change and an opaque
-attribute change is a change. When both sides changed metadata,
-only mode and mtime merge field by field: a stored form that already holds
-the merged fields is reused, otherwise a new form is written in the decided
-entry's form, and either way the other side's opaque attribute changes are
-not merged.
+Metadata is compared as the whole attribute set (`same_inode`), so root and
+inline forms of equal metadata are no change and an opaque attribute change
+is a change. Mode and mtime are compared decoded; every other key by its
+value root, which is canonical, and a removed key is a change like any
+other (#1395). On a non-directory, modes changed two ways are a `mode`
+conflict, and any other key changed two ways is one `attribute` conflict at
+the path; an mtime changed two ways is no conflict.
+
+When every side's metadata is an inline row, only mode and mtime merge,
+with no read. When any side keeps a tree, the distinct root pages of base,
+ours, theirs and the decided entry are read in one batch, and one walk of
+the trees in key order, one leaf of each at a time, finds each tree's mode
+and mtime and merges every other key; equal trees and each distinct mode or
+mtime value are read once, and no root page is read twice. A stored form
+that already holds the merged fields and keys is kept (the decided
+entry's, then ours, then theirs); otherwise an inline row when the decided
+entry's form is inline and no other key is kept; otherwise one canonical
+tree is built, from the kept keys the walk held (up to 64), or by walking
+the trees again for more. Value roots of other keys move by identity and
+are never read.
 
 ## Branch merge timestamps
 
@@ -322,7 +336,7 @@ consumer.
 | Fresh serials | From the caller's `fresh` callback; a file value keeps its source serial only when that cannot give one serial two values. A mounted Workspace that installs the result may still have the old serial held by its kernel (a cwd, an open descriptor): each request that names it answers ESTALE and the mount keeps serving ([kernel routes](../../engine/kernel-routes/fuse.md#requests-and-replies-request-attributesrs)). | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs), [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
 | Spill | Runs of at most 60 KiB chunks; up to 8 MiB held in memory, then the caller's `IndexedConstructionBacking` records. Without records a `Resident` store is used. A second walk (a rerun) adds `1 << 8` to each kind. | [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
 | Result | One backed update of `into`, the same canonical producer and route as a Workspace Commit. No plan rows: `into`'s root unchanged. | [`build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
-| Outcome | Conflicts sorted by path, then kind (mode last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
+| Outcome | Conflicts sorted by path, then kind (`mode`, then `attribute`, last), then hunks; `.lww` decisions by path, then rule. `clean()` is true when there are no conflicts. | [`roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs), [`outcome.rs`](../../../../core/crates/layerfs-content/src/merge/outcome.rs) |
 
 Callers in the engine:
 
