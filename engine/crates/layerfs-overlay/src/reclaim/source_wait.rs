@@ -6,10 +6,12 @@ pub(crate) const GENERATION_WINDOW: &str =
     WHERE target=?1 AND kind IN(1,3,7) AND (kind,resource)>(?2,?3)
     ORDER BY kind,resource LIMIT 64";
 impl Overlay {
-    /// Whether an orphan that reads layer `gen` must still wait for it: a
-    /// capture has not settled it, or a captured reader holds it. Parking and
-    /// waking share this one rule.
-    pub(crate) fn orphan_source_awaited(&self, gen: i64) -> OverlayResult<bool> {
+    /// Whether generation `gen` is still a Commit's input: a capture has not
+    /// settled it, or a captured reader holds it. The capture seals the
+    /// generation some jobs before the reader is acquired, so neither alone
+    /// is enough. An orphan that reads a layer of it waits, and so does the
+    /// retirement of such a layer. Parking and waking share this one rule.
+    pub(crate) fn generation_awaited(&self, gen: i64) -> OverlayResult<bool> {
         Ok(self.state()?.captured.is_some_and(|g| g.0 == gen) || self.generation_held(gen)?)
     }
     pub(crate) fn wake_orphan_sources(&self, gen: i64) -> OverlayResult<()> {
@@ -17,7 +19,7 @@ impl Overlay {
         // turn, and the rows they leave keep this wake pending: the drain after
         // the job that settled the capture never ends. The release that ends
         // the wait wakes them (`wake_generation`).
-        if self.orphan_source_awaited(gen)? {
+        if self.generation_awaited(gen)? {
             return Ok(());
         }
         if self

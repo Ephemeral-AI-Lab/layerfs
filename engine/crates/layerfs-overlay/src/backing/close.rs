@@ -67,7 +67,7 @@ impl Overlay {
                 state.captured_revision = None;
                 Ok(())
             })?;
-            self.wake_orphan_sources(capture.generation.0)
+            self.wake_generation(capture.generation.0)
         })
     }
 }
