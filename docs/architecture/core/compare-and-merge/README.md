@@ -95,8 +95,10 @@ only the following pages whose largest key is at most the key before that
 page (its hidden pages hold only larger keys, so none can share an
 identity); when both fronts open at one level, both sides' pages go in one
 demand (#810). `logical_size_and_directories` counts a root's logical size
-and notes its changed directories in the same walk. `same_inode` compares decoded portable metadata, so a root-form
-and an inline row of equal metadata are equal.
+and notes its changed directories in the same walk. `same_inode` compares the whole attribute set: two root forms are equal
+only as one canonical attribute tree, so an opaque attribute change is a
+change, and a root form equals an inline row only when its tree holds just
+mode and mtime with the inline values (one page read, values read only then).
 
 ### One path across versions
 

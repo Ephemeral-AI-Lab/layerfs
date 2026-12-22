@@ -882,8 +882,8 @@ fn every_attribute_descent_rejects_same_or_skipped_child_levels() {
     }
 }
 
-/// `same_metadata` and `same_inode` compare by decoded portable value, not
-/// form: a root-form row and an inline row of the same mode and mtime are
+/// `same_metadata` and `same_inode` look through the form: a root-form row
+/// holding only mode and mtime and an inline row of the same values are
 /// equal, while a differing mtime or content root is a change.
 #[test]
 fn the_metadata_forms_compare_by_value() {
