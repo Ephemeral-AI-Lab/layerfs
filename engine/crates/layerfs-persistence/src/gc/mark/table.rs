@@ -38,17 +38,6 @@ pub(crate) fn by_bytes(left: &ObjectId, right: &ObjectId) -> Ordering {
     left.cmp(right)
 }
 
-/// The order of two identities by their first eight bytes as a signed
-/// big-endian number, then by their bytes.
-pub(crate) fn by_signed_prefix(left: &ObjectId, right: &ObjectId) -> Ordering {
-    let prefix = |id: &ObjectId| {
-        let mut head = [0u8; 8];
-        head.copy_from_slice(&id.as_bytes()[..8]);
-        i64::from_be_bytes(head)
-    };
-    prefix(left).cmp(&prefix(right)).then(left.cmp(right))
-}
-
 /// Bytes of kept identities and of bits a mark holds in memory, at most.
 const FENCE_BYTES: usize = 4 * 1024 * 1024;
 const MARK_BYTES: usize = 8 * 1024 * 1024;
@@ -129,7 +118,6 @@ impl Marks {
 
 /// The engine's locators, read a window of blocks at a time.
 pub(super) struct Locators {
-    order: fn(&ObjectId, &ObjectId) -> Ordering,
     /// The last identity of every full block, 32 bytes each: the identity
     /// of block `b` is the key block `b + 1` is read after.
     after: Paged,
@@ -140,9 +128,6 @@ pub(super) struct Locators {
     near: u64,
     /// How many locators the Store holds.
     count: u64,
-    /// Ranks below this have a negative signed prefix: in byte order they
-    /// follow every rank at or above it. Zero when the order is by bytes.
-    wrap: u64,
     /// The rank of the first held row, and the rows held.
     first: u64,
     held: Vec<ObjectLocation>,
@@ -156,14 +141,11 @@ impl Locators {
         space: &Arc<Space>,
         mut each: impl FnMut(u64, &ObjectLocation) -> HistoryResult<()>,
     ) -> HistoryResult<Self> {
-        let signed = mechanics.locators_by_signed_prefix();
         let mut table = Self {
-            order: if signed { by_signed_prefix } else { by_bytes },
             after: Paged::new(space, FENCE_BYTES),
             full: 0,
             near: 0,
             count: 0,
-            wrap: 0,
             first: 0,
             held: Vec::new(),
         };
@@ -175,11 +157,8 @@ impl Locators {
                 .map_err(StorageError::from)
                 .map_err(storage)?;
             for row in &rows {
-                if last.is_some_and(|last| (table.order)(&last, &row.object_id) != Ordering::Less) {
+                if last.is_some_and(|last| last.cmp(&row.object_id) != Ordering::Less) {
                     return Err(HistoryError::Integrity("mark object locations"));
-                }
-                if signed && row.object_id.as_bytes()[0] >= 0x80 {
-                    table.wrap = table.count + 1;
                 }
                 each(table.count, row)?;
                 table.count += 1;
@@ -216,13 +195,12 @@ impl Locators {
     /// The block that holds `id` if any does: how many full blocks end
     /// before it.
     fn block_of(&mut self, id: &ObjectId) -> HistoryResult<u64> {
-        let order = self.order;
         for block in [self.near, self.near + 1] {
             if block > self.full {
                 break;
             }
-            let after_start = block == 0 || order(&self.fence(block - 1)?, id) == Ordering::Less;
-            let before_end = block == self.full || order(&self.fence(block)?, id) != Ordering::Less;
+            let after_start = block == 0 || self.fence(block - 1)?.cmp(id) == Ordering::Less;
+            let before_end = block == self.full || self.fence(block)?.cmp(id) != Ordering::Less;
             if after_start && before_end {
                 self.near = block;
                 return Ok(block);
@@ -231,7 +209,7 @@ impl Locators {
         let (mut low, mut high) = (0, self.full);
         while low < high {
             let middle = low + (high - low) / 2;
-            if order(&self.fence(middle)?, id) == Ordering::Less {
+            if self.fence(middle)?.cmp(id) == Ordering::Less {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -239,11 +217,6 @@ impl Locators {
         }
         self.near = low;
         Ok(low)
-    }
-
-    /// The two rank ranges that together list every object in byte order.
-    pub(super) fn byte_order(&self) -> [(u64, u64); 2] {
-        [(self.wrap, self.count), (0, self.wrap)]
     }
 
     /// Holds the block `block`, and the blocks after it when this read
@@ -275,7 +248,7 @@ impl Locators {
         let ordered = self
             .held
             .windows(2)
-            .all(|pair| (self.order)(&pair[0].object_id, &pair[1].object_id) == Ordering::Less);
+            .all(|pair| pair[0].object_id.cmp(&pair[1].object_id) == Ordering::Less);
         if self.held.len() != want || !ordered {
             return Err(HistoryError::Integrity("mark object locations"));
         }
@@ -296,7 +269,6 @@ impl Locators {
         id: &ObjectId,
         sparse: bool,
     ) -> HistoryResult<Option<(u64, ObjectLocation)>> {
-        let order = self.order;
         let block = self.block_of(id)?;
         let start = block * BLOCK as u64;
         if start >= self.count {
@@ -328,7 +300,7 @@ impl Locators {
         let from = (block * BLOCK as u64 - self.first) as usize;
         let rows = &self.held[from..(from + BLOCK).min(self.held.len())];
         Ok(rows
-            .binary_search_by(|row| order(&row.object_id, id))
+            .binary_search_by(|row| row.object_id.cmp(id))
             .ok()
             .map(|index| (block * BLOCK as u64 + index as u64, rows[index])))
     }
@@ -356,28 +328,26 @@ impl Locators {
         mut each: impl FnMut(u64, &ObjectLocation, u8) -> HistoryResult<()>,
     ) -> HistoryResult<()> {
         let mut reached: Vec<(u64, u8)> = Vec::with_capacity(BLOCK);
-        for (from, to) in self.byte_order() {
-            let mut block = from / BLOCK as u64;
-            while block * (BLOCK as u64) < to {
-                let start = block * BLOCK as u64;
-                let stop = (start + BLOCK as u64).min(to);
-                reached.clear();
-                marks.each(start.max(from), stop, |rank, kinds| {
-                    reached.push((rank, kinds));
-                    Ok(true)
-                })?;
-                if !reached.is_empty() {
-                    self.hold(mechanics, block)?;
-                    for (rank, kinds) in &reached {
-                        let row = self
-                            .held
-                            .get((rank - self.first) as usize)
-                            .ok_or(HistoryError::Integrity("mark object locations"))?;
-                        each(*rank, row, *kinds)?;
-                    }
+        let mut block = 0;
+        while block * (BLOCK as u64) < self.count {
+            let start = block * BLOCK as u64;
+            let stop = (start + BLOCK as u64).min(self.count);
+            reached.clear();
+            marks.each(start, stop, |rank, kinds| {
+                reached.push((rank, kinds));
+                Ok(true)
+            })?;
+            if !reached.is_empty() {
+                self.hold(mechanics, block)?;
+                for (rank, kinds) in &reached {
+                    let row = self
+                        .held
+                        .get((rank - self.first) as usize)
+                        .ok_or(HistoryError::Integrity("mark object locations"))?;
+                    each(*rank, row, *kinds)?;
                 }
-                block += 1;
             }
+            block += 1;
         }
         Ok(())
     }

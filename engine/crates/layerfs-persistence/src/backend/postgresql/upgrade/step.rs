@@ -1,7 +1,10 @@
 //! The PostgreSQL chain (#804 §4, §5.2 step 3): step 3 -> 4 adds
 //! `commit.attempt` and its partial unique index, step 4 -> 5 adds
 //! `commit.author` (#1104); both purely additive. Step 5 -> 6 renames the
-//! column to `caller` and its CHECK constraint with it. A step here appends
+//! column to `caller` and its CHECK constraint with it. Step 6 -> 7 adds the
+//! unique `object_location_object_id` key, the sequences and the
+//! `store_totals` shards (#389); step 7 -> 8 drops the 8-byte-prefix index
+//! that key made redundant (#1417). A step here appends
 //! its statements to message 2's text; the server runs the whole text as
 //! one transaction.
 use super::check::Check;
@@ -28,7 +31,7 @@ pub(crate) struct Context {
 pub(crate) const FLOOR: i64 = 3;
 
 /// The PostgreSQL chain, oldest first.
-pub(crate) fn steps() -> [Step<Context>; 4] {
+pub(crate) fn steps() -> [Step<Context>; 5] {
     [
         Step {
             from: 3,
@@ -61,6 +64,14 @@ pub(crate) fn steps() -> [Step<Context>; 4] {
             variants: &frozen::VARIANTS_6,
             recognize: recognize_6,
             apply: apply_6,
+        },
+        Step {
+            from: 7,
+            to: 8,
+            raw: &[(7, 8)],
+            variants: &frozen::VARIANTS_7,
+            recognize: recognize_7,
+            apply: apply_7,
         },
     ]
 }
@@ -301,6 +312,67 @@ fn apply_6(context: &mut Context) -> Result<(), UpgradeError> {
     let source = frozen::source_v7(context.acquisition);
     let columns = frozen::columns_v7(context.acquisition, context.upgraded);
     record(context, 7, &source, &columns)
+}
+
+/// Which step 7 -> 8 variant message 1 read, with whether the Store has the
+/// acquisition tables and whether its columns are in step 3 -> 4's order.
+pub(crate) fn variant_7(check: &Check) -> Option<(&'static str, bool, bool)> {
+    if check.meta_version != 7 || check.policy_version != Some(7) {
+        return None;
+    }
+    let acquisition = [true, false]
+        .into_iter()
+        .find(|&a| check.source_sha256 == frozen::sha256_hex(&frozen::source_v7(a)))?;
+    if check.recorded_definition != check.live_definition
+        || !check.attempt_index
+        || check.gc_ops != 0
+        || check.version_checks != 2
+    {
+        return None;
+    }
+    [
+        (false, frozen::VARIANTS_7[0]),
+        (true, frozen::VARIANTS_7[1]),
+    ]
+    .into_iter()
+    .find(|&(upgraded, _)| check.live_definition == frozen::columns_v7(acquisition, upgraded))
+    .map(|(upgraded, variant)| (variant, acquisition, upgraded))
+}
+
+/// Step 7 -> 8 accepts the schema-7 Store message 1 read when
+/// [`variant_7`] names it, or, in one chain from schema 3 to 6, the exact
+/// schema-7 target step 6 -> 7 just wrote.
+fn recognize_7(context: &mut Context) -> Result<Option<&'static str>, UpgradeError> {
+    if context.version != 7 {
+        return Ok(None);
+    }
+    if matches!(context.check.meta_version, 3..=6) {
+        let variant = match context.upgraded {
+            true => frozen::VARIANTS_7[1],
+            false => frozen::VARIANTS_7[0],
+        };
+        return Ok(Some(variant));
+    }
+    Ok(
+        variant_7(&context.check).map(|(variant, acquisition, upgraded)| {
+            context.acquisition = acquisition;
+            context.upgraded = upgraded;
+            variant
+        }),
+    )
+}
+
+/// Step 7 -> 8's statement (#1417): drops `object_location_prefix`, which
+/// step 6 -> 7's unique `object_location_object_id` key made redundant;
+/// every id lookup goes through that key. It runs inside message 2, under
+/// its locks, in one transaction with the version record.
+fn apply_7(context: &mut Context) -> Result<(), UpgradeError> {
+    context
+        .text
+        .push_str("DROP INDEX IF EXISTS object_location_prefix;\n");
+    let source = frozen::source_v8(context.acquisition);
+    let columns = frozen::columns_v8(context.acquisition, context.upgraded);
+    record(context, 8, &source, &columns)
 }
 
 /// The version record every step ends with: `history_meta` (version,
