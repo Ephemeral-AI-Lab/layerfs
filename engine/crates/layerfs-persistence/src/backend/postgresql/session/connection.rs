@@ -500,6 +500,7 @@ pub(crate) struct Session {
     /// its own through a [`super::publication::PublicationLease`]. Kept so that `close` closes
     /// them and `diagnostics` counts their work.
     pub(crate) publication_peers: Arc<Mutex<Vec<std::sync::Weak<Session>>>>,
+    pub(crate) branch_turns: super::publication::BranchTurns,
     /// Publication peers open now, against
     /// [`super::publication::PUBLICATION_PEERS`].
     pub(crate) publication_open: Arc<AtomicUsize>,
@@ -509,8 +510,10 @@ pub(crate) struct Session {
     /// Deferred #813 transaction-pooler probe `(opened_pid, nonce)` checked
     /// by `open_mount_peer` in its initial `read_backend` query (#274 WS5C).
     pub(crate) pending_pooler_probe: Mutex<Option<(i64, String)>>,
+    pub(crate) publication_idle: super::publication::IdlePeers,
+    pub(crate) publication_reaper: AtomicBool,
     /// Whether `Session::close` has been called, refusing lazy peer creation.
-    pub(crate) closed: AtomicBool,
+    pub(crate) closed: Arc<AtomicBool>,
 }
 
 /// One session advisory key a registered intent holds: the key, and whether
@@ -544,6 +547,28 @@ impl LaneWork {
 }
 
 impl Session {
+    /// Whether parallel peer execution (via #1346 publication peers) is allowed.
+    pub(crate) fn upload_pool_enabled(&self) -> bool {
+        self.writable && !self.closed.load(Ordering::SeqCst)
+    }
+
+    /// True when the main writer connection is currently occupied by another
+    /// in-flight transaction.
+    pub(crate) fn is_writer_busy(&self) -> bool {
+        self.admission.is_busy() || self.state.try_lock().is_err()
+    }
+
+    /// True if this peer session has been quarantined or closed and must not be reused.
+    pub(crate) fn is_quarantined_or_closed(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.state
+            .try_lock()
+            .map(|st| st.quarantined || st.client.is_closed())
+            .unwrap_or(true)
+    }
+
     pub(crate) fn connect_diagnostic_admitted(
         selection: &PostgresSelection,
         deadline: Option<Instant>,
@@ -583,10 +608,13 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
     pub(crate) fn connect(
@@ -634,10 +662,13 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -783,6 +814,7 @@ impl Session {
     /// Closes this session's admission queue and any lazy mount admission peer.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.drain_idle_peers();
         self.admission.close();
         if let Some(peer) = self.mount_session_if_open() {
             peer.close();
@@ -881,10 +913,13 @@ impl Session {
             identity: super::reopen::identity(),
             admission_peer: Mutex::new(None),
             publication_peers: Arc::default(),
+            branch_turns: Default::default(),
             publication_open: Arc::default(),
             publication_closed: Arc::default(),
             pending_pooler_probe: Mutex::new(None),
-            closed: AtomicBool::new(false),
+            publication_idle: Arc::default(),
+            publication_reaper: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         });
         let probe = match pooler_probe {
             true => self

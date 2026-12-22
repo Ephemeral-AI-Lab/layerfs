@@ -250,17 +250,32 @@ pub(crate) fn record_parents(
         }
         None => None,
     };
-    tx.execute(
+    let merged_bytes = merged.map(|id| id.as_slice().to_vec());
+    let inserted = one(
+        tx,
         INSERT_COMMIT,
         params![
             id.as_slice(),
             run.as_slice(),
             depth,
             newest,
-            merged.map(|id| id.as_slice().to_vec()),
+            merged_bytes.clone(),
         ],
-    )
-    .map_err(sql)?;
+        |row| cell::<i64>(row, 0),
+    )?;
+    if inserted.is_none() && run != id {
+        // Sibling Branch won `(run, depth)` concurrently (#389 round-3 item 3):
+        // start a new run rooted at this Commit's own id.
+        let fb = one(
+            tx,
+            INSERT_COMMIT,
+            params![id.as_slice(), id.as_slice(), depth, newest, merged_bytes],
+            |row| cell::<i64>(row, 0),
+        )?;
+        if fb.is_none() {
+            return Err(HistoryError::Integrity("commit_lineage insert conflict"));
+        }
+    }
     Ok(())
 }
 

@@ -107,9 +107,12 @@ impl Session {
         }
         let connection = lane.as_mut().ok_or(BackendError::Unknown)?;
         self.lane_work.add(0, 1);
+        let lane_start = match probe {
+            Some((branch, _, _)) => self.settings.branch_lane_begin(branch),
+            None => self.settings.lane_begin(),
+        };
         let begin = format!(
-            "{}; SELECT pg_current_xact_id()::text{}",
-            self.settings.lane_begin(),
+            "{lane_start}; SELECT pg_current_xact_id()::text{}",
             probe.map(head_check).unwrap_or_default()
         );
         let unmoved = match connection.client.simple_query(&begin) {
@@ -164,9 +167,9 @@ impl Session {
     /// unknown outcome quarantined. A wait that reaches the timeout is `Busy`.
     ///
     /// While a connection a quarantine closed may still have a backend, the
-    /// lane alone proves nothing: a fused Commit sends its packs before it
-    /// takes the lane row, so a backend still inserting them when the reply
-    /// was lost would take the lane and commit after this pass. So first
+    /// lane alone proves nothing: since #389 Commits and publications take
+    /// per-Branch advisory keys, not the lane row, so a backend still running
+    /// when the reply was lost would commit after this pass. So first
     /// every such backend is ended ([`Self::end_lost_backends`]), whether
     /// the session is still quarantined or was reopened since; a `COMMIT`
     /// one already made is then found by the caller's read, and one it had

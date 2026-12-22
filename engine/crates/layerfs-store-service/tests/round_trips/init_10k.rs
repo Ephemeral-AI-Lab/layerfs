@@ -95,10 +95,11 @@ const SQLITE_FLAT: InitPin = pin(
 // serial reservation one pipelined message: -6 trips, +1 statement)
 // [0, 209, 287, 33]; after layerfs PR #866 (#862:
 // the Init intent's owner release one pipelined transaction, its BEGIN and
-// COMMIT in the same flight: +2 statements, +1 transaction) [0, 209, 289, 34]
+// COMMIT in the same flight: +2 statements, +1 transaction) [0, 209, 289, 34]; after #389 (no lane
+// row) [0, 209, 281, 34]
 const POSTGRESQL_NESTED: InitPin = pin(
     "nested_10k",
-    [0, 209, 289, 34],
+    [0, 209, 281, 34],
     108000,
     1379418,
     "a68d83d36cfcc6aa",
@@ -113,10 +114,11 @@ const POSTGRESQL_NESTED: InitPin = pin(
 // `place_children` units over one flight per wait) [0, 247, 326, 36]; after
 // #818 W4 merged on top (reservation one pipelined message) [0, 241, 327, 36];
 // after layerfs PR #866 (the owner release one pipelined transaction:
-// +2 statements, +1 transaction) [0, 241, 329, 37]
+// +2 statements, +1 transaction) [0, 241, 329, 37]; after #389 (no lane row)
+// [0, 241, 321, 37]
 const POSTGRESQL_FLAT: InitPin = pin(
     "flat_10k",
-    [0, 241, 329, 37],
+    [0, 241, 321, 37],
     118890,
     1380691,
     "a0b8d9600c933c0a",

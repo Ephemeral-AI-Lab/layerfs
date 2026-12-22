@@ -324,7 +324,8 @@ const POSTGRESQL_COMMIT: &[Pin] = &[
     },
     Pin {
         scenario: "close",
-        writer: [0, 5, 2, 1],
+        // #389: [0, 4, 1, 1].
+        writer: [0, 4, 1, 1],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },

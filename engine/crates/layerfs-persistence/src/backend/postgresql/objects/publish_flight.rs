@@ -3,7 +3,7 @@ use super::super::session::{
     attempt::nonce,
     connection::Session,
     pipeline::{Refusal, Reply, Request},
-    profile::{barrier_leftover, Settings},
+    profile::barrier_leftover,
 };
 use crate::backend::error::BackendError;
 use crate::history::Fused;
@@ -14,7 +14,10 @@ use layerfs_storage::{
     port::{Publication, Published, PublishedPack},
 };
 use postgres::{error::SqlState, types::ToSql};
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::atomic::Ordering,
+};
 
 /// The pack bytes that may be copied into one typed request. Catalog arrays
 /// are independently bounded by the existing publication row limit.
@@ -69,7 +72,6 @@ fn send(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let lane = format!("{check}; {}", Settings::lane_row(schema));
     let pack_sql = PACK.replace("{s}", schema);
     let row_sql = ROWS.replace("{s}", schema);
     // One pack statement per run of at most one ordinary pack's bytes, all
@@ -84,7 +86,13 @@ fn send(
             params
         })
         .collect();
-    let mut requests = vec![Request::Simple(&begin)];
+    // #389 stage D: both pack upload and locator registration are lock-free
+    // (no `store_lane`; schema UNIQUE(object_id) + ON CONFLICT DO NOTHING
+    // guarantees one locator per object_id), so they commit atomically in
+    // one lock-free transaction (halving WAL syncs and eliminating orphan
+    // packs on mid-flight disconnect).
+    let mut requests = Vec::new();
+    requests.push(Request::Simple(&begin));
     for ((_, pack_bytes), params) in built.iter().zip(&pack_params) {
         requests.push(Request::Statement {
             sql: &pack_sql,
@@ -92,7 +100,6 @@ fn send(
             bytes: pack_bytes + nonce.len() as u64,
         });
     }
-    requests.push(Request::Simple(&lane));
 
     let (row_values, row_bytes) = row_values(batch).map_err(|_| BackendError::Integrity)?;
     let allow_existing = true;
@@ -104,21 +111,45 @@ fn send(
         params: &rows,
         bytes: row_bytes + nonce.len() as u64 + 1,
     });
+    let r5_guard = R5Guard::for_batch(batch);
+    let clear_anc_sql = r5_clear_sql(schema);
+    let clear_anc_params = r5_guard.as_ref().map(R5Guard::params);
+    if let (Some(guard), Some(params)) = (&r5_guard, &clear_anc_params) {
+        requests.push(Request::Statement {
+            sql: &clear_anc_sql,
+            params,
+            bytes: guard.bytes(),
+        });
+    }
     requests.push(Request::Simple(&check));
     requests.push(Request::Simple("COMMIT"));
+    let expected_replies = requests.len();
 
     let release = barrier_leftover(schema);
-    let outcome = session.pipeline_judged(&requests, &release, |replies, trusted| {
-        // Ordinary standalone publication withholds unused IDs if it
-        // cannot confirm rollback, cleanup or completion on the session.
-        let verdict = if held_tail && !trusted {
-            Err(BackendError::Unknown)
-        } else {
-            decide(batch, &replies, trusted, row_index)
-        };
-        let unknown = verdict == Err(BackendError::Unknown);
-        (verdict, unknown)
-    })?;
+    let outcome = if session.upload_pool_enabled()
+        && session.is_writer_busy()
+        && !session.admission.held_by_caller()?
+    {
+        session.pipeline_on_upload(&requests, &release, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index, expected_replies)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    } else {
+        session.pipeline_judged(&requests, &release, |replies, trusted| {
+            let verdict = if held_tail && !trusted {
+                Err(BackendError::Unknown)
+            } else {
+                decide(batch, &replies, trusted, row_index, expected_replies)
+            };
+            let unknown = verdict == Err(BackendError::Unknown);
+            (verdict, unknown)
+        })?
+    };
     session.count_fused(outcome.is_ok());
     outcome
 }
@@ -149,7 +180,6 @@ pub(crate) fn run_ordered(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let lane = format!("{check}; {}", Settings::lane_row(schema));
     let pack_sql = PACK.replace("{s}", schema);
     let row_sql = ROWS.replace("{s}", schema);
     let built = pack_statements(&batch.packs).map_err(|_| BackendError::Integrity)?;
@@ -174,29 +204,46 @@ pub(crate) fn run_ordered(
     let allow_existing = true;
     let mut rows: Vec<&(dyn ToSql + Sync)> = row_values.iter().map(|value| &**value).collect();
     rows.extend([&nonce as &(dyn ToSql + Sync), &allow_existing]);
-    let register = [
-        Request::Simple(&lane),
+    let r5_guard = R5Guard::for_batch(batch);
+    let clear_anc_sql = r5_clear_sql(schema);
+    let clear_anc_params = r5_guard.as_ref().map(R5Guard::params);
+    // Schema 7 publications are lock-free (UNIQUE(object_id) + ON CONFLICT DO
+    // NOTHING; compaction is already excluded by the Store GC key).
+    let mut register = vec![
+        Request::Simple(&check),
         Request::Statement {
             sql: &row_sql,
             params: &rows,
             bytes: row_bytes + nonce.len() as u64 + 1,
         },
-        Request::Simple(&check),
-        Request::Simple("COMMIT"),
     ];
+    if let (Some(guard), Some(params)) = (&r5_guard, &clear_anc_params) {
+        register.push(Request::Statement {
+            sql: &clear_anc_sql,
+            params,
+            bytes: guard.bytes(),
+        });
+    }
+    register.push(Request::Simple(&check));
+    register.push(Request::Simple("COMMIT"));
     // In the replies of both flights together, the rows' reply follows the
-    // upload's and the lane's.
+    // upload's and the pre-row check.
     let row_index = upload.len() + 1;
+    let expected_replies = upload.len() + register.len();
     let release = barrier_leftover(schema);
     session.decided_turn(|turn| {
-        let prepared = turn.prepare_unit(&[pack_sql.as_str(), row_sql.as_str()])?;
+        let mut texts = vec![pack_sql.as_str(), row_sql.as_str()];
+        if r5_guard.is_some() {
+            texts.push(clear_anc_sql.as_str());
+        }
+        let prepared = turn.prepare_unit(&texts)?;
         let (uploaded, trusted) =
             turn.send_in_unit(&prepared, &upload, true, &release, |replies, trusted| {
                 let unknown = !trusted;
                 ((replies, trusted), unknown)
             })?;
         if !trusted || uploaded.iter().any(Result::is_err) {
-            let verdict = decide(batch, &uploaded, trusted, row_index);
+            let verdict = decide(batch, &uploaded, trusted, row_index, expected_replies);
             turn.count_unit(false);
             return Err(verdict.err().unwrap_or(BackendError::Unknown));
         }
@@ -210,7 +257,7 @@ pub(crate) fn run_ordered(
             turn.send_in_unit(&prepared, &register, false, &release, |replies, trusted| {
                 let mut all = uploaded;
                 all.extend(replies);
-                let verdict = decide(batch, &all, trusted, row_index);
+                let verdict = decide(batch, &all, trusted, row_index, expected_replies);
                 let unknown = verdict == Err(BackendError::Unknown);
                 (verdict, unknown)
             })?;
@@ -224,6 +271,7 @@ fn decide(
     replies: &[Result<Reply, Refusal>],
     trusted: bool,
     row_index: usize,
+    expected_replies: usize,
 ) -> Result<Published, BackendError> {
     for (index, reply) in replies.iter().enumerate() {
         let Err(refusal) = reply else { continue };
@@ -234,7 +282,7 @@ fn decide(
             None => BackendError::Unknown,
         });
     }
-    if !trusted || replies.len() != row_index + 3 {
+    if !trusted || replies.len() != expected_replies {
         return Err(BackendError::Unknown);
     }
     // A malformed receipt after COMMIT may have applied the writes. Only a
@@ -452,4 +500,163 @@ pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u6
         ),
     ];
     Ok((out, bound))
+}
+
+/// Batch-only R5 guard inputs for cross-pack in-batch delta chains.
+///
+/// Only constructed when a batch contains a delta whose in-batch ancestor lives
+/// in a different pack of the same batch. In that case, if the ancestor loses
+/// `ON CONFLICT (object_id)` AND no other object in the batch keeps a live
+/// locator in the ancestor's pack, the delta's `ancestors` list would name a
+/// dead pack and trip compaction's `verify_ancestors`. The pipelined SQL checks
+/// only the batch's own `object_id`s (hitting the unique `object_id` index,
+/// never scanning by `pack_id`) and clears `ancestors` only on rows this batch
+/// inserted.
+struct R5Guard {
+    pack_ids: Vec<i64>,
+    pack_obj_ids: Vec<Vec<u8>>,
+    delta_ids: Vec<Vec<u8>>,
+    delta_pack_ids: Vec<i64>,
+    base_ids: Vec<Vec<u8>>,
+    base_pack_ids: Vec<i64>,
+}
+
+impl R5Guard {
+    fn for_batch(batch: &Publication) -> Option<Self> {
+        let in_batch: HashMap<ObjectId, (i64, Option<ObjectId>)> = batch
+            .objects
+            .iter()
+            .map(|o| (o.object_id, (o.pack_id, o.base)))
+            .collect();
+        let mut delta_ids = Vec::new();
+        let mut delta_pack_ids = Vec::new();
+        let mut base_ids = Vec::new();
+        let mut base_pack_ids = Vec::new();
+        let mut watched_packs = BTreeSet::new();
+
+        for obj in &batch.objects {
+            let mut cur = obj.base;
+            let mut depth = 0_usize;
+            while let Some(base_id) = cur {
+                if depth >= 64 {
+                    break;
+                }
+                depth += 1;
+                let Some(&(base_pack, next_base)) = in_batch.get(&base_id) else {
+                    break;
+                };
+                if base_pack != obj.pack_id {
+                    delta_ids.push(obj.object_id.as_bytes().to_vec());
+                    delta_pack_ids.push(obj.pack_id);
+                    base_ids.push(base_id.as_bytes().to_vec());
+                    base_pack_ids.push(base_pack);
+                    watched_packs.insert(base_pack);
+                }
+                cur = next_base;
+            }
+        }
+        if delta_ids.is_empty() {
+            return None;
+        }
+        let mut pack_ids = Vec::new();
+        let mut pack_obj_ids = Vec::new();
+        for obj in &batch.objects {
+            if watched_packs.contains(&obj.pack_id) {
+                pack_ids.push(obj.pack_id);
+                pack_obj_ids.push(obj.object_id.as_bytes().to_vec());
+            }
+        }
+        Some(Self {
+            pack_ids,
+            pack_obj_ids,
+            delta_ids,
+            delta_pack_ids,
+            base_ids,
+            base_pack_ids,
+        })
+    }
+
+    fn params(&self) -> Vec<&(dyn ToSql + Sync)> {
+        vec![
+            &self.pack_ids,
+            &self.pack_obj_ids,
+            &self.delta_ids,
+            &self.delta_pack_ids,
+            &self.base_ids,
+            &self.base_pack_ids,
+        ]
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.pack_obj_ids.len() as u64) * 40 + (self.delta_ids.len() as u64) * 80
+    }
+}
+
+fn r5_clear_sql(schema: &str) -> String {
+    format!(
+        "WITH batch_pack_objs(p, i) AS (\
+             SELECT * FROM unnest($1::bigint[], $2::bytea[])\
+         ), \
+         check_pairs(d, dp, b, bp) AS (\
+             SELECT * FROM unnest($3::bytea[], $4::bigint[], $5::bytea[], $6::bigint[])\
+         ), \
+         to_clear AS (\
+             SELECT DISTINCT cp.d, cp.dp \
+             FROM check_pairs cp \
+             JOIN {schema}.object_location xb ON xb.object_id = cp.b \
+             WHERE xb.pack_id <> cp.bp \
+               AND NOT EXISTS (\
+                   SELECT 1 \
+                   FROM batch_pack_objs bpo \
+                   JOIN {schema}.object_location xo ON xo.object_id = bpo.i \
+                   WHERE bpo.p = cp.bp AND xo.pack_id = cp.bp\
+               )\
+         ) \
+         UPDATE {schema}.object_location o \
+         SET ancestors = NULL \
+         FROM to_clear tc \
+         WHERE o.object_id = tc.d \
+           AND o.pack_id = tc.dp \
+           AND o.ancestors IS NOT NULL"
+    )
+}
+
+/// Computes the `object_id`s whose `ancestors` must be cleared on the plain
+/// `publish::rows` path, using only the batch itself and the `inserted` set.
+pub(crate) fn r5_clear_ids_from_inserted(
+    objects: &[layerfs_storage::location::ObjectLocation],
+    inserted: &BTreeSet<ObjectId>,
+) -> Vec<Vec<u8>> {
+    let live_packs: BTreeSet<i64> = objects
+        .iter()
+        .filter(|o| inserted.contains(&o.object_id))
+        .map(|o| o.pack_id)
+        .collect();
+    let in_batch: HashMap<ObjectId, (i64, Option<ObjectId>)> = objects
+        .iter()
+        .map(|o| (o.object_id, (o.pack_id, o.base)))
+        .collect();
+    let mut clear = Vec::new();
+    for obj in objects {
+        if !inserted.contains(&obj.object_id) || obj.base.is_none() {
+            continue;
+        }
+        let mut cur = obj.base;
+        let mut depth = 0_usize;
+        while let Some(base_id) = cur {
+            if depth >= 64 {
+                break;
+            }
+            depth += 1;
+            let Some(&(base_pack, next_base)) = in_batch.get(&base_id) else {
+                break;
+            };
+            if !inserted.contains(&base_id) && !live_packs.contains(&base_pack) {
+                clear.push(obj.object_id.as_bytes().to_vec());
+                break;
+            }
+            cur = next_base;
+        }
+    }
+    clear
 }

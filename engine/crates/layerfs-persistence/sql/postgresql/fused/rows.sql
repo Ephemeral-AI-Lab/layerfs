@@ -11,11 +11,12 @@ SELECT s.i,{s}.ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src 
 LATERAL (SELECT ((t.p-s.p)<<1)#((t.p-s.p)>>63) AS z,t.g,t.c,t.l-1 AS m OFFSET 0) e WHERE l.d<64), 
 ins AS (
 INSERT INTO {s}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) 
-SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN octet_length(l.a)<=850 THEN l.a END FROM src s LEFT JOIN lists l ON l.i=s.i WHERE NOT s.lost 
+SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN octet_length(l.a)<=850 THEN l.a END FROM src s LEFT JOIN lists l ON l.i=s.i WHERE NOT s.lost ORDER BY s.i 
+ON CONFLICT (object_id) DO NOTHING 
 RETURNING object_id,canonical_length), 
 added AS (SELECT coalesce(sum(canonical_length),0)::bigint AS n FROM ins), 
 totals AS (UPDATE {s}.store_totals SET canonical=store_totals.canonical+added.n,stored=store_totals.stored+$7::bigint,metadata=store_totals.metadata+$8::bigint 
-FROM added WHERE store_totals.id=1 AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)), 
+FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)), 
 values_ AS (INSERT INTO {s}.inode_value_block(first_ordinal,last_ordinal,body) 
 SELECT n.f,n.l,n.b FROM unnest($9::bigint[],$18::bigint[],$10::bytea[]) n(f,l,b) WHERE NOT EXISTS (
 SELECT 1 FROM {s}.inode_value_block x WHERE x.first_ordinal=(SELECT max(y.first_ordinal) FROM {s}.inode_value_block y 

@@ -154,6 +154,9 @@ fn deadline_driver_reads_one_view_and_ordinary_sync_writes_still_work() {
     put(b"ordinary synchronous writer after diagnostics");
     // A duplicate physical locator's invalid record position must reach the
     // content checks even when it has the same pack and object ID.
+    mutation
+        .batch_execute(&format!("DROP INDEX {schema}.object_location_object_id"))
+        .unwrap();
     let duplicate = format!(
         "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)
          SELECT pack_id,canonical_length,role,group_number,record_number+(copies.n=4096)::integer,object_id,ancestors
@@ -511,7 +514,9 @@ fn diagnostic_reports_a_duplicate_locator_whose_pack_is_missing() {
     // with a positive pack ID that the inventory can never resolve.
     let mut mutation = f.admin.transaction().unwrap();
     mutation
-        .batch_execute("SET LOCAL session_replication_role=replica")
+        .batch_execute(&format!(
+            "SET LOCAL session_replication_role=replica; DROP INDEX {schema}.object_location_object_id"
+        ))
         .unwrap();
     let insert = format!(
         "INSERT INTO {schema}.object_location(pack_id,canonical_length,role,group_number,record_number,object_id,ancestors)

@@ -310,7 +310,7 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
     // the schema-5 source and its live definition.
     admin
         .batch_execute(
-            "ALTER TABLE \"commit\" RENAME COLUMN caller TO author; \
+            "ALTER TABLE \"commit\" RENAME COLUMN caller TO author; DROP INDEX object_location_object_id; \
              ALTER TABLE \"commit\" RENAME CONSTRAINT commit_caller_check TO commit_author_check; \
              ALTER TABLE history_meta DROP CONSTRAINT history_meta_schema_version_check; \
              ALTER TABLE store_policy DROP CONSTRAINT store_policy_schema_version_check; \
@@ -382,8 +382,8 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
     };
     let report = upgrade_postgresql(&schema.url, &schema.name, &request, &mut |_| {}).unwrap();
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
-    assert_eq!((report.format_before, report.format_after), (5, 6));
-    assert_eq!(report.steps, vec!["5->6".to_owned()]);
+    assert_eq!((report.format_before, report.format_after), (5, 7));
+    assert_eq!(report.steps, vec!["5->6".to_owned(), "6->7".to_owned()]);
     assert_eq!(report.work.round_trips, 2);
     assert_eq!(ids(&mut admin), before, "Commit ids unchanged");
     let callers_after: Vec<Option<String>> = admin
@@ -393,7 +393,7 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
         .map(|r| r.get(0))
         .collect();
     assert_eq!(callers_after, callers_before, "caller values kept");
-    assert_eq!(incarnation(&mut admin), g + 1);
+    assert_eq!(incarnation(&mut admin), g + 2);
     // The constraint is the fresh schema-6 one's, not the old author's.
     let names: Vec<String> = admin
         .query(
