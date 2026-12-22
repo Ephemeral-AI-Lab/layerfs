@@ -255,7 +255,8 @@ pub fn open_store(
     .map(|opened| opened.store)
 }
 /// One control reader opens at startup. Each Workspace reader opens once at bind,
-/// never in the middle of a request. Persistence verifies its 2 MiB page cache.
+/// never in the middle of a request. Persistence verifies the open 2 MiB page cache;
+/// Workspace readers (`index != 0`) then enable read-only mmap and a 16 MiB page cache.
 pub fn open_store_observed(
     config: impl Into<layerfs_persistence::StoreSelection>,
     binding: &[u8],
@@ -327,6 +328,10 @@ fn sqlite_readers(
 ) -> crate::store::ReaderFactory {
     Arc::new(move |index| {
         let opened = SqliteHandles::open_read_only(config.clone(), &binding, cursor_key)?;
+        if index != 0 {
+            // Map up to SQLite's default 2 GiB ceiling on read-only Workspace sessions.
+            opened.enable_read_mmap(2_147_418_112)?;
+        }
         sqlite_reader(opened, &observations, index)
     })
 }

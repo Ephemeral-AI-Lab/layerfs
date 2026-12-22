@@ -96,6 +96,10 @@
 //!   and 1 of each less on PostgreSQL `cp.file.warm`, `rm.file.warm`,
 //!   `rm.dir_100_recursive.warm` and `apply.10_dirs.warm`. Writer and control
 //!   pins are unchanged.
+//! - Workspace SQLite readers (`index != 0`): opening a cold reader runs +2
+//!   statements (`PRAGMA mmap_size` and `PRAGMA cache_size=-16384`) in
+//!   `enable_read_mmap`; `.warm` reuses the open reader or counts only the new
+//!   cold open when one occurs.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -110,7 +114,7 @@ const SQLITE: &[Pin] = &[
         "write.new_file.cold",
         [0, 0, 72, 12],
         [0, 0, 0, 0],
-        [0, 0, 63, 4],
+        [0, 0, 65, 4],
     ),
     pin(
         "write.new_file.warm",
@@ -123,7 +127,7 @@ const SQLITE: &[Pin] = &[
         "write.overwrite.cold",
         [0, 0, 59, 7],
         [0, 0, 0, 0],
-        [0, 0, 72, 4],
+        [0, 0, 74, 4],
     ),
     pin(
         "write.overwrite.warm",
@@ -136,7 +140,7 @@ const SQLITE: &[Pin] = &[
         "edit.2000_lines.cold",
         [0, 0, 65, 6],
         [0, 0, 0, 0],
-        [0, 0, 69, 4],
+        [0, 0, 71, 4],
     ),
     pin(
         "edit.2000_lines.warm",
@@ -145,23 +149,23 @@ const SQLITE: &[Pin] = &[
         [0, 0, 9, 2],
     ),
     // probe mkdir: 69
-    pin("mkdir.cold", [0, 0, 77, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
+    pin("mkdir.cold", [0, 0, 77, 11], [0, 0, 0, 0], [0, 0, 66, 4]),
     pin("mkdir.warm", [0, 0, 46, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 73, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
+    pin("cp.file.cold", [0, 0, 73, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
     pin("cp.file.warm", [0, 0, 45, 7], [0, 0, 0, 0], [0, 0, 9, 2]),
     // probe mv.file: 60
-    pin("mv.file.cold", [0, 0, 77, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
+    pin("mv.file.cold", [0, 0, 77, 10], [0, 0, 0, 0], [0, 0, 82, 4]),
     pin("mv.file.warm", [0, 0, 49, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
     // probe rm.file: 58
-    pin("rm.file.cold", [0, 0, 83, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
+    pin("rm.file.cold", [0, 0, 83, 9], [0, 0, 0, 0], [0, 0, 88, 4]),
     pin("rm.file.warm", [0, 0, 33, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe apply.10_writes: 74
     pin(
         "apply.10_writes.cold",
         [0, 0, 91, 12],
         [0, 0, 0, 0],
-        [0, 0, 76, 4],
+        [0, 0, 78, 4],
     ),
     pin(
         "apply.10_writes.warm",
@@ -174,7 +178,7 @@ const SQLITE: &[Pin] = &[
         "rm.dir_100_recursive.cold",
         [0, 0, 66, 9],
         [0, 0, 0, 0],
-        [0, 0, 69, 4],
+        [0, 0, 71, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
@@ -186,7 +190,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_dirs.cold",
         [0, 0, 86, 12],
         [0, 0, 0, 0],
-        [0, 0, 112, 4],
+        [0, 0, 114, 4],
     ),
     pin(
         "apply.10_dirs.warm",

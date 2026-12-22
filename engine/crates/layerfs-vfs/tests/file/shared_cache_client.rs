@@ -9,6 +9,7 @@ use common::name;
 use layerfs_content::{
     file::mapping::encode_chunk_object, policy::WHOLE_FILE_CANONICAL_OVERHEAD,
     AuthenticatedObjects, ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole,
+    VerifiedObject,
 };
 use layerfs_vfs::{BaseView, CanonicalCache, CanonicalClient, ClientWork, FileLengths};
 use std::{
@@ -789,4 +790,62 @@ fn a_budgeted_demand_asks_the_misses_within_what_the_held_ones_left() {
     assert_eq!(within(&[one, two], 600).unwrap().len(), 2);
     assert!(upstream.demanded().is_empty());
     assert!(upstream.budgets.lock().unwrap().is_empty());
+}
+
+#[test]
+fn verified_upstream_skips_rehash_but_still_enforces_identity_and_size_limit() {
+    struct VerifiedUpstream {
+        inner: Upstream,
+    }
+    impl AuthenticatedObjects for VerifiedUpstream {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.inner.read_canonical_batch(ids)
+        }
+        fn read_verified_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedObject>> {
+            Ok(self
+                .inner
+                .read_canonical_batch(ids)?
+                .into_iter()
+                .map(VerifiedObject::hash)
+                .collect())
+        }
+    }
+    let upstream = Arc::new(VerifiedUpstream {
+        inner: Upstream::default(),
+    });
+    let id = upstream.inner.object(7, 128);
+    *upstream.inner.wrong.lock().unwrap() = Some(id);
+    let client = CanonicalClient::new(upstream.clone(), 1 << 20);
+    // Upstream hands on already hashed objects: CanonicalClient does not hash
+    // them again and refuses the one whose identity is not the demanded id.
+    let fallbacks = layerfs_content::object::default_verified_fallbacks();
+    assert_eq!(
+        client.read_canonical(id).unwrap_err(),
+        ContentError::IdentityMismatch
+    );
+    assert_eq!(
+        layerfs_content::object::default_verified_fallbacks(),
+        fallbacks
+    );
+
+    // Oversized canonical payloads are still rejected even when upstream verifies.
+    let too_big_id = ObjectId::for_bytes(b"oversized-marker");
+    upstream
+        .inner
+        .objects
+        .lock()
+        .unwrap()
+        .insert(too_big_id, vec![0u8; (16 << 20) + 1]);
+    *upstream.inner.wrong.lock().unwrap() = None;
+    assert_eq!(
+        client.read_canonical(too_big_id).unwrap_err(),
+        ContentError::ObjectLimitExceeded {
+            limit: 16 << 20,
+            actual: (16 << 20) + 1,
+        }
+    );
+    assert_eq!(
+        layerfs_content::object::default_verified_fallbacks(),
+        fallbacks
+    );
 }

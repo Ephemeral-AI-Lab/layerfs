@@ -62,6 +62,21 @@ fn xdr_round_trips_with_padding() {
         Reader::new(&[0, 0, 0, 2]).bool().is_err(),
         "a bool is 0 or 1"
     );
+
+    let mut streamed = Writer::new();
+    streamed.u32(9).reserve(16);
+    let patch_at = streamed.len();
+    streamed.u32(0);
+    streamed.raw_mut().extend_from_slice(b"hello");
+    streamed.finish_pad(5);
+    streamed.patch_u32(patch_at, 5);
+    streamed.u32(99);
+    streamed.truncate(4 + opaque_size(5));
+    let raw = streamed.into_bytes();
+    let mut reader = Reader::new(&raw);
+    assert_eq!(reader.u32(), Ok(9));
+    assert_eq!(reader.opaque(5), Ok(&b"hello"[..]));
+    assert_eq!(reader.remaining(), 0);
 }
 
 #[test]

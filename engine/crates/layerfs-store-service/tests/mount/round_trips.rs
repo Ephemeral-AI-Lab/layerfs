@@ -69,24 +69,26 @@ struct Pin {
 // statements, 1 transaction). Now both mount kinds touch only the writer
 // (admission) and their own reader: the snapshot, then one statement with
 // the serial and markers after the intent commits.
+// Opening a cold Workspace SQLite reader also executes +2 statements in
+// `enable_read_mmap` (`PRAGMA mmap_size` and `PRAGMA cache_size=-16384`).
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
     Pin {
         scenario: "mount.by_id.again",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 43, 4],
     },
     Pin {
         scenario: "mount.by_name.first",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
 ];
 
@@ -367,7 +369,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.prefilled",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 46, 4],
+        workspace: [0, 0, 48, 4],
     },
     Pin {
         scenario: "cycle.commit",
@@ -385,7 +387,7 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.after_commit",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 43, 4],
     },
 ];
 

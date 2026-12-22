@@ -31,10 +31,14 @@ pub enum FaultPoint {
     CheckpointThresholdError = 10,
     /// A commit's NOOP log probe SQL error.
     CheckpointProbeError = 11,
+    /// Second PRAGMA (`cache_size`) `Unknown` failure inside `enable_read_mmap`.
+    ReadMmapCacheError = 12,
+    /// Second PRAGMA (`cache_size`) `Capacity` failure inside `enable_read_mmap`.
+    ReadMmapCacheCapacityError = 13,
 }
 
-static ARMED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
-static ERROR_ARMED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
+static ARMED: [AtomicBool; 14] = [const { AtomicBool::new(false) }; 14];
+static ERROR_ARMED: [AtomicBool; 14] = [const { AtomicBool::new(false) }; 14];
 
 /// Keeps `point` armed until dropped (if not already consumed).
 pub struct FaultGuard {
