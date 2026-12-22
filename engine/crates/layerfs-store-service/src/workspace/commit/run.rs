@@ -335,7 +335,7 @@ impl BoundWorkspace {
                 let mut changed = Vec::new();
                 let root = if moved && !force {
                     let (root, report, rules) = phase(timing, "merge", || {
-                        self.merge_candidate(&save, &snapshot, &current, candidate)
+                        self.merge_candidate(&save, &snapshot, &current, candidate, via)
                     })?;
                     merge = Some(report);
                     merge_rules = rules;
@@ -379,10 +379,11 @@ impl BoundWorkspace {
                 // Use the canonical construction transitions only if the chosen
                 // comparison has exactly those roots. A merge or whiteout
                 // rewrite can require the ordinary inode-table difference.
+                let counted = merge.as_ref().map_or(root, |report| report.untimed);
                 let (logical, directories, prepared_bindings) =
                     phase(timing, "logical.count", || {
                         if let Some(changes) = captured_logical.filter(|changes| {
-                            changes.matches(FilesystemRootId(current.effective_root), root)
+                            changes.matches(FilesystemRootId(current.effective_root), counted)
                         }) {
                             let (logical, directories, bindings) =
                                 changes.count(&self.owner, &reader, known)?;
@@ -392,7 +393,7 @@ impl BoundWorkspace {
                         let logical = self.logical_after(
                             &reader,
                             current.effective_root,
-                            root,
+                            counted,
                             known,
                             Some(&mut directories),
                         )?;
@@ -496,6 +497,7 @@ impl BoundWorkspace {
                         root,
                         logical,
                         options,
+                        via,
                         &mut retained,
                         timing,
                     )?;
@@ -595,6 +597,7 @@ impl BoundWorkspace {
                                 root,
                                 candidate,
                                 merge_rules.as_ref(),
+                                via,
                             )
                         })?;
                         let step_saved = phase(timing, "finish.lane", || {
@@ -610,7 +613,7 @@ impl BoundWorkspace {
                             self.logical_after(
                                 &reader,
                                 root.0,
-                                stepped,
+                                step.untimed,
                                 logical,
                                 Some(&mut directories),
                             )

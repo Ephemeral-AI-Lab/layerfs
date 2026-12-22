@@ -555,7 +555,14 @@ When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
 decided, the first 20, then `overwritten_count`); `--force` commits over the
 moved head instead, and the long form's `displaced` is the head it
-replaced. Nothing to commit answers the head with `unchanged: true`.
+replaced. A file whose content that merge changed in this Workspace gets the
+time of the merge, in the mount and in the Commit, so a build tool that
+compares times builds it again; every other file keeps its time
+([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times)).
+Those times are a change: a Workspace with no edit of its own that takes in
+changed files makes one Commit of them, and none when it already shows the
+head's content. `--unchanged-since` counts them too.
+Nothing to commit answers the head with `unchanged: true`.
 A change to a modification time alone (`touch`, `utimes`, or a tool that rewrites a file with the same bytes) is a change: the Commit saves the new time, so a fresh mount shows what the mount showed and build tools that compare times see no change after a remount (layerfs-project#387; until then such a change was dropped, STORAGE_BATCH_SPEC §4.8, layerfs-project#280). A Workspace whose only changes are times therefore commits them, folders included; `commit diff` lists each such path as `mtime`, not `modified`, and a file a tool saved through a rename (a new inode with the same bytes) as `identity` (#1233). `branch publish` and `branch merge` give a file with unchanged bytes and a folder with an unchanged listing the destination's time, so those times stay on the Branch ([Branch merge timestamps](../../core/compare-and-merge/merge.md#branch-merge-timestamps)). The
 long form adds `outcome`, `branch`, `parent` (the Commit before it, or for a
 Branch's first Commit the publication it was forked at; null when

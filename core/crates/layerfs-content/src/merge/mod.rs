@@ -9,6 +9,7 @@ pub(crate) mod plan;
 pub(crate) mod roots;
 pub mod rule;
 pub(crate) mod serial;
+mod workspace_time;
 
 pub use branch_time::{
     stamp_branch_merge, stamp_publication, verify_publication_times, BranchMergeTime,
@@ -24,3 +25,4 @@ pub use roots::merge_roots;
 pub use rule::lww::{Rule, Rules};
 pub use rule::revert::{revert_units, RevertInput, Reverted};
 pub use rule::units::{decide_units, unit_changes, MergeUnit, UnitChange, UnitReport, Units};
+pub use workspace_time::{stamp_workspace_merge, WorkspaceMergeTime};

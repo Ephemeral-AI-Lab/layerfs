@@ -184,6 +184,7 @@ impl BoundWorkspace {
         root: FilesystemRootId,
         logical: u64,
         options: &CommitOptions,
+        via: CommitVia,
         retained: &mut CommitFailure,
         timing: &TimingScope<'_, Active>,
     ) -> Result<Reread, CommitError> {
@@ -214,7 +215,7 @@ impl BoundWorkspace {
         }
         let save = storage.begin_save().map_err(CommitError::Storage)?;
         let (merged, report, rules) = phase(timing, "merge", || {
-            self.merge_candidate(&save, snapshot, &current, root)
+            self.merge_candidate(&save, snapshot, &current, root, via)
         })?;
         let changed = phase(timing, "merge.changed", || {
             super::live::changed_serials(&save, root, merged)
@@ -230,7 +231,8 @@ impl BoundWorkspace {
         let reader = storage.reader_after_save().map_err(CommitError::Storage)?;
         let mut directories = layerfs_content::compare::ChangedDirectories::default();
         let logical = phase(timing, "logical.count", || {
-            self.logical_after(&reader, root.0, merged, logical, Some(&mut directories))
+            let counted = report.untimed;
+            self.logical_after(&reader, root.0, counted, logical, Some(&mut directories))
         })?;
         phase(timing, "bindings", || {
             super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)

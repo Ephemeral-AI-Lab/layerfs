@@ -12,7 +12,7 @@ use crate::compare::pages::LeafProbe;
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::pages::format::CompactInodes;
-use crate::filesystem::FilesystemObjects;
+use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
 use crate::IndexedConstructionBacking;
 
@@ -305,6 +305,26 @@ impl LoadedRules {
             decider.text(reader, entry)
         })?;
         Ok(Self { rules, files })
+    }
+
+    /// The rules `root` holds, for a merge that needed none to decide.
+    pub(super) fn read(
+        reader: &dyn AuthenticatedObjects,
+        root: FilesystemRootId,
+        timing: &TimingScope<'_, Active>,
+    ) -> ContentResult<Self> {
+        let mut resolver = entries::Resolver::new(reader, [root; 3])?;
+        let decider = entries::Decider {
+            labels: [""; 2],
+            rules: &Rules::default(),
+            timing,
+            conflicts: Vec::new(),
+            lww: Vec::new(),
+            verdicts: Vec::new(),
+            compared: 0,
+            lane: false,
+        };
+        Self::load(&mut resolver, entries::THEIRS, &decider, reader)
     }
 
     /// True when every path this load resolved carries the same identity

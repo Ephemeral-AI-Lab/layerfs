@@ -97,7 +97,7 @@ impl FinalizedConsumer for Sink<'_> {
 
 /// The stamp's records, held in memory.
 #[derive(Default)]
-struct Records(BTreeMap<ConstructionRecordKey, Vec<u8>>);
+pub struct Records(BTreeMap<ConstructionRecordKey, Vec<u8>>);
 
 impl Records {
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> impl Iterator<Item = [u8; 32]> + '_ {

@@ -108,7 +108,7 @@ fn portable(
     )
 }
 
-fn time_of(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> ContentResult<(i64, u32)> {
+pub fn time_of(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> ContentResult<(i64, u32)> {
     let metadata = portable(reader, value)?;
     Ok((metadata.mtime_seconds, metadata.mtime_nanoseconds))
 }
@@ -342,7 +342,7 @@ fn pass_two_by_lookups(
 /// The stamped root differs from the merge result only in the times the
 /// oracle names: same serials, kinds, contents, reference counts, modes and
 /// metadata form.
-fn compare(
+pub fn compare(
     store: &Store,
     result: FilesystemRootId,
     stamped: FilesystemRootId,

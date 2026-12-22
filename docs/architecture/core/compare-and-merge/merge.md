@@ -269,6 +269,60 @@ sides, in one demand (`ChangeWalk::prelocating`, the `prelocate` port as
 in the merge walk, #355), so the walk sends a locate per window, not per
 folder.
 
+## Workspace Commit merge times
+
+A Workspace is built in while other Workspaces commit, so a merge that a
+Commit makes with a moved head must not bring in a source older than the
+build output already there (#1409). After `merge_roots`, before the lane and
+again for what an in-lane step merges, `stamp_workspace_merge` compares the
+merged root with the one the Workspace showed and gives the merge clock to
+each file whose content differs, whichever side its bytes came from, a file
+with conflict markers included. The times are part of the merged root, so
+the live view and the Commit hold the same ones.
+[Workspace times](../../../../core/crates/layerfs-content/src/merge/workspace_time.rs)
+
+| File | Time |
+| --- | --- |
+| Content new to the Workspace, or at a name that held other content | the merge clock; one second past its own time when that is later |
+| Same bytes as shown: untouched, `touch`ed, `chmod`ed, or saved over by an editor | as merged ([Metadata](#metadata)) |
+| Changed by this Workspace alone | as merged: its own edit's time |
+| Matched by a `/.lww` rule at every name (derived output) | as merged; one second before the clock when it is not older than the clock |
+| Merged by a `file` call: content the head already holds | the head's time, so a later `--unchanged-since` does not see it as changed |
+| Folders | as merged |
+
+Two whole-file objects differ exactly when their roots do, so the Store's
+recorded lengths, asked for once per 512 changed files, leave only chunked
+files to compare by payload. In the lane a chunked file past 1 MiB is taken
+as changed when its root is. Only with `/.lww` rules are the changed files
+named: from recorded bindings, one lookup per 512 files and one per folder
+level not named before. A file whose names are not all recorded, such as one
+below a folder this Workspace just renamed, is found by listing the tree, at
+most once per merge and outside the lane; in the lane that file, and no
+other, is taken as a source.
+
+A Workspace with no edit of its own that takes in changed content therefore
+commits the new times. Each Workspace that still shows the old content does
+so once, since it may have built that content after the last one did; one
+that already shows the new content takes the newer time as it is and
+answers `UpToDate`. So one change makes at most one Commit of times per
+Workspace behind, and then no time moves. A Workspace that has built the new
+content can see its time move that often, and builds it again. A head that
+changed no content is taken without a Commit.
+
+Two limits. The clock is read when the merge is made, before the Save, so a
+build that runs during the Commit can still read the old source and leave
+output newer than the new one: do not commit a Workspace that is building.
+And a changed time is a change to `--unchanged-since`: after such a Commit
+it refuses a Commit from before it for those files, and the caller reads
+them again.
+
+The Commit counts its logical size and records its directory bindings on the
+merged root from before the pass (`MergeReport::untimed`): times change
+neither, and the rewritten inode pages are not read back for them.
+
+Unlike `branch merge`, the pass does not restamp the sources this Workspace
+itself changed when derived output comes in from the head.
+
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines
@@ -352,13 +406,13 @@ the work and never sent to the Store (`Store::merge_records`,
 in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on
-either engine. Four operations use them, at five call sites:
+either engine. Four operations use them, at six call sites:
 
 | Call | Records for |
 | --- | --- |
 | `branch.merge` | the merge of the roots, then the time stamps of the merged root (`branch.merge.time`) |
 | `branch.merge` with merge units | reverting each unit to the side it takes (`merge_units`, `units.revert`) |
-| Commit merge before the lane (`merge_candidate`) | the merge of the roots |
+| Commit merge before the lane (`merge_candidate`) | the merge of the roots, then the time stamps of the merged root (`merge.time`) |
 | `branch.publish` | the time stamps of the published root (`branch.publish.time`) |
 
 ## Revert
