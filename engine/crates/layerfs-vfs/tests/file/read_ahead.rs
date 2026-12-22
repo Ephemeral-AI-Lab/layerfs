@@ -325,6 +325,46 @@ fn a_failed_read_ahead_fails_its_read_and_is_not_replayed() {
 }
 
 #[test]
+fn a_forward_skip_read_does_not_fail_from_read_ahead() {
+    let f = fixture_built(noise(16 * MIB), fragmented);
+    let (base, recording, _) = open(&f, 64 * MIB);
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..READ as usize]);
+    *recording.most_ids.lock().unwrap() = 32;
+    let offset = MIB as u64;
+    let mut out = Vec::new();
+    base.plan_read(8, offset, READ)
+        .unwrap()
+        .emit(&mut out)
+        .expect("forward skip read must not fail when read-ahead fails");
+    assert_eq!(out, f.bytes[offset as usize..][..READ as usize]);
+}
+
+#[test]
+fn reordered_reads_within_an_active_window_keep_reading_ahead() {
+    let f = fixture_with(noise(16 * MIB));
+    let (base, recording, _) = open(&f, 64 * MIB);
+    let w = READ as usize;
+    // Two adjacent reads start the first 4 MiB read-ahead window.
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..w]);
+    assert_eq!(read(&base, 8, READ.into(), READ), f.bytes[w..2 * w]);
+    recording.demands.lock().unwrap().clear();
+    // Subsequent pairs arrive out of order (simulating concurrent NFS workers)
+    // across multiple 4 MiB windows; the active stream must stay matched and
+    // keep prefetching whole windows rather than falling back to per-read demands.
+    let mut ranges = Vec::new();
+    for pair in (2..96).step_by(2) {
+        ranges.push((pair + 1) * w..(pair + 2) * w);
+        ranges.push(pair * w..(pair + 1) * w);
+    }
+    reads(&base, &f.bytes, ranges);
+    let demands = recording.demands.lock().unwrap().clone();
+    assert!(
+        demands.len() <= 8,
+        "reordered sequential reads fell back to on-demand fetches: {demands:?}"
+    );
+}
+
+#[test]
 fn a_stream_moved_while_its_read_ahead_waits_still_reads_ahead_again() {
     // Under FUSE the next read of a file runs while a read-ahead waits on the
     // Store: it continues the stream, so the stream no longer starts where
@@ -372,6 +412,44 @@ fn a_read_ahead_counts_only_the_chunks_the_cache_lacks() {
     reads(&base, &f.bytes, once(2 * window..4 * MIB));
     let demands = recording.demands.lock().unwrap().clone();
     assert!(demands.is_empty(), "{demands:?}");
+}
+
+#[test]
+fn read_ahead_worker_failure_does_not_strand_later_reads() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    let f = fixture_with(noise(LARGE));
+    let (base, recording, _) = open(&f, 64 * MIB);
+    assert_eq!(read(&base, 8, 0, READ), f.bytes[..READ as usize]);
+    assert_eq!(
+        read(&base, 8, READ.into(), READ),
+        f.bytes[READ as usize..2 * READ as usize]
+    );
+    let failed_worker = Arc::new(AtomicBool::new(false));
+    let seen = failed_worker.clone();
+    *recording.during.lock().unwrap() = Some(Box::new(move || {
+        if std::thread::current().name() == Some("layerfs-vfs-prefetch") {
+            seen.store(true, Ordering::Release);
+            panic!("review: injected background provider panic");
+        }
+    }));
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        for offset in (2 * READ as usize..LARGE).step_by(READ as usize) {
+            assert_eq!(
+                read(&base, 8, offset as u64, READ),
+                f.bytes[offset..offset + READ as usize]
+            );
+        }
+        let _ = send.send(());
+    });
+    let completed = receive.recv_timeout(Duration::from_secs(20));
+    let panicked = failed_worker.load(Ordering::Acquire);
+    println!("background_worker_panicked={panicked} later_reads={completed:?}");
+    assert!(panicked);
+    assert_eq!(completed, Ok(()));
 }
 
 /// layerfs-project#272 P4a measurement, run by hand, one cold sample per case:

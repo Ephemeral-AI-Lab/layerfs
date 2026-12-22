@@ -507,16 +507,37 @@ impl BaseRead {
     fn prepare(&self) -> ContentResult<()> {
         if self.start < self.end {
             if let Ok(Some(state)) = self.file.file_state() {
-                if let Some(ahead) = self.client.read_through(
+                match self.client.read_through(
                     self.file.root(),
                     self.start,
                     self.end,
                     self.file.logical_len(),
                 ) {
-                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
-                    self.client
-                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
+                    Some(crate::base::fetch::ReadAheadPlan::Sync(ahead, _guard)) => {
+                        let planned = ahead.end;
+                        match self.client.read_ahead(state, ahead) {
+                            Ok(stop) => {
+                                self.client.read_ahead_stopped(
+                                    self.file.root(),
+                                    planned,
+                                    self.end,
+                                    stop,
+                                );
+                            }
+                            Err(error) => {
+                                self.client.read_ahead_failed(self.file.root(), planned);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Some(crate::base::fetch::ReadAheadPlan::Async(ahead)) => {
+                        self.client
+                            .schedule_read_ahead(self.file.root(), state, ahead);
+                    }
+                    None => {}
                 }
+                self.client
+                    .wait_read_ahead(self.file.root(), self.start, self.end);
             }
         }
         Ok(())

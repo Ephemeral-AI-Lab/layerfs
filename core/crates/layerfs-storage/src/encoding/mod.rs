@@ -23,5 +23,6 @@ pub use codec::{
     CodecProfile, CompressionWorkspace, DecompressionWorkspace, DECODE_WORKSPACE_BYTES,
     ENCODE_WORKSPACE_BYTES, GROUP_LIMIT,
 };
+pub(crate) use decode::decode_independent_record;
 pub use decode::{framed_record, framed_record_count, GroupCache};
 pub use delta::full::{encode_full, encode_prefix, lane_body_limit, raw_payload, EncodedRecord};

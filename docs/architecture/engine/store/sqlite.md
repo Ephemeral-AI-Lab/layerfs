@@ -533,8 +533,7 @@ physical-storage reservation row) and the signature upserts, in one write transa
 [`publish.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/objects/publish.rs),
 [`units.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/objects/units.rs)).
 
-A mark learns a payload record's delta base and stored width from the record's
-first bytes, through one BLOB handle moved from pack to pack
+A multi-pack `read_packs` call on the monolithic layout reads descriptors and bodies in bounded `pack_id IN (...)` batches (`ORDER BY pack_id`, checking `length(body)` directly without `CAST`) and authenticates SHA-256 digests across bounded scoped threads (`layerfs-pack-auth-*`) when total payload exceeds 64 KiB; a single-pack read runs inline. A mark learns a payload record's delta base and stored width from the record's first bytes, through one BLOB handle moved from pack to pack
 ([`objects/read.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/objects/read.rs),
 [`edges.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/edges.rs)).
 On the one-row layout a body past its row's page is a chain of 4 KiB pages

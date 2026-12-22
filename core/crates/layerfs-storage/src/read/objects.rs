@@ -151,6 +151,7 @@ impl ReadState {
             if paged == 0 {
                 let located: Vec<i64> = cohort.iter().map(|row| row.pack_id).collect();
                 source.whole_packs(&located, &mut self.packs)?;
+                source.dense_whole_packs(cohort, &mut self.packs)?;
             }
             let mut walk =
                 || prefetch::chains(source, cohort, &mut self.packs, workspace, &mut self.groups);
@@ -161,6 +162,85 @@ impl ReadState {
             };
             self.prefetch_pool.accumulate(prefetch);
             let mut from = start;
+            let mut parallel_done = vec![false; end - start];
+            let cohort_bytes: usize = cohort
+                .iter()
+                .map(|row| row.canonical_length)
+                .fold(0usize, usize::saturating_add);
+            if end - start >= 8 && cohort_bytes >= crate::policy::PACK_LIMIT {
+                let mut tasks: Vec<(
+                    usize,
+                    usize,
+                    crate::location::ObjectLocation,
+                    crate::encoding::GroupSlice<'_>,
+                )> = Vec::new();
+                for (offset, &position) in order[start..end].iter().enumerate() {
+                    let root = roots[position];
+                    if matches!(
+                        root.role,
+                        layerfs_content::ObjectRole::Chunk | layerfs_content::ObjectRole::WholeFile
+                    ) {
+                        if let Ok(Some(selected)) =
+                            self.packs.group(source, root.pack_id, root.group_number)
+                        {
+                            tasks.push((offset, position, root, selected));
+                        }
+                    }
+                }
+                if tasks.len() >= 8 {
+                    let workers = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .clamp(2, 6)
+                        .min(tasks.len() / 4)
+                        .max(1);
+                    let mut decoded: Vec<Option<layerfs_content::VerifiedObject>> =
+                        vec![None; tasks.len()];
+                    let chunk_size = tasks.len().div_ceil(workers);
+                    let decode_slice = |t_slice: &[(
+                        usize,
+                        usize,
+                        crate::location::ObjectLocation,
+                        crate::encoding::GroupSlice<'_>,
+                    )],
+                                        o_slice: &mut [Option<
+                        layerfs_content::VerifiedObject,
+                    >]| {
+                        let mut ws = None;
+                        for ((_, _, root, selected), slot) in t_slice.iter().zip(o_slice.iter_mut())
+                        {
+                            if let Ok(Some(canonical)) = crate::encoding::decode_independent_record(
+                                *selected, root, capacities, &mut ws,
+                            ) {
+                                *slot = Some(canonical);
+                            }
+                        }
+                    };
+                    std::thread::scope(|scope| -> StorageResult<()> {
+                        let mut slices =
+                            tasks.chunks(chunk_size).zip(decoded.chunks_mut(chunk_size));
+                        let first = slices.next();
+                        for (idx, (t_slice, o_slice)) in slices.enumerate() {
+                            std::thread::Builder::new()
+                                .name(format!("layerfs-read-decode-{}", idx + 1))
+                                .spawn_scoped(scope, move || decode_slice(t_slice, o_slice))
+                                .map_err(StorageError::Io)?;
+                        }
+                        if let Some((t_slice, o_slice)) = first {
+                            decode_slice(t_slice, o_slice);
+                        }
+                        Ok(())
+                    })?;
+                    for ((offset, position, _, _), canonical) in
+                        tasks.into_iter().zip(decoded.into_iter())
+                    {
+                        if let Some(canonical) = canonical {
+                            out[position] = Some(canonical);
+                            parallel_done[offset] = true;
+                        }
+                    }
+                }
+            }
             while from < end {
                 let id = roots[order[from]].pack_id;
                 let next = from
@@ -168,14 +248,21 @@ impl ReadState {
                         .iter()
                         .take_while(|position| roots[**position].pack_id == id)
                         .count();
-                let needed: Vec<_> = order[from..next]
-                    .iter()
-                    .map(|position| roots[*position].group_number)
+                if (from..next).all(|idx| parallel_done[idx - start]) {
+                    from = next;
+                    continue;
+                }
+                let needed: Vec<_> = (from..next)
+                    .filter(|idx| !parallel_done[*idx - start])
+                    .map(|idx| roots[order[idx]].group_number)
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
                 self.packs.acquire_groups(source, id, &needed)?;
                 for (at, &position) in order[from..next].iter().enumerate() {
+                    if parallel_done[from + at - start] {
+                        continue;
+                    }
                     let root = roots[position];
                     // The pooled leaves from here on are rebuilt ahead and their
                     // stored values looked up together, a bounded window at a
