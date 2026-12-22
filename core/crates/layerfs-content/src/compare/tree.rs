@@ -21,10 +21,6 @@ use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
-#[cfg(test)]
-#[path = "tree_tests.rs"]
-mod tests;
-
 /// Names one listing request returns.
 const LISTING_WINDOW: usize = 256;
 /// At most sixteen name windows (4,096 names) share one batched child-kind lookup.

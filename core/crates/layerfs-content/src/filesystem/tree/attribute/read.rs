@@ -131,16 +131,25 @@ pub fn read_portable(
         AttributeKey::new("portable".to_owned(), b"mtime".to_vec())?,
     ];
     let entries = lookup_many(reader, root, &keys, work)?;
-    let mode_root = entries
-        .first()
-        .and_then(|entry| entry.as_ref())
-        .map(|entry| entry.value_root)
-        .ok_or(ContentError::InvalidRecord("mode missing"))?;
-    let mtime_root = entries
-        .get(1)
-        .and_then(|entry| entry.as_ref())
-        .map(|entry| entry.value_root)
-        .ok_or(ContentError::InvalidRecord("mtime missing"))?;
+    let value_root = |index: usize| {
+        entries
+            .get(index)
+            .and_then(|entry| entry.as_ref())
+            .map(|entry| entry.value_root)
+    };
+    portable_values(reader, value_root(0), value_root(1), kind, work)
+}
+
+/// Decodes the portable fields from their value roots, refusing a missing one.
+fn portable_values(
+    reader: &dyn AuthenticatedObjects,
+    mode_root: Option<ObjectId>,
+    mtime_root: Option<ObjectId>,
+    kind: InodeKind,
+    work: &mut AttributeReadWork,
+) -> ContentResult<PortableMetadata> {
+    let mode_root = mode_root.ok_or(ContentError::InvalidRecord("mode missing"))?;
+    let mtime_root = mtime_root.ok_or(ContentError::InvalidRecord("mtime missing"))?;
     let mode_bytes = read_value(reader, mode_root, 4)?;
     work.values_read = work.values_read.saturating_add(1);
     let mtime_bytes = read_value(reader, mtime_root, 12)?;
@@ -155,7 +164,9 @@ pub fn read_portable(
     Ok(metadata)
 }
 
-/// Compares a rooted attribute tree with the two portable keys stored inline.
+/// Whether a root-form attribute tree holds exactly the inline row's metadata:
+/// only the two portable keys, with the same values. The root page is read
+/// once; a tree with any other key is unequal without reading a value.
 pub(crate) fn matches_inline(
     reader: &dyn AuthenticatedObjects,
     root: ObjectId,
@@ -163,16 +174,29 @@ pub(crate) fn matches_inline(
     inline: PortableMetadata,
     work: &mut AttributeReadWork,
 ) -> ContentResult<bool> {
-    use crate::object::inode_leaf::InodeMetadata;
-
+    inline.validate(kind)?;
     let canonical = reader.read_canonical(root)?;
     work.pages_read = work.pages_read.saturating_add(1);
     work.read_waves = work.read_waves.saturating_add(1);
-    if decode_checked(&canonical, None)?.subtree_count() > 2 {
+    let page = decode_checked(&canonical, None)?;
+    if page.subtree_count() > 2 {
         return Ok(false);
     }
-    inline.validate(kind)?;
-    Ok(read_portable(reader, InodeMetadata::Root(root), kind, work)? == inline)
+    let AttributePage::Leaf { entries, .. } = page else {
+        // Every child of a canonical branch is a filled page of many keys.
+        return Err(ContentError::NonCanonicalPagePartition);
+    };
+    let value_root = |portable: fn(&AttributeKey) -> bool| {
+        entries
+            .iter()
+            .find(|entry| portable(&entry.key))
+            .map(|entry| entry.value_root)
+    };
+    let (mode, mtime) = (
+        value_root(AttributeKey::is_mode),
+        value_root(AttributeKey::is_mtime),
+    );
+    Ok(portable_values(reader, mode, mtime, kind, work)? == inline)
 }
 
 /// Reads one opaque attribute value with an explicit bound.

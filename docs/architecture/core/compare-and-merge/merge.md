@@ -197,9 +197,13 @@ A serial both sides changed merges mode and mtime field by field
 | both | the decided entry's value |
 
 Modes changed differently on both sides of a non-directory are a `mode`
-conflict. Metadata is compared decoded, so root and inline forms of equal
-metadata are no change. A stored form that already holds the merged fields
-is reused; otherwise a new form is written in the decided entry's form.
+conflict. Metadata is compared as the whole attribute set (`same_inode`),
+so root and inline forms of equal metadata are no change and an opaque
+attribute change is a change. When both sides changed metadata,
+only mode and mtime merge field by field: a stored form that already holds
+the merged fields is reused, otherwise a new form is written in the decided
+entry's form, and either way the other side's opaque attribute changes are
+not merged.
 
 ## Branch merge timestamps
 
