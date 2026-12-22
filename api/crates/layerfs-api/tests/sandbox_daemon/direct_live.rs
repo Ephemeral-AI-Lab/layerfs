@@ -240,6 +240,15 @@ fn a_forwarded_sandbox_s_workspace_calls_dial_its_daemon_from_here() {
         // a new Commit: its id, and no `unchanged`
         assert!(committed.get_text("commit").is_some(), "{committed:?}");
         assert!(committed.get("unchanged").is_none(), "{committed:?}");
+        // `--detail` asks the daemon for a traced Commit: the long form
+        // carries its `stages`; the short form leaves them out
+        let detailed = ok(
+            &home,
+            "workspace.commit",
+            &[("workspace", t("t1:one")), ("detail", SdkValue::Bool(true))],
+        );
+        assert!(detailed.get("stages").is_some(), "{detailed:?}");
+        assert!(committed.get("stages").is_none(), "{committed:?}");
         // no Workspace call so far went near the worker
         let dialled = || log.lock().unwrap().clone();
         assert!(

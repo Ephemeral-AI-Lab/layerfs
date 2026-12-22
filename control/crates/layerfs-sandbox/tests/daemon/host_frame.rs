@@ -65,6 +65,7 @@ fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
         force: Some(true),
         expected: None,
         caller: None,
+        detail: false,
     };
     let frame = print(&encode(&sent(commit, Message::Text("m".to_owned()))).unwrap());
     assert!(
@@ -126,6 +127,32 @@ fn a_mount_frame_names_allow_other_only_when_asked() {
 }
 
 #[test]
+fn a_commit_frame_names_detail_only_when_asked() {
+    let commit = |detail| Call::Commit {
+        path: Some("w".to_owned()),
+        force: None,
+        expected: None,
+        caller: None,
+        detail,
+    };
+    let frame = print(&encode(&sent(commit(false), Message::Absent)).unwrap());
+    assert!(
+        frame.ends_with(r#""more":{"path":"w","sandbox":"t1"}}"#),
+        "{frame}"
+    );
+    let frame = print(&encode(&sent(commit(true), Message::Absent)).unwrap());
+    assert!(
+        frame.ends_with(r#""more":{"path":"w","detail":true,"sandbox":"t1"}}"#),
+        "{frame}"
+    );
+    let read = decode(&parse(&frame).unwrap()).unwrap();
+    assert_eq!(read.call, commit(true));
+    // a frame from a caller that does not know the field commits untraced
+    let plain = frame.replace(r#""detail":true,"#, "");
+    assert_eq!(decode(&parse(&plain).unwrap()).unwrap().call, commit(false));
+}
+
+#[test]
 fn a_frame_reads_back_to_its_request() {
     let calls = [
         // a worker's create carries the caller's machine and generation
@@ -183,6 +210,7 @@ fn a_frame_reads_back_to_its_request() {
             force: None,
             expected: Some("ab".repeat(33)),
             caller: Some("agent-a".to_owned()),
+            detail: false,
         },
         Call::Unmount {
             path: Some("/w".to_owned()),
@@ -239,6 +267,7 @@ fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
         force: None,
         expected: None,
         caller: None,
+        detail: false,
     };
     let refusal = encode(&sent(commit, Message::NotText)).err().unwrap();
     assert_eq!(

@@ -7,7 +7,8 @@ mod daemon_binary;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{Reply, Request};
+use layerfs_protocol::daemon::{CommitControl, Reply, Request};
+use layerfs_protocol::sdk::SdkValue;
 use layerfs_protocol::{
     duplex,
     provision::{
@@ -18,6 +19,7 @@ use layerfs_protocol::{
 #[cfg(target_os = "linux")]
 use layerfs_protocol::{DaemonStore, KernelRoute};
 use layerfs_sandbox::internal::Control;
+use layerfs_sandbox::route::daemon::workspace::CommitReply;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
@@ -227,6 +229,47 @@ fn resource_and_output_failure_preserve_original_status_reply() {
     );
     // The backing precondition remains failed; explicit owned process stop is
     // crash scope, rather than a guessed normal unmount or corrective replay.
+    drop(process);
+    f.cleanup();
+}
+
+/// `workspace commit --detail` (`WorkspaceApi::commit_observed`): the daemon
+/// answers a traced Commit as `Reply::Observed` on the real control channel,
+/// and the facade returns the Commit's own reply and its telemetry.
+#[test]
+fn a_traced_commit_is_answered_with_its_telemetry() {
+    support::shared_control();
+    let f = support::Fixture::new("observed-traced-commit", None);
+    let log = f.directory.join("commit.log");
+    let (process, _address, mut control) = start(&f, File::create(&log).unwrap());
+    let bound = layerfs_sandbox::internal::workspace(&mut control)
+        .bind(
+            WorkspaceId::from_authority([131; 32]).unwrap(),
+            f.project.branch.branch.id,
+        )
+        .unwrap();
+    let (reply, telemetry) = layerfs_sandbox::internal::workspace(&mut control)
+        .commit_observed(CommitControl {
+            token: bound.token,
+            force: false,
+            message: None,
+            caller: None,
+            expected: None,
+        })
+        .unwrap();
+    assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+    let Some(SdkValue::Map(fields)) = telemetry else {
+        panic!("the daemon answered no telemetry")
+    };
+    assert!(
+        fields.iter().any(|(name, _)| name == "timing"),
+        "{fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(name, _)| name == "diagnosticError"),
+        "{fields:?}"
+    );
+    drop(control);
     drop(process);
     f.cleanup();
 }

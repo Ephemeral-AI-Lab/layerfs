@@ -220,6 +220,9 @@ pub enum Call {
         expected: Option<String>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
+        /// `--detail`: the daemon answers the Commit beside its traced phase
+        /// timing (a frame carries `detail` only when true).
+        detail: bool,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {

@@ -121,6 +121,9 @@ pub struct CommitRequest {
     pub expected: Option<String>,
     /// Who makes the Commit (#1104).
     pub caller: Option<String>,
+    /// `--detail`: the daemon answers the Commit beside its traced phase
+    /// timing, whose per-stage Commit timers are the answer's `stages`.
+    pub detail: bool,
     /// The project a folder scope binds the call to (D4): the side that
     /// keeps the Workspace's record refuses one of another project.
     pub scope: Option<String>,
@@ -533,6 +536,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         force: request.force,
         expected: request.expected.clone(),
         caller: request.caller.clone(),
+        detail: request.detail,
     };
     changing(events, at, call, request.message.clone())
 }

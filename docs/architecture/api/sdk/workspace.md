@@ -539,7 +539,7 @@ Node    await layerfs.workspace.commit(workspace, { message, expected, force })
 | Answer | Keys |
 | --- | --- |
 | short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, stages` |
 | `overwritten[]` short | each a `path` |
 | call | writes one call-log line; MCP `work` |
 
@@ -565,7 +565,11 @@ C` refuses `Conflict` unless the Branch's head is `C`, an id or a prefix of
 before the Commit and again inside the publication's own transaction: a head
 that moves after the first check is refused the same way, with nothing
 committed, and is never merged with. `--force --expected C` replaces only
-`C`.
+`C`. `--detail` sends the Commit as one traced observation: the long form's
+`stages` is the per-stage Commit timers the daemon answers with it, or null
+when nothing changed, when its telemetry did not fit the reply, or when the
+daemon or the worker that ran the call answers none (a worker of an earlier
+build ignores `detail`).
 
 | Refusal | When |
 | --- | --- |

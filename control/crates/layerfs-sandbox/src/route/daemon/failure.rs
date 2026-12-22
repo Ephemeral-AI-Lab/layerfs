@@ -34,6 +34,17 @@ pub fn exchange(control: &mut Control, request: Request) -> Result<Reply, Box<Op
             cause: OperationCause::Exchange(cause),
         })
     })?;
+    // A traced observation's refusal or retained custody arrives beside its
+    // telemetry: it is the operation's own known answer, never an unexpected
+    // reply whose outcome would be unknown.
+    let reply = match reply {
+        Reply::Observed { reply, .. }
+            if matches!(reply.as_ref(), Reply::Refused(_) | Reply::Retained(_)) =>
+        {
+            *reply
+        }
+        reply => reply,
+    };
     match reply {
         Reply::Refused(cause) => Err(Box::new(OperationFailure {
             request,

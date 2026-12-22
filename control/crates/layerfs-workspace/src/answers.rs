@@ -53,7 +53,8 @@ fn or_else(value: SdkValue, other: impl FnOnce() -> SdkValue) -> SdkValue {
 
 /// `workspace.commit`: `{ commit, unchanged, merged, overwritten,
 /// overwritten_count, outcome, branch, parent, root, message, created_at,
-/// merged_from, displaced }`.
+/// merged_from, displaced, stages }`; `stages` is the per-stage Commit
+/// timers a `--detail` Commit's daemon answered, else null.
 pub fn committed(answer: &SdkValue) -> SdkValue {
     let unchanged = answer.get_text("kind") == Some("UpToDate");
     let made = take(answer, "commit");
@@ -96,6 +97,7 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
         ("created_at", created),
         ("merged_from", take(&merged, "head")),
         ("displaced", take(answer, "displacedHead")),
+        ("stages", take(answer, "stages")),
     ])
 }
 
