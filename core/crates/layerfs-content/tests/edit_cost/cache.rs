@@ -248,3 +248,37 @@ fn provider_refusal_and_absence_end_the_original_demand_once() {
     assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
     assert!(cache.peek(summary.id).is_none());
 }
+
+#[test]
+fn a_page_lent_between_later_pages_stays_while_they_come_and_go() {
+    // #393: an edit's page reads (`Engine::read_page`, for the aligner and
+    // the positional page hints) lend the held body through `shared_touch`,
+    // so a lent hit is a use, as `get` is. A page reached between every later
+    // insert, such as the root each hint descends from, outlives a whole
+    // cache of later pages; were the hit only a peek, the page would be
+    // evicted at the cache's last insert and demanded again.
+    let page = |index: usize| {
+        let bytes = format!("mapping page {index}").into_bytes();
+        (ObjectId::for_bytes(&bytes), bytes)
+    };
+    let mut cache = PageCache::new();
+    let (root, body) = page(0);
+    cache.insert(root, body.clone());
+    for index in 1..=READ_NAVIGATION_CACHE_PAGES {
+        let (id, later) = page(index);
+        cache.insert(id, later);
+        assert_eq!(
+            cache.shared_touch(root).as_deref(),
+            Some(&body),
+            "the lent page after {index} later pages"
+        );
+    }
+    // The page evicted instead is the oldest one no hit touched.
+    assert!(cache.peek(page(1).0).is_none());
+    assert_eq!(
+        (1..=READ_NAVIGATION_CACHE_PAGES)
+            .filter(|index| cache.peek(page(*index).0).is_some())
+            .count(),
+        READ_NAVIGATION_CACHE_PAGES - 1
+    );
+}

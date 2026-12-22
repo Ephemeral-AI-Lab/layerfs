@@ -54,7 +54,7 @@ pub use filesystem::{
 pub use object::inode_leaf;
 pub use object::{
     AdvisoryPredecessor, AdvisoryPredecessors, AuthenticatedObjects, DiscardingConsumer,
-    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorProvenance,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole, PredecessorProvenance, SharedSlice,
     VerifiedObject, DIGEST_BYTES, MAXIMUM_ADVISORY_PREDECESSORS, OBJECT_DOMAIN,
 };
 pub use policy::{

@@ -635,7 +635,9 @@ impl Ctx<'_, '_> {
         Ok(self.rebound_at(serial, &path)?.map(|there| (path, there)))
     }
 
-    /// A deferred file whose path `into` rebound to `there`.
+    /// A deferred file whose path `into` rebound to `there`. A result
+    /// carried by the deferred serial, which `into` lacks, is written as
+    /// new with its value, as [`Self::deferred_one`] writes one it places.
     fn replaced(
         &mut self,
         path: &str,
@@ -644,6 +646,12 @@ impl Ctx<'_, '_> {
         there: EntryFacts,
     ) -> ContentResult<()> {
         let result = self.decide(path, [Some(b), Some(f), Some(there)])?;
+        if let Some(Ok(kept)) = result {
+            if kept.serial == f.serial {
+                self.plan.fresh(kept.serial)?;
+                self.plan.value(kept.serial, kept.value)?;
+            }
+        }
         let carrier = self.carrier(result, Some(there))?;
         if carrier != Some(there.serial) {
             let (parent, name) = crate::merge::decide::entries::split(path);

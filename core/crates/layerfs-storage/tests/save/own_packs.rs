@@ -456,3 +456,137 @@ fn an_object_published_in_an_earlier_wave_is_not_stored_again() {
     assert_eq!(outcome.inserted, 4, "{outcome:?}");
     read_back(metadata, &[again]);
 }
+
+/// A whole file of 45,000 incompressible bytes for any number of
+/// families, `version` bytes apart from the family's others. A wave of
+/// them reaches a publication's canonical bytes (4 MiB less one byte by
+/// default) after 93 files, far below its 512 objects: past 8 KiB a file
+/// on average does (past 32 KiB on PostgreSQL's 16 MiB).
+fn large_file(family: usize, version: u8) -> FinalizedObject {
+    let mut raw = random((1 << 41) + family as u64, 45_000);
+    raw[100] ^= version;
+    raw[44_950] ^= version;
+    FinalizedObject::new(ObjectRole::WholeFile, support::assembled_small_object(&raw)).unwrap()
+}
+
+#[test]
+fn a_wave_split_over_publications_keeps_every_ring_base() {
+    // At the default wave size, a wave of large FULL files is cut at a
+    // publication's canonical bytes, and the packs its lanes carried from
+    // the wave before push its ready packs past them: its publication
+    // splits, the ring rows in the last part. The FULL files of the
+    // earlier parts are ring entries all the same: a later version
+    // proposes each as its base with no locate, and reads none of their
+    // packs back from the Store.
+    let families = 280;
+    let first: Vec<_> = (0..families).map(|family| large_file(family, 1)).collect();
+    let second: Vec<_> = (0..families).map(|family| large_file(family, 2)).collect();
+    let metadata = Arc::new(metadata::MemoryMetadata::default());
+    let storage = Storage::new(metadata.clone()).unwrap();
+    let mut objects = first.clone();
+    objects.extend((0..policy::SAVE_PUBLISHED_LOCATORS + 2_048).map(chunk));
+    objects.extend(second.iter().cloned());
+    let save = storage.begin_save().unwrap();
+    for object in &objects {
+        save.accept(object.clone()).unwrap();
+    }
+    let outcome = save.finish().unwrap();
+    let index = last_save(&storage);
+    {
+        use std::hash::{Hash, Hasher};
+        let state = metadata.state.lock().unwrap();
+        // The case: publications carried first versions whose ring rows a
+        // later one carried, and first versions whose pack an earlier one
+        // carried.
+        let ids: BTreeSet<ObjectId> = first.iter().map(FinalizedObject::id).collect();
+        let (mut apart, mut packless) = (0, 0);
+        for batch in &state.registrations {
+            let rows: BTreeSet<_> = batch.signatures.iter().map(|row| row.object_id).collect();
+            let packs: BTreeSet<_> = batch.packs.iter().map(|pack| pack.info().pack_id).collect();
+            for row in batch
+                .objects
+                .iter()
+                .filter(|row| ids.contains(&row.object_id))
+            {
+                apart += usize::from(!rows.contains(&row.object_id));
+                packless += usize::from(!packs.contains(&row.pack_id));
+            }
+        }
+        eprintln!("first versions apart from their ring rows {apart}, from their packs {packless}");
+        assert!(apart > 0 && packless > 0, "no wave split");
+        // What is stored does not depend on it: each second version
+        // against its first.
+        for (first, second) in first.iter().zip(&second) {
+            assert_eq!(state.objects[&second.id()].base, Some(first.id()));
+        }
+        let mut stored = std::collections::hash_map::DefaultHasher::new();
+        for (id, row) in &state.objects {
+            (
+                id,
+                row.pack_id,
+                row.group_number,
+                row.record_number,
+                row.base,
+            )
+                .hash(&mut stored);
+        }
+        for (id, pack) in &state.packs {
+            (id, pack.body.as_slice()).hash(&mut stored);
+        }
+        eprintln!(
+            "stored {:016x}: {} objects, {} full, {} prefix, {} packs, {} bytes",
+            stored.finish(),
+            outcome.inserted,
+            outcome.full_records,
+            outcome.prefix_records,
+            outcome.packs,
+            outcome.stored_bytes
+        );
+    }
+    assert_eq!(outcome.prefix_records, families as u64, "{outcome:?}");
+    // Every pack the Save kept is still in memory.
+    assert_eq!(index.own.dropped, 0, "{index:#?}");
+    assert_eq!(index.locates.proposal.statements, 0, "{index:#?}");
+    assert_eq!(index.own.own_reads, [0; 4], "{index:#?}");
+    read_back(metadata, &objects);
+}
+
+/// The waves of a Save of `count` objects of `raw` bytes: those the object
+/// bound, the byte bound and the finish tail ended.
+fn wave_ends(count: usize, raw: usize) -> (u64, u64, u64) {
+    let storage = Storage::new(Arc::new(metadata::MemoryMetadata::default())).unwrap();
+    let objects: Vec<_> = (0..count).map(|n| state(n as u64, raw)).collect();
+    save(&storage, &objects);
+    let index = last_save(&storage);
+    (
+        index.object_bound_waves,
+        index.byte_bound_waves,
+        index.finish_tail_waves,
+    )
+}
+
+#[test]
+fn a_wave_is_counted_by_the_bound_that_ended_it() {
+    let capacities = Storage::new(Arc::new(metadata::MemoryMetadata::default()))
+        .unwrap()
+        .capacities();
+    let (objects, bytes) = (capacities.batch_objects as u64, capacities.batch_bytes);
+    // Full by count alone: a bound ends a wave when the next object arrives,
+    // so the last objects always stay for the finish tail.
+    assert_eq!(wave_ends(0, 16), (0, 0, 0));
+    assert_eq!(wave_ends(objects as usize, 16), (0, 0, 1));
+    assert_eq!(wave_ends((objects * 2 + 3) as usize, 16), (2, 0, 1));
+    // Full by bytes first, so fewer than `objects` a wave: two waves and a
+    // tail of one.
+    let a_wave = (bytes / state(0, 9_000).canonical_len() as u64) as usize;
+    assert!(
+        a_wave < objects as usize,
+        "the byte bound must end a wave before the object bound: {a_wave} objects of 9,000 bytes"
+    );
+    assert_eq!(wave_ends(a_wave * 2 + 1, 9_000), (0, 2, 1));
+    // Both bounds at one accept: the object bound is the one counted.
+    let (page, header) = (bytes / objects, state(0, 8_000).canonical_len() - 8_000);
+    let raw = (page - header as u64) as usize;
+    assert_eq!(state(0, raw).canonical_len() as u64, page);
+    assert_eq!(wave_ends(objects as usize + 1, raw), (1, 0, 1));
+}

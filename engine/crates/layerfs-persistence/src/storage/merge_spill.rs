@@ -19,7 +19,8 @@
 //! rolls back, there is no journal file, and an unlinked file is never
 //! refused as moved), `synchronous=OFF` (nothing outlives the merge),
 //! `temp_store=MEMORY` (no temporary file in `TMPDIR`; no statement needs
-//! one, the plans are tested), a 2 MiB page cache and no memory map. The
+//! one, the plans are tested), 4 KiB pages (the default, set so a pack
+//! spill's budget can count them), a 2 MiB page cache and no memory map. The
 //! table is `record(kind, key, value)` with a rowid and the unique index
 //! `record_key` on `(kind, key)`; every statement is a point read, a range of
 //! that index or a point write. A table keyed by `(kind, key)` without a rowid
@@ -40,6 +41,8 @@ use std::sync::Arc;
 pub(crate) const NAME: &str = ".layerfs-merge-";
 /// Page cache of one spill file: 2 MiB.
 const CACHE_KIB: i64 = 2048;
+/// Page size of a spill file: 4 KiB.
+const PAGE_BYTES: i64 = 4096;
 
 pub(crate) const TABLE: &str = "CREATE TABLE record(kind INTEGER NOT NULL, key BLOB NOT NULL,
     value BLOB NOT NULL); CREATE UNIQUE INDEX record_key ON record(kind, key)";
@@ -55,6 +58,9 @@ const DELETE: &str = "DELETE FROM record WHERE kind=?1 AND key=?2";
 pub(crate) struct Spill {
     connection: Connection,
     directory: Arc<Path>,
+    /// What its refusals name: `merge spill`, or `pack spill` for a Save's
+    /// spilled packs (`pack_spill.rs`).
+    what: &'static str,
     /// Full-scan steps, sorts and automatic indexes of its statements since
     /// the last [`Spill::take_plan`]: each stays 0 while every statement
     /// reads the `(kind, key)` index.
@@ -78,23 +84,34 @@ pub(crate) fn sweep(directory: &Path) {
 impl Spill {
     /// A new, empty, nameless spill file in `directory`.
     pub(crate) fn open(directory: &Arc<Path>) -> Result<Self, PersistenceError> {
+        Self::open_as(directory, "merge spill")
+    }
+
+    /// [`Self::open`], for a file whose refusals name `what`.
+    pub(crate) fn open_as(
+        directory: &Arc<Path>,
+        what: &'static str,
+    ) -> Result<Self, PersistenceError> {
         let path = directory.join(crate::gc::spill::sort::fresh_name(NAME));
-        create(&path).map_err(|error| io(directory, error))?;
+        create(&path).map_err(|error| io(what, directory, error))?;
         let opened = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|error| sql(directory, error))
+        .map_err(|error| sql(what, directory, error))
         .map(|connection| Self {
             connection,
             directory: directory.clone(),
+            what,
             plan: [0; 3],
         })
         .and_then(|spill| spill.configure().map(|()| spill));
         // The name goes whatever the open answered: the file lives by its
         // connection only, and a failed open leaves nothing behind.
         let removed = match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(directory, error)),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(io(what, directory, error))
+            }
             _ => Ok(()),
         };
         let spill = opened?;
@@ -102,15 +119,21 @@ impl Spill {
         spill
             .connection
             .execute_batch(TABLE)
-            .map_err(|error| sql(directory, error))?;
+            .map_err(|error| sql(what, directory, error))?;
         Ok(spill)
+    }
+
+    /// What this file is, as its refusals name it.
+    pub(crate) fn what(&self) -> &'static str {
+        self.what
     }
 
     /// Sets every setting before the first write, then reads each back.
     fn configure(&self) -> Result<(), PersistenceError> {
         let c = &self.connection;
         let run = |statement: &str| c.execute_batch(statement);
-        run("PRAGMA locking_mode=EXCLUSIVE")
+        run(&format!("PRAGMA page_size={PAGE_BYTES}"))
+            .and_then(|()| run("PRAGMA locking_mode=EXCLUSIVE"))
             .and_then(|()| run("PRAGMA journal_mode=MEMORY"))
             .and_then(|()| run("PRAGMA synchronous=OFF"))
             .and_then(|()| run("PRAGMA temp_store=MEMORY"))
@@ -121,6 +144,7 @@ impl Spill {
         let number = |pragma: &str| c.query_row(pragma, [], |row| row.get::<_, i64>(0));
         let read = (|| {
             Ok::<_, rusqlite::Error>((
+                number("PRAGMA page_size")?,
                 text("PRAGMA locking_mode")?,
                 text("PRAGMA journal_mode")?,
                 number("PRAGMA synchronous")?,
@@ -131,6 +155,7 @@ impl Spill {
         })()
         .map_err(|error| self.sql(error))?;
         let wanted = (
+            PAGE_BYTES,
             "exclusive".to_owned(),
             "memory".to_owned(),
             0,
@@ -140,6 +165,7 @@ impl Spill {
         );
         if read != wanted {
             return Err(refused(
+                self.what,
                 &self.directory,
                 "Failed",
                 format!("settings read back as {read:?}"),
@@ -150,19 +176,51 @@ impl Spill {
 
     /// The stored value of `key`, by the `(kind, key)` index.
     pub(crate) fn get(&mut self, key: &EditRecordKey) -> Result<Option<Vec<u8>>, PersistenceError> {
+        self.get_raw(key.kind, &key.key)
+    }
+
+    /// The stored value of `(kind, key)` for key bytes of any length, by
+    /// the same index and statement: records that are not a merge's (a
+    /// Save's spilled packs, `pack_spill.rs`).
+    pub(crate) fn get_raw(
+        &mut self,
+        kind: u32,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, PersistenceError> {
         let plan = &mut self.plan;
         self.connection
             .prepare_cached(GET)
             .and_then(|mut statement| {
                 let value = statement
-                    .query_row(params![i64::from(key.kind), &key.key[..]], |row| {
+                    .query_row(params![i64::from(kind), key], |row| {
                         row.get::<_, Vec<u8>>(0)
                     })
                     .optional();
                 noted(plan, &statement);
                 value
             })
-            .map_err(|error| sql(&self.directory, error))
+            .map_err(|error| sql(self.what, &self.directory, error))
+    }
+
+    /// Writes `value` as `(kind, key)`: one point write by the index, in a
+    /// statement's own local transaction (nothing outlives the file, so no
+    /// write is waited for, `synchronous=OFF`).
+    pub(crate) fn put_raw(
+        &mut self,
+        kind: u32,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), PersistenceError> {
+        let plan = &mut self.plan;
+        self.connection
+            .prepare_cached(PUT)
+            .and_then(|mut statement| {
+                let written = statement.execute(params![i64::from(kind), key, value]);
+                noted(plan, &statement);
+                written
+            })
+            .map(drop)
+            .map_err(|error| sql(self.what, &self.directory, error))
     }
 
     /// At most [`WINDOW`] keys of `kind` after `bound`, or all but `bound`,
@@ -190,7 +248,7 @@ impl Spill {
                 noted(plan, &statement);
                 keys
             })
-            .map_err(|error| sql(&self.directory, error))?;
+            .map_err(|error| sql(self.what, &self.directory, error))?;
         keys.into_iter()
             .map(|key| <[u8; 32]>::try_from(key).map_err(|_| PersistenceError::Malformed))
             .collect()
@@ -241,7 +299,7 @@ impl Spill {
     }
 
     fn sql(&self, error: rusqlite::Error) -> PersistenceError {
-        sql(&self.directory, error)
+        sql(self.what, &self.directory, error)
     }
 }
 
@@ -255,39 +313,37 @@ fn create(path: &Path) -> std::io::Result<()> {
     options.open(path).map(drop)
 }
 
-/// A refusal naming the spill directory: `class: the merge spill in <dir>:
-/// <cause>`, where class is `Capacity` for a full disk (and for a file
+/// A refusal naming the spill and its directory: `class: the <what> in
+/// <dir>: <cause>` (`merge spill` or `pack spill`), where class is `Capacity` for a full disk (and for a file
 /// create refused by a quota or size limit), and `Unsupported`,
 /// `Unavailable` or `Failed` otherwise. A write past a quota or a file size
 /// limit reaches SQLite as an I/O error (`EDQUOT`, `EFBIG`), so it is
 /// `Failed`.
 pub(crate) fn refused(
+    what: &str,
     directory: &Path,
     class: &str,
     cause: impl std::fmt::Display,
 ) -> PersistenceError {
     PersistenceError::Refused {
-        status: format!(
-            "{class}: the merge spill in {}: {cause}",
-            directory.display()
-        ),
+        status: format!("{class}: the {what} in {}: {cause}", directory.display()),
     }
 }
 
-fn io(directory: &Path, error: std::io::Error) -> PersistenceError {
+fn io(what: &str, directory: &Path, error: std::io::Error) -> PersistenceError {
     use std::io::ErrorKind as Kind;
     let class = match error.kind() {
         Kind::StorageFull | Kind::QuotaExceeded | Kind::FileTooLarge => "Capacity",
         _ => "Unavailable",
     };
-    refused(directory, class, error)
+    refused(what, directory, class, error)
 }
 
-fn sql(directory: &Path, error: rusqlite::Error) -> PersistenceError {
+fn sql(what: &str, directory: &Path, error: rusqlite::Error) -> PersistenceError {
     let cause = error.to_string();
     let class = match crate::backend::sqlite::session::rows::error(error) {
         crate::backend::error::BackendError::Capacity => "Capacity",
         _ => "Failed",
     };
-    refused(directory, class, cause)
+    refused(what, directory, class, cause)
 }

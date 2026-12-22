@@ -67,7 +67,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | **doctor** | a read-only health check: `home doctor`, `store doctor <store>`, `sandbox doctor <sandbox>` |
 | **task Branch** | the Branch one task works on; kept after delivery as the record |
 | **build Branch** | a Branch of the project `<build-store>/<name>` in a separate build Store, named like the source project, that holds build output, kept warm from task to task |
-| **plumbing Branch** | a short-lived Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); its maker removes it when done |
+| **plumbing Branch** | a Branch for one step (`<task>-pub`, `sync-…`, `push-…`, `check-…`); kept after its step, as every Branch is |
 | **export** | a copy of a Branch's committed tree, or of one folder of it, in a folder on this computer (`project export`): what a program or a check that must run here reads. Never edited; made again after each Commit |
 
 ## Placeholders
@@ -266,8 +266,9 @@ Repeat 2 and 3 until it passes, then [deliver](references/deliver.md) and
 - **Never pass `--force`** to `branch publish`, `workspace commit`,
   `sandbox remove`, or to `workspace mount` in a shared Sandbox: each one
   discards someone's work.
-- **Never remove a Branch, compact or upgrade a Store** unless the user asks.
-  You may remove a plumbing Branch you made.
+- **Never remove a Branch, compact or upgrade a Store** unless the user asks,
+  plumbing Branches you made included: every Branch is the record. A taken
+  name needs a fresh one (`-2`, the date, the head).
 - **Never put a password on a command line.** Use `--password-stdin`.
 - **Exit 3 means the outcome is unknown.** Read the state (`branch get`,
   `workspace status`) before running the call again.

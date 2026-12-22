@@ -25,7 +25,7 @@ assignment. Earlier wording of these guides is in the
 | No AI tool or bot is credited as a commit author or co-author | [§4](#4-code-build-and-docs) |
 | A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
-| Developing inside LayerFS: keep every task Branch as the record; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
+| Developing inside LayerFS: keep every Branch as the record, plumbing included; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
 
 ## Layers
 
@@ -282,11 +282,13 @@ inside LayerFS, do not remove finished task, probe, measurement or build
 Branches and do not run `store compact`, unless the owner asks. Clean up
 what is not a record: unmount Workspaces (`--discard` for throwaway build
 output), and remove your own containers, volumes and other scratch
-resources. A removed Branch is only soft-removed until the next
-compaction: fork a new Branch from its head Commit to bring it back (the
-old name stays taken until compaction). The plumbing Branches that the
-skill's sync and publish steps remove (`sync-`, `-pub`, `push-`, `pr-`) are
-not records.
+resources. Keep every Branch, plumbing included (`sync-`, `-pub`, `push-`, `pr-`,
+`check-`, probes): Branches are the record for later audit and analysis, and
+keeping one costs no space (a removed one stays in the Store until
+compaction anyway). A new step takes a fresh name. A removed Branch is only
+soft-removed until the next compaction, but no call brings it back: `branch
+fork --at` takes only a Commit in a live Branch's history, and the old name
+stays taken. Restoring one is the owner's, in the Store's database.
 
 Lessons are short rules learned in merged work or measured findings; the
 [lesson index](docs/lesson/README.md) lists them by category and by symptom.

@@ -13,14 +13,18 @@
 //!   whose bytes differ is unlinked and created again (a new inode), a path
 //!   only in V1 is removed, a path only in V2 is created.
 //!
-//! Each Commit prints `BENCH_COMMIT` (wall, stored bytes, packs), one
+//! One `BENCH_DIAGNOSTIC` line names the wave caps of a handle this build
+//! opens and that no row of the run is admission-eligible: nothing here
+//! enforces or checks a cache state. Each Commit prints `BENCH_COMMIT`
+//! (wall, stored bytes, packs, and the resident set of this process in kB
+//! when the Commit began and the peak it reached, `null` off Linux), one
 //! `BENCH_PHASE` line per Commit phase (wall summed over its calls, from the
 //! phase marks, which every phase reaches), one `BENCH_NODE` line per timing
 //! node name (wall summed over the recorded tree, which keeps at most 1,024
 //! nodes, so later nodes may be missing: `BENCH_TREE` says when), the
 //! Store's storage diagnostics and `BENCH_SAVE`: the Save's stage walls
-//! and selection profile, with its locates by call site and packer lookups
-//! (#414).
+//! and selection profile, with its locates by call site, packer lookups and
+//! the waves each bound ended (#414, #346).
 use layerfs_content::filesystem::PathName;
 use layerfs_history::{
     BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
@@ -81,6 +85,11 @@ fn postgresql_commit_bench() {
         .unwrap();
         let overlay = dir.join("overlay");
         std::fs::create_dir_all(&overlay).unwrap();
+        // As a daemon assembles it: merges and Saves spill beside the
+        // overlay (#414).
+        opened
+            .store
+            .set_merge_scratch(layerfs_persistence::MergeScratch::local(overlay.clone()));
         let owner = Owner::start(
             &overlay.join("overlay.sqlite"),
             layerfs_overlay::ProfileConfig::default(),
@@ -303,6 +312,11 @@ fn initialize(dir: &Path, selection: &PostgresSelection) -> BranchId {
     let handles =
         PostgresHandles::create(selection, StoragePolicy::frozen_default(), &catalog()).unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
+    let capacities = storage.capacities();
+    println!(
+        "BENCH_DIAGNOSTIC {{\"admission_eligible\":false,\"cache\":\"unchecked\",\"batch_objects\":{},\"batch_bytes\":{}}}",
+        capacities.batch_objects, capacities.batch_bytes
+    );
     let source = dir.join("source");
     std::fs::create_dir_all(&source).unwrap();
     let initialized = Timing::disabled("init", |timing| {
@@ -486,6 +500,7 @@ fn commit(workspace: &BoundWorkspace, label: &str) {
             })
             .unwrap()
     };
+    let (rss_reset, rss_reset_ok) = resident_reset();
     let started = Instant::now();
     let outcome = workspace.commit_captured(&CommitOptions {
         caller: None,
@@ -495,6 +510,11 @@ fn commit(workspace: &BoundWorkspace, label: &str) {
         writeback: false,
     });
     let wall = started.elapsed();
+    let rss_hwm = if rss_reset_ok {
+        status_kb("VmHWM:")
+    } else {
+        "null".to_owned()
+    };
     let process_after = process_cpu();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     sampler.join().unwrap();
@@ -504,9 +524,10 @@ fn commit(workspace: &BoundWorkspace, label: &str) {
     let reports = recording.finish();
     let success = outcome.unwrap_or_else(|f| panic!("{label}: {f}"));
     println!(
-        "BENCH_COMMIT {{\"step\":\"{label}\",\"ms\":{:.0},\"inserted\":{},\"packs\":{},\"stored\":{},\"metadata\":{}}}",
+        "BENCH_COMMIT {{\"step\":\"{label}\",\"ms\":{:.0},\"inserted\":{},\"reused\":{},\"packs\":{},\"stored\":{},\"metadata\":{},\"rss_reset_kb\":{rss_reset},\"rss_hwm_kb\":{rss_hwm}}}",
         ms(wall),
         success.saved.inserted,
+        success.saved.reused,
         success.saved.packs,
         success.saved.stored_bytes,
         success.saved.metadata_bytes
@@ -564,6 +585,25 @@ fn commit(workspace: &BoundWorkspace, label: &str) {
     if let Some(namespace) = &success.namespace {
         println!("BENCH_CONSTRUCTION {label} {:?}", namespace.work);
     }
+}
+
+/// One field of this process's `/proc/self/status` in kB, or `null`.
+fn status_kb(field: &str) -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix(field)
+                    .and_then(|rest| rest.split_whitespace().next().map(str::to_owned))
+            })
+        })
+        .unwrap_or_else(|| "null".to_owned())
+}
+
+/// The resident set now (kB) and whether the peak counter restarted from it.
+fn resident_reset() -> (String, bool) {
+    let reset_ok = std::fs::write("/proc/self/clear_refs", "5").is_ok();
+    (status_kb("VmRSS:"), reset_ok)
 }
 
 /// This process's user plus system clock ticks, ended threads included.

@@ -166,6 +166,27 @@ impl MergeScratch {
         self.directory.as_deref().ok()
     }
 
+    /// Where a Save spills the packs it drops from memory (#414): this
+    /// scratch's folder, one private file per Save (`pack_spill.rs`); `None`
+    /// without a usable folder, so a Save keeps no pack past memory.
+    pub fn pack_spills(&self) -> Option<Arc<dyn layerfs_storage::port::PackSpills>> {
+        self.pack_spills_within(layerfs_storage::policy::SPILL_PROCESS_BYTES)
+    }
+
+    /// [`Self::pack_spills`], with Saves spilling only while every pack
+    /// spill in the process holds at most `process_bytes` of the budget
+    /// (`SPILL_PROCESS_BYTES` there).
+    pub(crate) fn pack_spills_within(
+        &self,
+        process_bytes: usize,
+    ) -> Option<Arc<dyn layerfs_storage::port::PackSpills>> {
+        let directory = self.directory.as_ref().ok()?.clone();
+        Some(Arc::new(crate::storage::pack_spill::PackSpillFolder {
+            directory,
+            process_bytes,
+        }))
+    }
+
     /// One merge's records, resident until they pass the bound.
     pub fn begin(&self) -> MergeRecords {
         MergeRecords {

@@ -256,10 +256,12 @@ impl Walk<'_, '_> {
             plan,
             writer.timing,
         )?;
-        // Path, then kind with a mode conflict last, then hunks: several
-        // conflicts at one path keep one order whichever side the merge
-        // walks, and today's (the content decision, then the metadata merge).
-        let order = |c: &super::Conflict| (c.kind == ConflictKind::Mode, c.kind);
+        // Path, then kind with the metadata conflicts last, then hunks:
+        // several conflicts at one path keep one order whichever side the
+        // merge walks, and today's (the content decision, then the metadata
+        // merge).
+        let metadata = |kind| matches!(kind, ConflictKind::Mode | ConflictKind::Attribute);
+        let order = |c: &super::Conflict| (metadata(c.kind), c.kind);
         decider
             .conflicts
             .sort_by(|x, y| (&x.path, order(x), &x.hunks).cmp(&(&y.path, order(y), &y.hunks)));

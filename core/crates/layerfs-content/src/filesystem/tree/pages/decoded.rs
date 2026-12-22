@@ -190,7 +190,7 @@ pub(crate) fn pages(
     if missing.is_empty() {
         return Ok(found.into_iter().flatten().collect());
     }
-    let canonical = reader.read_canonical_batch(&missing)?;
+    let canonical = reader.read_canonical_shared_batch(&missing)?;
     if canonical.len() != missing.len() {
         return Err(ContentError::BatchCardinality {
             requested: missing.len(),

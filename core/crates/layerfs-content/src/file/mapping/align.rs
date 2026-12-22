@@ -16,6 +16,7 @@
 //! advisory: Storage decides whether a delta against it is stored.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::error::ContentResult;
 use crate::file::cdc::MAXIMUM_CHUNK_BYTES;
@@ -23,8 +24,9 @@ use crate::file::mapping::node::FileState;
 use crate::file::mapping::walk::{MappingWalk, SinglePage};
 use crate::object::ObjectId;
 
-/// Acquires one mapping page: its identity, and whether it is the tree's root.
-pub(crate) type ReadPage<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Vec<u8>>;
+/// Acquires one mapping page, as the body its reader shares: its identity,
+/// and whether it is the tree's root.
+pub(crate) type ReadPage<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Arc<Vec<u8>>>;
 
 /// Old extents held ahead of the alignment, for finding the next unchanged
 /// chunk after an insert or a delete.

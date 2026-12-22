@@ -384,9 +384,11 @@ impl State<'_> {
         let reply = std::thread::Builder::new()
             .name("layerfs-save-publish".to_owned())
             .spawn(move || {
+                let started = std::time::Instant::now();
                 let published = peer.publish_captured_after(&sent, after);
+                let wall_ns = started.elapsed().as_nanos() as u64;
                 let _ = done.send(published.is_ok());
-                published
+                published.map(|row| (row, wall_ns))
             });
         let reply = match reply {
             Ok(reply) => reply,
@@ -424,7 +426,18 @@ impl State<'_> {
             flight.wait()
         };
         self.storage.source.release_held_one(flight.key);
-        let result = self.written(result)?;
+        // A failed or uncertain flight is never counted as published.
+        let result = match result {
+            Ok((row, wall_ns)) => {
+                let row = self.written(Ok(row))?;
+                self.profile.off_thread.publish_ns =
+                    self.profile.off_thread.publish_ns.saturating_add(wall_ns);
+                self.profile.off_thread.published =
+                    self.profile.off_thread.published.saturating_add(1);
+                row
+            }
+            Err(error) => self.written(Err(error))?,
+        };
         let batch = std::mem::take(&mut flight.batch);
         let members = std::mem::take(&mut flight.members);
         self.settle(&batch, &members, &result.lost)
@@ -479,10 +492,36 @@ impl State<'_> {
                 }
             }
         }
+        // The FULL files this Save admitted to the ring, and their packs:
+        // those its ring rows name and, as a wave split over several
+        // publications carries its rows in the last, those rows still to
+        // be published name (#1382). A pack goes with its first member, so
+        // its others may come in a later part: its ring members are found
+        // among all of the wave's. Without them, an earlier part's FULL
+        // files are located alone and their packs read back when proposed
+        // as bases.
+        let mut ringed = BTreeSet::new();
+        let mut ring_packs = BTreeSet::new();
+        {
+            let carried: BTreeSet<ObjectId> =
+                batch.objects.iter().map(|row| row.object_id).collect();
+            let pending = self.signatures.borrow();
+            for row in batch.signatures.iter().chain(pending.values()) {
+                let id = row.object_id;
+                if carried.contains(&id) {
+                    ringed.insert(id);
+                }
+                if let Some((location, _, _)) = members.get(&id) {
+                    if location.base.is_none() && !lost.contains(&id) {
+                        ring_packs.insert(location.pack_id);
+                    }
+                }
+            }
+        }
         let source = &self.storage.source;
         let keep_payloads = self.captured_output && source.metadata.batched_chain_reads();
-        source.published(batch, &lost, keep_payloads)?;
-        source.keep_ring_winners(batch, &lost);
+        source.published(batch, &lost, keep_payloads, &ring_packs)?;
+        source.keep_ring_winners(batch, &lost, &ringed);
         counted(&mut self.outcome, batch, members, &lost);
         // A wave settles after later waves were prepared, which may have put
         // a newer row in the same slot: that one is still to be published.
@@ -505,7 +544,7 @@ pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, boo
 
 /// A captured wave sent on the publication peer, not yet acknowledged.
 pub(crate) struct InFlight {
-    reply: Option<std::thread::JoinHandle<Result<Published, PersistenceError>>>,
+    reply: Option<std::thread::JoinHandle<Result<(Published, u64), PersistenceError>>>,
     batch: Publication,
     members: Members,
     /// The publication peer it was sent on, and its held key.
@@ -514,7 +553,7 @@ pub(crate) struct InFlight {
 }
 impl InFlight {
     /// The publication's outcome; unknown if its thread ended without one.
-    pub(crate) fn wait(&mut self) -> Result<Published, PersistenceError> {
+    pub(crate) fn wait(&mut self) -> Result<(Published, u64), PersistenceError> {
         match self.reply.take().map(std::thread::JoinHandle::join) {
             Some(Ok(result)) => result,
             _ => Err(PersistenceError::Uncertain),

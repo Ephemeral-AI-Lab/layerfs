@@ -216,7 +216,7 @@ impl Hints<'_, '_, '_> {
         let active = self.active;
         let read = &mut |page: ObjectId, _root: bool| {
             base.reader()
-                .read_canonical_scoped(page, active.child("mapping.predecessor"))
+                .read_canonical_shared_scoped(page, active.child("mapping.predecessor"))
         };
         aligner.offer(start, len, id, read)
     }
@@ -232,7 +232,7 @@ impl Hints<'_, '_, '_> {
         }
         let canonical = base
             .reader()
-            .read_canonical_scoped(base.root(), self.active.child("mapping.predecessor"))?;
+            .read_canonical_shared_scoped(base.root(), self.active.child("mapping.predecessor"))?;
         match crate::file::classify(&canonical)? {
             FileContent::Chunked(state) => {
                 self.state = Some(state);
@@ -258,7 +258,7 @@ impl Hints<'_, '_, '_> {
         let active = self.active;
         crate::file::mapping::PageHints::collect(&state, &mut |page, _| {
             base.reader()
-                .read_canonical_scoped(page, active.child("mapping.predecessor"))
+                .read_canonical_shared_scoped(page, active.child("mapping.predecessor"))
         })
         .map(Some)
     }

@@ -1,6 +1,6 @@
-//! The daemon's half of a traced reply: Commit storage and construction
-//! receipts and kernel opcode counts. Phase timing and SQL work are the Store
-//! service's ([`layerfs_store_service::telemetry`]).
+//! The daemon's half of a traced reply: Commit storage, construction and
+//! Save receipts and kernel opcode counts. Phase timing and SQL work are the
+//! Store service's ([`layerfs_store_service::telemetry`]).
 use crate::workspace::{Failure, Success};
 use layerfs_protocol::sdk::SdkValue;
 pub(crate) use layerfs_store_service::telemetry::{delta, sql, sql_values};
@@ -10,8 +10,8 @@ use layerfs_telemetry::timer::TimingReport;
 
 /// The telemetry of one traced request: its timing, its Store SQL work, the
 /// Workspace's kernel opcode counts when given, the Commit's storage
-/// diagnostics and construction receipt when it committed, and the failed
-/// diagnostic write, if any.
+/// diagnostics, construction receipt and Save work when it committed, and the
+/// failed diagnostic write, if any.
 pub(crate) fn value(
     reports: Vec<TimingReport>,
     outcome: &Result<Success, Failure>,
@@ -22,7 +22,7 @@ pub(crate) fn value(
     for (name, value) in [("sql", sql), ("delta", delta), ("fuse", fuse)] {
         fields.extend(value.map(|value| (name.to_owned(), value)));
     }
-    let (namespace, storage) = crate::application::commit_parts(outcome);
+    let (namespace, storage, save) = crate::application::commit_parts(outcome);
     if let Some(storage) = storage {
         fields.push((
             "storage".to_owned(),
@@ -38,6 +38,18 @@ pub(crate) fn value(
             named(
                 &NAMESPACE_FIELDS,
                 &crate::application::namespace_values(&work),
+            ),
+        ));
+    }
+    if let Some(save) = save {
+        let handoff = namespace
+            .map(|namespace| namespace.handoff)
+            .unwrap_or_default();
+        fields.push((
+            "save".to_owned(),
+            named(
+                &SAVE_FIELDS,
+                &crate::application::save_values(save, handoff),
             ),
         ));
     }
@@ -168,8 +180,52 @@ pub(crate) const STORAGE_FIELDS: [&str; 42] = [
     "forced_seals",
 ];
 
+/// The Commit Save work, in observation section 40 order.
+pub(crate) const SAVE_FIELDS: [&str; 40] = [
+    "begin_calls",
+    "begin_wall_ns",
+    "membership_calls",
+    "membership_wall_ns",
+    "admission_calls",
+    "admission_wall_ns",
+    "flush_calls",
+    "flush_wall_ns",
+    "publication_calls",
+    "publication_wall_ns",
+    "metadata_calls",
+    "metadata_wall_ns",
+    "pack_reserve_calls",
+    "pack_reserve_wall_ns",
+    "ordinal_reserve_calls",
+    "ordinal_reserve_wall_ns",
+    "finish_close_calls",
+    "finish_close_wall_ns",
+    "handoff_accept_ns",
+    "handoff_wait_ns",
+    "handoff_blocked_ns",
+    "handoff_read_wait_ns",
+    "full_ns",
+    "delta_ns",
+    "group_ns",
+    "stored_records",
+    "resolve_cost_ns",
+    "resolve_eligible_ns",
+    "resolve_acquire_ns",
+    "diag_probe_ns",
+    "off_thread_encode_ns",
+    "off_thread_wait_ns",
+    "off_thread_publish_ns",
+    "off_thread_published",
+    "locates",
+    "locate_ns",
+    "pack_reads",
+    "pack_read_ns",
+    "group_reads",
+    "group_read_ns",
+];
+
 /// The Commit captured namespace work, in observation section 15 order.
-pub(crate) const NAMESPACE_FIELDS: [&str; 47] = [
+pub(crate) const NAMESPACE_FIELDS: [&str; 48] = [
     "inode_rows",
     "entry_rows",
     "inode_pages",
@@ -217,4 +273,5 @@ pub(crate) const NAMESPACE_FIELDS: [&str; 47] = [
     "backing_calls",
     "backing_keys",
     "backing_ns",
+    "file_chunk_ns",
 ];

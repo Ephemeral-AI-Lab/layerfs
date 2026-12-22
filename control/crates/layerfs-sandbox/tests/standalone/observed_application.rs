@@ -7,17 +7,19 @@ mod daemon_binary;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_history::WorkspaceId;
-use layerfs_protocol::daemon::{Reply, Request};
+use layerfs_protocol::daemon::{Answer, Call, CommitControl, Reply, Request, WorkspaceToken};
 use layerfs_protocol::{
     duplex,
     provision::{
         daemon_setup::{DaemonLimits, DaemonSetup},
         manifest::StoreManifest,
     },
+    sdk::SdkValue,
 };
 #[cfg(target_os = "linux")]
 use layerfs_protocol::{DaemonStore, KernelRoute};
 use layerfs_sandbox::internal::Control;
+use layerfs_sandbox::route::daemon::workspace::CommitReply;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
@@ -231,18 +233,92 @@ fn resource_and_output_failure_preserve_original_status_reply() {
     f.cleanup();
 }
 
-/// The Store's own count of serial reservation attempts, from the newest
-/// observation in the daemon's log (section 8, fifth value).
-fn serial_reservations(log: &Path) -> u64 {
+/// `workspace commit --detail` (`WorkspaceApi::commit_traced`): the daemon
+/// answers a traced Commit as `Reply::Observed` on the real control channel,
+/// and the facade returns the Commit's own reply and its telemetry.
+#[test]
+fn a_traced_commit_is_answered_with_its_telemetry() {
+    support::shared_control();
+    let f = support::Fixture::new("observed-traced-commit", None);
+    let log = f.directory.join("commit.log");
+    let (process, _address, mut control) = start(&f, File::create(&log).unwrap());
+    let bound = layerfs_sandbox::internal::workspace(&mut control)
+        .bind(
+            WorkspaceId::from_authority([131; 32]).unwrap(),
+            f.project.branch.branch.id,
+        )
+        .unwrap();
+    let (reply, telemetry) = layerfs_sandbox::internal::workspace(&mut control)
+        .commit_traced(
+            CommitControl {
+                token: bound.token,
+                force: false,
+                message: None,
+                caller: None,
+                expected: None,
+            },
+            [29; 32],
+        )
+        .unwrap();
+    assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+    let Some(SdkValue::Map(fields)) = telemetry else {
+        panic!("the daemon answered no telemetry")
+    };
+    assert!(
+        fields.iter().any(|(name, _)| name == "timing"),
+        "{fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(name, _)| name == "diagnosticError"),
+        "{fields:?}"
+    );
+    drop(control);
+    drop(process);
+    f.cleanup();
+}
+
+/// The newest row of `section` in the daemon's observation log.
+fn section(log: &Path, section: u64) -> Vec<u64> {
     let text = fs::read_to_string(log).unwrap();
     let row = text
         .lines()
         .filter(|line| {
-            line.starts_with("{\"layerfs_observation\":1,") && number(line, "section") == 8
+            line.starts_with("{\"layerfs_observation\":1,") && number(line, "section") == section
         })
         .next_back()
-        .expect("a Store row in the observation");
-    values(row)[4]
+        .expect("the row in the observation");
+    values(row)
+}
+/// The Store's own count of serial reservation attempts, from the newest
+/// observation in the daemon's log (section 8, fifth value).
+fn serial_reservations(log: &Path) -> u64 {
+    section(log, 8)[4]
+}
+/// Waits, bounded, until two consecutive Status replies show nothing received
+/// or admitted and no request completed in between: an Unmount is admitted
+/// on a quiet connection. Never a repeated attempt.
+fn quiet(control: &mut Control, token: WorkspaceToken) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut last = None;
+    loop {
+        let work = layerfs_sandbox::internal::workspace(control)
+            .status(token)
+            .unwrap()
+            .kernel
+            .unwrap()
+            .work
+            .unwrap();
+        let now = (work.active, work.completed);
+        if work.active == 0 && last == Some(now) {
+            return;
+        }
+        last = Some(now);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the connection did not become quiet: {work:?}"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 /// Never leaves a kernel mount behind: one lazy umount(8), launched and
 /// reaped here, of a directory that is still a mount point.
@@ -346,27 +422,7 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
             "LOW_WATER application route={route} configured={low_water}: store serial_reservations after 0..3 creates={counts:?} serials={serials:?}"
         );
         // Unmount is admitted on a quiet connection: observe, bounded.
-        let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let mut last = None;
-        loop {
-            let work = layerfs_sandbox::internal::workspace(&mut control)
-                .status(bound.token)
-                .unwrap()
-                .kernel
-                .unwrap()
-                .work
-                .unwrap();
-            let now = (work.active, work.completed);
-            if work.active == 0 && last == Some(now) {
-                break;
-            }
-            last = Some(now);
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the connection did not become quiet: {work:?}"
-            );
-            thread::sleep(Duration::from_millis(2));
-        }
+        quiet(&mut control, bound.token);
         layerfs_sandbox::internal::workspace(&mut control)
             .unmount(bound.token, false)
             .unwrap();
@@ -465,5 +521,107 @@ fn startup_refuses_a_serial_low_water_at_or_above_the_refill_window() {
         );
         assert!(!overlay.exists(), "an engine was created");
     }
+    f.cleanup();
+}
+
+/// #343: a traced Commit of a file with bytes is observed twice. The log's
+/// section 15 ends with the whole-file chunk wall and its section 40 holds
+/// the Save's stage walls and both threads' hand-off walls; the reply's
+/// telemetry carries the same Save work under `save`.
+#[test]
+fn a_traced_commit_reports_its_save_and_handoff_walls() {
+    support::shared_control();
+    use std::os::unix::{fs::MetadataExt, process::CommandExt};
+    let f = support::Fixture::new("observed-commit-save", None);
+    // The fixture directory is private to the daemon; the mount home that
+    // the command identity must reach is beside it.
+    let mounts = std::env::temp_dir().join(format!(
+        "layerfs-observed-commit-mounts-{}",
+        std::process::id()
+    ));
+    let log = f.directory.join("commit.log");
+    let (process, address, mut control, _) = start_with(
+        &f,
+        File::create(&log).unwrap(),
+        Deployment {
+            overlay: f.directory.join("overlay/overlay.sqlite"),
+            mounts: mounts.clone(),
+            serial_low_water: 0,
+            existing_store: None,
+        },
+    );
+    let bound = layerfs_sandbox::internal::workspace(&mut control)
+        .bind(
+            WorkspaceId::from_authority([160; 32]).unwrap(),
+            f.project.branch.branch.id,
+        )
+        .unwrap();
+    let ready = layerfs_sandbox::internal::workspace(&mut control)
+        .attach(bound.token)
+        .unwrap();
+    let guard = MountGuard(ready.directory.clone());
+    let written = Command::new("bash")
+        .arg("-c")
+        .arg("printf 'observed commit bytes\\n%.0s' {1..20000} > made.bin")
+        .current_dir(&ready.directory)
+        .uid(65534)
+        .gid(65534)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{:?}", written.status);
+    let made = fs::symlink_metadata(Path::new(&ready.directory).join("made.bin")).unwrap();
+    assert!(made.len() == 22 * 20_000 && made.uid() == 65534, "{made:?}");
+    // Sent and read on the wire of a second connection: what the daemon
+    // answers, before any facade takes it apart.
+    let call = Call {
+        id: 7,
+        request: Request::Observed {
+            scope: [23; 32],
+            request: Box::new(Request::Commit(CommitControl {
+                token: bound.token,
+                force: false,
+                message: None,
+                caller: None,
+                expected: None,
+            })),
+            traced: true,
+        },
+    };
+    let mut tracer = connect(address);
+    tracer.send.send(&call.encode().unwrap()).unwrap();
+    let answer = Answer::decode(tracer.receive.receive().unwrap()).unwrap();
+    assert_eq!(answer.id, call.id);
+    let Reply::Observed { reply, telemetry } = answer.reply else {
+        panic!("not an observed reply");
+    };
+    assert!(matches!(*reply, Reply::Committed(_)), "{reply:?}");
+    let Some(SdkValue::Map(save)) = telemetry.get("save") else {
+        panic!("{telemetry:?}");
+    };
+    assert_eq!(save.len(), 40);
+    assert!(telemetry.get("diagnosticError").is_none(), "{telemetry:?}");
+    let namespace = section(&log, 15);
+    let save = section(&log, 40);
+    println!("COMMIT_SAVE namespace={namespace:?} save={save:?}");
+    assert_eq!(namespace.len(), 48);
+    assert!(namespace[47] > 0, "file_chunk_ns: {namespace:?}");
+    assert_eq!(save.len(), 40);
+    assert_eq!(save[0], 1, "begin_calls: {save:?}");
+    assert!(
+        save[1] > 0 && save[18] > 0,
+        "begin_wall_ns and handoff_accept_ns: {save:?}"
+    );
+    quiet(&mut control, bound.token);
+    layerfs_sandbox::internal::workspace(&mut control)
+        .unmount(bound.token, false)
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        control.call(Request::EndSession).unwrap(),
+        Reply::SessionEnded
+    );
+    drop(process);
+    fs::remove_dir(&mounts).unwrap();
     f.cleanup();
 }

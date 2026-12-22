@@ -205,7 +205,7 @@ pub(crate) fn merged(input: &mut Reader<'_>) -> Result<MergedCommit, ControlErro
     })
 }
 
-const KINDS: [ConflictKind; 9] = [
+const KINDS: [ConflictKind; 10] = [
     ConflictKind::Content,
     ConflictKind::AddAdd,
     ConflictKind::ModifyDelete,
@@ -215,6 +215,7 @@ const KINDS: [ConflictKind; 9] = [
     ConflictKind::Markers,
     ConflictKind::Mode,
     ConflictKind::TooLarge,
+    ConflictKind::Attribute,
 ];
 
 pub(crate) fn put_lines(out: &mut Writer, lines: &[String]) -> Result<bool, ControlError> {
@@ -325,7 +326,7 @@ pub(crate) fn report(input: &mut Reader<'_>) -> Result<ConflictReport, ControlEr
     for _ in 0..count {
         let path = input.text(TEXT_FIELD_LIMIT)?;
         let kind = match input.byte()? {
-            index @ 1..=9 => KINDS[index as usize - 1],
+            index @ 1..=10 => KINDS[index as usize - 1],
             _ => return Err(ControlError("conflict kind")),
         };
         let hunks = u16::from_be_bytes(input.array()?);

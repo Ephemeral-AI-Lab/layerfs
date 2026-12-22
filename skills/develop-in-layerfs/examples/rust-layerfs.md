@@ -66,7 +66,6 @@ MS= MT=
 give_up() {
   [ -n "$MS" ] && layerfs workspace unmount --caller <caller> <sandbox>:<build>-src --discard
   [ -n "$MT" ] && layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
-  layerfs branch remove --caller <caller> <project> "$M"
   exit "${1:-1}"
 }
 layerfs branch fork --caller <caller> <project> "$M" main --at "$H" || exit
@@ -87,7 +86,6 @@ MS=
 # prune old variants (below), then:
 layerfs workspace commit --caller <caller> <sandbox>:<build>-target -m "main build, source $SRC" || give_up
 layerfs workspace unmount --caller <caller> <sandbox>:<build>-target --discard
-layerfs branch remove --caller <caller> <project> "$M"
 ```
 
 - `<built>` is the `source` in `<build>`'s last Commit message; skip the
@@ -96,13 +94,11 @@ layerfs branch remove --caller <caller> <project> "$M"
   paths, stops the block before it builds. Past 1000 paths, page with
   `--cursor` or clean the target.
 - `give_up` unmounts only what this block mounted (`MS`, `MT`: a mount
-  refused `Exists` belongs to someone else) and removes the plumbing
-  Branch. After a failed build or clippy it exits with the build's code and
+  refused `Exists` belongs to someone else); the plumbing Branch stays. After a failed build or clippy it exits with the build's code and
   saves nothing: never save a build you did not see pass, and `<build>`
   keeps the last good build. A refused `workspace commit` also gives up.
-- The plumbing Branch is named after `main`'s head and the time: a removed
-  name stays taken until the Store is compacted, so a retry after a failed
-  build needs a new name.
+- The plumbing Branch is named after `main`'s head and the time: it is
+  kept, so a retry after a failed build needs a new name.
 - Clippy's flags are the gate's: a different flag rechecks every crate.
 - **Prune old variants before the commit:** keep the executables
   `cargo test --locked --workspace --tests --no-run --message-format=json`

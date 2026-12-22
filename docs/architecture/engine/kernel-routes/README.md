@@ -88,11 +88,11 @@ stops: a stopped mount starts nothing new and still gives back what it holds.
 | Type or module | Kernel requests | Source |
 | --- | --- | --- |
 | `KernelRead` | LOOKUP, GETATTR, OPEN, OPENDIR; holds nothing after its visits (a LOOKUP also carries the directory it named, and a refused LOOKUP the directory row its own job read) | [`lookup.rs`](../../../../engine/crates/layerfs-vfs/src/requests/lookup.rs) |
-| `KernelData` | READ, READLINK | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/requests/read.rs) |
+| `KernelData` | READ, READLINK; one reply body: a resident whole file's or a single chunk's slice of the cached body, or bytes the reply owns (a local window, a link target, a multi-part chunked range flattened for the single-slice reply). Dropping it, after the reply or without one, releases the body (layerfs-project#393) | [`read.rs`](../../../../engine/crates/layerfs-vfs/src/requests/read.rs) |
 | `KernelMutation` | Every changing request; holds one `Publication` ticket until `replied` | [`mutation.rs`](../../../../engine/crates/layerfs-vfs/src/requests/mutation.rs) |
 | `DirectoryStream` | READDIR; only accepted names become valid offsets | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/requests/directory.rs) |
 | `create` | CREATE, MKNOD (regular only), MKDIR, SYMLINK; mode masked to `0o7777` | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/requests/create.rs) |
-| `write` | WRITE at the kernel's offset (at most `WRITE_WINDOW`); SETATTR of mode, size, mtime | [`write.rs`](../../../../engine/crates/layerfs-vfs/src/requests/write.rs) |
+| `write` | WRITE at the kernel's offset (at most `WRITE_WINDOW`); SETATTR of mode, size, mtime; `time` converts any instant of an `i64` second and a nanosecond in `[0, 10^9)` exactly, `(i64::MIN, 0)` included (only FUSE sends times before 1970: NFSv3 seconds are unsigned) | [`write.rs`](../../../../engine/crates/layerfs-vfs/src/requests/write.rs) |
 | `link`, `remove`, `rename` | Rename flag `0` replaces, `1` (no-replace) does not, any other is `Invalid` | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/requests/rename.rs) |
 | `flush` | FLUSH, FSYNC, FSYNCDIR: `Synchronize::NotImplemented`; nothing is buffered in the daemon (on a writeback mount the kernel writes its dirty pages out before it would send them) | [`flush.rs`](../../../../engine/crates/layerfs-vfs/src/requests/flush.rs) |
 | `unsupported` | xattrs, ACCESS, READDIRPLUS, locks, BMAP, IOCTL, POLL, LSEEK, FALLOCATE, COPY_FILE_RANGE: `Absent::NotImplemented`; FIFOs, sockets, devices and foreign uid/gid: `NotPermitted` | [`unsupported.rs`](../../../../engine/crates/layerfs-vfs/src/requests/unsupported.rs) |

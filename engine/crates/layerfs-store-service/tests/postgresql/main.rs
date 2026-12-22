@@ -9,6 +9,7 @@ mod custody;
 mod fault_proxy;
 mod interleave;
 mod open;
+mod pack_spill;
 mod phase_attribution;
 mod readdirplus_window;
 mod reader_idle;

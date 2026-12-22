@@ -2,7 +2,8 @@
 //! makes the `layerfs` schema in an empty database and records it as a
 //! Store with its user, its password saved in the home's secret folder and
 //! put into the URL per call; Init writes a project into it; Store calls
-//! then run on it; a connect of the connected Store keeps its login;
+//! then run on it; a connect of the connected Store keeps its login, and
+//! records a project another home made in it since (#1372);
 //! disconnect forgets it and its password and keeps its data, and a second
 //! connect finds the project. The same database under a second name is
 //! `Exists`, by the id in its schema. A Store of schema version 3 (#776
@@ -164,6 +165,68 @@ fn connect_read_and_disconnect() {
         ],
     );
     assert_eq!(updated.get_text("outcome"), Some("updated"), "{updated:?}");
+    assert_eq!(
+        updated.get("projects"),
+        Some(&SdkValue::Null),
+        "{updated:?}"
+    );
+    // a second home on the same database makes a project (#1372): this home
+    // has no record of it until it connects the Store again
+    let other_home = tempdir("other-home");
+    home::open(&other_home).unwrap();
+    ok(
+        &other_home,
+        "store.connect",
+        &with_login(&[("store", t("pg")), ("url", t(&url))]),
+    );
+    let made_folder = tempdir("made-folder");
+    std::fs::write(made_folder.join("MADE.md"), "made by the other home\n").unwrap();
+    ok(
+        &other_home,
+        "project.init",
+        &[
+            ("project", t("pg/made")),
+            ("folder", t(&made_folder.display().to_string())),
+        ],
+    );
+    let read_made = [
+        ("project", t("pg/made")),
+        ("branch", t("main")),
+        ("path", t("/MADE.md")),
+    ];
+    assert_eq!(
+        call(&home, "file.read", &read_made).unwrap_err().0,
+        "NotFound"
+    );
+    assert!(!paths::project_record(&home, "pg", "made").exists());
+    let api_record = std::fs::read(paths::project_record(&home, "pg", "api")).unwrap();
+    let again = ok(
+        &home,
+        "store.connect",
+        &[
+            ("store", t("pg")),
+            ("url", t(&url)),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(again.get_text("outcome"), Some("updated"), "{again:?}");
+    assert_eq!(
+        again.get("projects"),
+        Some(&SdkValue::List(vec![t("made")])),
+        "{again:?}"
+    );
+    assert_eq!(
+        ok(&home, "file.read", &read_made).get_text("text"),
+        Some("made by the other home\n")
+    );
+    // a project already recorded is left as it is
+    assert_eq!(
+        std::fs::read(paths::project_record(&home, "pg", "api")).unwrap(),
+        api_record
+    );
+    ok(&other_home, "store.disconnect", &[("store", t("pg"))]);
+    let _ = std::fs::remove_dir_all(&other_home);
+    let _ = std::fs::remove_dir_all(&made_folder);
     // the same database under a second name (#533 review P1-15): by the
     // id in its schema, whatever the address says
     let alias = if url.contains("127.0.0.1") {
@@ -279,7 +342,7 @@ fn connect_read_and_disconnect() {
     );
     assert_eq!(
         again.get("projects"),
-        Some(&SdkValue::List(vec![t("api")])),
+        Some(&SdkValue::List(vec![t("api"), t("made")])),
         "the data stayed"
     );
     let kept = ok(
@@ -311,8 +374,13 @@ fn a_missing_database_is_a_refused_session() {
     let home = tempdir("missing");
     home::open(&home).unwrap();
     let (url, login) = login(&url);
-    let (server, _) = url.rsplit_once('/').unwrap();
-    let missing = format!("{server}/lfs_no_such_database");
+    // the same server and query (`sslmode`, say), another database
+    let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
+    let (server, _) = path.rsplit_once('/').unwrap();
+    let missing = match query {
+        "" => format!("{server}/lfs_no_such_database"),
+        query => format!("{server}/lfs_no_such_database?{query}"),
+    };
     let mut args = vec![("store", t("gone")), ("url", t(&missing))];
     args.extend(login);
     let args = SdkValue::Map(
@@ -421,6 +489,19 @@ fn an_old_format_store_answers_outdated_with_upgrade_as_its_fix() {
     let got = ok(&home, "project.get", &[("project", t("old/api"))]);
     let by = SdkValue::map([("store", t("old")), ("reason", t("outdated"))]);
     assert_eq!(got.get("blocked_by"), Some(&by), "{got:?}");
+    // a connect of it again is saved, records no projects and answers as
+    // before (#1372): `store upgrade` records them
+    let again = ok(
+        &home,
+        "store.connect",
+        &[
+            ("store", t("old")),
+            ("url", t(&address)),
+            ("detail", SdkValue::Bool(true)),
+        ],
+    );
+    assert_eq!(again.get_text("outcome"), Some("updated"), "{again:?}");
+    assert_eq!(again.get("projects"), Some(&SdkValue::Null), "{again:?}");
     layerfs_api::close_idle(std::time::Duration::ZERO);
     sql(
         &url,

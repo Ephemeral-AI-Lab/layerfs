@@ -1,7 +1,10 @@
-//! #65: a PostgreSQL Sandbox create's reach check reads the schema's binding
-//! and finds the project on one host session, before anything starts: a
-//! project the schema does not hold is `NoSuchProject`, and a record whose
-//! binding is another Store's is `Unavailable`, both as before. Needs
+//! #65: the reach check of a `workspace mount` that starts its Store's
+//! daemon in a PostgreSQL Sandbox (records layout 4: a Sandbox is bound to
+//! no project, so the check runs at the mount, not at `sandbox create`)
+//! reads the schema's binding and finds the project on one host session,
+//! before anything starts: a project the schema does not hold is
+//! `NoSuchProject`, and a record whose binding is another Store's is
+//! `Unavailable`. Needs
 //! LAYERFS_TEST_PG_URL (a server URL with its user and no password, to a
 //! database with no `layerfs` schema; the test leaves one behind) and
 //! LAYERFS_TEST_PG_PASSWORD (the Store's password); without them the
@@ -69,24 +72,62 @@ fn the_reach_check_finds_the_binding_and_the_project_on_one_session() {
         ],
     )
     .unwrap();
+    // Sandbox g1 on `native` as records layout 4 keeps it: an environment
+    // running no daemon, so a mount there starts its Store's
+    let sandbox = paths::sandbox_record(&home, "g1");
+    home::write_record(
+        &sandbox,
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("layout", SdkValue::Int(4)),
+            ("name", t("g1")),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("g1")),
+            ("created", SdkValue::Int(1)),
+            ("route", t("fuse")),
+            ("daemons", SdkValue::List(Vec::new())),
+        ]),
+    )
+    .unwrap();
+    let before = std::fs::read(&sandbox).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(paths::sandbox_dir(&home, "g1"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            // the entity lock every call on the Sandbox takes, not a start
+            .filter(|name| name != "lock")
+            .collect();
+        names.sort();
+        names
+    };
+    let held = names();
+    let mount = [
+        ("project", t("pg/ghost")),
+        ("branch", t("dev")),
+        ("sandbox", t("g1")),
+    ];
     // a project record whose project the schema does not hold
     home::write_record(
         &paths::project_record(&home, "pg", "ghost"),
         &SdkValue::map([("name", t("ghost"))]),
     )
     .unwrap();
-    let (code, message) = call(
-        &home,
-        "sandbox.create",
-        &[("project", t("pg/ghost")), ("name", t("g1"))],
-    )
-    .unwrap_err();
+    let (code, message) = call(&home, "workspace.mount", &mount).unwrap_err();
     assert_eq!(code, "NotFound", "{message}");
     assert_eq!(
         message, "no project ghost in the PostgreSQL Store's schema layerfs",
         "{message}"
     );
-    assert!(!paths::sandbox_dir(&home, "g1").exists(), "nothing started");
+    let nothing_started = || {
+        assert_eq!(
+            std::fs::read(&sandbox).unwrap(),
+            before,
+            "the Sandbox's record"
+        );
+        assert!(!paths::workspace_dir(&home, "g1").exists(), "no Workspace");
+        assert_eq!(names(), held, "nothing made in the Sandbox's folder");
+    };
+    nothing_started();
 
     // the same server under a record whose binding is another Store's
     let path = paths::store_record(&home, "pg");
@@ -100,12 +141,8 @@ fn the_reach_check_finds_the_binding_and_the_project_on_one_session() {
         &home::with_field(record, "binding", SdkValue::Bytes(binding)),
     )
     .unwrap();
-    let (code, message) = call(
-        &home,
-        "sandbox.create",
-        &[("project", t("pg/ghost")), ("name", t("g2"))],
-    )
-    .unwrap_err();
+    let (code, message) = call(&home, "workspace.mount", &mount).unwrap_err();
     assert_eq!(code, "Unavailable", "{message}");
     assert!(message.contains("holds another Store than pg"), "{message}");
+    nothing_started();
 }

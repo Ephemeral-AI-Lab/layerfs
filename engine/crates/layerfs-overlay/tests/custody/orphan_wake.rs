@@ -1,6 +1,7 @@
 //! An orphan parked behind a captured generation is woken when nothing awaits
 //! that generation any more: not by a capture that settles while a captured
-//! reader still holds it, and then by the reader's last release.
+//! reader still holds it, and then by the reader's last release. The layer a
+//! forgotten file leaves in a captured generation waits and wakes the same way.
 use crate::support::fixture as payload_support;
 
 use layerfs_overlay::*;
@@ -343,5 +344,128 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         assert_eq!(end.counts.inode_rows, 0);
         assert_eq!(end.counts.maintenance_targets, 0);
         db.close().unwrap();
+    }
+}
+
+/// One kernel reference on `serial`, which then exists as `inode`.
+fn look_up(db: &Overlay, mount: KernelMount, inode: Inode) {
+    let seen = db.observe_kernel_visit(mount, 1, None, Some(b"u"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode),
+            value: (),
+        })
+    });
+    assert!(seen.result.is_ok());
+}
+
+/// A file unlinked and forgotten once its generation is sealed, before any
+/// reader holds that generation: `settle` ends the capture, after the
+/// reader's release or, with `held`, before it. Its sealed row and every
+/// sealed byte stay until the later of the two, and nothing stays after.
+fn forgotten_before_the_reader(
+    label: &str,
+    seed: u8,
+    held: bool,
+    settle: impl Fn(&Overlay, Capture),
+) {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([seed; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let mut file = File::new(&db, source, 7, Vec::new());
+    // Several pages of maintenance: a part of it lost is a loss too.
+    let sealed: Vec<u8> = (0..300_000_u32).map(|at| at as u8 | 1).collect();
+    for (at, piece) in sealed.chunks(64 * 1024).enumerate() {
+        file.write(at as u64 * 64 * 1024, piece);
+    }
+    look_up(&db, mount, file.inode(sealed.len() as u64));
+    db.release_base_source(source).unwrap();
+
+    let capture = db.capture().unwrap();
+    let source = db.acquire_base_source(2).unwrap();
+    let mut removed = file.inode(sealed.len() as u64);
+    removed.nlink = 0;
+    let publication = db
+        .apply(
+            source,
+            &Changes {
+                inodes: vec![removed],
+                ..Changes::default()
+            },
+        )
+        .unwrap();
+    db.reply_attempted(publication).unwrap();
+    db.release_base_source(source).unwrap();
+    db.kernel_forget(mount, 7, 1).unwrap();
+    let parked = idle(&db);
+
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    let first = if held {
+        settle(&db, capture);
+        idle(&db)
+    } else {
+        true
+    };
+    let row = db.reader_inode(reader, 7).unwrap().map(|inode| inode.nlink);
+    let mut bytes = Vec::new();
+    while let Some(read) = db
+        .read_captured(reader, 7, bytes.len() as u64, 64 * 1024)
+        .unwrap()
+        .filter(|read| !read.data.is_empty())
+    {
+        assert!(read.span.is_none(), "{label}: a sealed byte is gone");
+        bytes.extend_from_slice(&read.data);
+    }
+    db.release_captured_reader(reader).unwrap();
+    let still = idle(&db);
+    if !held {
+        settle(&db, capture);
+    }
+    let settled = idle(&db);
+    let end = db.resources().unwrap();
+
+    assert_eq!(row, Some(1), "{label}: the sealed row stays");
+    assert!(bytes == sealed, "{label}: every sealed byte stays");
+    assert!(
+        parked && first && still && settled,
+        "{label}: every drain ends"
+    );
+    assert_eq!(
+        (
+            end.open.orphan_files,
+            end.counts.payload_cells,
+            end.counts.maintenance_targets
+        ),
+        (0, 0, 0),
+        "{label}: everything is reclaimed once the capture settles"
+    );
+}
+
+#[test]
+fn a_sealed_file_forgotten_before_its_reader_stays_until_the_install() {
+    for (seed, held) in [(174, false), (175, true)] {
+        forgotten_before_the_reader("install", seed, held, |db, capture| {
+            db.install(capture, [180; 32]).unwrap()
+        });
+    }
+}
+
+#[test]
+fn a_sealed_file_forgotten_before_its_reader_stays_until_the_failed_capture() {
+    for (seed, held) in [(176, false), (177, true)] {
+        forgotten_before_the_reader("failed capture", seed, held, |db, capture| {
+            db.resolve_failed_capture(capture).unwrap()
+        });
+    }
+}
+
+#[test]
+fn a_sealed_file_forgotten_before_its_reader_stays_until_the_closed_capture() {
+    for (seed, held) in [(178, false), (179, true)] {
+        forgotten_before_the_reader("closed capture", seed, held, |db, capture| {
+            db.close().unwrap();
+            db.release_closed_capture(capture).unwrap()
+        });
     }
 }

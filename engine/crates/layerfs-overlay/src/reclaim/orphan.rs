@@ -30,7 +30,7 @@ pub(crate) enum Next {
 /// job: a queue item's step starts from nothing.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Retiring {
-    /// No generation owner holds the layer. The job writes no such owner.
+    /// No capture or generation owner awaits the layer. The job writes none.
     free: bool,
     /// A step of this job selected fewer payload rows than a page and
     /// dropped them all: the layer holds no cell, and the job adds none.
@@ -252,7 +252,7 @@ impl Overlay {
                 .first()
                 .copied();
             if let Some(lower) = lower {
-                if self.orphan_source_awaited(lower.gen)? {
+                if self.generation_awaited(lower.gen)? {
                     let mut state = self.open.borrow_mut();
                     state.waits.put((lower.gen, serial), ());
                     return Ok(step(0, 0, Next::Held));
@@ -381,12 +381,12 @@ impl Overlay {
         let step = self.retire_layer(item.resource, item.target, None, page, &mut known)?;
         self.settle_item(item, step)
     }
-    /// One step of retiring layer `gen` of a serial: held by a generation
-    /// owner or by the serial's orphan, or a page of its cells or shrink
-    /// rows dropped, or its superseded row deleted. `orphan` is the serial's
-    /// orphan row when the caller holds it as this job left it. `known` is
-    /// what earlier steps of the same job established about the layer: a
-    /// fact it holds is not read again.
+    /// One step of retiring layer `gen` of a serial: held by an unsettled
+    /// capture, a captured reader or the serial's orphan, or a page of its
+    /// cells or shrink rows dropped, or its superseded row deleted. `orphan`
+    /// is the serial's orphan row when the caller holds it as this job left
+    /// it. `known` is what earlier steps of the same job established about
+    /// the layer: a fact it holds is not read again.
     fn retire_layer(
         &self,
         serial: i64,
@@ -395,7 +395,7 @@ impl Overlay {
         page: Page,
         known: &mut Retiring,
     ) -> OverlayResult<Step> {
-        if (!known.free && self.generation_held(gen)?)
+        if (!known.free && self.generation_awaited(gen)?)
             || match orphan {
                 Some(orphan) => orphan.holds(gen),
                 None => self.orphan_holds(serial, gen)?,

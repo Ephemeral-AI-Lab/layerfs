@@ -6,7 +6,6 @@ use layerfs_protocol::{DaemonStore, StoreAuthority};
 use layerfs_sandbox::lifecycle::{boot, serve::OpenedStore};
 use layerfs_sandbox::record::discovery::sandbox_dir;
 use layerfs_sandbox::route::machine::{Deploy, Host, Message};
-use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn a_daemon_that_made_no_connection_carries_the_caller_s_hint() {
@@ -19,12 +18,11 @@ fn a_daemon_that_made_no_connection_carries_the_caller_s_hint() {
     let run = home.join("run");
     std::fs::create_dir(&run).unwrap();
     let daemon = home.join("test-daemon");
-    std::fs::write(
+    crate::script::write(
         &daemon,
         "#!/bin/sh\nprintf '%s\\n' 'cannot reach PostgreSQL Store' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     let mut host = Host {
         home: home.clone(),
         store: "pg".to_owned(),

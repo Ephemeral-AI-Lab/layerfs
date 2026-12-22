@@ -1,11 +1,18 @@
 //! Bounded immutable-object cache. Eviction never changes authoritative state.
+//!
+//! An entry holds the one body every reader of that object shares (#393): a
+//! hit lends the body and copies nothing. Eviction drops the cache's own
+//! reference and its charge; a reader that still holds the body keeps those
+//! bytes alive outside the charge, for as long as it holds them.
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::policy::WHOLE_FILE_CANONICAL_OVERHEAD;
-use layerfs_content::{ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole};
+use layerfs_content::{
+    ContentError, ContentResult, FinalizedObject, ObjectId, ObjectRole, VerifiedObject,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) struct State {
@@ -93,7 +100,7 @@ impl CanonicalCache {
             let evictions = match objects.remove(&id) {
                 Some(Constructed::Object(value)) => {
                     let length = value.len() as u64;
-                    let placed = state.cache.place(id, value.len(), || value);
+                    let placed = state.cache.place(id, value.len(), || Arc::new(value));
                     if placed.is_some() {
                         state.work.seeded_objects = state.work.seeded_objects.saturating_add(1);
                         state.work.seeded_bytes = state.work.seeded_bytes.saturating_add(length);
@@ -270,12 +277,12 @@ const EVICTED_GHOST_CHARGE: usize = 32;
 const PROBATION_DIVISOR: usize = 4;
 
 pub(crate) struct Cache {
-    objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
+    objects: BTreeMap<ObjectId, (Arc<Vec<u8>>, u64)>,
     /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
     /// Bounded strictly to `probation_limit` (`capacity / 4`) and evicted in
     /// insertion FIFO order; 1st demand hit marks `used = true` in place,
     /// 2nd demand hit promotes into normal LRU (`objects`).
-    probation: BTreeMap<ObjectId, (Vec<u8>, u64, bool)>,
+    probation: BTreeMap<ObjectId, (Arc<Vec<u8>>, u64, bool)>,
     probation_order: BTreeMap<u64, ObjectId>,
     probation_charged: usize,
     probation_limit: usize,
@@ -482,7 +489,12 @@ impl Cache {
     pub(crate) fn portables(&self) -> usize {
         self.portable.len()
     }
-    pub(crate) fn get(&mut self, id: ObjectId, remaining: usize) -> ContentResult<Option<Vec<u8>>> {
+    /// The body of a cached object, lent to its reader (#393).
+    pub(crate) fn get(
+        &mut self,
+        id: ObjectId,
+        remaining: usize,
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
         if let Some((value, age)) = self.objects.get_mut(&id) {
             if value.len() > remaining {
                 return Err(ContentError::BoundedCapacityExceeded {
@@ -496,7 +508,7 @@ impl Cache {
             self.ages.remove(&(*age, OBJECT, id));
             *age = self.epoch;
             self.ages.insert((*age, OBJECT, id), ());
-            return Ok(Some(value.clone()));
+            return Ok(Some(Arc::clone(value)));
         }
         let promote = match self.probation.get_mut(&id) {
             Some((value, _, used)) => {
@@ -510,7 +522,7 @@ impl Cache {
                 if !*used {
                     // 1st demand hit: mark used in place; keep original FIFO order.
                     *used = true;
-                    return Ok(Some(value.clone()));
+                    return Ok(Some(Arc::clone(value)));
                 }
                 true
             }
@@ -522,7 +534,7 @@ impl Cache {
             let charge = value.len() + OBJECT_CHARGE;
             self.probation_charged = self.probation_charged.saturating_sub(charge);
             self.epoch = self.epoch.saturating_add(1);
-            let out = value.clone();
+            let out = Arc::clone(&value);
             self.objects.insert(id, (value, self.epoch));
             self.ages.insert((self.epoch, OBJECT, id), ());
             return Ok(Some(out));
@@ -530,15 +542,16 @@ impl Cache {
         Ok(None)
     }
     /// Borrows a resident cached object no larger than `limit`, running `read`
-    /// with zero canonical buffer copy. When `read` returns `Ok(Some(_))`,
-    /// counts as a demand hit (refreshing normal LRU, marking probation used on
-    /// 1st hit, and promoting probation to normal LRU on 2nd hit). Errors from
-    /// `read` propagate without altering cache state.
+    /// with its body, which `read` may keep a reference to. When `read`
+    /// returns `Ok(Some(_))`, counts as a demand hit (refreshing normal LRU,
+    /// marking probation used on 1st hit, and promoting probation to normal
+    /// LRU on 2nd hit). Errors from `read` propagate without altering cache
+    /// state.
     pub(crate) fn visit_resident<T>(
         &mut self,
         id: ObjectId,
         limit: usize,
-        read: impl FnOnce(&[u8]) -> ContentResult<Option<T>>,
+        read: impl FnOnce(&Arc<Vec<u8>>) -> ContentResult<Option<T>>,
     ) -> ContentResult<Option<T>> {
         if let Some((value, age)) = self.objects.get_mut(&id) {
             if value.len() > limit {
@@ -596,12 +609,18 @@ impl Cache {
                 .get(&id)
                 .is_some_and(|(value, _, _)| value.len() <= limit)
     }
-    pub(crate) fn insert(&mut self, id: ObjectId, value: &[u8]) -> u64 {
-        self.place(id, value.len(), || value.to_vec()).unwrap_or(0)
+    pub(crate) fn insert(&mut self, id: ObjectId, value: Arc<Vec<u8>>) -> u64 {
+        let length = value.len();
+        self.place(id, length, || value).unwrap_or(0)
     }
     /// Places one speculative small-file prefetch into the bounded FIFO
     /// probation segment (`<= capacity / 4`). Returns the number evicted.
-    pub(crate) fn insert_probation(&mut self, id: ObjectId, value: &[u8], used: bool) -> u64 {
+    pub(crate) fn insert_probation(
+        &mut self,
+        id: ObjectId,
+        value: Arc<Vec<u8>>,
+        used: bool,
+    ) -> u64 {
         let Some(charge) = value.len().checked_add(OBJECT_CHARGE) else {
             return 0;
         };
@@ -634,8 +653,7 @@ impl Cache {
         self.epoch = self.epoch.saturating_add(1);
         self.probation_charged += charge;
         self.charged += charge;
-        self.probation
-            .insert(id, (value.to_vec(), self.epoch, used));
+        self.probation.insert(id, (value, self.epoch, used));
         self.probation_order.insert(self.epoch, id);
         evicted
     }
@@ -652,7 +670,7 @@ impl Cache {
         &mut self,
         id: ObjectId,
         length: usize,
-        value: impl FnOnce() -> Vec<u8>,
+        value: impl FnOnce() -> Arc<Vec<u8>>,
     ) -> Option<u64> {
         // Charge canonical bytes and a conservative bookkeeping allowance.
         // This is logical accounting, not a measured allocator/RSS bound.
@@ -683,4 +701,28 @@ impl Cache {
     pub(crate) fn entries(&self) -> usize {
         self.objects.len() + self.probation.len()
     }
+}
+
+/// A shared body as the owned bytes a `Vec` caller takes: the body itself
+/// when nothing else holds it, else one copy (#393).
+pub(crate) fn owned(body: Arc<Vec<u8>>) -> Vec<u8> {
+    Arc::try_unwrap(body).unwrap_or_else(|body| body.as_ref().clone())
+}
+
+pub(super) const CANONICAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// A fetched object against the identity demanded for it. The object's own
+/// identity is the hash of its bytes, taken once where they were read, so
+/// nothing is hashed here.
+pub(crate) fn check_verified(id: ObjectId, object: &VerifiedObject) -> ContentResult<()> {
+    if object.len() > CANONICAL_BYTES {
+        return Err(ContentError::ObjectLimitExceeded {
+            limit: CANONICAL_BYTES,
+            actual: object.len(),
+        });
+    }
+    if object.id() != id {
+        return Err(ContentError::IdentityMismatch);
+    }
+    Ok(())
 }

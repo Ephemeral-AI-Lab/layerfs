@@ -13,6 +13,7 @@
 
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::MAXIMUM_PAGE_BYTES;
@@ -46,9 +47,11 @@ pub(crate) const LEVELS: usize = crate::filesystem::limits::MAXIMUM_TREE_LEVEL a
 /// One slot of the accumulating right spine: a private page, if one exists.
 pub(crate) type PageSlot<K, V> = Option<Box<Page<K, V>>>;
 
-/// One bounded group of children: how many were read, their canonical bytes and
-/// the allocation lease retained while the caller descends into them.
-pub(crate) type BatchChildren = (usize, Vec<(ObjectId, Vec<u8>)>, Option<Lease>);
+/// One bounded group of children: how many were read, their canonical bodies
+/// and the allocation lease retained while the caller descends into them.
+/// A body is the one its reader answered, shared with that reader's own copy
+/// (#393); it is charged as an owned one, being what the caller may hold.
+pub(crate) type BatchChildren = (usize, Vec<(ObjectId, Arc<Vec<u8>>)>, Option<Lease>);
 
 /// Work one sorted tree operation performed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -330,7 +333,7 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
         immutable_base: bool,
     ) -> ContentResult<BatchChildren> {
         let associations =
-            std::mem::size_of::<ObjectId>() + std::mem::size_of::<(ObjectId, Vec<u8>)>();
+            std::mem::size_of::<ObjectId>() + std::mem::size_of::<(ObjectId, Arc<Vec<u8>>)>();
         let decode =
             F::decode_scratch(MAXIMUM_PAGE_BYTES) + std::mem::size_of::<Wire<F::Key, F::Value>>();
         for chunk in (1..=width).rev() {
@@ -353,7 +356,7 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
             for (id, canonical) in ids.iter().zip(fetched) {
                 values.push((*id, canonical));
             }
-            let actual = values.capacity() * std::mem::size_of::<(ObjectId, Vec<u8>)>()
+            let actual = values.capacity() * std::mem::size_of::<(ObjectId, Arc<Vec<u8>>)>()
                 + values
                     .iter()
                     .map(|(_, bytes)| bytes.capacity())
@@ -378,7 +381,7 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
     pub(crate) fn fetched(
         &mut self,
         id: ObjectId,
-        available: &mut Vec<(ObjectId, Vec<u8>)>,
+        available: &mut Vec<(ObjectId, Arc<Vec<u8>>)>,
         retained: &mut Option<Lease>,
     ) -> ContentResult<ReadPage<F::Key, F::Value>> {
         let Some(retained) = retained else {
