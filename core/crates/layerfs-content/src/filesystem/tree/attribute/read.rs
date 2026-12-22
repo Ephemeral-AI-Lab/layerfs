@@ -155,6 +155,26 @@ pub fn read_portable(
     Ok(metadata)
 }
 
+/// Compares a rooted attribute tree with the two portable keys stored inline.
+pub(crate) fn matches_inline(
+    reader: &dyn AuthenticatedObjects,
+    root: ObjectId,
+    kind: InodeKind,
+    inline: PortableMetadata,
+    work: &mut AttributeReadWork,
+) -> ContentResult<bool> {
+    use crate::object::inode_leaf::InodeMetadata;
+
+    let canonical = reader.read_canonical(root)?;
+    work.pages_read = work.pages_read.saturating_add(1);
+    work.read_waves = work.read_waves.saturating_add(1);
+    if decode_checked(&canonical, None)?.subtree_count() > 2 {
+        return Ok(false);
+    }
+    inline.validate(kind)?;
+    Ok(read_portable(reader, InodeMetadata::Root(root), kind, work)? == inline)
+}
+
 /// Reads one opaque attribute value with an explicit bound.
 pub fn read_opaque(
     reader: &dyn AuthenticatedObjects,
