@@ -374,23 +374,21 @@ fn pax_time(value: &[u8]) -> Option<Time> {
     if whole.is_empty() || !decimal(whole) || !decimal(fraction) {
         return None;
     }
-    let seconds: i64 = whole.parse().ok()?;
+    // the magnitude is signed only once it is wide enough: 2^63 seconds
+    // before 1970 is i64::MIN, a time a file can have
+    let whole: i128 = whole.parse().ok()?;
     let nanos = (fraction.bytes().chain(std::iter::repeat(b'0')).take(9))
         .fold(0u32, |nanos, digit| nanos * 10 + u32::from(digit - b'0'));
-    if !negative {
-        return Some(Time { seconds, nanos });
-    }
     // `-1.25` is 1.25 s before 1970: 2 s before it, plus 0.75 s
-    match nanos {
-        0 => Some(Time {
-            seconds: seconds.checked_neg()?,
-            nanos,
-        }),
-        _ => Some(Time {
-            seconds: seconds.checked_neg()?.checked_sub(1)?,
-            nanos: 1_000_000_000 - nanos,
-        }),
-    }
+    let (seconds, nanos) = match (negative, nanos) {
+        (false, _) => (whole, nanos),
+        (true, 0) => (-whole, 0),
+        (true, _) => (-whole - 1, 1_000_000_000 - nanos),
+    };
+    Some(Time {
+        seconds: i64::try_from(seconds).ok()?,
+        nanos,
+    })
 }
 
 /// A GNU long name's data: the name, up to its first NUL.
