@@ -307,18 +307,18 @@ pub fn postgresql_upgrade_steps() -> (Vec<StepData>, i64) {
 /// frozen target source and the source this build's schema constants write.
 pub fn postgresql_target_and_current_source(acquisition: bool) -> (String, String) {
     (
-        crate::backend::postgresql::upgrade::frozen::source_v7(acquisition),
+        crate::backend::postgresql::upgrade::frozen::source_v8(acquisition),
         crate::backend::postgresql::schema::recorded_source(acquisition),
     )
 }
 
 /// The frozen PostgreSQL column definitions of a schema-3 Store and of one
-/// the chain 3 -> 4 -> 5 -> 6 -> 7 brought to the latest schema.
+/// the chain 3 -> 4 -> 5 -> 6 -> 7 -> 8 brought to the latest schema.
 pub fn postgresql_step_columns(acquisition: bool) -> (String, String) {
     use crate::backend::postgresql::upgrade::frozen;
     (
         frozen::columns_v3(acquisition),
-        frozen::columns_v7(acquisition, true),
+        frozen::columns_v8(acquisition, true),
     )
 }
 

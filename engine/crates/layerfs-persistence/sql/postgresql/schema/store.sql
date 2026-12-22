@@ -4,7 +4,7 @@ CREATE TABLE store_lane (
 INSERT INTO store_lane (id) VALUES (1);
 CREATE TABLE store_policy (
  id bigint PRIMARY KEY CHECK (id = 1),
- schema_version bigint NOT NULL CHECK (schema_version = 7),
+ schema_version bigint NOT NULL CHECK (schema_version = 8),
  format_profile bigint NOT NULL CHECK (format_profile = 1),
  small_file_threshold_bytes bigint NOT NULL CHECK (small_file_threshold_bytes BETWEEN 131072 AND 1048576),
  whole_file_delta_max_depth bigint NOT NULL CHECK (whole_file_delta_max_depth BETWEEN 0 AND 50),
@@ -41,8 +41,6 @@ CREATE TABLE object_location (
  ancestors bytea STORAGE PLAIN CHECK (octet_length(ancestors) <= 850)
 );
 ALTER TABLE object_location SET (autovacuum_freeze_min_age = 0, autovacuum_vacuum_insert_scale_factor = 0.05);
-CREATE INDEX object_location_prefix ON object_location
- ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint));
 CREATE UNIQUE INDEX object_location_object_id ON object_location (object_id);
 CREATE FUNCTION ancestor_varint(v bigint) RETURNS bytea LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 SELECT CASE
@@ -121,7 +119,7 @@ CREATE TABLE history_meta (
  catalog_incarnation bigint NOT NULL CHECK (catalog_incarnation BETWEEN 1 AND 9223372036854775807),
  binding_key bytea NOT NULL CHECK (octet_length(binding_key) BETWEEN 1 AND 128),
  identity_format bigint NOT NULL CHECK (identity_format = 3),
- schema_version bigint NOT NULL CHECK (schema_version = 7),
+ schema_version bigint NOT NULL CHECK (schema_version = 8),
  next_history_serial bigint NOT NULL DEFAULT 1,
  schema_source text NOT NULL,
  schema_definition text NOT NULL

@@ -5,8 +5,8 @@ to be tested against. Never faked from a current Store.
 
 Each format has a folder `<engine>/v<schema>/`. The folder itself holds the
 Store as a real build wrote it. Its subfolders are the other variants the
-upgrade step's coverage guard asks for (`3-upgraded`, `4-upgraded`,
-`d-appended`).
+upgrade step's coverage guard asks for (`3-upgraded`, `4-upgraded` to
+`7-upgraded`, `d-appended`).
 
 - `sqlite/v2/store.sqlite`: SQLite schema 2 (`PRAGMA user_version` 42), the
   closed file the old build's `store move <store> native` left.
@@ -22,6 +22,18 @@ upgrade step's coverage guard asks for (`3-upgraded`, `4-upgraded`,
   build, dumped the same way.
 - `postgresql/v4/4-upgraded/store.sql`: `postgresql/v3/store.sql` brought to
   schema 4 by that build's own `upgrade_postgresql`.
+- `postgresql/v5/store.sql`, `postgresql/v6/store.sql`: PostgreSQL schemas 5
+  and 6, dumped the same way, from the builds their manifests' `old_build`
+  names.
+- `postgresql/v5/5-upgraded/store.sql`, `postgresql/v6/6-upgraded/store.sql`:
+  `postgresql/v4/4-upgraded/store.sql` brought to schemas 5 and 6 by the
+  upgrading commit each manifest's `upgraded.by` names.
+- `postgresql/v7/store.sql`: PostgreSQL schema 7 (#389), written by the
+  schema-7 build (commit `148ffdd936b9`, linux-x86_64, Docker machine) with
+  `tools/store_format.py capture`, dumped the same way.
+- `postgresql/v7/7-upgraded/store.sql`: `postgresql/v6/6-upgraded/store.sql`
+  brought to schema 7 by commit `148ffdd936b9`'s own `upgrade_postgresql`
+  (`capture-upgraded`).
 - `manifest.json` beside each: the build's answers at capture (every
   Branch's Commits and every file at its head, with sha256), the scenario
   seed, and `notes` on anything the capture had to do differently. An
