@@ -288,7 +288,7 @@ background child that keeps writing without redirecting output receives
 | `Validate` | Name (ASCII letter or digit, then `A-Za-z0-9_.-`, at most 128), absolute non-empty executable, setup 1 to 8192 bytes, non-zero wait, directory absent. | nothing |
 | `Create` | One `mkdir` of the directory (a name another start holds fails here), then the parts above. | the directory |
 | `Start` | Spawn with `env_clear`, `PATH` from the search path, the provider's variables, its own process group, stdin null, output to `daemon.log`; record pid, start time and boot. | directory and process |
-| `Listener` | Read only the appended bytes of `daemon.log` every 10 ms until `LAYERFS_DAEMON_LISTEN <addr>`, the daemon's exit (`Protocol`) or the wait (`TimedOut`). A line over 256 bytes is not the marker; a non-loopback or port-0 address is `Protocol`. | directory and process |
+| `Listener` | Read only the appended bytes of `daemon.log` with exponential backoff (`250 µs` doubling, capped at `1 ms` for the first `200 ms` and at `10 ms` after) until `LAYERFS_DAEMON_LISTEN <addr>`, the daemon's exit (`Protocol`) or the wait (`TimedOut`). A line over 256 bytes is not the marker; a non-loopback or port-0 address is `Protocol`. | directory and process |
 
 | Fact | Rule | Source |
 | --- | --- | --- |

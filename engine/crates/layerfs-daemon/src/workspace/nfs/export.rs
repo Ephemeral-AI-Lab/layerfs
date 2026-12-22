@@ -45,158 +45,18 @@ use layerfs_protocol::daemon::{
     Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
-use std::{
-    net::{IpAddr, Ipv4Addr, TcpListener},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
-/// Largest write and read the export negotiates: FSINFO's `wtmax`/`rtmax`
-/// (`layerfs_nfs::TRANSFER_WINDOW`, 256 KiB = one engine write window) and the
-/// `rsize`/`wsize` it asks the host client to mount with. One source: the
-/// receipt, the mount options and FSINFO cannot drift apart.
-const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
-pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
+use std::net::TcpListener;
+
+pub use super::helper::{Helper, HELPER_WAIT};
+use super::mounter::{flush_default, refresh, WINDOW};
+pub use super::mounter::{Configured, ExportServingConfig, Mounter};
 
 /// Stale inodes one install refreshes through the mount point at most.
 pub const REFRESHED: usize = 4096;
 /// `0` turns the post-install refresh off (see [`Service::installed_export`]).
 pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
-
-/// One mode-preserving chmod of each path below `root`, through the host's
-/// NFS client, in order and at most once each. A symbolic link (chmod would
-/// follow it), a path that is gone and a path whose inode number is not its
-/// serial's `fileid` (it names another inode) are skipped. Each chmod asks
-/// the mode the client shows and is marked with exactly that mode first, so
-/// the export answers it without a change; a client chmod to another mode is
-/// still applied, and stays (see `layerfs_nfs::kernel::refresh`). Stops when
-/// the export is gone.
-fn refresh(root: &std::path::Path, refresher: &layerfs_nfs::Refresher, paths: &[(u64, PathBuf)]) {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    for (serial, path) in paths {
-        let path = root.join(path);
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || Some(metadata.ino()) != refresher.fileid(*serial) {
-            continue;
-        }
-        let mode = metadata.mode() & 0o7777;
-        if !refresher.arm(*serial, mode) {
-            return;
-        }
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-    }
-}
-/// How the host's NFS client mounts, flushes and unmounts an export.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Mounter {
-    pub mount: Helper,
-    pub unmount: Helper,
-    pub force: Helper,
-    /// Writes back what the client buffered before a Commit; `sync_volume_np`
-    /// of the export directory on macOS (its failure refuses the Commit) or
-    /// `sync(2)` elsewhere when absent.
-    pub flush: Option<Helper>,
-}
-impl Mounter {
-    /// The host's own client: `mount_nfs` on macOS (no root needed), the
-    /// Linux NFS client elsewhere (root, as the daemon is in its container).
-    /// The macOS mount is soft (an export that ended fails calls after the
-    /// retries instead of hanging them) and hidden from Finder (`nobrowse`).
-    /// `dumbtimer,timeo=300` keeps a slow answer from failing as a timeout:
-    /// against a loopback server the round-trip estimator settles near its
-    /// floor, and a soft call then gave up within seconds. `mutejukebox`
-    /// keeps an `NFS3ERR_JUKEBOX` answer from raising the "server not
-    /// responding" dialog. A dead export still fails calls (connection
-    /// refused), within seconds. `noatime` stops the client from updating the
-    /// access time: this export keeps one timestamp and shows it as atime,
-    /// mtime and ctime alike, and `layerfs-nfs` decodes and drops a SETATTR's
-    /// access time, so the update would cost one SETATTR per file a read or a
-    /// scan touches and change nothing.
-    pub fn host() -> Self {
-        let helper = |words: &[&str]| Helper(words.iter().map(|w| (*w).to_owned()).collect());
-        if cfg!(target_os = "macos") {
-            // `rsize`/`wsize` ask for the window FSINFO declares; the client
-            // clamps to the smaller of the two.
-            let options = format!(
-                "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
-            );
-            Self {
-                mount: helper(&["/sbin/mount_nfs", "-o", &options, "127.0.0.1:/", "{dir}"]),
-                unmount: helper(&["/sbin/umount", "{dir}"]),
-                force: helper(&["/sbin/umount", "-f", "{dir}"]),
-                flush: None,
-            }
-        } else {
-            Self {
-                mount: helper(&[
-                    "mount",
-                    "-t",
-                    "nfs",
-                    "-o",
-                    "vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60",
-                    "127.0.0.1:/",
-                    "{dir}",
-                ]),
-                unmount: helper(&["umount", "{dir}"]),
-                force: helper(&["umount", "-f", "-l", "{dir}"]),
-                flush: None,
-            }
-        }
-    }
-}
-/// Declared NFS serving inputs, assembled once by the application.
-#[derive(Clone, Debug)]
-pub struct ExportServingConfig {
-    /// Existing daemon-owned directory; each mount is a new child of it.
-    pub mounts: PathBuf,
-    /// Runtime command identity presented as every inode's owner.
-    pub command_uid: u32,
-    pub command_gid: u32,
-    /// Address each export listens on, port chosen by the system.
-    pub listen: IpAddr,
-    pub mounter: Mounter,
-    /// Refuse creating macOS AppleDouble `._*` names.
-    pub refuse_apple_double: bool,
-    /// Lookup references one export keeps before collecting.
-    pub lookups_held: usize,
-    /// How long one client helper may run before it is killed and reported
-    /// as unknown. Production value [`HELPER_WAIT`].
-    pub helper_wait: std::time::Duration,
-    /// The post-KILL window in which the helper's own exit is still observed
-    /// synchronously; past it the child goes to the retained queue. Zero
-    /// skips the window, so a test reaches the retained path at once with a
-    /// bounded wait. Production value [`REAP_WAIT`].
-    pub reap_wait: std::time::Duration,
-    /// Test hook, `None` in production: a file read line by line in place of
-    /// the host's mount table, so a test states which mounts exist without
-    /// mounting anything.
-    pub mount_table: Option<PathBuf>,
-    /// The AppleDouble companions' scratch root: one directory per mounted
-    /// namespace below it. The daemon sets its own directory's
-    /// `appledouble` (D5): several daemons may share one mount home, and
-    /// nothing of one daemon lives in it. [`Self::new`] keeps
-    /// `<mounts>/.appledouble` for tests and examples that own their home.
-    pub spill_root: PathBuf,
-}
-impl ExportServingConfig {
-    pub fn new(mounts: PathBuf, command_uid: u32, command_gid: u32, mounter: Mounter) -> Self {
-        Self {
-            command_uid,
-            command_gid,
-            listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            mounter,
-            refuse_apple_double: true,
-            lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
-            helper_wait: HELPER_WAIT,
-            reap_wait: REAP_WAIT,
-            mount_table: None,
-            spill_root: mounts.join(".appledouble"),
-            mounts,
-        }
-    }
-}
 /// Process-wide NFS serving: configuration only; each Attach starts its own
 /// export and each terminal operation stops it.
 #[derive(Debug)]
@@ -490,7 +350,12 @@ impl Service {
             }
         };
         let port = server.local_addr().port();
-        match serving.helpers.run(&config.mounter.mount, port, &text) {
+        match serving.helpers.run(
+            &config.mounter.mount,
+            !config.mounter.configured.mount,
+            port,
+            &text,
+        ) {
             Ran::Done => {}
             Ran::Interrupted(detail, _) => {
                 // The mount helper may have reached the kernel before its
@@ -581,9 +446,11 @@ impl Service {
                 }
             }
             Some(helper) => {
+                // A flush helper always runs as its process: only mount and
+                // unmount have an in-process form.
                 match serving
                     .helpers
-                    .run(helper, server.local_addr().port(), &directory)
+                    .run(helper, false, server.local_addr().port(), &directory)
                 {
                     Ran::Done => {}
                     Ran::Busy(detail)
@@ -662,24 +529,23 @@ impl Service {
     fn detach_helper(
         &self,
         exported: &Exported,
-        pick: fn(&Mounter) -> &Helper,
+        pick: fn(&Mounter) -> (&Helper, bool),
     ) -> (Option<Helper>, Ran) {
-        let helper = self
-            .export
-            .as_ref()
-            .map(|s| pick(&s.config.mounter).clone());
+        let picked = self.export.as_ref().map(|s| {
+            let (helper, in_process) = pick(&s.config.mounter);
+            (helper.clone(), in_process)
+        });
         let port = exported.server.local_addr().port();
-        let ran = match &helper {
-            Some(h) => {
-                self.export
-                    .as_ref()
-                    .unwrap()
-                    .helpers
-                    .run(h, port, &exported.ready.directory)
-            }
+        let ran = match &picked {
+            Some((helper, in_process)) => self.export.as_ref().unwrap().helpers.run(
+                helper,
+                *in_process,
+                port,
+                &exported.ready.directory,
+            ),
             None => Ran::Failed("export serving not assembled".into()),
         };
-        (helper, ran)
+        (picked.map(|(helper, _)| helper), ran)
     }
     /// Normal terminal unmount of an export-owning entry, admitted by
     /// [`take`] (caller holds [`CustodyGuard`]). A busy client mount is the reversible answer.
@@ -690,7 +556,9 @@ impl Service {
         mut export_guard: ExportGuard<'_>,
         prior: Activity,
     ) -> Result<Success, Failure> {
-        let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
+        let (helper, ran) = self.detach_helper(export_guard.exported(), |m| {
+            (&m.unmount, !m.configured.unmount)
+        });
         let helper_ended = ran.answered();
         match ran {
             Ran::Done => {}
@@ -866,7 +734,8 @@ impl Service {
                 ..facts.clone()
             };
             let mut export_guard = ExportGuard::new(self, token, exported, Some(panic_facts));
-            let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.force);
+            let (helper, ran) =
+                self.detach_helper(export_guard.exported(), |m| (&m.force, !m.configured.force));
             let helper_ended = ran.answered();
             match ran {
                 Ran::Done => {}
@@ -970,19 +839,4 @@ pub(crate) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Exported, F
         work: work(&exported.server),
     }));
     Ok(exported)
-}
-
-/// The export volume's own flush on macOS. A failed `sync_volume_np` refuses
-/// the Commit, as a failed flush helper does: `sync(2)` may return before the
-/// writes are flushed, so it cannot stand in for the waited flush.
-#[cfg(target_os = "macos")]
-fn flush_default(directory: &std::path::Path) -> Result<(), String> {
-    layerfs_os::process::sync_volume_wait(directory)
-        .map_err(|error| format!("sync_volume_np({}): {error}", directory.display()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn flush_default(_directory: &std::path::Path) -> Result<(), String> {
-    nix::unistd::sync();
-    Ok(())
 }
