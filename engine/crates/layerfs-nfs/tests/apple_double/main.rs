@@ -6,4 +6,7 @@ mod decode;
 #[allow(dead_code)]
 #[path = "../support/rig.rs"]
 mod rig;
+#[allow(dead_code)]
+#[path = "../support/spy.rs"]
+mod spy;
 mod view;
