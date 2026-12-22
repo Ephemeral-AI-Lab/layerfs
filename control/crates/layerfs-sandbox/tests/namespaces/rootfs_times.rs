@@ -8,7 +8,12 @@
 use crate::image;
 use image::{archive, base256, hex, pax_record, unpacked_at, Scratch, Tar, DIGEST, OTHER};
 use layerfs_sandbox::{namespaces::rootfs, Image};
-use std::{fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs::{self, FileTimes},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::{Duration, UNIX_EPOCH},
+};
 
 fn image(digest: &str) -> Image {
     Image::parse(digest).unwrap()
@@ -210,6 +215,111 @@ fn a_pax_time_overrides_the_header_for_its_entry_only() {
     let path = archive(&scratch.base, "image", DIGEST, vec![layer]);
     let error = rootfs::ensure(&path, &image(DIGEST), &scratch.cache).unwrap_err();
     assert!(format!("{error}").contains("pax record"), "{error}");
+}
+
+/// `tar` with an empty file `name` whose pax `mtime` record is `value`.
+fn pax_timed(tar: Tar, name: &str, value: &str) -> Tar {
+    tar.raw(
+        &format!("PaxHeaders/{name}"),
+        b'x',
+        0o644,
+        &pax_record("mtime", value),
+    )
+    .file(name, 0o644, b"")
+}
+
+/// What this filesystem keeps when a file's times are set to `seconds` and
+/// `nanos` directly: that time on tmpfs; on ext4 the nearest it can hold.
+fn kept(scratch: &Scratch, seconds: i64, nanos: u32) -> (i64, i64) {
+    let whole = Duration::from_secs(seconds.unsigned_abs());
+    let instant = if seconds < 0 {
+        UNIX_EPOCH.checked_sub(whole)
+    } else {
+        UNIX_EPOCH.checked_add(whole)
+    };
+    let instant = instant
+        .and_then(|instant| instant.checked_add(Duration::from_nanos(u64::from(nanos))))
+        .unwrap();
+    let probe = scratch.base.join(format!("probe-{seconds}-{nanos}"));
+    let times = FileTimes::new().set_accessed(instant).set_modified(instant);
+    fs::File::create(&probe).unwrap().set_times(times).unwrap();
+    time(&probe)
+}
+
+#[test]
+fn a_pax_time_is_exact_at_both_ends_of_the_signed_range() {
+    let scratch = Scratch::new("times-pax-range");
+    // the earliest time a file can have (#1396), with and without a fraction;
+    // a borrow that lands on it; negative fractions; the latest
+    let readable = [
+        ("-9223372036854775808", i64::MIN, 0),
+        ("-9223372036854775808.0", i64::MIN, 0),
+        ("-9223372036854775808.000000000", i64::MIN, 0),
+        ("-9223372036854775807.5", i64::MIN, 500_000_000),
+        ("-9223372036854775807.000000001", i64::MIN, 999_999_999),
+        ("-9223372036854775807", i64::MIN + 1, 0),
+        ("-1.25", -2, 750_000_000),
+        ("-0.000000001", -1, 999_999_999),
+        ("-0", 0, 0),
+        ("0009223372036854775807.999999999", i64::MAX, 999_999_999),
+    ];
+    // before the earliest or after the latest, however many digits, or not
+    // a time: the header's time stands
+    let long = "9".repeat(60);
+    let before_long = format!("-{long}");
+    let unreadable = [
+        "-9223372036854775808.5",
+        "-9223372036854775808.000000001",
+        "-9223372036854775809",
+        "9223372036854775808",
+        long.as_str(),
+        before_long.as_str(),
+        "-.5",
+        "+1",
+        "1e3",
+    ];
+    let mut tar = Tar::new().at(9);
+    for (index, (value, _, _)) in readable.iter().enumerate() {
+        tar = pax_timed(tar, &format!("r{index}"), value);
+    }
+    for (index, value) in unreadable.iter().enumerate() {
+        tar = pax_timed(tar, &format!("u{index}"), value);
+    }
+    let root = unpack(&scratch, vec![tar.finish()]);
+    for (index, (value, seconds, nanos)) in readable.iter().enumerate() {
+        let expected = kept(&scratch, *seconds, *nanos);
+        assert_ne!(expected, (9, 0), "{value}");
+        assert_eq!(time(&root.join(format!("r{index}"))), expected, "{value}");
+    }
+    for (index, value) in unreadable.iter().enumerate() {
+        assert_eq!(time(&root.join(format!("u{index}"))), (9, 0), "{value}");
+    }
+}
+
+#[test]
+fn a_headers_base_256_time_is_exact_at_both_ends_of_the_signed_range() {
+    let scratch = Scratch::new("times-header-range");
+    // one past either end, in the field's 95 bits: i64::MIN - 1 and 2^63
+    let below = [
+        0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    ];
+    let above = [0x80, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
+    let layer = Tar::new()
+        .at_field(base256(i64::MIN))
+        .file("earliest", 0o644, b"")
+        .at_field(base256(i64::MAX))
+        .file("latest", 0o644, b"")
+        .at_field(below)
+        .file("below", 0o644, b"")
+        .at_field(above)
+        .file("above", 0o644, b"")
+        .finish();
+    let root = unpack(&scratch, vec![layer]);
+    assert_eq!(time(&root.join("earliest")), kept(&scratch, i64::MIN, 0));
+    assert_eq!(time(&root.join("latest")), kept(&scratch, i64::MAX, 0));
+    // a time that cannot be read is 0
+    assert_eq!(time(&root.join("below")), (0, 0));
+    assert_eq!(time(&root.join("above")), (0, 0));
 }
 
 #[test]
