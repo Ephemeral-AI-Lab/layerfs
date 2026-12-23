@@ -230,6 +230,8 @@ pub(crate) struct Connector {
     config: Config,
     /// `None` for `sslmode=disable`, which never uses TLS.
     tls: Option<MakeTlsConnector>,
+    /// The selection's `closes_after`.
+    closes_after: Option<Duration>,
 }
 
 /// Whether `config` names more than one server or enables host load balancing:
@@ -262,7 +264,11 @@ impl Connector {
             SslMode::Disable => None,
             _ => Some(tls()?),
         };
-        Ok(Self { config, tls })
+        Ok(Self {
+            config,
+            tls,
+            closes_after: selection.closes_after,
+        })
     }
     /// One new client, made within [`HANDSHAKE`] (the URL's
     /// `connect_timeout` when it sets one): the driver bounds only the
@@ -353,7 +359,8 @@ impl Connector {
     /// One new ordinary session connection, within the same limit, dialed
     /// on its own runtime instead of a thread.
     pub(crate) fn connect_ordinary(&self) -> Result<super::driver::Ordinary, BackendError> {
-        super::driver::Ordinary::connect(&self.config, self.tls.as_ref(), self.limit())
+        let limits = (self.limit(), self.closes_after);
+        super::driver::Ordinary::connect(&self.config, self.tls.as_ref(), limits)
             .map_err(Dial::refused)
     }
     /// One new client for a status read: a refused login or a database that
@@ -389,6 +396,14 @@ impl Connector {
 /// check with time left to say so (the worker's diagnostic connect has 5 s
 /// too).
 pub const HANDSHAKE: Duration = Duration::from_secs(5);
+
+/// How long a new connection to `url` may take to be made and logged in:
+/// its `connect_timeout`, else [`HANDSHAKE`].
+pub fn dial_limit(url: &str) -> Duration {
+    (Config::from_str(url).ok())
+        .and_then(|config| config.get_connect_timeout().copied())
+        .unwrap_or(HANDSHAKE)
+}
 
 /// Why [`Connector::connect_raw`] made no client.
 pub(crate) enum Dial {

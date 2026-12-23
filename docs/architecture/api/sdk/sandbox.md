@@ -83,7 +83,9 @@ and that one daemon serves every project of its Store mounted there: a
 Sandbox runs at most one daemon per Store. Each daemon reads K when it
 starts. The Sandbox record keeps `layout: 4`, its `environment` and one
 `daemons` entry per Store (`store`, `workspaces`, `state` `starting` or
-`started`); each daemon's own record and keys are in the Sandbox's folder
+`started`, and for a PostgreSQL Store whose address or login changed since it
+was connected `dials`, the Store's `dial_revision` of the last mount placed
+on that daemon, a token and no secret); each daemon's own record and keys are in the Sandbox's folder
 `daemon/<store>/` (`record.json`, `control.json`), and its run folder is
 `daemon/<store>/` of the environment's folder. A Store is in use (`store
 move`, `remove`, `disconnect`, `backup restore` refuse `InUse`) while a
