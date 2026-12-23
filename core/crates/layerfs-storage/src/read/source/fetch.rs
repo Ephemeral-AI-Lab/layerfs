@@ -16,6 +16,8 @@ use std::{
     sync::Arc,
 };
 
+mod dense;
+
 /// Pack bodies the Saves of this handle published, newest last, so a later
 /// Save's own reads and the readers that continue a Save
 /// ([`crate::Storage::reader_after_save`]: a Commit's logical count and

@@ -10,6 +10,7 @@ mod merge_prelocate;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;
 mod pack_locality;
+mod parallel_decode_errors;
 mod per_object;
 mod selected_cache_bounds;
 mod selected_group_reads;

@@ -39,6 +39,13 @@ impl SqliteHandles {
             .reclaim_space(pages)
             .map_err(Into::into)
     }
+    /// Enables read-only SQLite memory-mapped I/O up to `bytes` on this session.
+    pub fn enable_read_mmap(&self, bytes: i64) -> Result<(), PersistenceError> {
+        self.storage
+            .session
+            .enable_read_mmap(bytes)
+            .map_err(Into::into)
+    }
     /// Closes this session's admission: every call queued for, or later
     /// asking for, the connection fails `Closed` (Storage: `Refused`
     /// "Closed"; history: `OwnershipUnavailable`) without attempting SQL.

@@ -17,15 +17,23 @@ const SIBLING_RAMP_MAX: usize = 128;
 pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
+/// Identity of one followed sequential read-ahead stream across lock periods.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StreamId {
+    pub(crate) root: ObjectId,
+    pub(crate) generation: u64,
+}
+
 /// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched: the planned end of its
-/// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
+/// continues it, and once a read-ahead window `from..until` is active,
+/// in-window concurrent reads also match it.
 #[derive(Clone, Copy)]
 struct Ahead {
-    root: ObjectId,
+    id: StreamId,
+    from: u64,
     next: u64,
     until: u64,
+    failed: bool,
 }
 
 /// A directory or inode serial in a particular immutable filesystem view.
@@ -82,6 +90,7 @@ impl SiblingGroup {
 #[derive(Default)]
 pub(crate) struct Streams {
     ahead: Vec<Ahead>,
+    next_generation: u64,
     sibling_groups: BTreeMap<Binding, SiblingGroup>,
     sibling_lru: BTreeMap<(u64, Binding), ()>,
     /// A singly linked inode's parent and name, within its own base.
@@ -91,44 +100,116 @@ pub(crate) struct Streams {
     sibling_epoch: u64,
 }
 impl Streams {
-    /// Records a read of `start..end` of `root` and returns how far its
-    /// stream had fetched when it continues one.
+    /// Records a read of `start..end` of `root` and returns `(id, until, failed)`
+    /// when it continues an existing stream.
     pub(crate) fn follow(
         &mut self,
         root: ObjectId,
         start: u64,
         end: u64,
         most: usize,
-    ) -> Option<u64> {
+    ) -> Option<(StreamId, u64, bool)> {
         let found = self
             .ahead
             .iter()
-            .position(|last| last.root == root && last.next == start);
-        let until = found.map(|index| self.ahead.remove(index).until);
+            .position(|last| {
+                last.id.root == root
+                    && last.from < last.until
+                    && start >= last.from
+                    && end <= last.until
+            })
+            .or_else(|| {
+                self.ahead
+                    .iter()
+                    .position(|last| last.id.root == root && start == last.next)
+            });
+        let prior = found.map(|index| self.ahead.remove(index));
+        let (id, from, next, until, failed) = match prior {
+            Some(prev) => (
+                prev.id,
+                prev.from,
+                prev.next.max(end),
+                prev.until.max(end),
+                prev.failed && end <= prev.until,
+            ),
+            None => {
+                self.next_generation = self.next_generation.wrapping_add(1);
+                (
+                    StreamId {
+                        root,
+                        generation: self.next_generation,
+                    },
+                    end,
+                    end,
+                    end,
+                    false,
+                )
+            }
+        };
         self.ahead.push(Ahead {
-            root,
-            next: end,
-            until: until.unwrap_or(end).max(end),
+            id,
+            from,
+            next,
+            until,
+            failed,
         });
         let excess = self.ahead.len().saturating_sub(most.max(1));
         self.ahead.drain(..excess);
-        until
+        prior.map(|prev| (prev.id, prev.until, prev.failed))
     }
-    /// The latest read's stream has fetched up to `until`.
-    pub(crate) fn fetched(&mut self, until: u64) {
-        if let Some(last) = self.ahead.last_mut() {
-            last.until = last.until.max(until);
+    /// Whether `stream` is still active, unfailed, and still at `expected_until`.
+    pub(crate) fn can_schedule(&self, stream: StreamId, expected_until: u64) -> bool {
+        self.ahead
+            .iter()
+            .any(|ahead| ahead.id == stream && !ahead.failed && ahead.until == expected_until)
+    }
+    /// Records that `stream` has fetched (or planned) `from..until`, if it is
+    /// still tracked.
+    pub(crate) fn fetched(&mut self, stream: StreamId, from: u64, until: u64) {
+        if let Some(ahead) = self.ahead.iter_mut().find(|ahead| ahead.id == stream) {
+            if ahead.from == ahead.until {
+                ahead.from = from;
+            } else {
+                ahead.from = ahead.from.max(from);
+            }
+            ahead.until = ahead.until.max(until);
+            ahead.from = ahead.from.min(ahead.until);
         }
     }
-    /// The stream that a read of `root` ending at `read` continued, with a
-    /// read-ahead planned up to `planned`, fetched only up to `stop`.
-    pub(crate) fn stopped(&mut self, root: ObjectId, planned: u64, read: u64, stop: u64) {
+    /// Marks `stream` as having failed its read-ahead so no background
+    /// lookahead retries it before `until`.
+    pub(crate) fn mark_failed(&mut self, stream: StreamId, planned: u64) {
         if let Some(ahead) = self
             .ahead
             .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
+            .find(|ahead| ahead.id == stream && ahead.until == planned)
+        {
+            ahead.failed = true;
+        }
+    }
+    /// Rolls back a failed background read-ahead on `stream` so the foreground
+    /// read demands the range synchronously and surfaces the exact error.
+    pub(crate) fn failed(&mut self, stream: StreamId, planned: u64, rollback: u64) {
+        if let Some(ahead) = self
+            .ahead
+            .iter_mut()
+            .find(|ahead| ahead.id == stream && ahead.until == planned)
+        {
+            ahead.until = ahead.until.min(rollback);
+            ahead.from = ahead.from.min(ahead.until);
+            ahead.failed = true;
+        }
+    }
+    /// The stream that continued with a read-ahead planned up to `planned`
+    /// fetched only up to `stop`.
+    pub(crate) fn stopped(&mut self, stream: StreamId, planned: u64, read: u64, stop: u64) {
+        if let Some(ahead) = self
+            .ahead
+            .iter_mut()
+            .find(|ahead| ahead.id == stream && ahead.until == planned && ahead.next >= read)
         {
             ahead.until = ahead.until.min(stop);
+            ahead.from = ahead.from.min(ahead.until);
         }
     }
     fn touch_dir(&mut self, dir: Binding) {
