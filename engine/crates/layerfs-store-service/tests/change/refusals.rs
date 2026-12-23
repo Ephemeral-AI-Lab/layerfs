@@ -195,7 +195,7 @@ fn a_write_refusal_is_a_plain_sentence() {
             "file.edit",
             edit("/dup.txt", "x"),
             "AmbiguousMatch",
-            "the old text occurs 3 times in /dup.txt; replace all of them or give more context",
+            "the old text occurs 3 times in /dup.txt\nall on line 1; replace all of them or give more context",
         ),
     ];
     for (method, fields, code, message) in cases {

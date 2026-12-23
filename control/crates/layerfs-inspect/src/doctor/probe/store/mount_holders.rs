@@ -11,7 +11,10 @@
 //! orphans. One whose liveness is not `live` is an error: nothing of this
 //! home can prove it is live, and it keeps the Branch from removal and the
 //! Store from compaction. Holders proved dead can be settled then released.
-//! Uncertain holders may still be active and have no executable remedy. Holders of another home
+//! Uncertain holders may still be active and have no executable remedy. On a
+//! shared Store admission keeps a holder uncertain even when this home's
+//! records say its Sandbox ended (another copy of the home may run it); the
+//! message then names the operator's repair. Holders of another home
 //! on a shared Store are a notice; a healthy Workspace's holder (`live`) is
 //! never reported. Past 64 rows the check is `not_checked, incomplete`.
 //!
@@ -25,7 +28,8 @@ use super::MOUNT_HOLDERS;
 use crate::doctor::probe::Probe;
 use crate::doctor::remedy::{Remedy, Safety, Step};
 use crate::doctor::verdict::{Reason, Status, Verdict};
-use layerfs_history::{HistoryCatalog, PlaceView};
+use layerfs_history::{HistoryCatalog, Liveness, PlaceAuthority, PlaceView};
+use layerfs_home::reply::outcome::shell_word;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::maintenance::repair_mount_holders::preview_catalog;
 use layerfs_store::admin::open::args::OpenArgs;
@@ -45,11 +49,12 @@ const SHOWN: usize = 8;
 /// The rows of one preview page.
 const PAGE: u32 = 100;
 
-/// One holder: its row, whether this home owns it, its liveness once
-/// judged.
+/// One holder: its row, whether this home owns it, whether this home's
+/// records alone say its place ended, its liveness once judged.
 struct Holder {
     row: SdkValue,
     owned: bool,
+    ended: bool,
     liveness: Option<String>,
 }
 
@@ -74,6 +79,8 @@ pub(super) fn sqlite(probe: &Probe<'_>, record: &StoreRecord, rows: Option<&SdkV
     let mut holders: Vec<Holder> = (rows.iter())
         .map(|row| Holder {
             owned: owns(&view, row),
+            // admission on a sqlite Store judges by these records itself
+            ended: false,
             liveness: None,
             row: row.clone(),
         })
@@ -159,6 +166,7 @@ pub(super) fn postgresql(probe: &Probe<'_>, record: &StoreRecord) -> Verdict {
     let holders: Vec<Holder> = (rows.into_iter())
         .map(|row| Holder {
             owned: owns(&view, &row),
+            ended: ended(&view, &row),
             liveness: row.get_text("liveness").map(str::to_owned),
             row,
         })
@@ -231,17 +239,18 @@ fn stopped(probe: &Probe<'_>) -> Option<Reason> {
 }
 
 /// The holders' verdict: an error for this home's holders that are not
-/// `live`, with their remedy when every one names its project and Branch;
+/// `live`, with their remedy when every one names its project and Branch
+/// (the operator's repair when only this home's records say they ended);
 /// a notice for another home's; `not_checked` for this home's holders no
 /// preview judged; else `ok`.
 fn judge(store: &str, holders: &[Holder]) -> Verdict {
     let orphans: Vec<&Holder> = (holders.iter())
         .filter(|h| h.owned && h.liveness.as_deref().is_some_and(|l| l != "live"))
         .collect();
-    if let Some(first) = orphans
-        .iter()
-        .find(|holder| holder.liveness.as_deref() != Some("dead"))
-    {
+    let unproven: Vec<&Holder> = (orphans.iter().copied())
+        .filter(|holder| holder.liveness.as_deref() != Some("dead"))
+        .collect();
+    if let Some(first) = unproven.iter().find(|holder| !holder.ended) {
         let message = format!(
             "mount holder {} of Sandbox {} on {} may still be active",
             hint(&first.row, "operation"),
@@ -251,6 +260,23 @@ fn judge(store: &str, holders: &[Holder]) -> Verdict {
         return Verdict::found(Status::Error, MOUNT_HOLDERS, message)
             .evidence(evidence(&orphans))
             .no_fix("the holder's custody is uncertain; releasing it may remove protection from a live Workspace");
+    }
+    if let Some(first) = unproven.first() {
+        let row = &first.row;
+        let message = format!(
+            "{} mount holder(s) left on the shared Store by Sandboxes this home's records say ended, holder {} of Sandbox {} on {} first: they keep their Branches from removal and the Store from compaction",
+            unproven.len(),
+            hint(row, "operation"),
+            hint(row, "sandbox"),
+            hint(row, "machine"),
+        );
+        let message = match repair_by_hand(store, first) {
+            Some(repair) => format!("{message}; {repair}"),
+            None => message,
+        };
+        return Verdict::found(Status::Error, MOUNT_HOLDERS, message)
+            .evidence(evidence(&orphans))
+            .no_fix("only this home's records say the Sandbox ended, and another copy of this home may still run it, so nothing proves the holder dead");
     }
     if let Some(first) = orphans.first() {
         let row = &first.row;
@@ -329,6 +355,36 @@ fn remedy(store: &str, orphans: &[&Holder]) -> Option<Remedy> {
         sandboxes.join(", ")
     );
     Remedy::proven(REMEDY, steps, impact)
+}
+
+/// The repair an operator runs for a holder only this home's records say
+/// ended, and what to know first; None when it names no project or Branch.
+fn repair_by_hand(store: &str, holder: &Holder) -> Option<String> {
+    let (project, branch) = names(&holder.row)?;
+    let op = holder.row.get_text("operation")?;
+    let project = shell_word(&format!("{store}/{project}"));
+    let branch = shell_word(&branch);
+    let line = |action: &str| {
+        format!("`layerfs store repair-mount-holders {project} {branch} {action} --op {op}`")
+    };
+    Some(format!(
+        "once you know no other copy of this home runs that Sandbox, {} then {} end it",
+        line("settle"),
+        line("release")
+    ))
+}
+
+/// Whether this home's records alone prove the place `row` names ended, by
+/// the rule admission judges a place with. `false` when the row or the home
+/// says too little.
+fn ended(view: &PlaceView, row: &SdkValue) -> bool {
+    let text = |key: &str| row.get_text(key).map(str::to_owned);
+    let place = view.record(row.get_text("machine"), row.get_text("sandbox"));
+    let authority = PlaceAuthority {
+        machine_incarnation: text("machine_incarnation"),
+        sandbox_generation: text("sandbox_generation"),
+    };
+    authority.liveness(Some(&place)) == Liveness::Dead
 }
 
 /// Whether this home records, or recorded, the Sandbox `row` names.

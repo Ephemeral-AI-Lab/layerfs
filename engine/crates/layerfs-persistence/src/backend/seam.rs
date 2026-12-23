@@ -81,7 +81,7 @@ pub(crate) trait Mechanics {
     /// Up to `limit` stored locators that follow `after` in this engine's
     /// locator order, or the first `limit` when `after` is `None`, in that
     /// order. The order is fixed for one transaction: identities by their
-    /// bytes, or as [`Self::locators_by_signed_prefix`] says. A mark reads
+    /// bytes. A mark reads
     /// the locators through this in bounded pieces and never holds them all.
     fn locations_after(
         &self,
@@ -110,12 +110,6 @@ pub(crate) trait Mechanics {
     /// Whether [`Self::expect_locations`] saves this engine anything. A
     /// caller that must read ahead to learn the ids does so only then.
     fn batches_locations(&self) -> bool {
-        false
-    }
-    /// Whether [`Self::locations_after`] orders identities by their first
-    /// eight bytes read as a signed big-endian number, then by their bytes,
-    /// instead of by their bytes alone.
-    fn locators_by_signed_prefix(&self) -> bool {
         false
     }
     /// A local directory for the sort files of one mark: files without a

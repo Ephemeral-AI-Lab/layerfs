@@ -23,10 +23,8 @@
 //! directory length.
 //!
 //! **Statement under test.** Read from a file; `{schema}` is replaced by the
-//! schema name. Parameter `$1` is the sample's ids as `bytea[]` and, when
-//! the statement has a second parameter, `$2` their prefix keys as
-//! `bigint[]` (first 8 id bytes, big-endian signed), the shape of today's
-//! locate statement and of the product's chain statement 1
+//! schema name. Parameter `$1` is the sample's ids as `bytea[]`, the shape
+//! of today's locate statement and of the product's chain statement 1
 //! (`sql/postgresql/chain_roots.sql`, #758 phase 2). A statement whose one
 //! parameter is `bigint[]` is chain statement 2
 //! (`sql/postgresql/chain_packs.sql`): `$1` is then the member pack ids the
@@ -81,12 +79,6 @@ impl<'a> FromSql<'a> for RawText {
     }
 }
 
-/// The prefix key the product's index uses: the first 8 id bytes as a
-/// big-endian signed integer.
-pub fn key(id: &[u8]) -> i64 {
-    i64::from_be_bytes(id[..8].try_into().unwrap())
-}
-
 pub struct Explain {
     pub exec_ms: f64,
     pub plan_ms: f64,
@@ -117,7 +109,6 @@ impl Explain {
 pub fn explain(client: &mut Client, schema: &str, sql: &str, ids: &[Vec<u8>]) -> Explain {
     let sql = sql.replace("{schema}", schema);
     let sql = sql.trim().trim_end_matches(';');
-    let keys: Vec<i64> = ids.iter().map(|i| key(i)).collect();
     let mut packs: Option<Vec<i64>> = None;
     let mut run = |client: &mut Client, text: &str| {
         let statement = client
@@ -125,13 +116,12 @@ pub fn explain(client: &mut Client, schema: &str, sql: &str, ids: &[Vec<u8>]) ->
             .unwrap_or_else(|e| panic!("{text}: {e}"));
         match statement.params().len() {
             1 if statement.params()[0] == Type::INT8_ARRAY => {
-                let packs = packs.get_or_insert_with(|| member_packs(client, schema, ids, &keys));
+                let packs = packs.get_or_insert_with(|| member_packs(client, schema, ids));
                 client.query(&statement, &[&*packs])
             }
             1 => client.query(&statement, &[&ids]),
-            2 => client.query(&statement, &[&ids, &keys]),
             n => panic!(
-                "statement takes {n} parameters; the harness binds $1 ids and $2 keys, or $1 member pack ids"
+                "statement takes {n} parameters; the harness binds $1 ids, or $1 member pack ids"
             ),
         }
         .unwrap_or_else(|e| panic!("{text}: {e}"))
@@ -178,10 +168,10 @@ const CHAIN_ROOTS: &str = include_str!("../../sql/postgresql/metadata/chain/root
 /// chain statement 2's `$1`. Lists use the D1 entry form
 /// `varint(zigzag(pack - previous)) || group || varint(record) ||
 /// varint(length - 1)`, `previous` starting at the row's own pack.
-fn member_packs(client: &mut Client, schema: &str, ids: &[Vec<u8>], keys: &[i64]) -> Vec<i64> {
+fn member_packs(client: &mut Client, schema: &str, ids: &[Vec<u8>]) -> Vec<i64> {
     let sql = CHAIN_ROOTS.replace("{schema}", schema);
     let rows = client
-        .query(sql.trim().trim_end_matches(';'), &[&ids, &keys])
+        .query(sql.trim().trim_end_matches(';'), &[&ids])
         .unwrap_or_else(|e| panic!("chain statement 1: {e}"));
     let (mut own, mut named) = (
         std::collections::BTreeSet::new(),
@@ -262,10 +252,10 @@ pub fn run(args: &[String]) {
         "index" => {
             assert!(marked(&mut m, schema), "not a B8 schema");
             m.batch(&format!(
-                "SET maintenance_work_mem='1GB'; CREATE INDEX object_location_prefix ON {schema}.object_location \
-                 (((('x'||encode(substring(object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint)))"
+                "SET maintenance_work_mem='1GB'; CREATE UNIQUE INDEX object_location_object_id \
+                 ON {schema}.object_location (object_id)"
             ));
-            println!("b8 index {schema}: object_location_prefix built");
+            println!("b8 index {schema}: object_location_object_id built");
         }
         "analyze" => {
             assert!(marked(&mut m, schema), "not a B8 schema");

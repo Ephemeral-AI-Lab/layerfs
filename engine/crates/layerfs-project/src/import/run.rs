@@ -429,6 +429,8 @@ struct InitAdmission<'a> {
 }
 
 impl InitAdmission<'_> {
+    /// Releases the intent of an Init that is published: only a release whose
+    /// outcome is unknown is reported, as the project exists either way.
     fn release(&mut self) -> Result<(), layerfs_history::HistoryError> {
         self.released = true;
         if !self.admitted {
@@ -440,7 +442,11 @@ impl InitAdmission<'_> {
                 // The owner cannot settle its row; mark it uncertain so a
                 // later call reports `Unresolved` and its owner can adopt it.
                 let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-                Err(error)
+                if error.unknown() {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
             }
         }
     }

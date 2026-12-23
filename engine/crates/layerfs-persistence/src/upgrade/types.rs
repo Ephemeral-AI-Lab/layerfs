@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 /// The SQLite format this build writes.
 pub const SQLITE_LATEST: i64 = 5;
 /// The PostgreSQL format this build writes.
-pub const POSTGRESQL_LATEST: i64 = 7;
+pub const POSTGRESQL_LATEST: i64 = 8;
 /// The words every refusal of a Store written by a newer build carries
 /// (never "outdated"); front ends tell a newer Store by them.
 pub const NEWER: &str = "newer than this build";

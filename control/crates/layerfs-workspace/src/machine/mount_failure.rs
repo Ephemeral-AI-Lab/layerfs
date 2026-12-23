@@ -13,7 +13,9 @@ use layerfs_sandbox::{
 /// A mount's failure after its placement: the refusal the call answers.
 ///
 /// Nothing bound is the daemon's own refusal, as it came (a missing project
-/// or Branch). With the Workspace bound, what stopped the attach decides:
+/// or Branch), or in plain words when it could make no session to its
+/// PostgreSQL Store `store`. With the Workspace bound, what stopped the
+/// attach decides:
 ///
 /// - its `Unsupported` answer to a writeback or allow_other attach it cannot
 ///   serve: [`still_bound`];
@@ -32,12 +34,20 @@ use layerfs_sandbox::{
 /// A Workspace that stays bound is named by the refusal ([`stays_bound`]).
 pub(crate) fn finish_mount_failure(
     api: &mut WorkspaceApi<'_>,
-    sandbox: &str,
+    (sandbox, store): (&str, &str),
     failure: Box<MountFailure>,
 ) -> SdkRefusal {
+    if failure.bound.is_none() {
+        let refusal = match &failure.failure.cause {
+            // the daemon's lookup refusal: the call's answer
+            OperationCause::Unexpected(Reply::SdkRefused(refusal)) => refusal.clone(),
+            _ => refusal::mount_failure(failure),
+        };
+        return layerfs_store::backend::postgresql::open::daemon_session_refused(
+            sandbox, store, refusal,
+        );
+    }
     match (failure.bound.as_ref(), &failure.failure.cause) {
-        // the daemon's lookup refusal, nothing bound: the call's answer
-        (None, OperationCause::Unexpected(Reply::SdkRefused(refusal))) => refusal.clone(),
         // its refusal of a writeback or allow_other attach (`Unsupported`),
         // after which it released the bind unless that Workspace has changes
         (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {

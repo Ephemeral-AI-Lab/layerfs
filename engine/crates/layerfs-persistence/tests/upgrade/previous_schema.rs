@@ -306,11 +306,14 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
     assert!(acquisition || source == internals::postgresql_target_and_current_source(false).0);
     // What a schema-5 build created: the column named `author` in the same
     // place (the values come along), its CHECK constraint named
-    // `commit_author_check`, version 5 in both cells and both named CHECKs,
+    // `commit_author_check`, the prefix index and no unique `object_id` key,
+    // version 5 in both cells and both named CHECKs,
     // the schema-5 source and its live definition.
     admin
         .batch_execute(
             "ALTER TABLE \"commit\" RENAME COLUMN caller TO author; DROP INDEX object_location_object_id; \
+             CREATE INDEX object_location_prefix ON object_location \
+             ((('x' || encode(substring(object_id FROM 1 FOR 8), 'hex'))::bit(64)::bigint)); \
              ALTER TABLE \"commit\" RENAME CONSTRAINT commit_caller_check TO commit_author_check; \
              ALTER TABLE history_meta DROP CONSTRAINT history_meta_schema_version_check; \
              ALTER TABLE store_policy DROP CONSTRAINT store_policy_schema_version_check; \
@@ -382,8 +385,11 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
     };
     let report = upgrade_postgresql(&schema.url, &schema.name, &request, &mut |_| {}).unwrap();
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
-    assert_eq!((report.format_before, report.format_after), (5, 7));
-    assert_eq!(report.steps, vec!["5->6".to_owned(), "6->7".to_owned()]);
+    assert_eq!((report.format_before, report.format_after), (5, 8));
+    assert_eq!(
+        report.steps,
+        vec!["5->6".to_owned(), "6->7".to_owned(), "7->8".to_owned()]
+    );
     assert_eq!(report.work.round_trips, 2);
     assert_eq!(ids(&mut admin), before, "Commit ids unchanged");
     let callers_after: Vec<Option<String>> = admin
@@ -393,7 +399,7 @@ fn a_postgresql_schema_5_store_is_refused_upgraded_and_keeps_its_callers() {
         .map(|r| r.get(0))
         .collect();
     assert_eq!(callers_after, callers_before, "caller values kept");
-    assert_eq!(incarnation(&mut admin), g + 2);
+    assert_eq!(incarnation(&mut admin), g + 3);
     // The constraint is the fresh schema-6 one's, not the old author's.
     let names: Vec<String> = admin
         .query(

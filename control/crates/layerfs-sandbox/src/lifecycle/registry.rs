@@ -72,6 +72,33 @@ pub fn forget_daemon(directory: &std::path::Path, store: &str) -> Result<(), Sdk
     Ok(())
 }
 
+/// This process's state of the daemon `key` names while that daemon is the
+/// one recorded now (its incarnation, read from the recorded keys; nothing is
+/// asked of it). Another process, or an earlier call of this one, may have
+/// ended the daemon this process reached and started another: a state of the
+/// earlier one says nothing of what runs, so it is forgotten and the caller
+/// reopens the daemon from its records.
+fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
+    let Some(state) = lock(&SANDBOXES)?.get(key).cloned() else {
+        return Ok(None);
+    };
+    let recorded = crate::record::discovery::recorded_instance(&key.0, &key.1);
+    if recorded == Some(state.controls.dial().instance) {
+        return Ok(Some(state));
+    }
+    forget_state(key, &state)?;
+    Ok(None)
+}
+
+/// Forgets `state` of the daemon `key` names, unless another took its place.
+fn forget_state(key: &DaemonKey, state: &Arc<SandboxState>) -> Result<(), SdkRefusal> {
+    let mut known = lock(&SANDBOXES)?;
+    if known.get(key).is_some_and(|held| Arc::ptr_eq(held, state)) {
+        known.remove(key);
+    }
+    Ok(())
+}
+
 /// The environment of the Sandbox `host` names while it runs: this
 /// process's, checked once, or reopened from its record. One found stopped
 /// is the refusal of `reopen::gone`, and this process forgets it.
@@ -97,11 +124,12 @@ pub fn environment(host: &Host) -> Result<Arc<crate::Sandbox>, SdkRefusal> {
     Ok(runtime)
 }
 
-/// The daemon of the call's Store (`host.store`) in the Sandbox it names,
-/// with this process's mount and process tables as they stand: no daemon
-/// call (#352 F-029). A call that names a mount checks just that mount
-/// (`SandboxState::token`, `directory`); one that needs every mount or
-/// process another process may have changed takes `discovery::refresh`.
+/// The daemon of the call's Store (`host.store`) in the Sandbox it names, as
+/// recorded now ([`known`]), with this process's mount and process tables as
+/// they stand: no daemon call (#352 F-029). A call that names a mount checks
+/// just that mount (`SandboxState::token`, `directory`); one that needs every
+/// mount or process another process may have changed takes
+/// `discovery::refresh`.
 pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
@@ -125,8 +153,7 @@ fn daemon_within(
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
     );
-    let existing = lock(&SANDBOXES)?.get(&key).cloned();
-    match existing {
+    match known(&key)? {
         Some(state) => Ok(state),
         None => {
             let state = crate::record::discovery::reopen(host, store, wait)?;
@@ -143,12 +170,13 @@ pub fn sandbox_live(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
 }
 
 /// The daemon of Store `store` in the Sandbox `host` names when it still
-/// runs: this process's state, checked by one answer on its endpoint
-/// (`Controls::answers`, one-root §3.4a), or reopened from its records
-/// (which asks it too). A definitive answer that it is not there is gone:
-/// the refusal of `reopen::gone`, and this process forgets the state; the
-/// next placement of its Store closes its Workspaces and starts another.
-/// No answer in time is `Busy` (`place::no_answer`), never gone.
+/// runs: this process's state of the one recorded now ([`known`]), checked by
+/// one answer on its endpoint (`Controls::answers`, one-root §3.4a), or
+/// reopened from its records (which asks it too). A definitive answer that it is not there makes this
+/// process forget the state and reopen the daemon from its records as they
+/// are now; only their daemon, found gone too, is the refusal of
+/// `reopen::gone`. The next placement of its Store closes its Workspaces and
+/// starts another. No answer in time is `Busy` (`place::no_answer`), never gone.
 pub fn daemon_live(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_live_within(
         host,
@@ -170,24 +198,23 @@ pub fn daemon_live_within(
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
     );
-    let Some(state) = lock(&SANDBOXES)?.get(&key).cloned() else {
+    let Some(state) = known(&key)? else {
         return daemon_within(host, store, wait);
     };
     let Some(daemon) = &state.daemon else {
         // a forwarded daemon: its forward must still run (#535 G4)
         if let Err(refusal) = crate::route::direct::live(&state) {
-            lock(&SANDBOXES)?.remove(&key);
+            forget_state(&key, &state)?;
             return Err(refusal);
         }
         return Ok(state);
     };
     if let Err(failure) = daemon.endpoint() {
-        lock(&SANDBOXES)?.remove(&key);
-        return Err(if failure.container_stopped() {
-            crate::record::reopen::gone(&state.id, &daemon.identity().to_string(), true)
-        } else {
-            crate::route::daemon::refusal::wire(failure)
-        });
+        forget_state(&key, &state)?;
+        return match failure.container_stopped() {
+            true => daemon_within(host, store, wait),
+            false => Err(crate::route::daemon::refusal::wire(failure)),
+        };
     }
     // one look at its endpoint (one-root §3.4a), on an idle pooled
     // connection when there is one: gone only on a definitive answer, busy
@@ -206,16 +233,14 @@ pub fn daemon_live_within(
             &why,
         )),
         Heard::Unreadable => {
-            lock(&SANDBOXES)?.remove(&key);
+            forget_state(&key, &state)?;
             Err(crate::route::daemon::refusal::unreadable_hello())
         }
+        // what this process held says no more than that: the records as they
+        // are now say whether a daemon of its Store runs
         Heard::Gone(_) => {
-            lock(&SANDBOXES)?.remove(&key);
-            Err(crate::record::reopen::gone(
-                &state.id,
-                &daemon.identity().to_string(),
-                true,
-            ))
+            forget_state(&key, &state)?;
+            daemon_within(host, store, wait)
         }
     }
 }
