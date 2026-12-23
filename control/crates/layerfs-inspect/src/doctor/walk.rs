@@ -465,6 +465,16 @@ impl Walk<'_> {
     /// `doctor.sandbox` request, whose answer then gives its daemons' and
     /// Workspaces' verdicts too).
     fn make(&self, node: &Node, chain: &[Id]) -> Verdict {
+        let verdict = self.observe(node, chain);
+        match node.id.kind {
+            // what its side answered, beside this home's own records
+            Kind::Daemon => super::probe::daemon::login(self.home, &node.id, verdict),
+            _ => verdict,
+        }
+    }
+
+    /// [`Walk::make`] as the node's own side gives it.
+    fn observe(&self, node: &Node, chain: &[Id]) -> Verdict {
         if self.options.cancelled() {
             return Verdict::unchecked(Reason::Cancelled, None);
         }
