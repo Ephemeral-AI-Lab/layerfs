@@ -49,6 +49,9 @@ const NFS: u32 = client::NFS;
 const MOUNT: u32 = client::MOUNT;
 const OK: u32 = client::OK;
 const STALE: u32 = client::STALE;
+const BADHANDLE: u32 = 10001;
+const ACCEPT_GARBAGE_ARGS: u32 = 4;
+const ACCEPT_SYSTEM_ERR: u32 = 5;
 const MAX_INFLIGHT: usize = 32;
 const DEADLINE: Duration = Duration::from_secs(5);
 const INLINE_WAIT: Duration = Duration::from_secs(3);
@@ -541,12 +544,56 @@ impl Drop for GateGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DispatchEvent {
+    Read {
+        serial: u64,
+        offset: u64,
+        length: u32,
+    },
+    Dir {
+        serial: u64,
+    },
+}
+
+struct ActiveReadGuard {
+    state: Arc<SpyState>,
+    serial: u64,
+}
+
+impl Drop for ActiveReadGuard {
+    fn drop(&mut self) {
+        let mut active = self.state.active_per_serial.lock().unwrap();
+        if let Some(count) = active.get_mut(&self.serial) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.serial);
+            }
+        }
+    }
+}
+
+struct GateFinishGuard {
+    gate: Arc<Gate>,
+    armed: bool,
+}
+
+impl Drop for GateFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.finish_here();
+        }
+    }
+}
+
 #[derive(Default)]
 struct SpyState {
     read_gate: Mutex<Option<Arc<Gate>>>,
+    read_gates: Mutex<BTreeMap<u64, Arc<Gate>>>,
     dir_gate: Mutex<Option<Arc<Gate>>>,
     getattr_gate: Mutex<Option<Arc<Gate>>>,
     mutate_gate: Mutex<Option<Arc<Gate>>>,
+    panic_once_serial: Mutex<Option<u64>>,
     read_calls: AtomicUsize,
     dir_calls: AtomicUsize,
     observe_calls: AtomicUsize,
@@ -555,6 +602,9 @@ struct SpyState {
     getattr_entered: Mutex<Vec<mpsc::Sender<()>>>,
     mutate_entered: Mutex<Vec<mpsc::Sender<()>>>,
     read_files: Mutex<Vec<(u64, u64, u32)>>,
+    events: Mutex<Vec<DispatchEvent>>,
+    active_per_serial: Mutex<BTreeMap<u64, usize>>,
+    max_active_per_serial: Mutex<BTreeMap<u64, usize>>,
 }
 
 impl SpyState {
@@ -564,6 +614,59 @@ impl SpyState {
 
     fn reset_read_gate(&self, gate: Option<Arc<Gate>>) {
         *self.read_gate.lock().unwrap() = gate;
+    }
+
+    fn set_serial_read_gate(&self, serial: u64, gate: Option<Arc<Gate>>) {
+        let mut gates = self.read_gates.lock().unwrap();
+        if let Some(gate) = gate {
+            gates.insert(serial, gate);
+        } else {
+            gates.remove(&serial);
+        }
+    }
+
+    fn set_panic_once(&self, serial: u64) {
+        *self.panic_once_serial.lock().unwrap() = Some(serial);
+    }
+
+    fn clear_trace(&self) {
+        self.read_calls.store(0, Ordering::Release);
+        self.dir_calls.store(0, Ordering::Release);
+        self.read_files.lock().unwrap().clear();
+        self.events.lock().unwrap().clear();
+        self.active_per_serial.lock().unwrap().clear();
+        self.max_active_per_serial.lock().unwrap().clear();
+    }
+
+    fn reads_for(&self, serial: u64) -> Vec<(u64, u32)> {
+        self.read_files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|&(s, offset, length)| (s == serial).then_some((offset, length)))
+            .collect()
+    }
+
+    fn read_count_for(&self, serial: u64) -> usize {
+        self.read_files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&(s, _, _)| s == serial)
+            .count()
+    }
+
+    fn max_active_for(&self, serial: u64) -> usize {
+        self.max_active_per_serial
+            .lock()
+            .unwrap()
+            .get(&serial)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn events(&self) -> Vec<DispatchEvent> {
+        self.events.lock().unwrap().clone()
     }
 
     fn reset_dir_gate(&self, gate: Option<Arc<Gate>>) {
@@ -613,6 +716,11 @@ impl RequestServices for PoolSpyRequest {
         attributes: bool,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
         self.state.dir_calls.fetch_add(1, Ordering::AcqRel);
+        self.state
+            .events
+            .lock()
+            .unwrap()
+            .push(DispatchEvent::Dir { serial });
         let gate = self.state.dir_gate.lock().unwrap().clone();
         if let Some(gate) = gate {
             let paused = gate.pause_here();
@@ -670,19 +778,66 @@ impl RequestServices for PoolSpyRequest {
             .lock()
             .unwrap()
             .push((serial, offset, length));
-        let gate = self.state.read_gate.lock().unwrap().clone();
+        self.state.events.lock().unwrap().push(DispatchEvent::Read {
+            serial,
+            offset,
+            length,
+        });
+        let active_guard = {
+            let mut active = self.state.active_per_serial.lock().unwrap();
+            let count = active.entry(serial).or_insert(0);
+            *count += 1;
+            let mut max_active = self.state.max_active_per_serial.lock().unwrap();
+            let peak = max_active.entry(serial).or_insert(0);
+            if *count > *peak {
+                *peak = *count;
+            }
+            ActiveReadGuard {
+                state: self.state.clone(),
+                serial,
+            }
+        };
+        let gate = self
+            .state
+            .read_gates
+            .lock()
+            .unwrap()
+            .get(&serial)
+            .cloned()
+            .or_else(|| self.state.read_gate.lock().unwrap().clone());
+        let should_panic = {
+            let mut slot = self.state.panic_once_serial.lock().unwrap();
+            if *slot == Some(serial) {
+                *slot = None;
+                true
+            } else {
+                false
+            }
+        };
         if let Some(gate) = gate {
             let paused = gate.pause_here();
+            let finish = GateFinishGuard {
+                gate,
+                armed: paused.is_some(),
+            };
+            if should_panic {
+                panic!("injected per-fh read_visit panic for serial {serial}");
+            }
             let reply = self.inner.read_visit(mount, serial, handle, offset, length);
             return Box::pin(async move {
-                let res = reply.await;
-                if paused.is_some() {
-                    gate.finish_here();
-                }
-                res
+                let _active = active_guard;
+                let _finish = finish;
+                reply.await
             });
         }
-        self.inner.read_visit(mount, serial, handle, offset, length)
+        if should_panic {
+            panic!("injected per-fh read_visit panic for serial {serial}");
+        }
+        let reply = self.inner.read_visit(mount, serial, handle, offset, length);
+        Box::pin(async move {
+            let _active = active_guard;
+            reply.await
+        })
     }
 
     fn close_file(
@@ -1908,5 +2063,675 @@ fn concurrent_first_read_burst_serves_once_and_stops_cleanly() {
         fixture.state.read_calls.load(Ordering::Acquire),
         CLIENTS * 2
     );
+    fixture.finish();
+}
+
+// ---------------------------------------------------------------------------
+// Group 6: Per-filehandle FIFO lane invariants & malformed handle handling
+// ---------------------------------------------------------------------------
+
+fn probe_serial(addr: SocketAddr, handle: &[u8], state: &SpyState, xid: u32) -> u64 {
+    let before = state.read_files.lock().unwrap().len();
+    let mut conn = RawClient::connect(addr);
+    conn.send(&encode_read(xid, handle, 0, 1));
+    let reply = conn.recv();
+    assert_eq!(reply.xid, xid);
+    assert_eq!(reply.decode_read().unwrap().0.len(), 1);
+    let reads = state.read_files.lock().unwrap();
+    assert!(reads.len() > before, "probe READ did not enter read_visit");
+    reads.last().unwrap().0
+}
+
+fn barrier_getattr(
+    conn: &mut RawClient,
+    handle: &[u8],
+    xid: u32,
+    replies: &mut BTreeMap<u32, Reply>,
+) {
+    conn.send(&encode_getattr(xid, handle));
+    let ga = recv_exact_xid(conn, replies, xid);
+    assert!(ga.decode_getattr_size().is_ok());
+}
+
+#[test]
+fn same_filehandle_reads_are_fifo_and_single_concurrency_across_connections() {
+    let payload = pattern_bytes(0xF1F0_5EED, 4096);
+    let fixture = Fixture::new("fh-fifo-single-cross", |src| {
+        fs::write(src.join("fifo.bin"), &payload).unwrap();
+    });
+    let mut setup = client::Client::connect(fixture.addr, UID, GID);
+    let (file, _) = setup.lookup(&fixture.root, b"fifo.bin").unwrap();
+    drop(setup);
+
+    let serial = probe_serial(fixture.addr, &file, &fixture.state, 1);
+    fixture.state.clear_trace();
+
+    // Part A: single connection pipelined burst on one filehandle.
+    let specs_single: [(u32, u64, u32); 6] = [
+        (11, 0, 17),
+        (12, 100, 19),
+        (13, 200, 23),
+        (14, 300, 29),
+        (15, 400, 31),
+        (16, 500, 37),
+    ];
+    let gate_a = Gate::new(Some(specs_single.len()));
+    let _guard_a = GateGuard(vec![gate_a.clone()]);
+    fixture
+        .state
+        .set_serial_read_gate(serial, Some(gate_a.clone()));
+
+    let mut conn1 = RawClient::connect(fixture.addr);
+    let mut batch: Vec<Vec<u8>> = specs_single
+        .iter()
+        .map(|&(xid, off, len)| encode_read(xid, &file, off, len))
+        .collect();
+    batch.push(encode_getattr(99, &file));
+    conn1.send_batch(&batch);
+    assert!(gate_a.wait_entered(1, DEADLINE));
+
+    let mut replies1 = BTreeMap::new();
+    let ga = recv_exact_xid(&mut conn1, &mut replies1, 99);
+    assert_eq!(ga.decode_getattr_size().unwrap(), payload.len() as u64);
+    assert_eq!(gate_a.entered(), 1);
+    assert_eq!(fixture.state.read_count_for(serial), 1);
+    assert_eq!(fixture.state.max_active_for(serial), 1);
+
+    for step in 2..=specs_single.len() {
+        assert!(gate_a.release_one().is_some());
+        assert!(gate_a.wait_entered(step, DEADLINE));
+        assert_eq!(
+            fixture.state.max_active_for(serial),
+            1,
+            "single-conn step {step}: same-FH read_visit concurrency exceeded 1"
+        );
+    }
+    assert!(gate_a.release_one().is_some());
+
+    for &(xid, off, len) in &specs_single {
+        let reply = recv_exact_xid(&mut conn1, &mut replies1, xid);
+        let (data, eof) = reply.decode_read().unwrap();
+        let start = off as usize;
+        assert_eq!(data, payload[start..start + len as usize]);
+        assert!(!eof);
+    }
+    assert!(replies1.is_empty());
+    assert_eq!(
+        fixture.state.reads_for(serial),
+        specs_single
+            .iter()
+            .map(|&(_, off, len)| (off, len))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(fixture.state.max_active_for(serial), 1);
+
+    // Part B: two concurrent connections alternating READs on the same filehandle.
+    fixture.state.set_serial_read_gate(serial, None);
+    fixture.state.clear_trace();
+    let specs_cross: [(usize, u32, u64, u32); 6] = [
+        (0, 201, 10, 11),
+        (1, 202, 110, 13),
+        (0, 203, 210, 15),
+        (1, 204, 310, 17),
+        (0, 205, 410, 19),
+        (1, 206, 510, 21),
+    ];
+    let gate_b = Gate::new(Some(specs_cross.len()));
+    let _guard_b = GateGuard(vec![gate_b.clone()]);
+    fixture
+        .state
+        .set_serial_read_gate(serial, Some(gate_b.clone()));
+
+    let mut conn2 = RawClient::connect(fixture.addr);
+    let mut replies2 = BTreeMap::new();
+    for (idx, &(which, xid, off, len)) in specs_cross.iter().enumerate() {
+        let (conn, replies) = if which == 0 {
+            (&mut conn1, &mut replies1)
+        } else {
+            (&mut conn2, &mut replies2)
+        };
+        conn.send(&encode_read(xid, &file, off, len));
+        if idx == 0 {
+            assert!(gate_b.wait_entered(1, DEADLINE));
+        } else {
+            barrier_getattr(conn, &file, 500 + idx as u32, replies);
+        }
+    }
+    assert_eq!(gate_b.entered(), 1);
+    assert_eq!(fixture.state.read_count_for(serial), 1);
+    assert_eq!(fixture.state.max_active_for(serial), 1);
+
+    for step in 2..=specs_cross.len() {
+        assert!(gate_b.release_one().is_some());
+        assert!(gate_b.wait_entered(step, DEADLINE));
+        assert_eq!(
+            fixture.state.max_active_for(serial),
+            1,
+            "cross-conn step {step}: same-FH read_visit concurrency exceeded 1"
+        );
+    }
+    assert!(gate_b.release_one().is_some());
+
+    for &(which, xid, off, len) in &specs_cross {
+        let (conn, replies) = if which == 0 {
+            (&mut conn1, &mut replies1)
+        } else {
+            (&mut conn2, &mut replies2)
+        };
+        let reply = recv_exact_xid(conn, replies, xid);
+        let (data, eof) = reply.decode_read().unwrap();
+        let start = off as usize;
+        assert_eq!(data, payload[start..start + len as usize]);
+        assert!(!eof);
+    }
+    assert!(replies1.is_empty() && replies2.is_empty());
+    assert_eq!(
+        fixture.state.reads_for(serial),
+        specs_cross
+            .iter()
+            .map(|&(_, _, off, len)| (off, len))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(fixture.state.max_active_for(serial), 1);
+
+    drop(conn2);
+    drop(conn1);
+    fixture.finish();
+}
+
+#[test]
+fn deferred_same_fh_reads_do_not_block_other_fh_or_inline_metadata() {
+    let fixture = Fixture::new("fh-deferred-nonblocking", |src| {
+        fs::write(src.join("a.bin"), b"AAA-0123456789").unwrap();
+        fs::write(src.join("b.bin"), b"BBB-9876543210").unwrap();
+    });
+    let mut setup = client::Client::connect(fixture.addr, UID, GID);
+    let (fh_a, _) = setup.lookup(&fixture.root, b"a.bin").unwrap();
+    let (fh_b, _) = setup.lookup(&fixture.root, b"b.bin").unwrap();
+    drop(setup);
+
+    let serial_a = probe_serial(fixture.addr, &fh_a, &fixture.state, 1);
+    fixture.state.clear_trace();
+
+    let gate_a = Gate::new(Some(3));
+    let _guard_a = GateGuard(vec![gate_a.clone()]);
+    fixture
+        .state
+        .set_serial_read_gate(serial_a, Some(gate_a.clone()));
+
+    let mut conn1 = RawClient::connect(fixture.addr);
+    let mut replies1 = BTreeMap::new();
+    // Pause FH A #1, then enqueue #2 and #3 into deferred[fh_a].
+    conn1.send(&encode_read(10, &fh_a, 0, 4));
+    assert!(gate_a.wait_entered(1, DEADLINE));
+    conn1.send_batch(&[encode_read(11, &fh_a, 4, 4), encode_read(12, &fh_a, 8, 6)]);
+    barrier_getattr(&mut conn1, &fh_a, 13, &mut replies1);
+    assert_eq!(gate_a.entered(), 1);
+    assert_eq!(fixture.state.read_count_for(serial_a), 1);
+
+    // Same connection (active == 3 > 0): FH B READ and inline metadata finish immediately.
+    conn1.set_read_timeout(INLINE_WAIT);
+    conn1.send_batch(&[
+        encode_read(20, &fh_b, 0, 14),
+        encode_getattr(21, &fh_b),
+        encode_lookup(22, &fixture.root, b"b.bin"),
+        encode_access(23, &fh_b, 0x01),
+        encode_fsstat(24, &fixture.root),
+    ]);
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 20)
+            .decode_read()
+            .unwrap(),
+        (b"BBB-9876543210".to_vec(), true)
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 21)
+            .decode_getattr_size()
+            .unwrap(),
+        14
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 22)
+            .decode_lookup_handle()
+            .unwrap(),
+        fh_b
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 23)
+            .decode_access()
+            .unwrap(),
+        0x01
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 24).nfs_status().0,
+        OK
+    );
+
+    // Second connection: FH B READ and inline metadata on FH A also finish immediately.
+    let mut conn2 = RawClient::connect(fixture.addr);
+    conn2.set_read_timeout(INLINE_WAIT);
+    conn2.send_batch(&[
+        encode_read(30, &fh_b, 4, 10),
+        encode_getattr(31, &fh_a),
+        encode_lookup(32, &fixture.root, b"a.bin"),
+        encode_access(33, &fh_a, 0x01),
+    ]);
+    let mut replies2 = BTreeMap::new();
+    assert_eq!(
+        recv_exact_xid(&mut conn2, &mut replies2, 30)
+            .decode_read()
+            .unwrap(),
+        (b"9876543210".to_vec(), true)
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn2, &mut replies2, 31)
+            .decode_getattr_size()
+            .unwrap(),
+        14
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn2, &mut replies2, 32)
+            .decode_lookup_handle()
+            .unwrap(),
+        fh_a
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn2, &mut replies2, 33)
+            .decode_access()
+            .unwrap(),
+        0x01
+    );
+    assert!(replies2.is_empty());
+    assert_eq!(
+        gate_a.entered(),
+        1,
+        "FH A deferred READs must still be waiting behind READ #1"
+    );
+
+    // Release FH A and confirm all queued READs finish in FIFO order.
+    gate_a.release_all();
+    conn1.set_read_timeout(DEADLINE);
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 10)
+            .decode_read()
+            .unwrap(),
+        (b"AAA-".to_vec(), false)
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 11)
+            .decode_read()
+            .unwrap(),
+        (b"0123".to_vec(), false)
+    );
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 12)
+            .decode_read()
+            .unwrap(),
+        (b"456789".to_vec(), true)
+    );
+    assert!(replies1.is_empty());
+    assert_eq!(
+        fixture.state.reads_for(serial_a),
+        vec![(0, 4), (4, 4), (8, 6)]
+    );
+    assert_eq!(fixture.state.max_active_for(serial_a), 1);
+
+    drop(conn2);
+    drop(conn1);
+    fixture.finish();
+}
+
+#[test]
+fn same_fh_read_panic_advances_deferred_read_and_releases_lane() {
+    let fixture = Fixture::new("fh-panic-recovery", |src| {
+        fs::write(src.join("panic.bin"), b"0123456789ABCDEF").unwrap();
+    });
+    let mut setup = client::Client::connect(fixture.addr, UID, GID);
+    let (file, _) = setup.lookup(&fixture.root, b"panic.bin").unwrap();
+    drop(setup);
+
+    let serial = probe_serial(fixture.addr, &file, &fixture.state, 1);
+    fixture.state.clear_trace();
+
+    let gate = Gate::new(Some(1));
+    let _guard = GateGuard(vec![gate.clone()]);
+    fixture
+        .state
+        .set_serial_read_gate(serial, Some(gate.clone()));
+    fixture.state.set_panic_once(serial);
+
+    let mut conn = RawClient::connect(fixture.addr);
+    let mut replies = BTreeMap::new();
+    // READ #1 enters read_visit and pauses before panicking.
+    conn.send(&encode_read(10, &file, 0, 4));
+    assert!(gate.wait_entered(1, DEADLINE));
+
+    // Enqueue READ #2 into deferred[fh] before releasing READ #1 to panic.
+    conn.send(&encode_read(11, &file, 4, 6));
+    barrier_getattr(&mut conn, &file, 12, &mut replies);
+    assert_eq!(gate.entered(), 1);
+    assert_eq!(fixture.state.read_count_for(serial), 1);
+
+    // Release READ #1: panics inside read_visit -> SYSTEM_ERR, FhLaneGuard unwinds
+    // and promotes deferred READ #2 back to ready.
+    gate.release_all();
+    conn.set_read_timeout(DEADLINE);
+    let r1 = recv_exact_xid(&mut conn, &mut replies, 10);
+    assert_eq!(
+        r1.accept, ACCEPT_SYSTEM_ERR,
+        "panicking first READ must reply RPC SYSTEM_ERR"
+    );
+    let r2 = recv_exact_xid(&mut conn, &mut replies, 11);
+    assert_eq!(
+        r2.decode_read().unwrap(),
+        (b"456789".to_vec(), false),
+        "deferred second READ must still run after first READ panicked"
+    );
+    assert!(replies.is_empty());
+
+    // Subsequent READs on the same and another connection must not stall on a leaked busy slot.
+    conn.send(&encode_read(13, &file, 10, 6));
+    assert_eq!(
+        conn.recv().decode_read().unwrap(),
+        (b"ABCDEF".to_vec(), true)
+    );
+
+    let mut conn2 = RawClient::connect(fixture.addr);
+    conn2.send(&encode_read(20, &file, 0, 4));
+    assert_eq!(
+        conn2.recv().decode_read().unwrap(),
+        (b"0123".to_vec(), false)
+    );
+
+    assert_eq!(fixture.state.max_active_for(serial), 1);
+    drop(conn2);
+    drop(conn);
+    fixture.finish();
+}
+
+#[test]
+fn same_fh_yields_after_lane_yield_after_so_ready_work_is_not_starved() {
+    let workers = pool_size();
+    let hot_payload = pattern_bytes(0x71E1_D032, 4096);
+    let fixture = Fixture::new("fh-yield-after-32", |src| {
+        for i in 0..(workers - 1) {
+            fs::write(src.join(format!("sat_{i}")), b"sat").unwrap();
+        }
+        fs::write(src.join("hot.bin"), &hot_payload).unwrap();
+        fs::write(src.join("other.bin"), b"OTHER-OK").unwrap();
+        let dir = src.join("sub");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            fs::write(dir.join(format!("d{i}")), b"v").unwrap();
+        }
+    });
+    let mut setup = client::Client::connect(fixture.addr, UID, GID);
+    let sat_handles: Vec<Vec<u8>> = (0..(workers - 1))
+        .map(|i| {
+            setup
+                .lookup(&fixture.root, format!("sat_{i}").as_bytes())
+                .unwrap()
+                .0
+        })
+        .collect();
+    let (hot, _) = setup.lookup(&fixture.root, b"hot.bin").unwrap();
+    let (other, _) = setup.lookup(&fixture.root, b"other.bin").unwrap();
+    let (sub, _) = setup.lookup(&fixture.root, b"sub").unwrap();
+    drop(setup);
+
+    let serial_hot = probe_serial(fixture.addr, &hot, &fixture.state, 1);
+    let serial_other = probe_serial(fixture.addr, &other, &fixture.state, 2);
+    fixture.state.clear_trace();
+
+    // Occupy workers - 1 threads so exactly ONE worker remains to run hot.bin,
+    // other.bin, and the pipelined READDIR.
+    let sat_gate = Gate::new(Some(workers - 1));
+    let hot_gate = Gate::new(Some(1));
+    let _guard = GateGuard(vec![sat_gate.clone(), hot_gate.clone()]);
+    fixture.state.reset_read_gate(Some(sat_gate.clone()));
+    fixture
+        .state
+        .set_serial_read_gate(serial_hot, Some(hot_gate.clone()));
+    let mut helper = saturate_workers(fixture.addr, &sat_handles, &sat_gate);
+    // Clear the generic read_gate so only sat_* (already paused) and hot #1 block.
+    fixture.state.reset_read_gate(None);
+
+    // Total 40 READs on hot.bin (> LANE_YIELD_AFTER = 32), split across 2 connections
+    // so neither hits MAX_INFLIGHT (32).
+    let mut conn1 = RawClient::connect(fixture.addr);
+    let mut replies1 = BTreeMap::new();
+    let mut conn2 = RawClient::connect(fixture.addr);
+    let mut replies2 = BTreeMap::new();
+
+    conn1.send(&encode_read(1, &hot, 0, 16));
+    assert!(hot_gate.wait_entered(1, DEADLINE));
+
+    let mut batch1: Vec<Vec<u8>> = (2..=20u32)
+        .map(|xid| encode_read(xid, &hot, (xid as u64 - 1) * 16, 16))
+        .collect();
+    batch1.push(encode_getattr(199, &hot));
+    conn1.send_batch(&batch1);
+    assert_eq!(
+        recv_exact_xid(&mut conn1, &mut replies1, 199)
+            .decode_getattr_size()
+            .unwrap(),
+        hot_payload.len() as u64
+    );
+
+    let mut batch2: Vec<Vec<u8>> = (21..=40u32)
+        .map(|xid| encode_read(xid, &hot, (xid as u64 - 1) * 16, 16))
+        .collect();
+    batch2.push(encode_getattr(299, &hot));
+    conn2.send_batch(&batch2);
+    assert_eq!(
+        recv_exact_xid(&mut conn2, &mut replies2, 299)
+            .decode_getattr_size()
+            .unwrap(),
+        hot_payload.len() as u64
+    );
+
+    // Queue FH B READ and a pipelined READDIR into state.ready while all workers are busy.
+    let mut conn3 = RawClient::connect(fixture.addr);
+    let mut replies3 = BTreeMap::new();
+    conn3.send_batch(&[encode_read(301, &other, 0, 8), encode_getattr(399, &other)]);
+    assert_eq!(
+        recv_exact_xid(&mut conn3, &mut replies3, 399)
+            .decode_getattr_size()
+            .unwrap(),
+        8
+    );
+
+    let mut conn4 = RawClient::connect(fixture.addr);
+    let mut replies4 = BTreeMap::new();
+    conn4.send_batch(&[
+        encode_readdir(401, &sub, 0, 0, 64 * 1024, false),
+        encode_getattr(499, &other),
+    ]);
+    assert_eq!(
+        recv_exact_xid(&mut conn4, &mut replies4, 499)
+            .decode_getattr_size()
+            .unwrap(),
+        8
+    );
+
+    assert_eq!(fixture.state.read_count_for(serial_other), 0);
+    assert_eq!(fixture.state.dir_calls.load(Ordering::Acquire), 0);
+
+    // Release hot #1 while sat_* remain paused: the single active worker executes
+    // hot #1..#32, yields after LANE_YIELD_AFTER (32), serves other.bin and READDIR,
+    // and then finishes hot #33..#40.
+    hot_gate.release_all();
+
+    for xid in 1..=20u32 {
+        let start = (xid as usize - 1) * 16;
+        let reply = recv_exact_xid(&mut conn1, &mut replies1, xid);
+        assert_eq!(
+            reply.decode_read().unwrap(),
+            (hot_payload[start..start + 16].to_vec(), false)
+        );
+    }
+    for xid in 21..=40u32 {
+        let start = (xid as usize - 1) * 16;
+        let reply = recv_exact_xid(&mut conn2, &mut replies2, xid);
+        assert_eq!(
+            reply.decode_read().unwrap(),
+            (hot_payload[start..start + 16].to_vec(), false)
+        );
+    }
+    assert_eq!(
+        recv_exact_xid(&mut conn3, &mut replies3, 301)
+            .decode_read()
+            .unwrap(),
+        (b"OTHER-OK".to_vec(), true)
+    );
+    let names = recv_exact_xid(&mut conn4, &mut replies4, 401)
+        .decode_readdir_names(false)
+        .unwrap();
+    assert!(names.contains(&b"d0".to_vec()) && names.contains(&b"d3".to_vec()));
+    assert!(
+        replies1.is_empty() && replies2.is_empty() && replies3.is_empty() && replies4.is_empty()
+    );
+
+    let events = fixture.state.events();
+    let other_pos = events
+        .iter()
+        .position(|e| matches!(e, DispatchEvent::Read { serial, .. } if *serial == serial_other))
+        .expect("other.bin READ missing from dispatch trace");
+    let dir_pos = events
+        .iter()
+        .position(|e| matches!(e, DispatchEvent::Dir { .. }))
+        .expect("pipelined READDIR missing from dispatch trace");
+    let hot_before_other = events[..other_pos]
+        .iter()
+        .filter(|e| matches!(e, DispatchEvent::Read { serial, .. } if *serial == serial_hot))
+        .count();
+    let hot_after_other = events[other_pos + 1..]
+        .iter()
+        .filter(|e| matches!(e, DispatchEvent::Read { serial, .. } if *serial == serial_hot))
+        .count();
+    assert_eq!(
+        hot_before_other, MAX_INFLIGHT,
+        "expected hot.bin to yield after exactly LANE_YIELD_AFTER ({MAX_INFLIGHT}) consecutive reads"
+    );
+    assert_eq!(
+        hot_after_other, 8,
+        "expected remaining 8 hot.bin reads to run after yielding to ready queue"
+    );
+    let hot_before_dir = events[..dir_pos]
+        .iter()
+        .filter(|e| matches!(e, DispatchEvent::Read { serial, .. } if *serial == serial_hot))
+        .count();
+    assert_eq!(
+        hot_before_dir, MAX_INFLIGHT,
+        "expected pipelined READDIR to run ahead of hot.bin #33..#40"
+    );
+    assert_eq!(fixture.state.max_active_for(serial_hot), 1);
+
+    sat_gate.release_all();
+    helper.set_read_timeout(DEADLINE);
+    for _ in 0..(workers - 1) {
+        assert_eq!(
+            helper.recv().decode_read().unwrap(),
+            (b"sat".to_vec(), true)
+        );
+    }
+    drop(conn4);
+    drop(conn3);
+    drop(conn2);
+    drop(conn1);
+    drop(helper);
+    fixture.finish();
+}
+
+#[test]
+fn malformed_or_wrong_length_handle_reads_return_error_without_poisoning_lanes() {
+    let fixture = Fixture::new("fh-malformed-handles", |src| {
+        fs::write(src.join("ok.bin"), b"LANE-HEALTHY").unwrap();
+    });
+    let mut setup = client::Client::connect(fixture.addr, UID, GID);
+    let (valid_fh, _) = setup.lookup(&fixture.root, b"ok.bin").unwrap();
+    drop(setup);
+
+    let serial = probe_serial(fixture.addr, &valid_fh, &fixture.state, 1);
+    fixture.state.clear_trace();
+
+    let mut conn = RawClient::connect(fixture.addr);
+
+    // Wrong-length handles (0, 12, 24, 26 bytes) -> NFS3ERR_BADHANDLE (10001).
+    for (idx, bad_len) in [0usize, 12, 24, 26].into_iter().enumerate() {
+        let xid = 10 + idx as u32;
+        let fh = vec![0x42u8; bad_len];
+        conn.send(&encode_read(xid, &fh, 0, 4));
+        let reply = conn.recv();
+        assert_eq!(reply.xid, xid);
+        assert_eq!(
+            reply.decode_read(),
+            Err(BADHANDLE),
+            "expected BADHANDLE for {bad_len}-byte handle"
+        );
+    }
+
+    // Handle exceeding NFS3_FHSIZE (65 bytes) -> RPC GARBAGE_ARGS (4).
+    conn.send(&encode_read(20, &[0x44u8; 65], 0, 4));
+    let over = conn.recv();
+    assert_eq!(over.xid, 20);
+    assert_eq!(over.accept, ACCEPT_GARBAGE_ARGS);
+
+    // XDR truncated handle (declared length 25, only 10 bytes present) -> GARBAGE_ARGS.
+    let mut trunc_fh = Writer::new();
+    trunc_fh.u32(25).fixed(&[0x55u8; 10]);
+    conn.send(&encode_call(21, NFS, 6, trunc_fh.as_bytes()));
+    let r_trunc_fh = conn.recv();
+    assert_eq!(r_trunc_fh.xid, 21);
+    assert_eq!(r_trunc_fh.accept, ACCEPT_GARBAGE_ARGS);
+
+    // XDR truncated length field (empty args) -> GARBAGE_ARGS.
+    conn.send(&encode_call(22, NFS, 6, &[]));
+    let r_empty = conn.recv();
+    assert_eq!(r_empty.xid, 22);
+    assert_eq!(r_empty.accept, ACCEPT_GARBAGE_ARGS);
+
+    // Truncated after a valid 25-byte handle (missing offset/count), queued behind a
+    // paused legitimate READ on the same FH: peek_read_fh routes it onto the lane,
+    // it replies GARBAGE_ARGS, and the lane releases cleanly.
+    let gate = Gate::new(Some(1));
+    let _guard = GateGuard(vec![gate.clone()]);
+    fixture
+        .state
+        .set_serial_read_gate(serial, Some(gate.clone()));
+    conn.send(&encode_read(30, &valid_fh, 0, 12));
+    assert!(gate.wait_entered(1, DEADLINE));
+
+    let mut trunc_after_fh = Writer::new();
+    trunc_after_fh.opaque(&valid_fh);
+    conn.send(&encode_call(31, NFS, 6, trunc_after_fh.as_bytes()));
+    let mut replies = BTreeMap::new();
+    barrier_getattr(&mut conn, &valid_fh, 32, &mut replies);
+
+    gate.release_all();
+    let valid_reply = recv_exact_xid(&mut conn, &mut replies, 30);
+    assert_eq!(
+        valid_reply.decode_read().unwrap(),
+        (b"LANE-HEALTHY".to_vec(), true)
+    );
+    let trunc_reply = recv_exact_xid(&mut conn, &mut replies, 31);
+    assert_eq!(trunc_reply.accept, ACCEPT_GARBAGE_ARGS);
+    assert!(replies.is_empty());
+
+    // Subsequent valid READs on the same connection and another connection succeed.
+    conn.send(&encode_read(40, &valid_fh, 0, 12));
+    assert_eq!(
+        conn.recv().decode_read().unwrap(),
+        (b"LANE-HEALTHY".to_vec(), true)
+    );
+    let mut conn2 = RawClient::connect(fixture.addr);
+    conn2.send(&encode_read(41, &valid_fh, 5, 7));
+    assert_eq!(
+        conn2.recv().decode_read().unwrap(),
+        (b"HEALTHY".to_vec(), true)
+    );
+
+    drop(conn2);
+    drop(conn);
     fixture.finish();
 }
