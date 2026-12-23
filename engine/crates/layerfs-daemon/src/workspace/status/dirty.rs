@@ -208,8 +208,9 @@ impl Service {
             }
         }
         paths.extend(pending.iter().flatten().cloned());
-        // Paths still in a folding capture are not named from active windows.
-        truncated |= paths.len() > PATHS || state.consolidating.is_some();
+        // Active windows omit both in-flight and folding captures.
+        truncated |=
+            paths.len() > PATHS || state.captured.is_some() || state.consolidating.is_some();
         Ok(Some(DirtyReport {
             token,
             paths: paths.into_iter().take(PATHS).collect(),
