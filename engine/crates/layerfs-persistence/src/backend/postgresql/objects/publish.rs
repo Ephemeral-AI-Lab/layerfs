@@ -20,7 +20,7 @@
 //! the row's own pack. The ROWS statement fills them from the catalog's
 //! winning rows in its one snapshot: a base stored before this publication,
 //! or one this batch lost to it, gives `entry(winner) || winner.ancestors`,
-//! found with the same prefix-index probe as the first-wins check; a base
+//! found with the same id-key probe as the first-wins check; a base
 //! this batch inserts gives `entry(its row) || its list`, by recursion over
 //! the batch only. An in-batch base can still lose to a publication that
 //! commits after that snapshot: [`rows`] then clears the lists that named
@@ -86,12 +86,12 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// one of them. A NULL id row refuses the publication: a block's ordinals
 /// were already stored, or a signature names no location. `OFFSET 0` keeps
 /// each location probe a correlated index lookup: without it the planner
-/// may hash the whole table, computing the prefix of every row.
+/// may hash the whole table.
 ///
 /// `src` probes each batch id once (`lost`: a row of that id is stored).
 /// `lists` derives the ancestor lists of the rows to insert (module doc):
 /// its first branch takes FULL rows and rows whose base is not inserted by
-/// this batch, the winner found by one more prefix probe; its recursive
+/// this batch, the winner found by one more id probe; its recursive
 /// branch walks the batch only, children after their in-batch base, at most
 /// 64 levels deep (`l.d<64`: deeper than any readable chain, whose policy
 /// ceiling is 50, so it only stops a malformed batch). Each entry's operands are columns of an `OFFSET 0`
@@ -100,18 +100,9 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// as is one whose base is stored nowhere.
 pub(crate) const ROWS: &str = include_str!("../../../../sql/postgresql/metadata/publish_rows.sql");
 
-/// The index key of an object id: its first eight bytes as a signed
-/// big-endian `bigint`, as the schema's `object_location_prefix` computes it.
-pub(crate) fn prefix(id: &ObjectId) -> i64 {
-    let mut head = [0_u8; 8];
-    head.copy_from_slice(&id.as_bytes()[..8]);
-    i64::from_be_bytes(head)
-}
-
 pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Published, BackendError> {
     // Ids are distinct: `storage::publication` refuses a repeated one.
     let objects = &batch.objects;
-    let keys: Vec<i64> = objects.iter().map(|o| prefix(&o.object_id)).collect();
     let ids: Vec<&[u8]> = objects
         .iter()
         .map(|o| o.object_id.as_bytes().as_slice())
@@ -152,15 +143,10 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
         .map(|r| r.object_id.as_bytes().as_slice())
         .collect();
     let digests: Vec<&[u8]> = signatures.iter().map(|r| r.signature.as_slice()).collect();
-    let signed_keys: Vec<i64> = signatures.iter().map(|r| prefix(&r.object_id)).collect();
     // The logical base of each row, NULL for a FULL record (#758).
     let bases: Vec<Option<&[u8]>> = objects
         .iter()
         .map(|o| o.base.as_ref().map(|b| b.as_bytes().as_slice()))
-        .collect();
-    let base_keys: Vec<Option<i64>> = objects
-        .iter()
-        .map(|o| o.base.as_ref().map(prefix))
         .collect();
     let bytes = objects.len() as u64 * 112
         + values.iter().map(|b| b.body.len() as u64 + 16).sum::<u64>()
@@ -170,28 +156,8 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
     for row in tx.typed(
         ROWS,
         &[
-            &ids,
-            &roles,
-            &lengths,
-            &packs,
-            &groups,
-            &records,
-            &stored,
-            &metadata,
-            &ordinals,
-            &bodies,
-            &first,
-            &count,
-            &release,
-            &slots,
-            &stamps,
-            &signed,
-            &digests,
-            &lasts,
-            &keys,
-            &signed_keys,
-            &bases,
-            &base_keys,
+            &ids, &roles, &lengths, &packs, &groups, &records, &stored, &metadata, &ordinals,
+            &bodies, &first, &count, &release, &slots, &stamps, &signed, &digests, &lasts, &bases,
         ],
         bytes,
     )? {

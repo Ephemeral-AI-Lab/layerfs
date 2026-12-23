@@ -1,5 +1,6 @@
 mod attach_choice;
 mod capacity_read;
+mod changed_login;
 mod connect_heard;
 mod exec_busy;
 mod exec_running;

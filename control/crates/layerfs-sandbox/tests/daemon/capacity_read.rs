@@ -245,6 +245,8 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
             &SdkValue::map([("name", t("layerfs-0-s1"))]),
         )
         .unwrap();
+        // the incarnation this process's state is of
+        keys::save_daemon_keys(&daemon, &keys).unwrap();
     }
 }
 
@@ -520,7 +522,7 @@ fn a_quarantined_connection_attempts_nothing() {
 }
 
 /// A close here has no mounted Workspace to drain.
-struct NoDrain;
+pub(crate) struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
     fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}

@@ -535,9 +535,10 @@ impl Update {
     /// check was. The record (and a new password) are written under the
     /// home lock and the Store's, `Conflict` when it was disconnected or
     /// connected to another database meanwhile; this process's open
-    /// sessions on it are closed. A running Sandbox keeps the connection
-    /// it started with. Once saved, the check's reach is this computer's
-    /// (`here`). Then the projects its schema holds that this home has no
+    /// sessions on it are closed. A running daemon keeps the connection
+    /// it started with until its Store's next mount in its Sandbox replaces
+    /// it (`route::place` of the Sandbox crate). Once saved, the check's
+    /// reach is this computer's (`here`). Then the projects its schema holds that this home has no
     /// record of are recorded and answered (#1372, [`record_projects`]): a
     /// schema of an older format that `store upgrade` brings forward records
     /// none and answers as before; any other failure there is refused, the
@@ -558,6 +559,10 @@ impl Update {
         };
         current.unblocked()?;
         crate::admin::open::close::close(&current.postgresql_key(home_dir, name))?;
+        // against the record as it is now: another connect may have saved
+        // since this one read it (its password shows in the revision alone)
+        let moved = |field: &str| current.text(field) != self.trial.text(field);
+        let redials = self.redials || moved("url") || moved("user") || moved("dial_revision");
         let current = changed(
             current,
             request,
@@ -566,6 +571,11 @@ impl Update {
         // every saved change is a new login for the host worker (#819 P-B)
         let replaced = current.login_revision().map(str::to_owned);
         let current = current.with_new_login_revision()?;
+        // what running daemons dial changed too (#1277)
+        let current = match redials {
+            true => current.with_new_dial_revision()?,
+            false => current,
+        };
         // the password first: a login revision is never visible without it;
         // a record that cannot be written puts the login it replaced back
         let mut before = None;

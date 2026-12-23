@@ -1,5 +1,5 @@
 //! Object location reads: locate, the locators a transaction holds, and the
-//! prefix-ordered walk. The shared modules check every bound around them.
+//! walk in identity order. The shared modules check every bound around them.
 use super::super::session::transaction::Transaction;
 use crate::backend::error::BackendError;
 use crate::backend::seam::{pack_info, Record};
@@ -10,9 +10,9 @@ use layerfs_storage::{
 };
 use std::collections::{BTreeSet, HashMap};
 
-/// The locate statement, `{schema}` substituted; `$1` ids, `$2` their prefix
-/// keys. The bench's `b8_locate.sql` is this text (checked by the
-/// `postgresql_history_scaling` test).
+/// The locate statement, `{schema}` substituted; `$1` ids. The bench's
+/// `b8_locate.sql` is this text (checked by the `postgresql_history_scaling`
+/// test).
 pub(crate) const LOCATE: &str = include_str!("../../../../sql/postgresql/metadata/locate.sql");
 
 /// Every stored location among `ids`, in one statement that names the
@@ -61,16 +61,11 @@ fn locate_rows(
         .into_iter()
         .map(|id| id.as_bytes().to_vec())
         .collect();
-    let keys: Vec<i64> = ids
-        .iter()
-        .map(|id| ObjectId::from_bytes(id).map(|id| super::super::objects::publish::prefix(&id)))
-        .collect::<Result<_, _>>()
-        .map_err(|_| BackendError::Integrity)?;
-    // Each id finds its rows through the prefix index, then the full id is
-    // compared (#90); `OFFSET 0` keeps that a probe per id rather than a hash
-    // of the whole table.
+    // Each id finds its row through the unique `object_location_object_id`
+    // key (#1417); `OFFSET 0` keeps that a probe per id rather than a hash of
+    // the whole table.
     let sql = sql.replace("{schema}", tx.schema);
-    tx.typed(&sql, &[&ids, &keys], ids.len() as u64 * 40)
+    tx.typed(&sql, &[&ids], ids.len() as u64 * 40)
         .map_err(Into::into)
 }
 
@@ -163,32 +158,23 @@ pub(crate) fn held_location(tx: &Transaction<'_>, id: &ObjectId) -> Option<Objec
     tx.located.borrow().get(id)
 }
 
-/// Up to `limit` locators that follow `after` in the order of the prefix
-/// index: the identity's first eight bytes as a signed number, then its
-/// bytes. The table has no index on the whole identity, so the walk follows
-/// the prefix index from the prefix of `after` and orders only the rows that
-/// share a prefix. Nothing but the writer keeps an identity to one row here,
-/// so one row is returned for an identity, the one with the least locator:
-/// a second row is for Phase A to refuse, and a piece that ended between the
-/// two would lose it. The statement names the schema.
+/// Up to `limit` locators that follow `after` in the order of the unique
+/// `object_location_object_id` key, the identity's bytes: one index range
+/// read from `after`. The statement names the schema.
 pub(crate) fn locations_after(
     tx: &Transaction<'_>,
     after: Option<&ObjectId>,
     limit: usize,
     out: &mut Vec<ObjectLocation>,
 ) -> Result<(), PersistenceError> {
-    const PREFIX: &str =
-        "(('x'||encode(substring(object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint)";
     let sql = format!(
-        "SELECT DISTINCT ON ({PREFIX},object_id) object_id,pack_id,group_number::bigint,record_number::bigint,role::bigint,canonical_length::bigint \
-         FROM {s}.object_location WHERE {PREFIX}>=$1 AND ({PREFIX}>$1 OR object_id>$2) \
-         ORDER BY {PREFIX},object_id,pack_id,group_number,record_number LIMIT $3",
+        "SELECT object_id,pack_id,group_number::bigint,record_number::bigint,role::bigint,canonical_length::bigint \
+         FROM {s}.object_location WHERE object_id>$1 ORDER BY object_id LIMIT $2",
         s = tx.schema
     );
-    let prefix = after.map_or(i64::MIN, super::super::objects::publish::prefix);
     let key: &[u8] = after.map_or(&[], |id| id.as_bytes().as_slice());
     let count = i64::try_from(limit).map_err(|_| BackendError::Integrity)?;
-    for row in tx.typed(&sql, &[&prefix, &key, &count], 48)? {
+    for row in tx.typed(&sql, &[&key, &count], 48)? {
         let r = super::super::session::rows::record(&row)?;
         let number =
             |index| usize::try_from(r.get::<i64>(index)?).map_err(|_| BackendError::Integrity);

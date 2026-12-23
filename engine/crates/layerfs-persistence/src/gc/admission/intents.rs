@@ -824,7 +824,7 @@ pub(super) fn epoch_hold(
     Ok(())
 }
 
-pub(super) fn release_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResult<()> {
+pub(crate) fn release_in(tx: &Transaction<'_>, op_id: &[u8; 16]) -> HistoryResult<()> {
     tx.execute(RELEASE, [op_id.as_slice()])?;
     Ok(())
 }

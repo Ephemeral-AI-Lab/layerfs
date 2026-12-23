@@ -290,6 +290,8 @@ pub fn mount_intent(
 /// (a failed unmount or a lost bind): the row is marked uncertain instead of
 /// staying `live`, so a later call reports `Unresolved` and the owning call
 /// can settle it, rather than every GC call meeting `MountsActive` forever.
+/// On SQLite the mark after a `Busy` release is a history write, so it deletes
+/// the row instead of marking it.
 pub fn release_or_mark(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
@@ -300,6 +302,22 @@ pub fn release_or_mark(
             let _ = catalog.gc_mark_uncertain(op_id);
             Err(error)
         }
+    }
+}
+
+/// [`release_or_mark`] for a call whose change is already published: a
+/// definite refusal leaves only this call's own row behind, so it is not the
+/// call's answer. On SQLite a row refused `Busy` is deleted by the next write
+/// of the same handle. Any other row stays, marked uncertain if the mark is
+/// accepted, and refuses the removals it covers until it is settled.
+/// A release whose outcome is unknown is still reported (spec §10 A6).
+pub fn release_landed(
+    catalog: &dyn HistoryCatalog,
+    op_id: &[u8; 16],
+) -> Result<(), layerfs_history::HistoryError> {
+    match release_or_mark(catalog, op_id) {
+        Err(error) if error.unknown() => Err(error),
+        _ => Ok(()),
     }
 }
 
@@ -377,22 +395,22 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
-    /// Releases the intent, reporting a failed delete.
+    /// Releases the intent of a change that is published, reporting only a
+    /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {
         self.released = true;
         if !self.admitted {
             return Ok(());
         }
-        match self.catalog.gc_release(&self.op_id) {
-            Ok(()) | Err(layerfs_history::HistoryError::Unsupported(_)) => Ok(()),
-            Err(error) => Err(lookup::history_in(
+        release_landed(self.catalog, &self.op_id).map_err(|error| {
+            lookup::history_in(
                 error,
                 self.scope_kind,
                 &self.entity,
                 Some(&self.phase),
                 Some(&self.op_id),
-            )),
-        }
+            )
+        })
     }
 }
 

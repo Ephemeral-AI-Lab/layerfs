@@ -466,11 +466,23 @@ Node    await layerfs.file.edit(project, branch, path, { old_string, new_string,
 | long | `commit, unchanged, replaced, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
 | call | writes one call-log line; MCP `work` |
 
-Without `--replace-all` the old text must occur exactly once; with it, every
-occurrence is replaced. The long form says how many as `replaced` (1 for a
-plain edit); the short form shows it only when more than one. The file is
-scanned and its tail shifted in 128 KiB windows, so memory does not grow with
-the file ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
+The scan finds non-overlapping matches from left to right. A plain edit
+requires exactly one match. `--replace-all` replaces all of them. The long
+form reports the count as `replaced` (1 for a plain edit). The short form
+shows it only when more than one match was replaced. The file is
+scanned and its tail shifted in 128 KiB windows. Replace-all keeps
+the byte offsets it needs to shift the tail ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
+
+A refused edit can help locate the intended text. For multiple matches the
+message lists the first eight distinct starting lines (1-based), with
+`...` for more. `matches` counts non-overlapping occurrences, including
+repeats on the same line. For example, `aa` matches twice in `aaaa`.
+For no match it may show up to three numbered lines around the closest
+match, using the existing text preview. It must fit one 128 KiB read
+window. Tabs are shown as they are. When only one side ends its lines in
+CRLF, the message says `closest match (its lines end in CRLF)`, or `LF`.
+A tie or an exhausted search budget leaves the original message alone. These hints never select a replacement. The call log omits the
+message.
 
 With more than one pair, a refused pair is named first in the message,
 `--old-string 2 of 3: the old text is not in /app.js`, and by its 0-based
@@ -683,7 +695,10 @@ committed. The refusal keeps its own code; its message starts with the
 change's 0-based index in the list and, when known, its `op` and path,
 `changes[1] (edit /src/app.js): the old text is not in /src/app.js`, and its
 detail carries `index`, `op` and `path` (a `cp` names the path copied and
-an `mv` its `from` as `path`, with `to`). An empty list commits nothing and answers `unchanged`.
+an `mv` its `from` as `path`, with `to`). An `edit` can show the same [location hints](#fileedit)
+as `file.edit`. Line numbers refer to the file after all preceding changes
+in this call, even though the refusal discards them. An empty list commits
+nothing and answers `unchanged`.
 `layerfs help file apply` shows both input forms with an example of each.
 Text output echoes the first 20 changed lines, then how many more; `--json`
 answers every line the answer holds. In the shell

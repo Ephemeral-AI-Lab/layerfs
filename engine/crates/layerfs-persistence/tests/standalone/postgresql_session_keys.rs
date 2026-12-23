@@ -2,15 +2,15 @@
 //! generation fence, so a Store that moved to a later generation refuses the
 //! registration with `StaleStore` and leaves no key held by this session.
 //!
-//! One test in its own binary, so no sibling test holds advisory keys while
-//! it counts them. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//! One test in its own binary and database, so no other test holds advisory
+//! keys while it counts them. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 #[path = "../support/mod.rs"]
 mod support;
 
 use layerfs_history::error::HistoryError;
 use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
 use layerfs_history::HistoryCatalog;
-use support::pg::{project, url, Schema};
+use support::pg::{fixture::FixtureDb, project, url, Schema};
 
 /// Granted advisory locks every other backend holds.
 fn advisory_keys_held(admin: &mut postgres::Client) -> i64 {
@@ -28,7 +28,8 @@ fn advisory_keys_held(admin: &mut postgres::Client) -> i64 {
 #[test]
 fn a_stale_registration_leaves_no_session_key() {
     let Some(url) = url() else { return };
-    let schema = Schema::new(url, "session_keys_stale");
+    let db = FixtureDb::empty(&url, "session_keys");
+    let schema = Schema::new(db.url.clone(), "session_keys_stale");
     let binding = format!("postgresql-session-keys-{}", std::process::id()).into_bytes();
     let handles = schema.create(&binding, [91; 32]);
     let (stack, branch, _genesis) = project(&handles.history, 1);

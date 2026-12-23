@@ -204,6 +204,33 @@ files::commit(service, project, branch, changes, message)
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
 | `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
 
+An ambiguous edit reports up to eight distinct start lines. Counting
+LF through each match end and subtracting the pattern's LF count gives
+the starting line even when a match crosses windows.
+
+With a complete before-image, the scan retains the offsets for that one
+read window and counts lines only on refusal. Without a before-image,
+a single replacement counts lines while scanning. Once it is ambiguous,
+the scan clears the offsets after each window and continues counting
+matches and checking for binary data. Replace-all keeps the offsets for
+rewriting and skips line counting.
+
+On `NoMatch`, [closest.rs](../../../../engine/crates/layerfs-store-service/src/filesystem/change/closest.rs)
+borrows the current edit's [preview](../../../../engine/crates/layerfs-store-service/src/filesystem/change/preview.rs)
+if present. Its single [VFS read](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs)
+is limited to 128 KiB, even though the text comparison limit is 1 MiB.
+There is no further Store read. For 6–256 Unicode scalar values,
+the edit distance limit *k* is one fifth of the length rounded down, at
+most eight. At least one of *k* + 1 disjoint pieces survives *k* edits.
+Rare pieces go first. At most 32 hits anchor banded Levenshtein
+comparisons on both sides. A distance *d* needs *d* + 1 fully checked
+pieces to rule out a closer match or a tie. Equally close spans with
+different starts or ends count as a tie, even at the same anchor.
+A tie or insufficient budget omits the hint. The message adds at most
+512 bytes, escaping terminal controls other than tab and clipping long
+lines. The excerpt leaves line endings out, so a match whose endings
+differ from the old text's is labelled with its own, CRLF or LF.
+
 A path is absolute, at most 4096 bytes, without NUL, trailing `/`, empty,
 `.` or `..` components; a mode is 0..=0o7777, and set-ID or sticky bits on a
 file are refused ([`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs)).
@@ -331,7 +358,7 @@ marker read still refuses every change (SPEC D16).
 | `branch.merge` | Reuses a descendant node when no new or changed file contents need timestamps. Divergent sides use the merge base (`NoMergeBase`), optional merge units and `merge_roots` with the destination's `/.lww` rules. A new merge Commit stamps changes against the destination's visible root and records the same clock. Save finish and binding records precede the checked history write. A conflict drops the Save and answers `Conflict`. | same, [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | `branch.publish` | Checks the fork and expected head, then prepares a destination-relative root with the merge timestamp pass under a shared GC intent (a merge intent naming the published Branch, phase `publish`), before entering the publication lane. The intent keeps removals, compactions and Inits of the project out; it never refuses a mount or a file write on any Branch, since a mount also only holds GC away and a merge already admits beside live mounts. `add_layer_with_root` checks the same stack head, the Branch base and source ancestry, and installs one Layer with the prepared root and original source provenance. An already published Commit reuses its Layer. `Added` (first 50 overwritten Layers reported), `UpToDate`, `NoChanges`. | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `branch.list_commits`, `project.list_branches` | Newest first / byte-name order; catalog pages of `MAXIMUM_PAGE_RECORDS` (128). | same |
-| `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commits.rs`](../../../../engine/crates/layerfs-store-service/src/families/commits.rs) |
+| `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commit/`](../../../../engine/crates/layerfs-store-service/src/families/commit/) |
 
 A merge unit (a glob list) that both sides changed comes whole from the side
 with the later write (ours on a tie); the losing side is reverted in the same

@@ -156,18 +156,23 @@ fn repeated_spread(bytes: usize, lines: usize) -> [String; 3] {
     [side(0), side(1), side(500)]
 }
 
-/// Peak heap (bytes) and seconds of building the inputs and merging them.
-fn measure(shape: Shape, bytes: usize, lines: usize) -> (usize, f64, usize, usize) {
+/// Peak heap (bytes) and nanoseconds of building the inputs and merging them.
+fn measure(shape: Shape, bytes: usize, lines: usize) -> (usize, u128, usize, usize) {
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let start = Instant::now();
     let [base, ours, theirs] = shape(bytes, lines);
     let side = ours.len();
     let merged = merge3(&base, &ours, &theirs, ["ours", "theirs"]);
-    let seconds = start.elapsed().as_secs_f64();
+    let elapsed_ns = start.elapsed().as_nanos();
     let hunks = merged.hunks.len();
     drop((base, ours, theirs, merged));
-    (PEAK.load(Ordering::Relaxed) - before, seconds, side, hunks)
+    (
+        PEAK.load(Ordering::Relaxed) - before,
+        elapsed_ns,
+        side,
+        hunks,
+    )
 }
 
 #[test]
@@ -185,11 +190,12 @@ fn the_line_merge_stays_within_its_memory_ceiling_at_its_bounds() {
     let mut worst = 0;
     for (name, shape) in shapes {
         for (bound, (b, l)) in [("1mib", (old, usize::MAX)), ("merge", (bytes, lines))] {
-            let (peak, seconds, side, hunks) = measure(shape, b, l);
+            let (peak, elapsed_ns, side, hunks) = measure(shape, b, l);
             println!(
                 "MERGE_TEXT_COST shape={name} bound={bound} side_bytes={side} hunks={hunks} \
-                 peak_mib={:.1} seconds={seconds:.3}",
-                peak as f64 / (1 << 20) as f64
+                 peak_bytes={peak} peak_mib={:.1} elapsed_ns={elapsed_ns} seconds={:.3}",
+                peak as f64 / (1 << 20) as f64,
+                elapsed_ns as f64 / 1e9
             );
             worst = worst.max(peak);
         }

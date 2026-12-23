@@ -74,6 +74,10 @@ pub struct PostgresSelection {
     /// check to the dedicated mount admission peer (`open_mount_peer`), avoiding a
     /// throwaway TCP connection when `prepare_mounts()` runs immediately (#274 WS5C).
     pub defer_pooler_probe: bool,
+    /// How long each ordinary connection may stay open, its dial included; at
+    /// that time it closes, and a statement still waiting for the server
+    /// fails as one on a closed connection. `None` (the default): no limit.
+    pub closes_after: Option<std::time::Duration>,
 }
 /// The default silence after which a pooled Workspace reader is checked
 /// with an empty query (answer within [`READER_CHECK_TIMEOUT`]) before a
@@ -100,6 +104,7 @@ impl PostgresSelection {
             check: PostgresCheck::Full,
             reader_idle_check_ms: READER_IDLE_CHECK_MS,
             defer_pooler_probe: false,
+            closes_after: None,
         }
     }
     /// Defers the #813 transaction-pooler probe onto the mount admission peer.
