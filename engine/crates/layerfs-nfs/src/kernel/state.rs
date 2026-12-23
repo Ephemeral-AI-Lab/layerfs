@@ -141,6 +141,9 @@ pub(crate) struct Table {
     /// nothing in it, so its `wcc_data` answers from here (see
     /// [`Kernel::directory_wcc`]).
     pub directory_stats: HashMap<u64, ViewStat>,
+    /// Directories created via MKDIR during this mount (with `refuse_apple_double`)
+    /// that have never held a Workspace `._*` entry; cleared on `installed()`.
+    pub mkdir_clean_dirs: HashSet<u64>,
     pub tick: u64,
 }
 impl Table {
@@ -309,6 +312,9 @@ impl Kernel {
         self.table
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+    pub(crate) fn clear_mkdir_clean_dirs(&self) {
+        self.table().mkdir_clean_dirs.clear();
     }
     /// Keeps a failed mutation's remaining custody.
     pub(crate) fn retain(&self, failure: MutationFailure) {

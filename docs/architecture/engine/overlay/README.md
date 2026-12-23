@@ -90,7 +90,7 @@ Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |
 | --- | --- | --- |
-| `page_size`, `auto_vacuum` | 4096, `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
+| `page_size`, `auto_vacuum` | 16384 when `max_pages` is `None`, 4096 when an explicit `max_pages` quota is set (template copies accept either 4096 or 16384 on readback); `NONE` | [`profile.rs`](../../../../engine/crates/layerfs-overlay/src/backing/profile.rs) |
 | `journal_mode`, `synchronous`, `locking_mode` | `MEMORY`, `OFF`, `EXCLUSIVE` | same |
 | `mmap_size`, `temp_store`, `foreign_keys` | 0, `MEMORY`, `ON` | same |
 | `cache_size` | `-pager_kib` (library default 2048 KiB; Sandbox sets 4096 KiB = 4 MiB per mounted Workspace, 64 MiB at 16 Workspaces, 1 GiB at the 256 maximum), per connection; SQLite's target; pinned/dirty pages and statement/schema memory can exceed it briefly | same, [`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs) |

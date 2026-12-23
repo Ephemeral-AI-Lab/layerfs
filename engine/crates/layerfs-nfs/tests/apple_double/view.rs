@@ -4,8 +4,9 @@
 //! `._` name the view does not hold is a companion in export memory.
 use crate::client;
 use crate::rig;
-use client::{Client, How, Set, ACCES, EXIST, NOENT};
-use std::{fs, net::TcpListener, path::PathBuf, time::Duration};
+use crate::spy;
+use client::{Client, How, Set, ACCES, EXIST, NOENT, NOTDIR};
+use std::{fs, net::TcpListener, path::PathBuf, sync::atomic::Ordering, sync::Arc, time::Duration};
 
 const UID: u32 = 501;
 const GID: u32 = 20;
@@ -105,4 +106,98 @@ fn a_base_dot_underscore_file_is_listed_read_and_written_like_any_other() {
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
     drop(fs::remove_dir_all(&base));
+}
+
+#[test]
+fn mkdir_clean_dirs_skips_view_lookup_until_installed() {
+    let base = temp("mkdir-clean-dirs");
+    let tree = base.join("tree");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("seed"), b"seed\n").unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+
+    // Create a fresh directory via MKDIR and confirm AppleDouble ._ lookups,
+    // creates, and removes skip engine view_holds / lookup_view visits.
+    let fresh = c.mkdir(&root, b"fresh", 0o755).unwrap();
+    let visits_before = watch.visits.load(Ordering::Acquire);
+    assert_eq!(c.lookup(&fresh.handle, b"._absent").map(|_| ()), Err(NOENT));
+    let comp = c.touch(&fresh.handle, b"._comp", 0o644).unwrap();
+    assert!(comp.attr.fileid >= COMPANIONS);
+    let (looked, _) = c.lookup(&fresh.handle, b"._comp").unwrap();
+    assert_eq!(looked, comp.handle);
+    c.remove(&fresh.handle, b"._comp").unwrap();
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire),
+        visits_before,
+        "MKDIR directory must skip engine view lookups for ._* names"
+    );
+
+    // RMDIR removes the directory from mkdir_clean_dirs cleanly.
+    let _doomed = c.mkdir(&root, b"doomed", 0o755).unwrap();
+    c.rmdir(&root, b"doomed").unwrap();
+
+    // After installed(), mkdir_clean_dirs is cleared so ._* checks the view again.
+    server.installed().unwrap();
+    let visits_before_install_check = watch.visits.load(Ordering::Acquire);
+    assert_eq!(
+        c.lookup(&fresh.handle, b"._after_install").map(|_| ()),
+        Err(NOENT)
+    );
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire),
+        visits_before_install_check + 1,
+        "installed() must clear mkdir_clean_dirs so ._ lookups check the view again"
+    );
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    drop(fs::remove_dir_all(&base));
+}
+
+#[test]
+fn symlink_is_not_a_directory_for_apple_double_lookup() {
+    let base = temp("symlink-parent");
+    let tree = base.join("tree");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(&tree).unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let link = c.symlink(&root, b"link", b"target").unwrap();
+    let ordinary = c.lookup(&link.handle, b"absent").map(|_| ());
+    let companion = c.lookup(&link.handle, b"._absent").map(|_| ());
+    let file = c.touch(&root, b"file", 0o644).unwrap();
+    let file_ordinary = c.lookup(&file.handle, b"absent").map(|_| ());
+    let file_companion = c.lookup(&file.handle, b"._absent").map(|_| ());
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    drop(fs::remove_dir_all(&base));
+    assert_eq!(outstanding, 0);
+    assert_eq!(ordinary, Err(NOTDIR));
+    assert_eq!(
+        companion, ordinary,
+        "symlink parent must return NOTDIR for ._ lookup, matching ordinary lookup"
+    );
+    assert_eq!(file_ordinary, Err(NOTDIR));
+    assert_eq!(file_companion, file_ordinary);
 }
