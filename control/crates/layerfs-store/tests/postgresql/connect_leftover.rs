@@ -158,3 +158,100 @@ fn a_connect_refuses_project_records_no_store_record_names() {
         "a record no restore folder proves is never deleted"
     );
 }
+
+/// Ephemeral-AI-Lab/layerfs#1277: a connect of a connected Store that changes
+/// what is dialled gives its record a new `dial_revision`; one that repeats
+/// it, or changes `synchronous_commit` alone, keeps the one it has (none at
+/// first).
+#[test]
+fn only_a_changed_address_or_login_gives_a_new_dial_revision() {
+    let Some(fixture) = Fixture::new("dial") else {
+        return;
+    };
+    fixture.connect().unwrap();
+    let home = &fixture.home;
+    let address = server::login(&fixture.url).address;
+    let again = |url: &str, synchronous_commit: Option<&str>| {
+        let request = StoreConnect {
+            store: StoreName::parse("pg").unwrap(),
+            url: url.to_owned(),
+            user: None,
+            password: None,
+            synchronous_commit: synchronous_commit.map(str::to_owned),
+            dry_run: false,
+        };
+        let update = layerfs_store::backend::postgresql::connect::prepare(home, &request);
+        let update = update.unwrap().expect("pg is connected");
+        update.save(home, &request).unwrap();
+        let record = StoreRecord::read(home, "pg").unwrap().unwrap();
+        record.dial_revision().map(str::to_owned)
+    };
+    assert_eq!(again(&address, None), None);
+    assert_eq!(again(&address, Some("local")), None);
+    let query = if address.contains('?') { '&' } else { '?' };
+    let other = format!("{address}{query}application_name=other");
+    let first = again(&other, None).expect("another address is dialled");
+    assert_eq!(again(&other, None), Some(first.clone()));
+    let second = again(&address, None).expect("and the first one again");
+    assert_ne!(second, first);
+
+    // one that repeats what it read is saved over others saved meanwhile:
+    // daemons may have been started with theirs
+    let request = StoreConnect {
+        store: StoreName::parse("pg").unwrap(),
+        url: address.clone(),
+        user: None,
+        password: None,
+        synchronous_commit: None,
+        dry_run: false,
+    };
+    let late = layerfs_store::backend::postgresql::connect::prepare(home, &request)
+        .unwrap()
+        .expect("pg is connected");
+    again(&other, None).unwrap();
+    let third = again(&address, None).unwrap();
+    late.save(home, &request).unwrap();
+    let record = StoreRecord::read(home, "pg").unwrap().unwrap();
+    assert_ne!(record.dial_revision(), Some(third.as_str()));
+}
+
+/// A change of the password alone is a new login too: nothing in the record
+/// itself differs, and no other connect came between.
+#[test]
+fn a_changed_password_alone_gives_a_new_dial_revision() {
+    let Some(fixture) = Fixture::new("password") else {
+        return;
+    };
+    let (role, home) = (format!("{}_r", fixture.database), &fixture.home);
+    let mut admin = postgres::Client::connect(&fixture.source, postgres::NoTls).unwrap();
+    let mut password = |verb: &str, password: &str| {
+        let sql = format!("{verb} ROLE {role} SUPERUSER LOGIN PASSWORD '{password}'");
+        admin.batch_execute(&sql).unwrap();
+    };
+    let connect = |password: Option<&str>| {
+        let request = StoreConnect {
+            store: StoreName::parse("pg").unwrap(),
+            url: server::login(&fixture.url).address,
+            user: Some(role.clone()),
+            password: password.map(str::to_owned),
+            synchronous_commit: None,
+            dry_run: false,
+        };
+        let prepare = layerfs_store::backend::postgresql::connect::prepare;
+        match prepare(home, &request).unwrap() {
+            Some(update) => update.save(home, &request).unwrap(),
+            None => connect(home, &request).unwrap(),
+        };
+        let record = StoreRecord::read(home, "pg").unwrap().unwrap();
+        record.dial_revision().map(str::to_owned)
+    };
+    password("CREATE", "only-this-test-s-1");
+    assert_eq!(connect(Some("only-this-test-s-1")), None);
+    password("ALTER", "only-this-test-s-2");
+    let changed = connect(Some("only-this-test-s-2"));
+    let kept = [connect(Some("only-this-test-s-2")), connect(None)];
+    drop(fixture);
+    admin.batch_execute(&format!("DROP ROLE {role}")).unwrap();
+    assert!(changed.is_some(), "another password is dialled");
+    assert_eq!(kept, [changed.clone(), changed]);
+}

@@ -421,20 +421,25 @@ impl SandboxRecord {
     /// recorded anew (holding at most `workspaces`) when its entry is gone:
     /// another mount that wrote it may have been refused and dropped it
     /// meanwhile, and the Store must still read as in use. Only the mount
-    /// that added a `starting` entry drops it on a refusal.
+    /// that added a `starting` entry drops it on a refusal. `dials` is the
+    /// Store's `dial_revision` this mount carried, when its daemon is known
+    /// to dial that one (the mount succeeded), which the entry then keeps.
     pub fn after_mount(
         self,
         store: &str,
         workspaces: u32,
         (runs, added): (Option<bool>, bool),
+        dials: Option<&str>,
     ) -> Option<Self> {
         match (runs, self.daemon_of(store)) {
-            (Some(true), Some(entry)) if entry.is_starting() => {
-                Some(self.with_daemon_entry(entry.started()))
+            (Some(true), Some(entry))
+                if entry.is_starting() || dials.is_some_and(|now| entry.dials() != Some(now)) =>
+            {
+                Some(self.with_daemon_entry(entry.started().dialling(dials)))
             }
             (Some(true), None) => {
                 let entry = DaemonEntry::starting(store, workspaces).started();
-                Some(self.with_daemon_entry(entry))
+                Some(self.with_daemon_entry(entry.dialling(dials)))
             }
             (Some(false), Some(entry)) if added && entry.is_starting() => {
                 Some(self.without_daemon(store))

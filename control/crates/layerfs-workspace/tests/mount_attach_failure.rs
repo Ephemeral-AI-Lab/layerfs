@@ -21,9 +21,10 @@ use layerfs_protocol::daemon::{
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::lifecycle::registry::{SandboxState, ENVIRONMENTS, SANDBOXES};
-use layerfs_sandbox::record::{discovery, DaemonRecord, Local};
+use layerfs_sandbox::record::{discovery, DaemonRecord, Local, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Deploy, Host, Message};
+use layerfs_sandbox::route::place::PLACED;
 use layerfs_workspace::route::dispatch;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -49,6 +50,10 @@ enum Attach {
     Refused(ControlCode, &'static str, &'static str),
     Retained,
     Drop,
+    /// Never asked: the bind before it was refused with this detail.
+    Unbound(&'static str),
+    /// Never asked: the daemon already holds as many Workspaces as it may.
+    Full,
 }
 
 /// How the stand-in answers the follow-up discarding `Unmount`.
@@ -128,12 +133,15 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                 seen.lock()
                     .unwrap()
                     .push(format!("MountNamed {}", id(&workspace)));
-                Reply::Bound {
-                    token: WorkspaceToken {
-                        workspace,
-                        namespace: 7,
+                match attach {
+                    Attach::Unbound(detail) => refused(ControlCode::Failed, "bind", detail),
+                    _ => Reply::Bound {
+                        token: WorkspaceToken {
+                            workspace,
+                            namespace: 7,
+                        },
+                        binding: bound(&branch),
                     },
-                    binding: bound(&branch),
                 }
             }
             Request::AttachWith { token, .. } => {
@@ -149,7 +157,7 @@ fn serve(stream: TcpStream, attach: Attach, release: Release, seen: &Sent) {
                         forced: None,
                         force_admitted: false,
                     })),
-                    Attach::Drop => break,
+                    Attach::Drop | Attach::Unbound(_) | Attach::Full => break,
                 }
             }
             Request::Unmount(control) => {
@@ -296,6 +304,18 @@ fn mount(
     let _ = std::fs::remove_dir_all(&home);
     private(&home);
     records(&home, sandbox, endpoint);
+    let held = match attach {
+        Attach::Full => 4,
+        _ => 0,
+    };
+    for n in 1..=held {
+        let (id, folder) = (format!("{n:064x}"), paths::sandbox_dir(&home, sandbox));
+        let (name, point) = (format!("w{n}"), format!("/workspaces/w{n}"));
+        let place = ("dev", point.as_str());
+        WorkspaceRecord::mounted(id.clone(), Some(&name), ("api", "shop"), place, 1)
+            .write(&folder.join("workspace").join(format!("{id}.json")))
+            .unwrap();
+    }
     // a host mount compares the answering daemon's build with the executable
     // `deploy.daemon` names: here an empty file, whose sha256 the Hello carries
     let empty = home.join("daemon");
@@ -434,6 +454,7 @@ fn a_refused_attach_releases_the_workspace_the_mount_just_bound() {
             refused.message.contains(said) && !refused.message.contains("stays bound"),
             "{tag}: {refused:?}"
         );
+        assert!(refused.detail.get_bool(PLACED), "{tag}: {refused:?}");
         assert_eq!(refused.detail.get_text("fix"), None, "{tag}: {refused:?}");
         assert!(discovery::workspaces(&paths::sandbox_dir(&home, sandbox))
             .unwrap()
@@ -547,6 +568,60 @@ fn an_unknown_or_retained_attach_sends_no_unmount() {
                 "{tag}: {refused:?}"
             );
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+}
+
+/// Ephemeral-AI-Lab/layerfs#1277: a daemon that could make no session to its
+/// PostgreSQL server refuses the bind in its engine's text. The call says it
+/// plainly, `Unavailable`, with the check to run; any other refusal of a bind
+/// is answered as it came.
+#[test]
+fn a_bind_refused_for_want_of_a_session_is_said_plainly() {
+    let engine = [
+        (
+            "closed",
+            "Store port: Storage(Io(Custom { kind: Other, error: Refused { status: \"Closed\" } }))",
+            "could not reach the server",
+        ),
+        (
+            "rejected",
+            "Store port: Storage(Io(Custom { kind: Other, error: Refused { status: \"Rejected\" } }))",
+            "refused its login",
+        ),
+    ];
+    for (tag, detail, said) in engine {
+        let (home, sent, answer) = mount(tag, "dev", Attach::Unbound(detail), Release::Ok);
+        let refusal = answer.unwrap_err();
+        assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
+        assert!(refusal.message.contains(said), "{refusal:?}");
+        assert!(!format!("{refusal:?}").contains("Refused {"), "{refusal:?}");
+        let fix = refusal.detail.get_text("fix");
+        assert_eq!(fix, Some("layerfs store get shop --with live"));
+        assert!(refusal.detail.get_bool(PLACED), "{refusal:?}");
+        assert_eq!(sent.lock().unwrap().len(), 1, "the bind alone was sent");
+        let _ = std::fs::remove_dir_all(home);
+    }
+    let other = "stand-in refusal at bind";
+    let (home, _, answer) = mount("other", "dev", Attach::Unbound(other), Release::Ok);
+    let refusal = answer.unwrap_err();
+    assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    assert!(refusal.message.contains(other), "{refusal:?}");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// Ephemeral-AI-Lab/layerfs#1277: a full daemon the mount was placed on says
+/// so in the refusal, in a Sandbox and in the host environment: its caller
+/// then records that it dials what this mount carried.
+#[test]
+fn a_mount_refused_for_capacity_was_placed() {
+    for (tag, sandbox) in [("full", "s1"), ("full-host", "host")] {
+        let (home, sent, answer) = mount(tag, sandbox, Attach::Full, Release::Ok);
+        let refusal = answer.unwrap_err();
+        assert_eq!(refusal.code, "Capacity", "{refusal:?}");
+        assert!(refusal.detail.get_bool("daemon"), "{refusal:?}");
+        assert!(refusal.detail.get_bool(PLACED), "{refusal:?}");
+        assert!(sent.lock().unwrap().is_empty(), "nothing was bound");
         std::fs::remove_dir_all(home).unwrap();
     }
 }
