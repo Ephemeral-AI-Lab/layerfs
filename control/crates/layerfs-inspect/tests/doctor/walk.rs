@@ -889,3 +889,61 @@ fn thread_limit_machines_no_thread_walks_are_not_checked_busy_and_walked_once_th
     parent.finish();
     let _ = std::fs::remove_dir_all(&token);
 }
+
+/// Ephemeral-AI-Lab/layerfs#1277: the walk itself adds `daemon.login` to a
+/// daemon that is fine, whether it was probed here or its Sandbox's worker
+/// answered for it: only the home's records tell.
+#[test]
+fn a_daemon_of_an_earlier_login_is_warned_of_by_the_walk() {
+    let t = SdkValue::text;
+    let home = std::env::temp_dir().join(format!("doctor-walk-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    layerfs_home::disk::private_dir(&home).unwrap();
+    let store = SdkValue::map([
+        ("kind", t("postgresql")),
+        ("url", t("postgresql://db.test/app")),
+        ("user", t("alice")),
+        ("dial_revision", t("r1")),
+    ]);
+    let daemon = SdkValue::map([("store", t("shop")), ("state", t("started"))]);
+    let sandbox = SdkValue::map([
+        ("layout", SdkValue::Int(4)),
+        ("machine", t("docker")),
+        ("id", t("sb")),
+        ("daemons", SdkValue::List(vec![daemon])),
+    ]);
+    let paths = [
+        (
+            layerfs_home::disk::paths::store_record(&home, "shop"),
+            store,
+        ),
+        (
+            layerfs_home::disk::paths::sandbox_record(&home, "sb"),
+            sandbox,
+        ),
+    ];
+    for (path, record) in &paths {
+        layerfs_home::disk::write_entity(path, record).unwrap();
+    }
+    for remote in [false, true] {
+        let (sandbox, daemon) = (node("sandbox:sb", &[]), node("daemon:sb/shop", &[]));
+        let mut fake = Fake::default();
+        fake.add(None, sandbox.clone())
+            .add(Some("sandbox:sb"), daemon.clone());
+        if remote {
+            let answer = vec![(sandbox.clone(), Verdict::ok()), (daemon, Verdict::ok())];
+            fake.remote.insert(sandbox.id, Ok(answer));
+        }
+        let mut sink = |_| {};
+        let mut events = Events::new(&mut sink);
+        let options = Options {
+            full: true,
+            ..Options::default()
+        };
+        let report = run_with(&fake, &home, &id("sandbox:sb"), &options, &mut events).unwrap();
+        let verdict = &find(&report.root, "daemon:sb/shop").verdict;
+        let found = (verdict.status, verdict.check);
+        assert_eq!(found, (Status::Warning, Some("daemon.login")), "{remote}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}

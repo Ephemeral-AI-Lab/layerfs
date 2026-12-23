@@ -18,7 +18,7 @@ fn daemons(record: &SandboxRecord) -> String {
 fn a_running_daemon_whose_entry_went_meanwhile_is_recorded_again() {
     // A wrote `starting` and B found it (B added nothing); A was refused
     // before placement and dropped it; B's placement started the daemon
-    let settled = record("[]").after_mount("shop", 8, (Some(true), false));
+    let settled = record("[]").after_mount("shop", 8, (Some(true), false), None);
     let settled = settled.expect("a running daemon with no entry is recorded");
     assert_eq!(
         daemons(&settled),
@@ -32,7 +32,7 @@ fn a_mount_settles_only_its_own_starting_entry() {
     let starting = r#"[{"store":"shop","workspaces":4,"state":"starting"}]"#;
     // answered: started
     let started = record(starting)
-        .after_mount("shop", 4, (Some(true), true))
+        .after_mount("shop", 4, (Some(true), true), None)
         .unwrap();
     assert_eq!(
         daemons(&started),
@@ -40,19 +40,47 @@ fn a_mount_settles_only_its_own_starting_entry() {
     );
     // refused before placement: the mount that added it drops it
     let dropped = record(starting)
-        .after_mount("shop", 4, (Some(false), true))
+        .after_mount("shop", 4, (Some(false), true), None)
         .unwrap();
     assert_eq!(daemons(&dropped), "[]");
     // another mount's entry stays; an unknown outcome leaves it starting
     assert!(record(starting)
-        .after_mount("shop", 4, (Some(false), false))
+        .after_mount("shop", 4, (Some(false), false), None)
         .is_none());
     assert!(record(starting)
-        .after_mount("shop", 4, (None, true))
+        .after_mount("shop", 4, (None, true), None)
         .is_none());
     // a started entry is left as it is
     let started = r#"[{"store":"shop","workspaces":4,"state":"started"}]"#;
     assert!(record(started)
-        .after_mount("shop", 4, (Some(true), false))
+        .after_mount("shop", 4, (Some(true), false), None)
         .is_none());
+}
+
+/// The entry keeps which address and login of a PostgreSQL Store its daemon
+/// dials (Ephemeral-AI-Lab/layerfs#1277): the Store's revision of the mount
+/// that last succeeded there, and nothing for one that did not say.
+#[test]
+fn a_mount_records_which_login_its_daemon_dials() {
+    let settle = |daemons: &str, runs, dials| {
+        (record(daemons).after_mount("shop", 4, (runs, false), dials))
+            .map(|record| self::daemons(&record))
+    };
+    let started = r#"[{"store":"shop","workspaces":4,"state":"started"}]"#;
+    let first = r#"[{"store":"shop","workspaces":4,"state":"started","dials":"r1"}]"#;
+    let second = r#"[{"store":"shop","workspaces":4,"state":"started","dials":"r2"}]"#;
+    // a daemon started before the change was replaced, or a new one started
+    assert_eq!(
+        settle(started, Some(true), Some("r1")).as_deref(),
+        Some(first)
+    );
+    assert_eq!(settle("[]", Some(true), Some("r1")).as_deref(), Some(first));
+    assert_eq!(
+        settle(first, Some(true), Some("r2")).as_deref(),
+        Some(second)
+    );
+    // nothing new to say: no write
+    assert_eq!(settle(first, Some(true), Some("r1")), None);
+    assert_eq!(settle(first, Some(true), None), None);
+    assert_eq!(settle(first, Some(false), Some("r2")), None);
 }

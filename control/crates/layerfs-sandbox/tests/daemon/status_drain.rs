@@ -81,6 +81,25 @@ fn status() -> WorkspaceStatus {
     }
 }
 
+/// The status of Workspace `token`, mounted at `directory`.
+pub(crate) fn held(token: WorkspaceToken, directory: String) -> WorkspaceStatus {
+    let ready = mounted(0).ready;
+    WorkspaceStatus {
+        token,
+        kernel: Some(layerfs_protocol::daemon::MountStatus {
+            phase: layerfs_protocol::daemon::MountPhase::Ready,
+            ready: Some(ReadyMount {
+                token,
+                directory,
+                ..ready
+            }),
+            detached: false,
+            work: None,
+        }),
+        ..status()
+    }
+}
+
 /// A mounted Workspace whose receipt selected `selected`.
 fn mounted(selected: u64) -> MountedWorkspace {
     MountedWorkspace {

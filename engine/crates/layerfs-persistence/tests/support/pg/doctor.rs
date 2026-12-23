@@ -36,7 +36,9 @@ pub struct Fixture {
 }
 impl Fixture {
     pub fn new(tag: &str) -> Option<Self> {
-        Self::at(tag, std::env::var("LAYERFS_TEST_POSTGRES_URL").ok()?)
+        let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").ok()?;
+        crate::support::pg::amcheck::install(&url);
+        Self::at(tag, url)
     }
     pub fn at(tag: &str, url: String) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);

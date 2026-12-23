@@ -96,6 +96,10 @@
 //!   and 1 of each less on PostgreSQL `cp.file.warm`, `rm.file.warm`,
 //!   `rm.dir_100_recursive.warm` and `apply.10_dirs.warm`. Writer and control
 //!   pins are unchanged.
+//! - layerfs PR #1298 (148ffdd93, layerfs-project#389), not lane W: a
+//!   publication takes no lane row. Every PostgreSQL writer pin of a call
+//!   that publishes before its Commit is 1 trip and 1 statement lower; the
+//!   fused `write.overwrite` and `edit` are unchanged.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -202,13 +206,13 @@ const POSTGRESQL: &[Pin] = &[
     // probe write.new_file: 66 trips (its process's first create)
     pin(
         "write.new_file.cold",
-        [2, 61, 46, 10],
+        [2, 60, 45, 10],
         [0, 0, 0, 0],
         [1, 19, 17, 1],
     ),
     pin(
         "write.new_file.warm",
-        [0, 28, 26, 5],
+        [0, 27, 25, 5],
         [0, 0, 0, 0],
         [0, 5, 5, 0],
     ),
@@ -239,52 +243,52 @@ const POSTGRESQL: &[Pin] = &[
         [0, 2, 2, 0],
     ),
     // probe mkdir: 45
-    pin("mkdir.cold", [2, 63, 51, 9], [0, 0, 0, 0], [1, 18, 16, 1]),
-    pin("mkdir.warm", [0, 31, 29, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mkdir.cold", [2, 62, 50, 9], [0, 0, 0, 0], [1, 18, 16, 1]),
+    pin("mkdir.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
-    pin("cp.file.cold", [2, 60, 48, 9], [0, 0, 0, 0], [1, 27, 25, 1]),
-    pin("cp.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 2, 2, 0]),
+    pin("cp.file.cold", [2, 59, 47, 9], [0, 0, 0, 0], [1, 27, 25, 1]),
+    pin("cp.file.warm", [0, 29, 27, 5], [0, 0, 0, 0], [0, 2, 2, 0]),
     // probe mv.file: 40
-    pin("mv.file.cold", [2, 59, 44, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
-    pin("mv.file.warm", [0, 30, 28, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
+    pin("mv.file.cold", [2, 58, 43, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
+    pin("mv.file.warm", [0, 29, 27, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe rm.file: 37
-    pin("rm.file.cold", [2, 57, 44, 7], [0, 0, 0, 0], [1, 19, 17, 1]),
-    pin("rm.file.warm", [0, 26, 26, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
+    pin("rm.file.cold", [2, 56, 43, 7], [0, 0, 0, 0], [1, 19, 17, 1]),
+    pin("rm.file.warm", [0, 25, 25, 4], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe apply.10_writes: 46
     pin(
         "apply.10_writes.cold",
-        [2, 66, 51, 10],
+        [2, 65, 50, 10],
         [0, 0, 0, 0],
         [1, 24, 22, 1],
     ),
     pin(
         "apply.10_writes.warm",
-        [0, 31, 29, 5],
+        [0, 30, 28, 5],
         [0, 0, 0, 0],
         [0, 2, 2, 0],
     ),
     // probe rm.dir_100_recursive: 151
     pin(
         "rm.dir_100_recursive.cold",
-        [2, 59, 45, 7],
+        [2, 58, 44, 7],
         [0, 0, 0, 0],
         [1, 22, 20, 1],
     ),
     pin(
         "rm.dir_100_recursive.warm",
-        [0, 28, 28, 4],
+        [0, 27, 27, 4],
         [0, 0, 0, 0],
         [0, 9, 9, 0],
     ),
     pin(
         "apply.10_dirs.cold",
-        [2, 65, 49, 10],
+        [2, 64, 48, 10],
         [0, 0, 0, 0],
         [1, 32, 30, 1],
     ),
     pin(
         "apply.10_dirs.warm",
-        [0, 32, 30, 5],
+        [0, 31, 29, 5],
         [0, 0, 0, 0],
         [0, 7, 7, 0],
     ),

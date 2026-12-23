@@ -60,6 +60,8 @@ fn conflict_locations_include_line_breaks_in_marker_labels() {
             "<<<<<<< {}\nA\n=======\nD\n>>>>>>> {}",
             labels[0], labels[1]
         )));
+        // The text is sized before it is written, labels included.
+        assert_eq!(merged.text.capacity(), merged.text.len());
     }
 }
 
