@@ -41,6 +41,11 @@ fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject]) {
     let expected: Vec<_> = objects.iter().map(|o| o.canonical().to_vec()).collect();
     assert!(read == expected, "objects read back differ");
 }
+/// The profile of the last Save this handle completed.
+fn last_profile(storage: &Storage) -> layerfs_storage::save::SaveProfile {
+    let history = storage.save_work();
+    history.recent[(history.completed as usize - 1) % 4].selection
+}
 
 /// The process's encode workers, by thread name; None without `/proc`.
 fn encode_threads() -> Option<usize> {
@@ -95,4 +100,27 @@ fn the_encode_workers_start_once_and_stay() {
         all.extend(objects);
     }
     reads_back(&store, &all);
+}
+
+/// The workers' encode wall and the Save thread's wait for their records are
+/// the Save's own observations, apart from its thread's walls (#343).
+#[test]
+fn the_profile_separates_the_workers_wall_from_the_save_threads_wait() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let objects = payloads(240, 0);
+    save(&storage, &objects);
+    let profile = last_profile(&storage);
+    let off_thread = profile.off_thread;
+    println!(
+        "WORKER_PROFILE ahead_by_workers={} ahead_by_save={} full_ns={} {off_thread:?}",
+        profile.index.ahead_by_workers, profile.index.ahead_by_save, profile.full_ns
+    );
+    assert!(
+        profile.index.ahead_by_workers > 0,
+        "fixture: no record came from a worker: {profile:?}"
+    );
+    assert!(off_thread.encode_ns > 0, "{off_thread:?}");
+    assert!(off_thread.wait_ns <= profile.full_ns, "{off_thread:?}");
+    reads_back(&store, &objects);
 }

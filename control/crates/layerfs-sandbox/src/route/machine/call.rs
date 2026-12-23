@@ -220,6 +220,9 @@ pub enum Call {
         expected: Option<String>,
         /// Who makes the Commit (#1104).
         caller: Option<String>,
+        /// Whether the call asked for its long form: the Commit is traced
+        /// and its answer has `timings` (layerfs-project#343).
+        detail: bool,
     },
     /// `workspace.unmount(path, { discard, force })`.
     Unmount {

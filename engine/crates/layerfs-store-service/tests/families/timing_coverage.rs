@@ -11,7 +11,7 @@
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store_service::telemetry::Recording;
+use layerfs_store_service::telemetry::{phase, timed, Recording};
 use layerfs_telemetry::timer::TimingNode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -27,6 +27,36 @@ fn find<'a>(node: &'a TimingNode, name: &str, out: &mut Vec<&'a TimingNode>) {
     for child in node.children() {
         find(child, name, out);
     }
+}
+
+/// Trees that grow with the work, such as construction and then a merge,
+/// leave room for the phases after them (layerfs-project#343): the phases of
+/// one root share what they attach, cut and marked incomplete.
+#[test]
+fn large_trees_of_several_phases_leave_room_for_the_later_phases() {
+    let large = |name| {
+        timed(name, |scope| {
+            (0..600).try_for_each(|_| scope.child("entry").run(|_| Ok::<_, ()>(())))
+        })
+    };
+    let recording = Recording::start();
+    timed("commit", |scope| {
+        phase(scope, "construct", || large("captured.namespace"))?;
+        phase(scope, "merge", || large("merge"))?;
+        phase(scope, "merge.lane", || large("merge.lane"))?;
+        (0..100).try_for_each(|_| phase(scope, "later", || Ok::<_, ()>(())))
+    })
+    .unwrap();
+    let reports = recording.finish();
+    let commit = reports[0].root().expect("the root");
+    let kept = |phase: usize| {
+        let phase = &commit.children()[phase];
+        (phase.node_count() - 1, phase.is_incomplete())
+    };
+    assert_eq!(kept(0), (601, false));
+    assert_eq!(kept(1), (768 - 601, true));
+    assert_eq!(kept(2), (0, true));
+    assert_eq!(commit.children().len(), 3 + 100);
 }
 
 #[test]

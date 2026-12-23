@@ -266,14 +266,15 @@ impl BoundWorkspace {
                 ..
             }) = &piped
             {
-                // The producer's tree keeps its place below this root.
-                for node in report.root().map_or(&[][..], TimingNode::children) {
-                    scope.attach(Some(TimingReport::from_root(node.clone())));
-                }
+                // First: the producer's tree can fill the recording.
                 scope.attach(Some(TimingReport::from_root(TimingNode::new(
                     "save.accept",
                     *accept,
                 ))));
+                // The producer's tree keeps its place below this root.
+                for node in report.root().map_or(&[][..], TimingNode::children) {
+                    scope.attach(Some(TimingReport::from_root(node.clone())));
+                }
             }
             Ok::<_, Infallible>(piped)
         })
@@ -282,6 +283,7 @@ impl BoundWorkspace {
         let Piped {
             produced: (attempt, _, operation),
             rejected,
+            handoff,
             ..
         } = piped;
         let CapturedNamespaceAttempt {
@@ -295,6 +297,7 @@ impl BoundWorkspace {
             result = Err(ContentError::OutputRejected);
         }
         held.work = Some(custody.work);
+        held.handoff = handoff;
         // Exactly one slot holds the first original cause: the namespace's or
         // reader's, else the failing file's own or its record scope's, else
         // the namespace record scope's.

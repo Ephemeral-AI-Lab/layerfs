@@ -101,9 +101,6 @@ impl Mechanics for Transaction<'_> {
         // An autocommit read keeps nothing between its statements.
         self.unfenced()
     }
-    fn locators_by_signed_prefix(&self) -> bool {
-        true
-    }
     fn inode_values(
         &self,
         ordinals: &[u32],

@@ -840,3 +840,13 @@ fn resolved_config(
     }
     Ok(config)
 }
+
+impl Driver {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Ordinary(ordinary) => ordinary.client.is_closed(),
+            Self::Diagnostic(diagnostic) => diagnostic.client.is_closed(),
+            Self::Closed => true,
+        }
+    }
+}

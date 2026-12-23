@@ -29,9 +29,21 @@ use crate::backend::postgresql::history::release::release as released;
 /// step C both go in one pipelined message, one round trip
 /// (`backend/postgresql/history/release.rs`): the unlock gives the keys back
 /// only when no live row of the op remains at the session's generation.
+///
+/// On SQLite a release refused `Busy` ran nothing. Its row, which its owner
+/// has given up, is then an orphan this handle's next history write deletes;
+/// a handle closed before one leaves the row to its owner's process end. The
+/// refusal is still the answer, and a release whose outcome is unknown is
+/// never such an orphan. A release PostgreSQL refuses keeps its row and keys.
 pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryResult<()> {
     match &provider.engine {
-        Engine::Sqlite(_) => provider.write(|tx| release_in(tx, op_id)),
+        Engine::Sqlite(_) => provider
+            .write(|tx| release_in(tx, op_id))
+            .inspect_err(|error| {
+                if matches!(error, HistoryError::Busy) {
+                    provider.orphans().push(*op_id);
+                }
+            }),
         // The op's keys are taken, and kept or dropped, inside the
         // release's own turn (`release.rs`). Mount ops live on the dedicated
         // admission peer (#862 Option C); non-mount ops live on `session`.

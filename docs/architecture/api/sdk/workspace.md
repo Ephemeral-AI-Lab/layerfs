@@ -539,7 +539,7 @@ Node    await layerfs.workspace.commit(workspace, { message, expected, force })
 | Answer | Keys |
 | --- | --- |
 | short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
-| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced` |
+| long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, timings` |
 | `overwritten[]` short | each a `path` |
 | call | writes one call-log line; MCP `work` |
 
@@ -566,6 +566,34 @@ before the Commit and again inside the publication's own transaction: a head
 that moves after the first check is refused the same way, with nothing
 committed, and is never merged with. `--force --expected C` replaces only
 `C`.
+
+The long form's `timings` says where the Commit's time went
+(layerfs-project#343), in whole microseconds, measured by the daemon that
+made it:
+
+| Key | Holds |
+| --- | --- |
+| `total_us` | the daemon's Commit, without the call's way there and back |
+| `phases` | its steps one after another, each `<step>_us`, such as `capture_us`, `construct_us` and `publish_us`; only the steps that ran, in order. A last `wait_<what>_us` is time waited outside them. `drain_us`, writing back what a `--writeback` mount holds, is the first |
+| `producer` | the thread that reads and chunks changed files: `read_us`, `chunk_us` (chunking, hashing and handing over files built whole; an existing file changed in place is not counted), `queue_wait_us` (the hand-off queue was full) and `answer_wait_us` (waiting for a read the Save thread answers) |
+| `save` | the Save thread: `producer_wait_us` (nothing to save yet), `accept_us`, and inside it and the Save's end `locate_us` (Store lookups), `compress_us` with its part `compress_wait_us` (waiting for an encode worker), `delta_us`, `pack_us` (building groups), `flush_us` (sealing the packs that held-back objects wait for), `publish_us` (sending packs to the Store; where a publication peer sends the last ones, the wait for them is only in the phase that ran it, such as `finish_us`) and `close_us` (sealing the last packs) |
+| `background` | other threads, summed over them: `compress_us` (encode workers), `publish_us` and `publications` (batches sent to the Store behind the Save, `0` where the Store has no publication peer) |
+
+`producer`, `save` and `background` run at the same time and their times
+nest, so they add up to neither each other nor `total_us`; compare the waits
+to see which side held the Commit up. The phase `producer_us` only
+gets the storage handle the Save uses; it is not the `producer` thread. When the Branch's head moved
+again while the Commit waited to publish, `background` and `save` are those
+of the last small merge step, except `producer_wait_us` and `accept_us`. The three are null when nothing was saved,
+and `timings` is null when the daemon's timing did not fit beside its
+answer, or when a worker of an earlier build ran the call. A refused Commit has no `timings`.
+
+Asking for the long form traces the Commit. What is committed is the same,
+but it takes longer, about 9 ms more on a one-file Commit and a tenth more on
+1,500 new files, and the daemon also writes the observation, about 22 KB, to
+its log, which is never rotated
+([Observed calls](../../engine/daemon/README.md)). Ask for it to see where a
+Commit's time goes, not on every Commit. The short form is not traced.
 
 | Refusal | When |
 | --- | --- |

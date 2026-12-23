@@ -108,12 +108,34 @@ impl Settings {
         )
     }
 
-    /// The statements that wait for and lock the Store's lane row, then pass
-    /// the lane barrier (see [`lane_barrier`]).
+    /// The statements that wait for and lock the Store's lane row and
+    /// exclusive Store advisory key, then pass the lane barrier.
     pub(crate) fn lane_row(schema: &str) -> String {
+        let (sl_class, sl_key) = store_lane_key(schema);
         format!(
-            "SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE; {}",
+            "SELECT 1 FROM store_lane WHERE id = 1 FOR UPDATE; SELECT pg_advisory_xact_lock({sl_class}, {sl_key}); {}",
             lane_barrier(schema)
+        )
+    }
+
+    /// #389 stage F / round-2 D: per-Branch advisory transaction lock taken
+    /// after the pack writes and before the head check and the rows, avoiding tuple-lock
+    /// convoys and Store-wide barrier serialization.
+    pub(crate) fn branch_lane_row(schema: &str, branch: &[u8]) -> String {
+        let (sl_class, sl_key) = store_lane_key(schema);
+        let (br_class, br_key) = branch_key(schema, branch);
+        format!("SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key}); SELECT pg_advisory_xact_lock({br_class}, {br_key})")
+    }
+
+    /// Held per-Branch lane for `publish_lane_unmoved` / race-fallback merges:
+    /// holds the Store advisory key shared and the Branch advisory key
+    /// exclusively so a hot Branch never stalls other Branches (#389 round-2 D/N3).
+    pub(crate) fn branch_lane_begin(&self, branch: &[u8]) -> String {
+        let (sl_class, sl_key) = store_lane_key(&self.schema);
+        let (br_class, br_key) = branch_key(&self.schema, branch);
+        format!(
+            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL search_path TO {}; SET LOCAL lock_timeout TO {}; SELECT pg_advisory_xact_lock_shared({sl_class}, {sl_key}); SELECT pg_advisory_xact_lock({br_class}, {br_key})",
+            self.schema, self.lock_timeout_ms
         )
     }
 
@@ -153,6 +175,28 @@ pub(crate) fn barrier_key(schema: &str) -> (i32, i32) {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
     (0x4c46_4c4e, hash as i32)
+}
+
+/// Two-key advisory lock for Store-wide exclusive vs shared lane coordination
+/// (`"LFSL"`), separate from `barrier_key` and GC's one-key advisory space.
+pub(crate) fn store_lane_key(schema: &str) -> (i32, i32) {
+    let hash = schema.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    (0x4c46_534c, hash as i32)
+}
+
+/// Two-key advisory lock for one Branch (`"LFBR"`), serializing head checks,
+/// merges, and advances on that Branch without tuple-lock convoys.
+pub(crate) fn branch_key(schema: &str, branch: &[u8]) -> (i32, i32) {
+    let hash = schema
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(branch.iter().copied())
+        .fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+    (0x4c46_4252, hash as i32)
 }
 
 /// Run by every writer right after it locks the lane row, under the same

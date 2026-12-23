@@ -1,10 +1,12 @@
 //! Explicit Commit over the existing daemon constructor/publication owner.
 use super::WorkspaceApi;
+use crate::route::daemon::failure::exchange_traced;
 use crate::OperationFailure;
 use layerfs_history::CommitOutcome;
 use layerfs_protocol::daemon::{
     CommitControl, ConflictReport, MergedCommit, Reply, Request, WorkspaceToken,
 };
+use layerfs_protocol::sdk::SdkValue;
 
 /// The daemon's answer to one Workspace Commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,11 +50,29 @@ impl WorkspaceApi<'_> {
         control: CommitControl,
     ) -> Result<CommitReply, Box<OperationFailure>> {
         let request = Request::Commit(control);
-        match self.exchange(request.clone())? {
-            Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
-            Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
-            Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
-            reply => Err(OperationFailure::unexpected(request, reply)),
-        }
+        let reply = self.exchange(request.clone())?;
+        answered(request, reply)
+    }
+
+    /// [`Self::commit_with`] traced under the nonzero `scope`: the same one
+    /// Commit, and the daemon's telemetry of it when it sent any. The daemon
+    /// also writes the observation's records to its log.
+    pub fn commit_traced(
+        &mut self,
+        control: CommitControl,
+        scope: [u8; 32],
+    ) -> Result<(CommitReply, Option<SdkValue>), Box<OperationFailure>> {
+        let request = Request::Commit(control);
+        let (reply, telemetry) = exchange_traced(self.control, request.clone(), scope)?;
+        Ok((answered(request, reply)?, telemetry))
+    }
+}
+
+fn answered(request: Request, reply: Reply) -> Result<CommitReply, Box<OperationFailure>> {
+    match reply {
+        Reply::Committed(outcome) => Ok(CommitReply::Committed(Box::new(outcome))),
+        Reply::MergeCommitted(merged) => Ok(CommitReply::Merged(merged)),
+        Reply::Conflict(report) => Ok(CommitReply::Conflict(report)),
+        reply => Err(OperationFailure::unexpected(request, reply)),
     }
 }

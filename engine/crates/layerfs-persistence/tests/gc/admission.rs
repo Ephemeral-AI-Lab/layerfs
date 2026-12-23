@@ -1574,3 +1574,51 @@ fn path_epoch_conflict() {
     assert_eq!(count("path_removed"), 0, "I2: no marker survives");
     assert_eq!(count("project_epoch"), 0, "I4: no epoch row recreated");
 }
+
+/// #1415: a release that met SQLite's write lock ran nothing. Its row holds
+/// the scope for every handle until this handle's next committed write, which
+/// deletes it; a write that rolls back leaves it for the one after.
+#[test]
+fn a_release_refused_busy_is_deleted_by_the_next_write() {
+    let temp = Temp::new("admission-orphan");
+    let path = temp.join("store.sqlite");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    history.gc_register(&mount(project_id, branch, 1)).unwrap();
+    let held = || {
+        history
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap()
+    };
+
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(history.gc_release(&op(1)), Err(HistoryError::Busy));
+    assert_eq!(history.gc_mark_uncertain(&op(1)), Err(HistoryError::Busy));
+    other.execute_batch("ROLLBACK").unwrap();
+    drop(other);
+    assert_eq!(held().len(), 1);
+    assert!(!held()[0].uncertain);
+    assert!(matches!(
+        writable(&path)
+            .gc_remove_branch(branch, 1_000, &removal(project_id, 2))
+            .unwrap_err(),
+        HistoryError::MountsActive(_)
+    ));
+
+    assert!(matches!(
+        history
+            .gc_remove_branch(branch_id(9), 1_000, &removal(project_id, 3))
+            .unwrap_err(),
+        HistoryError::Missing(Missing::Branch)
+    ));
+    assert_eq!(held().len(), 1, "a write that rolled back deleted nothing");
+
+    history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 4))
+        .expect("the next write deletes the row before it admits");
+    assert!(held().is_empty());
+}

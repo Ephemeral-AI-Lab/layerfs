@@ -17,6 +17,7 @@ mod pipeline;
 mod publish_expected_base;
 mod reclaim;
 mod relink_commit;
+mod sealed_unlink;
 mod settle;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]

@@ -294,7 +294,8 @@ fn kind(request: &layerfs_protocol::daemon::Request) -> &'static str {
         Request::Sdk(_) => "sdk",
         Request::Hello(_) => "hello",
         Request::EndSession => "end-session",
-        Request::Observed { .. } => "observed",
+        // the product traces its own calls (`workspace.commit --detail`)
+        Request::Observed { request, .. } => kind(request),
     }
 }
 
