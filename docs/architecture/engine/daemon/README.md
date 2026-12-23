@@ -52,7 +52,7 @@ layerfs-daemon --config <file> [--new-session]
   4 Application::start  overlay template, instance key, Store, serving
   5 stdout: LAYERFS_DAEMON_LISTEN <addr>
     idle::watch         only with idle_exit (host mode)
-    trim::watch         only where TRIMS (Linux, glibc)
+    heap::watch         only where TRIMS (Linux, glibc)
   6 Application::serve  accept loop; a passing accept failure: log, 50 ms
 ```
 
@@ -124,7 +124,7 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`) |
-| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`startup/trim.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/trim.rs) |
+| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
 | Where | Only in the daemon process (`cli::run`), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 | Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 11 to 21 ms in ten trims after eight 24 MiB Commits each, as printed by `tests/standalone/idle_memory.rs` on 14 processors with the daemon's allocator settings (#1269). A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 

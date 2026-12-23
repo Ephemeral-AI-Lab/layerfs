@@ -7,11 +7,12 @@
 //! Each Commit answered and each unmount is noted here ([`Quiet::note`]).
 //! One watcher thread waits until no note came for [`QUIET`], then asks the
 //! allocator once to give every whole free page back
-//! ([`layerfs_os::process::trim`]). Notes less than [`QUIET`] apart trim
+//! ([`trim`]). Notes less than [`QUIET`] apart trim
 //! at most once per [`LONGEST`]; notes further apart trim after each one.
 //! It never delays an answer: the trim runs on its own thread. Only the
 //! daemon process starts it, and only where the allocator can give memory
-//! back ([`layerfs_os::process::TRIMS`]).
+//! back ([`TRIMS`](super::TRIMS)).
+use super::trim;
 use std::{
     io,
     sync::{Arc, Condvar, Mutex},
@@ -20,9 +21,9 @@ use std::{
 };
 
 /// How long no Commit or unmount must come before the heap is trimmed.
-pub(crate) const QUIET: Duration = Duration::from_secs(2);
+const QUIET: Duration = Duration::from_secs(2);
 /// The longest a trim waits after the first note, however busy the daemon.
-pub(crate) const LONGEST: Duration = Duration::from_secs(10);
+const LONGEST: Duration = Duration::from_secs(10);
 
 /// A count of the work after which freed memory may be given back.
 #[derive(Debug, Default)]
@@ -64,17 +65,16 @@ impl Quiet {
 
 /// Starts the one watcher thread; it ends only with the process, or when
 /// its count is poisoned.
-pub(super) fn watch(quiet: Arc<Quiet>) -> io::Result<()> {
+pub fn watch(quiet: Arc<Quiet>) -> io::Result<()> {
     thread::Builder::new()
         .name("layerfs-trim".into())
-        .spawn(move || run(&quiet, QUIET, LONGEST, layerfs_os::process::trim))
+        .spawn(move || run(&quiet, QUIET, LONGEST, trim))
         .map(drop)
 }
 
 /// Each time the count moves: waits until it stays still for `still`, or
 /// `longest` passed since it first moved, then calls `trim` once. Returns
-/// only when the count is poisoned. Tests reach it through
-/// `application::internals`.
+/// only when the count is poisoned.
 pub fn run(quiet: &Quiet, still: Duration, longest: Duration, trim: impl Fn() -> bool) {
     let Some(mut seen) = quiet.count() else {
         return;
