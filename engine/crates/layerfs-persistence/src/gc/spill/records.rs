@@ -60,10 +60,6 @@ pub(in crate::gc) fn edges_by_bytes(left: &Edge, right: &Edge) -> Ordering {
     super::super::mark::table::by_bytes(&left.id, &right.id)
 }
 
-pub(in crate::gc) fn edges_by_signed_prefix(left: &Edge, right: &Edge) -> Ordering {
-    super::super::mark::table::by_signed_prefix(&left.id, &right.id)
-}
-
 /// One located object and its rank in the engine's locator order.
 #[derive(Clone, Copy)]
 pub(in crate::gc) struct Row {

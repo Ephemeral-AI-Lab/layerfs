@@ -1,7 +1,7 @@
 //! `locate_chains` on PostgreSQL (#758, gate amendment design B): one chain
 //! locate in at most two statements.
 //!
-//! 1. [`ROOTS`] probes every root through the prefix index, as `locate` does,
+//! 1. [`ROOTS`] probes every root through the unique id key, as `locate` does,
 //!    and returns each located row with its raw ancestor list, then one row
 //!    per distinct pack those rows name, with its directory copy.
 //! 2. The lists are decoded here (D1 chained zigzag varints; decoding them in
@@ -32,8 +32,7 @@ use layerfs_storage::{
 use postgres::Row;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Statement 1, `{schema}` substituted; `$1` root ids, `$2` their prefix
-/// keys. Rows of kind 0 are located rows (`object_id, role,
+/// Statement 1, `{schema}` substituted; `$1` root ids. Rows of kind 0 are located rows (`object_id, role,
 /// canonical_length, group_number, record_number, pack_id, ancestors`),
 /// rows of kind 1 their packs (`pack_id, directory, domain, digest,
 /// length` from column 6). The bench's B5/B7/B8 rows take the same file.
@@ -189,11 +188,6 @@ pub(crate) fn locate_chains(
         .into_iter()
         .map(|id| id.as_bytes().to_vec())
         .collect();
-    let keys: Vec<i64> = ids
-        .iter()
-        .map(|id| ObjectId::from_bytes(id).map(|id| super::super::objects::publish::prefix(&id)))
-        .collect::<Result<_, _>>()
-        .map_err(|_| BackendError::Integrity)?;
     let bound = ids.len() as u64 * 40;
     let budget = layerfs_storage::policy::PACK_LIMIT as i64;
     let result = if let Some((resident, _, all_domains)) = &joined {
@@ -205,11 +199,11 @@ pub(crate) fn locate_chains(
         let sql = format!("{ROOTS}\n{tail}").replace("{schema}", tx.schema);
         tx.typed(
             &sql,
-            &[&ids, &keys, resident, &budget],
+            &[&ids, resident, &budget],
             bound + resident.len() as u64 * 8 + 8,
         )?
     } else {
-        tx.typed(&ROOTS.replace("{schema}", tx.schema), &[&ids, &keys], bound)?
+        tx.typed(&ROOTS.replace("{schema}", tx.schema), &[&ids], bound)?
     };
     let mut physical = Vec::new();
     let mut located = Vec::new();

@@ -517,10 +517,12 @@ fn a_pre_2_0_store_is_refused_at_open() {
              ALTER TABLE store_policy DROP CONSTRAINT store_policy_schema_version_check",
         )
         .unwrap();
-    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1) and
-    // version 4 (before each Commit could record its author, #1104) are
-    // refused by their own names too, naming `store upgrade`.
-    for version in [2, 3, 4] {
+    // Version 3 (2.0 before each Commit recorded its attempt, #776 R1),
+    // version 4 (before each Commit could record its author, #1104), 5
+    // (before the caller rename), 6 (before the unique object id key, #389)
+    // and 7 (before the prefix index was dropped, #1417) are refused by their
+    // own names too, naming `store upgrade`.
+    for version in [2, 3, 4, 5, 6, 7] {
         store
             .admin()
             .batch_execute(&format!(
@@ -542,6 +544,13 @@ fn a_pre_2_0_store_is_refused_at_open() {
                             && layerfs_persistence::upgradable_store(status) == (version > 2)),
                     "{version} {check:?}: {opened:?}"
                 );
+                if version == 7 {
+                    assert!(
+                        matches!(&opened, Some(PersistenceError::Refused { status })
+                            if status.contains("object_location prefix index")),
+                        "{opened:?}"
+                    );
+                }
             }
         }
     }

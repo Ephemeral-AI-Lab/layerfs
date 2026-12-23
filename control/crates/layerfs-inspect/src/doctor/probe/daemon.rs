@@ -26,6 +26,12 @@
 //! - `daemon.store_session` (error): its Store session is `Quarantined`,
 //!   `Uncertain` or `Stale`. `Unknown` (an older daemon), `NotOpen` and
 //!   `Open` are not findings by themselves.
+//! - `daemon.login` (warning, [`login`]): it is fine by itself, but it was
+//!   started before `store connect` last changed its PostgreSQL Store's
+//!   address or login, so it may still dial the earlier one
+//!   (Ephemeral-AI-Lab/layerfs#1277). Told from two records of the home,
+//!   the Store's `dial_revision` and the Sandbox's entry of the daemon:
+//!   nothing is asked, and neither address nor login is read.
 //!
 //! `daemon.ended` needs no remedy (the doctor neither starts a daemon nor
 //! closes a Workspace). No remedy is proven for any of the others (§2.4):
@@ -58,6 +64,9 @@ pub const ANSWER: &str = "daemon.answer";
 pub const PHASE: &str = "daemon.phase";
 /// `daemon.store_session`.
 pub const SESSION: &str = "daemon.store_session";
+
+/// `daemon.login`.
+pub const LOGIN: &str = "daemon.login";
 
 /// Why no remedy is given for a daemon that does not answer or whose
 /// startup failed.
@@ -194,6 +203,37 @@ pub fn judge(store: &str, status: &DaemonStatus) -> Verdict {
     Verdict::found(Status::Error, SESSION, why)
         .evidence(facts())
         .no_fix(NO_FIX_SESSION)
+}
+
+/// `verdict` of `daemon:<sandbox>/<store>`, or `daemon.login` when it is `ok`
+/// and the home's records say that the daemon was started before `store
+/// connect` last changed its Store's address or login. A Store never changed
+/// so, and one this side does not record (a worker's root), says nothing.
+pub fn login(home: &Path, id: &crate::node::kind::Id, verdict: Verdict) -> Verdict {
+    if verdict.status != Status::Ok {
+        return verdict;
+    }
+    match started_before(home, id) {
+        Some(found) => found,
+        None => verdict,
+    }
+}
+
+fn started_before(home: &Path, id: &crate::node::kind::Id) -> Option<Verdict> {
+    let (sandbox, store) = id.parts()?;
+    let record = layerfs_store::admin::record::store::StoreRecord::read(home, store).ok()??;
+    let now = record.dial_revision()?;
+    let entry = SandboxRecord::read(home, sandbox).ok()??.daemon_of(store)?;
+    if entry.dials() == Some(now) {
+        return None;
+    }
+    let message = format!(
+        "its daemon was started before `store connect` last changed the address or login of Store {store}, so it may still dial the earlier one: Commits and unmounts of its Workspaces fail once that no longer works, and the Store's next mount there replaces it only once it holds none"
+    );
+    let verdict = Verdict::found(Status::Warning, LOGIN, message)
+        .evidence(SdkValue::map([("store", SdkValue::text(store))]))
+        .no_fix("the next mount of the Store in this Sandbox settles it: a daemon that dials the present address and login is kept, any other is replaced once it holds no Workspace; the doctor neither ends a daemon nor closes a Workspace");
+    Some(verdict)
 }
 
 /// The word of a daemon phase.

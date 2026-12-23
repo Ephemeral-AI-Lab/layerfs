@@ -24,8 +24,10 @@
 //! [`FaultProxy::refuse`] closes new connections as a stopped server would.
 //!
 //! Messages are the protocol's own (type byte and length); the startup of
-//! a connection opened while armed counts too. The backend's pid comes from
-//! its `BackendKeyData`. Nothing here is product code; the proxy listens on
+//! a connection opened while armed counts too, except the steps of a
+//! password login: a server that trusts its clients sends none, so a flight
+//! has the same messages on both. The backend's pid comes from its
+//! `BackendKeyData`. Nothing here is product code; the proxy listens on
 //! 127.0.0.1 only.
 //!
 //! Each accepted connection dials the server on a thread of its own: an
@@ -312,7 +314,7 @@ fn back(
                 let pid = i32::from_be_bytes(pending[offset + 5..offset + 9].try_into().unwrap());
                 state.pids[connection] = Some(pid);
             }
-            if state.armed {
+            if state.armed && !login_step(&pending[offset..offset + 1 + length]) {
                 let at = state.window.seen;
                 state.window.seen += 1;
                 state.window.log.push((connection, kind as char));
@@ -447,6 +449,13 @@ fn error_kind(body: &[u8]) -> String {
         field = end + 1;
     }
     kind
+}
+
+/// Whether `message` is a step of a password login: an authentication
+/// message other than `AuthenticationOk`. The server names its backend only
+/// after the login, so a fault that holds a step may have none to end.
+pub fn login_step(message: &[u8]) -> bool {
+    message[0] == b'R' && message.get(5..9) != Some(&[0; 4])
 }
 
 /// Records the whole messages of `bytes` (after what `tail` kept of the

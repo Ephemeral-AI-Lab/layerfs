@@ -165,7 +165,8 @@ pub enum Call {
     /// holds at most (its Sandbox's or its machine's, D9); `target` is a
     /// host mount's `--path`, an existing empty folder the daemon mounts
     /// at (host mode); `force` ends a daemon that gave no answer in time
-    /// (one-root §3.4a) or a host daemon of another build that serves
+    /// (one-root §3.4a), one started with another address or login of its
+    /// Store (#1277) or a host daemon of another build that serves
     /// Workspaces, closing them (§3.4; a frame carries it only when true);
     /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
     /// carries it only when true).
