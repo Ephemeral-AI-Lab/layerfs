@@ -266,14 +266,15 @@ impl BoundWorkspace {
                 ..
             }) = &piped
             {
-                // The producer's tree keeps its place below this root.
-                for node in report.root().map_or(&[][..], TimingNode::children) {
-                    scope.attach(Some(TimingReport::from_root(node.clone())));
-                }
+                // First: the producer's tree can fill the recording.
                 scope.attach(Some(TimingReport::from_root(TimingNode::new(
                     "save.accept",
                     *accept,
                 ))));
+                // The producer's tree keeps its place below this root.
+                for node in report.root().map_or(&[][..], TimingNode::children) {
+                    scope.attach(Some(TimingReport::from_root(node.clone())));
+                }
             }
             Ok::<_, Infallible>(piped)
         })

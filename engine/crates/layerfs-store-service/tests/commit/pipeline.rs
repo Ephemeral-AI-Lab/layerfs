@@ -264,6 +264,35 @@ fn a_pipelined_commit_reports_its_handoff_and_save_stage_walls() {
     fixture.cleanup();
 }
 
+/// The producer's tree has nodes for every changed file. However many there
+/// are, the phases after `construct` are still recorded
+/// (layerfs-project#343).
+#[test]
+fn many_files_leave_room_for_the_later_phases() {
+    tmp();
+    let fixture = support::Fixture::new("pipe-many-files", base);
+    fixture.fork("lane");
+    let workspace = bind(&fixture, 44);
+    let names: Vec<String> = (0..1_200).map(|n| format!("f{n:04}")).collect();
+    let files: Vec<_> = (names.iter())
+        .map(|name| (name.as_str(), 0, name.as_bytes()))
+        .collect();
+    write(&workspace, &files);
+    let recording = Recording::start();
+    workspace.commit_captured(&options()).unwrap();
+    let reports = recording.finish();
+    let commit = (reports.iter())
+        .filter_map(|report| report.root())
+        .find(|root| root.name() == "commit")
+        .expect("the Commit's tree");
+    let phases: Vec<_> = commit.children().iter().map(|node| node.name()).collect();
+    for phase in ["construct", "validate", "publish", "install"] {
+        assert!(phases.contains(&phase), "no {phase} in {phases:?}");
+    }
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
 /// From the start of `construct` a second connection holds the Store's
 /// write lock; the guard ends it.
 struct Locked {

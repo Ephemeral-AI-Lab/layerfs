@@ -79,7 +79,7 @@ fn message_two_is_one_query_frame_and_one_wait() {
     assert_eq!(
         wire(&tap),
         (1, 2, 0),
-        "upgraded: 1 connection, 2 Query frames, no extended protocol"
+        "upgraded: 1 connection, 2 Query frames (check + convert), no extended protocol"
     );
 
     tap.arm();
@@ -179,7 +179,7 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
                     "cut {at}"
                 );
             }
-            6 => {
+            8 => {
                 assert!(
                     matches!(answer, Ok(_) | Err(UpgradeError::Unknown(_))),
                     "cut {at}: {answer:?} over an upgraded Store"

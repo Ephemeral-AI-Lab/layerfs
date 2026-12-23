@@ -551,7 +551,7 @@ fn a_postgresql_store_s_upgrade_is_refused_before_anything_is_dialled() {
     // the format of a server that does not answer is not known
     let format = get_format(&home).unwrap();
     assert_eq!(format.get_text("status"), Some("unknown"), "{format:?}");
-    assert_eq!(format.get_int("latest"), Some(6));
+    assert_eq!(format.get_int("latest"), Some(8));
 }
 
 /// A compaction record beside the Store's path under the home does not

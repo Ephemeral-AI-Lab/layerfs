@@ -19,6 +19,7 @@ use layerfs_protocol::{
 #[cfg(target_os = "linux")]
 use layerfs_protocol::{DaemonStore, KernelRoute};
 use layerfs_sandbox::internal::Control;
+use layerfs_sandbox::route::daemon::workspace::CommitReply;
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read},
@@ -228,6 +229,50 @@ fn resource_and_output_failure_preserve_original_status_reply() {
     );
     // The backing precondition remains failed; explicit owned process stop is
     // crash scope, rather than a guessed normal unmount or corrective replay.
+    drop(process);
+    f.cleanup();
+}
+
+/// `workspace commit --detail` (`WorkspaceApi::commit_traced`): the daemon
+/// answers a traced Commit as `Reply::Observed` on the real control channel,
+/// and the facade returns the Commit's own reply and its telemetry.
+#[test]
+fn a_traced_commit_is_answered_with_its_telemetry() {
+    support::shared_control();
+    let f = support::Fixture::new("observed-traced-commit", None);
+    let log = f.directory.join("commit.log");
+    let (process, _address, mut control) = start(&f, File::create(&log).unwrap());
+    let bound = layerfs_sandbox::internal::workspace(&mut control)
+        .bind(
+            WorkspaceId::from_authority([131; 32]).unwrap(),
+            f.project.branch.branch.id,
+        )
+        .unwrap();
+    let (reply, telemetry) = layerfs_sandbox::internal::workspace(&mut control)
+        .commit_traced(
+            CommitControl {
+                token: bound.token,
+                force: false,
+                message: None,
+                caller: None,
+                expected: None,
+            },
+            [29; 32],
+        )
+        .unwrap();
+    assert!(matches!(reply, CommitReply::Committed(_)), "{reply:?}");
+    let Some(SdkValue::Map(fields)) = telemetry else {
+        panic!("the daemon answered no telemetry")
+    };
+    assert!(
+        fields.iter().any(|(name, _)| name == "timing"),
+        "{fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(name, _)| name == "diagnosticError"),
+        "{fields:?}"
+    );
+    drop(control);
     drop(process);
     f.cleanup();
 }
@@ -527,9 +572,8 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
     assert!(written.status.success(), "{:?}", written.status);
     let made = fs::symlink_metadata(Path::new(&ready.directory).join("made.bin")).unwrap();
     assert!(made.len() == 22 * 20_000 && made.uid() == 65534, "{made:?}");
-    // The Control answers an untraced observation with the original reply
-    // only; a traced answer, which carries its telemetry beside that reply,
-    // is read from the wire.
+    // Sent and read on the wire of a second connection: what the daemon
+    // answers, before any facade takes it apart.
     let call = Call {
         id: 7,
         request: Request::Observed {

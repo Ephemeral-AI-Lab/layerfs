@@ -168,7 +168,11 @@ fn no_swap_lands_inside_a_fused_message() {
             "the fused message waits at the totals row"
         );
         let mut locks = Vec::new();
-        for table in ["history_meta", "pack", "object_location", "branch"] {
+        // The message waits at the totals before its per-Branch steps (#389),
+        // so `branch` is not locked yet; the swap locks every table in one
+        // NOWAIT statement, and one held table refuses it (the compaction
+        // below).
+        for table in ["history_meta", "pack", "object_location"] {
             let mut swapper = store.admin();
             let result = swapper.batch_execute(&format!(
                 "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK"

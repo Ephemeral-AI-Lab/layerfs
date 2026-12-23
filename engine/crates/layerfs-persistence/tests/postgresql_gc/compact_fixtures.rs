@@ -688,7 +688,7 @@ fn totals(schema: &Schema) -> Totals {
         .client()
         .query_one(
             &format!(
-                "SELECT logical,canonical,stored,metadata FROM {}.store_totals WHERE id=1",
+                "SELECT COALESCE(SUM(logical),0)::bigint,COALESCE(SUM(canonical),0)::bigint,COALESCE(SUM(stored),0)::bigint,COALESCE(SUM(metadata),0)::bigint FROM {}.store_totals",
                 schema.selection.schema
             ),
             &[],
@@ -771,6 +771,21 @@ fn object_count(schema: &Schema, id: ObjectId) -> i64 {
             &[&object.as_slice()],
         )
         .expect("object count")
+        .get(0)
+}
+
+/// Whether a pack row's body is its recorded length and SHA-256 digest.
+fn pack_body_consistent(schema: &Schema, pack: i64) -> bool {
+    schema
+        .client()
+        .query_one(
+            &format!(
+                "SELECT digest = sha256(body) AND length = octet_length(body) FROM {}.pack WHERE pack_id=$1",
+                schema.selection.schema
+            ),
+            &[&pack],
+        )
+        .expect("pack body")
         .get(0)
 }
 
@@ -989,19 +1004,20 @@ fn assert_settled(schema: &Schema, _op: u8) {
         !schema.scratch_exists(),
         "the recorded scratch schema is dropped"
     );
-    let logical = schema.scalar("SELECT logical FROM {s}.store_totals WHERE id=1");
+    let logical = schema.scalar("SELECT COALESCE(SUM(logical),0)::bigint FROM {s}.store_totals");
     let sum = schema.scalar(
         "SELECT (SELECT COALESCE(SUM(logical)::bigint,0) FROM {s}.\"commit\")+(SELECT COALESCE(SUM(logical)::bigint,0) FROM {s}.layer)",
     );
     assert_eq!(logical, sum, "store_totals.logical tracks the history rows");
-    let canonical = schema.scalar("SELECT canonical FROM {s}.store_totals WHERE id=1");
+    let canonical =
+        schema.scalar("SELECT COALESCE(SUM(canonical),0)::bigint FROM {s}.store_totals");
     let canonical_sum =
         schema.scalar("SELECT COALESCE(SUM(canonical_length)::bigint,0) FROM {s}.object_location");
     assert_eq!(canonical, canonical_sum, "store_totals.canonical");
-    let stored = schema.scalar("SELECT stored FROM {s}.store_totals WHERE id=1");
+    let stored = schema.scalar("SELECT COALESCE(SUM(stored),0)::bigint FROM {s}.store_totals");
     let stored_sum = schema.scalar("SELECT COALESCE(SUM(length)::bigint,0) FROM {s}.pack");
     assert_eq!(stored, stored_sum, "store_totals.stored");
-    let metadata = schema.scalar("SELECT metadata FROM {s}.store_totals WHERE id=1");
+    let metadata = schema.scalar("SELECT COALESCE(SUM(metadata),0)::bigint FROM {s}.store_totals");
     let metadata_sum =
         schema.scalar("SELECT COALESCE(SUM(length)::bigint,0) FROM {s}.pack WHERE domain=0");
     assert_eq!(metadata, metadata_sum, "store_totals.metadata");
@@ -1488,17 +1504,29 @@ fn the_rebuild_report_and_markers_hold_on_postgresql() {
     }
     for (pack, length) in &live_lengths {
         assert_eq!(pack_row(schema, *pack), 1, "live pack {pack} stays");
+        if *pack == ids.shared_pack {
+            continue;
+        }
         assert_eq!(
             pack_length(schema, *pack),
             *length,
-            "AC-41: the swap copies the row and moves no pack bytes"
+            "AC-41: a pack with no dead record is copied, its bytes unmoved"
         );
     }
-    // The retained pack keeps the unreached group: repacking is out of 2.0.
+    // #389 stage G: the retained pack is repacked in place. The dead group is
+    // cut out, the live group keeps its pack id, and the body still matches
+    // its digest and length.
     assert_eq!(pack_of(schema, ids.live_group), Some(ids.shared_pack));
     assert_eq!(object_count(schema, ids.live_group), 1);
     assert_eq!(object_count(schema, ids.dead_group), 0);
-    assert_eq!(pack_length(schema, ids.shared_pack), ids.shared_pack_length);
+    assert!(
+        pack_length(schema, ids.shared_pack) < ids.shared_pack_length,
+        "the repack cuts the dead group out of the retained pack"
+    );
+    assert!(
+        pack_body_consistent(schema, ids.shared_pack),
+        "the repacked body matches its digest and length"
+    );
     // AC-17: a copied pack keeps its identity.
     for (id, pack) in &ids.delta_chain {
         assert_eq!(

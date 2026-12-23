@@ -451,13 +451,13 @@ fn changes_of(
     fields
 }
 
-/// `workspace.commit(ws, { message?, force?, expected?, caller? })` of the
-/// Workspace at `path`, the Branch's head read in this process for
+/// `workspace.commit(ws, { message?, force?, expected?, caller?, detail? })`
+/// of the Workspace at `path`, the Branch's head read in this process for
 /// `expected`.
 pub fn commit(
     host: &Host,
     path: Option<&str>,
-    commit: (bool, Option<&str>, Option<&str>),
+    commit: (bool, Option<&str>, Option<&str>, bool),
 ) -> Outcome {
     let open = host.open_args();
     let mut resolve = |text: &str| {
@@ -564,11 +564,12 @@ fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefus
 /// Commit it was forked at (RC-A F2). The expected head also travels with
 /// the Commit: the daemon merges only with it, and the publication checks it
 /// again inside its own transaction, so a head that moves after this read is
-/// refused `HeadMoved` with nothing published, forced or not.
+/// refused `HeadMoved` with nothing published, forced or not. With `detail`
+/// the Commit is traced, and its answer holds [`timings`](super::timings).
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
-    (force, expected, caller): (bool, Option<&str>, Option<&str>),
+    (force, expected, caller, detail): (bool, Option<&str>, Option<&str>, bool),
     (head_of, resolve): (&mut BranchHead<'_>, &mut Resolve<'_>),
 ) -> Outcome {
     let state = sandbox(host)?;
@@ -620,19 +621,27 @@ pub fn commit_with(
                 })
         })
         .transpose()?;
-    let reply = workspace(&mut control)
-        .commit_with(CommitControl {
-            token,
-            force,
-            message: host.message.text().map(str::to_owned),
-            caller: caller.map(str::to_owned),
-            expected,
-        })
-        .map_err(|failure| match moved_from_expected(expected, &failure) {
-            Some(refusal) => refusal,
-            None => refusal::failure(failure),
-        })?;
-    let value = values::commit(&reply)?;
+    let request = CommitControl {
+        token,
+        force,
+        message: host.message.text().map(str::to_owned),
+        caller: caller.map(str::to_owned),
+        expected,
+    };
+    let mut workspace = workspace(&mut control);
+    let (reply, telemetry) = match detail {
+        true => workspace.commit_traced(request, layerfs_home::record::token::random()?),
+        false => workspace.commit_with(request).map(|reply| (reply, None)),
+    }
+    .map_err(|failure| match moved_from_expected(expected, &failure) {
+        Some(refusal) => refusal,
+        None => refusal::failure(failure),
+    })?;
+    let mut value = values::commit(&reply)?;
+    if let Some(telemetry) = telemetry {
+        let timings = super::timings::timings(&telemetry);
+        value = layerfs_home::disk::with_field(value, "timings", timings);
+    }
     // the Layer the Branch was forked at, from the mount this process
     // holds (no read): an unchanged fresh fork's head (call surface 2.0)
     let layer = lock(&state.mounts)?.get(path).map(|mount| {

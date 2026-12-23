@@ -25,8 +25,8 @@
 //! Before the history is read the attempt passes the Store's publication
 //! lane (`pass_publication_lane`): a lost PostgreSQL `COMMIT` may still be
 //! applying on the server, and its row lock or barrier key holds until it
-//! ends (#776 C2). A fused Commit inserts its packs before it takes the lane
-//! row, so on PostgreSQL the pass first ends the quarantined writer's
+//! ends (#776 C2). Since #389 a Commit takes per-Branch advisory keys, not the
+//! lane row, so on PostgreSQL the pass first ends the quarantined writer's
 //! backend and waits until it is gone (bounded): a `COMMIT` it made is then
 //! found by the attempt, and one it had not made is aborted; not proven
 //! gone, the outcome stays undetermined. Nothing is resent: the history is read through the control

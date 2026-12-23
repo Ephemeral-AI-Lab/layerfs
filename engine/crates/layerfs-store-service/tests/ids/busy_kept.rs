@@ -38,8 +38,8 @@ fn close(service: Service) {
     service.owner.stop().expect("the overlay owner stops");
 }
 
-/// A Commit while the write lock (SQLite) or the lane row (PostgreSQL) is
-/// held by another party.
+/// A Commit while the write lock (SQLite) or the totals rows (PostgreSQL:
+/// since #389 a Commit takes no lane row) are held by another party.
 fn held_commit(
     store: &TestStore,
     workspace: &BoundWorkspace,
@@ -57,7 +57,7 @@ fn held_commit(
         Kind::Postgres => {
             let mut blocker = store.admin();
             blocker
-                .batch_execute("BEGIN; SELECT 1 FROM store_lane FOR UPDATE")
+                .batch_execute("BEGIN; SELECT 1 FROM store_totals FOR UPDATE")
                 .unwrap();
             let answer = commit(workspace);
             blocker.batch_execute("ROLLBACK").unwrap();
