@@ -232,3 +232,102 @@ fn real_host_profiles_acquire_and_reuse_the_exact_complete_root() {
 /// retained historical receipts are unchanged.
 #[cfg(target_os = "macos")]
 const DEVELOPMENT_PROFILES: [SqlitePersistenceProfile; 1] = [SqlitePersistenceProfile::Normal];
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bulk_scan_handles_wide_dirs_permissions_and_refusals() {
+    use layerfs_project::{ProjectError, SourceRefusal};
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+    let fixture = Fixture::new(0);
+    fs::create_dir_all(fixture.source.join("wide")).unwrap();
+    for n in 0..600 {
+        let p = fixture.source.join(format!("wide/w-{n:04}"));
+        fs::write(&p, format!("body-{n}").as_bytes()).unwrap();
+        if n % 3 == 0 {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let sticky_dir = fixture.source.join("sticky-dir");
+    fs::create_dir(&sticky_dir).unwrap();
+    fs::set_permissions(&sticky_dir, fs::Permissions::from_mode(0o1755)).unwrap();
+
+    // Verify SQLite init matches memory init root ObjectId and entries exactly.
+    let handles = SqliteHandles::create(
+        PersistenceConfig::sqlite(fixture.path.join("store.sqlite"))
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+            .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: b"bulk-scan".to_vec(),
+            cursor_key: [42; 32],
+            incarnation: 1,
+        },
+    )
+    .unwrap();
+    let sqlite_store = support::storage(handles.storage.clone());
+    let mem_store = support::storage(Arc::new(MemoryMetadata::default()));
+    let mem_acq = MemoryAcquisition::default();
+    let sqlite_init = fixture.run_with(&sqlite_store, &handles.history, &handles.acquisition);
+    let mem_init = fixture.run_with(&mem_store, &MemoryHistory::default(), &mem_acq);
+    assert_eq!(sqlite_init.root, mem_init.root);
+    assert_eq!(sqlite_init.entries, mem_init.entries);
+    assert_eq!(sqlite_init.namespace_work.wide_directories, 1);
+
+    // Sticky bit on a regular file must still be refused as SourceRefusal::Mode.
+    let sticky_file = fixture.source.join("sticky-file");
+    fs::write(&sticky_file, b"x").unwrap();
+    fs::set_permissions(&sticky_file, fs::Permissions::from_mode(0o1755)).unwrap();
+    let err = layerfs_telemetry::timer::Timing::disabled("init.refuse-mode", |scope| {
+        layerfs_project::init(
+            &mem_store,
+            &MemoryHistory::default(),
+            layerfs_project::InitRequest {
+                source: &fixture.source,
+                acquisition: &mem_acq,
+                stack: layerfs_history::LayerStackId::from_authority([77; 16]),
+                name: layerfs_history::HistoryName::new("refuse-mode").unwrap(),
+                scope_seed: [33; 32],
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            },
+            scope,
+        )
+    })
+    .0
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ProjectError::InvalidInput {
+                reason: SourceRefusal::Mode(0o1755),
+                ..
+            }
+        ),
+        "unexpected error for sticky regular file: {err:?}"
+    );
+    fs::remove_file(&sticky_file).unwrap();
+
+    // Non-file/dir/symlink entries (such as Unix sockets) must be refused Unsupported.
+    let _sock = UnixListener::bind(fixture.source.join("sock")).unwrap();
+    let err = layerfs_telemetry::timer::Timing::disabled("init.refuse-sock", |scope| {
+        layerfs_project::init(
+            &mem_store,
+            &MemoryHistory::default(),
+            layerfs_project::InitRequest {
+                source: &fixture.source,
+                acquisition: &mem_acq,
+                stack: layerfs_history::LayerStackId::from_authority([78; 16]),
+                name: layerfs_history::HistoryName::new("refuse-sock").unwrap(),
+                scope_seed: [34; 32],
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            },
+            scope,
+        )
+    })
+    .0
+    .unwrap_err();
+    assert!(
+        matches!(err, ProjectError::Unsupported),
+        "unexpected error for unix socket: {err:?}"
+    );
+}

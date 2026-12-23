@@ -349,6 +349,7 @@ impl Kernel {
                 pending.store(true, Ordering::Relaxed);
             }
             table.parents.remove(&serial);
+            table.pruned_resumable.forget(serial);
             table.directory_stats.remove(&serial);
             table.unbind_serial(serial);
             table.used.remove(&serial);
