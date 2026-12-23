@@ -102,6 +102,31 @@ fn the_encode_workers_start_once_and_stay() {
     reads_back(&store, &all);
 }
 
+/// A Save with few new bytes is admitted without the workers: waking them
+/// costs more CPU than its records take (#1440). A larger one is offered.
+#[test]
+fn a_small_save_is_not_offered_to_the_encode_workers() {
+    let store = Arc::new(MemoryMetadata::default());
+    let storage = Storage::new(store.clone()).unwrap();
+    let small = payloads(3, 0);
+    save(&storage, &small);
+    let index = last_profile(&storage).index;
+    assert_eq!(
+        (index.ahead_by_workers, index.ahead_by_save),
+        (0, 0),
+        "384 KiB of new objects: {index:?}"
+    );
+    let large = payloads(16, 3);
+    save(&storage, &large);
+    let index = last_profile(&storage).index;
+    assert!(
+        index.ahead_by_workers + index.ahead_by_save > 0,
+        "2 MiB of new objects: {index:?}"
+    );
+    reads_back(&store, &small);
+    reads_back(&store, &large);
+}
+
 /// The workers' encode wall and the Save thread's wait for their records are
 /// the Save's own observations, apart from its thread's walls (#343).
 #[test]
