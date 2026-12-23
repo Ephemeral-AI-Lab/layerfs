@@ -78,7 +78,7 @@ pub(crate) const PIECE_WINDOW: &str =
     "SELECT file_offset,length,epoch,source,source_offset FROM fs_data_ref
     WHERE generation=?1 AND inode=?2 AND file_offset>=ifnull((SELECT max(file_offset)
     FROM fs_data_ref WHERE generation=?1 AND inode=?2 AND file_offset<=?3),?3)
-    AND file_offset<?4 ORDER BY file_offset LIMIT 34";
+    AND file_offset<?4 ORDER BY file_offset LIMIT 66";
 pub(crate) const PIECE_PUT: &str = "INSERT INTO fs_data_ref VALUES(?1,?2,?3,?4,?5,?6,?7)";
 pub(crate) const PIECE_LENGTH: &str = "UPDATE fs_data_ref SET length=?4
     WHERE generation=?1 AND inode=?2 AND file_offset=?3";

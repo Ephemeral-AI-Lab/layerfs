@@ -33,11 +33,12 @@ pub const OPERATION_RECORD_BYTES: usize = 65_536;
 /// claims (`WRITE_CLAIMS`) and its in-memory payload, which is why the window
 /// is not wider.
 pub const WRITE_WINDOW: usize = 256 * 1024;
-/// Largest byte window of one local read plan. It stays 128 KiB: it bounds the
-/// local buffer of one read and the piece rows one window can hold
-/// (`payload/pieces/rows.rs` asserts that count in SQL), whatever a client's
-/// transfer size is; a larger READ is composed from consecutive windows.
-pub const READ_WINDOW: usize = 128 * 1024;
+/// Largest byte window of one local read plan: 256 KiB, matching
+/// [`WRITE_WINDOW`] and the NFS export's transfer window so one 256 KiB NFS
+/// READ is one owner job instead of two. Larger reads compose from consecutive
+/// windows. It bounds the local buffer of one read and the piece rows one
+/// window can hold (`payload/pieces/rows.rs` asserts that count in SQL).
+pub const READ_WINDOW: usize = 256 * 1024;
 /// Most claimed ranges of one write job: one per contiguous run of matched
 /// content in the window. A committed chunk is at least `MINIMUM_CHUNK_BYTES`
 /// (8 KiB), so a window holds at most `WRITE_WINDOW / 8 KiB` such runs, plus

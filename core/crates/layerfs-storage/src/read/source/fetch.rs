@@ -331,26 +331,23 @@ impl Fetch {
     /// Keeps one checked locator within the cache bound.
     pub(super) fn keep_locator(&self, row: crate::location::LocatedObject, hinted: bool) {
         let mut cache = self.locators.borrow_mut();
-        if cache.len() >= READ_OBJECT_LIMIT {
-            let work = cache.make_room(1, &[]);
-            self.note(|c| {
-                c.locator_evictions += work.removed;
-                c.locator_eviction_probes += work.probes;
-                c.locator_second_chances += work.second_chances;
-            });
-        }
         self.insert_locator(&mut cache, row, hinted);
     }
-    /// Inserts one checked locator, clearing a cache with no room left.
+    /// Inserts one checked locator, evicting incrementally if protected entries
+    /// left the cache full.
     fn insert_locator(
         &self,
         cache: &mut LocatorCache,
         row: crate::location::LocatedObject,
         hinted: bool,
     ) {
-        if cache.len() >= READ_OBJECT_LIMIT {
-            self.note(|c| c.locator_evictions += cache.len() as u64);
-            cache.clear();
+        if !cache.holds(&row.location.object_id) && cache.len() >= READ_OBJECT_LIMIT {
+            let work = cache.make_room(1, &[]);
+            self.note(|c| {
+                c.locator_evictions += work.removed;
+                c.locator_eviction_probes += work.probes;
+                c.locator_second_chances += work.second_chances;
+            });
         }
         cache.insert_as(row.location.object_id, row, hinted);
     }

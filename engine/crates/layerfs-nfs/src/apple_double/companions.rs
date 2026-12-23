@@ -350,7 +350,7 @@ impl Kernel {
         parent: u64,
         name: &[u8],
     ) -> Result<(ViewStat, Option<ViewStat>), crate::kernel::read::Refused> {
-        if self.table().mkdir_clean_dirs.contains(&parent) {
+        if self.table().clean_apple_double_dirs.contains(&parent) {
             return match self.companion_named(parent, name) {
                 Some(stat) => Ok((stat, None)),
                 None => Err(crate::kernel::read::Refused {
@@ -360,6 +360,10 @@ impl Kernel {
             };
         }
         match self.lookup_view(parent, name) {
+            Ok(found) => {
+                self.table().dirty_clean_dir(parent);
+                Ok(found)
+            }
             Err(refused) if refused.status == Status::NoEnt => {
                 match self.companion_named(parent, name) {
                     Some(stat) => Ok((stat, None)),
@@ -373,11 +377,14 @@ impl Kernel {
     /// is an ordinary Workspace file, never a companion's. A view that holds
     /// it takes the export's one engine reference, as any LOOKUP does.
     pub(crate) fn view_holds(&self, parent: u64, name: &[u8]) -> Result<bool, Status> {
-        if self.table().mkdir_clean_dirs.contains(&parent) {
+        if self.table().clean_apple_double_dirs.contains(&parent) {
             return Ok(false);
         }
         match self.lookup_view(parent, name) {
-            Ok(_) => Ok(true),
+            Ok(_) => {
+                self.table().dirty_clean_dir(parent);
+                Ok(true)
+            }
             Err(refused) if refused.status == Status::NoEnt => Ok(false),
             Err(refused) => Err(refused.status),
         }

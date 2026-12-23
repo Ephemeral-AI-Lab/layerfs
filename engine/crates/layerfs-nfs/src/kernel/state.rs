@@ -11,7 +11,7 @@ use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::{Fence, MountServices, RequestServices};
 use layerfs_vfs::{requests::MutationFailure, ViewStat};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasher, RandomState},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -40,6 +40,17 @@ pub(super) const DEPTH: usize = 4096;
 /// Serials used within this many most recent uses are never collected: a
 /// call another connection is serving may be about to use them.
 pub const RECENT_KEPT: u64 = 64;
+/// Bounded clean-directory set size for AppleDouble view-lookup bypass.
+const CLEAN_DIRS_HELD: usize = 16_384;
+
+/// Progress of a contiguous from-0 directory listing on one open handle, used
+/// to confirm an enumerated directory contains no Workspace `._*` entries.
+#[derive(Clone, Copy)]
+pub(crate) struct CleanScan {
+    pub serial: u64,
+    pub epoch: u64,
+    pub expected_offset: u64,
+}
 
 /// Fixed 64 KiB overflow bitset for directories whose resumable cookies were
 /// pruned past the exact set's limit.
@@ -208,9 +219,14 @@ pub(crate) struct Table {
     /// nothing in it, so its `wcc_data` answers from here (see
     /// [`Kernel::directory_wcc`]).
     pub directory_stats: HashMap<u64, ViewStat>,
-    /// Directories created via MKDIR during this mount (with `refuse_apple_double`)
-    /// that have never held a Workspace `._*` entry; cleared on `installed()`.
-    pub mkdir_clean_dirs: HashSet<u64>,
+    /// Directories known to hold no Workspace `._*` entry during this mount
+    /// (created via MKDIR or enumerated from offset 0 to EOF without `._*`),
+    /// bounded by [`CLEAN_DIRS_HELD`]; invalidated on real `._*` writes and
+    /// cleared on `installed()`.
+    pub clean_apple_double_dirs: HashSet<u64>,
+    pub clean_apple_double_order: VecDeque<u64>,
+    pub clean_dirs_epoch: u64,
+    pub clean_scans: HashMap<u64, CleanScan>,
     pub tick: u64,
 }
 impl Table {
@@ -283,6 +299,34 @@ impl Table {
     pub(crate) fn may_have_untracked_cookie(&self, serial: u64) -> bool {
         self.active_listings.contains_key(&serial)
             || self.pruned_resumable.may_contain(serial, &self.cookie_key)
+    }
+    pub(crate) fn mark_clean_dir(&mut self, serial: u64) {
+        if self.clean_apple_double_dirs.contains(&serial) {
+            return;
+        }
+        while self.clean_apple_double_dirs.len() >= CLEAN_DIRS_HELD {
+            let Some(oldest) = self.clean_apple_double_order.pop_front() else {
+                self.clean_apple_double_dirs.clear();
+                break;
+            };
+            self.clean_apple_double_dirs.remove(&oldest);
+        }
+        if self.clean_apple_double_order.len() >= CLEAN_DIRS_HELD * 2 {
+            let dirs = &self.clean_apple_double_dirs;
+            self.clean_apple_double_order.retain(|id| dirs.contains(id));
+        }
+        if self.clean_apple_double_dirs.insert(serial) {
+            self.clean_apple_double_order.push_back(serial);
+        }
+    }
+    pub(crate) fn dirty_clean_dir(&mut self, serial: u64) {
+        self.clean_apple_double_dirs.remove(&serial);
+    }
+    pub(crate) fn clear_clean_dirs(&mut self) {
+        self.clean_apple_double_dirs.clear();
+        self.clean_apple_double_order.clear();
+        self.clean_scans.clear();
+        self.clean_dirs_epoch = self.clean_dirs_epoch.wrapping_add(1);
     }
 }
 /// One kernel mount served over NFS: its ports and its synthetic kernel state.
@@ -386,8 +430,69 @@ impl Kernel {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
-    pub(crate) fn clear_mkdir_clean_dirs(&self) {
-        self.table().mkdir_clean_dirs.clear();
+    pub(crate) fn clear_clean_apple_double_dirs(&self) {
+        self.table().clear_clean_dirs();
+    }
+    pub(crate) fn clean_dirs_epoch(&self) -> u64 {
+        self.table().clean_dirs_epoch
+    }
+    pub(crate) fn match_clean_scan(&self, serial: u64, handle: u64, offset: u64) -> Option<u64> {
+        let table = self.table();
+        table
+            .clean_scans
+            .get(&handle)
+            .filter(|scan| {
+                scan.serial == serial
+                    && scan.expected_offset == offset
+                    && scan.epoch == table.clean_dirs_epoch
+            })
+            .map(|scan| scan.epoch)
+    }
+    pub(crate) fn finish_clean_scan_end(&self, serial: u64, handle: u64, epoch: Option<u64>) {
+        if !self.refuses_apple_double() {
+            return;
+        }
+        let mut table = self.table();
+        table.clean_scans.remove(&handle);
+        if epoch == Some(table.clean_dirs_epoch) {
+            table.mark_clean_dir(serial);
+        }
+    }
+    pub(crate) fn record_clean_scan_batch(
+        &self,
+        serial: u64,
+        handle: u64,
+        epoch: Option<u64>,
+        saw_apple_double: bool,
+        at_end: bool,
+        next_offset: u64,
+    ) {
+        if !self.refuses_apple_double() && !saw_apple_double {
+            return;
+        }
+        let mut table = self.table();
+        if saw_apple_double {
+            table.dirty_clean_dir(serial);
+            table.clean_scans.remove(&handle);
+            return;
+        }
+        let Some(epoch) = epoch.filter(|epoch| *epoch == table.clean_dirs_epoch) else {
+            table.clean_scans.remove(&handle);
+            return;
+        };
+        if at_end {
+            table.clean_scans.remove(&handle);
+            table.mark_clean_dir(serial);
+        } else {
+            table.clean_scans.insert(
+                handle,
+                CleanScan {
+                    serial,
+                    epoch,
+                    expected_offset: next_offset,
+                },
+            );
+        }
     }
     /// Keeps a failed mutation's remaining custody.
     pub(crate) fn retain(&self, failure: MutationFailure) {

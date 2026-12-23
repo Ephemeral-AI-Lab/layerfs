@@ -20,21 +20,19 @@ use layerfs_overlay::READ_WINDOW;
 pub const PROGRAM: u32 = 100_003;
 pub const VERSION: u32 = 3;
 /// Largest READ or WRITE payload one call transfers, and what FSINFO declares
-/// as `rtmax/rtpref/wtmax/wtpref`. It is exactly one engine write window
-/// (`layerfs_overlay::WRITE_WINDOW`, asserted below): a WRITE of this size is
-/// one owner job — one SQLite transaction and one publication — instead of a
-/// loop of window jobs. A READ of it is filled from consecutive
-/// `READ_WINDOW` windows inside this one call, so the engine never holds or
-/// reads more than one read window for it.
+/// as `rtmax/rtpref/wtmax/wtpref`. It equals both `WRITE_WINDOW` and
+/// `READ_WINDOW` (asserted below), so one 256 KiB WRITE or READ call is one
+/// owner job.
 ///
 /// 256 KiB, not larger: a macOS NFSv3 client sets its `nfsbuf` I/O block from
 /// `max(rsize, wsize)`, and a wider one makes every small write of an
 /// unshrunk page pool cost proportionally more in its own kernel (measured:
 /// 4-byte writes 12 µs at 128 KiB, 18 µs at 256 KiB, 57 µs at 1 MiB — #77).
 pub const TRANSFER_WINDOW: u32 = 256 * 1024;
-// One transfer, one write job: the arithmetic that makes a 256 KiB WRITE one
-// transaction cannot drift from the engine's window.
+// One transfer, one write/read job: the arithmetic that makes a 256 KiB call
+// one owner job cannot drift from the engine's windows.
 const _: () = assert!(TRANSFER_WINDOW as usize == layerfs_overlay::WRITE_WINDOW);
+const _: () = assert!(TRANSFER_WINDOW as usize == READ_WINDOW);
 /// Procedure names by number, for diagnostics.
 pub const PROCEDURES: [&str; 22] = [
     "NULL",

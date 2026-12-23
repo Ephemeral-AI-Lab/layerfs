@@ -98,7 +98,7 @@ Access checks belong to the mount's default-permissions identity
 ## Files
 
 ```text
- one read window of file F at [offset, offset+len)      len <= 128 KiB
+ one read window of file F at [offset, offset+len)      len <= 256 KiB
  +------------------------------------------------------------------+
  | local cells (written bytes) | inherited mask | reference mask     |
  +------------------------------------------------------------------+

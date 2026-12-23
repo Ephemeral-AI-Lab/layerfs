@@ -11,7 +11,7 @@ How the [Overlay](README.md) stores a Workspace's changed file bytes as cells, d
 ## Composition
 
 ```text
- read of [offset, offset+len)          len <= READ_WINDOW (128 KiB)
+ read of [offset, offset+len)          len <= READ_WINDOW (256 KiB)
    layer: newest local inode row (active gen) ---- fs_data cells
      |                                        \--- fs_data_ref pieces
      |  bytes >= inherited_cutoff not written here: fall through
@@ -26,7 +26,7 @@ How the [Overlay](README.md) stores a Workspace's changed file bytes as cells, d
 | --- | --- | --- |
 | local bytes | Bytes a layer decided | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) `compose_layers` |
 | `inherited` mask | Bytes the base must supply | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) `LocalRead` |
-| `references` | Ranges a reference piece supplies, at most `READ_REFERENCES` (33) | same |
+| `references` | Ranges a reference piece supplies, at most `READ_REFERENCES` (65) | same |
 
 `compose_layers` does not walk a range twice once it is decided, and folds a
 dense row's range at once instead of testing byte by byte.

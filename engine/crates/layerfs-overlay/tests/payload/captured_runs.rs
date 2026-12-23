@@ -264,13 +264,13 @@ fn dense_rows_are_one_metadata_row_each_and_read_one_window_at_a_time() {
     db.open_workspace([150; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 23, Vec::new());
-    // Eight rows of 32 KiB in the sealed generation.
-    file.write(0, &pattern(WINDOW, 7));
-    file.write(WINDOW as u64, &pattern(WINDOW, 8));
+    // Sixteen rows of 32 KiB (two READ_WINDOWs) in the sealed generation.
+    file.write(0, &pattern(WRITE_WINDOW, 7));
+    file.write(WRITE_WINDOW as u64, &pattern(WRITE_WINDOW, 8));
     db.release_base_source(source).unwrap();
     let capture = db.capture().unwrap();
     let reader = db.acquire_captured_reader(capture, 1).unwrap();
-    let size = 2 * WINDOW as u64;
+    let size = 2 * WRITE_WINDOW as u64;
     let windows = |from: u64| {
         let mut cursor = CapturedRunCursor::new(reader, 23, from, size).unwrap();
         let (mut seen, mut rows) = (Vec::new(), 0);
@@ -301,19 +301,24 @@ fn dense_rows_are_one_metadata_row_each_and_read_one_window_at_a_time() {
     // From the start: each row is found once, and the dense rows come in
     // whole read windows.
     let run = RUN_BYTES as u64;
+    let rows_per_window = (READ_WINDOW / RUN_BYTES) as u64;
     assert_eq!(
         windows(0),
-        (vec![(0, READ_WINDOW), (4 * run, READ_WINDOW)], 8)
+        (
+            vec![(0, READ_WINDOW), (rows_per_window * run, READ_WINDOW)],
+            16
+        )
     );
     // From inside a row: the row that holds the first byte starts before
     // it and is still found by one seek. A window ends with the last whole
     // row that fits one read window; the row it stops before is found once.
     let from = run + 3 * CELL_BYTES as u64 + 17;
+    let split = (rows_per_window + 1) * run;
     assert_eq!(
         windows(from),
         (
-            vec![(from, (5 * run - from) as usize), (5 * run, 3 * RUN_BYTES)],
-            7
+            vec![(from, (split - from) as usize), (split, 7 * RUN_BYTES)],
+            15
         )
     );
     db.release_captured_reader(reader).unwrap();

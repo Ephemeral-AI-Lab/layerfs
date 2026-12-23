@@ -155,7 +155,10 @@ fn fragmented_inherited_bytes_are_read_as_one_base_range() {
     let (from, length) = (131_072_u64, READ_WINDOW as u32);
     let demand = || (b.demand(), b.fixture.store.served.load(Ordering::Relaxed));
     let before = demand();
-    assert_eq!(b.read_at(LARGE, from, length), expect[131_072..262_144]);
+    assert_eq!(
+        b.read_at(LARGE, from, length),
+        expect[131_072..131_072 + READ_WINDOW]
+    );
     let whole = (demand().0 - before.0, demand().1 - before.1);
     // 2,048 one-byte writes leave 2,048 inherited gaps inside the window.
     for at in (131_072..262_144).step_by(64) {
@@ -163,14 +166,17 @@ fn fragmented_inherited_bytes_are_read_as_one_base_range() {
         expect[at] = 0xEE;
     }
     let before = demand();
-    assert_eq!(b.read_at(LARGE, from, length), expect[131_072..262_144]);
+    assert_eq!(
+        b.read_at(LARGE, from, length),
+        expect[131_072..131_072 + READ_WINDOW]
+    );
     let gaps = (demand().0 - before.0, demand().1 - before.1);
     assert_eq!(
         gaps, whole,
         "one covering base range, not one demand per gap"
     );
     // Fully overwritten windows need no base at all.
-    let window = vec![7_u8; WINDOW];
+    let window = vec![7_u8; READ_WINDOW];
     b.applied(write(LARGE, from, &window), T2);
     put(&mut expect, 131_072, &window);
     let before = demand();

@@ -239,7 +239,7 @@ fn add(
     // This bounds our reply even if the kernel offers a larger buffer. It does
     // not limit directory size: the last published cookie resumes the next call.
     let size = (24 + name.as_bytes().len()).next_multiple_of(8);
-    if size > layerfs_overlay::READ_WINDOW - *used {
+    if size > crate::dispatch::FUSE_WINDOW - *used {
         return true;
     }
     if reply.add(inode, cookie, kind, name) {

@@ -5,12 +5,16 @@ use std::{any::Any, error::Error, fmt, future::Future, pin::Pin};
 /// another waits on a Store read; a second worker also contends for the one
 /// Workspace lock, so more workers slow writers of the same Workspace.
 pub const RECEIVE_SLOTS: usize = 2;
+/// FUSE's negotiated read/write window (128 KiB), independent of the larger
+/// engine `READ_WINDOW` and NFS transfer window.
+pub const FUSE_WINDOW: usize = 128 * 1024;
+const _: () = assert!(FUSE_WINDOW <= layerfs_overlay::READ_WINDOW);
 /// Largest input a FUSE request carries: this router's own write and read
 /// window plus room for its headers. It stays the 128 KiB window the mount
 /// negotiates as `max_write`, independent of the larger NFS transfer window:
 /// the kernel never sends a request above `max_write`, so one receive slot
 /// keeps a 128 KiB buffer per Workspace.
-pub const MAX_INPUT_BYTES: usize = layerfs_overlay::READ_WINDOW + 2 * 255;
+pub const MAX_INPUT_BYTES: usize = FUSE_WINDOW + 2 * 255;
 
 /// Completion means original reply/result/source consumers are disposed. A
 /// retained error must itself keep the operation's original inputs and custody.

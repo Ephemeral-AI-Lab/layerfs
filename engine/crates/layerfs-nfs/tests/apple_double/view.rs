@@ -201,3 +201,108 @@ fn symlink_is_not_a_directory_for_apple_double_lookup() {
     assert_eq!(file_ordinary, Err(NOTDIR));
     assert_eq!(file_companion, file_ordinary);
 }
+
+#[test]
+fn existing_enumerated_clean_dirs_skip_view_lookup_until_invalidated() {
+    let base = temp("existing-clean-dirs");
+    let tree = base.join("tree");
+    drop(fs::remove_dir_all(&base));
+    fs::create_dir_all(tree.join("clean_dir")).unwrap();
+    fs::write(tree.join("clean_dir/alpha"), b"a\n").unwrap();
+    fs::write(tree.join("clean_dir/beta"), b"b\n").unwrap();
+    fs::create_dir_all(tree.join("paged_plus")).unwrap();
+    fs::create_dir_all(tree.join("paged_plain")).unwrap();
+    for i in 0..12 {
+        let name = format!("file_{i:02}");
+        fs::write(tree.join("paged_plus").join(&name), b"p\n").unwrap();
+        fs::write(tree.join("paged_plain").join(&name), b"q\n").unwrap();
+    }
+    fs::create_dir_all(tree.join("dirty_dir")).unwrap();
+    fs::write(tree.join("dirty_dir/foo"), b"foo\n").unwrap();
+    fs::write(tree.join("dirty_dir/._foo"), b"real\n").unwrap();
+
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    c.wire = Some(watch.wire.clone());
+    let root = c.mnt("/");
+
+    let (clean_dir, _) = c.lookup(&root, b"clean_dir").unwrap();
+    let (paged_plus, _) = c.lookup(&root, b"paged_plus").unwrap();
+    let (paged_plain, _) = c.lookup(&root, b"paged_plain").unwrap();
+    let (dirty_dir, _) = c.lookup(&root, b"dirty_dir").unwrap();
+
+    // Before enumeration, accessing ._* in an existing directory checks the view.
+    let before = watch.visits.load(Ordering::Acquire);
+    assert_eq!(c.lookup(&clean_dir, b"._alpha").map(|_| ()), Err(NOENT));
+    assert_eq!(watch.visits.load(Ordering::Acquire), before + 1);
+
+    // Partial enumeration (did not reach EOF) must NOT mark the directory clean.
+    let (first_page, _verf, eof) = c.readdir(&paged_plus, 0, 0, 768, true).unwrap();
+    assert!(!eof && !first_page.is_empty());
+    let before = watch.visits.load(Ordering::Acquire);
+    assert_eq!(c.lookup(&paged_plus, b"._file_00").map(|_| ()), Err(NOENT));
+    assert_eq!(watch.visits.load(Ordering::Acquire), before + 1);
+
+    // Full READDIRPLUS / READDIR to EOF (single-page and multi-page) without ._*
+    // marks those existing directories clean, skipping view lookups afterwards.
+    let (_, clean_calls) = c.list(&clean_dir, 64 * 1024, true);
+    assert_eq!(clean_calls, 1);
+    let (_, plus_calls) = c.list(&paged_plus, 768, true);
+    assert!(plus_calls > 1);
+    let (_, plain_calls) = c.list(&paged_plain, 512, false);
+    assert!(plain_calls > 1);
+
+    for dir in [&clean_dir, &paged_plus, &paged_plain] {
+        let visits_before = watch.visits.load(Ordering::Acquire);
+        assert_eq!(c.lookup(dir, b"._absent").map(|_| ()), Err(NOENT));
+        let comp = c.touch(dir, b"._comp", 0o644).unwrap();
+        assert!(comp.attr.fileid >= COMPANIONS);
+        let (looked, _) = c.lookup(dir, b"._comp").unwrap();
+        assert_eq!(looked, comp.handle);
+        c.remove(dir, b"._comp").unwrap();
+        assert_eq!(
+            watch.visits.load(Ordering::Acquire),
+            visits_before,
+            "enumerated clean directory must skip engine view lookups for ._* names"
+        );
+    }
+
+    // An existing directory that contains a real ._* entry must NOT be marked clean.
+    let (_, _) = c.list(&dirty_dir, 64 * 1024, true);
+    let (real, real_attr) = c.lookup(&dirty_dir, b"._foo").unwrap();
+    assert!(real_attr.fileid < COMPANIONS);
+    assert_eq!(c.read_all(&real, 4096), b"real\n");
+    let before = watch.visits.load(Ordering::Acquire);
+    assert_eq!(c.lookup(&dirty_dir, b"._absent").map(|_| ()), Err(NOENT));
+    assert_eq!(watch.visits.load(Ordering::Acquire), before + 1);
+
+    // After installed(), clean_apple_double_dirs is cleared so ._* checks the view again.
+    server.installed().unwrap();
+    for dir in [&clean_dir, &paged_plus, &paged_plain] {
+        let before = watch.visits.load(Ordering::Acquire);
+        assert_eq!(c.lookup(dir, b"._after_install").map(|_| ()), Err(NOENT));
+        assert_eq!(
+            watch.visits.load(Ordering::Acquire),
+            before + 1,
+            "installed() must invalidate enumerated clean directories"
+        );
+    }
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    drop(fs::remove_dir_all(&base));
+}

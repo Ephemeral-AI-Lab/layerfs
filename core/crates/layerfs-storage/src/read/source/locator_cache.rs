@@ -63,11 +63,6 @@ impl LocatorCache {
             self.hinted -= usize::from(entry.hinted);
         }
     }
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.hand = None;
-        self.hinted = 0;
-    }
     pub(crate) fn insert_as(&mut self, id: ObjectId, row: LocatedObject, hinted: bool) {
         let chances = Cell::new(self.chances(row.location.role, hinted));
         let entry = Entry {
@@ -127,7 +122,8 @@ impl LocatorCache {
     }
     fn evict_one(&mut self, protected: &[ObjectId], work: &mut EvictionWork) -> bool {
         // Every unprotected entry can be evicted within this many revolutions.
-        // If all entries are protected, the existing oversized-frontier guard acts.
+        // If protected entries leave no unprotected victim, insert_locator
+        // falls back to single-entry incremental eviction.
         let chances = if self.prefer_inodes {
             INODE_CHANCES
         } else {

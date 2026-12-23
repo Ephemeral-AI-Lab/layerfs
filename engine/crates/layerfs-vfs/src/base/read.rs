@@ -394,7 +394,7 @@ impl BaseView {
         offset: u64,
         length: u32,
     ) -> ContentResult<Option<(SharedSlice, u64)>> {
-        if value.kind != InodeKind::RegularFile || length > 128 * 1024 {
+        if value.kind != InodeKind::RegularFile || length as usize > layerfs_overlay::READ_WINDOW {
             return Ok(None);
         }
         self.client.resident_whole_file_slice(
@@ -406,10 +406,10 @@ impl BaseView {
     }
     /// Plans a bounded file read, clamps EOF and retains its immutable source.
     pub fn plan_read(&self, serial: u64, offset: u64, length: u32) -> ContentResult<BaseRead> {
-        if length > 128 * 1024 {
+        if length as usize > layerfs_overlay::READ_WINDOW {
             return Err(ContentError::BoundedCapacityExceeded {
                 what: "base read window",
-                limit: 128 * 1024,
+                limit: layerfs_overlay::READ_WINDOW as u64,
                 actual: u64::from(length),
             });
         }

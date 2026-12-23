@@ -309,3 +309,62 @@ fn an_open_save_answers_its_ring_winner_without_a_locate() {
         assert_eq!(*provider.asked.lock().unwrap(), vec![vec![miss]]);
     }
 }
+
+#[test]
+fn publish_at_capacity_evicts_incrementally_and_preserves_remaining_locators() {
+    let metadata = Arc::new(metadata::MemoryMetadata::default());
+    let writer = Storage::new(metadata.clone()).unwrap();
+    let total = policy::READ_OBJECT_LIMIT + 1;
+    let mut objects: Vec<_> = (0..total as u64)
+        .map(|n| {
+            FinalizedObject::new(
+                ObjectRole::FileState,
+                layerfs_content::object::codec::encode_bytes_object(&n.to_be_bytes()).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let save = writer.begin_save().unwrap();
+    for object in &objects[..policy::READ_OBJECT_LIMIT] {
+        save.accept(object.clone()).unwrap();
+    }
+    save.finish().unwrap();
+    objects[..policy::READ_OBJECT_LIMIT].sort_by_key(FinalizedObject::id);
+
+    let storage = Storage::new(metadata.clone()).unwrap();
+    let cached_ids: Vec<_> = objects[..policy::READ_OBJECT_LIMIT]
+        .iter()
+        .map(FinalizedObject::id)
+        .collect();
+    storage.reader().unwrap().read_objects(&cached_ids).unwrap();
+    assert_eq!(storage.diagnostics().locator_evictions, 0);
+
+    // Publishing one more object at full capacity calls `keep_locator` ->
+    // `insert_locator`, which must evict 1 entry incrementally rather than
+    // clearing all READ_OBJECT_LIMIT locators.
+    let extra = &objects[policy::READ_OBJECT_LIMIT];
+    let save = storage.begin_save().unwrap();
+    save.accept(extra.clone()).unwrap();
+    save.finish().unwrap();
+    assert_eq!(storage.diagnostics().locator_evictions, 1);
+
+    metadata.calls.lock().unwrap().clear();
+    let reader = storage.reader().unwrap();
+    let remaining_ids = &cached_ids[1..];
+    assert_eq!(
+        reader.read_objects(remaining_ids).unwrap().len(),
+        remaining_ids.len()
+    );
+    let locates: Vec<_> = metadata
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| *name == "locate")
+        .copied()
+        .collect();
+    assert!(
+        locates.is_empty(),
+        "expected zero re-locates, got {locates:?}"
+    );
+}

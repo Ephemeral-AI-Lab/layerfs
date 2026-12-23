@@ -1,6 +1,6 @@
 //! XDR, RPC record marking, call headers and file handles through the public
 //! API, and the export's transfer window: 256 KiB per call, one engine write
-//! window and two bounded read windows.
+//! window and one engine read window.
 use crate::client;
 use crate::rig;
 use crate::spy;
@@ -656,7 +656,7 @@ fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
     assert_eq!(file.after.unwrap().size, size as u64);
 
     // One READ call asks for two transfer windows and gets one: it is filled
-    // from consecutive engine read windows, each of the bounded size.
+    // in one bounded engine read window (one owner job).
     let seen = watch.reads.lock().unwrap().len();
     let calls = c.calls;
     let (read, eof) = c.read(&made.handle, 0, 2 * WINDOW as u32).unwrap();
@@ -672,14 +672,7 @@ fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
         WINDOW.div_ceil(layerfs_overlay::READ_WINDOW),
         "one engine window per read window"
     );
-    assert!(
-        reads
-            .iter()
-            .all(|(_, length)| *length as usize <= layerfs_overlay::READ_WINDOW),
-        "engine read windows stay bounded: {reads:?}"
-    );
-    assert_eq!(reads[0].0, 0);
-    assert_eq!(reads[1].0, layerfs_overlay::READ_WINDOW as u64);
+    assert_eq!(reads, vec![(0, TRANSFER_WINDOW)]);
 
     // The window after the transfer holds the ragged tail and ends the file.
     let (rest, eof) = c
