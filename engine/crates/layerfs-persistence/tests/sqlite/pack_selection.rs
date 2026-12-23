@@ -15,7 +15,8 @@ impl PackReadPlan for Plan {
 fn sqlite_selected_ranges_scan_once_close_and_match_the_full_body() {
     let t = support::Temp::new("pack-selection");
     let h = SqliteHandles::create(
-        PersistenceConfig::sqlite(t.join("db")),
+        PersistenceConfig::sqlite(t.join("db"))
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal),
         StoragePolicy::frozen_default(),
         &HistoryCatalogConfig {
             binding_key: b"pack-selection".to_vec(),
