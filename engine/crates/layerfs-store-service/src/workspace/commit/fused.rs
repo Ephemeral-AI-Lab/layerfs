@@ -37,7 +37,10 @@ use layerfs_history::{
 use layerfs_persistence::Fused;
 use layerfs_storage::{PreparedTail, Storage, WriteOutcome};
 use layerfs_telemetry::timer::{Active, TimingScope};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use {
     super::outcome::{CommitFailure, CommitPhase},
     crate::store::{BoundWorkspace, CommitError, CommitOptions, MergeReport},
@@ -69,11 +72,62 @@ pub(super) fn add_saved(total: &mut WriteOutcome, saved: &WriteOutcome) {
     total.metadata_bytes += saved.metadata_bytes;
 }
 
+/// Per-Branch contention window: after `HOT_BRANCH_THRESHOLD` fused races on
+/// the same Branch within `HOT_BRANCH_WINDOW`, concurrent Commits on that
+/// Branch skip the doomed optimistic CAS round-trip and go straight to
+/// lock-free pack upload + per-Branch advisory lock (`publish_lane_unmoved`),
+/// automatically returning to 1-RTT fused once contention subsides.
+const HOT_BRANCH_WINDOW: Duration = Duration::from_millis(250);
+const HOT_BRANCH_THRESHOLD: u32 = 2;
+
+struct HotBranchState {
+    races: u32,
+    last_race: Instant,
+}
+
 /// Fused Commits made, and fused attempts a race sent on the separate path.
 #[derive(Default)]
 pub(crate) struct FusedCounts {
     committed: AtomicU64,
     fallbacks: AtomicU64,
+    hot_branches: Mutex<HashMap<layerfs_history::BranchId, HotBranchState>>,
+}
+
+impl FusedCounts {
+    fn note_race(&self, branch: layerfs_history::BranchId) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.hot_branches.lock() {
+            // A daemon that touches many Branches keeps only recent racers.
+            if map.len() >= 64 {
+                map.retain(|_, state| {
+                    now.saturating_duration_since(state.last_race) <= HOT_BRANCH_WINDOW
+                });
+            }
+            let entry = map.entry(branch).or_insert(HotBranchState {
+                races: 0,
+                last_race: now,
+            });
+            if now.saturating_duration_since(entry.last_race) <= HOT_BRANCH_WINDOW {
+                entry.races = entry.races.saturating_add(1);
+            } else {
+                entry.races = 1;
+            }
+            entry.last_race = now;
+        }
+    }
+
+    fn is_hot(&self, branch: layerfs_history::BranchId) -> bool {
+        let now = Instant::now();
+        if let Ok(mut map) = self.hot_branches.lock() {
+            if let Some(state) = map.get(&branch) {
+                if now.saturating_duration_since(state.last_race) <= HOT_BRANCH_WINDOW {
+                    return state.races >= HOT_BRANCH_THRESHOLD;
+                }
+            }
+            map.remove(&branch);
+        }
+        false
+    }
 }
 
 impl crate::store::Store {
@@ -169,6 +223,7 @@ impl BoundWorkspace {
             && !options.force
             && options.expected.is_none_or(|node| node == bound)
             && !merging
+            && !self.store.fused.is_hot(snapshot.branch.id)
     }
 
     /// After a fused attempt that published no Commit: the head read and,
@@ -217,9 +272,6 @@ impl BoundWorkspace {
         let (merged, report, rules) = phase(timing, "merge", || {
             self.merge_candidate(&save, snapshot, &current, root, via)
         })?;
-        let changed = phase(timing, "merge.changed", || {
-            super::live::changed_serials(&save, root, merged)
-        })?;
         retained.phase = CommitPhase::Finish;
         let saved = phase(timing, "finish", || {
             save.finish().map_err(CommitError::Storage)
@@ -236,6 +288,10 @@ impl BoundWorkspace {
         })?;
         phase(timing, "bindings", || {
             super::hints::record_directory_bindings(&reader, &*self.store.history, &directories)
+        })?;
+        // Read as stored, as on the separate path (`run.rs`).
+        let changed = phase(timing, "merge.changed", || {
+            super::live::changed_serials(&reader, root, merged)
         })?;
         Ok(Reread {
             current,
@@ -336,6 +392,7 @@ impl BoundWorkspace {
             }
             Err(Fused::Race) => {
                 self.store.fused.fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.store.fused.note_race(snapshot.branch.id);
                 self.publish_apart(tail, hints, retained)?;
                 Ok(None)
             }

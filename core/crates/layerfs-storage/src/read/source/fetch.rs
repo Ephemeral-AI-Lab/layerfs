@@ -879,9 +879,9 @@ impl Source for Fetch {
             .iter()
             .map(|ordinal| {
                 found
-                    .get(ordinal)
-                    .copied()
-                    .ok_or(StorageError::Integrity("metadata ordinal missing"))
+                    .binary_search_by_key(ordinal, |(held, _)| *held)
+                    .map(|at| found[at].1)
+                    .map_err(|_| StorageError::Integrity("metadata ordinal missing"))
             })
             .collect()
     }
@@ -937,6 +937,9 @@ impl Source for Fetch {
     }
     fn bind_base(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         self.bind(child, base)
+    }
+    fn settled(&self, id: ObjectId) -> bool {
+        !self.is_held(&id) && !self.hinted(id)
     }
     fn hinted(&self, id: ObjectId) -> bool {
         self.locators.borrow().is_hinted(&id)

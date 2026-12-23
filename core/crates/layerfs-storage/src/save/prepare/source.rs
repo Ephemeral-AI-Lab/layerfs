@@ -132,6 +132,9 @@ impl Source for WaveSource<'_> {
     fn hinted(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_none() && self.fetch.hinted(id)
     }
+    fn settled(&self, id: ObjectId) -> bool {
+        self.packer.location(id).is_none() && self.fetch.settled(id)
+    }
     fn drop_hints(&self, chain: &[ObjectId]) -> StorageResult<bool> {
         self.fetch.drop_hints(chain)
     }

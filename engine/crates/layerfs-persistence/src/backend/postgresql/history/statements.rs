@@ -16,6 +16,21 @@ pub(crate) fn statement(key: &str) -> Result<&'static str, BackendError> {
         "statistics_totals" => Ok(include_str!(
             "../../../../sql/postgresql/history/index/statistics_totals.sql"
         )),
+        "position_next_serial" => Ok(include_str!(
+            "../../../../sql/postgresql/history/position/next_serial.sql"
+        )),
+        "position_high_water" => Ok(include_str!(
+            "../../../../sql/postgresql/history/position/high_water.sql"
+        )),
+        "gc_tuple_read" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/mark/tuple_read.sql"
+        )),
+        "removal_totals" => Ok(include_str!(
+            "../../../../sql/postgresql/history/removal/totals.sql"
+        )),
+        "history_remove_unreachable_totals" => Ok(include_str!(
+            "../../../../sql/postgresql/gc/unreachable_removal/totals.sql"
+        )),
         // The shared closure joins each round's new nodes to every history
         // edge, so a chain of n unpublished Commits costs n scans of the edge
         // set. This text follows each new node's own row by primary key.

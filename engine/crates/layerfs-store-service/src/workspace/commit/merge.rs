@@ -362,6 +362,7 @@ impl BoundWorkspace {
         let stamped = self.stamp_merged(
             save,
             &WorkspaceMergeTime {
+                base,
                 shown: ours,
                 merged: merged.root,
                 time: merge_clock()?,
@@ -370,7 +371,7 @@ impl BoundWorkspace {
                 head: (via == CommitVia::Files).then_some(other),
                 rules: merged.rules.as_ref().or(reuse_rules),
                 hints: Some(&hints),
-                lane: lane.is_some(),
+                lane,
             },
         );
         if let Some(error) = hints.failure.take() {
@@ -416,7 +417,7 @@ impl BoundWorkspace {
         ) -> ContentResult<FilesystemRootId> {
             stamp_workspace_merge(save, &mut save.sink(), input, records, timing)
         }
-        let (stamped, scratch) = if input.lane {
+        let (stamped, scratch) = if input.lane.is_some() {
             let stamped = crate::telemetry::timed("merge.lane.time", |timing| {
                 stamp(save, input, None, timing)
             });
@@ -431,7 +432,17 @@ impl BoundWorkspace {
         stamped.map_err(|error| match (scratch, save.take_failure()) {
             (Some(failure), _) => CommitError::Storage(failure.into()),
             (None, Some(failure)) => CommitError::Storage(failure),
-            (None, None) => content(error),
+            (None, None) => match error {
+                ContentError::BoundedCapacityExceeded {
+                    what: "merge.bound",
+                    limit,
+                    actual,
+                } => CommitError::LaneMerge {
+                    paths: actual,
+                    limit,
+                },
+                error => content(error),
+            },
         })
     }
 }

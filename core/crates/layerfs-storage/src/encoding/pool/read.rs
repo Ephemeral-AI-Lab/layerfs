@@ -9,14 +9,15 @@
 //! cannot hide behind a shallow read.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::location::Source;
 
 use layerfs_content::inode_leaf::{
     decode_pooled_body, rebuild_leaf, INODE_VALUE_BYTES, MAXIMUM_LEAF_ROWS,
 };
-use layerfs_content::{ObjectId, VerifiedObject};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
 use crate::encoding::pool::memo::{ChainMemo, Element, Known};
@@ -39,7 +40,7 @@ pub struct PoolReader {
     packs: crate::encoding::PackCache,
     /// Stored values by ordinal. A value is written once under its ordinal and
     /// never changes, so an entry stays valid for the reader's lifetime.
-    values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
+    values: HashMap<u32, [u8; INODE_VALUE_BYTES]>,
     chain_encoded: u64,
     chain_canonical: u64,
     /// Chains rebuilt ahead by [`Self::prepare_leaves`], by root, whose
@@ -63,10 +64,13 @@ struct Rebuilt {
     chain: Vec<ObjectLocation>,
     /// The body of every element of `chain`, root last, after the body of
     /// the known base when the walk stopped at one.
-    bodies: Vec<Vec<u8>>,
-    /// Whether `bodies` starts with a base the reader had already rebuilt
-    /// and authenticated, which `chain` does not list.
+    bodies: Vec<Arc<Vec<u8>>>,
+    /// Whether `bodies` starts with a base the reader had already rebuilt,
+    /// which `chain` does not list.
     known: bool,
+    /// That base, when it came from the same window ([`Window`]) and so was
+    /// not authenticated yet: the chain is used only once it was.
+    owed: Option<ObjectId>,
     /// For every element of `chain`, root last: the chain facts a full walk
     /// measures down from it.
     facts: Vec<Facts>,
@@ -82,15 +86,44 @@ struct Facts {
     canonical: u64,
     encoded: u64,
     highest_pack: i64,
+    /// Whether this element and all below it are the Store's own
+    /// representations ([`Source::settled`]).
+    settled: bool,
 }
 
 impl Rebuilt {
     /// The bodies this rebuild read itself, base first: those whose
     /// canonical identity is still to be checked.
-    fn read_bodies(&self) -> &[Vec<u8>] {
+    fn read_bodies(&self) -> &[Arc<Vec<u8>>] {
         &self.bodies[usize::from(self.known)..]
     }
+
+    /// The settled elements this rebuild read itself, base first, as a later
+    /// chain through one of them needs it. A body and its chain facts belong
+    /// to one stored representation, not to the identity: what this writer
+    /// has yet to publish may lose to another writer's, with other ordinals
+    /// and another depth, so it is never kept.
+    fn read_elements(&self, role: ObjectRole) -> impl Iterator<Item = (ObjectId, Known)> + '_ {
+        let read = self.chain.iter().rev().zip(self.read_bodies());
+        let settled = read.zip(&self.facts).filter(|(_, facts)| facts.settled);
+        settled.map(move |((location, body), facts)| {
+            let known = Known {
+                role,
+                element: Element::Body(body.clone()),
+                depth: facts.depth,
+                canonical: facts.canonical,
+                encoded: facts.encoded,
+                highest_pack: facts.highest_pack,
+            };
+            (location.object_id, known)
+        })
+    }
 }
+
+/// The elements one window of [`PoolReader::prepare_leaves`] rebuilt so far
+/// and has not authenticated yet. The versions of a page a merge compares
+/// come in one demand and share most of their chain (#1409).
+type Window = HashMap<ObjectId, Known>;
 
 /// Stored values the reader retains at most.
 const VALUE_ROOM: usize = POOLED_VALUE_CACHE_BYTES / INODE_VALUE_BYTES;
@@ -111,13 +144,40 @@ impl PoolReader {
     /// An empty reader that keeps up to `limit` bytes of the chain elements
     /// it rebuilds and authenticates, so a later chain through one of them
     /// stops there. For an owner that reads many versions of the same pages
-    /// in one operation; every answer and every refusal is the same with or
-    /// without it.
+    /// in one operation. It keeps the Store's own representations only
+    /// ([`Source::settled`]), so every answer and every refusal is the same
+    /// with or without it.
     pub fn with_chain_memo(limit: usize) -> Self {
         Self {
             memo: Some(ChainMemo::new(limit)),
             ..Self::default()
         }
+    }
+
+    /// This reader for the next Save of the same Commit: what it keeps of the
+    /// Store stays, what belongs to its last demand and its counts do not.
+    pub(crate) fn handed_on(self) -> Self {
+        Self {
+            values: self.values,
+            memo: self.memo,
+            ..Self::default()
+        }
+    }
+
+    /// Takes the chain memo out while the owner reads copies of its own that
+    /// lost to another writer's; [`Self::restore_memo`] puts it back.
+    pub(crate) fn take_memo(&mut self) -> Option<ChainMemo> {
+        self.memo.take()
+    }
+
+    /// Puts back what [`Self::take_memo`] took.
+    pub(crate) fn restore_memo(&mut self, memo: Option<ChainMemo>) {
+        self.memo = memo;
+    }
+
+    /// Bytes the chain memo holds now.
+    pub(crate) fn memo_bytes(&self) -> usize {
+        self.memo.as_ref().map_or(0, ChainMemo::bytes)
     }
 
     /// Whether the chain memo holds the rebuilt element `id` right now, so a
@@ -165,24 +225,24 @@ impl PoolReader {
             .counters
             .value_cache_hits
             .saturating_add((ordinals.len() - missing.len()) as u64);
-        let mut fetched = BTreeMap::new();
+        let mut fetched = Vec::new();
         if !missing.is_empty() {
-            let found = connection.inode_values(&missing)?;
-            if found.len() != missing.len() {
+            fetched = connection.inode_values(&missing)?;
+            if fetched.len() != missing.len() {
                 return Err(StorageError::Integrity("metadata value count"));
             }
             self.counters.value_lookups = self.counters.value_lookups.saturating_add(1);
-            self.counters.value_rows = self.counters.value_rows.saturating_add(found.len() as u64);
-            fetched.extend(missing.iter().copied().zip(found));
+            self.counters.value_rows =
+                (self.counters.value_rows).saturating_add(fetched.len() as u64);
         }
+        // `missing` keeps the order asked, so the values not retained come
+        // in the order they were fetched.
+        let mut rest = fetched.iter();
         let values = ordinals
             .iter()
             .map(|ordinal| {
-                self.values
-                    .get(ordinal)
-                    .or_else(|| fetched.get(ordinal))
-                    .copied()
-                    .ok_or(StorageError::Integrity("metadata ordinal missing"))
+                (self.values.get(ordinal).or_else(|| rest.next()).copied())
+                    .ok_or_else(ordinal_missing)
             })
             .collect::<StorageResult<Vec<_>>>()?;
         if (self.values.len() + fetched.len()) * INODE_VALUE_BYTES > POOLED_VALUE_CACHE_BYTES {
@@ -193,13 +253,15 @@ impl PoolReader {
             self.values.clear();
         }
         if fetched.len() * INODE_VALUE_BYTES <= POOLED_VALUE_CACHE_BYTES {
-            self.values.extend(fetched);
+            self.values.extend(missing.into_iter().zip(fetched));
         }
         Ok(values)
     }
 
     /// Walks one pooled leaf's chain and rebuilds its physical bodies, root
-    /// last, charging the chain's work allowance.
+    /// last, charging the chain's work allowance. The walk stops at an
+    /// element the reader keeps authenticated, or one `window` holds.
+    #[allow(clippy::too_many_arguments)]
     fn rebuild(
         &mut self,
         connection: &dyn Source,
@@ -207,6 +269,7 @@ impl PoolReader {
         ceiling: i64,
         workspace: &mut DecompressionWorkspace,
         root: ObjectLocation,
+        window: &Window,
         mut caches: Option<PooledCaches<'_>>,
     ) -> StorageResult<Rebuilt> {
         let cap = usize::from(capacities.metadata_delta_max_depth);
@@ -216,6 +279,7 @@ impl PoolReader {
         // and authenticated it. The root is always read: its canonical bytes
         // are rebuilt and checked by the caller either way.
         let mut known: Option<Known> = None;
+        let mut owed = None;
         loop {
             if current.pack_id > ceiling {
                 return Err(StorageError::VisibilityCeiling {
@@ -230,7 +294,14 @@ impl PoolReader {
                 let held = self
                     .memo
                     .as_mut()
-                    .and_then(|memo| memo.get(&current.object_id, root.role, ceiling));
+                    .and_then(|memo| memo.get(&current.object_id, root.role, ceiling))
+                    .or_else(|| {
+                        let held = window.get(&current.object_id)?;
+                        (held.role == root.role && held.highest_pack <= ceiling).then(|| {
+                            owed = Some(current.object_id);
+                            held.clone()
+                        })
+                    });
                 if let Some(held) = held {
                     // The depth a full walk would have reached, under the
                     // same cap.
@@ -268,7 +339,7 @@ impl PoolReader {
             self.counters.chain_edges = self.counters.chain_edges.saturating_add(1);
             current = location;
         }
-        let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(chain.len() + 1);
+        let mut bodies: Vec<Arc<Vec<u8>>> = Vec::with_capacity(chain.len() + 1);
         // Identity of the element decoded immediately before this one, which is
         // this element's base whenever the record says it has one. The record's
         // own base identity is checked against it, so the edge the walk followed
@@ -279,6 +350,8 @@ impl PoolReader {
         let mut facts: Vec<Facts> = Vec::with_capacity(chain.len());
         let mut depth = 0_u8;
         let mut highest_pack = 0_i64;
+        // Only settled elements are kept, so a known base is one.
+        let mut settled = true;
         let stopped = known.is_some();
         if let Some(held) = known {
             // A known base brings the work its own chain charged, so the
@@ -320,14 +393,16 @@ impl PoolReader {
                     delta::apply(base_body, instructions, count, output_length)?
                 }
             };
-            bodies.push(body);
+            bodies.push(Arc::new(body));
             decoded_id = Some(location.object_id);
             highest_pack = highest_pack.max(location.pack_id);
+            settled &= connection.settled(location.object_id);
             facts.push(Facts {
                 depth,
                 canonical: canonical_work,
                 encoded: encoded_work,
                 highest_pack,
+                settled,
             });
             depth = depth.saturating_add(1);
         }
@@ -335,6 +410,7 @@ impl PoolReader {
             chain,
             bodies,
             known: stopped,
+            owed,
             facts,
             root: decoded_id,
             canonical_work,
@@ -373,7 +449,8 @@ impl PoolReader {
         mut caches: Option<PooledCaches<'_>>,
     ) -> StorageResult<()> {
         self.prepared.clear();
-        let mut wanted = BTreeSet::new();
+        let mut shared = Window::new();
+        let mut wanted = HashSet::new();
         let mut bytes = 0usize;
         for root in roots {
             if self.prepared.len() == PREPARED_LEAVES {
@@ -388,11 +465,16 @@ impl PoolReader {
                 encoded: &mut *caches.encoded,
                 decoded: &mut *caches.decoded,
             });
-            let rebuilt =
-                self.rebuild(connection, capacities, ceiling, workspace, *root, caches)?;
+            let rebuilt = self.rebuild(
+                connection, capacities, ceiling, workspace, *root, &shared, caches,
+            )?;
             let ordinals = body_ordinals(rebuilt.read_bodies())?;
-            let more: Vec<u32> = ordinals.difference(&wanted).copied().collect();
-            let size: usize = rebuilt.bodies.iter().map(Vec::len).sum();
+            let more: Vec<u32> = ordinals
+                .iter()
+                .copied()
+                .filter(|ordinal| !wanted.contains(ordinal))
+                .collect();
+            let size: usize = rebuilt.read_bodies().iter().map(|body| body.len()).sum();
             if !self.prepared.is_empty()
                 && (wanted.len() + more.len() > VALUE_ROOM || bytes + size > PREPARED_BYTES)
             {
@@ -400,17 +482,16 @@ impl PoolReader {
             }
             wanted.extend(more);
             bytes += size;
+            if self.memo.is_some() {
+                shared.extend(rebuilt.read_elements(root.role));
+            }
             self.prepared.insert(root.object_id, rebuilt);
         }
         if self.prepared.len() < 2 {
             // One leaf looks up its own values, as before.
             return Ok(());
         }
-        let missing: Vec<u32> = wanted
-            .iter()
-            .copied()
-            .filter(|ordinal| !self.values.contains_key(ordinal))
-            .collect();
+        let missing = self.unretained(&wanted);
         if missing.is_empty() {
             return Ok(());
         }
@@ -423,11 +504,7 @@ impl PoolReader {
                 .saturating_add(self.values.len() as u64);
             self.values.clear();
         }
-        let missing: Vec<u32> = wanted
-            .iter()
-            .copied()
-            .filter(|ordinal| !self.values.contains_key(ordinal))
-            .collect();
+        let missing = self.unretained(&wanted);
         let found = connection.inode_values(&missing)?;
         if found.len() != missing.len() {
             return Err(StorageError::Integrity("metadata value count"));
@@ -436,6 +513,14 @@ impl PoolReader {
         self.counters.value_rows = self.counters.value_rows.saturating_add(found.len() as u64);
         self.values.extend(missing.into_iter().zip(found));
         Ok(())
+    }
+
+    /// The ordinals of `wanted` whose values are not retained, ascending.
+    fn unretained(&self, wanted: &HashSet<u32>) -> Vec<u32> {
+        let absent = |ordinal: &u32| !self.values.contains_key(ordinal);
+        let mut missing: Vec<u32> = wanted.iter().copied().filter(absent).collect();
+        missing.sort_unstable();
+        missing
     }
 
     /// [`Self::prepare_leaves`] for a per-object demand (#818 H5), with the
@@ -459,7 +544,8 @@ impl PoolReader {
         self.prepared.clear();
         let mut failed: Vec<(ObjectId, StorageError)> = Vec::new();
         let mut window = Vec::new();
-        let mut wanted = BTreeSet::new();
+        let none = Window::new();
+        let mut wanted = HashSet::new();
         let mut bytes = 0usize;
         for root in roots {
             if self.prepared.len() == PREPARED_LEAVES {
@@ -476,7 +562,7 @@ impl PoolReader {
                 decoded: &mut *caches.decoded,
             });
             let rebuilt = self
-                .rebuild(source, capacities, ceiling, workspace, *root, caches)
+                .rebuild(source, capacities, ceiling, workspace, *root, &none, caches)
                 .and_then(|rebuilt| Ok((body_ordinals(rebuilt.read_bodies())?, rebuilt)));
             let (ordinals, rebuilt) = match rebuilt {
                 Ok(rebuilt) => rebuilt,
@@ -486,8 +572,12 @@ impl PoolReader {
                     continue;
                 }
             };
-            let more: Vec<u32> = ordinals.difference(&wanted).copied().collect();
-            let size: usize = rebuilt.bodies.iter().map(Vec::len).sum();
+            let more: Vec<u32> = ordinals
+                .iter()
+                .copied()
+                .filter(|ordinal| !wanted.contains(ordinal))
+                .collect();
+            let size: usize = rebuilt.read_bodies().iter().map(|body| body.len()).sum();
             if !self.prepared.is_empty()
                 && (wanted.len() + more.len() > VALUE_ROOM || bytes + size > PREPARED_BYTES)
             {
@@ -502,11 +592,7 @@ impl PoolReader {
             // One leaf looks up its own values, as before.
             return Ok(failed);
         }
-        let missing: Vec<u32> = wanted
-            .iter()
-            .copied()
-            .filter(|ordinal| !self.values.contains_key(ordinal))
-            .collect();
+        let missing = self.unretained(&wanted);
         if missing.is_empty() {
             return Ok(failed);
         }
@@ -517,11 +603,7 @@ impl PoolReader {
                 .saturating_add(self.values.len() as u64);
             self.values.clear();
         }
-        let missing: Vec<u32> = wanted
-            .iter()
-            .copied()
-            .filter(|ordinal| !self.values.contains_key(ordinal))
-            .collect();
+        let missing = self.unretained(&wanted);
         let found = source.inode_values_found(&missing)?;
         self.counters.value_lookups = self.counters.value_lookups.saturating_add(1);
         self.counters.value_rows = self.counters.value_rows.saturating_add(found.len() as u64);
@@ -567,8 +649,23 @@ impl PoolReader {
         self.chain_encoded = 0;
         self.chain_canonical = 0;
         let rebuilt = match self.prepared.remove(&root.object_id) {
-            Some(rebuilt) if rebuilt.chain.first() == Some(&root) => rebuilt,
-            _ => self.rebuild(connection, capacities, ceiling, workspace, root, caches)?,
+            Some(rebuilt)
+                if rebuilt.chain.first() == Some(&root)
+                    && rebuilt.owed.is_none_or(|base| self.remembers(&base)) =>
+            {
+                rebuilt
+            }
+            // Not prepared, or on a base of its window that is not known
+            // to be authentic: read down to one that is.
+            _ => self.rebuild(
+                connection,
+                capacities,
+                ceiling,
+                workspace,
+                root,
+                &Window::new(),
+                caches,
+            )?,
         };
         self.chain_canonical = rebuilt.canonical_work;
         self.chain_encoded = rebuilt.encoded_work;
@@ -577,34 +674,16 @@ impl PoolReader {
         // checked against its own identity, the root last: a valid dependent
         // cannot hide a wrong base, and a wrong stored value can only fail
         // the read. A known base passed the same check when it was kept.
-        let ordinals: Vec<u32> = body_ordinals(rebuilt.read_bodies())?.into_iter().collect();
-        let values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]> = ordinals
-            .iter()
-            .copied()
-            .zip(self.stored_values(connection, &ordinals)?)
-            .collect();
+        let ordinals = body_ordinals(rebuilt.read_bodies())?;
+        let values = self.stored_values(connection, &ordinals)?;
         let mut canonical = None;
-        for ((location, body), facts) in rebuilt
-            .chain
-            .iter()
-            .rev()
-            .zip(rebuilt.read_bodies())
-            .zip(&rebuilt.facts)
-        {
-            canonical = Some(canonical_from_body(*location, body, &values)?);
-            if let Some(memo) = self.memo.as_mut() {
-                // Authenticated just above, with the chain facts up to here.
-                memo.insert(
-                    location.object_id,
-                    Known {
-                        role: root.role,
-                        element: Element::Body(body.clone()),
-                        depth: facts.depth,
-                        canonical: facts.canonical,
-                        encoded: facts.encoded,
-                        highest_pack: facts.highest_pack,
-                    },
-                );
+        for (location, body) in rebuilt.chain.iter().rev().zip(rebuilt.read_bodies()) {
+            canonical = Some(canonical_from_body(*location, body, &ordinals, &values)?);
+        }
+        if let Some(memo) = self.memo.as_mut() {
+            // Authenticated just above, with the chain facts up to here.
+            for (id, known) in rebuilt.read_elements(root.role) {
+                memo.insert(id, known);
             }
         }
         let Rebuilt {
@@ -615,10 +694,11 @@ impl PoolReader {
         if decoded_id != Some(root.object_id) {
             return Err(StorageError::Integrity("pooled canonical root"));
         }
+        let body = bodies
+            .pop()
+            .ok_or(StorageError::Integrity("pooled chain empty"))?;
         Ok((
-            bodies
-                .pop()
-                .ok_or(StorageError::Integrity("pooled chain empty"))?,
+            Arc::unwrap_or_clone(body),
             canonical.ok_or(StorageError::Integrity("pooled canonical root"))?,
         ))
     }
@@ -783,21 +863,27 @@ impl PoolReader {
             .map(|(_, canonical)| canonical)
     }
 }
-/// Canonical bytes of one pooled body over already fetched values, checked
-/// against the identity its locator states.
+fn ordinal_missing() -> StorageError {
+    StorageError::Integrity("metadata ordinal missing")
+}
+
+/// Canonical bytes of one pooled body over already fetched values (`stored[i]`
+/// of `ordinals[i]`, ascending), checked against the identity its locator
+/// states.
 fn canonical_from_body(
     root: ObjectLocation,
     body: &[u8],
-    stored: &BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
+    ordinals: &[u32],
+    stored: &[[u8; INODE_VALUE_BYTES]],
 ) -> StorageResult<VerifiedObject> {
     let (prefix, rows) = decode_pooled_body(body)?;
     let values = rows
         .iter()
         .map(|row| {
-            stored
-                .get(&row.ordinal)
-                .copied()
-                .ok_or(StorageError::Integrity("metadata ordinal missing"))
+            let at = ordinals
+                .binary_search(&row.ordinal)
+                .map_err(|_| ordinal_missing())?;
+            stored.get(at).copied().ok_or_else(ordinal_missing)
         })
         .collect::<StorageResult<Vec<_>>>()?;
     let canonical = rebuild_leaf(&prefix, &rows, &values)?;
@@ -823,9 +909,9 @@ fn pooled_base(record: &[u8]) -> StorageResult<Option<ObjectId>> {
     })
 }
 
-/// Every ordinal the pooled bodies name.
-fn body_ordinals(bodies: &[Vec<u8>]) -> StorageResult<BTreeSet<u32>> {
-    let mut ordinals = BTreeSet::new();
+/// Every ordinal the pooled bodies name, ascending.
+fn body_ordinals(bodies: &[Arc<Vec<u8>>]) -> StorageResult<Vec<u32>> {
+    let mut ordinals = Vec::new();
     for body in bodies {
         let (_, rows) = decode_pooled_body(body)?;
         if rows.len() > MAXIMUM_LEAF_ROWS {
@@ -833,5 +919,7 @@ fn body_ordinals(bodies: &[Vec<u8>]) -> StorageResult<BTreeSet<u32>> {
         }
         ordinals.extend(rows.iter().map(|row| row.ordinal));
     }
+    ordinals.sort_unstable();
+    ordinals.dedup();
     Ok(ordinals)
 }

@@ -470,11 +470,16 @@ impl State<'_> {
             let _site = storage.source.locate_site(LocateSite::Lost);
             self.depths = crate::encoding::delta::select::DepthCache::new();
             let ids: Vec<_> = lost.iter().copied().collect();
-            let expected = ids
-                .iter()
-                .map(|id| self.resolve(*id))
-                .collect::<StorageResult<Vec<_>>>()?;
+            // This Save's own copies, which may no longer be held but are still
+            // located: the chain memo keeps the winners' representations only (#1409).
+            let memo = self.pool.take_memo();
+            let expected: StorageResult<Vec<_>> = ids.iter().map(|id| self.resolve(*id)).collect();
+            self.pool.restore_memo(memo);
+            self.resolved.trim(self.pool.memo_bytes());
+            // A leaf prepared ahead may stand on one of them.
+            self.pool.forget_prepared();
             self.storage.source.invalidate(&ids);
+            let expected = expected?;
             // The winners are read as this Save reads (#758): no chain member
             // is bound, so the Save's later walks see authoritative locators.
             let actual = {

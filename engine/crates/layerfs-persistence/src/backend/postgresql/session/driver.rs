@@ -97,8 +97,9 @@ pub(crate) enum Driver {
 /// on the runtime, so the socket is served only while a call waits for it,
 /// exactly as the synchronous `postgres` client did (it is the same client
 /// with its connection polled inline). Unlike that client, several requests
-/// can be sent before any reply is awaited ([`Driver::pipeline`]). There is
-/// no deadline: a call waits for its reply or for the connection to fail.
+/// can be sent before any reply is awaited ([`Driver::pipeline`]). A call has
+/// no deadline: it waits for its reply or for the connection to end, which a
+/// selection's `closes_after` bounds.
 pub(crate) struct Ordinary {
     pub(super) client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
@@ -597,16 +598,27 @@ impl Driver {
     }
 }
 
+/// Serves `connection` until it ends, or until `closes`.
+async fn until(connection: impl Future, closes: Option<Instant>) {
+    match closes {
+        Some(at) => drop(tokio::time::timeout_at(at.into(), connection).await),
+        None => drop(connection.await),
+    }
+}
+
 impl Ordinary {
     /// One new connection made and logged in within `limit`, or
     /// [`Dial::Silent`]: the driver bounds only the socket, so a server that
     /// accepts it and then says nothing (paused or stopped behind a live
-    /// port) would hold the call forever. One attempt, no retry.
+    /// port) would hold the call forever. One attempt, no retry. With
+    /// `closes_after`, the connection closes that long after now, and a call
+    /// waiting on it then fails.
     pub(crate) fn connect(
         config: &tokio_postgres::Config,
         tls: Option<&MakeTlsConnector>,
-        limit: Duration,
+        (limit, closes_after): (Duration, Option<Duration>),
     ) -> Result<Self, Dial> {
+        let closes = closes_after.map(|within| Instant::now() + within);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -619,9 +631,7 @@ impl Ordinary {
                     .await
                     .map(|made| {
                         made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
+                            let task = tokio::spawn(until(connection, closes));
                             (client, task)
                         })
                     }),
@@ -629,9 +639,7 @@ impl Ordinary {
                     .await
                     .map(|made| {
                         made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
+                            let task = tokio::spawn(until(connection, closes));
                             (client, task)
                         })
                     }),
@@ -839,4 +847,14 @@ fn resolved_config(
             .port(address.port());
     }
     Ok(config)
+}
+
+impl Driver {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Ordinary(ordinary) => ordinary.client.is_closed(),
+            Self::Diagnostic(diagnostic) => diagnostic.client.is_closed(),
+            Self::Closed => true,
+        }
+    }
 }

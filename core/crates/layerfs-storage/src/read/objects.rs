@@ -73,6 +73,12 @@ impl ReadState {
             packs: crate::encoding::PackCache::new(),
         }
     }
+    /// Exchanges the chain memo with `other`'s.
+    pub(super) fn swap_memo(&mut self, other: &mut PoolReader) {
+        let memo = self.pool.take_memo();
+        self.pool.restore_memo(other.take_memo());
+        other.restore_memo(memo);
+    }
     /// Body, decoded-group and pooled-value bytes kept now; the decode arena
     /// is apart. The read path passes its pool reader the shared pack cache,
     /// so the pool's own pack cache stays empty here.

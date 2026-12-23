@@ -139,7 +139,9 @@ impl HeldPack {
 /// ([`expect`]) and, once the caller has announced a walk, every row a
 /// scoped read fetched.
 ///
-/// A published pack never changes, so a held row is the row the server
+/// Within a read snapshot a published pack never changes (compaction only
+/// repacks inside the offline scratch schema swapped under a generation
+/// fence), so a held row is the row the server
 /// would return again. A walk comes back to a pack whenever a later record
 /// is a delta on one of its records; the row it already fetched then costs
 /// no second round trip and no second transfer.

@@ -111,11 +111,18 @@ one hash of each line, so its time grows with its cells, not with how long
 the lines are; a smaller table compares lines directly, and its other
 side's lines at most 64 times each. A side too large to read whole is
 judged text by its first 8,000 bytes, as git does: a large binary stays
-`binary`. `merge3` matches lines by their operations alone and writes the
-merged text once, so its memory is the three inputs, the merged text, the
-lines a conflict copies into its hunk, and a few dozen bytes a line. With
-both bounds no merge holds more than the costliest one before #1265: `merge_text_cost` measures every shape at both
-bounds and holds them to the 180 MiB that 1 MiB of empty lines took then.
+`binary`. `merge3` indexes the lines of each side at their byte offsets, 4
+bytes a line, matches the base to each side into a table of 4 bytes a base
+line without holding the operations, and sizes the merged text before it
+writes it, so its memory is the three inputs, the merged text, the lines a
+conflict copies into its hunk, 4 bytes a line of each side and 4 more a
+base line for each of its two matches. While it matches a side past one
+table it also holds, and frees before the next side, a map with one entry
+per distinct line, a few dozen bytes each: the largest part per line.
+With both bounds no merge holds more
+than the costliest one before #1265: `merge_text_cost` measures every shape
+at both bounds and holds them to the 180 MiB that 1 MiB of empty lines took
+then.
 
 ## Last writer wins
 
@@ -184,6 +191,12 @@ at the new path. Two record-driven parts handle structure.
 
 Paths are named only where a rule needs one, from `BindingHints` when given,
 else by breadth-first `locate` ([Compare and merge](README.md#naming-changed-inodes)).
+A file both sides changed is not named when at most one of them changed its
+content root and its metadata, inline on every side, has no mode changed two
+ways: neither a `/.lww` rule nor a conflict can apply. That is most files
+two Workspaces of one Branch edit, since each merge gives the other's files a
+new time (#1409). The side with the new root is then the decided entry, its
+time included, even when that root holds the base's bytes in another form.
 
 ## Metadata
 
@@ -284,7 +297,7 @@ the live view and the Commit hold the same ones.
 | File | Time |
 | --- | --- |
 | Content new to the Workspace, or at a name that held other content | the merge clock; one second past its own time when that is later |
-| Same bytes as shown: untouched, `touch`ed, `chmod`ed, or saved over by an editor | as merged ([Metadata](#metadata)) |
+| Same bytes as shown: untouched, `touch`ed, `chmod`ed, or saved over by an editor | as merged ([Metadata](#metadata)), but never earlier than a time this Workspace gave the file since its base |
 | Changed by this Workspace alone | as merged: its own edit's time |
 | Matched by a `/.lww` rule at every name (derived output) | as merged; one second before the clock when it is not older than the clock |
 | Merged by a `file` call: content the head already holds | the head's time, so a later `--unchanged-since` does not see it as changed |
@@ -292,13 +305,22 @@ the live view and the Commit hold the same ones.
 
 Two whole-file objects differ exactly when their roots do, so the Store's
 recorded lengths, asked for once per 512 changed files, leave only chunked
-files to compare by payload. In the lane a chunked file past 1 MiB is taken
-as changed when its root is. Only with `/.lww` rules are the changed files
-named: from recorded bindings, one lookup per 512 files and one per folder
-level not named before. A file whose names are not all recorded, such as one
+files to compare by payload. In the lane no payload is read:
+a file is taken as changed when its root is. Only with `/.lww` rules are the
+changed files named: from recorded bindings, one catalogue lookup per 512 files
+and one per folder level not named before, each name then checked in its
+folder's listing. A file whose names are not all recorded, such as one
 below a folder this Workspace just renamed, is found by listing the tree, at
 most once per merge and outside the lane; in the lane that file, and no
 other, is taken as a source.
+
+The lane holds up other Commits, so a step there that brings in more than
+`LANE_MERGE_PATHS` inodes of new content, or compares more than eight times
+as many files and replaced names, is refused `LaneMerge`; nothing is changed,
+and the next Commit merges them before the lane. The times another
+Workspace's merge committed for one large change bring in no content, so the
+merge itself holds them to the larger number too. What the head deleted, and
+names only one side of a folder binds, are walked but not counted.
 
 A Workspace with no edit of its own that takes in changed content therefore
 commits the new times. Each Workspace that still shows the old content does
@@ -309,16 +331,34 @@ Workspace behind, and then no time moves. A Workspace that has built the new
 content can see its time move that often, and builds it again. A head that
 changed no content is taken without a Commit.
 
-Two limits. The clock is read when the merge is made, before the Save, so a
+A time the Workspace gave can be the clock of its own last merge: one that a
+conflict kept from being committed, or the step before the lane. Nothing may
+have been built of that content yet, so an earlier time another Commit holds
+for the same bytes, by a `touch`, an editor's save or a rename, does not
+replace it. The base side's inodes, read only for files whose time went back,
+tell such a time from one the Workspace merely showed, which is taken as it
+is.
+
+Five limits. The clock is read when the merge is made, before the Save, so a
 build that runs during the Commit can still read the old source and leave
 output newer than the new one: do not commit a Workspace that is building.
-And a changed time is a change to `--unchanged-since`: after such a Commit
-it refuses a Commit from before it for those files, and the caller reads
-them again.
+When the Commit is published but its reply or its install fails, the next
+Commit installs that merge with the clock it had: rebuild what was built in
+between. A changed time is a change to `--unchanged-since`: after such a
+Commit it refuses a Commit from before it for those files, and the caller
+reads them again. A time the Workspace has committed belongs to the base: a
+later Commit that gives the same bytes an earlier one (`commit --force` from
+an older head, `touch -d`, `cp -p`) is taken as it is, so build after the
+Commit that brought the content in. And the merge clock takes the place of
+the time the content was written, which is what a merge unit (`branch merge
+--units`) compares: a Workspace that commits only to take in the head makes
+that content the later write, and it can win a unit over a change made before
+that Commit.
 
 The Commit counts its logical size and records its directory bindings on the
 merged root from before the pass (`MergeReport::untimed`): times change
-neither, and the rewritten inode pages are not read back for them.
+neither. The rewritten inode pages are read back from the finished Save when
+it lists what the merge changed.
 
 Unlike `branch merge`, the pass does not restamp the sources this Workspace
 itself changed when derived output comes in from the head.
@@ -326,7 +366,10 @@ itself changed when derived output comes in from the head.
 ## Conflict markers
 
 `merge3` is a three-way line merge ([`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs)). Base lines
-matched on both sides (`match_lines`) split the texts into chunks.
+matched on both sides, by the mapping `match_lines` gives at 4 bytes an
+entry, split the texts into chunks.
+Marker labels are copied verbatim. Each LF in either label counts toward
+the opening line of every subsequent hunk.
 
 ```text
  chunk changed on one side      -> that side's lines

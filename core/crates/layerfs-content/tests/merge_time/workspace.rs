@@ -26,6 +26,8 @@ struct Seen {
     fresh: u64,
     kept: u64,
     saved_over: u64,
+    /// A time the Workspace gave that the merge moved back.
+    held_time: u64,
     held_by_head: u64,
     derived: u64,
     derived_future: u64,
@@ -104,7 +106,7 @@ impl BindingHints for Recorded {
 /// The time every file the stamp must set gets.
 fn expected(
     store: &Store,
-    [shown, result]: [&Listing; 2],
+    [base, shown, result]: [&Listing; 3],
     head: Option<&Listing>,
     rules: Option<&Rules>,
     seen: &mut Seen,
@@ -122,6 +124,7 @@ fn expected(
             .collect()
     };
     let (before, held) = (by_serial(shown), head.map(by_serial));
+    let bound = by_serial(base);
     let mut names: BTreeMap<u64, Vec<&String>> = BTreeMap::new();
     for (path, (serial, value)) in result {
         if value.kind != InodeKind::Directory {
@@ -138,22 +141,40 @@ fn expected(
             .filter(|(old, _)| *old != serial)
             .map(|(_, old)| same(old, value))
             .collect();
+        let by_head = held
+            .as_ref()
+            .and_then(|held| held.get(&serial))
+            .is_some_and(|head| same(head, value));
+        let own = time_of(store, value).expect("time");
+        // The latest time the Workspace itself gave these bytes, at this
+        // inode or at one of its names.
+        let floor = paths
+            .iter()
+            .filter_map(|path| shown.get(*path))
+            .chain(before.get(&serial).map(|old| (serial, *old)).as_ref())
+            .filter(|(_, old)| same(old, value))
+            .map(|(was, old)| (*was, time_of(store, old).expect("time")))
+            .filter(|(was, time)| {
+                let bound = bound.get(was).map(|old| time_of(store, old));
+                bound.map(|bound| bound.expect("time")) != Some(*time)
+            })
+            .map(|(_, time)| time)
+            .max();
         let saved_over = paths.len() == 1 && replaced == [true];
         let own_changed = !before.get(&serial).is_some_and(|old| same(old, value));
         if saved_over || !(own_changed || replaced.contains(&false)) {
             seen.saved_over += u64::from(saved_over);
             seen.kept += 1;
+            if !by_head && floor > Some(own) {
+                seen.held_time += 1;
+                times.insert(serial, floor.expect("floor"));
+            }
             continue;
         }
-        if held
-            .as_ref()
-            .and_then(|held| held.get(&serial))
-            .is_some_and(|head| same(head, value))
-        {
+        if by_head {
             seen.held_by_head += 1;
             continue;
         }
-        let own = time_of(store, value).expect("time");
         let matched = rules.map_or(0, |rules| {
             let governs = |path: &&&String| rules.matching(path).is_some();
             paths.iter().filter(governs).count()
@@ -176,7 +197,7 @@ fn expected(
 
 fn stamped(
     store: &Store,
-    [shown, merged]: [FilesystemRootId; 2],
+    [base, shown, merged]: [FilesystemRootId; 3],
     head: Option<FilesystemRootId>,
     hints: Option<&Recorded>,
     lane: bool,
@@ -187,13 +208,14 @@ fn stamped(
             store,
             &mut Sink(store),
             &WorkspaceMergeTime {
+                base,
                 shown,
                 merged,
                 time: NOW,
                 head,
                 rules: None,
                 hints: hints.map(|hints| hints as _),
-                lane,
+                lane: lane.then_some(usize::MAX),
             },
             (!lane).then_some(&mut records as _),
             timing,
@@ -248,18 +270,19 @@ fn generated_merges_stamp_each_file_whose_content_is_new() {
                 refused += 1;
                 continue;
             };
-            let [shown, after, other] = [left, result, right].map(|root| listing(&store, root));
+            let [bound, shown, after, other] =
+                [base, left, result, right].map(|root| listing(&store, root));
             let recorded = Recorded::of(&after);
             for head in [None, Some(right)] {
                 let case = format!("seed {seed}, head {}", head.is_some());
                 let times = expected(
                     &store,
-                    [&shown, &after],
+                    [&bound, &shown, &after],
                     head.map(|_| &other),
                     rules.as_ref(),
                     &mut seen,
                 );
-                let root = stamped(&store, [left, result], head, Some(&recorded), false);
+                let root = stamped(&store, [base, left, result], head, Some(&recorded), false);
                 compare(&store, result, root, &times, &case);
                 // In the lane, and with no recorded name to go by.
                 let lost: Vec<u64> = after.values().map(|(serial, _)| *serial).collect();
@@ -270,11 +293,11 @@ fn generated_merges_stamp_each_file_whose_content_is_new() {
                     (Some(&partly), false),
                     (None, false),
                 ] {
-                    let again = stamped(&store, [left, result], head, hints, lane);
+                    let again = stamped(&store, [base, left, result], head, hints, lane);
                     assert_eq!(root, again, "{case}, lane {lane}");
                 }
                 // Whoever shows this content already has nothing to stamp.
-                let again = stamped(&store, [result, root], None, Some(&recorded), false);
+                let again = stamped(&store, [right, result, root], None, Some(&recorded), false);
                 assert_eq!(root, again, "{case}, taken again");
                 compared += 1;
             }
@@ -287,6 +310,7 @@ fn generated_merges_stamp_each_file_whose_content_is_new() {
             seen.fresh,
             seen.kept,
             seen.saved_over,
+            seen.held_time,
             seen.held_by_head,
             seen.derived,
             seen.derived_future,
@@ -339,7 +363,7 @@ fn a_merge_past_one_window_stamps_every_changed_file() {
         (Some(&recorded), true),
         (None, false),
     ] {
-        let root = stamped(&store, [ours, result], None, hints, lane);
+        let root = stamped(&store, [base, ours, result], None, hints, lane);
         compare(&store, result, root, &times, "past one window");
     }
     // Four windows and one folder level, asked for once, in each of the two.
@@ -379,7 +403,7 @@ fn a_file_without_a_recorded_name_does_not_change_how_others_are_taken() {
         (vec![lost, folder], false, vec![]),
     ] {
         let recorded = Recorded::of(&tree).without(&missing);
-        let root = stamped(&store, [ours, result], None, Some(&recorded), lane);
+        let root = stamped(&store, [base, ours, result], None, Some(&recorded), lane);
         let stamped = [vec![source, beside], stamped_too].concat();
         let times = stamped.into_iter().map(|serial| (serial, NOW)).collect();
         let case = format!("without {missing:?}, lane {lane}");

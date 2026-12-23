@@ -28,10 +28,7 @@ pub(crate) enum Mode {
     Snapshot,
     /// A write of new immutable rows only (pack bodies), without the lane.
     Stage,
-    /// One publication: pack bodies first, without the lane, then the lane
-    /// row ([`Transaction::lane`]) and the rows that reference them, all in
-    /// one transaction.
-    Publish,
+
     /// Reads of immutable rows only, each statement on its own (autocommit):
     /// no `BEGIN`/`COMMIT` round trips. Statements name the schema.
     Immutable,
@@ -40,11 +37,13 @@ pub(crate) enum Mode {
     /// and the roots it resolves to) coherently without `BEGIN`/`COMMIT`.
     /// A second statement is refused before it is sent.
     Statement,
-    /// A GC admission write that never waits for the lane row (#768): a
-    /// mount's registration. `READ COMMITTED` with `synchronous_commit` and
-    /// `lock_timeout`, fenced in its `BEGIN` batch like every transaction.
-    /// It writes only `gc_intent`, which no publication reads, and its
-    /// conflicts are excluded by the advisory keys taken before it.
+    /// A write that never waits for the lane row: a mount's GC registration
+    /// (#768), a reservation and a plain publication (#389). `READ
+    /// COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in its
+    /// `BEGIN` batch like every transaction. Its rows are its own (reserved
+    /// pack ids, `gc_intent`) or kept one per id by schema 7's unique
+    /// `object_id` key, and a registration's conflicts are excluded by the
+    /// advisory keys taken before it.
     Admit,
     /// Exactly one statement on its own (autocommit) that may write, sent as
     /// written: no generation column is joined around it, because its text
@@ -91,8 +90,7 @@ pub(crate) struct Transaction<'a> {
     diagnostic: bool,
     /// `Mode::Statement`: whether its one statement was already sent.
     single: Option<Cell<bool>>,
-    /// `Mode::Publish` outside a held lane: the lane row is still to lock.
-    lane: Cell<bool>,
+
     /// The generation an autocommit read must still see (spec 5.2). The read's
     /// one statement joins it as a trailing column, so the check costs no extra
     /// round trip. `None` inside a transaction (its `BEGIN` batch checks) and on
@@ -136,7 +134,6 @@ impl Transaction<'_> {
                 uncertain: Cell::new(false),
                 refused: Cell::new(None),
                 single: None,
-                lane: Cell::new(false),
                 fence: None,
                 schema,
                 packs: RefCell::default(),
@@ -457,15 +454,6 @@ impl Transaction<'_> {
         self.checked(result)
     }
 
-    /// Waits for and locks the Store's lane row, once, in a `Mode::Publish`
-    /// transaction that is not already inside this thread's held lane.
-    pub(crate) fn lane(&self) -> Result<(), BackendError> {
-        if self.lane.replace(false) {
-            self.batch(&super::profile::Settings::lane_row(self.schema))?;
-        }
-        Ok(())
-    }
-
     /// A script of statements without parameters (schema creation).
     pub(crate) fn batch(&self, sql: &str) -> Result<(), BackendError> {
         self.admit()?;
@@ -647,21 +635,21 @@ impl Session {
             .filter(|generation| *generation != 0);
         let transactional = matches!(
             mode,
-            Mode::Read | Mode::Write | Mode::Snapshot | Mode::Stage | Mode::Publish | Mode::Admit
+            Mode::Read | Mode::Write | Mode::Snapshot | Mode::Stage | Mode::Admit
         );
         let expected = generation.filter(|_| transactional);
         let autocommit = generation.filter(|_| matches!(mode, Mode::Immutable | Mode::Statement));
         // A write nested in this thread's held lane relies on the lane
         // connection's row lock: it holds the lane barrier shared and checks
         // that lane transaction in its COMMIT round trip (finding #10).
-        let in_lane = nested && matches!(mode, Mode::Write | Mode::Publish);
-        // A write or publication outside a held lane takes the lane row and
+        let in_lane = nested && mode == Mode::Write;
+        // A write outside a held lane takes the lane row and
         // passes the barrier itself; its rollback also releases a barrier a
         // cancelled statement left held (#776 P6).
         // A Stage transaction is the compaction swap's, which takes the lane
         // row and its barrier itself (#776 P5): its rollback releases a
         // barrier a failed statement left held, and matches nothing otherwise.
-        let leftover = (!nested && matches!(mode, Mode::Write | Mode::Publish | Mode::Stage))
+        let leftover = (!nested && matches!(mode, Mode::Write | Mode::Stage))
             .then(|| super::profile::barrier_leftover(&self.settings.schema))
             .unwrap_or_default();
         let begin = match mode {
@@ -670,8 +658,6 @@ impl Session {
             Mode::Write if in_lane => self.settings.write_begin(false) + &self.settings.in_lane(),
             Mode::Write => self.settings.write_begin(true),
             Mode::Stage => self.settings.write_begin(false),
-            Mode::Publish if in_lane => self.settings.publish_begin() + &self.settings.in_lane(),
-            Mode::Publish => self.settings.publish_begin(),
             // A write without the lane row, under the lane's lock_timeout.
             Mode::Admit => self.settings.publish_begin(),
             Mode::Immutable | Mode::Statement | Mode::Bare => {
@@ -760,7 +746,6 @@ impl Session {
                     uncertain: Cell::new(false),
                     refused: Cell::new(None),
                     single: None,
-                    lane: Cell::new(mode == Mode::Publish && !nested),
                     fence: None,
                     schema,
                     packs: RefCell::default(),
@@ -930,7 +915,6 @@ pub(super) fn immutable<T, E: From<BackendError> + OutcomeError>(
             uncertain: Cell::new(false),
             refused: Cell::new(None),
             single,
-            lane: Cell::new(false),
             fence,
             schema,
             packs: RefCell::default(),

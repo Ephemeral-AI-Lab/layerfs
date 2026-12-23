@@ -119,13 +119,14 @@ const SQLITE: &[InitPin] = &[
 /// the Init intent is one pipelined `READ COMMITTED` transaction, its
 /// `BEGIN` batch and `COMMIT` in the release's one flight: 2 statements and
 /// 1 transaction more per Init, no round trip).
+// #389: a publication takes no lane row: 3 statements fewer per Init.
 const POSTGRESQL: &[InitPin] = &[
     // probe init.nested_1k at baseline: [0, 229, 118, 33]
     // at I2a [0, 209, 98, 33]; at I3a [0, 158, 79, 18]; at I3c [0, 145, 88, 18]
     // at I3b C [0, 119, 93, 18]
     pin(
         "nested_1k",
-        [0, 93, 105, 19],
+        [0, 93, 102, 19],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -135,7 +136,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "flat_1k",
-        [0, 100, 114, 20],
+        [0, 100, 111, 20],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -145,7 +146,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 468, 438, 18]
     pin(
         "hardlink_window",
-        [0, 292, 450, 19],
+        [0, 292, 447, 19],
         780,
         7524,
         "d767c58fa69403d6",
@@ -155,7 +156,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3c [0, 1,060, 995, 19]; at I3b C [0, 1,034, 1,000, 19]
     pin(
         "wide_hardlinks",
-        [0, 703, 1015, 20],
+        [0, 703, 1012, 20],
         5180,
         43894,
         "e6cba9e302a3c58f",
@@ -165,7 +166,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "dir_600",
-        [0, 100, 114, 20],
+        [0, 100, 111, 20],
         6490,
         82511,
         "f2238ebb0be91b92",
@@ -175,7 +176,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 147, 121, 18]
     pin(
         "mixed",
-        [0, 110, 133, 19],
+        [0, 110, 130, 19],
         1100005,
         402976,
         "186f611869dd16c6",

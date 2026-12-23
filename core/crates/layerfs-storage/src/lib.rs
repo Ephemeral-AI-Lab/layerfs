@@ -28,4 +28,4 @@ pub use save::publish::reservation::ReservationBlocks;
 
 pub use read::{Diagnostics, KeptReads, ReadCache, Reader};
 pub use save::{PreparedTail, Save, SaveSink, WriteOutcome};
-pub use storage::Storage;
+pub use storage::{CarriedPages, Storage};

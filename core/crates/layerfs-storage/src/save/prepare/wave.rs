@@ -183,6 +183,8 @@ impl State<'_> {
                     for at in index..next {
                         state.prepare_bases(&objects[at..next], &page[at - index..])?;
                         state.admit(&objects, at, &mut prepared)?;
+                        // Selection read bases into the chain memo.
+                        state.resolved.trim(state.pool.memo_bytes());
                     }
                     drop(admission);
                     index = next;
@@ -549,7 +551,9 @@ impl State<'_> {
         )
         .resolve(id)
         .map(|v| v.0)?;
-        self.resolved.keep(id, &value);
+        let stored = view.settled(id);
+        let lent = self.pool.memo_bytes();
+        self.resolved.keep(id, &value, lent, stored);
         Ok(value)
     }
 }

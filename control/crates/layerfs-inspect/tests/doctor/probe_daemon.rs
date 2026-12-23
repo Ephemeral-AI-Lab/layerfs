@@ -659,3 +659,99 @@ fn a_forwarded_daemon_whose_keys_are_not_its_forwards_is_daemon_answer() {
         SdkValue::text("endpoint_not_forwards")
     );
 }
+
+/// Ephemeral-AI-Lab/layerfs#1277: a daemon that answers and was started
+/// before `store connect` last changed its Store is a warning, told from the
+/// home's records.
+#[test]
+fn a_daemon_started_before_its_store_was_changed_is_daemon_login() {
+    let home = home();
+    let id = layerfs_inspect::node::kind::Id::new(Kind::Daemon, "sb/s");
+    let store = |revision: Option<&str>| {
+        let record = layerfs_home::disk::paths::store_record(&home, "s");
+        let mut fields = vec![
+            ("kind", fake::t("postgresql")),
+            ("url", fake::t("postgresql://db.test/app")),
+            ("user", fake::t("alice")),
+        ];
+        fields.extend(revision.map(|revision| ("dial_revision", fake::t(revision))));
+        let fields = fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        layerfs_home::disk::write_entity(&record, &SdkValue::Map(fields)).unwrap();
+    };
+    let dials = |revision: Option<&str>| {
+        let record = layerfs_sandbox::record::SandboxRecord::read(&home, "sb");
+        let record = record.unwrap().unwrap();
+        let entry = record.daemon_of("s").unwrap().dialling(revision);
+        record.with_daemon_entry(entry).write(&home).unwrap();
+    };
+    let judged = |verdict| daemon::login(&home, &id, verdict);
+    // never changed
+    store(None);
+    assert_eq!(judged(Verdict::ok()), Verdict::ok());
+    // changed since the daemon started
+    store(Some("r1"));
+    let found = judged(Verdict::ok());
+    finding(&found, Status::Warning, daemon::LOGIN);
+    let shown = format!("{found:?}");
+    assert!(
+        !shown.contains("db.test") && !shown.contains("alice"),
+        "{shown}"
+    );
+    // a mount placed one that dials it, then it changed again
+    dials(Some("r1"));
+    assert_eq!(judged(Verdict::ok()), Verdict::ok());
+    store(Some("r2"));
+    finding(&judged(Verdict::ok()), Status::Warning, daemon::LOGIN);
+    // what the daemon itself answers comes first
+    let silent = Verdict::unchecked(Reason::Timeout, Some(daemon::ANSWER));
+    assert_eq!(judged(silent.clone()), silent);
+}
+
+/// The Store's and the Sandbox's record as layerfs 2.0.0 wrote them (commit
+/// 27de62e3c, on a docker machine, after a mount), neither naming what the
+/// daemon dials. The server's address and login are made up here.
+const STORE_2_0_0: &str = r#"{"v":1,"name":"shop","kind":"postgresql","url":"postgresql://db.test:5432/app","user":"alice","schema":"layerfs","synchronous_commit":"local","created":1798001351869,"binding":{"hex":"e6bb1ced20d85cd4dfb12260e33539e8b6a717f7412073b13e5212230441c12c"},"cursor":{"hex":"37720233c754f62b9fdb553345481541ccd3ee16227fea10390b1f61ef303f3b"},"login_revision":"50b459ade0d3fe6a07ad00180288e86e","attached":["docker"]}"#;
+const SANDBOX_2_0_0: &str = r#"{"v":1,"layout":4,"name":"work","machine":"docker","created":1798001352379,"generation":"p1:169fe89844b40a0592e7e04f7d6ac6f7.sandbox:0001798001352379:b4099ac4e6015f49","id":"work","platform":"docker","runtime":"namespaces","image":"sha256:e78155017c96eb5e3427cde6346b0a739c792f1a689a8fdfb0f8a7661f2dd2c4","backend":"namespaces","route":"fuse","runtime_id":"9f8d85cd0cf8682d166f003f292223a0082c2b58d40796330c97bed257a25abf","network":"lfs9f8d85cd0cf8 10.213.0.5/31","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
+
+/// Ephemeral-AI-Lab/layerfs#1277: records of an earlier 2.x build read as
+/// they are and warn of nothing. Once this build's `store connect` changes
+/// the login, the daemon they name is one of the earlier login, until a
+/// mount settles it.
+#[test]
+fn records_of_an_earlier_build_warn_only_once_the_login_changes() {
+    use layerfs_home::disk::{paths, write_entity};
+    use layerfs_home::json::parse;
+    use layerfs_sandbox::record::SandboxRecord;
+    use layerfs_store::admin::record::store::StoreRecord;
+    let home = home();
+    for (path, text) in [
+        (paths::store_record(&home, "shop"), STORE_2_0_0),
+        (paths::sandbox_record(&home, "work"), SANDBOX_2_0_0),
+    ] {
+        // its private folder and file, then the bytes as they were
+        write_entity(&path, &parse(text).unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+    let store = || StoreRecord::read(&home, "shop").unwrap().unwrap();
+    let sandbox = || SandboxRecord::read(&home, "work").unwrap().unwrap();
+    let written = |path| layerfs_home::disk::read_record(path).unwrap().unwrap();
+    let paths = [
+        paths::store_record(&home, "shop"),
+        paths::sandbox_record(&home, "work"),
+    ];
+    assert_eq!(*store().to_record(), written(&paths[0]));
+    assert_eq!(sandbox().to_record(), written(&paths[1]));
+    assert_eq!(store().dial_revision(), None);
+    assert_eq!(sandbox().daemon_of("shop").unwrap().dials(), None);
+
+    let id = layerfs_inspect::node::kind::Id::new(Kind::Daemon, "work/shop");
+    let judged = || daemon::login(&home, &id, Verdict::ok());
+    assert_eq!(judged(), Verdict::ok());
+    let changed = store().with_new_dial_revision().unwrap();
+    changed.write(&home).unwrap();
+    finding(&judged(), Status::Warning, daemon::LOGIN);
+    let dials = changed.dial_revision();
+    let settled = sandbox().after_mount("shop", 16, (Some(true), false), dials);
+    settled.unwrap().write(&home).unwrap();
+    assert_eq!(judged(), Verdict::ok());
+}

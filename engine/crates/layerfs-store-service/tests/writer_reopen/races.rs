@@ -374,13 +374,12 @@ fn a_lost_commit_overtaken_on_the_same_branch_is_installed_once() {
         "TESTERWR_OVERTAKE follow={follow:?} chain={:?}",
         chain.iter().map(|c| c.id).collect::<Vec<_>>()
     );
-    assert_eq!(chain[0].id, yid, "y is the head: {follow:?}");
-    assert_eq!(chain[1].id, record.id);
-    assert_eq!(chain[2].id, warm);
-    assert!(
-        matches!(follow, Verdict::UpToDate),
-        "x publishes nothing again"
-    );
+    // `/y` is new to `x`, whose next Commit gives it a time of its own and
+    // publishes nothing else again (#1409).
+    assert_eq!(follow, Verdict::Committed(chain[0].id), "x takes y in");
+    let earlier: Vec<_> = chain[1..4].iter().map(|c| c.id).collect();
+    assert_eq!(earlier, [yid, record.id, warm]);
+    assert_eq!(verdict(&commit(&x)), Verdict::UpToDate);
     let rows_total = commit_rows(&rig.store) as usize;
     let twin = rig.store.chain(rig.store.branch("twin")).len();
     assert_eq!(rows_total, chain.len() + twin, "no stray Commit row");

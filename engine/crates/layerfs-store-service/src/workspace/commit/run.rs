@@ -256,6 +256,9 @@ impl BoundWorkspace {
                     .map_err(CommitError::Storage)
             })?;
             let built = (|| {
+                // The merge, the logical count and the binding hints walk
+                // inode pages this Commit's Saves already read.
+                let _pages = storage.carrying_pages();
                 let save = phase(timing, "begin", || {
                     storage
                         .begin_save()
@@ -339,9 +342,6 @@ impl BoundWorkspace {
                     })?;
                     merge = Some(report);
                     merge_rules = rules;
-                    changed = phase(timing, "merge.changed", || {
-                        super::live::changed_serials(&save, candidate, root)
-                    })?;
                     root
                 } else {
                     candidate
@@ -414,6 +414,14 @@ impl BoundWorkspace {
                     )
                     .map(|_| None),
                 })?;
+                // Read from the finished Save, as stored: the count stops at
+                // the root from before the merge's times, and no page those
+                // rewrote is published unread (#1409).
+                if merge.is_some() {
+                    changed = phase(timing, "merge.changed", || {
+                        super::live::changed_serials(&reader, candidate, root)
+                    })?;
+                }
                 drop(reader);
                 // Rows written since the capture are checked first here,
                 // before the lane and unheld: an overlap already present

@@ -34,9 +34,8 @@ impl FixtureDb {
         Self::restore_from(admin, tag, "postgresql/v3")
     }
 
-    /// Restores the fixture in `folder` (its `store.sql`) into database
-    /// `lfs804_<tag>_<pid>`.
-    pub fn restore_from(admin: &str, tag: &str, folder: &str) -> Self {
+    /// An empty database `lfs804_<tag>_<pid>`.
+    pub fn empty(admin: &str, tag: &str) -> Self {
         let name = format!("lfs804_{tag}_{}", std::process::id());
         let mut client = postgres::Client::connect(admin, postgres::NoTls).unwrap();
         client
@@ -45,8 +44,18 @@ impl FixtureDb {
         client
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .unwrap();
-        let url = database_url(admin, &name);
-        let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        Self {
+            admin: admin.to_owned(),
+            url: database_url(admin, &name),
+            name,
+        }
+    }
+
+    /// Restores the fixture in `folder` (its `store.sql`) into database
+    /// `lfs804_<tag>_<pid>`.
+    pub fn restore_from(admin: &str, tag: &str, folder: &str) -> Self {
+        let restored = Self::empty(admin, tag);
+        let mut db = postgres::Client::connect(&restored.url, postgres::NoTls).unwrap();
         let dump = std::fs::read_to_string(
             super::super::upgrade::fixtures()
                 .join(folder)
@@ -77,11 +86,7 @@ impl FixtureDb {
         }
         db.batch_execute(&pending).unwrap();
         db.close().unwrap();
-        Self {
-            admin: admin.to_owned(),
-            url,
-            name,
-        }
+        restored
     }
 
     /// A client on the fixture database with `search_path` on the Store.
@@ -125,7 +130,7 @@ impl FixtureDb {
             .query_one(
                 "SELECT md5(coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT c.relname||'.'||a.attname||':'||format_type(a.atttypid,a.atttypmod)||':'||a.attnum AS d \
                    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace \
-                   WHERE n.nspname=$1 AND a.attnum>0 AND NOT a.attisdropped) s),'') \
+                   WHERE n.nspname=$1 AND c.relname <> 'object_location_object_id' AND a.attnum>0 AND NOT a.attisdropped) s),'') \
                  ||coalesce((SELECT string_agg(d, ',' ORDER BY d) FROM (SELECT conname||pg_get_constraintdef(oid) AS d FROM pg_constraint WHERE connamespace=$1::text::regnamespace) s),'') \
                  ||coalesce((SELECT string_agg(indexdef, ',' ORDER BY indexdef) FROM pg_indexes WHERE schemaname=$1),''))",
                 &[&SCHEMA],

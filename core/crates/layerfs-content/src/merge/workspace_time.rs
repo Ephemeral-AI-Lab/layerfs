@@ -11,15 +11,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
-use super::branch_time::{collect_derived_serials, Edit};
+use super::branch_time::{collect_derived_serials, with_time, Edit};
 use super::plan::{
     build,
     spill::{Resident, Spill},
 };
+use super::serial::walk::TIMES_PER_BOUND;
 use super::LoadedRules;
 use crate::compare::{
     bytes::same_content, inode_differences, tree::TreeTable, BindingHints, DifferenceWork,
-    MAXIMUM_TEXT_BYTES,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::FILE_STATE_CANONICAL_BYTES;
@@ -39,7 +39,11 @@ const DEPTH: usize = 4096;
 
 /// One merge to stamp.
 pub struct WorkspaceMergeTime<'a> {
-    /// The root the Workspace showed.
+    /// The root the merge's base side held: a time `shown` holds that this
+    /// root does not is one the Workspace gave.
+    pub base: FilesystemRootId,
+    /// The root the Workspace showed, or an earlier step of the same Commit
+    /// stamped for it.
     pub shown: FilesystemRootId,
     /// The merged root to install.
     pub merged: FilesystemRootId,
@@ -55,14 +59,18 @@ pub struct WorkspaceMergeTime<'a> {
     pub rules: Option<&'a LoadedRules>,
     /// Recorded name bindings that name the changed files for the rules.
     pub hints: Option<&'a dyn BindingHints>,
-    /// True in the publication lane: a file larger than the text bound is
-    /// then compared by its root alone, and one with no recorded name is
-    /// taken as a source.
-    pub lane: bool,
+    /// Set in the publication lane: a merge that brings in more files of new
+    /// content, or [`TIMES_PER_BOUND`] times as many to compare, is refused
+    /// `BoundedCapacityExceeded { what: "merge.bound" }`, contents are compared by their roots alone, and a file with no
+    /// recorded name is taken as a source.
+    pub lane: Option<usize>,
 }
 
 /// Answers `merged` with the merge clock on every file whose content differs
-/// from what the Workspace showed; `merged` itself when there is none.
+/// from what the Workspace showed; `merged` itself when there is none. A
+/// file with the bytes shown keeps its merged time, but not one earlier than
+/// a time the Workspace gave it: that may be the clock of a merge whose
+/// content nothing was built from yet.
 /// Without `records` the working state stays in memory, for a caller that
 /// bounds the merge.
 pub fn stamp_workspace_merge(
@@ -99,6 +107,9 @@ pub fn stamp_workspace_merge(
         after,
         loaded: None,
         noted: Vec::new(),
+        contents: 0,
+        compared: 0,
+        base: None,
         folders: HashMap::new(),
         walked: None,
     });
@@ -118,6 +129,7 @@ pub fn stamp_workspace_merge(
             }
             (_, Some(new)) if new.kind != InodeKind::Directory => edit.note(File {
                 serial,
+                was: serial,
                 old: old.copied(),
                 new: *new,
                 replaced: false,
@@ -135,7 +147,8 @@ pub fn stamp_workspace_merge(
 /// A file the merge may have changed.
 pub(super) struct File {
     pub(super) serial: u64,
-    /// What the Workspace showed: this inode, or the one the name bound.
+    /// The inode the Workspace showed: this one, or the one the name bound.
+    pub(super) was: u64,
     pub(super) old: Option<InodeValue>,
     pub(super) new: InodeValue,
     /// True when another inode took the name.
@@ -149,6 +162,12 @@ pub(super) struct Files<'a> {
     after: TreeTable,
     loaded: Option<LoadedRules>,
     noted: Vec<File>,
+    /// Inodes noted so far whose content root is new.
+    contents: usize,
+    /// Inodes and replaced names compared so far.
+    compared: usize,
+    /// The base side's inodes, once a time went back.
+    base: Option<TreeTable>,
     /// Paths of folders already named, at most [`FOLDERS`].
     folders: HashMap<u64, String>,
     /// Every derived file of the tree, once a file had no recorded name.
@@ -156,6 +175,67 @@ pub(super) struct Files<'a> {
 }
 
 impl Files<'_> {
+    /// Counts `contents` inodes of new content among `compared` files against
+    /// the lane's bound.
+    pub(super) fn count(&mut self, contents: usize, compared: usize) -> ContentResult<()> {
+        self.contents += contents;
+        self.compared += compared;
+        let Some(limit) = self.input.lane else {
+            return Ok(());
+        };
+        let most = limit.saturating_mul(TIMES_PER_BOUND);
+        for (actual, limit) in [(self.contents, limit), (self.compared, most)] {
+            if actual > limit {
+                return Err(ContentError::BoundedCapacityExceeded {
+                    what: "merge.bound",
+                    limit: limit as u64,
+                    actual: actual as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// For each file with the bytes shown, the time shown when the merge
+    /// moved it back although the Workspace had given it: the base side's
+    /// inode holds another time.
+    fn floors(
+        &mut self,
+        edit: &Edit<'_, '_, '_, '_>,
+        same: &[File],
+    ) -> ContentResult<HashMap<usize, (i64, u32)>> {
+        let time = |value: &InodeValue| -> ContentResult<(i64, u32)> {
+            let found = edit.metadata(value)?;
+            Ok((found.mtime_seconds, found.mtime_nanoseconds))
+        };
+        let mut back = Vec::new();
+        for (index, file) in same.iter().enumerate() {
+            if let Some(old) = &file.old {
+                let shown = time(old)?;
+                if shown > time(&file.new)? {
+                    back.push((index, file.was, shown));
+                }
+            }
+        }
+        if back.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let base = match self.base.take() {
+            Some(base) => base,
+            None => TreeTable::open(edit.reader, self.input.base)?,
+        };
+        let serials: Vec<u64> = back.iter().map(|(_, was, _)| *was).collect();
+        let held = base.values(edit.reader, &serials)?;
+        self.base = Some(base);
+        let mut floors = HashMap::new();
+        for ((index, _, shown), held) in back.into_iter().zip(held) {
+            if held.map(|held| time(&held)).transpose()? != Some(shown) {
+                floors.insert(index, shown);
+            }
+        }
+        Ok(floors)
+    }
+
     /// The files whose every name `/.lww` matches, by serial. The rules are
     /// read, and the files named, only once a merge changed a file.
     fn derived(
@@ -192,7 +272,7 @@ impl Files<'_> {
         }
         // Naming the others lists the whole tree. Under the lane they are
         // taken as sources instead, as a file no rule matches is.
-        if !unnamed.is_empty() && !self.input.lane {
+        if !unnamed.is_empty() && self.input.lane.is_none() {
             if self.walked.is_none() {
                 self.walked = Some(collect_derived_serials(reader, after, after, Some(rules))?);
             }
@@ -287,6 +367,12 @@ impl Edit<'_, '_, '_, '_> {
         let Some(files) = &mut self.files else {
             return Err(ContentError::InvalidRecord("merge time files"));
         };
+        // A replaced name was counted before its inodes were read.
+        if !file.replaced {
+            let known = file.old.map(|old| (old.kind, old.content_root));
+            let new = known != Some((file.new.kind, file.new.content_root));
+            files.count(usize::from(new), 1)?;
+        }
         files.noted.push(file);
         if files.noted.len() < WINDOW {
             return Ok(());
@@ -314,21 +400,40 @@ impl Edit<'_, '_, '_, '_> {
                 })
             });
         }
-        let same = self.same_contents(&noted, files.input.lane)?;
-        let mut changed = Vec::new();
+        let same = self.same_contents(&noted, files.input.lane.is_some())?;
+        let (mut changed, mut kept) = (Vec::new(), Vec::new());
         for (file, same) in noted.into_iter().zip(same) {
-            if !same {
-                changed.push(file);
-            } else if file.replaced
-                && file.new.namespace_ref_count == 1
-                && self.plan.valued(file.serial)?
-            {
-                // A new inode with the bytes its only name already had, as
-                // an editor saves an unchanged file: no content changed.
-                self.plan.value(file.serial, file.new)?;
-            }
+            if same { &mut kept } else { &mut changed }.push(file);
         }
         let clock = files.input.time;
+        let floors = files.floors(self, &kept)?;
+        for (index, file) in kept.into_iter().enumerate() {
+            let floor = floors.get(&index);
+            let alone = file.replaced && file.new.namespace_ref_count == 1;
+            if floor.is_none() && !alone {
+                continue;
+            }
+            let time = |value: &InodeValue| -> ContentResult<(i64, u32)> {
+                let found = self.metadata(value)?;
+                Ok((found.mtime_seconds, found.mtime_nanoseconds))
+            };
+            let planned = self.plan.planned(file.serial)?;
+            let mut value = planned.unwrap_or(file.new);
+            // A new inode with the bytes its only name already had, as an
+            // editor saves an unchanged file: no content changed, so the
+            // stamp it got as a new inode is taken back.
+            if alone && time(&value)? >= (clock.0.saturating_sub(1), 0) {
+                value = file.new;
+            }
+            if let Some(floor) = floor {
+                if time(&value)? < *floor {
+                    value = with_time(self.reader, self.objects, value, *floor)?;
+                }
+            }
+            if value != planned.unwrap_or(file.new) {
+                self.plan.value(file.serial, value)?;
+            }
+        }
         let derived = files.derived(self.reader, &changed, self.timing)?;
         for file in changed {
             let own = self.metadata(&file.new)?;
@@ -346,9 +451,15 @@ impl Edit<'_, '_, '_, '_> {
 
     /// Whether each file holds the bytes shown before. Two whole-file
     /// objects differ exactly when their roots do, so the Store's recorded
-    /// lengths, asked once a window, leave only chunked files to compare.
+    /// lengths, asked once a window, leave only chunked files to compare. In
+    /// the lane no payload is read: another root is another content, which at
+    /// worst stamps a file saved in another form.
     fn same_contents(&self, files: &[File], lane: bool) -> ContentResult<Vec<bool>> {
-        let limit = if lane { MAXIMUM_TEXT_BYTES } else { u64::MAX };
+        if lane {
+            let shown = |file: &File| Some((file.old?.kind, file.old?.content_root));
+            let same = |file| shown(file) == Some((file.new.kind, file.new.content_root));
+            return Ok(files.iter().map(same).collect());
+        }
         let rewritten = |file: &File| {
             file.old.filter(|old| {
                 old.kind == InodeKind::RegularFile
@@ -384,7 +495,7 @@ impl Edit<'_, '_, '_, '_> {
                     self.reader,
                     &old,
                     &file.new,
-                    limit,
+                    u64::MAX,
                     self.timing.child("bytes"),
                 )
             })

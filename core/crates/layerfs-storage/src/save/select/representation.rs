@@ -186,11 +186,24 @@ impl State<'_> {
         };
         drop(site);
         let lane = record.lane;
+        // Carried to the Commit's next reader without a read-back only when it
+        // stands on the Store's own representations: the chain memo holds
+        // them all, and this Save has no unpublished copy of the base
+        // (`Storage::carrying_pages`).
+        let stored = |base: ObjectId| {
+            self.pool.remembers(&base)
+                && self.packer.location(base).is_none()
+                && self.storage.source.settled(base)
+        };
+        if record.base.is_none_or(stored) {
+            self.resolved.settle(object.id());
+        }
         // A whole-file object stored FULL may be the next similar file's ring
         // proposal while it is still unpublished; its bytes are kept for that
         // trial (`pending_trial`).
         if lane == PackLane::WholeFile && record.base.is_none() {
-            self.stored_full.keep(object.id(), object.canonical());
+            self.stored_full
+                .keep(object.id(), object.canonical(), 0, false);
         }
         let body = assemble::framed_length(std::slice::from_ref(&record.record))?;
         let body_limit = crate::encoding::lane_body_limit(lane, &capacities);

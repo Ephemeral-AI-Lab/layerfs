@@ -32,13 +32,13 @@ fn prepare(storage: &Storage, seed: u64) -> PreparedTail<'_> {
 fn state(admin: &mut postgres::Client) -> [i64; 8] {
     let row = admin
         .query_one(
-            "SELECT canonical, stored, metadata,
+            "SELECT COALESCE(SUM(canonical),0)::bigint, COALESCE(SUM(stored),0)::bigint, COALESCE(SUM(metadata),0)::bigint,
                     (SELECT count(*) FROM pack),
                     (SELECT count(*) FROM object_location),
                     (SELECT count(*) FROM inode_value_block),
                     (SELECT count(*) FROM content_signature),
                     (SELECT next_ordinal FROM store_policy WHERE id=1)
-             FROM store_totals WHERE id=1",
+             FROM store_totals",
             &[],
         )
         .unwrap();

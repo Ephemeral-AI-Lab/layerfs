@@ -4,7 +4,7 @@
 //! block, and the gaps share one table's budget.
 
 use layerfs_content::compare::text::{
-    diff_exact, diff_lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
+    diff_exact, diff_lines, lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
 };
 use layerfs_content::merge::merge3;
 
@@ -39,6 +39,30 @@ fn side(diff: &[DiffLine], skip: LineOp) -> Vec<&str> {
         .filter(|line| line.op != skip)
         .map(|line| line.text.as_str())
         .collect()
+}
+
+#[test]
+fn conflict_locations_include_line_breaks_in_marker_labels() {
+    for labels in [["a\nb", "c"], ["a", "b\r\nc\n"], ["a\n", "b\nc"]] {
+        let merged = merge3("1\nx\n2\ny\n3", "A\nx\nB\ny\nC", "D\nx\nE\ny\nF", labels);
+        let openings: Vec<_> = merged
+            .text
+            .split('\n')
+            .enumerate()
+            .filter_map(|(i, line)| line.starts_with("<<<<<<< ").then_some(i + 1))
+            .collect();
+        assert_eq!(openings.len(), 3);
+        assert_eq!(
+            merged.hunks.iter().map(|h| h.line).collect::<Vec<_>>(),
+            openings
+        );
+        assert!(merged.text.contains(&format!(
+            "<<<<<<< {}\nA\n=======\nD\n>>>>>>> {}",
+            labels[0], labels[1]
+        )));
+        // The text is sized before it is written, labels included.
+        assert_eq!(merged.text.capacity(), merged.text.len());
+    }
 }
 
 #[test]
@@ -305,4 +329,110 @@ fn one_sided_gaps_stay_exact_after_spending_the_table_budget() {
     old.push("removed");
     let (_, exact) = match_lines_with_exactness(&old, &new);
     assert!(!exact);
+}
+
+/// What the loop of `indexed_lines_answer_as_split_lines_did` hashed on
+/// `fd09ad1c74`, where every text was still split into its lines.
+const SPLIT_LINES: &str = "ef54810c7ca6d9af6afda23a3f69e4204a4da756f2f5e180b7bd17dbca85bd72";
+
+/// On indexed lines, `diff_lines`, `match_lines_with_exactness`, `diff_exact`
+/// and `merge3` answer as they did on split lines: texts under and past the
+/// table bound, with duplicate, unique, empty and CRLF lines, with and
+/// without a final newline. The merged text is sized to its bytes.
+#[test]
+fn indexed_lines_answer_as_split_lines_did() {
+    let edges = [
+        ("", "", ""),
+        ("\n", "\n", "\n"),
+        ("", "a\n", "b\n"),
+        ("a\nb\n", "b\n", "a\nb\nc\n"),
+        ("a\r\nb\r\n", "a\r\nB\r\n", "a\r\nb\r\nc\r\n"),
+        (
+            "a\nb\nc\nd\ne\nf\ng\n",
+            "a\nB\nc\nd\ne\nf\nG\n",
+            "a\nb2\nc\nd\ne\nf\nH\n",
+        ),
+    ];
+    let mut cases: Vec<_> = edges
+        .iter()
+        .map(|(b, o, t)| (b.to_string(), o.to_string(), t.to_string()))
+        .collect();
+    let mut seed = 0x402_u64;
+    let mut below = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let words = ["", "a", "b", "ab", "a\r", "é"];
+    // 1,100 and 1,300 lines a side are past one table. On alternate rounds
+    // every seventh line is unique, to anchor on; on the rest none is.
+    for round in 0..60 {
+        let unique = round % 2 == 0;
+        let count = [1, 2, 9, 1100, 1300][(round / 2) % 5];
+        let base: Vec<String> = (0..count)
+            .map(|i| match (unique && i % 7 == 0, below(4)) {
+                (true, _) => format!("u{i}"),
+                (_, 0) => String::new(),
+                _ => words[below(words.len() as u64) as usize].to_owned(),
+            })
+            .collect();
+        let mut sides = [base.clone(), base.clone()];
+        let [ours, theirs] = &mut sides;
+        for lines in [ours, theirs] {
+            for _ in 0..below(5) {
+                let at = below((lines.len() + 1) as u64) as usize;
+                match below(3) {
+                    0 if at < lines.len() => lines[at] = format!("e{}", below(u64::MAX)),
+                    1 => lines.insert(at, format!("i{}", below(u64::MAX))),
+                    _ if at < lines.len() => drop(lines.remove(at)),
+                    _ => (),
+                }
+            }
+        }
+        let mut case = Vec::new();
+        for lines in [&base, &sides[0], &sides[1]] {
+            let mut text = lines.join("\n");
+            if below(2) == 0 {
+                text.push('\n');
+            }
+            case.push(text);
+        }
+        cases.push((case[0].clone(), case[1].clone(), case[2].clone()));
+    }
+    let mut digest = blake3::Hasher::new();
+    for (base, ours, theirs) in &cases {
+        let (b, o, t) = (lines(base), lines(ours), lines(theirs));
+        for (x, y) in [(&b, &o), (&b, &t)] {
+            for line in diff_lines(x, y) {
+                digest.update(&[line.op as u8]);
+                digest.update(line.text.as_bytes());
+                digest.update(&[0]);
+            }
+            let (mapping, exact) = match_lines_with_exactness(x, y);
+            digest.update(&[u8::from(exact), u8::from(diff_exact(x, y))]);
+            for at in mapping {
+                digest.update(&at.map_or(u64::MAX, |j| j as u64).to_le_bytes());
+            }
+        }
+        let merged = merge3(base, ours, theirs, LABELS);
+        assert_eq!(merged.text.capacity(), merged.text.len());
+        digest.update(merged.text.as_bytes());
+        for hunk in &merged.hunks {
+            digest.update(&(hunk.line as u64).to_le_bytes());
+            digest.update(hunk.ours.join("\n").as_bytes());
+            digest.update(&[0]);
+            digest.update(hunk.theirs.join("\n").as_bytes());
+            digest.update(&[1]);
+        }
+    }
+    let digest = digest.finalize().to_hex().to_string();
+    assert_eq!(digest, SPLIT_LINES);
+    let (base, ours, theirs) = &cases[5];
+    let hunks: Vec<_> = merge3(base, ours, theirs, LABELS)
+        .hunks
+        .iter()
+        .map(|hunk| hunk.line)
+        .collect();
+    assert_eq!(hunks, [2, 11]);
 }

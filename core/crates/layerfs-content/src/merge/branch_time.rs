@@ -428,7 +428,7 @@ pub fn verify_publication_times(
     )
 }
 
-fn with_time(
+pub(super) fn with_time(
     reader: &dyn AuthenticatedObjects,
     objects: &mut FilesystemObjects<'_>,
     mut value: InodeValue,
@@ -458,7 +458,7 @@ fn with_time(
 
 pub(super) struct Edit<'a, 'objects, 'records, 'spill> {
     pub(super) reader: &'a dyn AuthenticatedObjects,
-    objects: &'objects mut FilesystemObjects<'a>,
+    pub(super) objects: &'objects mut FilesystemObjects<'a>,
     pub(super) timing: &'a TimingScope<'a, Active>,
     pub(super) plan: build::Plan<'spill, 'records>,
     spill: &'spill Spill<'records>,
@@ -607,6 +607,9 @@ impl Edit<'_, '_, '_, '_> {
         if left.is_empty() {
             return Ok(());
         }
+        if let Some(files) = &mut self.files {
+            files.count(0, left.len())?;
+        }
         let left_values = before.values(self.reader, left)?;
         let values = after.values(self.reader, right)?;
         for ((old, new), (&old_serial, &serial)) in left_values
@@ -632,6 +635,7 @@ impl Edit<'_, '_, '_, '_> {
             } else if self.files.is_some() {
                 self.note(File {
                     serial,
+                    was: old_serial,
                     old: Some(old),
                     new,
                     replaced: true,

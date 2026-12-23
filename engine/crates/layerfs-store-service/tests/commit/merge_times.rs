@@ -8,11 +8,13 @@ use crate::{live, support};
 use layerfs_content::filesystem::PathName;
 use layerfs_history::CommitOutcome;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store_service::store::{BoundWorkspace, CommitOptions, CommitSuccess};
+use layerfs_store_service::store::{
+    BoundWorkspace, CommitError, CommitOptions, CommitSuccess, LANE_MERGE_PATHS,
+};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{cell::Cell, rc::Rc};
-use support::{write, Change, Fixture};
+use support::{operation, write, Change, Fixture};
 
 type Time = (i64, u32);
 
@@ -24,16 +26,25 @@ fn now() -> Time {
     (now.as_secs() as i64, now.subsec_nanos())
 }
 
+fn options() -> CommitOptions {
+    CommitOptions {
+        caller: None,
+        force: false,
+        message: Some("merge times".into()),
+        expected: None,
+        writeback: false,
+    }
+}
+
 fn commit(workspace: &BoundWorkspace) -> CommitSuccess {
     workspace
-        .commit_captured(&CommitOptions {
-            caller: None,
-            force: false,
-            message: Some("merge times".into()),
-            expected: None,
-            writeback: false,
-        })
+        .commit_captured(&options())
         .unwrap_or_else(|failure| panic!("{failure:?}"))
+}
+
+fn rename(from: &str, to: &str) -> SdkValue {
+    let text = |text: &str| SdkValue::Text(text.into());
+    SdkValue::map([("op", text("mv")), ("from", text(from)), ("to", text(to))])
 }
 
 fn committed(success: &CommitSuccess) -> bool {
@@ -391,6 +402,233 @@ fn content_the_step_in_the_lane_brings_in_is_new() {
     }
     assert!(time(&workspace, "/before") < time(&workspace, "/inside"));
     assert_eq!(time(&workspace, "/own"), EDITED);
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// Another Workspace that merged the same change commits its times for it
+/// while this Commit waits for the lane. They are older than what was built
+/// here since, so the times this Commit's own merge gave stay, whether the
+/// other one changed the file or saved it over with the same bytes.
+#[test]
+fn an_older_time_that_lands_before_the_lane_does_not_age_new_content() {
+    let files: [(&str, &[u8]); 5] = [
+        ("copy", b"4\n"),
+        ("new", b"1\n"),
+        ("saved", b"1\n"),
+        ("moved", b"1\n"),
+        ("own", b"1\n"),
+    ];
+    let fixture = lane("merge-times-aged", &files);
+    let workspace = live::bind(&fixture, 97, "lane");
+    live::change(&workspace, &[Change::Write("/own", b"2\n")]);
+    fixture.workspace_commit(
+        "lane",
+        &[
+            Change::Write("/new", b"2\n"),
+            Change::Write("/saved", b"3\n"),
+            Change::Write("/moved", b"4\n"),
+        ],
+        98,
+        || {},
+    );
+    let built = now();
+    let merged = during(
+        "lane",
+        |fixture| {
+            let changes = [
+                Change::Mtime("/new", 300),
+                Change::SaveOver("/saved", b"3\n"),
+            ];
+            fixture.apply(
+                "lane",
+                vec![operation("rm", "/moved"), rename("/copy", "/moved")],
+            );
+            fixture.workspace_commit("lane", &changes, 99, || {});
+        },
+        &fixture,
+        || commit(&workspace),
+    );
+    assert!(committed(&merged), "{:?}", merged.history);
+    let report = merged.merge.expect("a merge ran");
+    assert!(report.lane_paths.is_some(), "the step ran: {report:?}");
+    for path in ["/new", "/saved", "/moved"] {
+        fresh(&fixture, &workspace, path, built);
+    }
+    assert_eq!(time(&workspace, "/own"), EDITED);
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A merge that conflicts installs its new content without a Commit. The
+/// next one keeps those times too, when a head with earlier ones for the
+/// same bytes came in between: nothing was built of them yet.
+#[test]
+fn an_older_time_after_a_conflict_does_not_age_new_content() {
+    let files: [(&str, &[u8]); 3] = [("new", b"1\n"), ("saved", b"1\n"), ("both", b"1\n")];
+    let fixture = lane("merge-times-conflict", &files);
+    let workspace = live::bind(&fixture, 104, "lane");
+    live::change(&workspace, &[Change::Write("/both", b"ours\n")]);
+    fixture.workspace_commit(
+        "lane",
+        &[
+            Change::Write("/new", b"2\n"),
+            Change::Write("/saved", b"2\n"),
+            Change::Write("/both", b"theirs\n"),
+        ],
+        105,
+        || {},
+    );
+    let built = now();
+    let conflicted = commit(&workspace);
+    assert!(!committed(&conflicted), "{:?}", conflicted.history);
+    let shown = ["/new", "/saved"].map(|path| time(&workspace, path));
+    assert!(shown.iter().all(|time| *time > built), "{shown:?}");
+    fixture.workspace_commit(
+        "lane",
+        &[
+            Change::Mtime("/new", 300),
+            Change::SaveOver("/saved", b"2\n"),
+        ],
+        106,
+        || {},
+    );
+    live::change(&workspace, &[Change::SaveOver("/both", b"resolved\n")]);
+    assert!(committed(&commit(&workspace)));
+    assert_eq!(["/new", "/saved"].map(|path| time(&workspace, path)), shown);
+    for path in ["/new", "/saved"] {
+        fresh(&fixture, &workspace, path, built);
+    }
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// The times one merge gives a large change are no reason to refuse the
+/// Commit that meets them in the lane: only other changes count against
+/// `LANE_MERGE_PATHS`.
+#[test]
+fn the_times_of_a_large_change_are_merged_in_the_lane() {
+    let names: Vec<String> = (0..LANE_MERGE_PATHS + 100)
+        .map(|n| format!("f{n}"))
+        .collect();
+    let mut files: Vec<(&str, &[u8])> = names.iter().map(|name| (&**name, &b"1\n"[..])).collect();
+    files.push(("own", b"1\n"));
+    let fixture = lane("merge-times-many", &files);
+    let workspace = live::bind(&fixture, 100, "lane");
+    live::change(&workspace, &[Change::Write("/own", b"2\n")]);
+    let paths: Vec<String> = names.iter().map(|name| format!("/{name}")).collect();
+    let merged = during(
+        "lane",
+        move |fixture| {
+            let times: Vec<_> = paths.iter().map(|path| Change::Mtime(path, 300)).collect();
+            fixture.workspace_commit("lane", &times, 101, || {});
+        },
+        &fixture,
+        || commit(&workspace),
+    );
+    assert!(committed(&merged), "{:?}", merged.history);
+    let report = merged.merge.expect("a merge ran");
+    assert!(report.lane_paths >= Some(names.len()), "{report:?}");
+    assert_eq!(time(&workspace, "/f7"), (300, 0));
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A mode both sides changed is a conflict, reported by its path: such files
+/// are looked up one at a time, so they count as changes and not as times.
+#[test]
+fn modes_changed_two_ways_count_against_the_lane_bound() {
+    let names: Vec<String> = (0..=LANE_MERGE_PATHS).map(|n| format!("f{n}")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|name| (&**name, &b"1\n"[..])).collect();
+    let fixture = lane("merge-times-modes", &files);
+    let workspace = live::bind(&fixture, 109, "lane");
+    let paths: Vec<String> = names.iter().map(|name| format!("/{name}")).collect();
+    let modes = |mode| -> Vec<_> { paths.iter().map(|path| Change::Mode(path, mode)).collect() };
+    live::change(&workspace, &modes(0o600));
+    let theirs: Vec<(String, u32)> = paths.iter().map(|path| (path.clone(), 0o640)).collect();
+    let refused = during(
+        "lane",
+        move |fixture| {
+            let theirs: Vec<_> = theirs.iter().map(|(path, mode)| (&**path, *mode)).collect();
+            fixture.chmods("lane", &theirs, 110);
+        },
+        &fixture,
+        || workspace.commit_captured(&options()),
+    );
+    let failure = refused.expect_err("refused in the lane");
+    assert!(
+        matches!(failure.error, CommitError::LaneMerge { limit, .. }
+            if limit == LANE_MERGE_PATHS as u64),
+        "{failure:?}"
+    );
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A step that takes the head whole decides nothing, but its new content is
+/// stamped, and that is held to `LANE_MERGE_PATHS` too: nothing is
+/// published, and the next Commit merges the change before the lane.
+#[test]
+fn more_new_content_than_the_lane_bound_is_refused_and_then_committed() {
+    let fixture = lane("merge-times-bound", &[("kept", b"1\n")]);
+    let workspace = live::bind(&fixture, 102, "lane");
+    fixture.workspace_commit("lane", &[Change::Mtime("/kept", 300)], 103, || {});
+    let built = now();
+    let refused = during(
+        "lane",
+        |fixture| {
+            let changes = (0..=LANE_MERGE_PATHS)
+                .map(|n| write(&format!("/new{n}"), "x\n"))
+                .collect();
+            fixture.apply("lane", changes);
+        },
+        &fixture,
+        || workspace.commit_captured(&options()),
+    );
+    let failure = refused.expect_err("refused in the lane");
+    assert!(
+        matches!(failure.error, CommitError::LaneMerge { paths, limit }
+            if paths == limit + 1 && limit == LANE_MERGE_PATHS as u64),
+        "{failure:?}"
+    );
+    assert!(committed(&commit(&workspace)));
+    fresh(&fixture, &workspace, "/new0", built);
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A folder swapped for a copy of itself is one change to the merge, but the
+/// stamp compares every name below it: that is bounded in the lane too.
+#[test]
+fn a_swapped_folder_is_compared_within_the_lane_bound() {
+    let fixture = lane("merge-times-swapped", &[("own", b"1\n")]);
+    let names: Vec<String> = (0..8 * LANE_MERGE_PATHS + 1)
+        .map(|n| format!("/a/f{n}"))
+        .collect();
+    let copies: Vec<String> = names
+        .iter()
+        .map(|name| name.replace("/a/", "/b/"))
+        .collect();
+    let all = names.iter().chain(&copies).map(|name| write(name, "x\n"));
+    fixture.apply("lane", all.collect());
+    let workspace = live::bind(&fixture, 107, "lane");
+    live::change(&workspace, &[Change::Write("/own", b"2\n")]);
+    fixture.apply("lane", vec![write("/other", "1\n")]);
+    let refused = during(
+        "lane",
+        |fixture| {
+            fixture.apply("lane", vec![rename("/a", "/old"), rename("/b", "/a")]);
+        },
+        &fixture,
+        || workspace.commit_captured(&options()),
+    );
+    let failure = refused.expect_err("refused in the lane");
+    assert!(
+        matches!(failure.error, CommitError::LaneMerge { paths, limit }
+            if paths > limit && limit == 8 * LANE_MERGE_PATHS as u64),
+        "{failure:?}"
+    );
+    assert!(committed(&commit(&workspace)));
     workspace.close().unwrap();
     fixture.cleanup();
 }

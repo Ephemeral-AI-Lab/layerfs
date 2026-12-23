@@ -4,7 +4,11 @@ use super::{
     objects::{Decoder, ReadState},
     CapturedLocators, LocatorMode,
 };
-use crate::{error::StorageResult, storage::Storage};
+use crate::{
+    error::{StorageError, StorageResult},
+    policy::READ_CANONICAL_BYTES_LIMIT,
+    storage::Storage,
+};
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId, VerifiedObject};
 use layerfs_telemetry::timer::TimingScope;
 use std::{cell::RefCell, sync::Arc};
@@ -67,14 +71,93 @@ impl<'a> Reader<'a> {
         let _serve = self
             .after_save
             .then(|| self.storage.source.serving_published());
+        let capacities = self.storage.capacities();
+        let source = &self.storage.source;
         let (workspace, state) = &mut *self.state.borrow_mut();
-        state.read(
-            workspace,
-            &self.storage.source,
-            &self.storage.capacities(),
-            ids,
-            budget,
-        )
+        let mut kept = match self.after_save && ids.len() <= capacities.read_objects {
+            true => self.carried(ids)?,
+            false => Vec::new(),
+        };
+        if kept.iter().all(Option::is_none) {
+            return self.rebuilt(state, |state| {
+                state.read(workspace, source, &capacities, ids, budget)
+            });
+        }
+        let missing: Vec<ObjectId> = (ids.iter().zip(&kept))
+            .filter_map(|(id, kept)| kept.is_none().then_some(*id))
+            .collect();
+        let held: usize = kept.iter().flatten().map(VerifiedObject::len).sum();
+        let limit = budget.min(READ_CANONICAL_BYTES_LIMIT);
+        // Refused with the figures of the whole demand, as without them.
+        let over = |stored: u64| StorageError::CapacityExceeded {
+            what: "storage.read_canonical_bytes",
+            limit: limit as u64,
+            actual: held as u64 + stored,
+        };
+        if missing.is_empty() && held > limit {
+            return Err(over(0));
+        }
+        if !missing.is_empty() {
+            let left = limit.saturating_sub(held);
+            let read = self
+                .rebuilt(state, |state| {
+                    state.read(workspace, source, &capacities, &missing, left)
+                })
+                .map_err(|error| match error {
+                    StorageError::CapacityExceeded {
+                        what: "storage.read_canonical_bytes",
+                        actual,
+                        ..
+                    } => over(actual),
+                    error => error,
+                })?;
+            let empty = kept.iter_mut().filter(|kept| kept.is_none());
+            for (slot, object) in empty.zip(read) {
+                *slot = Some(object);
+            }
+        }
+        (kept.into_iter())
+            .map(|object| object.ok_or(StorageError::Integrity("read outcome")))
+            .collect()
+    }
+    /// `read`, stopping at the chain elements the Commit carries, and leaving
+    /// there those it rebuilds: a page the Save wrote is rebuilt from its own
+    /// record and the base in memory.
+    fn rebuilt<T>(
+        &self,
+        state: &mut ReadState,
+        read: impl FnOnce(&mut ReadState) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let memo = |state: &mut ReadState| {
+            if let Some(carried) = self.storage.carried.borrow_mut().as_mut() {
+                state.swap_memo(&mut carried.pool);
+                carried.pages.trim(carried.pool.memo_bytes());
+            }
+        };
+        if !self.after_save {
+            return read(state);
+        }
+        memo(state);
+        let read = read(state);
+        memo(state);
+        read
+    }
+    /// Those of `ids` the Save this reader continues had resolved, while its
+    /// Commit carries them ([`Storage::carrying_pages`]), checked against
+    /// their identities again; empty when it carries none.
+    fn carried(&self, ids: &[ObjectId]) -> StorageResult<Vec<Option<VerifiedObject>>> {
+        let mut carried = self.storage.carried.borrow_mut();
+        let Some(carried) = carried.as_mut() else {
+            return Ok(Vec::new());
+        };
+        ids.iter()
+            .map(|id| {
+                let page = carried.pages.get(*id);
+                page.map(|bytes| VerifiedObject::verify(*id, bytes))
+                    .transpose()
+                    .map_err(|_| StorageError::Integrity("carried page identity"))
+            })
+            .collect()
     }
     /// Canonical lengths of `ids` from one authoritative locate, no body
     /// fetched (#272); `None` when one is absent here.

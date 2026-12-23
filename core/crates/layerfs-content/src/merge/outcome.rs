@@ -178,8 +178,10 @@ pub struct MergeInput<'a> {
     pub decide_from: WalkSide,
     /// When set, a merge with more paths to decide is refused
     /// `BoundedCapacityExceeded { what: "merge.bound" }` before any decision;
-    /// set, the merge runs in the publication lane and merges text line by
-    /// line only within `MAXIMUM_TEXT_BYTES` (#1265).
+    /// files whose inline mode or time alone the walked side changed are held
+    /// to eight times the bound instead. When set, the merge runs in the
+    /// publication lane and merges text line by line only within
+    /// `MAXIMUM_TEXT_BYTES` (#1265).
     pub bound: Option<usize>,
 }
 
@@ -194,8 +196,8 @@ pub struct MergeOutcome {
     /// `.lww` decisions, in path order; at one path by rule.
     pub lww: Vec<LwwDecision>,
     /// The rules the merge loaded and the paths the load resolved;
-    /// `None` when it loaded none: its roots were equal, or it reused a
-    /// caller's verified rules (which the caller still holds).
+    /// `None` when it loaded none: its roots were equal, or it verified a
+    /// caller's rules (which the caller still holds) for this result.
     pub rules: Option<LoadedRules>,
     /// Each conflicted file the merge wrote, by content root (sorted), and
     /// whether its bytes hold a complete marker block (#272): a retry
