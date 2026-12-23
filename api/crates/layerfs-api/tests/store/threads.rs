@@ -15,9 +15,9 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::{Storage, StoragePolicy};
 use std::ops::{Deref, DerefMut};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// In the copy: the upgrade refused under the limit, then the same once the
@@ -213,12 +213,19 @@ fn postgresql_copy(copy: &thread_limit::Copy, server: &Postgres) {
     server.drop_database(PG_DATABASE);
 }
 
-/// One `RLIMIT_NPROC` test turn at a time within this file, so concurrent
-/// `Parent::start` / `finish` calls do not shift `held()` under
-/// `deny_all_but`.
+/// A running copy and its folder, which goes once the copy has ended.
 struct Denied {
     parent: thread_limit::Parent,
-    _turn: MutexGuard<'static, ()>,
+    _token: Token,
+}
+
+/// A folder, removed with this value.
+struct Token(PathBuf);
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Deref for Denied {
@@ -238,18 +245,17 @@ impl DerefMut for Denied {
 /// The parent's side: a copy at `entry` in `role`, `None` where no limit
 /// can be set.
 fn denied(role: &str, entry: &str) -> Option<Denied> {
-    static SERIAL: Mutex<()> = Mutex::new(());
-    let turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let token = std::env::temp_dir().join(format!("layerfs-{role}-{}", std::process::id()));
-    std::fs::create_dir_all(&token).unwrap();
-    let parent = thread_limit::Parent::start(role, entry, &token);
+    let token = Token(std::env::temp_dir().join(format!("layerfs-{role}-{}", std::process::id())));
+    // what an earlier run of this process id left
+    let _ = std::fs::remove_dir_all(&token.0);
+    std::fs::create_dir_all(&token.0).unwrap();
+    let parent = thread_limit::Parent::start(role, entry, &token.0);
     if parent.is_none() {
         eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
     }
-    let _ = std::fs::remove_dir_all(&token);
     parent.map(|parent| Denied {
         parent,
-        _turn: turn,
+        _token: token,
     })
 }
 
@@ -276,10 +282,9 @@ fn thread_limit_an_upgrade_whose_cancel_watcher_did_not_start_changes_nothing() 
     let Some(mut parent) = denied("upgrade-watch", UPGRADE) else {
         return;
     };
-    // one task more than the user holds: `events.run_phased_with`'s
-    // `layerfs-phase` thread takes it, and the upgrade's cancel watcher is
-    // refused before the transaction starts
-    parent.deny_all_but(1);
+    // one thread: `events.run_phased_with`'s `layerfs-phase` takes it, and
+    // the upgrade's cancel watcher is refused before the transaction starts
+    parent.admit_only(1);
     let line = parent.limited();
     let (refused, left) = line.split_once(" | ").unwrap_or_else(|| panic!("{line}"));
     assert_eq!(
@@ -381,12 +386,12 @@ fn thread_limit_a_postgresql_upgrade_whose_cancel_watcher_did_not_start_sends_no
     let Some(mut parent) = denied("pg-watch", POSTGRESQL) else {
         return;
     };
-    // two tasks more than the user holds: `events.run_phased_with`'s
-    // `layerfs-phase` thread takes one, and `connect_raw`'s dial thread (which
-    // exits before `layerfs-upgrade-cancel` spawns) then `layerfs-upgrade-cancel`
-    // take the second, so `layerfs-pg-upgrade-watch` is refused before the
-    // conversion is sent
-    parent.deny_all_but(2);
+    // three threads: `events.run_phased_with`'s `layerfs-phase`,
+    // `connect_raw`'s dial thread and `layerfs-upgrade-cancel` take them, so
+    // `layerfs-pg-upgrade-watch` is refused before the conversion is sent.
+    // The URL's host is an IP address or `localhost`: the driver resolves
+    // any other name on a fourth thread, before `layerfs-upgrade-cancel`
+    parent.admit_only(3);
     assert_eq!(
         parent.limited(),
         "Failed the upgrade's cancel watcher did not start (Resource temporarily \
