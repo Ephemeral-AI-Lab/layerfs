@@ -109,6 +109,17 @@ pub(super) fn search_args(page: &Page) -> Args {
 /// `file.glob`: one page of the paths under a folder that match one of its
 /// globs, each `{ path, type, inode }` as a folder listing's entry.
 pub fn glob(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outcome {
+    glob_with_detail(home, events, request, true)
+}
+
+/// Only the long answer needs a count of all hidden matches. The projection
+/// belongs to this call, so a cursor can be resumed in either form.
+pub fn glob_with_detail(
+    home: &Path,
+    events: &mut Events<'_>,
+    request: &FileSearch,
+    detail: bool,
+) -> Outcome {
     let mut given = search_filters(request, false);
     // a filter left off is no filter: the cursor's holds
     let more = (!request.patterns.is_empty())
@@ -116,6 +127,9 @@ pub fn glob(home: &Path, events: &mut Events<'_>, request: &FileSearch) -> Outco
     given.push(("patterns", more.unwrap_or_default()));
     let page = Page::of("file.glob", given, request.cursor.as_deref(), request.limit)?;
     let mut args = search_args(&page);
+    if !detail {
+        args.put("omitHiddenCount", SdkValue::Bool(true));
+    }
     if let Some((_, patterns)) = (page.filters.iter()).find(|(name, _)| *name == "patterns") {
         if *patterns != SdkValue::Null {
             args.put("patterns", patterns.clone());

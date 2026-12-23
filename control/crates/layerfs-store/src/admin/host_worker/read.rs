@@ -378,7 +378,7 @@ impl ReadMethod {
                     "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
                         matches!(value, SdkValue::Text(_))
                     }
-                    "ignoreCase" => matches!(value, SdkValue::Bool(_)),
+                    "ignoreCase" | "omitHiddenCount" => matches!(value, SdkValue::Bool(_)),
                     "pageSize" | "pagePos" | "page" => matches!(value, SdkValue::Int(_)),
                     "afterPath" => matches!(value, SdkValue::Text(_)),
                     "patterns" => matches!(

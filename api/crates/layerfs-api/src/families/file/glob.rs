@@ -6,7 +6,7 @@ use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Paging, Part};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_store::data::file::{glob, FileGlob};
+use layerfs_store::data::file::{glob_with_detail, FileGlob};
 
 /// One matching path, as `file.list` answers an entry.
 const ROW: Form = Form::of(&["path", "type"], &[], &["path", "type", "inode"]);
@@ -76,6 +76,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         cursor: text(args, "cursor"),
         ..FileGlob::default()
     };
+    let detail = context.detail();
     let (home, events) = context.parts();
-    glob(home, events, &request)
+    glob_with_detail(home, events, &request, detail)
 }

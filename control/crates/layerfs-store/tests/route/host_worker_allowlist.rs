@@ -149,6 +149,18 @@ fn list_glob_and_grep_resume_arguments_are_accepted() {
     };
     assert!(!refused("file.glob", glob(SdkValue::text("/d000/f001.py"))));
     assert!(refused("file.glob", glob(SdkValue::Int(1))));
+    // The short form remains eligible for the worker on every page.
+    let short = |omit: SdkValue| {
+        SdkValue::map([
+            ("branch", main()),
+            ("pattern", SdkValue::text("*.rs")),
+            ("afterPath", SdkValue::text("/src/a.rs")),
+            ("omitHiddenCount", omit),
+        ])
+    };
+    assert!(!refused("file.glob", short(SdkValue::Bool(true))));
+    assert!(refused("file.glob", short(SdkValue::Int(1))));
+    assert!(refused("file.grep", short(SdkValue::Bool(true))));
     // more globs travel as a list of texts
     let globs = |patterns: SdkValue| {
         SdkValue::map([

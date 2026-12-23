@@ -231,7 +231,9 @@ matches a path or one of its folders, so `--exclude node_modules` leaves out
 every `node_modules` folder and the walk does not enter it. In the long
 answer, `skipped_hidden` counts the remaining matches hidden by
 `project hide-path` across the full query. The count is independent of page
-size and cursor position. Each call uses the project's current removal markers.
+size and cursor position. The short answer still filters hidden paths but
+skips the count. A cursor can be resumed in either form. Each call uses
+the project's current removal markers.
 See the [Store visibility walk](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs).
 
 ```console

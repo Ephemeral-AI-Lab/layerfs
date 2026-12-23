@@ -34,34 +34,25 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             "page cannot be combined with patterns, include, exclude or ignoreCase",
         ));
     }
-    // The count covers the filtered query before pagination.
-    let removed =
-        seen.hidden_matches(&memo, &snap, &path, &globs, |path| filters.excluded(path))?;
-    if numbered {
-        return results::pin(
+    // Project the count independently of visibility. Direct Store callers
+    // get the exact, page-independent total unless they explicitly opt out.
+    let removed = if args.get_bool("omitHiddenCount") {
+        None
+    } else {
+        Some(seen.hidden_matches(&memo, &snap, &path, &globs, |path| filters.excluded(path))?)
+    };
+    let page = if numbered {
+        results::glob(
             &service.store,
+            &reader,
             &snap,
-            &saved.record,
-            &saved.recorded,
-            results::glob(
-                &service.store,
-                &reader,
-                &snap,
-                pattern,
-                &path,
-                &seen,
-                query::result_page(args)?,
-            )
-            .map(|value| visibility::with_removed_count(value, removed)),
-        );
-    }
-    let (limit, pos) = paging(args)?;
-    let after_path = args.get_text("afterPath");
-    results::pin(
-        &service.store,
-        &snap,
-        &saved.record,
-        &saved.recorded,
+            pattern,
+            &path,
+            &seen,
+            query::result_page(args)?,
+        )?
+    } else {
+        let (limit, pos) = paging(args)?;
         positional::glob(
             memo,
             &snap,
@@ -72,10 +63,20 @@ pub fn glob(service: &StoreService, args: &SdkValue) -> Answer {
             &filters,
             limit,
             pos,
-            after_path,
+            args.get_text("afterPath"),
             // Wide windows where a demand costs a round trip (#818 R6).
             cached.wide(),
-        )
-        .map(|value| visibility::with_removed_count(value, removed)),
+        )?
+    };
+    let page = match removed {
+        Some(count) => visibility::with_removed_count(page, count),
+        None => page,
+    };
+    results::pin(
+        &service.store,
+        &snap,
+        &saved.record,
+        &saved.recorded,
+        Ok(page),
     )
 }

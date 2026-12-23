@@ -25,7 +25,7 @@ pub(crate) use apply::{owned_change, with_index};
 pub use blame::blame;
 pub use cp::cp;
 pub use edit::edit;
-pub use glob::glob;
+pub use glob::{glob, glob_with_detail};
 pub use grep::grep;
 pub use history::history;
 pub use list::list;
