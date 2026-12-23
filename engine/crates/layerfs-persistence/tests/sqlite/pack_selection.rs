@@ -2,7 +2,7 @@
 use crate::support;
 use layerfs_content::{FinalizedObject, ObjectRole};
 use layerfs_history::HistoryCatalogConfig;
-use layerfs_persistence::{PersistenceConfig, SqliteHandles};
+use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use layerfs_storage::{location::PackInfo, port::*, Storage, StoragePolicy};
 
 struct Plan(PackReadChoice);
@@ -143,7 +143,7 @@ fn single_pass_pack_queries_skip_cast_and_read_mmap_configures_reader_only() {
     let t = support::Temp::new("pack-explain-mmap");
     let db_path = t.join("db");
     let h = SqliteHandles::create(
-        PersistenceConfig::sqlite(&db_path),
+        PersistenceConfig::sqlite(&db_path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
         StoragePolicy::frozen_default(),
         &HistoryCatalogConfig {
             binding_key: b"pack-explain-mmap".to_vec(),
@@ -164,7 +164,7 @@ fn single_pass_pack_queries_skip_cast_and_read_mmap_configures_reader_only() {
 
     // Read-only session starts at open defaults and enables 2 GiB mmap + 16 MiB cache.
     let reader = SqliteHandles::open_read_only(
-        PersistenceConfig::sqlite(&db_path),
+        PersistenceConfig::sqlite(&db_path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
         b"pack-explain-mmap",
         [22; 32],
     )
@@ -184,7 +184,7 @@ fn single_pass_pack_queries_skip_cast_and_read_mmap_configures_reader_only() {
 
     // Negative mmap budget leaves a read-only session at open defaults.
     let reader_neg = SqliteHandles::open_read_only(
-        PersistenceConfig::sqlite(&db_path),
+        PersistenceConfig::sqlite(&db_path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
         b"pack-explain-mmap",
         [22; 32],
     )
