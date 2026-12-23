@@ -430,13 +430,15 @@ fn store_dir_rhs(line: &str) -> Option<&str> {
 fn parse_rc_store_dir(text: &str, home: Option<&Path>) -> Option<RcStoreDir> {
     let mut found = None;
     for value in text.lines().filter_map(store_dir_rhs) {
-        let unquoted = if (value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\''))
-        {
-            &value[1..value.len() - 1]
-        } else {
-            value
-        };
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
+            .unwrap_or(value);
         if !unquoted.is_empty() {
             found = Some(match (unquoted.strip_prefix("~/"), home) {
                 (Some(rest), Some(h)) => RcStoreDir::Expanded(h.join(rest).into_os_string()),
