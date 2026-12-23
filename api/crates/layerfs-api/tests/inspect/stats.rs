@@ -18,10 +18,11 @@ use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::{DaemonRecord, Local};
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static HOMES: AtomicUsize = AtomicUsize::new(0);
@@ -230,15 +231,52 @@ fn worker(root: &Path) -> SocketAddr {
     panic!("the worker did not answer within 2 s");
 }
 
+/// A relay to the worker at `address` that keeps every answer it passes
+/// back: what the worker said of its disk, which others use and no second
+/// read repeats.
+fn relayed(address: SocketAddr, answers: Arc<Mutex<Vec<SdkValue>>>) -> SocketAddr {
+    use layerfs_api::worker::{read_frame, write_frame};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, kept) = (client.unwrap(), Arc::clone(&answers));
+            std::thread::spawn(move || {
+                let mut upstream = TcpStream::connect(address).unwrap();
+                // the secret and its answer, then the request and its answer
+                for _ in 0..2 {
+                    let Ok(Some(asked)) = read_frame(&mut client) else {
+                        return;
+                    };
+                    write_frame(&mut upstream, &asked).unwrap();
+                    let answer = read_frame(&mut upstream).unwrap().unwrap();
+                    kept.lock().unwrap().push(answer.clone());
+                    write_frame(&mut client, &answer).unwrap();
+                }
+            });
+        }
+    });
+    relay
+}
+
 /// A home with machine `box` (a docker machine) whose worker serves the
 /// root beside it, and Store `shop` on it: `(scratch, home, root)`.
 fn boxed(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    boxed_behind(tag, |worker| worker)
+}
+
+/// [`boxed`], its worker reached at the address `reach` answers for it.
+fn boxed_behind(
+    tag: &str,
+    reach: impl FnOnce(SocketAddr) -> SocketAddr,
+) -> (PathBuf, PathBuf, PathBuf) {
     let scratch = tempdir(tag);
     let (home, root) = (scratch.join("home"), scratch.join("data"));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     home::open(&home).unwrap();
-    machine_record(&home, "box", "docker", Some((worker(&root), "k")));
+    let address = reach(worker(&root));
+    machine_record(&home, "box", "docker", Some((address, "k")));
     store_record(&home, "box");
     (scratch, home, root)
 }
@@ -662,7 +700,9 @@ fn a_forwarded_sandbox_s_process_is_checked_in_its_machine() {
 #[test]
 fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     let _turn = crate::serial();
-    let (scratch, home, root) = boxed("space");
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let (scratch, home, root) =
+        boxed_behind("space", |worker| relayed(worker, Arc::clone(&answers)));
     store_files(&root);
     worker_sandbox(&home, "s1", "box", false);
     worker_sandbox(&home, "s2", "box", false);
@@ -753,10 +793,22 @@ fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     let layerfs = got.get_int("layerfs_bytes").unwrap();
     let total: i64 = parts.iter().map(|p| p.get_int("bytes").unwrap()).sum();
     assert_eq!(layerfs, total);
-    let used = both.get_int("disk_used_bytes").unwrap();
-    let outside = got.get_int("outside_bytes").unwrap();
-    // the stats' read and the walk's are two reads of a disk in use
-    assert!(outside <= used, "{outside} of {used}");
+    // the walk's own read of the disk, as the worker answered it: the disk is
+    // in use, so any other read may find more or less on it
+    let answers = answers.lock().unwrap().clone();
+    let walks: Vec<_> = (answers.iter())
+        .filter_map(|answer| answer.get("value"))
+        .filter(|answer| answer.get("outside").is_some())
+        .collect();
+    let [walk] = walks[..] else {
+        panic!("one walk: {answers:?}")
+    };
+    let disk = walk.get("disk").unwrap();
+    assert_eq!(disk.get_text("path"), root.to_str());
+    let size = both.get_int("disk_total_bytes").unwrap();
+    assert_eq!(disk.get_int("total"), Some(size), "another filesystem");
+    let used = disk.get_int("used").unwrap();
+    assert_eq!(got.get_int("outside_bytes"), Some(used - layerfs));
     assert_eq!(got.get("incomplete"), Some(&SdkValue::Bool(false)));
 
     assert_eq!(

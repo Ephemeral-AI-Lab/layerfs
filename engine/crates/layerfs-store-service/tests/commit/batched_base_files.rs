@@ -74,6 +74,9 @@ struct Wire {
     writer: Counts,
     workspace: Counts,
     phases: &'static [(&'static str, u64)],
+    /// The round trips of the Save's last wave, when it can still wait for
+    /// its thread as `construct` ends (see [`settled`]).
+    wave: u64,
 }
 
 // The roots are the ones `e11d8c8d0f` (the campaign's base, before F5)
@@ -144,6 +147,7 @@ const POSTGRESQL: &[Wire] = &[
             ("logical.known", 2),
             ("publish.fused", 1),
         ],
+        wave: 0,
     },
     Wire {
         scenario: "commit.metadata",
@@ -155,12 +159,14 @@ const POSTGRESQL: &[Wire] = &[
             ("logical.count", 3),
             ("publish.fused", 1),
         ],
+        wave: 0,
     },
     Wire {
         scenario: "commit.edits",
         writer: [1, 16, 26, 3],
         workspace: [0, 3, 3, 0],
         phases: &[("construct", 12), ("finish", 6), ("publish.fused", 1)],
+        wave: 3,
     },
 ];
 
@@ -476,6 +482,36 @@ pub(super) fn measure(
     out.push(measured);
 }
 
+/// The measured round trips by phase with the Save's last wave counted in
+/// `construct`. Its thread may start only after `construct` ended, and the
+/// whole wave then counts in the phase it starts in, or in none when it
+/// starts between two (`batched_reads.rs` `settled`). Only exactly the
+/// pinned wave moves, and the writer's pinned total holds it either way.
+fn settled(phases: &[(&'static str, u64)], pin: &Wire) -> Vec<(&'static str, u64)> {
+    let of = |phases: &[(&'static str, u64)], name| {
+        phases
+            .iter()
+            .find(|phase| phase.0 == name)
+            .map_or(0, |phase| phase.1)
+    };
+    let mut settled = phases.to_vec();
+    if pin.wave != 0 && of(phases, "construct") + pin.wave == of(pin.phases, "construct") {
+        let holder = settled
+            .iter()
+            .position(|phase| phase.1 == of(pin.phases, phase.0) + pin.wave);
+        if let Some(holder) = holder {
+            settled[holder].1 -= pin.wave;
+        }
+        for (name, trips) in &mut settled {
+            if *name == "construct" {
+                *trips += pin.wave;
+            }
+        }
+        settled.retain(|phase| phase.1 != 0);
+    }
+    settled
+}
+
 fn check(backend: &str, measured: &[Measured], pins: &[Pin], wire: &[Wire]) {
     assert_eq!(measured.len(), pins.len(), "{backend}: scenarios");
     for (m, pin) in measured.iter().zip(pins) {
@@ -500,7 +536,8 @@ fn check(backend: &str, measured: &[Measured], pins: &[Pin], wire: &[Wire]) {
             m.scenario
         );
         assert_eq!(
-            m.phases, pin.phases,
+            settled(&m.phases, pin),
+            pin.phases,
             "{backend} {}: round trips by phase",
             m.scenario
         );
