@@ -62,6 +62,7 @@ impl Schema {
             binding,
         };
         schema.drop_schema();
+        support::pg::amcheck::install(url);
         schema
     }
     fn open(&self) -> PostgresHandles {
@@ -2357,14 +2358,17 @@ fn a_lost_swap_reply_from_an_ended_owner_resumes_at_g_plus_1() {
 
 // --- AC-44: the privilege half ---------------------------------------------
 
-/// The base URL with `role` as the login user, for either the keyword or the
-/// URL form.
-fn role_url(url: &str, role: &str) -> String {
+/// The base URL with `role` and its password as the login, for either the
+/// keyword form (no quoted value with a space) or the URL form.
+fn role_url(url: &str, role: &str, password: &str) -> String {
     if let Some((scheme, tail)) = url.split_once("://") {
         let authority_end = tail.find('/').unwrap_or(tail.len());
         let authority = &tail[..authority_end];
         let host = authority.rsplit('@').next().unwrap_or(authority);
-        format!("{scheme}://{role}@{host}{}", &tail[authority_end..])
+        format!(
+            "{scheme}://{role}:{password}@{host}{}",
+            &tail[authority_end..]
+        )
     } else {
         let mut parts = Vec::new();
         let mut replaced = false;
@@ -2372,13 +2376,14 @@ fn role_url(url: &str, role: &str) -> String {
             if part.starts_with("user=") {
                 parts.push(format!("user={role}"));
                 replaced = true;
-            } else {
+            } else if !part.starts_with("password=") {
                 parts.push(part.to_owned());
             }
         }
         if !replaced {
             parts.push(format!("user={role}"));
         }
+        parts.push(format!("password={password}"));
         parts.join(" ")
     }
 }
@@ -2435,8 +2440,14 @@ impl Role {
         let mut admin =
             postgres::Client::connect(&schema.url, postgres::NoTls).expect("role admin");
         let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {name}"));
+        // Of its own, for a server that asks for one; one that does not
+        // ignores it.
+        let password: String = admin
+            .query_one("SELECT gen_random_uuid()::text", &[])
+            .expect("role password")
+            .get(0);
         admin
-            .batch_execute(&format!("CREATE ROLE {name} LOGIN"))
+            .batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD '{password}'"))
             .expect("role creation");
         let database: String = admin
             .query_one("SELECT current_database()", &[])
@@ -2479,7 +2490,7 @@ impl Role {
                 .expect("relation ownership");
         }
         Self {
-            url: role_url(&schema.url, &name),
+            url: role_url(&schema.url, &name, &password),
             name,
             admin_url: schema.url.clone(),
             database,

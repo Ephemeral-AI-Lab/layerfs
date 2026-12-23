@@ -1,4 +1,7 @@
+mod changed_login;
 mod connect;
+#[path = "../support/env.rs"]
+mod env;
 mod login;
 mod one_connection;
 #[path = "../support/postgres_url.rs"]
@@ -8,4 +11,6 @@ mod refusals;
 mod root;
 mod sandbox_reach;
 mod settle;
+#[path = "../support/silent_server.rs"]
+mod silent_server;
 mod url_parse;

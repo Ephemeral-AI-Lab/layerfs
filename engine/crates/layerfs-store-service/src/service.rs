@@ -12,7 +12,8 @@
 use crate::store::kernel_guard::{self, Unsupported};
 use crate::store::open::{open_sqlite_for_calls, open_store_observed, OpenedStore};
 use crate::store::{
-    BindRefusal, BindRequest, BindSuccess, BoundWorkspace, CommitFailure, NamedBindRequest, Store,
+    BindRefusal, BindRequest, BindSuccess, BoundWorkspace, CloseError, CommitFailure,
+    NamedBindRequest, Store,
 };
 use crate::{Owner, OwnerClient, OwnerConfig};
 use layerfs_history::{BranchId, WorkspaceId};
@@ -361,13 +362,22 @@ impl StoreService {
             })
     }
 
-    /// Closes a private Workspace and retires its overlay namespace.
+    /// Closes a private Workspace, gives its admission back and retires its
+    /// overlay namespace. Only a Workspace its overlay owner did not close
+    /// stays bound: a failed reader close or intent release leaves it closed,
+    /// and is reported after both.
     pub fn release(&self, workspace: &BoundWorkspace) -> Result<(), String> {
-        workspace.close().map_err(|e| format!("{e:?}"))?;
+        let closed = match workspace.close() {
+            Err(error @ CloseError::Owner(_)) => return Err(format!("{error:?}")),
+            closed => closed.map_err(|error| format!("{error:?}")),
+        };
         self.bound.fetch_sub(1, Ordering::AcqRel);
-        self.owner()?
-            .retire_namespace(workspace.route().namespace())
-            .map_err(|e| e.to_string())
+        let retired = self.owner().and_then(|owner| {
+            owner
+                .retire_namespace(workspace.route().namespace())
+                .map_err(|error| error.to_string())
+        });
+        closed.and(retired)
     }
 
     /// Keeps a private Workspace whose Commit outcome is uncertain, with its

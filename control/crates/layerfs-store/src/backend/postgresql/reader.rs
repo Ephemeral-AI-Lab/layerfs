@@ -47,8 +47,13 @@ mod held {
     }
 
     /// A new session dialled with `postgresql`; `Ok(None)` when the schema
-    /// there records another binding than `record`'s.
-    fn open(record: &StoreRecord, postgresql: &PgSelection) -> Result<Option<PostgresHandles>> {
+    /// there records another binding than `record`'s. It closes `within`,
+    /// when given, whatever it waits for then.
+    pub fn open(
+        record: &StoreRecord,
+        postgresql: &PgSelection,
+        within: Option<Duration>,
+    ) -> Result<Option<PostgresHandles>> {
         let url = postgresql.url()?;
         let schema = postgresql.schema()?;
         let sync = postgresql.setting()?;
@@ -59,8 +64,9 @@ mod held {
         let cursor = identity
             .as_ref()
             .map_or([1; 32], |identity| identity.cursor_key);
-        let selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
+        let mut selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
             .with_check(PostgresCheck::Light);
+        selection.closes_after = within;
         let (binding, handles) =
             PostgresHandles::attach_read_only(&selection, cursor).map_err(|error| {
                 crate::backend::postgresql::open::no_session(&error).unwrap_or_else(|| {
@@ -110,7 +116,7 @@ mod held {
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         crate::admin::open::close::reaper()?;
-        let Some(handles) = open(record, postgresql)? else {
+        let Some(handles) = open(record, postgresql, None)? else {
             return Ok(None);
         };
         let handles = Arc::new(handles);
@@ -155,6 +161,11 @@ pub fn reach(
     let Some(handles) = held::session(key, record, postgresql)? else {
         return Ok(Err(OtherStore));
     };
+    holds(&handles, project).map(Ok)
+}
+
+/// Whether the Store of `handles` holds project `project`.
+fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Result<bool> {
     let found = layerfs_store_service::lookup::project_in(project, |name| {
         handles
             .history
@@ -162,10 +173,42 @@ pub fn reach(
             .map_err(layerfs_store_service::lookup::history)
     });
     match found {
-        Ok(_) => Ok(Ok(true)),
-        Err(refusal) if refusal.code == "NoSuchProject" => Ok(Ok(false)),
+        Ok(_) => Ok(true),
+        Err(refusal) if refusal.code == "NoSuchProject" => Ok(false),
         Err(refusal) => Err(refusal),
     }
+}
+
+/// [`reach`] on a session of its own, answered within the URL's dial limit
+/// and `READER_CHECK_TIMEOUT` (5 s) more, and closed with the answer. The
+/// driver bounds only the dial, so a server that takes the login and then
+/// answers nothing would otherwise hold the caller, and the lock it holds,
+/// for good: here its connection closes at the limit, which ends the wait.
+/// Nothing is left behind, and no other call waits on this session. One
+/// attempt, no retry.
+pub fn reach_in_time(
+    record: &StoreRecord,
+    postgresql: &PgSelection,
+    project: &str,
+) -> Result<std::result::Result<bool, OtherStore>> {
+    let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
+        + layerfs_persistence::READER_CHECK_TIMEOUT;
+    let asked = std::time::Instant::now();
+    let reached = match held::open(record, postgresql, Some(limit)) {
+        Ok(Some(handles)) => holds(&handles, project).map(Ok),
+        Ok(None) => Ok(Err(OtherStore)),
+        Err(refusal) => Err(refusal),
+    };
+    reached.map_err(|refusal| match asked.elapsed() < limit {
+        true => refusal,
+        false => refused(
+            "Unavailable",
+            format!(
+                "it took the login and did not answer the check within {} s",
+                limit.as_secs()
+            ),
+        ),
+    })
 }
 
 /// The id and head of Branch `name` of project `project`, read on this

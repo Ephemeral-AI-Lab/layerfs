@@ -112,6 +112,14 @@ pub fn forget_daemon(directory: &Path, store: &str) -> Result<()> {
     }
 }
 
+/// The incarnation of the daemon of Store `store` recorded now in Sandbox
+/// folder `directory`, from its keys: another start has another. `None` when
+/// none is recorded, or its keys cannot be read.
+pub fn recorded_instance(directory: &Path, store: &str) -> Option<[u8; 32]> {
+    let keys = layerfs_home::secret::keys::daemon_keys(&daemon_dir(directory, store));
+    layerfs_home::secret::keys::key(&keys.ok()??, "instance").ok()
+}
+
 /// What the daemon of Store `store` recorded in Sandbox folder `directory`
 /// answers on its recorded endpoint (one-root §3.4a: gone only on a
 /// definitive answer): one Hello with its recorded keys and incarnation,
