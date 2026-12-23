@@ -26,5 +26,5 @@ pub mod protocol;
 mod server;
 
 pub use kernel::Released;
-pub use procedures::program::TRANSFER_WINDOW;
+pub use procedures::program::{DIRECTORY_PREFERENCE, TRANSFER_WINDOW};
 pub use server::{Count, ExportConfig, Refresher, Server};

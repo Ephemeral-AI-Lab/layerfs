@@ -188,7 +188,20 @@ impl Overlay {
         lookup: Option<&[u8]>,
         decide: impl FnOnce(SourceRows<'_>, BaseSource) -> OverlayResult<KernelDecision<T>>,
     ) -> KernelObservation<T> {
-        self.observe_visit(mount, serial, handle, lookup, None, decide)
+        self.observe_visit(mount, serial, handle, lookup, None, None, decide)
+    }
+    /// LOOKUP that skips taking a second kernel lookup reference when
+    /// `reuse_lookup` names the resolved inode and the mount already holds its
+    /// lookup row.
+    pub fn observe_kernel_lookup<T>(
+        &self,
+        mount: KernelMount,
+        serial: u64,
+        name: &[u8],
+        reuse_lookup: Option<u64>,
+        decide: impl FnOnce(SourceRows<'_>, BaseSource) -> OverlayResult<KernelDecision<T>>,
+    ) -> KernelObservation<T> {
+        self.observe_visit(mount, serial, None, Some(name), reuse_lookup, None, decide)
     }
     /// OPEN of a regular file in one visit, under the kernel's lookup
     /// reference on the inode. The same bounded decision; when it finishes
@@ -206,7 +219,7 @@ impl Overlay {
         decide: impl FnOnce(SourceRows<'_>, BaseSource) -> OverlayResult<KernelDecision<T>>,
     ) -> KernelObservation<T> {
         let opened = Opened::File { request, writable };
-        self.observe_visit(mount, serial, None, None, Some(opened), decide)
+        self.observe_visit(mount, serial, None, None, None, Some(opened), decide)
     }
     /// OPENDIR in one visit, under the kernel's lookup reference on the
     /// inode. When the same bounded decision finishes with the directory,
@@ -222,20 +235,23 @@ impl Overlay {
         decide: impl FnOnce(SourceRows<'_>, BaseSource) -> OverlayResult<KernelDecision<T>>,
     ) -> KernelObservation<T> {
         let opened = Opened::Directory { request };
-        self.observe_visit(mount, serial, None, None, Some(opened), decide)
+        self.observe_visit(mount, serial, None, None, None, Some(opened), decide)
     }
+    #[allow(clippy::too_many_arguments)]
     fn observe_visit<T>(
         &self,
         mount: KernelMount,
         serial: u64,
         handle: Option<u64>,
         lookup: Option<&[u8]>,
+        reuse_lookup: Option<u64>,
         open: Option<Opened>,
         decide: impl FnOnce(SourceRows<'_>, BaseSource) -> OverlayResult<KernelDecision<T>>,
     ) -> KernelObservation<T> {
         let mut decision = None;
         let mut open_candidate = None;
         let mut directory_candidate = None;
+        let mut lookup_taken = false;
         let result = self
             .atomic(|| {
                 let held = handle.map_or(Held::Lookup, Held::Handle);
@@ -260,7 +276,12 @@ impl Overlay {
                     if inode.nlink == 0 && inode.serial != mount.root {
                         return Err(OverlayError::Missing);
                     }
-                    self.add_kernel_lookup(mount, inode.serial)?;
+                    let need_lookup = reuse_lookup != Some(inode.serial)
+                        || self.kernel_lookup_row(mount, inode.serial)?.is_none();
+                    if need_lookup {
+                        self.add_kernel_lookup(mount, inode.serial)?;
+                        lookup_taken = true;
+                    }
                     if inode.kind == InodeKind::Directory {
                         self.set_kernel_parent(mount, inode.serial, serial, name)?;
                     } else if inode.kind == InodeKind::File {
@@ -295,11 +316,13 @@ impl Overlay {
                 Ok(())
             })
             .map(|()| None);
+        let lookup_taken = result.is_ok() && lookup_taken;
         KernelObservation {
             decision,
             result,
             open_candidate,
             directory_candidate,
+            lookup_taken,
         }
     }
     /// The local part of one READ window, through its descriptor, or of one

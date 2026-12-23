@@ -305,11 +305,12 @@ impl KernelReadVisit {
                 result,
                 open_candidate: None,
                 directory_candidate: None,
+                lookup_taken: false,
             };
         }
-        let lookup = match &self.operation {
-            KernelReadOperation::Lookup { name, .. } => Some(name.as_bytes()),
-            _ => None,
+        let (lookup, held) = match &self.operation {
+            KernelReadOperation::Lookup { name, held, .. } => (Some(name.as_bytes()), *held),
+            _ => (None, None),
         };
         let decide = |rows: SourceRows<'_>, source: BaseSource| {
             let mut facts = carried(&self.facts, source);
@@ -332,7 +333,12 @@ impl KernelReadVisit {
             (KernelReadOperation::Opendir { .. }, Some(request)) => {
                 db.opendir_kernel_visit(self.mount, request, self.serial, decide)
             }
-            _ => db.observe_kernel_visit(self.mount, self.serial, self.handle, lookup, decide),
+            _ => match (lookup, held) {
+                (Some(name), Some(expected)) => {
+                    db.observe_kernel_lookup(self.mount, self.serial, name, Some(expected), decide)
+                }
+                _ => db.observe_kernel_visit(self.mount, self.serial, self.handle, lookup, decide),
+            },
         }
     }
 }

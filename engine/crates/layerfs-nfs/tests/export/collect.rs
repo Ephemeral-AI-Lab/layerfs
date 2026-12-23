@@ -672,3 +672,153 @@ fn kernel_release_and_collect_batch_65536_lookups() {
     assert_eq!((open.directory_handles, open.kernel_entries), (0, 1));
     fs::remove_dir_all(&base).unwrap();
 }
+
+#[test]
+fn lookup_claim_blocks_eviction_from_forget_batch_and_releases_cleanly() {
+    use crate::spy;
+    use std::sync::{atomic::Ordering, mpsc, Arc};
+
+    let source = temp("claim-collect-src");
+    let work = temp("claim-collect-work");
+    drop(fs::remove_dir_all(&source));
+    drop(fs::remove_dir_all(&work));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("victim"), b"victim-data").unwrap();
+    for index in 0..220 {
+        fs::File::create(source.join(format!("f{index:03}"))).unwrap();
+    }
+
+    let mut rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    rig.lookups_held = 80;
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let addr = server.local_addr();
+    let mut c = Client::connect(addr, UID, GID);
+    let root = c.mnt("/");
+    let (victim_h, victim_a) = c.lookup(&root, b"victim").unwrap();
+    let victim_serial = victim_a.fileid - 1;
+    assert_eq!(server.held().lookups, 1);
+
+    // Pause a repeat LOOKUP on `victim` while it holds `LookupClaim`.
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    *watch.pause_lookup.lock().unwrap() = Some(spy::PauseLookup {
+        name: b"victim".to_vec(),
+        entered: entered_tx,
+        resume: resume_rx,
+    });
+    let root_for_thread = root.clone();
+    let repeat_thread = std::thread::spawn(move || {
+        let mut client_a = Client::connect(addr, UID, GID);
+        let result = client_a.lookup(&root_for_thread, b"victim").unwrap();
+        drop(client_a);
+        result
+    });
+
+    let held_serial = entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        held_serial,
+        Some(victim_serial),
+        "repeat LOOKUP must pass held serial while holding LookupClaim"
+    );
+
+    // While `LookupClaim` is held on `victim_serial`, look up 120 other files:
+    // more than `lookups_held` (80) and more than `RECENT_KEPT` (64), so
+    // `victim_serial` is aged past `recent` and `collect_excess` triggers N1 `forget_batch`.
+    let forgets_before = watch.forgets.load(Ordering::Acquire);
+    let batches_before = watch.forget_batches.lock().unwrap().len();
+    let collected_before = server.held().collected;
+    for index in 0..120 {
+        c.lookup(&root, format!("f{index:03}").as_bytes()).unwrap();
+    }
+    let collected_during = server.held().collected - collected_before;
+    assert!(
+        collected_during > 0,
+        "expected collect_excess to evict lookups during held claim"
+    );
+    let batches_during = watch.forget_batches.lock().unwrap()[batches_before..].to_vec();
+    assert!(
+        !batches_during.is_empty(),
+        "expected N1 forget_batch calls during eviction wave"
+    );
+    assert!(
+        batches_during
+            .iter()
+            .flatten()
+            .all(|(serial, _)| *serial != victim_serial),
+        "claimed serial {victim_serial} must not enter forget_batch: {batches_during:?}"
+    );
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "eviction must use forget_batch without single forget"
+    );
+
+    // Release the paused repeat LOOKUP and confirm 0 extra forgets and stable handle.
+    resume_tx.send(()).unwrap();
+    let (repeat_h, repeat_a) = repeat_thread.join().unwrap();
+    assert_eq!(
+        (repeat_h, repeat_a.fileid),
+        (victim_h.clone(), victim_a.fileid)
+    );
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "completing claimed repeat LOOKUP must not issue forget(1)"
+    );
+
+    // Repeat LOOKUP after claim release still issues 0 extra forgets and keeps handle/fileid.
+    let after_release_batches = watch.forget_batches.lock().unwrap().len();
+    let (again_h, again_a) = c.lookup(&root, b"victim").unwrap();
+    assert_eq!((again_h, again_a.fileid), (victim_h, victim_a.fileid));
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "repeat LOOKUP after claim release must not issue forget(1)"
+    );
+    assert_eq!(
+        watch.forget_batches.lock().unwrap().len(),
+        after_release_batches
+    );
+
+    // Once the claim is released, aging `victim` past `RECENT_KEPT` and triggering
+    // collection must evict it cleanly (no leaked claim / pin).
+    let before_evict_batches = watch.forget_batches.lock().unwrap().len();
+    for index in 120..220 {
+        c.lookup(&root, format!("f{index:03}").as_bytes()).unwrap();
+    }
+    let after_evict_batches = watch.forget_batches.lock().unwrap()[before_evict_batches..].to_vec();
+    let victim_evictions = after_evict_batches
+        .iter()
+        .flatten()
+        .filter(|(serial, _)| *serial == victim_serial)
+        .count();
+    assert_eq!(
+        victim_evictions, 1,
+        "released victim serial {victim_serial} must be evicted once: {after_evict_batches:?}"
+    );
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "no single forget should be issued"
+    );
+
+    let held_before_stop = server.held();
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.lookups, held_before_stop.lookups);
+    assert_eq!(released.collected, held_before_stop.collected);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(&source).unwrap();
+}

@@ -69,8 +69,9 @@ const DECLARED_FILES: u64 = 1 << 30;
 const BLOCK_BYTES: u64 = 4096;
 /// FSINFO properties: FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME.
 const PROPERTIES: u32 = 0x01 | 0x02 | 0x08 | 0x10;
-/// Preferred READDIR reply size the client is told to ask for.
-const DIRECTORY_PREFERENCE: u32 = 32 * 1024;
+/// Preferred READDIR/READDIRPLUS reply size the client is told to ask for,
+/// matching the macOS mount's `dsize=131072`.
+pub const DIRECTORY_PREFERENCE: u32 = 128 * 1024;
 
 /// The export's fixed answers.
 #[derive(Clone, Copy, Debug)]

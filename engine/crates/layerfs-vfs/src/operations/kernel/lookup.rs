@@ -12,6 +12,9 @@ pub enum KernelReadOperation {
     Lookup {
         parent: u64,
         name: PathName,
+        /// Caller-known held serial; when the resolved inode matches it and
+        /// already holds a lookup row, the visit avoids adding a second one.
+        held: Option<u64>,
     },
     /// A mount-validated serial whose lookup reference was collected.
     ReacquireLeaf {
@@ -69,6 +72,7 @@ pub struct KernelReadValue {
     pub file: Option<OpenFile>,
     pub directory: Option<KernelDirectory>,
     pub original: Arc<KernelReadOutcome>,
+    pub lookup_taken: bool,
 }
 #[derive(Debug)]
 pub struct KernelReadFailure {
@@ -185,7 +189,7 @@ fn decide(
                 None => Ok(None),
             }
         }
-        KernelReadOperation::Lookup { parent, name } => {
+        KernelReadOperation::Lookup { parent, name, .. } => {
             let directory = eval.held_directory(*parent)?;
             let layers = eval.layers(*parent, name)?;
             let bound = eval.bound(*parent, directory.as_ref(), name, layers);

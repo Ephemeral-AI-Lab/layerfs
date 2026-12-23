@@ -18,6 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod ahead;
+mod counts;
 pub(crate) use ahead::ReadAheadPlan;
 
 pub(super) const DEMAND_IDS: usize = 4096;
@@ -597,10 +598,7 @@ impl CanonicalClient {
     }
     /// Remembers one derived count; the least recently used one makes room.
     pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
-        let mut state = self.state()?;
-        state.counts.insert(root, count);
-        state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
-        Ok(())
+        self.remember_directory_counts(&[(root, count)])
     }
 }
 impl AuthenticatedObjects for CanonicalClient {

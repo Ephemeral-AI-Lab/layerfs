@@ -72,7 +72,11 @@ impl Filesystem for KernelFilesystem {
             req.unique().0,
             parent,
             None,
-            KernelReadOperation::Lookup { parent, name },
+            KernelReadOperation::Lookup {
+                parent,
+                name,
+                held: None,
+            },
             reply,
         );
     }

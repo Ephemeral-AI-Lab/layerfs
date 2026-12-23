@@ -448,3 +448,71 @@ pub fn root_shape(
     let wire = decoded.directory_wire()?;
     Ok((wire.level, wire.count))
 }
+
+/// One checked directory page's contents in tree traversal order.
+pub struct DirectoryPageNodes {
+    /// Recorded subtree entry count.
+    pub count: u64,
+    /// Page level (`0` is a leaf).
+    pub level: u8,
+    /// Child page demands `(id, expected_level, maximum_key)` when `level > 0`.
+    pub children: Vec<(ObjectId, u8, PathName)>,
+    /// Leaf entry serials when `level == 0`.
+    pub serials: Vec<u64>,
+}
+
+/// Demand entry for [`read_checked_pages`]: `(page_id, is_root,
+/// expected_level_and_maximum)`.
+pub type DirectoryPageDemand = (ObjectId, bool, Option<(u8, PathName)>);
+
+/// Reads and checks a batch of directory pages in waves of at most
+/// [`MAXIMUM_READ_DEMANDS`].
+pub fn read_checked_pages(
+    reader: &dyn AuthenticatedObjects,
+    demands: &[DirectoryPageDemand],
+) -> ContentResult<Vec<DirectoryPageNodes>> {
+    let mut out = Vec::with_capacity(demands.len());
+    for chunk in demands.chunks(MAXIMUM_READ_DEMANDS) {
+        let ids: Vec<ObjectId> = chunk.iter().map(|(id, ..)| *id).collect();
+        let pages = decoded::pages(reader, &ids, Role::Directory)?;
+        for ((_, root, expected), decoded) in chunk.iter().zip(pages) {
+            let wire = checked(
+                &decoded,
+                *root,
+                expected.as_ref().map(|(level, _)| *level),
+                expected.as_ref().map(|(_, maximum)| maximum),
+            )?;
+            let mut children = Vec::new();
+            let mut serials = Vec::new();
+            if wire.level == 0 {
+                serials.reserve(wire.entries.len());
+                for entry in &wire.entries {
+                    serials.push(
+                        entry
+                            .value
+                            .ok_or(ContentError::InvalidRecord("directory leaf value"))?,
+                    );
+                }
+            } else {
+                let child_level = wire
+                    .level
+                    .checked_sub(1)
+                    .ok_or(ContentError::MappingDepthExceeded)?;
+                children.reserve(wire.entries.len());
+                for entry in &wire.entries {
+                    let child = entry
+                        .child
+                        .ok_or(ContentError::InvalidRecord("directory child"))?;
+                    children.push((child, child_level, entry.key.clone()));
+                }
+            }
+            out.push(DirectoryPageNodes {
+                count: wire.count,
+                level: wire.level,
+                children,
+                serials,
+            });
+        }
+    }
+    Ok(out)
+}

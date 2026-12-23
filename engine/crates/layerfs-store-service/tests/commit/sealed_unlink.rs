@@ -51,6 +51,7 @@ fn look_up(workspace: &BoundWorkspace, mount: KernelMount, name: &str) -> u64 {
                 KernelReadOperation::Lookup {
                     parent: root,
                     name: PathName::new(name).unwrap(),
+                    held: None,
                 },
                 facts.clone(),
             )

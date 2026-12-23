@@ -16,7 +16,7 @@
 //! as a helper that did not finish; it is never repeated.
 use super::{
     helper::{Helper, Ran},
-    mounter::{Mounter, WINDOW},
+    mounter::{Mounter, READDIR_SIZE, WINDOW},
 };
 use nix::libc;
 use std::{
@@ -45,7 +45,6 @@ const ATTRIBUTE_CACHE_SECONDS: u32 = 60;
 const REQUEST_TIMEOUT_SECONDS: u32 = 30;
 const SOFT_RETRIES: u32 = 6;
 /// `dsize=131072` and `readahead=64`.
-const READDIR_SIZE: u32 = 131_072;
 const READAHEAD: u32 = 64;
 const SERVER: &str = "127.0.0.1";
 

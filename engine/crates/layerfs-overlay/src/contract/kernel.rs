@@ -51,6 +51,9 @@ pub struct KernelObservation<T> {
     pub open_candidate: Option<OpenFile>,
     /// Original directory-open candidate; usable only after successful result.
     pub directory_candidate: Option<KernelDirectory>,
+    /// True when this observation added a kernel lookup reference on the
+    /// resolved inode (false when a caller-held lookup was reused or none was taken).
+    pub lookup_taken: bool,
 }
 
 /// Whether the kernel connection's logical admission has been revoked.

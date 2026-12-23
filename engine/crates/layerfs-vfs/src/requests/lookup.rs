@@ -139,6 +139,7 @@ impl KernelRead {
                 parent: decided.parent.clone().map(Into::into),
                 file: original.open_candidate,
                 directory: original.directory_candidate,
+                lookup_taken: original.lookup_taken,
                 original,
             }),
             Some(KernelReadDecision::Refused { refusal, .. }) => Err(*refusal),

@@ -78,6 +78,10 @@ pub(crate) struct Held {
 pub(crate) struct Table {
     /// Serials holding the export's one lookup reference (the root's is implicit).
     pub lookups: HashSet<u64>,
+    /// Held serial -> in-flight LOOKUPs expecting to reuse its reference.
+    /// Collection skips these so `collect_excess` cannot drop the reference
+    /// between reading `table` and `entry_taken_with`.
+    pub lookup_claims: HashMap<u64, usize>,
     /// Shared invalidation marker for each in-flight leaf reacquisition.
     pub leaf_recoveries: HashMap<u64, Arc<std::sync::atomic::AtomicBool>>,
     /// Directory serial -> the parent it was last seen under.

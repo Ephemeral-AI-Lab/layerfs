@@ -5,11 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Largest write and read the export negotiates: FSINFO's `wtmax`/`rtmax`
-/// (`layerfs_nfs::TRANSFER_WINDOW`, 256 KiB = one engine write window) and the
-/// `rsize`/`wsize` it asks the host client to mount with. One source: the
-/// receipt, the mount options and FSINFO cannot drift apart.
+/// Largest write, read and directory reply the export negotiates: FSINFO's
+/// `wtmax`/`rtmax` (`layerfs_nfs::TRANSFER_WINDOW`, 256 KiB = one engine write
+/// window), `dtpref` (`layerfs_nfs::DIRECTORY_PREFERENCE`, 128 KiB), and the
+/// `rsize`/`wsize`/`dsize` it asks the host client to mount with. One source:
+/// the receipt, the mount options and FSINFO cannot drift apart.
 pub(super) const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
+pub(super) const READDIR_SIZE: u32 = layerfs_nfs::DIRECTORY_PREFERENCE;
 
 /// One mode-preserving chmod of each path below `root`, through the host's
 /// NFS client, in order and at most once each. A symbolic link (chmod would
@@ -82,7 +84,7 @@ impl Mounter {
             // `rsize`/`wsize` ask for the window FSINFO declares; the client
             // clamps to the smaller of the two.
             let options = format!(
-                "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
+                "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},dsize={READDIR_SIZE},readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
             );
             Self {
                 mount: helper(&["/sbin/mount_nfs", "-o", &options, "127.0.0.1:/", "{dir}"]),

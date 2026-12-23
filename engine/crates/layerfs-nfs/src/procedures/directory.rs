@@ -184,7 +184,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         };
     let handle = claim.handle();
     let mut entries = Entries {
-        out: Writer::with_capacity(request.budget.min(64 * 1024)),
+        out: Writer::with_capacity(request.budget.min(crate::TRANSFER_WINDOW as usize)),
         used: FIXED,
         budget: request.budget,
         plus: request.plus,

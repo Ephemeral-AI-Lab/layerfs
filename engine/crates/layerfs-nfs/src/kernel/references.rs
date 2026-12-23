@@ -7,12 +7,43 @@ use crate::protocol::{attributes::Status, handle::HandleError};
 use layerfs_content::{filesystem::PathName, object::inode_leaf::InodeKind};
 use layerfs_vfs::{requests::KernelRead, KernelReadOperation, ViewStat};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
+
+/// Pins a held `serial` against LRU collection while an in-flight LOOKUP
+/// reuses its lookup reference.
+pub(crate) struct LookupClaim<'a> {
+    kernel: &'a Kernel,
+    serial: u64,
+}
+impl<'a> LookupClaim<'a> {
+    fn take(kernel: &'a Kernel, table: &mut Table, serial: u64) -> Self {
+        *table.lookup_claims.entry(serial).or_default() += 1;
+        Self { kernel, serial }
+    }
+    fn release(self, table: &mut Table) {
+        release_lookup_claim(&mut table.lookup_claims, self.serial);
+        std::mem::forget(self);
+    }
+}
+impl Drop for LookupClaim<'_> {
+    fn drop(&mut self) {
+        let mut table = self.kernel.table();
+        release_lookup_claim(&mut table.lookup_claims, self.serial);
+    }
+}
+fn release_lookup_claim(claims: &mut HashMap<u64, usize>, serial: u64) {
+    if let Some(users) = claims.get_mut(&serial) {
+        *users -= 1;
+        if *users == 0 {
+            claims.remove(&serial);
+        }
+    }
+}
 
 impl Kernel {
     /// The serial a client handle names, restoring a collected reference.
@@ -127,7 +158,11 @@ impl Kernel {
                 self.observe(
                     parent,
                     None,
-                    KernelReadOperation::Lookup { parent, name: path },
+                    KernelReadOperation::Lookup {
+                        parent,
+                        name: path,
+                        held: None,
+                    },
                 )
                 .map_err(|refused| refused.status)
             });
@@ -153,17 +188,36 @@ impl Kernel {
         self.unresolved.fetch_add(1, Ordering::Relaxed);
         Err(Status::Stale)
     }
+    pub(crate) fn claim_lookup(&self, table: &mut Table, serial: u64) -> LookupClaim<'_> {
+        LookupClaim::take(self, table, serial)
+    }
     /// A visit or mutation that decided `stat` as the entry `name` of
     /// `parent` took one engine lookup reference on it: the export keeps
     /// exactly one per serial, remembers the name and records a directory's
     /// parent. Beyond the bound, the least recently used are collected.
     pub(crate) fn entry_taken(&self, stat: &ViewStat, parent: u64, name: &[u8]) {
+        self.entry_taken_with(stat, parent, name, true, None);
+    }
+    pub(crate) fn entry_taken_with(
+        &self,
+        stat: &ViewStat,
+        parent: u64,
+        name: &[u8],
+        took_lookup: bool,
+        claim: Option<LookupClaim<'_>>,
+    ) {
         let (extra, collect) = {
             let mut table = self.table();
+            if let Some(claim) = claim {
+                claim.release(&mut table);
+            }
+            let root = stat.serial == self.root();
+            if !took_lookup && !root && !table.lookups.contains(&stat.serial) {
+                return;
+            }
             if stat.kind == InodeKind::Directory {
                 table.parents.insert(stat.serial, parent);
             }
-            let root = stat.serial == self.root();
             if !root {
                 let tick = table.tick();
                 table.used.insert(stat.serial, tick);
@@ -206,8 +260,12 @@ impl Kernel {
                     table.bind_name(named, stat.serial);
                 }
             }
-            let extra = root || !table.lookups.insert(stat.serial);
-            let collect = self.collect_excess(&mut table);
+            let extra = took_lookup && (root || !table.lookups.insert(stat.serial));
+            let collect = if took_lookup {
+                self.collect_excess(&mut table)
+            } else {
+                Vec::new()
+            };
             (extra, collect)
         };
         if extra {
@@ -367,6 +425,7 @@ fn collectable(table: &mut Table, keep: usize) -> Vec<u64> {
         .pinned_files()
         .chain(table.files.keys().copied())
         .chain(table.directories.values().map(|entry| entry.0))
+        .chain(table.lookup_claims.keys().copied())
         .chain(held_parents)
         .collect();
     let recent = table.tick.saturating_sub(RECENT_KEPT);

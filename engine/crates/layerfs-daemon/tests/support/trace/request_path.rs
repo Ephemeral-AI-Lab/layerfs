@@ -386,6 +386,7 @@ impl Rig {
         let operation = KernelReadOperation::Lookup {
             parent,
             name: name(child),
+            held: None,
         };
         let answer = self.read_visit(Kind::LookupMiss, parent, None, operation);
         assert_eq!(answer, Err(Refusal::Missing), "{child}");
@@ -395,6 +396,7 @@ impl Rig {
         let operation = KernelReadOperation::Lookup {
             parent,
             name: name(child),
+            held: None,
         };
         self.read_visit(Kind::Lookup, parent, None, operation)
             .unwrap_or_else(|refusal| panic!("lookup {child}: {refusal:?}"))

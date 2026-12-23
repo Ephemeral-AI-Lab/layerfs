@@ -89,7 +89,11 @@ impl Kernel {
                 let Ok(name) = PathName::from_bytes(&main) else {
                     return (bound, dead);
                 };
-                let lookup = KernelReadOperation::Lookup { parent, name };
+                let lookup = KernelReadOperation::Lookup {
+                    parent,
+                    name,
+                    held: None,
+                };
                 match self.observe(parent, None, lookup) {
                     Ok(answer) => {
                         self.entry_taken(&answer.stat, parent, &main);
