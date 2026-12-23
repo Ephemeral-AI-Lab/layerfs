@@ -206,7 +206,7 @@ fn a_tall_shrink_staircase_keeps_logarithmic_lookups_and_exact_bytes() {
     );
     let steps = (STEPS as f64).log2().ceil() as u64 + 1;
     assert!(
-        across.0 <= 8 + 33 * (steps + 1),
+        across.0 <= 8 + (READ_WINDOW as u64 / 4096 + 1) * (steps + 1),
         "read statements {} exceed a binary search per cell",
         across.0
     );

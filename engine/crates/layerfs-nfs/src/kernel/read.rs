@@ -25,6 +25,7 @@ pub(crate) struct Answer {
     pub parent: Option<ViewStat>,
     pub file: Option<u64>,
     pub directory: Option<u64>,
+    pub took_lookup: bool,
 }
 
 /// A read this export refused: the status its reply answers, and the fresh
@@ -108,6 +109,7 @@ impl Kernel {
                 parent: value.parent.clone(),
                 file: value.file.map(|file| file.owner_id()),
                 directory: value.directory.map(|directory| directory.owner_id()),
+                took_lookup: value.lookup_taken,
             }),
             // A refusal still carries the directory row its job read, when it
             // read one: fresh facts, not this export's last observation.
@@ -209,13 +211,30 @@ impl Kernel {
         name: &[u8],
     ) -> Result<(ViewStat, Option<ViewStat>), Refused> {
         let path = PathName::from_bytes(name).map_err(|_| Refused::plain(Status::Inval))?;
-        let lookup = KernelReadOperation::Lookup { parent, name: path };
+        let (known, claim) = {
+            let mut table = self.table();
+            match table.by_name.get(&(parent, name.to_vec())).copied() {
+                Some(serial) if serial == self.root() => (Some(serial), None),
+                Some(serial) if table.lookups.contains(&serial) => {
+                    let tick = table.tick();
+                    table.used.insert(serial, tick);
+                    let claim = self.claim_lookup(&mut table, serial);
+                    (Some(serial), Some(claim))
+                }
+                _ => (None, None),
+            }
+        };
+        let lookup = KernelReadOperation::Lookup {
+            parent,
+            name: path,
+            held: known,
+        };
         let answer = self.observe(parent, None, lookup).inspect_err(|refused| {
             refused.directory.iter().for_each(|row| self.observed(row));
         })?;
         answer.parent.iter().for_each(|row| self.observed(row));
-        // The deciding visit took one engine reference; keep exactly one.
-        self.entry_taken(&answer.stat, parent, name);
+        // Keep at most one engine reference for the resolved entry.
+        self.entry_taken_with(&answer.stat, parent, name, answer.took_lookup, claim);
         self.trace_main_file("LOOKUP", parent, name, answer.stat.serial, "Ok");
         Ok((answer.stat, answer.parent))
     }

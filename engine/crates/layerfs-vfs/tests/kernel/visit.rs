@@ -39,6 +39,7 @@ fn lookup(parent: u64, child: &str) -> KernelReadOperation {
     KernelReadOperation::Lookup {
         parent,
         name: name(child),
+        held: None,
     }
 }
 /// Everything a visit could leave behind: the Workspace row, the ownership

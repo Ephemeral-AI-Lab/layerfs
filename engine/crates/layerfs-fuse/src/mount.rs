@@ -87,7 +87,7 @@ pub(crate) fn attach(device: &OwnedFd, target: &Path, uid: u32, gid: u32) -> Res
     let data = format!(
         "fd={},rootmode=40000,user_id={uid},group_id={gid},allow_other,default_permissions,max_read={}",
         device.as_raw_fd(),
-        layerfs_overlay::READ_WINDOW
+        crate::dispatch::FUSE_WINDOW
     );
     mount(
         Some(SOURCE),
@@ -112,7 +112,7 @@ pub(crate) fn attach_user(
     let shared = if allow_other { "allow_other," } else { "" };
     let options = format!(
         "nosuid,nodev,noatime,{shared}default_permissions,fsname={SOURCE},max_read={}",
-        layerfs_overlay::READ_WINDOW
+        crate::dispatch::FUSE_WINDOW
     );
     crate::fusermount::mount(target, &options)
 }
@@ -299,7 +299,7 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         1
     };
     let refused = |_| io::Error::new(io::ErrorKind::Unsupported, "kernel profile limit refused");
-    let window = layerfs_overlay::READ_WINDOW as u32;
+    let window = crate::dispatch::FUSE_WINDOW as u32;
     config.set_max_write(window).map_err(refused)?;
     config.set_max_readahead(window).map_err(refused)?;
     config

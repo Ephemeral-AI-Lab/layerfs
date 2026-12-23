@@ -10,7 +10,7 @@ const RUN: i64 = RUN_BYTES as i64;
 /// One more than the pieces that can hold a byte of one read window; the
 /// literal LIMIT of `sql::PIECE_WINDOW`.
 const WINDOW_ROWS: usize = READ_WINDOW / CELL_BYTES + 2;
-const _: () = assert!(WINDOW_ROWS == 34);
+const _: () = assert!(WINDOW_ROWS == 66);
 
 /// One stored piece: `length` bytes of its layer from `offset` are the bytes
 /// of content root `source` from `source_offset`. It starts on a cell

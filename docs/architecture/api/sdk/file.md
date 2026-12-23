@@ -470,7 +470,7 @@ The scan finds non-overlapping matches from left to right. A plain edit
 requires exactly one match. `--replace-all` replaces all of them. The long
 form reports the count as `replaced` (1 for a plain edit). The short form
 shows it only when more than one match was replaced. The file is
-scanned and its tail shifted in 128 KiB windows. Replace-all keeps
+scanned and its tail shifted in 256 KiB windows. Replace-all keeps
 the byte offsets it needs to shift the tail ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
 
 A refused edit can help locate the intended text. For multiple matches the
@@ -478,7 +478,7 @@ message lists the first eight distinct starting lines (1-based), with
 `...` for more. `matches` counts non-overlapping occurrences, including
 repeats on the same line. For example, `aa` matches twice in `aaaa`.
 For no match it may show up to three numbered lines around the closest
-match, using the existing text preview. It must fit one 128 KiB read
+match, using the existing text preview. It must fit one 256 KiB read
 window. Tabs are shown as they are. When only one side ends its lines in
 CRLF, the message says `closest match (its lines end in CRLF)`, or `LF`.
 A tie or an exhausted search budget leaves the original message alone. These hints never select a replacement. The call log omits the
@@ -631,7 +631,7 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 Copies a path, a folder with everything in it, with `mv`'s path rules. New
 entries get new inode serials and keep their modes; a file seen twice (a
 hard link) becomes a link to its first copy, tracked in the private
-overlay's indexed records, not in memory; bytes are copied in 128 KiB
+overlay's indexed records, not in memory; bytes are copied in 256 KiB
 windows, binary or text alike, inside the Store: none pass through the
 caller.
 

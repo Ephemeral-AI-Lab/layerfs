@@ -201,3 +201,62 @@ fn commit_drain_reports_an_uncertain_close_without_attempting_it_again() {
     assert_eq!(fixture.watch.file_closes.lock().unwrap().len(), 1);
     fixture.finish();
 }
+
+#[test]
+fn worker_panic_returns_system_err_without_deadlocking_shutdown() {
+    use layerfs_nfs::protocol::xdr::Writer;
+
+    let fixture = Fixture::new("worker-panic");
+    let address = fixture.server.local_addr();
+    let handle = fixture.handle.clone();
+    fixture
+        .watch
+        .panic_next_read
+        .store(true, std::sync::atomic::Ordering::Release);
+
+    // Send NFSv3 READ (proc 6, always dispatched to worker_loop) on a dedicated
+    // client with a bounded timeout so an unguarded worker panic fails cleanly
+    // instead of hanging the test runner.
+    let (tx, rx) = mpsc::channel();
+    let h = handle.clone();
+    let caller = thread::spawn(move || {
+        let mut c = Client::connect(address, UID, GID);
+        let mut args = Writer::new();
+        args.opaque(&h).u64(0).u32(3);
+        let (accept, _) = c.call(client::NFS, 6, args.as_bytes());
+        let follow_up = c.read(&h, 0, 3);
+        let _ = tx.send((accept, follow_up));
+    });
+
+    let outcome = rx.recv_timeout(Duration::from_secs(3));
+    if let Ok((accept, follow_up)) = outcome {
+        assert_eq!(accept, 5, "expected RPC SYSTEM_ERR (5) on worker panic");
+        assert_eq!(
+            follow_up.unwrap(),
+            (b"abc".to_vec(), true),
+            "connection and worker pool must keep serving after a worker panic"
+        );
+        caller.join().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = fixture.server;
+        drop(fixture.writer);
+        let stopper = thread::spawn(move || {
+            let released = server.stop();
+            let _ = done_tx.send(released);
+        });
+        let released = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Server::stop() deadlocked in drain_inflight after worker panic");
+        stopper.join().unwrap();
+        let (_, held) = fixture.rig.stop(released);
+        assert_eq!(held, 0);
+        fs::remove_dir_all(fixture.path).unwrap();
+    } else {
+        // Parent bug reproduced: worker panicked without replying or decrementing inflight.
+        // Do NOT block in Server::stop() on the buggy parent (it deadlocks forever);
+        // clean up temp dir and fail with diagnostic.
+        let _ = fs::remove_dir_all(&fixture.path);
+        std::mem::forget(fixture.server);
+        panic!("worker panic produced no SYSTEM_ERR reply within 3s (inflight leaked / shutdown would deadlock)");
+    }
+}

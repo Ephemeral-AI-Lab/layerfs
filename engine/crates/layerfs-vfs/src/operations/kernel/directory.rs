@@ -11,9 +11,10 @@
 //! names that reply sends and not for the rest of the window, so those counts
 //! follow the tree's depth and the reply's size and not the number of listed
 //! names. What those batches
-//! do not cover is per entry and unchanged here: a non-inline metadata root,
-//! a listed subdirectory's child-directory count, and a symlink's target are
-//! still read once for each entry that needs them. The request then fills its
+//! do not cover is per entry and unchanged here: a non-inline metadata root
+//! and a symlink's target are still read once for each entry that needs them;
+//! listed subdirectories' child-directory counts are batched across the reply.
+//! The request then fills its
 //! reply and a publishing visit records exactly the accepted names. Nothing
 //! is held between the two visits or after the reply.
 use crate::{BaseView, SourceView, ViewStat, Workspace, WorkspaceError, WorkspaceResult};
@@ -25,7 +26,12 @@ use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage,
     KernelMount, Overlay, OverlayError, OverlayResult, PAGE_ROWS,
 };
-use std::{collections::BTreeMap, collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KernelDirectoryEntry {
@@ -271,8 +277,8 @@ impl KernelDirectoryWindow {
     /// will not send. Those batches are not the whole
     /// cost of an entry:
     /// [`base_facts`] still reads an inherited inode's non-inline metadata
-    /// root, a listed subdirectory's child-directory count and a symlink's
-    /// target once per entry that needs them, as the base route always did.
+    /// root and a symlink's target once per entry that needs them, while listed
+    /// subdirectories' child-directory counts are derived in batches.
     pub fn finish_with(
         self,
         base: Option<&BaseView>,
@@ -295,12 +301,15 @@ impl KernelDirectoryWindow {
             Some(base) if merged.is_none() || undecided => Some(base.at(page.source().root())?),
             _ => None,
         };
-        let listing = match (merged, base.as_deref()) {
-            (Some(listing), _) => listing,
+        let (listing, known_values) = match (merged, base.as_deref()) {
+            (Some(listing), _) => (listing, None),
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
-            (_, Some(base)) => listing(base, &page, merge(base, &page)?)?.listing,
+            (_, Some(base)) => {
+                let kinds = listing(base, &page, merge(base, &page)?)?;
+                (kinds.listing, Some(kinds.values))
+            }
             (_, None) => {
                 return Err(
                     ContentError::InvalidRecord("kernel directory window without its base").into(),
@@ -333,7 +342,7 @@ impl KernelDirectoryWindow {
         };
         if attributes {
             if let Some(base) = base.as_deref() {
-                facts(base, &page, &mut entries)?;
+                facts(base, &page, &mut entries, known_values.as_ref())?;
             }
         }
         let attribute_scope = if attributes && !has_merged_names {
@@ -375,6 +384,7 @@ fn facts(
     base: &BaseView,
     page: &KernelDirectoryPage,
     entries: &mut [KernelDirectoryEntry],
+    known: Option<&BTreeMap<u64, InodeValue>>,
 ) -> WorkspaceResult<()> {
     let mut seen = BTreeSet::new();
     let inherited: Vec<u64> = entries
@@ -383,13 +393,20 @@ fn facts(
         .map(|entry| entry.serial)
         .filter(|serial| seen.insert(*serial))
         .collect();
-    let found = inherited_values(base, page, entries, &inherited)?;
+    let found = inherited_values(base, page, entries, &inherited, known)?;
+    let dir_values: Vec<InodeValue> = entries
+        .iter()
+        .filter(|entry| entry.stat.is_none() && local_row(page, entry.serial).is_none())
+        .filter_map(|entry| found.get(&entry.serial).copied())
+        .filter(|value| value.kind == InodeKind::Directory)
+        .collect();
+    let subdir_counts = base.subdirs_batch(&dir_values)?;
     for entry in entries.iter_mut().filter(|entry| entry.stat.is_none()) {
         entry.stat = Some(match local_row(page, entry.serial) {
             Some(row) => ViewStat::from(row.clone()),
             None => {
                 let value = *found.get(&entry.serial).ok_or(ContentError::PathNotFound)?;
-                base_facts(base, entry.serial, value)?
+                base_facts(base, entry.serial, value, &subdir_counts)?
             }
         });
     }
@@ -417,13 +434,17 @@ fn inode_values(base: &BaseView, serials: &[u64]) -> WorkspaceResult<BTreeMap<u6
 /// The base values of the window's inherited serials, in one batch inode
 /// demand for each level of the inode tree the cache does not already answer,
 /// after one length demand remembered the window's ordinary file lengths.
-fn inherited_values(
+fn inherited_values<'k>(
     base: &BaseView,
     page: &KernelDirectoryPage,
     entries: &[KernelDirectoryEntry],
     serials: &[u64],
-) -> WorkspaceResult<BTreeMap<u64, InodeValue>> {
-    let values = inode_values(base, serials)?;
+    known: Option<&'k BTreeMap<u64, InodeValue>>,
+) -> WorkspaceResult<Cow<'k, BTreeMap<u64, InodeValue>>> {
+    let values = match known {
+        Some(values) => Cow::Borrowed(values),
+        None => Cow::Owned(inode_values(base, serials)?),
+    };
     // Every ordinary file's length, in directory listing order, from the one
     // demand this window makes.
     let roots: Vec<ObjectId> = serials
@@ -457,14 +478,22 @@ fn inherited_values(
 }
 /// The facts of one inherited name: its base inode, the metadata every
 /// attribute carries, its content length and, for a directory, the count its
-/// POSIX link count is derived from. The metadata root, a directory's child
-/// directory count and a symlink's target are read here one entry at a time:
-/// the base has no batch port for them, and this route adds none.
-fn base_facts(base: &BaseView, serial: u64, value: InodeValue) -> WorkspaceResult<ViewStat> {
+/// POSIX link count is derived from. The metadata root and a symlink's target
+/// are read here one entry at a time; subdirectory counts come from
+/// `subdir_counts` when batched.
+fn base_facts(
+    base: &BaseView,
+    serial: u64,
+    value: InodeValue,
+    subdir_counts: &BTreeMap<ObjectId, u64>,
+) -> WorkspaceResult<ViewStat> {
     let stat =
         base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
     let subdirs = match stat.value.kind {
-        InodeKind::Directory => base.subdirs(stat.value)?,
+        InodeKind::Directory => match subdir_counts.get(&stat.value.content_root) {
+            Some(&count) => count,
+            None => base.subdirs(stat.value)?,
+        },
         _ => 0,
     };
     Ok(ViewStat::of_base(stat, subdirs))
@@ -497,7 +526,7 @@ fn memory_stat(
     if let Some(row) = local_row(page, serial) {
         return Some(ViewStat::from(row.clone()));
     }
-    base_facts(base, serial, *value?).ok()
+    base_facts(base, serial, *value?, &BTreeMap::new()).ok()
 }
 /// One window's listed names over `base`, before their kinds and facts.
 struct MergedNames {

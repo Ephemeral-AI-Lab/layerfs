@@ -12,8 +12,233 @@ use layerfs_content::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex},
+    ops::Range,
+    sync::{Arc, Condvar, Mutex, Weak},
+    thread::{self, JoinHandle},
 };
+
+pub(crate) struct PrefetchJob {
+    pub(crate) source: Arc<dyn layerfs_content::AuthenticatedObjects + Send + Sync>,
+    pub(crate) cache: Weak<CanonicalCache>,
+    pub(crate) stream: crate::base::streams::StreamId,
+    pub(crate) state: layerfs_content::file::mapping::FileState,
+    pub(crate) range: Range<u64>,
+}
+
+struct PrefetchQueue {
+    pending: Option<PrefetchJob>,
+    active: Option<(ObjectId, Range<u64>)>,
+    sync_active: Vec<(u64, thread::ThreadId, ObjectId, Range<u64>)>,
+    next_sync_id: u64,
+    closed: bool,
+    worker_exited: bool,
+}
+
+pub(crate) struct SyncGuard {
+    queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>,
+    id: u64,
+}
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        let (lock, _, done) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            q.sync_active.retain(|(id, _, _, _)| *id != self.id);
+        }
+        done.notify_all();
+    }
+}
+
+pub(crate) struct Prefetcher {
+    queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+impl Prefetcher {
+    fn new() -> Self {
+        Self {
+            queue: Arc::new((
+                Mutex::new(PrefetchQueue {
+                    pending: None,
+                    active: None,
+                    sync_active: Vec::new(),
+                    next_sync_id: 0,
+                    closed: false,
+                    worker_exited: false,
+                }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
+            thread: Mutex::new(None),
+        }
+    }
+    pub(crate) fn register_sync(&self, root: ObjectId, range: Range<u64>) -> SyncGuard {
+        let (lock, _, _) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        q.next_sync_id = q.next_sync_id.wrapping_add(1);
+        let id = q.next_sync_id;
+        q.sync_active
+            .push((id, thread::current().id(), root, range));
+        SyncGuard {
+            queue: self.queue.clone(),
+            id,
+        }
+    }
+    pub(crate) fn try_schedule(&self, job: PrefetchJob) -> bool {
+        let (lock, wake, _) = &*self.queue;
+        {
+            let q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            if q.closed || q.worker_exited || q.pending.is_some() || q.active.is_some() {
+                return false;
+            }
+        }
+        {
+            let mut slot = self
+                .thread
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if slot.as_ref().is_some_and(JoinHandle::is_finished) {
+                if let Some(handle) = slot.take() {
+                    drop(handle.join());
+                }
+                retire_worker(&self.queue);
+                return false;
+            }
+            if slot.is_none() {
+                let queue = self.queue.clone();
+                match thread::Builder::new()
+                    .name("layerfs-vfs-prefetch".into())
+                    .spawn(move || prefetch_loop(queue))
+                {
+                    Ok(handle) => *slot = Some(handle),
+                    Err(_) => return false,
+                }
+            }
+        }
+        let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        if q.closed || q.worker_exited || q.pending.is_some() || q.active.is_some() {
+            return false;
+        }
+        q.pending = Some(job);
+        drop(q);
+        wake.notify_one();
+        true
+    }
+    pub(crate) fn wait_if_covering(&self, root: ObjectId, start: u64, end: u64) {
+        let me = thread::current().id();
+        let (lock, _, done) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !q.closed {
+            let covers_active = q
+                .active
+                .as_ref()
+                .is_some_and(|(r, range)| *r == root && range.start < end && start < range.end);
+            let covers_pending = q.pending.as_ref().is_some_and(|job| {
+                job.stream.root == root && job.range.start < end && start < job.range.end
+            });
+            let covers_sync = q.sync_active.iter().any(|(_, tid, r, range)| {
+                *tid != me && *r == root && range.start < end && start < range.end
+            });
+            if !covers_active && !covers_pending && !covers_sync {
+                break;
+            }
+            q = done.wait(q).unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+impl Drop for Prefetcher {
+    fn drop(&mut self) {
+        let (lock, wake, done) = &*self.queue;
+        {
+            let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            q.closed = true;
+            q.pending = None;
+        }
+        wake.notify_all();
+        done.notify_all();
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                drop(handle.join());
+            }
+        }
+    }
+}
+
+fn retire_worker(queue: &(Mutex<PrefetchQueue>, Condvar, Condvar)) {
+    let (lock, _, done) = queue;
+    let dropped = {
+        let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        q.worker_exited = true;
+        q.active = None;
+        q.pending.take()
+    };
+    done.notify_all();
+    drop(dropped);
+}
+
+fn prefetch_loop(queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>) {
+    // Once the single worker exits (including panic unwind), reject further
+    // async jobs and wake all waiters so foreground reads fall back to sync/demand.
+    struct WorkerGuard<'a>(&'a (Mutex<PrefetchQueue>, Condvar, Condvar));
+    impl Drop for WorkerGuard<'_> {
+        fn drop(&mut self) {
+            retire_worker(self.0);
+        }
+    }
+    struct ActiveGuard<'a>(&'a (Mutex<PrefetchQueue>, Condvar, Condvar));
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            if thread::panicking() {
+                retire_worker(self.0);
+                return;
+            }
+            let (lock, _, done) = self.0;
+            {
+                let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                q.active = None;
+            }
+            done.notify_all();
+        }
+    }
+    let _worker = WorkerGuard(&queue);
+    let (lock, wake, _) = &*queue;
+    loop {
+        let job = {
+            let mut q = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if q.closed {
+                    return;
+                }
+                if let Some(job) = q.pending.take() {
+                    q.active = Some((job.stream.root, job.range.clone()));
+                    break job;
+                }
+                q = wake.wait(q).unwrap_or_else(|poison| poison.into_inner());
+            }
+        };
+        let _active = ActiveGuard(&queue);
+        if let Some(cache) = job.cache.upgrade() {
+            let planned = job.range.end;
+            let client = crate::CanonicalClient::with_cache(job.source, None, cache.clone());
+            match client.read_ahead(job.state, job.range.clone()) {
+                Ok(stop) => {
+                    if let Ok(mut state) = cache.state.lock() {
+                        state.streams.stopped(job.stream, planned, 0, stop);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut state) = cache.state.lock() {
+                        state.streams.failed(job.stream, planned, job.range.start);
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub(crate) struct State {
     pub(crate) cache: Cache,
@@ -37,6 +262,8 @@ pub struct CanonicalCache {
     /// Inode values walks of an inode table checked, by table and serial,
     /// within their own fixed share of this allowance (#287).
     pub(crate) inodes: crate::base::inode_memo::InodeMemo,
+    /// Bounded single-slot background prefetcher for double-buffered sequential reads.
+    pub(crate) prefetcher: Prefetcher,
 }
 impl CanonicalCache {
     /// Selects one allowance, shared across all clients retaining this owner.
@@ -58,6 +285,7 @@ impl CanonicalCache {
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
             inodes: crate::base::inode_memo::InodeMemo::new(bytes),
+            prefetcher: Prefetcher::new(),
         }
     }
     /// Cumulative shared-owner counters and current logical cache charge.

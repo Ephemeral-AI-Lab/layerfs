@@ -456,6 +456,7 @@ fn lookup(child: &str) -> KernelReadOperation {
     KernelReadOperation::Lookup {
         parent: 1,
         name: name(child),
+        held: None,
     }
 }
 /// One LOOKUP in the root as one owner job, which asks the provider nothing.

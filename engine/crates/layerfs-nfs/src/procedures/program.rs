@@ -20,21 +20,19 @@ use layerfs_overlay::READ_WINDOW;
 pub const PROGRAM: u32 = 100_003;
 pub const VERSION: u32 = 3;
 /// Largest READ or WRITE payload one call transfers, and what FSINFO declares
-/// as `rtmax/rtpref/wtmax/wtpref`. It is exactly one engine write window
-/// (`layerfs_overlay::WRITE_WINDOW`, asserted below): a WRITE of this size is
-/// one owner job — one SQLite transaction and one publication — instead of a
-/// loop of window jobs. A READ of it is filled from consecutive
-/// `READ_WINDOW` windows inside this one call, so the engine never holds or
-/// reads more than one read window for it.
+/// as `rtmax/rtpref/wtmax/wtpref`. It equals both `WRITE_WINDOW` and
+/// `READ_WINDOW` (asserted below), so one 256 KiB WRITE or READ call is one
+/// owner job.
 ///
 /// 256 KiB, not larger: a macOS NFSv3 client sets its `nfsbuf` I/O block from
 /// `max(rsize, wsize)`, and a wider one makes every small write of an
 /// unshrunk page pool cost proportionally more in its own kernel (measured:
 /// 4-byte writes 12 µs at 128 KiB, 18 µs at 256 KiB, 57 µs at 1 MiB — #77).
 pub const TRANSFER_WINDOW: u32 = 256 * 1024;
-// One transfer, one write job: the arithmetic that makes a 256 KiB WRITE one
-// transaction cannot drift from the engine's window.
+// One transfer, one write/read job: the arithmetic that makes a 256 KiB call
+// one owner job cannot drift from the engine's windows.
 const _: () = assert!(TRANSFER_WINDOW as usize == layerfs_overlay::WRITE_WINDOW);
+const _: () = assert!(TRANSFER_WINDOW as usize == READ_WINDOW);
 /// Procedure names by number, for diagnostics.
 pub const PROCEDURES: [&str; 22] = [
     "NULL",
@@ -69,8 +67,9 @@ const DECLARED_FILES: u64 = 1 << 30;
 const BLOCK_BYTES: u64 = 4096;
 /// FSINFO properties: FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME.
 const PROPERTIES: u32 = 0x01 | 0x02 | 0x08 | 0x10;
-/// Preferred READDIR reply size the client is told to ask for.
-const DIRECTORY_PREFERENCE: u32 = 32 * 1024;
+/// Preferred READDIR/READDIRPLUS reply size the client is told to ask for,
+/// matching the macOS mount's `dsize=131072`.
+pub const DIRECTORY_PREFERENCE: u32 = 128 * 1024;
 
 /// The export's fixed answers.
 #[derive(Clone, Copy, Debug)]
@@ -191,11 +190,8 @@ pub fn call(
             let serial = handle(kernel, arguments).map_err(garbage)?;
             let offset = arguments.u64().map_err(garbage)?;
             let count = arguments.u32().map_err(garbage)?;
-            match serial.and_then(|serial| read(kernel, serial, offset, count)) {
-                Ok((data, eof)) => {
-                    out.u32(Status::Ok.code()).bool(false);
-                    out.u32(data.len() as u32).bool(eof).opaque(&data);
-                }
+            match serial {
+                Ok(serial) => read_into_xdr(kernel, serial, offset, count, out),
                 Err(status) => {
                     out.u32(status.code()).bool(false);
                 }
@@ -275,34 +271,69 @@ fn handle(kernel: &Kernel, arguments: &mut Reader<'_>) -> Result<Result<u64, Sta
     let bytes = arguments.opaque(FHSIZE)?;
     Ok(kernel.decode(bytes))
 }
-/// READ of up to one transfer window: consecutive engine windows fill it, so
-/// one call carries `TRANSFER_WINDOW` (256 KiB) while the engine reads and holds one `READ_WINDOW`
-/// at a time. The last window may be short (its file ended, or its engine call
-/// failed after earlier windows were read), which is the short read RFC 1813
-/// allows.
-fn read(kernel: &Kernel, serial: u64, offset: u64, count: u32) -> Result<(Vec<u8>, bool), Status> {
+/// READ of up to one transfer window written directly into the XDR reply
+/// buffer: consecutive `READ_WINDOW` engine windows fill it in place without
+/// an intermediate transfer-sized buffer. A window failure after earlier bytes
+/// were read answers a short read (`eof = false`) per RFC 1813.
+fn read_into_xdr(kernel: &Kernel, serial: u64, offset: u64, count: u32, out: &mut Writer) {
+    read_windows_into_xdr(offset, count, out, |at, want, buf| {
+        kernel.read_into(serial, at, want, buf)
+    });
+}
+pub(crate) fn read_windows_into_xdr<F>(
+    offset: u64,
+    count: u32,
+    out: &mut Writer,
+    mut read_window: F,
+) where
+    F: FnMut(u64, u32, &mut Vec<u8>) -> Result<bool, Status>,
+{
     let target = count.min(TRANSFER_WINDOW) as usize;
-    let mut data = Vec::with_capacity(target);
-    loop {
-        let want = (target - data.len()).min(READ_WINDOW) as u32;
-        let at = offset.checked_add(data.len() as u64).ok_or(Status::FBig)?;
-        let (window, eof) = match kernel.read(serial, at, want) {
-            Ok(read) => read,
-            Err(status) => {
-                // A window the file did serve is answered as a short read.
-                if !data.is_empty() {
-                    return Ok((data, false));
-                }
-                return Err(status);
+    let saved = out.len();
+    out.reserve(target + 24);
+    out.u32(Status::Ok.code()).bool(false);
+    let count_pos = out.len();
+    out.u32(0); // count placeholder
+    let eof_pos = out.len();
+    out.bool(false); // eof placeholder
+    let len_pos = out.len();
+    out.u32(0); // opaque length placeholder
+    let data_start = out.len();
+    let eof = loop {
+        let filled_so_far = out.len() - data_start;
+        let want = (target - filled_so_far).min(READ_WINDOW) as u32;
+        let Some(at) = offset.checked_add(filled_so_far as u64) else {
+            if filled_so_far > 0 {
+                break false;
             }
+            out.truncate(saved);
+            out.u32(Status::FBig.code()).bool(false);
+            return;
         };
-        let filled = window.len();
-        data.extend_from_slice(&window);
-        // A window short of what was asked ends the file or the fill.
-        if eof || filled < want as usize || data.len() >= target {
-            return Ok((data, eof));
+        let before = out.len();
+        match read_window(at, want, out.raw_mut()) {
+            Ok(window_eof) => {
+                let got = out.len() - before;
+                if window_eof || got < want as usize || (out.len() - data_start) >= target {
+                    break window_eof;
+                }
+            }
+            Err(status) => {
+                if filled_so_far > 0 {
+                    out.truncate(before);
+                    break false;
+                }
+                out.truncate(saved);
+                out.u32(status.code()).bool(false);
+                return;
+            }
         }
-    }
+    };
+    let total = out.len() - data_start;
+    out.patch_u32(count_pos, total as u32);
+    out.patch_u32(eof_pos, u32::from(eof));
+    out.patch_u32(len_pos, total as u32);
+    out.finish_pad(total);
 }
 /// FSSTAT, FSINFO and PATHCONF results after the object's attributes.
 fn filesystem(procedure: u32, out: &mut Writer) {

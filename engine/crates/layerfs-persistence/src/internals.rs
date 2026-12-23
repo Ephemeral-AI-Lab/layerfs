@@ -58,6 +58,12 @@ pub fn checkpointer_failure(handles: &crate::SqliteHandles) -> Option<String> {
     handles.checkpoint_failure()
 }
 
+/// Reads back the live `(mmap_size, cache_size)` PRAGMA values on `handles`'s
+/// underlying SQLite connection.
+pub fn sqlite_mmap_and_cache(handles: &crate::SqliteHandles) -> Result<(i64, i64), BackendError> {
+    handles.storage.session.mmap_and_cache()
+}
+
 /// One shipped upgrade step's data: `(from, to, raw encodings, variants)`.
 pub type StepData = (i64, i64, &'static [(i64, i64)], &'static [&'static str]);
 

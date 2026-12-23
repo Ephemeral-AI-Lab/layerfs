@@ -8,4 +8,5 @@ mod read_ahead;
 mod recognize;
 mod shared_cache_client;
 mod sibling_lengths;
+mod stream_identity;
 mod verified_fetch;

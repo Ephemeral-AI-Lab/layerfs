@@ -18,11 +18,13 @@
 #![forbid(unsafe_code)]
 
 pub mod apple_double;
+#[doc(hidden)]
+pub mod internals;
 pub mod kernel;
 pub(crate) mod procedures;
 pub mod protocol;
 mod server;
 
 pub use kernel::Released;
-pub use procedures::program::TRANSFER_WINDOW;
+pub use procedures::program::{DIRECTORY_PREFERENCE, TRANSFER_WINDOW};
 pub use server::{Count, ExportConfig, Refresher, Server};

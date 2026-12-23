@@ -31,6 +31,7 @@ pub enum Accept {
     },
     ProcedureUnavailable,
     GarbageArguments,
+    SystemErr,
 }
 /// The caller's identity as AUTH_UNIX states it. AUTH_NONE has none.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -88,6 +89,10 @@ impl Records {
             buffer: Vec::new(),
             valid: 0,
         }
+    }
+    /// Whether at least one fragment header is already buffered from the last read.
+    pub fn has_buffered(&self) -> bool {
+        self.valid >= 4
     }
     /// Reads one whole record (all fragments), bounded by [`RECORD_LIMIT`].
     /// `Ok(None)` is an orderly end of stream before a record started.
@@ -240,6 +245,36 @@ pub fn write_record(stream: &mut impl Write, reply: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads the transaction id (`xid`) of an ONC RPC v2 CALL record, if present.
+pub fn peek_xid(record: &[u8]) -> Option<u32> {
+    if record.len() < 12 {
+        return None;
+    }
+    let kind = u32::from_be_bytes(record[4..8].try_into().ok()?);
+    let rpcvers = u32::from_be_bytes(record[8..12].try_into().ok()?);
+    if kind != CALL || rpcvers != 2 {
+        return None;
+    }
+    Some(u32::from_be_bytes(record[0..4].try_into().ok()?))
+}
+
+/// Reads `(program, version, procedure)` from a valid ONC RPC v2 CALL record
+/// without decoding credentials, for dispatch classification before parsing.
+pub fn peek_call_key(record: &[u8]) -> Option<(u32, u32, u32)> {
+    if record.len() < 24 {
+        return None;
+    }
+    let kind = u32::from_be_bytes(record[4..8].try_into().ok()?);
+    let rpcvers = u32::from_be_bytes(record[8..12].try_into().ok()?);
+    if kind != CALL || rpcvers != 2 {
+        return None;
+    }
+    let program = u32::from_be_bytes(record[12..16].try_into().ok()?);
+    let version = u32::from_be_bytes(record[16..20].try_into().ok()?);
+    let procedure = u32::from_be_bytes(record[20..24].try_into().ok()?);
+    Some((program, version, procedure))
+}
+
 /// Decodes the call header; the returned reader is positioned at the arguments.
 pub fn parse_call(record: &[u8]) -> Result<(Call, Reader<'_>), Refused> {
     let mut reader = Reader::new(record);
@@ -319,6 +354,7 @@ pub fn accepted(xid: u32, status: Accept) -> Writer {
         Accept::ProgramMismatch { low, high } => reply.u32(2).u32(low).u32(high),
         Accept::ProcedureUnavailable => reply.u32(3),
         Accept::GarbageArguments => reply.u32(4),
+        Accept::SystemErr => reply.u32(5),
     };
     reply
 }

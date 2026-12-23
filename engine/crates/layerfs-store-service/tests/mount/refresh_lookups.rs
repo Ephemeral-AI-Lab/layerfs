@@ -192,6 +192,7 @@ fn refresh_lookups() {
                     KernelReadOperation::Lookup {
                         parent: *parent,
                         name: name.clone(),
+                        held: None,
                     },
                     facts.clone(),
                 )

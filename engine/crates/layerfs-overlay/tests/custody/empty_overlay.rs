@@ -43,6 +43,7 @@ fn fresh_mount_reaches_first_read_without_a_write_attempt_and_has_parity() {
     )
     .unwrap();
     assert_eq!(db.profile().cache_size, -4096);
+    assert_eq!(db.profile().page_size, 16384);
 
     db.open_workspace([7; 32]).unwrap();
     let mount = db.create_kernel_mount(1).unwrap();
@@ -352,4 +353,71 @@ fn rolled_back_first_write_restores_empty_overlay_hint() {
     db.close_kernel_directory(mount, 1, dir.owner_id()).unwrap();
     db.release_base_source(source).unwrap();
     db.close().unwrap();
+}
+
+#[test]
+fn unbounded_overlay_uses_16k_pages_explicit_quota_uses_4k_and_templates_accept_both() {
+    let temp = Temp::new();
+    let template_16k = temp.0.join("template-16k.sqlite");
+    let db_16k = Overlay::create(
+        &template_16k,
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(db_16k.profile().page_size, 16384);
+    db_16k.close_database_file().unwrap();
+
+    let copy_unbounded = Overlay::copy_template_observed(
+        &temp.0.join("copy-unbounded.sqlite"),
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: None,
+        },
+        &template_16k,
+    )
+    .result
+    .unwrap();
+    assert_eq!(copy_unbounded.profile().page_size, 16384);
+    copy_unbounded.close_database().unwrap();
+
+    let copy_bounded_from_16k = Overlay::copy_template_observed(
+        &temp.0.join("copy-bounded-from-16k.sqlite"),
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: Some(64),
+        },
+        &template_16k,
+    )
+    .result
+    .unwrap();
+    assert_eq!(copy_bounded_from_16k.profile().page_size, 16384);
+    copy_bounded_from_16k.close_database().unwrap();
+
+    let template_4k = temp.0.join("template-4k.sqlite");
+    let db_4k = Overlay::create(
+        &template_4k,
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: Some(32),
+        },
+    )
+    .unwrap();
+    assert_eq!(db_4k.profile().page_size, 4096);
+    db_4k.close_database_file().unwrap();
+
+    let copy_unbounded_from_4k = Overlay::copy_template_observed(
+        &temp.0.join("copy-unbounded-from-4k.sqlite"),
+        ProfileConfig {
+            pager_kib: 4096,
+            max_pages: None,
+        },
+        &template_4k,
+    )
+    .result
+    .unwrap();
+    assert_eq!(copy_unbounded_from_4k.profile().page_size, 4096);
+    copy_unbounded_from_4k.close_database().unwrap();
 }

@@ -1,6 +1,6 @@
 //! XDR, RPC record marking, call headers and file handles through the public
 //! API, and the export's transfer window: 256 KiB per call, one engine write
-//! window and two bounded read windows.
+//! window and one engine read window.
 use crate::client;
 use crate::rig;
 use crate::spy;
@@ -11,7 +11,7 @@ use layerfs_nfs::{
         rpc::{parse_call, write_record, Records, Refused, RECORD_LIMIT},
         xdr::{opaque_size, Reader, Writer},
     },
-    TRANSFER_WINDOW,
+    DIRECTORY_PREFERENCE, TRANSFER_WINDOW,
 };
 use std::{
     fs,
@@ -62,6 +62,21 @@ fn xdr_round_trips_with_padding() {
         Reader::new(&[0, 0, 0, 2]).bool().is_err(),
         "a bool is 0 or 1"
     );
+
+    let mut streamed = Writer::new();
+    streamed.u32(9).reserve(16);
+    let patch_at = streamed.len();
+    streamed.u32(0);
+    streamed.raw_mut().extend_from_slice(b"hello");
+    streamed.finish_pad(5);
+    streamed.patch_u32(patch_at, 5);
+    streamed.u32(99);
+    streamed.truncate(4 + opaque_size(5));
+    let raw = streamed.into_bytes();
+    let mut reader = Reader::new(&raw);
+    assert_eq!(reader.u32(), Ok(9));
+    assert_eq!(reader.opaque(5), Ok(&b"hello"[..]));
+    assert_eq!(reader.remaining(), 0);
 }
 
 #[test]
@@ -579,7 +594,8 @@ fn fsinfo_declares_the_transfer_window_over_bounded_engine_windows() {
     let (rtmax, rtpref, wtmax, wtpref, dtpref, properties) = fsinfo(&mut c, &root);
     assert_eq!((rtmax, rtpref), (TRANSFER_WINDOW, TRANSFER_WINDOW));
     assert_eq!((wtmax, wtpref), (TRANSFER_WINDOW, TRANSFER_WINDOW));
-    assert_eq!(dtpref, 32 * 1024);
+    assert_eq!(dtpref, 128 * 1024);
+    assert_eq!(dtpref, DIRECTORY_PREFERENCE);
     assert_eq!(properties, 0x01 | 0x02 | 0x08 | 0x10);
     drop(c);
     let released = server.stop();
@@ -640,7 +656,7 @@ fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
     assert_eq!(file.after.unwrap().size, size as u64);
 
     // One READ call asks for two transfer windows and gets one: it is filled
-    // from consecutive engine read windows, each of the bounded size.
+    // in one bounded engine read window (one owner job).
     let seen = watch.reads.lock().unwrap().len();
     let calls = c.calls;
     let (read, eof) = c.read(&made.handle, 0, 2 * WINDOW as u32).unwrap();
@@ -656,14 +672,7 @@ fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
         WINDOW.div_ceil(layerfs_overlay::READ_WINDOW),
         "one engine window per read window"
     );
-    assert!(
-        reads
-            .iter()
-            .all(|(_, length)| *length as usize <= layerfs_overlay::READ_WINDOW),
-        "engine read windows stay bounded: {reads:?}"
-    );
-    assert_eq!(reads[0].0, 0);
-    assert_eq!(reads[1].0, layerfs_overlay::READ_WINDOW as u64);
+    assert_eq!(reads, vec![(0, TRANSFER_WINDOW)]);
 
     // The window after the transfer holds the ragged tail and ends the file.
     let (rest, eof) = c
@@ -682,6 +691,171 @@ fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
     // A READ at or past the end is an empty, final answer.
     let (empty, eof) = c.read(&made.handle, size as u64, 4096).unwrap();
     assert!(empty.is_empty() && eof);
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn readdirplus_fills_the_declared_directory_preference() {
+    let base = temp("dtpref");
+    let tree = base.join("tree");
+    let wide = tree.join("wide");
+    fs::create_dir_all(&wide).unwrap();
+    for i in 0..650 {
+        fs::write(wide.join(format!("entry-{i:04}")), b"x").unwrap();
+    }
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.serve(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let (_, _, _, _, dtpref, _) = fsinfo(&mut c, &root);
+    assert_eq!(dtpref, 131_072);
+    let (dir, _) = c.lookup(&root, b"wide").unwrap();
+
+    let (small_first, _, _, _) = c
+        .readdir_with_directory(&dir, 0, 0, 32 * 1024, true)
+        .unwrap();
+    let (large_first, _, _, _) = c.readdir_with_directory(&dir, 0, 0, dtpref, true).unwrap();
+    assert!(
+        large_first.len() >= small_first.len() * 3,
+        "128 KiB reply returned {} entries vs {} at 32 KiB",
+        large_first.len(),
+        small_first.len()
+    );
+    let (all_small, small_calls) = c.list(&dir, 32 * 1024, true);
+    let (all_large, large_calls) = c.list(&dir, dtpref, true);
+    assert_eq!(all_large.len(), all_small.len());
+    assert!(
+        large_calls * 3 <= small_calls,
+        "dtpref listing took {large_calls} calls vs {small_calls} at 32 KiB"
+    );
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn repeated_lookup_of_known_serial_issues_no_forget() {
+    let base = temp("lookup-forget");
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("file"), b"hello").unwrap();
+    std::os::unix::fs::symlink("file", tree.join("link")).unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let (file_h, file_a) = c.lookup(&root, b"file").unwrap();
+    let (dir_h, dir_a) = c.lookup(&root, b"sub").unwrap();
+    let (link_h, link_a) = c.lookup(&root, b"link").unwrap();
+
+    let forgets_before = watch.forgets.load(Ordering::Acquire);
+    let visits_before = watch.visits.load(Ordering::Acquire);
+    for _ in 0..10 {
+        let (h, a) = c.lookup(&root, b"file").unwrap();
+        assert_eq!((h, a.fileid), (file_h.clone(), file_a.fileid));
+        let (h, a) = c.lookup(&root, b"sub").unwrap();
+        assert_eq!((h, a.fileid), (dir_h.clone(), dir_a.fileid));
+        let (h, a) = c.lookup(&root, b"link").unwrap();
+        assert_eq!((h, a.fileid), (link_h.clone(), link_a.fileid));
+    }
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "repeated LOOKUP on known serials must not issue forget(1)"
+    );
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire) - visits_before,
+        30,
+        "each LOOKUP still executes one owner visit"
+    );
+
+    // Replacing a known name resolves the new serial and takes its reference cleanly.
+    let replacement = c.touch(&root, b"new", 0o644).unwrap();
+    c.rename(&root, b"new", &root, b"file").unwrap();
+    let (replaced_h, replaced_a) = c.lookup(&root, b"file").unwrap();
+    assert_eq!(replaced_h, replacement.handle);
+    assert_ne!(replaced_a.fileid, file_a.fileid);
+    let after_replace = watch.forgets.load(Ordering::Acquire);
+    let (again_h, _) = c.lookup(&root, b"file").unwrap();
+    assert_eq!(again_h, replacement.handle);
+    assert_eq!(watch.forgets.load(Ordering::Acquire), after_replace);
+
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn repeated_root_lookup_issues_no_forget() {
+    let base = temp("root-lookup-forget");
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        false,
+    );
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    let root_attr = c.getattr(&root).unwrap();
+    let (sub_h, _) = c.lookup(&root, b"sub").unwrap();
+
+    let forgets_before = watch.forgets.load(Ordering::Acquire);
+    let forget_batches_before = watch.forget_batches.lock().unwrap().len();
+    let visits_before = watch.visits.load(Ordering::Acquire);
+    for _ in 0..10 {
+        let (dot_h, dot_a) = c.lookup(&root, b".").unwrap();
+        assert_eq!((dot_h, dot_a), (root.clone(), root_attr.clone()));
+        let (dotdot_h, dotdot_a) = c.lookup(&root, b"..").unwrap();
+        assert_eq!((dotdot_h, dotdot_a), (root.clone(), root_attr.clone()));
+        assert_eq!(c.getattr(&root).unwrap(), root_attr);
+        let (up_h, up_a) = c.lookup(&sub_h, b"..").unwrap();
+        assert_eq!((up_h, up_a), (root.clone(), root_attr.clone()));
+    }
+    assert_eq!(
+        watch.forgets.load(Ordering::Acquire) - forgets_before,
+        0,
+        "repeated root revisit must not issue forget"
+    );
+    assert_eq!(
+        watch.forget_batches.lock().unwrap().len() - forget_batches_before,
+        0,
+        "repeated root revisit must not issue forget_batch"
+    );
+    assert_eq!(
+        watch.visits.load(Ordering::Acquire) - visits_before,
+        40,
+        "each root LOOKUP/GETATTR executes one owner visit"
+    );
 
     drop(c);
     let released = server.stop();

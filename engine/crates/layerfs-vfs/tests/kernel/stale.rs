@@ -46,6 +46,7 @@ fn lookup(parent: u64, child: &str) -> KernelReadOperation {
     KernelReadOperation::Lookup {
         parent,
         name: name(child),
+        held: None,
     }
 }
 /// Installs the present base with `updates` as the next base, through the

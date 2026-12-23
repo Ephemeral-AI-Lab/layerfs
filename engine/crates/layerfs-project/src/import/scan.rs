@@ -16,7 +16,11 @@ use layerfs_content::filesystem::name::symlink::{emit_symlink, SymlinkTarget};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::FilesystemObjects;
 use layerfs_content::{inode_leaf::InodeKind, PathName};
+#[cfg(target_os = "macos")]
+use layerfs_os::process::{open_dir_fd, visit_dir_bulk_fd, BulkEntryKind, BulkEntryRef};
 use layerfs_storage::port::acquisition::{EntryKey, NewEntry, Placed};
+#[cfg(target_os = "macos")]
+use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, Metadata},
@@ -179,6 +183,8 @@ pub(crate) fn scan(
     let mut directories = backing.directories();
     let mut childless = false;
     let mut buffer: Vec<Child> = Vec::new();
+    #[cfg(target_os = "macos")]
+    let mut bulk_buf: Vec<u8> = Vec::new();
     loop {
         // A directory window is read only after every placed entry is written.
         if directories.exhausted_window() {
@@ -193,24 +199,29 @@ pub(crate) fn scan(
         let parent = directory.position;
         let path = PathBuf::from(OsString::from_vec(directory.host_path));
         let (mut count, mut wide) = (0usize, false);
-        for child in fs::read_dir(&path)? {
-            progress.tick()?;
-            let child = child?;
-            buffer.push(observe(&child.path(), child.file_name().as_bytes())?);
-            count += 1;
-            progress.counters.entry();
-            if buffer.len() == WINDOW_ROWS {
-                // A wide directory is ordered by the backing, not by a resident sort.
-                wide = true;
-                progress.work.child_window_rows = WINDOW_ROWS;
-                for child in buffer.drain(..) {
-                    let entry = roots.entry(child, Some(parent), None, &path)?;
-                    placement
-                        .pending
-                        .push(backing, entry, &mut placement.bound)?;
+        read_children(
+            &path,
+            #[cfg(target_os = "macos")]
+            &mut bulk_buf,
+            progress,
+            |child, progress| {
+                buffer.push(child);
+                count += 1;
+                progress.counters.entry();
+                if buffer.len() == WINDOW_ROWS {
+                    // A wide directory is ordered by the backing, not by a resident sort.
+                    wide = true;
+                    progress.work.child_window_rows = WINDOW_ROWS;
+                    for child in buffer.drain(..) {
+                        let entry = roots.entry(child, Some(parent), None, &path)?;
+                        placement
+                            .pending
+                            .push(backing, entry, &mut placement.bound)?;
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         let work = &mut progress.work;
         work.directory_children = work.directory_children.max(count);
         work.child_window_rows = work.child_window_rows.max(buffer.len());
@@ -285,6 +296,69 @@ fn place_wide(
             placed.push(child);
         }
     }
+}
+
+/// Streams every child of `path`: macOS reads metadata in bulk via
+/// `getattrlistbulk(2)`, other Unix reads each entry via `read_dir` + `lstat`.
+fn read_children(
+    path: &Path,
+    #[cfg(target_os = "macos")] bulk_buf: &mut Vec<u8>,
+    progress: &mut ImportProgress,
+    mut on_child: impl FnMut(Child, &mut ImportProgress) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    #[cfg(target_os = "macos")]
+    {
+        let dir = fs::File::from(open_dir_fd(path)?);
+        let dev = dir.metadata()?.dev();
+        visit_dir_bulk_fd(dir.as_raw_fd(), bulk_buf, |entry| -> Result<(), Failure> {
+            progress.tick()?;
+            let child = observe_bulk(path, dev, entry)?;
+            on_child(child, progress)
+        })??;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for child in fs::read_dir(path)? {
+            progress.tick()?;
+            let child = child?;
+            let child = observe(&child.path(), child.file_name().as_bytes())?;
+            on_child(child, progress)?;
+        }
+        Ok(())
+    }
+}
+
+/// Builds a [`Child`] from a `getattrlistbulk(2)` entry; symlinks still read
+/// their target and re-stat through [`observe`].
+#[cfg(target_os = "macos")]
+fn observe_bulk(path: &Path, dev: u64, entry: BulkEntryRef<'_>) -> Result<Child, Failure> {
+    PathName::from_bytes(entry.name).map_err(content)?;
+    // Reconstruct full `st_mode` (S_IFMT | perm) so `Stamp::matches_file` compares
+    // equal to `fstat`/`lstat` when file construction re-checks the host identity.
+    let (kind, mode) = match entry.kind {
+        BulkEntryKind::Symlink => {
+            return observe(&path.join(OsStr::from_bytes(entry.name)), entry.name);
+        }
+        BulkEntryKind::Dir => (InodeKind::Directory, 0o040_000 | (entry.mode & 0o7777)),
+        BulkEntryKind::File => (InodeKind::RegularFile, 0o100_000 | (entry.mode & 0o7777)),
+        BulkEntryKind::Other => return Err(Failure::Unsupported),
+    };
+    Ok(Child {
+        name: entry.name.to_vec(),
+        kind,
+        target: None,
+        stamp: Stamp {
+            dev,
+            ino: entry.ino,
+            len: entry.size,
+            mode,
+            mtime: entry.mtime_sec,
+            mtime_nsec: i64::from(entry.mtime_nsec),
+            ctime: entry.ctime_sec,
+            ctime_nsec: i64::from(entry.ctime_nsec),
+        },
+    })
 }
 
 /// Observes one child without following it; an unsupported kind is refused.

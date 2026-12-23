@@ -25,13 +25,14 @@ use std::{
 const UID: u32 = 501;
 const GID: u32 = 20;
 const FILE_SYNC: u32 = 2;
+const INITIAL: usize = 128 * 1024;
 
 #[test]
 fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     let path = std::env::temp_dir().join(format!("layerfs-nfs-read-eof-{}", std::process::id()));
     let source = path.join("source");
     fs::create_dir_all(&source).unwrap();
-    let original = vec![b'a'; READ_WINDOW];
+    let original = vec![b'a'; INITIAL];
     fs::write(source.join("file"), &original).unwrap();
     let rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
     let watch = Arc::new(spy::Watch::default());
@@ -51,7 +52,7 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
     writer.wire = Some(watch.wire.clone());
     let root = writer.mnt("/");
     let (handle, stat) = writer.lookup(&root, b"file").unwrap();
-    let old_end = READ_WINDOW as u64;
+    let old_end = INITIAL as u64;
     assert_eq!(stat.size, old_end);
     // Both a current overlay row and a writable descriptor already exist.
     assert_eq!(writer.write(&handle, 0, &original[..1]).unwrap().0, 1);
@@ -83,12 +84,12 @@ fn an_acknowledged_append_is_read_even_after_an_older_getattr_arrives() {
         (tail[..1].to_vec(), false),
         "the old size must not hide the acknowledged bytes"
     );
-    let (bytes, eof) = writer.read(&handle, 0, READ_WINDOW as u32).unwrap();
+    let (bytes, eof) = writer.read(&handle, 0, INITIAL as u32).unwrap();
     assert_eq!(bytes, original);
-    assert!(!eof, "a full window at the old size is not EOF");
-    let (bytes, eof) = writer.read(&handle, 0, 2 * READ_WINDOW as u32).unwrap();
-    assert_eq!(bytes[..READ_WINDOW], original);
-    assert_eq!(bytes[READ_WINDOW..], *tail);
+    assert!(!eof, "a full initial slice at the old size is not EOF");
+    let (bytes, eof) = writer.read(&handle, 0, 2 * INITIAL as u32).unwrap();
+    assert_eq!(bytes[..INITIAL], original);
+    assert_eq!(bytes[INITIAL..], *tail);
     assert!(eof);
     for (offset, count, eof) in [(old_end, 0, false), (new_end, 0, true), (u64::MAX, 1, true)] {
         assert_eq!(
@@ -166,4 +167,202 @@ fn a_resident_inherited_read_keeps_the_files_full_logical_length() {
     let (_, outstanding) = rig.stop(server.stop());
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn read_protocol_error_rollback_u64_overflow_and_mod4_padding() {
+    use layerfs_nfs::protocol::xdr::{pad, Writer};
+    use layerfs_nfs::TRANSFER_WINDOW;
+    use layerfs_overlay::OverlayError;
+    use layerfs_vfs::ports::mount::ServiceError;
+
+    fn io_err() -> ServiceError {
+        Box::new(std::io::Error::other("injected read_visit io failure"))
+    }
+    fn stale_err() -> ServiceError {
+        Box::new(OverlayError::Stale)
+    }
+    fn raw_read(c: &mut Client, handle: &[u8], offset: u64, count: u32) -> (u32, Vec<u8>) {
+        let mut args = Writer::new();
+        args.opaque(handle).u64(offset).u32(count);
+        c.nfs(6, &args)
+    }
+    fn assert_ok_wire(rest: &[u8], expected_bytes: &[u8], expected_eof: bool, label: &str) {
+        let total = expected_bytes.len();
+        let padding = pad(total);
+        assert_eq!(
+            rest.len(),
+            16 + total + padding,
+            "{label}: unexpected READ3resok wire length"
+        );
+        assert_eq!(&rest[0..4], &0u32.to_be_bytes(), "{label}: post_op_attr");
+        assert_eq!(
+            &rest[4..8],
+            &(total as u32).to_be_bytes(),
+            "{label}: count field"
+        );
+        assert_eq!(
+            &rest[8..12],
+            &u32::from(expected_eof).to_be_bytes(),
+            "{label}: eof field"
+        );
+        assert_eq!(
+            &rest[12..16],
+            &(total as u32).to_be_bytes(),
+            "{label}: opaque length"
+        );
+        assert_eq!(
+            &rest[16..16 + total],
+            expected_bytes,
+            "{label}: payload bytes"
+        );
+        assert!(
+            rest[16 + total..].iter().all(|b| *b == 0),
+            "{label}: non-zero XDR padding bytes"
+        );
+    }
+
+    let path =
+        std::env::temp_dir().join(format!("layerfs-nfs-read-rollback-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&path);
+    let source = path.join("source");
+    fs::create_dir_all(&source).unwrap();
+    // 2 * READ_WINDOW + 3 bytes lets us test window-sized reads and all total % 4 cases.
+    let contents: Vec<u8> = (0..(2 * READ_WINDOW + 3))
+        .map(|i| (i.wrapping_mul(37).wrapping_add(11)) as u8)
+        .collect();
+    fs::write(source.join("big"), &contents).unwrap();
+    let rig = rig::Rig::new(&source, &path.join("work"), Duration::from_secs(30));
+    let watch = Arc::new(spy::Watch::default());
+    let services = Arc::new(spy::Spy {
+        inner: Arc::new(layerfs_daemon::Mounted(rig.bound.clone())),
+        watch: watch.clone(),
+    });
+    let server = rig.export_services(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        services,
+        UID,
+        GID,
+        true,
+    );
+    let mut reader = Client::connect(server.local_addr(), UID, GID);
+    reader.wire = Some(watch.wire.clone());
+    let root = reader.mnt("/");
+    let (handle, _) = reader.lookup(&root, b"big").unwrap();
+
+    // 1. First window fails -> rollback OK/placeholder header, answer status + post_op_attr(false) only.
+    for (make_err, expected_status, label) in [
+        (io_err as fn() -> ServiceError, 5u32, "first_window_io"),
+        (
+            stale_err as fn() -> ServiceError,
+            70u32,
+            "first_window_stale",
+        ),
+    ] {
+        watch.fail_reads.lock().unwrap().clear();
+        watch.fail_reads.lock().unwrap().push_back(Some(make_err));
+        let (status, rest) = raw_read(&mut reader, &handle, 0, TRANSFER_WINDOW);
+        assert_eq!(status, expected_status, "{label}");
+        assert_eq!(
+            rest,
+            [0, 0, 0, 0],
+            "{label}: failure must roll back placeholders and emit only post_op_attr=false"
+        );
+    }
+
+    // 2. Past-EOF reads near u64::MAX over TCP: clean empty EOF reply, zero panic.
+    for (offset, count, label) in [
+        (u64::MAX, 4096, "past_eof_u64_max"),
+        (u64::MAX - 3, 16, "past_eof_u64_wrap"),
+        (
+            u64::MAX - READ_WINDOW as u64,
+            TRANSFER_WINDOW,
+            "past_eof_near_u64_max",
+        ),
+        (
+            u64::MAX - READ_WINDOW as u64 + 1,
+            TRANSFER_WINDOW,
+            "past_eof_near_u64_max_plus_1",
+        ),
+    ] {
+        let (status, rest) = raw_read(&mut reader, &handle, offset, count);
+        assert_eq!(status, 0, "{label}");
+        assert_ok_wire(&rest, &[], true, label);
+    }
+
+    // 3. One 256 KiB NFS READ is one engine read window, not two.
+    let seen = watch.reads.lock().unwrap().len();
+    let (status, rest) = raw_read(&mut reader, &handle, 0, TRANSFER_WINDOW);
+    assert_eq!(status, 0, "full_window");
+    assert_ok_wire(&rest, &contents[..READ_WINDOW], false, "full_window");
+    assert_eq!(
+        watch.reads.lock().unwrap()[seen..].to_vec(),
+        vec![(0, READ_WINDOW as u32)],
+        "one 256 KiB NFS READ must attempt exactly one engine window"
+    );
+
+    // 4. Byte-level wire verification for total % 4 in {0, 1, 2, 3} and a ragged tail.
+    for (offset, count, expected_eof, label) in [
+        (0u64, 0u32, false, "single_len_0"),
+        (0, 1, false, "single_len_1"),
+        (0, 2, false, "single_len_2"),
+        (0, 3, false, "single_len_3"),
+        (0, 4, false, "single_len_4"),
+        (0, READ_WINDOW as u32 - 3, false, "near_mod4_1"),
+        (0, READ_WINDOW as u32 - 2, false, "near_mod4_2"),
+        (0, READ_WINDOW as u32 - 1, false, "near_mod4_3"),
+        (0, READ_WINDOW as u32, false, "window_mod4_0"),
+        (
+            READ_WINDOW as u64,
+            TRANSFER_WINDOW,
+            false,
+            "second_window_mod4_0",
+        ),
+        (
+            2 * READ_WINDOW as u64,
+            TRANSFER_WINDOW,
+            true,
+            "ragged_eof_mod4_3",
+        ),
+    ] {
+        let end = (offset as usize + count as usize).min(contents.len());
+        let (status, rest) = raw_read(&mut reader, &handle, offset, count);
+        assert_eq!(status, 0, "{label}");
+        assert_ok_wire(&rest, &contents[offset as usize..end], expected_eof, label);
+    }
+
+    drop(reader);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn read_into_xdr_rolls_back_partial_first_window() {
+    use layerfs_nfs::internals::read_into_xdr;
+    use layerfs_nfs::protocol::attributes::Status;
+    use layerfs_nfs::protocol::xdr::{Reader, Writer};
+    use layerfs_nfs::TRANSFER_WINDOW;
+
+    // 1. First window appends partial bytes then fails -> truncate back to `saved`,
+    //    preserving prior prefix and writing status + post_op_attr(false) only.
+    for (err_status, expected_code) in [(Status::Io, 5u32), (Status::Stale, 70u32)] {
+        let mut out = Writer::new();
+        out.u32(0x1234_5678);
+        let saved = out.len();
+        let mut calls = Vec::new();
+        read_into_xdr(0, TRANSFER_WINDOW, &mut out, |at, want, buf| {
+            calls.push((at, want));
+            buf.extend_from_slice(b"partial-first-window");
+            Err(err_status)
+        });
+        assert_eq!(calls, vec![(0, READ_WINDOW as u32)]);
+        let bytes = out.into_bytes();
+        assert_eq!(bytes.len(), saved + 8);
+        let mut r = Reader::new(&bytes);
+        assert_eq!(r.u32(), Ok(0x1234_5678));
+        assert_eq!(r.u32(), Ok(expected_code));
+        assert_eq!(r.bool(), Ok(false));
+        assert_eq!(r.remaining(), 0);
+    }
 }

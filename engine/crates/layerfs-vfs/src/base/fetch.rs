@@ -17,6 +17,10 @@ use layerfs_content::{
 use std::ops::Range;
 use std::sync::Arc;
 
+mod ahead;
+mod counts;
+pub(crate) use ahead::ReadAheadPlan;
+
 pub(super) const DEMAND_IDS: usize = 4096;
 pub(super) const DEMAND_BYTES: usize = 32 * 1024 * 1024;
 
@@ -404,7 +408,7 @@ impl CanonicalClient {
         start: u64,
         end: u64,
         length: u64,
-    ) -> Option<Range<u64>> {
+    ) -> Option<ReadAheadPlan> {
         if self.resident {
             return None;
         }
@@ -413,134 +417,32 @@ impl CanonicalClient {
         if capacity < READ_AHEAD_CACHE {
             return None;
         }
-        let until = state
-            .streams
-            .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
-        if end <= until {
-            return None;
+        let (stream, until, failed) =
+            state
+                .streams
+                .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
+        if end > until {
+            let through = end.saturating_add(READ_AHEAD).min(length).max(end);
+            // At most one window of the read itself: a larger read fetches the
+            // rest of its own range on demand.
+            let range = until.max(start).max(end.saturating_sub(READ_AHEAD))..through;
+            state.streams.fetched(stream, range.start, through);
+            let guard = self.cache.prefetcher.register_sync(root, range.clone());
+            return Some(ReadAheadPlan::Sync(stream, range, guard));
         }
-        let through = end.saturating_add(READ_AHEAD).min(length).max(end);
-        state.streams.fetched(through);
-        // At most one window of the read itself: a larger read fetches the
-        // rest of its own range on demand.
-        Some(until.max(start).max(end.saturating_sub(READ_AHEAD))..through)
-    }
-    /// Places the chunks of `range` of chunked content `state` that the
-    /// cache lacks in the cache, demanded in one upstream batch, and returns
-    /// where that stopped: `range.end`, or the first page or chunk past the
-    /// cuts. The mapping pages on the way are demanded a level at a time, at
-    /// most [`AHEAD_PAGES`] per level, and at most [`AHEAD_IDS`] chunks the
-    /// cache lacks are fetched, each named once. Nothing is written anywhere
-    /// and no fetched byte is held past the call except in the cache. A
-    /// failure fails the read that asked for it.
-    pub(crate) fn read_ahead(&self, state: FileState, range: Range<u64>) -> ContentResult<u64> {
-        let mut level = vec![Page {
-            id: state.mapping_root,
-            root: true,
-            base: 0,
-            bytes: state.logical_len,
-            extents: state.extent_count,
-            level: state.tree_level,
-        }];
-        let mut end = range.end;
-        let mut reached = Vec::new();
-        while !level.is_empty() {
-            let mut pages = Vec::with_capacity(level.len().min(AHEAD_PAGES));
-            for page in level {
-                let page_end = page
-                    .base
-                    .checked_add(page.bytes)
-                    .ok_or(ContentError::LengthOverflow)?;
-                if page_end <= range.start || page.base >= end {
-                    continue;
-                }
-                if pages.len() == AHEAD_PAGES {
-                    end = page.base;
-                    break;
-                }
-                pages.push(page);
-            }
-            let ids: Vec<ObjectId> = pages.iter().map(|page| page.id).collect();
-            let values = self.read_canonical_shared_batch(&ids)?;
-            level = Vec::new();
-            for (page, value) in pages.iter().zip(values) {
-                let node = decode_node_with_context(&value, page.root)?;
-                if node.level() != page.level
-                    || node.logical_len() != page.bytes
-                    || node.extent_count() != page.extents
-                {
-                    return Err(ContentError::InvalidRecord("mapping page summary"));
-                }
-                match node {
-                    ExtentNode::Leaf { extents, .. } => {
-                        let mut at = page.base;
-                        for extent in extents {
-                            let next = at
-                                .checked_add(u64::from(extent.logical_length()))
-                                .ok_or(ContentError::LengthOverflow)?;
-                            if at < end && next > range.start {
-                                reached.push((at, extent.payload_object_id()));
-                            }
-                            at = next;
-                        }
-                    }
-                    ExtentNode::Branch { children, .. } => {
-                        let child_level = page
-                            .level
-                            .checked_sub(1)
-                            .ok_or(ContentError::MappingDepthExceeded)?;
-                        let (mut bytes, mut extents) = (0_u64, 0_u64);
-                        for child in children {
-                            level.push(Page {
-                                id: child.child_object_id,
-                                root: false,
-                                base: page
-                                    .base
-                                    .checked_add(bytes)
-                                    .ok_or(ContentError::LengthOverflow)?,
-                                bytes: child
-                                    .cumulative_logical_end
-                                    .checked_sub(bytes)
-                                    .ok_or(ContentError::InvalidRecord("mapping branch order"))?,
-                                extents: child
-                                    .cumulative_extent_end
-                                    .checked_sub(extents)
-                                    .ok_or(ContentError::InvalidRecord("mapping branch order"))?,
-                                level: child_level,
-                            });
-                            bytes = child.cumulative_logical_end;
-                            extents = child.cumulative_extent_end;
-                        }
-                    }
-                }
-            }
-        }
-        let mut chunks = Vec::new();
+        // Double-buffer the next window once foreground enters the second half.
+        if !failed
+            && capacity >= 3 * READ_AHEAD as usize
+            && start >= READ_AHEAD
+            && until < length
+            && end.saturating_add(READ_AHEAD / 2) >= until
         {
-            let (cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
-            for (at, id) in reached {
-                if cached.cache.within(id, usize::MAX) || !seen.insert(id) {
-                    continue;
-                }
-                if chunks.len() == AHEAD_IDS {
-                    end = at;
-                    break;
-                }
-                chunks.push(id);
+            let through = until.saturating_add(READ_AHEAD).min(length);
+            if through > until {
+                return Some(ReadAheadPlan::Async(stream, until..through));
             }
         }
-        self.fetch_ahead(&chunks)?;
-        Ok(end)
-    }
-    /// After a successful [`Self::read_ahead`] planned up to `planned` for
-    /// the read of `root` that ended at `read`: its stream has fetched only
-    /// up to `stop`, so the read that passes `stop` reads ahead again. A
-    /// failed read-ahead leaves the stream as [`Self::read_through`]
-    /// recorded it: nothing is retried.
-    pub(crate) fn read_ahead_stopped(&self, root: ObjectId, planned: u64, read: u64, stop: u64) {
-        if let Ok(mut state) = self.state() {
-            state.streams.stopped(root, planned, read, stop);
-        }
+        None
     }
     /// Demands the `ids` the cache lacks in one upstream batch and caches
     /// them, each checked against the identity demanded for it, as any
@@ -696,10 +598,7 @@ impl CanonicalClient {
     }
     /// Remembers one derived count; the least recently used one makes room.
     pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
-        let mut state = self.state()?;
-        state.counts.insert(root, count);
-        state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
-        Ok(())
+        self.remember_directory_counts(&[(root, count)])
     }
 }
 impl AuthenticatedObjects for CanonicalClient {

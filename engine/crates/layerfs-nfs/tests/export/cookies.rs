@@ -518,6 +518,9 @@ fn remove_next(client: &mut Client, d: &[u8], next: &mut usize, count: usize) {
 /// continuation at the cookie lists `e` in search of it.
 fn forgotten(client: &mut Client, dirs: [&[u8]; 3], name: &[u8], next: &mut usize) -> u64 {
     let [d, e, g] = dirs;
+    // Enumerate `d` first so `d` has issued multi-page cookies and removals
+    // from `d` count toward `cookies_removed` to trigger prunings.
+    first(client, d);
     client.touch(e, name, 0o644).unwrap();
     let cookie = cookies(client, e)[std::str::from_utf8(name).unwrap()];
     client.remove(e, name).unwrap();
@@ -637,6 +640,8 @@ fn a_removed_name_outlives_one_pruning_forced_by_removals() {
     let mut held = Held::new("forced", None);
     let [d, e, g] = held.dirs();
     let client = &mut held.client;
+    first(client, &d);
+    first(client, &g);
     let all = cookies(client, &e);
     let mut next = 0;
     // The removal of `f-002` from `e` and `HELD - 1` more, no listing
@@ -859,6 +864,142 @@ fn cookies_one_and_two_continue_after_the_dots_whatever_the_verifier() {
         assert_rest(&after_dot[1..], &all, "");
     }
     drop(client);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn batch_remove_without_active_enumeration_skips_dead_cookies_and_prunes() {
+    let base = temp("batch-remove");
+    drop(fs::remove_dir_all(&base));
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("batch")).unwrap();
+    fs::create_dir_all(tree.join("small")).unwrap();
+    fs::create_dir_all(tree.join("other")).unwrap();
+    for n in 0..10_000 {
+        fs::write(tree.join(format!("batch/f-{n:05}")), b"").unwrap();
+    }
+    for n in 0..6 {
+        fs::write(tree.join(format!("small/s-{n:02}")), b"").unwrap();
+    }
+    for n in 0..100 {
+        fs::write(tree.join(format!("other/o-{n:03}")), b"").unwrap();
+    }
+    let mut rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(60));
+    rig.cookies_held = 4;
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut client = Client::connect(server.local_addr(), UID, GID);
+    let root = client.mnt("/");
+    let (batch, _) = client.lookup(&root, b"batch").unwrap();
+    let (small, _) = client.lookup(&root, b"small").unwrap();
+    let (other, _) = client.lookup(&root, b"other").unwrap();
+
+    // 10k REMOVEs on a never-enumerated directory insert zero cookie entries
+    // and trigger zero prunings.
+    for n in 0..10_000 {
+        client
+            .remove(&batch, format!("f-{n:05}").as_bytes())
+            .unwrap();
+    }
+    let after_batch = server.held();
+    assert_eq!(after_batch.cookies, 0);
+    assert_eq!(after_batch.cookie_prunings, 0);
+
+    // A single-page directory (`eof == true`) whose open handle is closed and
+    // whose entries are pruned also skips re-inserting dead cookies on REMOVE.
+    cookies(&mut client, &small);
+    evict(&mut client, &other);
+    cookies(&mut client, &other);
+    let before_small = server.held();
+    for n in 0..6 {
+        client
+            .remove(&small, format!("s-{n:02}").as_bytes())
+            .unwrap();
+    }
+    let after_small = server.held();
+    assert_eq!(after_small.cookies, before_small.cookies);
+    assert_eq!(after_small.cookie_prunings, before_small.cookie_prunings);
+
+    drop(client);
+    let (_, outstanding) = rig.stop(server.stop());
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn concurrent_readdir_and_remove_preserves_remaining_entries() {
+    let base = temp("concurrent-rm");
+    drop(fs::remove_dir_all(&base));
+    let tree = base.join("tree");
+    fs::create_dir_all(tree.join("churn")).unwrap();
+    fs::create_dir_all(tree.join("other")).unwrap();
+    for n in 0..600 {
+        fs::write(tree.join(format!("churn/f-{n:03}")), b"x").unwrap();
+    }
+    for n in 0..10 {
+        fs::write(tree.join(format!("other/o-{n:02}")), b"x").unwrap();
+    }
+    let mut rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(60));
+    rig.cookies_held = 32;
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let addr = server.local_addr();
+    let mut reader = Client::connect(addr, UID, GID);
+    let mut remover = Client::connect(addr, UID, GID);
+    let root_r = reader.mnt("/");
+    let (churn_r, _) = reader.lookup(&root_r, b"churn").unwrap();
+    let (other_r, _) = reader.lookup(&root_r, b"other").unwrap();
+    let root_w = remover.mnt("/");
+    let (churn_w, _) = remover.lookup(&root_w, b"churn").unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let remover_thread = std::thread::spawn(move || {
+        for n in (0..600).step_by(2) {
+            remover
+                .remove(&churn_w, format!("f-{n:03}").as_bytes())
+                .unwrap();
+        }
+        let _ = done_tx.send(());
+        drop(remover);
+    });
+
+    let mut passes = 0usize;
+    loop {
+        let entries = rest_with(&mut reader, &churn_r, 2, 0, passes % 2 == 1);
+        let names: Vec<String> = entries
+            .iter()
+            .map(name)
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names, sorted, "concurrent listing must stay sorted/unique");
+        for odd in (1..600).step_by(2) {
+            let want = format!("f-{odd:03}");
+            assert!(
+                names.binary_search(&want).is_ok(),
+                "unremoved entry {want} missing during concurrent remove"
+            );
+        }
+        passes += 1;
+        if passes % 3 == 0 {
+            evict(&mut reader, &other_r);
+        }
+        if done_rx.try_recv().is_ok() && passes >= 2 {
+            break;
+        }
+    }
+    remover_thread.join().unwrap();
+    let final_names: Vec<String> = rest(&mut reader, &churn_r, 0, 0)
+        .into_iter()
+        .map(|e| name(&e))
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    let want: Vec<String> = (1..600).step_by(2).map(|n| format!("f-{n:03}")).collect();
+    assert_eq!(final_names, want);
+
+    drop(reader);
     let (_, outstanding) = rig.stop(server.stop());
     assert_eq!(outstanding, 0);
     fs::remove_dir_all(base).unwrap();

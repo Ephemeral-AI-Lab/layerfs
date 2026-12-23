@@ -394,7 +394,7 @@ impl BaseView {
         offset: u64,
         length: u32,
     ) -> ContentResult<Option<(SharedSlice, u64)>> {
-        if value.kind != InodeKind::RegularFile || length > 128 * 1024 {
+        if value.kind != InodeKind::RegularFile || length as usize > layerfs_overlay::READ_WINDOW {
             return Ok(None);
         }
         self.client.resident_whole_file_slice(
@@ -406,10 +406,10 @@ impl BaseView {
     }
     /// Plans a bounded file read, clamps EOF and retains its immutable source.
     pub fn plan_read(&self, serial: u64, offset: u64, length: u32) -> ContentResult<BaseRead> {
-        if length > 128 * 1024 {
+        if length as usize > layerfs_overlay::READ_WINDOW {
             return Err(ContentError::BoundedCapacityExceeded {
                 what: "base read window",
-                limit: 128 * 1024,
+                limit: layerfs_overlay::READ_WINDOW as u64,
                 actual: u64::from(length),
             });
         }
@@ -507,16 +507,32 @@ impl BaseRead {
     fn prepare(&self) -> ContentResult<()> {
         if self.start < self.end {
             if let Ok(Some(state)) = self.file.file_state() {
-                if let Some(ahead) = self.client.read_through(
+                match self.client.read_through(
                     self.file.root(),
                     self.start,
                     self.end,
                     self.file.logical_len(),
                 ) {
-                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
-                    self.client
-                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
+                    Some(crate::base::fetch::ReadAheadPlan::Sync(stream, ahead, _guard)) => {
+                        let planned = ahead.end;
+                        match self.client.read_ahead(state, ahead) {
+                            Ok(stop) => {
+                                self.client
+                                    .read_ahead_stopped(stream, planned, self.end, stop);
+                            }
+                            Err(error) => {
+                                self.client.read_ahead_failed(stream, planned);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Some(crate::base::fetch::ReadAheadPlan::Async(stream, ahead)) => {
+                        self.client.schedule_read_ahead(stream, state, ahead);
+                    }
+                    None => {}
                 }
+                self.client
+                    .wait_read_ahead(self.file.root(), self.start, self.end);
             }
         }
         Ok(())

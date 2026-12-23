@@ -98,7 +98,7 @@ Access checks belong to the mount's default-permissions identity
 ## Files
 
 ```text
- one read window of file F at [offset, offset+len)      len <= 128 KiB
+ one read window of file F at [offset, offset+len)      len <= 256 KiB
  +------------------------------------------------------------------+
  | local cells (written bytes) | inherited mask | reference mask     |
  +------------------------------------------------------------------+
@@ -189,7 +189,7 @@ inode is still `InvalidRecord`.
 | --- | --- | --- |
 | Offset from before the handle was last listed from 0 | `rewound()`: lists nothing | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
 | Window of whiteouts only | Empty with a continuation; the request reads the next window | same |
-| READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and only those names' facts are read outside the owner: a re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs) |
+| READDIRPLUS reply | Names and kinds come first (batched per inode-tree level), the reply's offer truncates the window to the names it publishes, and only those names' facts are read outside the owner (with child-directory counts derived across uncached subdirectories in grouped batches via `subdirs_batch`): a re-sent reply reads nothing for a name it does not send | [`directory.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/directory.rs), [`link_counts.rs`](../../../../engine/crates/layerfs-vfs/src/base/link_counts.rs) |
 | Names the kernel buffer accepted | Become resume cookies; nothing is held between the two visits or after the reply | same |
 
 ## Kernel mutations

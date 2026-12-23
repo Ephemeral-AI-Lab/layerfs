@@ -72,7 +72,11 @@ impl Filesystem for KernelFilesystem {
             req.unique().0,
             parent,
             None,
-            KernelReadOperation::Lookup { parent, name },
+            KernelReadOperation::Lookup {
+                parent,
+                name,
+                held: None,
+            },
             reply,
         );
     }
@@ -160,7 +164,7 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        if size as usize > layerfs_overlay::READ_WINDOW {
+        if size as usize > crate::dispatch::FUSE_WINDOW {
             return self.refused(reply, ReadReply::error, Errno::EINVAL);
         }
         let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {

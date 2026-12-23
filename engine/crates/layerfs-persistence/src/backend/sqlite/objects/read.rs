@@ -25,7 +25,7 @@ pub(crate) fn read(
     let mut total = 0usize;
     for page in ids.chunks(tx.input_limit(1, 128, 2)?) {
         let sql = format!(
-            "SELECT pack_id,domain,CASE WHEN (CASE WHEN typeof(digest)='blob' THEN length(CAST(digest AS BLOB)) ELSE NULL END)=32 THEN digest END,length FROM pack WHERE pack_id IN({}) ORDER BY pack_id",
+            "SELECT pack_id,domain,CASE WHEN (CASE WHEN typeof(digest)='blob' THEN length(digest) ELSE NULL END)=32 THEN digest END,length FROM pack WHERE pack_id IN({}) ORDER BY pack_id",
             std::iter::repeat_n("?", page.len())
                 .collect::<Vec<_>>()
                 .join(",")
@@ -46,20 +46,110 @@ pub(crate) fn read(
     {
         return Err(BackendError::Capacity.into());
     }
-    for info in descriptors {
+    if descriptors.len() == 1 {
+        let info = descriptors.pop().expect("single descriptor");
         if tx.layout().uses_units() {
             out.push(super::units::whole(tx, info)?);
-            continue;
+        } else {
+            let mut rows = tx.query(
+                "SELECT CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(body) ELSE NULL END)=?2 THEN body END FROM pack WHERE pack_id=?1",
+                vec![Param::I64(info.pack_id), Param::I64(info.length as i64)],
+            )?;
+            let body: Vec<u8> = rows
+                .first_mut()
+                .ok_or(PersistenceError::Missing)?
+                .take_bytes(0)?;
+            out.push(PersistedPack::authenticate(info, body)?);
         }
-        let mut rows = tx.query(
-            "SELECT CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(CAST(body AS BLOB)) ELSE NULL END)=?2 THEN body END FROM pack WHERE pack_id=?1",
-            vec![Param::I64(info.pack_id), Param::I64(info.length as i64)],
-        )?;
-        let body: Vec<u8> = rows
-            .first_mut()
-            .ok_or(PersistenceError::Missing)?
-            .take_bytes(0)?;
-        out.push(PersistedPack::authenticate(info, body)?);
+        return Ok(());
+    }
+    let mut raw: Vec<(layerfs_storage::location::PackInfo, Vec<u8>)> =
+        Vec::with_capacity(descriptors.len());
+    if tx.layout().uses_units() {
+        for info in descriptors {
+            let body = super::units::whole_bytes(tx, info)?;
+            raw.push((info, body));
+        }
+    } else {
+        let mut cursor = 0usize;
+        for page in descriptors.chunks(tx.input_limit(1, 128, 2)?) {
+            let sql = format!(
+                "SELECT pack_id,CASE WHEN (CASE WHEN typeof(body)='blob' THEN length(body) ELSE NULL END)=length THEN body END FROM pack WHERE pack_id IN({}) ORDER BY pack_id",
+                std::iter::repeat_n("?", page.len())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let mut rows = tx.query(&sql, page.iter().map(|d| Param::I64(d.pack_id)).collect())?;
+            if rows.len() != page.len() {
+                return Err(PersistenceError::Missing);
+            }
+            for (row, info) in rows.iter_mut().zip(page.iter().copied()) {
+                let row_id: i64 = row.get(0).map_err(|_| PersistenceError::Malformed)?;
+                if row_id != info.pack_id {
+                    return Err(PersistenceError::Malformed);
+                }
+                let body = row.take_bytes(1)?;
+                if body.len() != info.length {
+                    return Err(PersistenceError::Malformed);
+                }
+                raw.push((info, body));
+                cursor += 1;
+            }
+        }
+        if cursor != descriptors.len() {
+            return Err(PersistenceError::Missing);
+        }
+    }
+    if total <= 64 * 1024 {
+        for (info, body) in raw {
+            out.push(PersistedPack::authenticate(info, body)?);
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6)
+        .min(raw.len());
+    let chunk_size = raw.len().div_ceil(workers);
+    let mut batches: Vec<Vec<(layerfs_storage::location::PackInfo, Vec<u8>)>> =
+        Vec::with_capacity(workers);
+    let mut raw_iter = raw.into_iter();
+    loop {
+        let batch: Vec<_> = raw_iter.by_ref().take(chunk_size).collect();
+        if batch.is_empty() {
+            break;
+        }
+        batches.push(batch);
+    }
+    let mut verified: Vec<Vec<Result<PersistedPack, PersistenceError>>> =
+        (0..batches.len()).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| -> Result<(), PersistenceError> {
+        let mut iter = batches.into_iter().zip(verified.iter_mut());
+        let first = iter.next();
+        for (idx, (batch, out_slot)) in iter.enumerate() {
+            std::thread::Builder::new()
+                .name(format!("layerfs-pack-auth-{}", idx + 1))
+                .spawn_scoped(scope, move || {
+                    *out_slot = batch
+                        .into_iter()
+                        .map(|(info, body)| PersistedPack::authenticate(info, body))
+                        .collect();
+                })
+                .map_err(|_| PersistenceError::from(BackendError::Capacity))?;
+        }
+        if let Some((batch, out_slot)) = first {
+            *out_slot = batch
+                .into_iter()
+                .map(|(info, body)| PersistedPack::authenticate(info, body))
+                .collect();
+        }
+        Ok(())
+    })?;
+    for batch in verified {
+        for pack in batch {
+            out.push(pack?);
+        }
     }
     Ok(())
 }

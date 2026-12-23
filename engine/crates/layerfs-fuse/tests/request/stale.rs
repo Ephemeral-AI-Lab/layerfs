@@ -15,6 +15,7 @@ fn visit(result: Result<(), OverlayError>) -> ServiceError {
             result: result.map(|()| None),
             open_candidate: None,
             directory_candidate: None,
+            lookup_taken: false,
         }),
     })
 }

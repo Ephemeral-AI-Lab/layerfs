@@ -101,29 +101,35 @@ pub fn lookup_many(
             return Err(ContentError::MappingDepthExceeded);
         }
         let ids = level.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
-        let pages = decoded::pages(reader, &ids, Role::Inodes)?;
-        work.read_waves = work.read_waves.saturating_add(1);
+        let mut pending = level.into_iter();
         let mut next = Vec::new();
-        for ((_, root_page, expected, indices), decoded) in level.into_iter().zip(pages) {
-            work.pages_read = work.pages_read.saturating_add(1);
-            match page(decoded.inode_wire()?, root_page, expected)? {
-                Page::Leaf { rows, .. } => {
-                    for index in indices {
-                        work.demands = work.demands.saturating_add(1);
-                        answers[index] = rows.find(serials[index]);
-                    }
-                }
-                Page::Branch { level, children } => {
-                    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                    for index in indices {
-                        let position = children.partition_point(|(key, _)| *key < serials[index]);
-                        if position < children.len() {
-                            groups.entry(position).or_default().push(index);
+        for ids in ids.chunks(crate::filesystem::objects::MAXIMUM_READ_DEMANDS) {
+            let pages = decoded::pages(reader, ids, Role::Inodes)?;
+            work.read_waves = work.read_waves.saturating_add(1);
+            for decoded in pages {
+                let (_, root_page, expected, indices) =
+                    pending.next().expect("one demand per decoded page");
+                work.pages_read = work.pages_read.saturating_add(1);
+                match page(decoded.inode_wire()?, root_page, expected)? {
+                    Page::Leaf { rows, .. } => {
+                        for index in indices {
+                            work.demands = work.demands.saturating_add(1);
+                            answers[index] = rows.find(serials[index]);
                         }
                     }
-                    for (position, group) in groups {
-                        let (maximum, child) = children[position];
-                        next.push((child, false, Some((level - 1, maximum)), group));
+                    Page::Branch { level, children } => {
+                        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                        for index in indices {
+                            let position =
+                                children.partition_point(|(key, _)| *key < serials[index]);
+                            if position < children.len() {
+                                groups.entry(position).or_default().push(index);
+                            }
+                        }
+                        for (position, group) in groups {
+                            let (maximum, child) = children[position];
+                            next.push((child, false, Some((level - 1, maximum)), group));
+                        }
                     }
                 }
             }

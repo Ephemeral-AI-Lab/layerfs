@@ -182,7 +182,8 @@ pub trait MountServices: Send + Sync {
 /// `directory_visit`, `directory_attributes` and `publish_cookies`. A job
 /// already submitted is awaited to its original
 /// result. The disposal calls are never refused by the fence:
-/// `reply_attempted`, `close_file`, `close_directory` and `forget`.
+/// `reply_attempted`, `close_file`, `close_directory`, `forget`,
+/// `forget_batch` and `release_mount`.
 pub trait RequestServices: Send + Sync {
     /// READDIR's reading visit as one read-only owner job on the open
     /// directory `handle`: the position of the kernel `offset`, one window
@@ -282,6 +283,20 @@ pub trait RequestServices: Send + Sync {
         serial: u64,
         count: u64,
         lookup_owner: Option<u64>,
+    ) -> ServiceFuture<'_, ServiceReply<()>>;
+    /// Decrements a batch of lookup references in one service call.
+    fn forget_batch(
+        &self,
+        mount: KernelMount,
+        forgets: Vec<(u64, u64)>,
+    ) -> ServiceFuture<'_, ServiceReply<()>>;
+    /// Releases all open descriptors and lookup references of a mount together.
+    fn release_mount(
+        &self,
+        mount: KernelMount,
+        files: Vec<(u64, u64)>,
+        directories: Vec<(u64, u64)>,
+        lookups: Vec<(u64, u64)>,
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// One unused inode serial for a creating mutation. Local while the bound
     /// Workspace's reserved range lasts; a refill is one bounded allocator
