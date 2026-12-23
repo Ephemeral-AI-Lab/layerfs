@@ -415,19 +415,18 @@ pub fn mount_table_fast() -> io::Result<String> {
 }
 
 /// Unmounts `path` via `unmount(2)` only after verifying its identity in the
-/// kernel mount table (`getfsstat(MNT_NOWAIT)`).
+/// kernel mount table (`getfsstat(MNT_NOWAIT)`). If reading the mount table
+/// fails, returns that error without calling `unmount(2)` for both normal
+/// and forced calls.
 pub fn unmount_checked(
     path: &Path,
     force: bool,
     is_it: impl Fn(&MountEntry) -> bool,
 ) -> io::Result<()> {
-    match super::darwin::mount_entries() {
-        Ok(entries) => match mount_presence(&entries, path, is_it) {
-            MountPresence::Gone => Ok(()),
-            MountPresence::Covered => Err(io::Error::from_raw_os_error(libc::EBUSY)),
-            MountPresence::Mounted => super::darwin::unmount_path(path, force),
-        },
-        Err(_) if !force => super::darwin::unmount_path(path, false),
-        Err(err) => Err(err),
+    let entries = super::darwin::mount_entries()?;
+    match mount_presence(&entries, path, is_it) {
+        MountPresence::Gone => Ok(()),
+        MountPresence::Covered => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+        MountPresence::Mounted => super::darwin::unmount_path(path, force),
     }
 }
