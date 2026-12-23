@@ -35,6 +35,7 @@ request carries what its operation needs. Which calls take a worker is the
             LAYERFS_WORKER_LISTEN=<bind>:7070
             LAYERFS_WORKER_SECRET=/layerfs/state/secret
             LAYERFS_WORKER_INCARNATION=<the start's ordered token>
+            GLIBC_TUNABLES=<the heap's limits, see below>
             >> /layerfs/data/log/worker.log   (rotated first, see below)
  4 ready    guest /proc/net/tcp listens on the port AND host 127.0.0.1:<port>
             accepts; every 200 ms, at most 60 s
@@ -146,6 +147,22 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | `tool::detach`: a helper reparented to init, stderr to a log, pid returned | 10 s to start | same |
 | `vm::call`, `checked`: one provider CLI call | 30 s; 120 s create; 300 s boot | [`setup/vm.rs`](../../../../control/crates/layerfs-machine/src/setup/vm.rs) |
 | `vm::recorded_port`, `new_port`: the worker's host port | — | same |
+
+### Giving memory back
+
+A worker has no idle stop, so what glibc keeps of its calls' freed memory
+stays for as long as it runs (1.7 GB after 2,000 small writes from 64
+callers, about 60 MB of it in use). It is kept as small as a daemon's, in the
+same two ways:
+
+| Part | Detail | Source |
+| --- | --- | --- |
+| Limits | the launcher's shell exports the daemon's [allocator limits](../sandboxes/backends.md) right before it starts the worker: one arena per processor of the machine (`nproc`), at least 8, and a fixed 8 MiB `mmap` threshold | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs) `heap_limits` |
+| Trim | each operation is noted once it ended, also when it panicked or its answer could not be written. The worker's `layerfs-trim` thread gives the free pages back when none came for 2 s, or 10 s after a burst began ([Daemon: giving memory back](../../engine/daemon/README.md#giving-memory-back)) | [`worker.rs`](../../../../api/crates/layerfs-cli/src/worker.rs), [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
+
+Where the kernel's transparent huge pages are `always`, `khugepaged` can fill
+the given-back gaps of an idle worker again (78 to 208 MiB in 4 minutes); the
+next trim gives them back.
 
 ### Where the worker listens
 

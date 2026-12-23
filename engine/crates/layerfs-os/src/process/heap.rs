@@ -1,17 +1,18 @@
-//! Giving the heap back once the daemon goes quiet (layerfs-project#352).
+//! Keeping the heap of a serving process small (layerfs-project#352): the
+//! glibc limits it is started with, and giving the heap back once it goes
+//! quiet.
 //!
-//! A Commit's buffers are freed when it answers, but glibc keeps freed
-//! memory in the arena that held it, and the daemon's connection and Commit
-//! threads spread those buffers over every arena: an idle daemon stayed at
-//! the peak of its largest Commit (780 MiB measured, against 30 MiB fresh).
-//! Each Commit answered and each unmount is noted here ([`Quiet::note`]).
-//! One watcher thread waits until no note came for [`QUIET`], then asks the
-//! allocator once to give every whole free page back
-//! ([`trim`]). Notes less than [`QUIET`] apart trim
-//! at most once per [`LONGEST`]; notes further apart trim after each one.
-//! It never delays an answer: the trim runs on its own thread. Only the
-//! daemon process starts it, and only where the allocator can give memory
-//! back ([`TRIMS`](super::TRIMS)).
+//! A call's buffers are freed when it answers, but glibc keeps freed memory
+//! in the arena that held it, and a daemon's or a worker's threads spread
+//! those buffers over every arena: an idle daemon stayed at the peak of its
+//! largest Commit (780 MiB measured, against 30 MiB fresh). Each call that
+//! may have freed much is noted here ([`Quiet::note`]). One watcher thread
+//! waits until no note came for [`QUIET`], then asks the allocator once to
+//! give every whole free page back ([`trim`]). Notes less than [`QUIET`]
+//! apart trim at most once per [`LONGEST`]; notes further apart trim after
+//! each one. It never delays an answer: the trim runs on its own thread.
+//! Only a process of LayerFS's own starts it, and only where the allocator
+//! can give memory back ([`TRIMS`](super::TRIMS)).
 use super::trim;
 use std::{
     io,
@@ -20,9 +21,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long no Commit or unmount must come before the heap is trimmed.
+/// The fewest glibc arenas such a process is limited to.
+pub const ARENAS: usize = 8;
+/// A block this large or larger is mapped on its own.
+const MAPPED: usize = 8 << 20;
+
+/// The `GLIBC_TUNABLES` of such a process: at most `arenas` arenas, a number
+/// or the shell variable that holds it, and a fixed `mmap` threshold of
+/// [`MAPPED`], so a block that large (an encode region the pool no longer
+/// keeps) goes back to the machine when freed; left alone glibc raises the
+/// threshold past such a block once one is freed and keeps every later one.
+pub fn allocator_limits(arenas: impl std::fmt::Display) -> String {
+    format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}")
+}
+
+/// How long no note must come before the heap is trimmed.
 const QUIET: Duration = Duration::from_secs(2);
-/// The longest a trim waits after the first note, however busy the daemon.
+/// The longest a trim waits after the first note, however busy the process.
 const LONGEST: Duration = Duration::from_secs(10);
 
 /// A count of the work after which freed memory may be given back.
@@ -33,7 +48,7 @@ pub struct Quiet {
 }
 
 impl Quiet {
-    /// Notes a Commit answered or a Workspace unmounted.
+    /// Notes that a call which may have freed much memory ended.
     pub fn note(&self) {
         if let Ok(mut count) = self.count.lock() {
             *count = count.wrapping_add(1);

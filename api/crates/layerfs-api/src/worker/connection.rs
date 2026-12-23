@@ -101,9 +101,12 @@ pub(super) fn serve(server: &Server, stream: TcpStream) {
     };
     // the operation, once its request is read
     let mut op = None;
-    let panic = match catch_unwind(AssertUnwindSafe(|| exchange(server, &mut wire, &mut op))) {
-        Ok(()) => return,
-        Err(panic) => panic,
+    let ended = catch_unwind(AssertUnwindSafe(|| exchange(server, &mut wire, &mut op)));
+    if op.is_some() {
+        (server.ended)();
+    }
+    let Err(panic) = ended else {
+        return;
     };
     let message = (panic.downcast_ref::<&str>().copied())
         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
