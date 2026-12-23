@@ -302,6 +302,20 @@ fn unlink_and_rmdir_remove_one_reference_and_keep_directory_counts_exact() {
 }
 
 #[test]
+fn rename_noreplace_refuses_inherited_and_local_hard_links() {
+    let b = Bench::new("rename-noreplace");
+    let dir = b.applied(mkdir(1, "dir"), T1).unwrap();
+    let linked = b.applied(link(2, dir.serial, "third"), T1).unwrap();
+    for (parent, dest) in [(1, "alias"), (dir.serial, "third")] {
+        let op =
+            layerfs_vfs::requests::rename::rename(1, name("file"), parent, name(dest), 1).unwrap();
+        assert_eq!(b.refused(op), Refusal::Exists);
+        assert_eq!(b.lookup(1, "file"), Some(linked.clone()));
+        assert_eq!(b.lookup(parent, dest), Some(linked.clone()));
+    }
+}
+
+#[test]
 fn rename_moves_replaces_and_refuses_cycles_without_descendant_rows() {
     let b = Bench::new("rename");
     // Same-directory move of an inherited file: serial and references stay.
@@ -326,7 +340,7 @@ fn rename_moves_replaces_and_refuses_cycles_without_descendant_rows() {
     b.applied(rename((1, "moved"), (1, "symlink"), true, None), T1);
     assert_eq!(b.lookup(1, "symlink").unwrap().serial, 2);
     assert_eq!(b.stat(3).unwrap().namespace_refs, 0);
-    // Two names of one inode: success with no change and no ticket.
+    // Ordinary rename onto the same inode succeeds without a ticket.
     let before = b.overlay.state().unwrap();
     assert!(matches!(
         b.run(rename((1, "alias"), (1, "symlink"), true, None), T2)
@@ -334,10 +348,14 @@ fn rename_moves_replaces_and_refuses_cycles_without_descendant_rows() {
         Outcome::Unchanged { .. }
     ));
     assert!(matches!(
-        b.run(rename((1, "alias"), (1, "alias"), false, None), T2)
+        b.run(rename((1, "alias"), (1, "alias"), true, None), T2)
             .unwrap(),
         Outcome::Unchanged { .. }
     ));
+    assert_eq!(
+        b.refused(rename((1, "alias"), (1, "alias"), false, None)),
+        Refusal::Exists
+    );
     assert_eq!(b.overlay.state().unwrap(), before);
     assert_eq!(b.lookup(1, "alias").unwrap().namespace_refs, 2);
 
