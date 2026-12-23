@@ -23,7 +23,10 @@ The daemon starts it and has the host's own NFS client mount it.
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
  |  thread layerfs-nfs-connection (one per TCP connection)        |
- |    Records::read -> answer(call) -> write_record -> Tickets::replied
+ |    Records::read -> inline or worker pool (READ / pipelined)   |
+ |    mutating calls drain in-flight reads -> strict arrival order|
+ |    answer_guarded(call) -> write_record -> Tickets::replied    |
+ |  thread layerfs-nfs-worker-* (lazy pool, 4..=8, per-FH FIFO)   |
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
  |    verifiers, names, refreshing;  Companions (AppleDouble)     |
@@ -34,9 +37,9 @@ The daemon starts it and has the host's own NFS client mount it.
 
 | Item | Meaning | Source |
 | --- | --- | --- |
-| `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::start` | Starts the accept thread (capped at `MAX_CONNECTIONS` = 32 concurrent connections, with a 100 ms backoff on `accept()` errors); `READ` calls (and pipelined `READDIR`/`READDIRPLUS` calls when another record is buffered or workers are active) dispatch to a lazy bounded worker pool (`4..=8` `layerfs-nfs-worker-*` threads, `MAX_INFLIGHT` = 32 per connection). Within the pool, `READ` calls sharing the same filehandle are serialized in FIFO order — at most one active `READ` per filehandle, with later same-filehandle `READ`s queued non-blockingly and continued in-place on the same worker after reply write, `Tickets` release, and `inflight` drop (yielding back to queued ready work after `MAX_INFLIGHT` consecutive jobs on one filehandle; an unwind promotes the next deferred `READ` back to ready via an RAII lane guard) — while distinct filehandles run in parallel across the pool. Lightweight read-only metadata calls (`GETATTR`, `LOOKUP`, `ACCESS`, `READLINK`, `FSSTAT`, `FSINFO`, `PATHCONF`, `NULL`, and non-pipelined `READDIR`/`READDIRPLUS`) run inline on the connection thread without draining workers, taking the shared reply writer lock only while workers are active and using a lock-free `AtomicUsize` fast path when idle, while mutating calls drain in-flight workers on that connection and run in strict arrival order. Each call runs behind `catch_unwind` (replying RPC `SYSTEM_ERR` on panic) with RAII guards for `inflight` counts and `Tickets`, and a reply write error while workers are active immediately shuts down the socket to wake the connection reader | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::stop` | Stop accepting, shut down and join every connection (draining in-flight read-only calls), shut down and join the worker pool, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
@@ -59,7 +62,7 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | `rpcvers != 2` | `MSG_DENIED` / `RPC_MISMATCH` 2..2 | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Flavor not `AUTH_NONE`/`AUTH_UNIX`, bad body, or more than 16 groups | `MSG_DENIED` / `AUTH_ERROR` `AUTH_TOOWEAK` | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 | Unknown program; wrong version | `PROG_UNAVAIL`; `PROG_MISMATCH` 3..3 | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| Unknown procedure; bad arguments | `PROC_UNAVAIL`; `GARBAGE_ARGS` | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs) |
+| Unknown procedure; bad arguments; handler panic | `PROC_UNAVAIL`; `GARBAGE_ARGS`; `SYSTEM_ERR` (status 5) | [`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs), [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 
 `Reader` bounds-checks every read and declared length; `Writer` pads opaque
