@@ -153,6 +153,18 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
 | `Busy` | known: nothing was attempted, including a `Busy` Store open (the open changed nothing) | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs), [`channel/pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs), [`service.rs`](../../../../control/crates/layerfs-store/src/admin/open/service.rs) |
 | `Unavailable`, `Denied`, `TooLarge` from a worker | known: the request was not sent | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) (`Unreached`) |
 
+A file call that committed, a merge, `branch.publish`, `branch.remove` and
+`project.init` answer the change they published. A definite refusal of what
+they still clean up afterwards, their own `gc_intent` row and a file call's
+private Workspace, never replaces that answer (#1415). A merge,
+`branch.publish`, `branch.remove` or `project.init` whose release has an
+unknown outcome is `Unknown`, naming its operation
+([`gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
+`release_landed`). On SQLite a row refused `Busy` is deleted by the next write
+of the same Store handle. Any other refused row stays, marked uncertain if the
+mark is accepted, and refuses the removals it covers. `project.delete` still answers the refusal of its
+release after the project is deleted.
+
 Intents are written by
 [`sqlite/family.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/family.rs),
 [`sqlite/remove.rs`](../../../../control/crates/layerfs-store/src/backend/sqlite/remove.rs),

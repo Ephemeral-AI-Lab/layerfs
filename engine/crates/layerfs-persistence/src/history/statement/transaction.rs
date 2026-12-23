@@ -34,6 +34,9 @@ impl<'a> Transaction<'a> {
     }
 }
 impl HistoryProvider {
+    pub(crate) fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<[u8; 16]>> {
+        self.orphans.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub(crate) fn read<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
@@ -91,14 +94,36 @@ impl HistoryProvider {
             _ => self.read_statement(f),
         }
     }
+    /// One history write transaction. On SQLite it first deletes the intents
+    /// an earlier release left as orphans ([`HistoryProvider::orphans`]). They
+    /// stay listed for the next write unless it commits.
     pub(crate) fn write<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         match &self.engine {
-            Engine::Sqlite(session) => self
-                .sqlite_write_session(session)?
-                .run(true, |b| f(&Transaction { backend: b })),
+            Engine::Sqlite(session) => {
+                let mut deleted = Vec::new();
+                let written = self.sqlite_write_session(session)?.run(true, |b| {
+                    let tx = Transaction { backend: b };
+                    // Read and shortened under the writer lane: outside it,
+                    // another write could register a listed op again, or miss
+                    // one that this write failed to delete.
+                    let orphans = self.orphans().clone();
+                    for op in &orphans {
+                        crate::gc::admission::intents::release_in(&tx, op)?;
+                    }
+                    let value = f(&tx)?;
+                    self.orphans().retain(|op| !orphans.contains(op));
+                    deleted = orphans;
+                    Ok(value)
+                });
+                if written.is_err() {
+                    // Only a refused or unknown COMMIT has any to put back.
+                    self.orphans().append(&mut deleted);
+                }
+                written
+            }
             Engine::Postgres(session) => session.run(true, |b| f(&Transaction { backend: b })),
         }
     }

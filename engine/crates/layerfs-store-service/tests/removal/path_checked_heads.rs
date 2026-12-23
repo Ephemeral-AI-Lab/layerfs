@@ -88,9 +88,22 @@ fn publisher(host: &installed::Fixture) -> (Arc<StoreService>, Owner) {
     (Arc::new(StoreService::new(opened, &owner)), owner)
 }
 
-/// `host`'s Store with its writer's catalog wrapped in [`Moving`]; its
-/// readers are the plain catalogs.
+/// `host`'s Store with its writer's catalog wrapped in [`Moving`].
 fn moved_store(host: &installed::Fixture, before_marker: &BeforeMarker) -> Arc<Store> {
+    store_over(host, |inner| {
+        Arc::new(Moving {
+            inner,
+            before_marker: before_marker.clone(),
+        })
+    })
+}
+
+/// `host`'s Store with its writer's catalog wrapped by `wrap`; its readers
+/// are the plain catalogs.
+pub(crate) fn store_over(
+    host: &installed::Fixture,
+    wrap: impl FnOnce(Arc<dyn HistoryCatalog>) -> Arc<dyn HistoryCatalog>,
+) -> Arc<Store> {
     let writer =
         SqliteHandles::open_writable(host.config.clone(), installed::BINDING, installed::CURSOR)
             .unwrap();
@@ -107,10 +120,7 @@ fn moved_store(host: &installed::Fixture, before_marker: &BeforeMarker) -> Arc<S
     Arc::new(
         Store::new(
             writer.storage,
-            Arc::new(Moving {
-                inner: Arc::new(writer.history),
-                before_marker: before_marker.clone(),
-            }),
+            wrap(Arc::new(writer.history)),
             control,
             factory,
             0,
