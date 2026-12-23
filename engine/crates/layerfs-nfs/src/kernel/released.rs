@@ -3,24 +3,42 @@
 //! [`Kernel::release`] runs once, before the engine mount is revoked; [`Kernel::held`]
 //! reports the same counts while the export serves, for diagnostics.
 use super::state::{Kernel, Table};
+use super::wait::wait;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 impl Kernel {
-    /// Gives back everything the synthetic kernel holds: descriptors first,
-    /// then lookup references. Run once, before the engine mount is revoked.
-    /// Retained mutation failures keep their custody and are only counted.
+    /// Gives back everything the synthetic kernel holds in one request:
+    /// descriptors first, then lookup references. Run once, before the engine
+    /// mount is revoked. Retained mutation failures keep their custody and are
+    /// only counted.
     pub fn release(&self) -> Released {
         let table = std::mem::take(&mut *self.table());
         let companions = self.companions_release();
         let released = self.holdings(&table, companions);
-        for (serial, held) in table.files {
-            drop(self.close_file(serial, held.handle));
-        }
-        for (handle, (serial, _)) in table.directories {
-            self.close_directory(serial, handle);
-        }
-        for serial in table.lookups {
-            self.forget(serial, 1);
+        let files: Vec<(u64, u64)> = table
+            .files
+            .into_iter()
+            .map(|(serial, held)| (serial, held.handle))
+            .collect();
+        let directories: Vec<(u64, u64)> = table
+            .directories
+            .into_iter()
+            .map(|(handle, (serial, _))| (serial, handle))
+            .collect();
+        let lookups: Vec<(u64, u64)> = table
+            .lookups
+            .into_iter()
+            .map(|serial| (serial, 1))
+            .collect();
+        if !files.is_empty() || !directories.is_empty() || !lookups.is_empty() {
+            if let Ok((services, _)) = self.request() {
+                drop(wait(services.release_mount(
+                    self.mount,
+                    files,
+                    directories,
+                    lookups,
+                )));
+            }
         }
         released
     }
