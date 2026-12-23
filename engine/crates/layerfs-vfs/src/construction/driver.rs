@@ -121,7 +121,8 @@ impl<'a, P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Capture
         self.digests = Some(digests);
         self
     }
-    /// Enables bounded inode-leaf demands for a remote Store's Commit.
+    /// Enables what a remote Store's Commit reads ahead: inode leaves in
+    /// bounded demands, and the earlier versions of replaced files together.
     pub fn with_inode_read_ahead(mut self, enabled: bool) -> Self {
         self.inode_read_ahead = enabled;
         self
@@ -261,7 +262,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
         let initial = begin(shared, facts)?;
         // Normalize names: one header per changed parent that survives.
         let started = Instant::now();
-        let (headers, same) = names(self.provider, shared, facts, &base)?;
+        let (headers, same) = names(self.provider, shared, facts, &base, self.inode_read_ahead)?;
         elapsed(shared, started, |work| &mut work.normalize_ns);
         // Normalize inodes: typed values and dense fresh ranks, one file at a
         // time through the existing changed-file constructor.
@@ -276,6 +277,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Attempt<'_,
             capacities: self.capacities,
             objects: self.objects,
             digests: self.digests,
+            batched: self.inode_read_ahead,
         };
         let started = Instant::now();
         let mut timed = Timed { consumer, ns: 0 };

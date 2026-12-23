@@ -44,7 +44,8 @@ Commit acquires them, one capture at a time, so it is unique.
   1 bind     reader engine == route engine; base rebound to reader.root()
   2 begin    CONTEXT record (unsealed)
   3 names    pass over captured names  -> HEADER per changed parent;
-             remember same-path base files (at most 65,536 hints)
+             remember same-path base files (at most 65,536 hints);
+             PostgreSQL: a captured page's names looked up together
   4 values   pass over captured inodes -> VALUE, FRESH; changed files built
   5 seal     CONTEXT record with totals
   6 update   Cursor over sealed records -> Content
@@ -55,7 +56,7 @@ Commit acquires them, one capture at a time, so it is unique.
 | Inode row | Value built | Content entry point | Source |
 | --- | --- | --- | --- |
 | Fresh file whose digest names a saved root | That root, reused | none | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
-| Fresh file | New file root from captured runs; a rename predecessor, else the base file at the same path, is offered as delta base | `construct_runs_with_predecessor` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
+| Fresh file | New file root from captured runs; a rename predecessor, else the base file at the same path, is offered as delta base; on PostgreSQL those of a page are [resolved together](#earlier-versions-of-one-inode-page-414) | `construct_runs_with_predecessor` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | Base file whose bytes the capture left (mode, mtime or link count only) | Base content root kept: no Store read, no construction (`files_kept`) | none | [`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs), [`file/kept.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/kept.rs) |
 | Changed base file | Indexed edits over the retained `FileView`; its length and root come from its page's window. Draft records stay in an 8 MiB [record cache](../../core/files/edits.md#record-cache); the file's record scope holds only what does not fit | `apply_indexed_edits_view_backed` | [`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs) |
 | Fresh symlink | Target from the capture | `emit_symlink` | [`inodes.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) |
@@ -90,6 +91,47 @@ Before its rows are built, each captured inode page (at most `PAGE_ROWS` =
 | Opened files | One length demand per page (the provider's answer, checked against the opened view as before) and one or more bounded prefetch batches; a root over the batch bound is read on its own when opened | same |
 | Failures | One attempt. A failed overlay question is that file's custody (as a failed preparation keeps it); a failed length demand or batch is the namespace's original failure | [`namespace/base_files.rs`](../../../../engine/crates/layerfs-vfs/src/construction/namespace/base_files.rs) |
 | Memory | One page's lengths and at most one batch in flight; fetched roots live in the existing bounded cache allowance | [`base/batch.rs`](../../../../engine/crates/layerfs-vfs/src/base/batch.rs) |
+
+### Earlier versions of one inode page (#414)
+
+A tree built again (`rm f` then a new `f`, `git checkout`, a compiler's
+output) replaces its files with new inodes. Each is offered the base file it
+replaced as a delta base. On a provider that supports batched chain reads
+(PostgreSQL) those earlier versions are resolved together
+([`base/earlier.rs`](../../../../engine/crates/layerfs-vfs/src/base/earlier.rs));
+on SQLite each is resolved as its file is constructed.
+
+```text
+ names pass, per page of captured names (at most 1,024)
+   BaseView::children    their parents' inodes, the directory pages, then the
+                         children's inodes: one demand wave per tree level
+ values pass, per page of captured inodes (at most 1,024)
+   BaseView::earlier     the earlier inodes: one wave per level; then one
+                         length demand for all their roots, and the roots
+                         in batches
+     files of at least the small-file threshold (constructed in chunks):
+       an earlier version stored whole has no chunk to offer: dropped
+   Earlier::root         before each run of chunked files: their earlier
+                         mappings, one demand per mapping level for the run
+   construct the page's files
+```
+
+| Rule | Detail |
+| --- | --- |
+| Batch bound | At most 4 MiB, and a quarter of the cache's allowance, by an upper bound known before the demand: a root by its length, a mapping by its extent count. A larger root is read on its own; a larger mapping is read by its own file, a page at a time |
+| Mapping pages asked for | The branch pages the file's page hints collect (at most 64) and the other pages that start before the new file ends. What the alignment reads past that end it reads itself. Over a long run of zeros, or after repeated insertions, the alignment skips some of those leaves: they are read for nothing, within the batch bound, and one of them lost or damaged refuses a Commit that one file at a time would not |
+| Small files | Constructed whole. The earlier root is read with the page's others before the file is built, as one file at a time reads it, and named to the Save as a delta base |
+| A file equal to a small file's earlier version | Its own, or another's when files trade their bytes. The Save keeps the stored object and drops the bytes just built. The stored one is read too, on its own file's page, so the Commit is refused if it is damaged. A file already [reused by its digest](#namespace-construction-constructionnamespace-driverrs) names no earlier version and reads nothing |
+| Damaged earlier version | The Commit is refused in construction, before the page's first file is built: every earlier root is read, and its content and its catalogue length are checked, whether the Save uses it or not. The Save cannot be left to find it: it may try a file against what it remembers of an object an earlier Commit of the same open stored, and answer a Commit whose file cannot be read. A root whose bytes the Workspace's cache still holds is not read from the Store again, in a batch or one file at a time, so damage done since is not noticed. An old chunk's payload is read only when the Save tries a changed chunk against it, as one file at a time |
+| Lost earlier version | Refused, whatever the new bytes, once the reader finds it missing: the page's length demand asks for every earlier root, its length remembered or not. A reader that remembers where the object was does not notice the loss, in a batch or one file at a time |
+| Failures | One attempt. A failed demand is the namespace's original failure, before history publication. A page of names is asked for whole, also past the limit on names offered an earlier version, so a directory or inode page only those names need refuses the Commit when it is lost or damaged |
+| What is stored | The same roots, records and stored bytes as one file at a time: the offers are the same, only the demands are shared |
+| Memory | One page's rows and mapping states; one batch in flight; fetched objects live in the existing bounded cache allowance |
+
+[`replaced.rs`](../../../../engine/crates/layerfs-vfs/tests/captured_namespace/replaced.rs)
+compares both ways object by object and offer by offer;
+[`replaced_files.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/replaced_files.rs)
+pins the round trips and what is stored on both backends.
 
 ### Acknowledged Save bodies
 

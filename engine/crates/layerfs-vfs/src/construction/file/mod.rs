@@ -8,4 +8,5 @@ mod scan;
 mod script;
 mod source;
 mod state;
+pub(crate) use owner::Predecessor;
 pub use owner::{CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits, CapturedFileWork};

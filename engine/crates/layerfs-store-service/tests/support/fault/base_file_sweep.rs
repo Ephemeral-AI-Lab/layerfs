@@ -19,7 +19,12 @@
 //! head (unless the follow-up published the change); after an unknown
 //! outcome the follow-up is refused. With [`Lengths::Elsewhere`] another
 //! Workspace of the service stated the files first, so the armed Commit's
-//! reader also sends its batched length demand. At the end: the flight is the same as
+//! reader also sends its batched length demand. With [`Lengths::Replaced`]
+//! the edited files, `CHUNKED` larger ones among them, are unlinked and
+//! written again (#414), one of them with the bytes it had, so the reader
+//! resolves the versions they replace: their roots, and the larger ones'
+//! mapping pages, which an earlier Commit of another service stored apart
+//! from the pages the Workspace read. At the end: the flight is the same as
 //! the clean one, every position fired, the Store's audit reports nothing,
 //! no backend is left idle in a transaction, no object is located twice, and
 //! a new Commit through a direct service still publishes.
@@ -29,6 +34,7 @@ use super::adversary::{
 };
 use super::fault_proxy::{Fault, FaultProxy, Window};
 use layerfs_store_service::filesystem::change::mutation::Mutation;
+use layerfs_vfs::Operation;
 use std::time::{Duration, Instant};
 
 const LOCK_TIMEOUT_MS: u32 = 5_000;
@@ -36,6 +42,11 @@ const EDITED: usize = 6;
 const KEPT: usize = 4;
 /// Bytes of each base file (whole files).
 const LENGTH: usize = 2_000;
+/// How many of the edited files a [`Lengths::Replaced`] run finds stored in
+/// chunks, and their bytes. The file after them is whole and grows to as
+/// many, so its earlier version's root is compared too.
+const CHUNKED: usize = 1;
+const CHUNKED_LENGTH: usize = 140_000;
 
 fn seed() -> Vec<(String, Vec<u8>)> {
     (0..EDITED + KEPT)
@@ -43,21 +54,59 @@ fn seed() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// The file a [`Lengths::Replaced`] run writes again with the bytes it had.
+/// An edit in place gave it those, a run's own, so no digest names them and
+/// the armed Commit builds it again.
+const SAME: usize = EDITED - 1;
+
+/// The files the armed Commit of `run` changes, as it finds them.
+fn base(lengths: Lengths, run: &str) -> Vec<(String, Vec<u8>)> {
+    let mut base = seed();
+    if lengths == Lengths::Replaced {
+        base[SAME].1[16..24].copy_from_slice(&own(run));
+        for (n, (_, bytes)) in base.iter_mut().enumerate().take(CHUNKED) {
+            *bytes = random_bytes(n as u64 + 107, CHUNKED_LENGTH);
+        }
+    }
+    base
+}
+
+/// Eight bytes only `run` writes.
+fn own(run: &str) -> [u8; 8] {
+    format!("{run:>8}").into_bytes().try_into().unwrap()
+}
+
 fn edit(n: usize) -> Vec<u8> {
     format!("edit{n}").into_bytes()
 }
 
-fn expected() -> Tree {
-    let seed = seed();
-    let pairs: Vec<(&str, &[u8])> = seed
+/// Base file `n` as the armed Commit of `run` leaves it. A replaced file is
+/// written whole and has a digest: were its bytes another run's too, the
+/// Commit would find them stored and construct nothing.
+fn edited(lengths: Lengths, n: usize, run: &str) -> Vec<u8> {
+    let mut bytes = base(lengths, run).swap_remove(n).1;
+    if lengths == Lengths::Replaced && n == SAME {
+        return bytes;
+    }
+    if lengths == Lengths::Replaced && n == CHUNKED {
+        bytes.extend(random_bytes(n as u64 + 107, CHUNKED_LENGTH - LENGTH));
+    }
+    if lengths == Lengths::Replaced {
+        bytes[16..24].copy_from_slice(&own(run));
+    }
+    bytes[..edit(n).len()].copy_from_slice(&edit(n));
+    bytes
+}
+
+fn expected(lengths: Lengths, run: &str) -> Tree {
+    let base = base(lengths, run);
+    let pairs: Vec<(&str, &[u8])> = base
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let mut tree = seed_tree(&pairs);
-    for (n, (path, bytes)) in seed.iter().enumerate().take(EDITED) {
-        let mut bytes = bytes.clone();
-        bytes[..edit(n).len()].copy_from_slice(&edit(n));
-        tree.insert(path.clone(), Node::File(bytes));
+    for (n, (path, _)) in base.iter().enumerate().take(EDITED) {
+        tree.insert(path.clone(), Node::File(edited(lengths, n, run)));
     }
     tree.insert("/warm".into(), Node::File(b"warm\n".to_vec()));
     tree
@@ -75,6 +124,8 @@ pub enum Lengths {
     /// demand nothing on this Workspace's reader, whose Commit then sends
     /// its batched length demand (one locate) and its prefetch.
     Elsewhere,
+    /// As `Stated`, and the edited files are new inodes at their paths.
+    Replaced,
 }
 
 struct Run {
@@ -92,6 +143,21 @@ fn run(
     target: Option<(u64, Fault)>,
 ) -> Run {
     let branch = store.fork(name);
+    if lengths == Lengths::Replaced {
+        let service = store.open();
+        let workspace = service.bind(branch);
+        for (path, bytes) in base(lengths, name).iter().take(CHUNKED) {
+            write(&workspace, path, bytes);
+        }
+        let mut m = Mutation::new(&workspace).unwrap();
+        let serial = m.resolve(&format!("/base/f{SAME}")).unwrap().serial;
+        m.write_at(serial, 16, &own(name)).unwrap();
+        m.finish().unwrap();
+        let chunked = verdict(&commit(&workspace));
+        assert!(matches!(chunked, Verdict::Committed(_)), "{chunked:?}");
+        service.unmount(workspace);
+        service.stop();
+    }
     let (url, _) = store.postgres.as_ref().unwrap();
     let proxied = super::fault_proxy::proxied_url(url, proxy.port).0;
     let selection = store.with_lock_timeout(&store.selection_via(&proxied), LOCK_TIMEOUT_MS);
@@ -116,7 +182,12 @@ fn run(
         m.now = adversary::NOW;
         for n in 0..EDITED + KEPT {
             let path = format!("/base/f{n}");
-            if n < EDITED {
+            if n < EDITED && lengths == Lengths::Replaced {
+                let bytes = edited(lengths, n, name);
+                let (parent, name) = m.parent(&path).unwrap();
+                m.apply(Operation::Unlink { parent, name }).unwrap();
+                m.write(&path, &bytes, None).unwrap();
+            } else if n < EDITED {
                 let serial = m.resolve(&path).unwrap().serial;
                 m.write_at(serial, 0, &edit(n)).unwrap();
             } else {
@@ -143,6 +214,12 @@ fn run(
 }
 
 pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
+    sweep_part(tag, fault, lengths, (0, 1));
+}
+
+/// The sweep at messages `part`, `part + of`, ... only: the parts `0..of`
+/// together fault every message.
+pub fn sweep_part(tag: &str, fault: Fault, lengths: Lengths, (part, of): (u64, u64)) {
     let seed = seed();
     let pairs: Vec<(&str, &[u8])> = seed
         .iter()
@@ -154,13 +231,12 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let started = Instant::now();
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
-    let expected = expected();
     let check = |name: &str, run: &Run| {
         adversary::check_attempt(
             &store,
             store.branch(name),
             run.old,
-            &expected,
+            &expected(lengths, name),
             &run.first,
             &run.follow,
             &format!("{name}: fired {:?}", run.window.fired),
@@ -204,7 +280,8 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     );
     // The reader sends first (construction reads before the Save writes):
     // its batched prefetch, and with `Elsewhere` its length demand before.
-    let reader = clean.window.log[0].0;
+    // A file written whole is first looked up by its digest, on the writer.
+    let reader = order[usize::from(lengths == Lengths::Replaced)];
     let reader_replies = clean
         .window
         .log
@@ -214,6 +291,7 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let wanted = match lengths {
         Lengths::Stated => 1,
         Lengths::Elsewhere => 2,
+        Lengths::Replaced => 2,
     };
     assert_eq!(
         reader_replies, wanted,
@@ -222,7 +300,7 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut unfired = Vec::new();
     let mut names = vec!["prime".to_owned(), "clean".to_owned(), "again".to_owned()];
-    for n in 0..k {
+    for n in (part..k).step_by(of as usize) {
         let name = format!("n{n}");
         names.push(name.clone());
         let outcome = run(&store, &proxy, &name, lengths, Some((n, fault)));

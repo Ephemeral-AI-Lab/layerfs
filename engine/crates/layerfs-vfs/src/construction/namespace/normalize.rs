@@ -7,11 +7,11 @@ use super::{
 };
 use crate::construction::outcome::nanos;
 use crate::{
-    BaseView, FileDigestRow, OverlayCapturedNamespace, OverlayOperationRecords, WorkspaceResult,
-    FILE_DIGEST_WINDOW,
+    base::Replaced, construction::file::Predecessor, BaseView, FileDigestRow,
+    OverlayCapturedNamespace, OverlayOperationRecords, WorkspaceResult, FILE_DIGEST_WINDOW,
 };
 use layerfs_content::{
-    filesystem::{FilesystemRead, PathName},
+    filesystem::{FilesystemRead, PathName, Resolved},
     object::inode_leaf::{encode_inode_value, InodeKind as CanonicalKind},
     ContentError, ContentResult, EditRecordChange, EditRecordExpected, FinalizedConsumer, ObjectId,
 };
@@ -114,14 +114,53 @@ fn same_path<P: OverlayOperationRecords + ?Sized>(
     name: &PathName,
     serial: u64,
 ) -> ContentResult<Option<u64>> {
-    add(&mut shared.borrow_mut().work.same_path_lookups, 1);
     match base.child(parent, name) {
-        Ok(found) if found.value.kind == CanonicalKind::RegularFile && found.serial != serial => {
-            Ok(Some(found.serial))
-        }
-        Ok(_) | Err(ContentError::PathNotFound) | Err(ContentError::WrongLogicalRole) => Ok(None),
+        Ok(found) => Ok(replaced(&found, serial)),
+        Err(ContentError::PathNotFound) | Err(ContentError::WrongLogicalRole) => Ok(None),
         Err(original) => Err(shared.borrow_mut().content(original)),
     }
+}
+/// The serial of `found` when it is a regular file other than `serial`.
+fn replaced(found: &Resolved, serial: u64) -> Option<u64> {
+    (found.value.kind == CanonicalKind::RegularFile && found.serial != serial)
+        .then_some(found.serial)
+}
+/// [`same_path`] for one page's names, `(parent, name)` and the serial each
+/// is bound to: looked up together when `batched`, else one at a time. The
+/// answers join `hints` in name order, up to [`SAME_PATH_HINTS`] of them.
+fn same_paths<P: OverlayOperationRecords + ?Sized>(
+    shared: &Shared<'_, P>,
+    base: &BaseView,
+    (names, serials): (Vec<(u64, PathName)>, Vec<u64>),
+    batched: bool,
+    hints: &mut Vec<(u64, u64)>,
+) -> ContentResult<()> {
+    if names.is_empty() || hints.len() >= SAME_PATH_HINTS {
+        return Ok(());
+    }
+    if batched {
+        add(
+            &mut shared.borrow_mut().work.same_path_lookups,
+            names.len() as u64,
+        );
+        let found = base
+            .children(&names)
+            .map_err(|original| shared.borrow_mut().content(original))?;
+        let held = serials.into_iter().zip(found);
+        let held = held.filter_map(|(serial, found)| Some((serial, replaced(&found?, serial)?)));
+        hints.extend(held.take(SAME_PATH_HINTS - hints.len()));
+        return Ok(());
+    }
+    for ((parent, name), serial) in names.iter().zip(serials) {
+        if hints.len() >= SAME_PATH_HINTS {
+            break;
+        }
+        add(&mut shared.borrow_mut().work.same_path_lookups, 1);
+        if let Some(held) = same_path(shared, base, *parent, name, serial)? {
+            hints.push((serial, held));
+        }
+    }
+    Ok(())
 }
 /// One original captured page: its failure is retained, its window is checked.
 fn page<P: OverlayOperationRecords + ?Sized, T>(
@@ -145,6 +184,7 @@ pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Siz
     shared: &Shared<'_, P>,
     facts: Facts,
     base: &BaseView,
+    batched: bool,
 ) -> ContentResult<(u64, SamePath)> {
     let mut writer = Writer::default();
     let mut headers = 0_u64;
@@ -160,6 +200,7 @@ pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Siz
         )?;
         // A short page ends a sealed sequence: no empty page job follows it.
         let last = rows.len() < PAGE_ROWS;
+        let mut asked = (Vec::new(), Vec::new());
         for DirectoryEntry {
             parent,
             name,
@@ -177,10 +218,9 @@ pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Siz
             // A name Content cannot represent ends the attempt with its error.
             let path = PathName::from_bytes(&name)?;
             add(&mut shared.borrow_mut().work.entry_rows, 1);
-            if let (Some(serial), true) = (serial, inherited && hints.len() < SAME_PATH_HINTS) {
-                if let Some(held) = same_path(shared, base, parent, &path, serial)? {
-                    hints.push((serial, held));
-                }
+            if let (Some(serial), true) = (serial, inherited) {
+                asked.0.push((parent, path));
+                asked.1.push(serial);
             }
             open = match open {
                 Some((current, changes)) if current == parent => Some((
@@ -195,6 +235,7 @@ pub(crate) fn names<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Siz
             };
             after = Some((parent, name));
         }
+        same_paths(shared, base, asked, batched, &mut hints)?;
         if last {
             break;
         }
@@ -355,7 +396,6 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
         if predecessors.len() != replacing.len() {
             return Err(ContentError::InvalidRecord("captured predecessor page"));
         }
-        let mut predecessors = replacing.into_iter().zip(predecessors).peekable();
         // The saved roots that already hold those bytes, one Store demand
         // per window.
         let contents: Vec<([u8; 32], u64)> = digests
@@ -375,9 +415,44 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                 saved.extend(roots);
             }
         }
+        // A file whose bytes a saved root already holds is not constructed.
+        let mut roots = saved.iter();
+        let reused: Vec<u64> = followed
+            .iter()
+            .zip(&digests)
+            .filter(|(_, captured)| captured.is_some())
+            .filter_map(|(serial, _)| roots.next()?.map(|_| *serial))
+            .collect();
+        let mut sizes = rows.iter();
+        let replaced: Vec<Replaced> = replacing
+            .iter()
+            .zip(&predecessors)
+            .filter_map(|(serial, recorded)| {
+                let size = sizes.find(|inode| inode.serial == *serial)?.size;
+                let earlier = recorded.or_else(|| same.of(*serial))?;
+                let serial = *serial;
+                reused.binary_search(&serial).err().map(|_| Replaced {
+                    serial,
+                    size,
+                    earlier,
+                })
+            })
+            .collect();
+        let mut predecessors = replacing.into_iter().zip(predecessors).peekable();
         let mut saved = saved.into_iter();
         let mut digests = followed.into_iter().zip(digests).peekable();
         add(&mut shared.borrow_mut().work.inode_page_ns, nanos(started));
+        // The files the page's fresh ones replace, resolved together. First:
+        // their bytes are done with once read, the base files' are not.
+        let mut earlier = match builder.batched {
+            true => {
+                let threshold = builder.policy.small_file_threshold_bytes();
+                let whole = builder.capacities.whole_file_raw_limit;
+                let resolved = builder.base.earlier(&replaced, threshold, whole);
+                Some(resolved.map_err(|original| shared.borrow_mut().original(original))?)
+            }
+            false => None,
+        };
         // The page's base files: kept, or opened from one length demand and
         // fetched ahead together (#810 F5).
         let paired: Vec<_> = demanded
@@ -431,6 +506,13 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
             if predecessor.is_some() && inode.kind == InodeKind::File && reuse.is_none() {
                 add(&mut shared.borrow_mut().work.predecessors_offered, 1);
             }
+            let predecessor = match &mut earlier {
+                Some(earlier) if fresh => {
+                    let root = earlier.root(builder.base, inode.serial);
+                    Predecessor::Root(root.map_err(|error| shared.borrow_mut().content(error))?)
+                }
+                _ => Predecessor::Serial(predecessor),
+            };
             let value = builder.value(
                 inode,
                 record,
@@ -475,6 +557,10 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
             ));
             totals.values += 1;
             add(&mut shared.borrow_mut().work.values_written, 1);
+        }
+        if let Some(earlier) = &earlier {
+            let mut owner = shared.borrow_mut();
+            add(&mut owner.work.earlier_version_batches, earlier.batches);
         }
         // This page's values and ranks are applied before the next page is
         // requested: one captured page and its records are resident at a time.
