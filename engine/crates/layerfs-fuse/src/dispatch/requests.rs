@@ -11,6 +11,8 @@ use std::{
     thread,
     time::Instant,
 };
+/// The most characters [`MountRequests::stopped_by`] answers.
+const CAUSE_CHARS: usize = 512;
 enum Failure {
     Request(Box<dyn std::error::Error + Send + Sync>),
     Panic {
@@ -183,6 +185,23 @@ impl MountRequests {
         }
         state.finished = true;
         Ok(())
+    }
+    /// Why the mount stopped, as one bounded line: the cause of its first
+    /// retained failure, None while it retains none. The innermost cause: the
+    /// outer errors print the whole request.
+    pub fn stopped_by(&self) -> Option<String> {
+        self.inspect_failure(0, |failure| match failure {
+            FailureView::Request(error) => {
+                let mut cause: &dyn std::error::Error = error;
+                while let Some(inner) = cause.source() {
+                    cause = inner;
+                }
+                let line = cause.to_string().replace(char::is_control, " ");
+                line.chars().take(CAUSE_CHARS).collect()
+            }
+            FailureView::Panic(_) => "a request panicked".to_owned(),
+        })
+        .ok()
     }
     pub fn inspect_failure<T>(
         &self,

@@ -6,18 +6,27 @@ use crate::{
     attributes::Identity,
     mount::Negotiation,
     session::{Deferred, Writeouts},
-    DispatchError, MountRequests, RequestFuture, RequestOwner,
+    DispatchError, MountRequests, Received, RequestFuture, RequestOwner,
 };
 use fuser::{Errno, INodeNo};
 use layerfs_vfs::ports::mount::{Fence, MountServices};
 use layerfs_vfs::KernelReadOperation;
 use std::{
-    sync::{Arc, OnceLock},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::Instant,
 };
 
 pub struct KernelFilesystem {
     pub(super) queue: MountRequests,
+    /// The mount directory, which names the mount in the daemon's log.
+    directory: PathBuf,
+    /// The line for the failure that stopped this mount had its attempt.
+    logged: AtomicBool,
     /// The mount's terminal stop, handed to every request's services.
     pub(super) fence: Fence,
     pub(super) services: Arc<dyn MountServices>,
@@ -35,6 +44,7 @@ pub struct KernelFilesystem {
 impl KernelFilesystem {
     pub fn new(
         queue: MountRequests,
+        directory: PathBuf,
         services: Arc<dyn MountServices>,
         identity: Identity,
         writeback: bool,
@@ -45,6 +55,8 @@ impl KernelFilesystem {
         Ok(Self {
             fence: queue.fence(),
             queue,
+            directory,
+            logged: AtomicBool::new(false),
             services,
             identity,
             negotiation: Arc::new(OnceLock::new()),
@@ -66,6 +78,23 @@ impl KernelFilesystem {
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
     }
+    /// Admits one request. The first one refused after a failure stopped the
+    /// mount writes that failure to stderr (`daemon.log`), in one attempt. Not
+    /// written at the failure: a failing disk can hold the log too.
+    pub(super) fn receive(&self) -> Result<Received, DispatchError> {
+        let received = self.queue.receive();
+        if received.is_err() && !self.logged.load(Ordering::Relaxed) {
+            if let Some(cause) = self.queue.stopped_by() {
+                if !self.logged.swap(true, Ordering::Relaxed) {
+                    let directory = self.directory.display();
+                    let line = format!("LAYERFS_MOUNT_STOPPED {directory}: {cause}");
+                    let line = line.replace(char::is_control, " ") + "\n";
+                    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+                }
+            }
+        }
+        received
+    }
     pub(super) fn receive_request(
         &self,
         opcode: Opcode,
@@ -84,7 +113,7 @@ impl KernelFilesystem {
         error: fn(R, Errno),
     ) -> Option<(RequestOwner, R)> {
         self.accounting.opcode(opcode);
-        let received = match self.queue.receive() {
+        let received = match self.receive() {
             Ok(received) => received,
             Err(_) => {
                 error(reply, Errno::EIO);
@@ -141,7 +170,7 @@ impl KernelFilesystem {
         respond: impl FnOnce(R),
     ) {
         self.accounting.opcode(opcode);
-        match self.queue.receive() {
+        match self.receive() {
             Ok(received) => {
                 respond(reply);
                 self.accounting.disposed(Disposal::Inline);
@@ -156,7 +185,7 @@ impl KernelFilesystem {
     /// Declared refusal: one explicit errno, never the library's default path.
     pub(super) fn refuse<R>(&self, opcode: Opcode, reply: R, error: fn(R, Errno), errno: Errno) {
         self.accounting.opcode(opcode);
-        match self.queue.receive() {
+        match self.receive() {
             Ok(received) => {
                 self.refused(reply, error, errno);
                 drop(received);

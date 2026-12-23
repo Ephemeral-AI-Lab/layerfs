@@ -222,6 +222,10 @@ pub struct SessionObserver {
     aborted: Arc<OnceLock<AbortWrite>>,
 }
 impl SessionObserver {
+    /// Why the mount stopped ([`MountRequests::stopped_by`]).
+    pub fn stopped_by(&self) -> Option<String> {
+        self.queue.stopped_by()
+    }
     pub fn facts(&self) -> SessionFacts {
         let loops = self.monitor.as_ref().map(SessionMonitor::snapshot);
         let detached = self.detached.load(Ordering::Acquire);

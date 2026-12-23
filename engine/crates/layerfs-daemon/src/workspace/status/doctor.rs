@@ -60,11 +60,12 @@ impl Service {
             .skip(offset)
             .take(PAGE)
             .map(|(id, entry)| {
-                let (state, mounted) = match entry {
-                    Entry::Binding => ("binding", false),
+                let (state, mounted, stopped) = match entry {
+                    Entry::Binding => ("binding", false, None),
                     Entry::Bound(binding) => (
                         activity(binding.activity),
                         binding.kernel.block().phase == layerfs_protocol::daemon::MountPhase::Ready,
+                        binding.kernel.stopped_by(),
                     ),
                 };
                 SdkValue::map([
@@ -74,6 +75,7 @@ impl Service {
                     ),
                     ("activity", SdkValue::text(state)),
                     ("mounted", SdkValue::Bool(mounted)),
+                    ("stopped", SdkValue::opt_text(stopped)),
                 ])
             })
             .collect::<Vec<_>>();

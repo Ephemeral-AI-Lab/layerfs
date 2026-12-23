@@ -25,9 +25,8 @@
 //!   does: the unit is retained, the engine's counts are unchanged by the
 //!   failed job, no decrement is guessed, and the later Unmount stops
 //!   `Retained` at `Requests` (`layerfs-fuse` `session/drain.rs`) and repeats
-//!   that custody. The daemon exposes no observation of a retained request's
-//!   original failure (`MountRequests::inspect_retained` has no caller in daemon
-//!   source), so the unit's original input cannot be read at this scope.
+//!   that custody. The doctor's row and one log line say the failure's cause;
+//!   the unit's original input cannot be read at this scope.
 //! - The three session tests attach the same real kernel mount through the
 //!   public pieces the Service composes (`Dispatch`, `KernelSession::attach`
 //!   over the bound Workspace's own request services), keep the lane handle
@@ -279,6 +278,26 @@ fn quiet(harness: &Harness, token: WorkspaceToken) {
     });
 }
 
+/// Why `token`'s mount stopped, as its Workspace's row for the doctor says.
+fn stopped_by(harness: &Harness, token: WorkspaceToken) -> Option<String> {
+    let call = Request::Sdk(layerfs_protocol::sdk::SdkCall {
+        method: "sandbox.doctor_workspaces".into(),
+        args: layerfs_protocol::sdk::SdkValue::map([]),
+    });
+    let Reply::Sdk(page) = harness.service.execute_control(&call).unwrap().reply else {
+        panic!("the doctor's page")
+    };
+    let id = layerfs_store_service::lookup::hex(&token.workspace.to_bytes());
+    let Some(layerfs_protocol::sdk::SdkValue::List(rows)) = page.get("workspaces") else {
+        panic!("{page:?}")
+    };
+    rows.iter()
+        .find(|row| row.get_text("workspace") == Some(&id))
+        .expect("the Workspace's row")
+        .get_text("stopped")
+        .map(str::to_owned)
+}
+
 /// The control-Service scope: custody of the refused unit by counts, and
 /// the later Unmount.
 fn refused_at_the_service(reduced: Reduced) {
@@ -311,6 +330,7 @@ fn refused_at_the_service(reduced: Reduced) {
     quiet(h, token);
     let baseline = seen(observed.overlay());
     assert_eq!(work(h, token).forget_units, 0);
+    assert_eq!(stopped_by(h, token), None);
 
     // One LOOKUP per name: the kernel's count of the inode.
     let inode = fs::symlink_metadata(root(&ready).join("single"))
@@ -376,6 +396,11 @@ fn refused_at_the_service(reduced: Reduced) {
     });
     let refused = work(h, token);
     let after = seen(observed.overlay());
+    let cause = stopped_by(h, token);
+    println!("{name}: the doctor's row: stopped={cause:?}");
+    checks.that(cause.is_some(), || {
+        format!("{name}: the doctor's row does not say the mount stopped")
+    });
     // One Status call and one resource observation of this Workspace.
     observations += 2;
     let submitted = client.diagnostics().unwrap().jobs.iter().sum::<u64>() - jobs - observations;
@@ -428,6 +453,11 @@ fn refused_at_the_service(reduced: Reduced) {
             );
         }
     }
+    // Every later request is refused; the first one writes the log line.
+    for name in ["later", "again"] {
+        let refused = fs::symlink_metadata(root(&ready).join(name)).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(nix::libc::EIO));
+    }
     let status = h.status(token);
     println!(
         "{name}: before the Unmount: activity={:?} phase={:?}",
@@ -474,6 +504,7 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(status.activity, Activity::Closing);
     let kernel = status.kernel.unwrap();
     assert_eq!(kernel.phase, MountPhase::Retained);
+    assert_eq!(stopped_by(h, token), cause, "still said after the Unmount");
     assert!(kernel.detached);
     assert_eq!(kernel.ready.as_ref(), Some(&ready));
     let kept = h
@@ -553,6 +584,23 @@ fn fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_
 #[test]
 fn fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps_exactly_one() {
     refused_at_the_service(Reduced::TooSmall);
+}
+
+/// The log line of a stopped mount, read from a child that runs the first test.
+#[test]
+fn fp31_a_mount_that_a_failed_request_stopped_is_logged_once() {
+    let test = "forget_underflow::fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests";
+    let child = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&child.stderr);
+    assert!(child.status.success(), "{log}");
+    let lines: Vec<_> = (log.lines())
+        .filter(|line| line.starts_with("LAYERFS_MOUNT_STOPPED /"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].ends_with(": Stale"), "{log}");
 }
 
 // ------------------------------------------------------------ session scope

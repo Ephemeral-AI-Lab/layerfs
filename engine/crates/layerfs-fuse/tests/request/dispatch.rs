@@ -11,6 +11,19 @@ use std::{
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
+/// Prints the request, as a retained error does; its source is the cause.
+#[derive(Debug)]
+struct Outer(std::io::Error);
+impl std::fmt::Display for Outer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("original request error")
+    }
+}
+impl std::error::Error for Outer {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
 struct Fixture {
     directory: std::path::PathBuf,
     _db: Vec<Overlay>,
@@ -192,6 +205,11 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         (0, 1)
     );
     assert_eq!(f.mounts[0].finish(), Err(DispatchError::Busy));
+    assert_eq!(
+        f.mounts[0].stopped_by().as_deref(),
+        Some("a request panicked")
+    );
+    assert_eq!(f.mounts[1].stopped_by(), None);
     f.mounts[1]
         .receive()
         .unwrap()
@@ -250,7 +268,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         let fixture = Fixture::new(label);
         let mount = &fixture.mounts[0];
         let disposition = if retained {
-            RequestDisposition::Retained(Box::new(std::io::Error::other("original request error")))
+            RequestDisposition::Retained(Box::new(Outer(std::io::Error::other("the\ncause"))))
         } else {
             RequestDisposition::Complete
         };
@@ -290,6 +308,9 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
             (1, 0, usize::from(retained)),
         );
         assert_eq!(during.terminal, retained);
+        // The cause alone, on one line.
+        let cause = retained.then(|| "the cause".to_owned());
+        assert_eq!(mount.stopped_by(), cause);
         let after = mount.work().unwrap();
         assert_eq!(
             (after.active, after.completed, after.retained),

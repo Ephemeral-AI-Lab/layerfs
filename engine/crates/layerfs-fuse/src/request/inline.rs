@@ -49,7 +49,7 @@ impl KernelFilesystem {
             FRAME.set((request, true));
         }
         self.accounting.forget_unit();
-        let permit = match self.queue.receive().map(|received| received.request(0)) {
+        let permit = match self.receive().map(|received| received.request(0)) {
             Ok(Ok(permit)) => permit,
             // Terminal admission: the kernel reference stays in indexed custody
             // until drain-qualified revocation. No decrement is guessed.

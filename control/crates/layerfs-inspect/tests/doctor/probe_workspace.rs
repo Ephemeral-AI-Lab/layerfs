@@ -236,12 +236,33 @@ fn unreadable_workspace_records_are_not_checked() {
 }
 
 #[test]
+fn a_mount_that_a_failed_request_stopped_is_workspace_activity() {
+    let home = home();
+    recorded(&home, &id(4), "agent");
+    let fake = Fake {
+        list: List::Stopped(4),
+        ..Fake::default()
+    };
+    let (_, server) = serve(&home, fake);
+    let verdict = probe(&home, "agent");
+    finding(&verdict, "workspace.activity");
+    let message = verdict.message.as_deref().unwrap();
+    assert!(
+        message.contains("stopped its mount (disk I/O error)"),
+        "{message}"
+    );
+    assert_eq!(verdict.evidence.get_text("stopped"), Some("disk I/O error"));
+    server.join().unwrap();
+}
+
+#[test]
 fn judge_follows_the_check_order() {
     use workspace::Row;
     let row = |activity: &str, mounted: bool| Row {
         id: id(1),
         activity: activity.to_owned(),
         mounted,
+        stopped: None,
     };
     // the root before the activity
     let verdict = workspace::judge(&id(1), true, Some(&row("uncertain", false)));
@@ -253,4 +274,11 @@ fn judge_follows_the_check_order() {
         workspace::judge(&id(1), true, Some(&row("committing", true))),
         Verdict::ok()
     );
+    // an unmount that found the failed request leaves the row `closing`
+    let kept = Row {
+        stopped: Some("disk I/O error".into()),
+        ..row("closing", false)
+    };
+    let verdict = workspace::judge(&id(1), true, Some(&kept));
+    assert_eq!(verdict.check, Some("workspace.activity"));
 }
