@@ -116,7 +116,10 @@ bytes a line, matches the base to each side into a table of 4 bytes a base
 line without holding the operations, and sizes the merged text before it
 writes it, so its memory is the three inputs, the merged text, the lines a
 conflict copies into its hunk, 4 bytes a line of each side and 4 more a
-base line for each of its two matches. With both bounds no merge holds more
+base line for each of its two matches. While it matches a side past one
+table it also holds, and frees before the next side, a map with one entry
+per distinct line, a few dozen bytes each: the largest part per line.
+With both bounds no merge holds more
 than the costliest one before #1265: `merge_text_cost` measures every shape
 at both bounds and holds them to the 180 MiB that 1 MiB of empty lines took
 then.

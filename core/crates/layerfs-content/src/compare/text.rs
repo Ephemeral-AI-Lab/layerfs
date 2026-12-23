@@ -75,10 +75,18 @@ pub fn as_text(bytes: &[u8]) -> Option<&str> {
 /// Splits like the simulator: every `\n` ends a line, the rest is the last.
 /// The vector is sized to the lines before the first is split.
 pub fn lines(text: &str) -> Vec<&str> {
-    let newlines = text.bytes().filter(|&byte| byte == b'\n');
-    let mut lines = Vec::with_capacity(1 + newlines.clone().count());
+    let mut lines = Vec::with_capacity(1 + newlines(text));
     lines.extend(text.split('\n'));
     lines
+}
+
+/// The newlines of `text`, counted a block at a time: a block's count fits a
+/// byte, so many bytes are compared at once.
+fn newlines(text: &str) -> usize {
+    let blocks = text.as_bytes().chunks(u8::MAX as usize);
+    blocks
+        .map(|block| usize::from(block.iter().map(|&b| u8::from(b == b'\n')).sum::<u8>()))
+        .sum()
 }
 
 /// The lines of a text under `u32::MAX` bytes, each at its byte offset: 4
@@ -94,8 +102,7 @@ impl<'a> LineIndex<'a> {
         if text.len() >= u32::MAX as usize {
             return None;
         }
-        let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
-        let mut starts = Vec::with_capacity(1 + newlines);
+        let mut starts = Vec::with_capacity(1 + newlines(text));
         starts.push(0);
         starts.extend(text.match_indices('\n').map(|(at, _)| at as u32 + 1));
         Some(Self { text, starts })
@@ -115,11 +122,16 @@ impl<'a> LineIndex<'a> {
         if range.is_empty() {
             return "";
         }
+        &self.text[self.bounds(range)]
+    }
+
+    /// The bytes [`Self::range_str`] answers for a range of some lines.
+    fn bounds(&self, range: Range<usize>) -> Range<usize> {
         let end = self
             .starts
             .get(range.end)
             .map_or(self.text.len(), |&next| next as usize - 1);
-        &self.text[self.starts[range.start] as usize..end]
+        self.starts[range.start] as usize..end
     }
 
     /// Whether lines `a` here are lines `b` of `other`, one for one: neither
@@ -154,8 +166,15 @@ pub(crate) trait LineSeq<'a>: Copy {
     }
     /// Line `index`.
     fn get(self, index: usize) -> &'a str;
+    /// Whether line `index` is line `at` of `other`.
+    fn same(self, index: usize, other: Self, at: usize) -> bool {
+        self.get(index) == other.get(at)
+    }
     /// Lines `range`.
     fn slice(self, range: Range<usize>) -> Self;
+    /// `read` over the lines split: for a small table, which compares each of
+    /// them many times.
+    fn split<R>(self, read: impl FnOnce(&[&'a str]) -> R) -> R;
 }
 
 impl<'a> LineSeq<'a> for &'_ [&'a str] {
@@ -170,6 +189,10 @@ impl<'a> LineSeq<'a> for &'_ [&'a str] {
     fn slice(self, range: Range<usize>) -> Self {
         &self[range]
     }
+
+    fn split<R>(self, read: impl FnOnce(&[&'a str]) -> R) -> R {
+        read(self)
+    }
 }
 
 impl<'a> LineSeq<'a> for LineSlice<'a, '_> {
@@ -181,12 +204,25 @@ impl<'a> LineSeq<'a> for LineSlice<'a, '_> {
         self.index.get(self.start + index)
     }
 
+    fn same(self, index: usize, other: Self, at: usize) -> bool {
+        // As bytes: a line starts and ends between characters.
+        let bytes = |side: Self, at: usize| {
+            let at = side.start + at;
+            &side.index.text.as_bytes()[side.index.bounds(at..at + 1)]
+        };
+        bytes(self, index) == bytes(other, at)
+    }
+
     fn slice(self, range: Range<usize>) -> Self {
         LineSlice {
             index: self.index,
             start: self.start + range.start,
             end: self.start + range.end,
         }
+    }
+
+    fn split<R>(self, read: impl FnOnce(&[&'a str]) -> R) -> R {
+        read(&(0..self.len()).map(|at| self.get(at)).collect::<Vec<_>>())
     }
 }
 
@@ -236,7 +272,11 @@ pub(crate) trait OpSink {
 
 impl OpSink for Vec<LineOp> {
     fn push(&mut self, op: LineOp, count: usize) {
-        self.resize(self.len() + count, op);
+        if count == 1 {
+            Vec::push(self, op);
+        } else {
+            self.resize(self.len() + count, op);
+        }
     }
 
     fn reserve(&mut self, count: usize) {
@@ -283,12 +323,12 @@ fn trimmed_diff<'a, S: LineSeq<'a>>(
     out: &mut impl OpSink,
 ) -> bool {
     let prefix = (0..x.len().min(y.len()))
-        .take_while(|&i| x.get(i) == y.get(i))
+        .take_while(|&i| x.same(i, y, i))
         .count();
     let suffix = (prefix..x.len())
         .rev()
         .zip((prefix..y.len()).rev())
-        .take_while(|&(i, j)| x.get(i) == y.get(j))
+        .take_while(|&(i, j)| x.same(i, y, j))
         .count();
     let (mx, my) = (
         x.slice(prefix..x.len() - suffix),
@@ -507,23 +547,26 @@ fn anchored_exact(x: &[&str], y: &[&str], budget: &mut usize) -> bool {
 /// each line of its other side is compared at most 64 times: the small
 /// tables of one diff together compare at most 64 times the bytes of its
 /// two inputs, as one table of 1 MiB lines could before #1265, and no map
-/// is built for each.
+/// is built for each. Its lines, fewer than 2^12 a side, are split once:
+/// finding both in their index for every cell doubled the time of a merge
+/// of 60 lines.
 fn table_diff<'a, S: LineSeq<'a>>(x: S, y: S, out: &mut impl OpSink) {
     if cells(x.len(), y.len()) <= NUMBERED_CELLS {
-        table_ops(x.len(), y.len(), |i, j| x.get(i) == y.get(j), out);
+        x.split(|x| y.split(|y| table_ops(x, y, out)));
     } else {
         let (x, y) = numbered(x, y);
-        table_ops(x.len(), y.len(), |i, j| x[i] == y[j], out);
+        table_ops(&x, &y, out);
     }
 }
 
 /// The simulator's longest-common-subsequence walk, line for line.
-fn table_ops(m: usize, n: usize, equal: impl Fn(usize, usize) -> bool, out: &mut impl OpSink) {
+fn table_ops<T: Eq>(x: &[T], y: &[T], out: &mut impl OpSink) {
+    let (m, n) = (x.len(), y.len());
     let width = n + 1;
     let mut table = vec![0u32; (m + 1) * width];
     for i in (0..m).rev() {
         for j in (0..n).rev() {
-            table[i * width + j] = if equal(i, j) {
+            table[i * width + j] = if x[i] == y[j] {
                 table[(i + 1) * width + j + 1] + 1
             } else {
                 table[(i + 1) * width + j].max(table[i * width + j + 1])
@@ -533,7 +576,7 @@ fn table_ops(m: usize, n: usize, equal: impl Fn(usize, usize) -> bool, out: &mut
     out.reserve(m + n);
     let (mut i, mut j) = (0, 0);
     while i < m && j < n {
-        if equal(i, j) {
+        if x[i] == y[j] {
             out.push(LineOp::Same, 1);
             i += 1;
             j += 1;
