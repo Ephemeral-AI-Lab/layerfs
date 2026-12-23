@@ -242,6 +242,7 @@ does not hold uses the companions.
 | Case | Answer |
 | --- | --- |
 | CREATE of a `._` name the view holds | The ordinary CREATE of that file: UNCHECKED opens it (applying a requested size), GUARDED and EXCLUSIVE answer `NFS3ERR_EXIST`. No companion is made, so nothing shadows it; the attributes a macOS client then stores there go into the Workspace file and a Commit captures them, as on any NFSv3 server |
+| EXCLUSIVE CREATE of a `._` companion name | The verifier is recorded in `Table::verifiers` with the companion's serial, and removed when that companion's last name goes: a retransmission with the same verifier answers the existing companion (`mode 0o600`, body untouched), another verifier answers `NFS3ERR_EXIST` |
 | RENAME onto a `._` name the view holds | An ordinary RENAME that replaces it; onto a `._` name the view lacks it stays `NFS3ERR_ACCES` |
 | A companion whose name the view gains later (an install, another route) | The real file answers that name; the companion is unreachable by it and goes with the export or orphan reclamation |
 

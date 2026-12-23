@@ -365,6 +365,12 @@ impl Kernel {
         table.cookies_removed += 1;
         let full = table.cookies_removed >= self.cookies_held;
         self.prune_cookies(&mut table, full);
+        // Silly-renaming a file detaches it from `name` without touching the
+        // engine: forget any EXCLUSIVE CREATE verifier for that name too, so a
+        // later EXCLUSIVE CREATE cannot be answered from a name the file left.
+        if !crate::apple_double::companions::companion(serial) {
+            table.verifiers.remove(&(serial, name.to_vec()));
+        }
     }
     /// Forgets the names that no open descriptor published, except pinned
     /// names and names removed since the last pruning, once the table has

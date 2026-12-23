@@ -541,6 +541,72 @@ fn apple_double_files_stay_out_of_the_workspace() {
 }
 
 #[test]
+fn exclusive_create_of_apple_double_name_honours_its_verifier() {
+    let base = temp("appledouble-exclusive");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+
+    // An EXCLUSIVE CREATE of a companion records its verifier just as an
+    // engine file does: a retransmission finds the same companion untouched,
+    // while another verifier is refused with NFS3ERR_EXIST.
+    let verifier = *b"verifier";
+    let made = c
+        .create(&root, b"._excl", How::Exclusive(verifier))
+        .unwrap();
+    c.write(&made.handle, 0, b"attributes").unwrap();
+    let replay = c
+        .create(&root, b"._excl", How::Exclusive(verifier))
+        .unwrap();
+    assert_eq!(replay.attr.fileid, made.attr.fileid);
+    assert_eq!(replay.attr.mode, made.attr.mode);
+    assert_eq!(replay.attr.size, 10);
+    assert_eq!(c.read_all(&replay.handle, 4096), b"attributes");
+    let other = c.create(&root, b"._excl", How::Exclusive(*b"another!"));
+    assert_eq!(other.map(|_| ()), Err(EXIST));
+    assert_eq!(c.read_all(&made.handle, 4096), b"attributes");
+
+    // REMOVE drops the verifier, so the same verifier creates a fresh
+    // companion rather than reviving the removed one.
+    c.remove(&root, b"._excl").unwrap();
+    assert_eq!(c.getattr(&made.handle), Err(STALE));
+    let fresh = c
+        .create(&root, b"._excl", How::Exclusive(verifier))
+        .unwrap();
+    assert_ne!(fresh.attr.fileid, made.attr.fileid);
+    assert_eq!(fresh.attr.size, 0);
+    assert_eq!(c.read_all(&fresh.handle, 4096), b"");
+
+    // An ordinary Workspace file uses the engine's own verifier handling,
+    // unchanged by the companion path.
+    c.remove(&root, b"._excl").unwrap();
+    let real = c.create(&root, b"excl", How::Exclusive(verifier)).unwrap();
+    assert!(client::serial(&real.handle) < layerfs_nfs::apple_double::companions::SERIALS);
+    let real_replay = c.create(&root, b"excl", How::Exclusive(verifier)).unwrap();
+    assert_eq!(real_replay.attr.fileid, real.attr.fileid);
+    assert_eq!(
+        c.create(&root, b"excl", How::Exclusive(*b"another!"))
+            .map(|_| ()),
+        Err(EXIST)
+    );
+    c.remove(&root, b"excl").unwrap();
+    let after_real = c.create(&root, b"excl", How::Exclusive(verifier)).unwrap();
+    assert!(client::serial(&after_real.handle) < layerfs_nfs::apple_double::companions::SERIALS);
+    c.remove(&root, b"excl").unwrap();
+
+    assert_eq!(server.held().retained, 0);
+    drop(c);
+    let released = server.stop();
+    assert_eq!(released.companions, 0);
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up() {
     use layerfs_nfs::apple_double::companions::{FILE_BYTES, HELD};
     let base = temp("appledouble-spill");

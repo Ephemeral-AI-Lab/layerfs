@@ -114,6 +114,7 @@ impl Kernel {
             let mut companions = self.companions();
             let mut spilled = Vec::new();
             let mut reclaimed = 0;
+            let mut forgotten = Vec::new();
             for (orphan, main) in bound {
                 // Bound back to the inode the engine found, unless a call used
                 // it meanwhile or that inode already has its companion: it
@@ -132,7 +133,23 @@ impl Kernel {
             for orphan in dead {
                 if companions.unchanged(&orphan) {
                     reclaimed += 1;
+                    if let Some(file) = companions.files.get(&orphan.serial) {
+                        forgotten.push(file.named.clone());
+                        forgotten.extend(file.also.iter().cloned());
+                    }
                     spilled.extend(companions.take_serial(orphan.serial));
+                }
+            }
+            if !forgotten.is_empty() {
+                let mut table = self.table();
+                for named in forgotten {
+                    if table
+                        .verifiers
+                        .get(&named)
+                        .is_some_and(|(_, serial, _)| !companions.files.contains_key(serial))
+                    {
+                        table.verifiers.remove(&named);
+                    }
                 }
             }
             (reclaimed, spilled)

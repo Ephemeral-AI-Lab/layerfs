@@ -466,7 +466,7 @@ impl Kernel {
         companions.next += 1;
         let used = companions.tick();
         let file = Companion {
-            named,
+            named: named.clone(),
             also: Vec::new(),
             inode: main,
             whole: false,
@@ -490,6 +490,9 @@ impl Kernel {
         companions.attach(serial, file);
         drop(companions);
         self.names_detached.fetch_add(1, Ordering::Relaxed);
+        if let How::Exclusive(verifier) = how {
+            self.remember_verifier(named, verifier, serial);
+        }
         Ok((stat, directory))
     }
     /// REMOVE of a companion name, with the directory's `wcc_data`; `None`
@@ -547,6 +550,16 @@ impl Kernel {
                 companions.take_serial(serial).into_iter().collect()
             }
         };
+        if !kept {
+            let mut table = self.table();
+            if table
+                .verifiers
+                .get(&named)
+                .is_some_and(|(_, owner, _)| *owner == serial)
+            {
+                table.verifiers.remove(&named);
+            }
+        }
         unlink_paths(spilled);
         Some(self.directory_wcc(parent))
     }
@@ -761,6 +774,7 @@ impl Kernel {
             }
         }
         let mut replaced_path = None;
+        let mut replaced = None;
         {
             let mut companions = self.companions();
             let Some(mut file) = companions.detach(serial) else {
@@ -768,9 +782,10 @@ impl Kernel {
                 return Err(Status::Stale);
             };
             companions.unindex(serial, &file);
-            if let Some(replaced) = companions.resolve(&target, to_main) {
-                if replaced != serial {
-                    replaced_path = companions.take_serial(replaced);
+            if let Some(replaced_serial) = companions.resolve(&target, to_main) {
+                if replaced_serial != serial {
+                    replaced_path = companions.take_serial(replaced_serial);
+                    replaced = Some((target.clone(), replaced_serial));
                 }
             }
             if file.named == *source {
@@ -795,18 +810,41 @@ impl Kernel {
             companions.unreserve(serial);
         }
         unlink_paths(replaced_path);
+        if let Some((name, replaced_serial)) = replaced {
+            let mut table = self.table();
+            if table
+                .verifiers
+                .get(&name)
+                .is_some_and(|(_, owner, _)| *owner == replaced_serial)
+            {
+                table.verifiers.remove(&name);
+            }
+        }
         Ok(())
     }
     /// Drops every companion and removes the export's spill directory; returns
     /// what the index held.
     pub(crate) fn companions_release(&self) -> Holding {
-        let (holding, dir) = {
+        let (holding, dir, verifiers) = {
             let mut companions = self.companions();
             let holding = companions.holding();
             let dir = companions.spill_dir.take();
+            let verifiers: Vec<_> = companions.names.keys().cloned().collect();
             drop(std::mem::take(&mut *companions));
-            (holding, dir)
+            (holding, dir, verifiers)
         };
+        {
+            let mut table = self.table();
+            for named in verifiers {
+                if table
+                    .verifiers
+                    .get(&named)
+                    .is_some_and(|(_, serial, _)| companion(*serial))
+                {
+                    table.verifiers.remove(&named);
+                }
+            }
+        }
         if let Some(dir) = dir {
             drop(fs::remove_dir_all(dir));
         }

@@ -183,6 +183,7 @@ impl Kernel {
                                         table.by_name.remove(&alias);
                                     }
                                 }
+                                table.verifiers.remove(&old);
                             } else {
                                 // A hard link: the old name still reaches the
                                 // inode, so it stays, remembered per serial so

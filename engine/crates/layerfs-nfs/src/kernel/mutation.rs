@@ -279,24 +279,31 @@ impl Kernel {
         // ordinary one (UNCHECKED opens it, GUARDED and EXCLUSIVE find it
         // taken) and never makes a companion that would shadow it.
         let checked = match self.kept_name(parent, name)? {
-            Kept::Companion => return self.companion_create(parent, name, how, tickets),
+            Kept::Companion => {
+                // A companion created with EXCLUSIVE has no engine file to rediscover,
+                // so check the shared verifier table before delegating to companion_create.
+                if let How::Exclusive(verifier) = how {
+                    let named = (parent, name.to_vec());
+                    let known = self.table().verifiers.get(&named).copied();
+                    if let Some((stored, serial, _)) = known {
+                        if stored == verifier {
+                            let holds_name = self.companions().files.get(&serial).is_some_and(
+                                |file| file.named == named || file.also.contains(&named),
+                            );
+                            if holds_name {
+                                let stat =
+                                    self.companion_stat(serial).map_err(|_| Status::Stale)?;
+                                return Ok((stat, (None, None)));
+                            }
+                        }
+                    }
+                }
+                return self.companion_create(parent, name, how, tickets);
+            }
             Kept::Workspace => PathName::from_bytes(name).map_err(|_| Status::Inval)?,
             Kept::Ordinary => self.checked(name, true)?,
         };
         let key = (parent, name.to_vec());
-        if let How::Exclusive(verifier) = how {
-            // A retransmitted EXCLUSIVE CREATE finds its own file.
-            let known = self.table().verifiers.get(&key).copied();
-            if let Some((stored, serial, _)) = known {
-                if stored == verifier {
-                    if let Some(stat) = self.existing(parent, name)? {
-                        if stat.serial == serial {
-                            return Ok((stat, (None, None)));
-                        }
-                    }
-                }
-            }
-        }
         let (mode, rest) = match how {
             How::Unchecked(sattr) | How::Guarded(sattr) => (
                 sattr.mode.unwrap_or(FILE_MODE),
@@ -340,6 +347,19 @@ impl Kernel {
                     _ => Ok((stat, (None, None))),
                 };
             }
+            (Err(Status::Exist), How::Exclusive(verifier)) => {
+                let known = self.table().verifiers.get(&key).copied();
+                if let Some((stored, serial, _)) = known {
+                    if stored == verifier {
+                        if let Some(stat) = self.existing(parent, name)? {
+                            if stat.serial == serial {
+                                return Ok((stat, (None, None)));
+                            }
+                        }
+                    }
+                }
+                return Err(Status::Exist);
+            }
             (Err(status), _) => return Err(status),
         };
         self.entry_taken(&stat, parent, name);
@@ -348,22 +368,43 @@ impl Kernel {
             self.file_taken(stat.serial, file.owner_id(), &stat, true);
         }
         if let How::Exclusive(verifier) = how {
-            let mut table = self.table();
-            let tick = table.tick();
-            if table.verifiers.len() >= crate::kernel::VERIFIERS_HELD {
-                let oldest = table
-                    .verifiers
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.2)
-                    .map(|(key, _)| key.clone());
-                if let Some(oldest) = oldest {
-                    table.verifiers.remove(&oldest);
-                }
-            }
-            table.verifiers.insert(key, (verifier, stat.serial, tick));
+            self.remember_verifier(key, verifier, stat.serial);
         }
         let stat = self.settle(stat, rest, tickets)?;
         Ok((stat, directory))
+    }
+    /// Remembers an EXCLUSIVE CREATE's verifier and serial under `named`,
+    /// bounded by [`crate::kernel::VERIFIERS_HELD`] and shared by engine files
+    /// and AppleDouble companions.
+    pub(crate) fn remember_verifier(
+        &self,
+        named: (u64, Vec<u8>),
+        verifier: [u8; 8],
+        serial: u64,
+    ) {
+        let mut table = self.table();
+        if table
+            .verifiers
+            .get(&named)
+            .is_some_and(|(_, owner, _)| {
+                crate::apple_double::companions::companion(*owner)
+                    != crate::apple_double::companions::companion(serial)
+            })
+        {
+            return;
+        }
+        let tick = table.tick();
+        if table.verifiers.len() >= crate::kernel::VERIFIERS_HELD {
+            let oldest = table
+                .verifiers
+                .iter()
+                .min_by_key(|(_, entry)| entry.2)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                table.verifiers.remove(&oldest);
+            }
+        }
+        table.verifiers.insert(named, (verifier, serial, tick));
     }
     /// Applies what a creating call's attributes ask beyond the mode.
     fn settle(
@@ -543,6 +584,17 @@ impl Kernel {
         }
         self.finish_unlink(parent, name, retire, published.detached);
         self.name_removed(parent, name);
+        {
+            let mut table = self.table();
+            let key = (parent, name.to_vec());
+            if table
+                .verifiers
+                .get(&key)
+                .is_some_and(|(_, serial, _)| !crate::apple_double::companions::companion(*serial))
+            {
+                table.verifiers.remove(&key);
+            }
+        }
         Ok(published.wcc[0].clone())
     }
     /// RMDIR.
@@ -559,6 +611,17 @@ impl Kernel {
         )?;
         self.finish_unlink(parent, name, retire, published.detached);
         self.name_removed(parent, name);
+        {
+            let mut table = self.table();
+            let key = (parent, name.to_vec());
+            if table
+                .verifiers
+                .get(&key)
+                .is_some_and(|(_, serial, _)| !crate::apple_double::companions::companion(*serial))
+            {
+                table.verifiers.remove(&key);
+            }
+        }
         Ok(published.wcc[0].clone())
     }
     /// RENAME, replacing the destination. A rename onto a client silly name
@@ -664,6 +727,15 @@ impl Kernel {
         if (from, name) != (to, new_name) {
             self.name_removed(from, name);
             self.name_added(to, new_name);
+            let mut table = self.table();
+            let key = (from, name.to_vec());
+            if table
+                .verifiers
+                .get(&key)
+                .is_some_and(|(_, serial, _)| !crate::apple_double::companions::companion(*serial))
+            {
+                table.verifiers.remove(&key);
+            }
         }
         Ok(published.wcc.clone())
     }
