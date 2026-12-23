@@ -479,8 +479,9 @@ message lists the first eight distinct starting lines (1-based), with
 repeats on the same line. For example, `aa` matches twice in `aaaa`.
 For no match it may show up to three numbered lines around the closest
 match, using the existing text preview. It must fit one 128 KiB read
-window. A tie or an exhausted search budget leaves the original message
-alone. These hints never select a replacement. The call log omits the
+window. Tabs are shown as they are. When only one side ends its lines in
+CRLF, the message says `closest match (its lines end in CRLF)`, or `LF`.
+A tie or an exhausted search budget leaves the original message alone. These hints never select a replacement. The call log omits the
 message.
 
 With more than one pair, a refused pair is named first in the message,

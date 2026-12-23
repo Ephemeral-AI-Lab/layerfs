@@ -55,6 +55,60 @@ fn a_unique_close_span_can_cross_lines_and_shift_either_side_of_a_seed() {
     fixture.cleanup();
 }
 
+/// The caller can use a quoted line as the next old text.
+#[test]
+fn a_tab_is_quoted_as_the_file_holds_it() {
+    let fixture = Fixture::new("edit-close-tab", |dir| {
+        let text = "func a() {\n\tif x {\n\t\ttimeout := 5000\n\t}\n}\n";
+        fs::write(dir.join("a.txt"), text).unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let hint = miss(&fixture, "\ttimeout := 3000", true);
+    assert_eq!(
+        hint,
+        format!("{MISSING}\nclosest match\n2| \tif x {{\n3| \t\ttimeout := 5000\n4| \t}}")
+    );
+    let quoted = hint.lines().find_map(|line| line.strip_prefix("3| "));
+    fixture
+        .try_call(
+            "file.edit",
+            vec![
+                ("branch", t("feat")),
+                ("path", t("/a.txt")),
+                ("oldText", t(quoted.unwrap())),
+                ("newText", t("\t\ttimeout := 3000")),
+            ],
+        )
+        .expect("the quoted line is in the file");
+    fixture.cleanup();
+}
+
+/// The numbered lines leave line endings out, so a difference in them is
+/// said in words. Otherwise the excerpt looks like the text just refused.
+#[test]
+fn different_line_endings_are_named() {
+    let lf = "use x;\nfn run() {\n    let timeout = 5000;\n}\n";
+    let old = "fn run() {\n    let timeout = 5000;\n}";
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    let excerpt = "1| use x;\n2| fn run() {\n3|     let timeout = 5000;";
+    for (name, text, old, ending) in [
+        ("edit-close-crlf", crlf(lf), old.to_owned(), "CRLF"),
+        ("edit-close-lf", lf.to_owned(), crlf(old), "LF"),
+    ] {
+        let fixture = Fixture::new(name, |dir| {
+            fs::write(dir.join("a.txt"), text).unwrap();
+            1
+        });
+        fixture.fork("feat");
+        assert_eq!(
+            miss(&fixture, &old, true),
+            format!("{MISSING}\nclosest match (its lines end in {ending})\n{excerpt}")
+        );
+        fixture.cleanup();
+    }
+}
+
 #[test]
 fn tied_or_excessive_hits_do_not_identify_a_location() {
     let text = format!(

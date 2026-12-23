@@ -180,6 +180,7 @@ pub(super) fn append(message: &mut String, text: &str, old: &str) {
     let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let number = 1 + text[..start].bytes().filter(|&b| b == b'\n').count();
     message.push_str("\nclosest match");
+    message.push_str(endings(&text[span], old));
     if start != 0 {
         let previous = &text[..start - 1];
         line(
@@ -198,8 +199,23 @@ pub(super) fn append(message: &mut String, text: &str, old: &str) {
     }
 }
 
+/// The excerpt leaves line endings out. Name them when they differ, or the
+/// quoted lines can look the same as the text that was refused.
+fn endings(found: &str, old: &str) -> &'static str {
+    let crlf = |text: &str| text.contains("\r\n");
+    let lf = |text: &str| text.split('\n').rev().skip(1).any(|l| !l.ends_with('\r'));
+    if crlf(found) && lf(old) {
+        " (its lines end in CRLF)"
+    } else if lf(found) && crlf(old) {
+        " (its lines end in LF)"
+    } else {
+        ""
+    }
+}
+
 /// Keep the new message suffix below 512 bytes, including line labels.
-/// Escape terminal controls before measuring the displayed text.
+/// Escape terminal controls before measuring the displayed text. A tab
+/// stays a tab, so that a quoted line can be used as the next old text.
 fn line(message: &mut String, number: usize, text: &str, focus: usize) {
     let _ = write!(message, "\n{number}| ");
     let text = text.strip_suffix('\r').unwrap_or(text);
@@ -241,5 +257,5 @@ fn line(message: &mut String, number: usize, text: &str, focus: usize) {
 }
 
 fn escape(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    (c != '\t' && c.is_control()) || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }

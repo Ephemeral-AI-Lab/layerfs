@@ -227,7 +227,9 @@ comparisons on both sides. A distance *d* needs *d* + 1 fully checked
 pieces to rule out a closer match or a tie. Equally close spans with
 different starts or ends count as a tie, even at the same anchor.
 A tie or insufficient budget omits the hint. The message adds at most
-512 bytes, escaping terminal controls and clipping long lines.
+512 bytes, escaping terminal controls other than tab and clipping long
+lines. The excerpt leaves line endings out, so a match whose endings
+differ from the old text's is labelled with its own, CRLF or LF.
 
 A path is absolute, at most 4096 bytes, without NUL, trailing `/`, empty,
 `.` or `..` components; a mode is 0..=0o7777, and set-ID or sticky bits on a
