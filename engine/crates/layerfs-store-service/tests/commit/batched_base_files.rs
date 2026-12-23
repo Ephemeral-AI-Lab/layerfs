@@ -51,14 +51,14 @@ const SUBDIRS: usize = 10;
 const FILES: usize = 11;
 /// Files each measured Commit changes: more than one captured inode page
 /// (`PAGE_ROWS`, 1,024), so the pins show one batch per page.
-const CHANGED: usize = 1_100;
+pub(super) const CHANGED: usize = 1_100;
 /// Bytes of each file.
 const LENGTH: usize = 3_000;
 /// The Mutation clock: the same change gives the same root in every run.
 const NOW: i64 = 1_800_000_000;
 
 /// [connects, round trips, statements, transactions].
-type Counts = [u64; 4];
+pub(super) type Counts = [u64; 4];
 
 /// One Commit's result and Workspace-reader demands, the same on both
 /// backends: [object demands, length demands].
@@ -188,23 +188,26 @@ fn postgresql_hidden_changes_are_committed() {
     }
 }
 
-struct Measured {
-    scenario: &'static str,
+pub(super) struct Measured {
+    pub(super) scenario: &'static str,
     writer: Counts,
-    workspace: Counts,
+    pub(super) workspace: Counts,
     phases: Vec<(&'static str, u64)>,
-    demands: [u64; 2],
-    root: String,
+    pub(super) demands: [u64; 2],
+    pub(super) root: String,
+    /// Objects saved and reused, FULL and PREFIX records, packs, and stored
+    /// bytes.
+    pub(super) saved: [u64; 6],
 }
 
-fn path(index: usize) -> String {
+pub(super) fn path(index: usize) -> String {
     let (dir, rest) = (index / (SUBDIRS * FILES), index % (SUBDIRS * FILES));
     format!("/d{dir}/s{}/f{}.txt", rest / FILES, rest % FILES)
 }
 
 /// `LENGTH` incompressible bytes, fixed by `index`: the project's packs are
 /// then far larger than a reader's kept caches, as in a real tree.
-fn content(index: usize) -> Vec<u8> {
+pub(super) fn content(index: usize) -> Vec<u8> {
     let mut state = (index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (0..LENGTH)
         .map(|_| {
@@ -373,7 +376,7 @@ fn hidden(dir: &Path, selection: &dyn Fn() -> StoreSelection, branch: BranchId) 
     out
 }
 
-fn pinned(workspace: &BoundWorkspace) -> Mutation<'_> {
+pub(super) fn pinned(workspace: &BoundWorkspace) -> Mutation<'_> {
     let mut m = Mutation::new(workspace).unwrap();
     m.now = Time {
         seconds: NOW,
@@ -391,7 +394,7 @@ fn counts(work: &SqlWork) -> Counts {
     ]
 }
 
-fn measure(
+pub(super) fn measure(
     opened: &Opened,
     workspace: &BoundWorkspace,
     scenario: &'static str,
@@ -451,6 +454,14 @@ fn measure(
             after.length_batches - demands.length_batches,
         ],
         root,
+        saved: [
+            success.saved.inserted,
+            success.saved.reused,
+            success.saved.full_records,
+            success.saved.prefix_records,
+            success.saved.packs,
+            success.saved.stored_bytes,
+        ],
     };
     println!(
         "F5_COUNTS {{\"scenario\":\"{}\",\"writer\":{:?},\"workspace\":{:?},\"phases\":{:?},\"demands\":{:?},\"root\":\"{}\",\"ms\":{ms:.1}}}",
@@ -495,9 +506,9 @@ fn check(backend: &str, measured: &[Measured], pins: &[Pin], wire: &[Wire]) {
     }
 }
 
-type Scenarios = fn(&Path, &dyn Fn() -> StoreSelection, BranchId) -> Vec<Measured>;
+pub(super) type Scenarios = fn(&Path, &dyn Fn() -> StoreSelection, BranchId) -> Vec<Measured>;
 
-fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
+pub(super) fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
     let dir = scratch(label);
     let config = PersistenceConfig::sqlite(dir.join("store.sqlite"))
         .with_sqlite_profile(SqlitePersistenceProfile::Normal)
@@ -515,7 +526,7 @@ fn on_sqlite(label: &str, run: Scenarios) -> Vec<Measured> {
     measured
 }
 
-fn on_postgresql(label: &str, tag: &str, run: Scenarios) -> Option<Vec<Measured>> {
+pub(super) fn on_postgresql(label: &str, tag: &str, run: Scenarios) -> Option<Vec<Measured>> {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
         return None;
@@ -627,12 +638,12 @@ fn initialize(
     branch
 }
 
-struct Opened {
-    service: StoreService,
+pub(super) struct Opened {
+    pub(super) service: StoreService,
     owner: Owner,
 }
 impl Opened {
-    fn open(dir: &Path, selection: StoreSelection, tag: &str) -> Self {
+    pub(super) fn open(dir: &Path, selection: StoreSelection, tag: &str) -> Self {
         let opened = open_store_observed(
             selection,
             BINDING,
@@ -654,7 +665,7 @@ impl Opened {
         let service = StoreService::new(opened, &owner);
         Self { service, owner }
     }
-    fn bind(&self, n: u8, branch: BranchId) -> BoundWorkspace {
+    pub(super) fn bind(&self, n: u8, branch: BranchId) -> BoundWorkspace {
         self.service
             .store
             .bind(
@@ -667,12 +678,12 @@ impl Opened {
             .unwrap()
             .workspace
     }
-    fn unmount(&self, workspace: BoundWorkspace) {
+    pub(super) fn unmount(&self, workspace: BoundWorkspace) {
         let namespace = workspace.route().namespace();
         workspace.close().unwrap();
         self.owner.client().retire_namespace(namespace).unwrap();
     }
-    fn stop(self) {
+    pub(super) fn stop(self) {
         drop(self.service);
         self.owner.stop().unwrap();
     }

@@ -1,5 +1,6 @@
 //! One captured inode row to one typed value: file root, symlink target, metadata.
 use super::records::{add, key, read_number, Facts, Shared, HEADER};
+use crate::construction::file::Predecessor;
 use crate::construction::outcome::nanos;
 use crate::{
     BaseView, CapturedFileEdits, FileDigests, OverlayCapturedNamespace, OverlayOperationRecords,
@@ -37,6 +38,9 @@ pub(crate) struct Builder<'s, 'a, P: OverlayCapturedNamespace + OverlayOperation
     pub objects: &'s dyn AuthenticatedObjects,
     /// Where fresh files' digests are recorded; None records nothing.
     pub digests: Option<&'a dyn FileDigests>,
+    /// Whether base reads whose demands are known are made together: the
+    /// Store pays a round trip per demand.
+    pub batched: bool,
 }
 fn canonical(kind: InodeKind) -> CanonicalKind {
     match kind {
@@ -60,7 +64,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
         stored: Option<InodeValue>,
         fresh: bool,
         reuse: Option<ObjectId>,
-        predecessor: Option<u64>,
+        predecessor: Predecessor,
         window: &super::base_files::Window,
         consumer: &mut dyn FinalizedConsumer,
         timing: &TimingScope<'_, Active>,
@@ -177,7 +181,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
         &self,
         serial: u64,
         fresh: bool,
-        predecessor: Option<u64>,
+        predecessor: Predecessor,
         files: &crate::base::BaseFiles,
         consumer: &mut dyn FinalizedConsumer,
         timing: &TimingScope<'_, Active>,
@@ -189,7 +193,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
             file_scope: serial,
         };
         let attempt = if fresh {
-            CapturedFileEdits::construct_new(
+            CapturedFileEdits::construct_replacing(
                 self.workspace,
                 self.provider,
                 self.facts.reader,

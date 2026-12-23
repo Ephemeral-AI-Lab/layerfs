@@ -111,43 +111,99 @@ pub fn lookup_many(
     names: &[PathName],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
-    let mut answers = vec![None; names.len()];
     if names.is_empty() {
-        return Ok(answers);
+        return Ok(Vec::new());
     }
+    let roots = vec![(root, (0..names.len()).collect())];
+    descend(reader, roots, names.len(), |index| &names[index], work)
+}
+
+/// Resolves names of several directories: answer `i` is `demands[i].1` in the
+/// directory `demands[i].0`, in demand order, duplicates included.
+///
+/// Every directory descends together, one level per wave, so the waves number
+/// the height of the tallest directory, not the directories.
+pub fn lookup_directories(
+    reader: &dyn AuthenticatedObjects,
+    demands: &[(DirectoryRoot, PathName)],
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    let mut roots: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
+    for (index, (root, _)) in demands.iter().enumerate() {
+        roots.entry(root.0).or_default().push(index);
+    }
+    let roots = roots
+        .into_iter()
+        .map(|(root, indices)| (DirectoryRoot(root), indices))
+        .collect();
+    descend(
+        reader,
+        roots,
+        demands.len(),
+        |index| &demands[index].1,
+        work,
+    )
+}
+
+/// Resolves `count` names, `name(i)` each, under the roots that name their
+/// indices, one grouped demand wave per level.
+fn descend<'n>(
+    reader: &dyn AuthenticatedObjects,
+    roots: Vec<(DirectoryRoot, Vec<usize>)>,
+    count: usize,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    let mut answers = vec![None; count];
     struct Demand {
         id: ObjectId,
         expected: Option<(u8, PathName)>,
         minimum: Option<PathName>,
         indices: Vec<usize>,
     }
-    let mut level = vec![Demand {
-        id: root.0,
-        expected: None,
-        minimum: None,
-        indices: (0..names.len()).collect(),
-    }];
+    let mut level: Vec<Demand> = roots
+        .into_iter()
+        .map(|(root, indices)| Demand {
+            id: root.0,
+            expected: None,
+            minimum: None,
+            indices,
+        })
+        .collect();
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
             return Err(ContentError::MappingDepthExceeded);
         }
-        let ids = level.iter().map(|demand| demand.id).collect::<Vec<_>>();
-        let mut pending = level.into_iter();
         let mut next = Vec::new();
-        for ids in ids.chunks(MAXIMUM_READ_DEMANDS) {
-            let pages = decoded::pages(reader, ids, Role::Directory)?;
+        for demands in level.chunks(MAXIMUM_READ_DEMANDS) {
+            // Two directories may share a page below their roots.
+            let mut places = BTreeMap::new();
+            let mut ids = Vec::with_capacity(demands.len());
+            for demand in demands {
+                places.entry(demand.id).or_insert_with(|| {
+                    ids.push(demand.id);
+                    ids.len() - 1
+                });
+            }
+            let pages = decoded::pages(reader, &ids, Role::Directory)?;
             work.read_waves = work.read_waves.saturating_add(1);
-            for decoded in pages {
-                let demand = pending.next().expect("one demand per decoded page");
+            for demand in demands {
+                let decoded =
+                    pages
+                        .get(places[&demand.id])
+                        .ok_or(ContentError::BatchCardinality {
+                            requested: ids.len(),
+                            returned: pages.len(),
+                        })?;
                 work.pages_read = work.pages_read.saturating_add(1);
                 let wire =
-                    checked_binding(&decoded, demand.expected.as_ref(), demand.minimum.as_ref())?;
+                    checked_binding(decoded, demand.expected.as_ref(), demand.minimum.as_ref())?;
                 if wire.level == 0 {
-                    for index in demand.indices {
+                    for &index in &demand.indices {
                         if let Ok(position) = wire
                             .entries
-                            .binary_search_by(|entry| entry.key.cmp(&names[index]))
+                            .binary_search_by(|entry| entry.key.cmp(name(index)))
                         {
                             answers[index] = wire.entries[position]
                                 .value
@@ -158,10 +214,10 @@ pub fn lookup_many(
                     continue;
                 }
                 let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                for index in demand.indices {
+                for &index in &demand.indices {
                     let position = wire
                         .entries
-                        .partition_point(|entry| entry.key < names[index]);
+                        .partition_point(|entry| entry.key < *name(index));
                     if position < wire.entries.len() {
                         groups.entry(position).or_default().push(index);
                     }
@@ -186,7 +242,7 @@ pub fn lookup_many(
         level = next;
         depth = depth.saturating_add(1);
     }
-    work.names_resolved = work.names_resolved.saturating_add(names.len() as u64);
+    work.names_resolved = work.names_resolved.saturating_add(count as u64);
     Ok(answers)
 }
 

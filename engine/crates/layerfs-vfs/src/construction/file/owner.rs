@@ -90,6 +90,15 @@ impl fmt::Debug for CapturedFileCustody {
             .finish()
     }
 }
+/// The file a fresh one replaces, offered as its delta base.
+#[derive(Clone, Copy)]
+pub(crate) enum Predecessor {
+    /// A base serial, resolved by the file's own construction.
+    Serial(Option<u64>),
+    /// The content root of a base regular file, resolved with its page's
+    /// ([`BaseView::earlier`](crate::BaseView)); `None` offers nothing.
+    Root(Option<ObjectId>),
+}
 #[derive(Clone, Copy)]
 pub(super) struct Facts {
     pub reader: CapturedReader,
@@ -210,6 +219,34 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         consumer: &mut dyn FinalizedConsumer,
         scope: TimingScope<'_>,
     ) -> CapturedFileAttempt {
+        Self::construct_replacing(
+            workspace,
+            provider,
+            reader,
+            serial,
+            records_scope,
+            Predecessor::Serial(predecessor),
+            policy,
+            capacities,
+            consumer,
+            scope,
+        )
+    }
+    /// [`Self::construct_new`] over a predecessor its caller may have
+    /// resolved with its page's others.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn construct_replacing(
+        workspace: &Workspace,
+        provider: &'a P,
+        reader: CapturedReader,
+        serial: u64,
+        records_scope: IndexedOperationRecordScope,
+        predecessor: Predecessor,
+        policy: ConstructionPolicy,
+        capacities: &ConstructionCapacities,
+        consumer: &mut dyn FinalizedConsumer,
+        scope: TimingScope<'_>,
+    ) -> CapturedFileAttempt {
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
@@ -251,7 +288,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
     }
     fn run_new(
         &self,
-        predecessor: Option<u64>,
+        predecessor: Predecessor,
         policy: ConstructionPolicy,
         capacities: &ConstructionCapacities,
         consumer: &mut dyn FinalizedConsumer,
@@ -286,15 +323,15 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             .base
             .as_ref()
             .ok_or(ContentError::InvalidRecord("captured base binding"))?;
-        let view = match predecessor {
-            Some(serial) => predecessor_view(base, serial)
-                .map_err(|original| self.shared.borrow_mut().original(original))?,
-            None => None,
+        let root = match predecessor {
+            Predecessor::Serial(Some(serial)) => predecessor_view(base, serial)
+                .map_err(|original| self.shared.borrow_mut().original(original))?
+                .map(|view| view.root()),
+            Predecessor::Serial(None) => None,
+            Predecessor::Root(root) => root,
         };
         let client = base.client();
-        let offered = view
-            .as_ref()
-            .map(|view| PredecessorBase::new(client.as_ref(), view.root()));
+        let offered = root.map(|root| PredecessorBase::new(client.as_ref(), root));
         let result = construct_runs_with_predecessor(
             policy, capacities, &mut runs, offered, consumer, scope,
         );

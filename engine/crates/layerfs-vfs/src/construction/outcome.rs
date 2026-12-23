@@ -79,6 +79,9 @@ pub struct CapturedNamespaceWork {
     /// Fresh files constructed with a predecessor offered as their delta
     /// base: one a rename recorded or the base file at the same path.
     pub predecessors_offered: u64,
+    /// Batches of mapping pages fetched for those bases ahead of the files
+    /// constructed over them, on a Store that pays a round trip per demand.
+    pub earlier_version_batches: u64,
     /// Record jobs of this adapter's normalization and cursor: a point the
     /// cursor answers from its retained window is not a job. Content's own
     /// state jobs in the same scope are in the records custody.
