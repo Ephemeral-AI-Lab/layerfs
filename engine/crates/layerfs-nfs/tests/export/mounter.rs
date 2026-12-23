@@ -6,7 +6,9 @@
 use crate::client;
 use crate::rig;
 use client::Client;
-use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Failure, Helper, Mounter};
+use layerfs_daemon::workspace::{
+    Configured, ExportServing, ExportServingConfig, Failure, Helper, Mounter,
+};
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{CommitControl, ControlCode, Reply, Request, UnmountControl};
 use std::{
@@ -60,6 +62,7 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
         unmount: noop.clone(),
         force: noop,
         flush: None,
+        configured: Configured::default(),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
         mounts.clone(),
@@ -159,5 +162,133 @@ fn default_flush_commits_with_the_export_volume_and_refuses_without_it() {
     drop(service);
     let (_, outstanding) = rig.stop(released);
     assert_eq!(outstanding, 0);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn configured_unmount_runs_helper_even_with_host_words() {
+    let base = std::env::temp_dir().join(format!("layerfs-nfs-mounter-cfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::create_dir_all(base.join("mounts")).unwrap();
+    fs::write(base.join("src/README.md"), b"base\n").unwrap();
+    let table = base.join("mount.table");
+
+    // 1. `configured.unmount = true` with `Mounter::host().unmount` words must spawn
+    // `/sbin/umount` instead of running `direct.rs` in-process.
+    let rig = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work1"),
+        Duration::from_secs(15),
+    );
+    let mut cfg = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo '{{dir}}' > {}", table.display()),
+            ]),
+            unmount: Mounter::host().unmount,
+            force: Helper::words("true").unwrap(),
+            flush: None,
+            configured: Configured {
+                mount: false,
+                unmount: true,
+                force: false,
+            },
+        },
+    );
+    cfg.mount_table = Some(table.clone());
+    let service = rig.service(Arc::new(ExportServing::start(cfg)));
+    let workspace = WorkspaceId::from_authority([42; 32]).unwrap();
+    let Reply::Bound { token, .. } = service
+        .execute_control(&Request::Mount {
+            workspace,
+            branch: rig.branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound");
+    };
+    service.execute_control(&Request::Attach(token)).unwrap();
+    let err = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .unwrap_err();
+    match err {
+        Failure::Retained(custody) => {
+            assert!(
+                custody.detail.contains("exit status:"),
+                "configured unmount should run /sbin/umount subprocess: {}",
+                custody.detail
+            );
+            assert!(custody.force_admitted);
+        }
+        other => panic!("expected Retained from /sbin/umount subprocess, got {other:?}"),
+    }
+    fs::remove_file(&table).unwrap();
+    service
+        .execute_control(&Request::ForceUnmount {
+            token,
+            relinquish_unknown: false,
+        })
+        .unwrap();
+    let released = service.export_released(token).unwrap();
+    drop(service);
+    assert_eq!(rig.stop(released).1, 0);
+
+    // 2. `configured.unmount = false` with the exact same `Mounter::host().unmount`
+    // words runs `direct.rs` -> `unmount_checked`, which sees `Gone` and finishes.
+    let rig2 = rig::Rig::new(
+        &base.join("src"),
+        &base.join("work2"),
+        Duration::from_secs(15),
+    );
+    let mut cfg2 = ExportServingConfig::new(
+        base.join("mounts"),
+        501,
+        20,
+        Mounter {
+            mount: Helper::words("true").unwrap(),
+            unmount: Mounter::host().unmount,
+            force: Helper::words("true").unwrap(),
+            flush: None,
+            configured: Configured::default(),
+        },
+    );
+    cfg2.mount_table = Some(table);
+    let service2 = rig2.service(Arc::new(ExportServing::start(cfg2)));
+    let workspace2 = WorkspaceId::from_authority([43; 32]).unwrap();
+    let Reply::Bound { token: token2, .. } = service2
+        .execute_control(&Request::Mount {
+            workspace: workspace2,
+            branch: rig2.branch,
+        })
+        .unwrap()
+        .reply
+    else {
+        panic!("expected Bound");
+    };
+    service2.execute_control(&Request::Attach(token2)).unwrap();
+    match service2
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token2,
+            discard: true,
+        }))
+        .unwrap()
+        .reply
+    {
+        Reply::Unmounted(unmounted) => assert_eq!(unmounted, token2),
+        other => panic!("expected Unmounted from in-process direct unmount, got {other:?}"),
+    }
+    let released2 = service2.export_released(token2).unwrap();
+    drop(service2);
+    assert_eq!(rig2.stop(released2).1, 0);
     fs::remove_dir_all(&base).unwrap();
 }

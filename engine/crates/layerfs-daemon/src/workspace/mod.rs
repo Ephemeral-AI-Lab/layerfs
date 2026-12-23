@@ -12,7 +12,9 @@ pub(crate) mod status;
 pub(crate) mod teardown;
 mod writeback;
 pub use kernel::{KernelConfig, KernelServing};
-pub use nfs::export::{ExportServing, ExportServingConfig, Helper, Mounter, HELPER_WAIT};
+pub use nfs::export::{
+    Configured, ExportServing, ExportServingConfig, Helper, Mounter, HELPER_WAIT,
+};
 pub use receipts::{Failure, KernelEvidence, KernelFailure, Success};
 pub use registry::Service;
 pub(crate) use route::serve::answer_call;

@@ -12,7 +12,7 @@ mod support;
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::workspace::fault::{arm, arm_reclaim, FaultPoint, ReclaimFaultPoint};
 use layerfs_daemon::workspace::{
-    ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
+    Configured, ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
 };
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
@@ -536,6 +536,7 @@ fn nfs_teardown_panic_retains_export_and_allows_force_unmount() {
         unmount: helper("unmount"),
         force: helper("force"),
         flush: Some(helper("flush")),
+        configured: Configured::default(),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
         mounts, 501, 20, mounter,
