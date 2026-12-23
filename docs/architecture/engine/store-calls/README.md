@@ -342,23 +342,40 @@ Save before the ordinary merge. The decision algorithm is in
 
 | Handle | Opened | Closed | Source |
 | --- | --- | --- | --- |
-| Control reader (session 0) | At open, or at first use with shared readers | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
-| Private or mounted Workspace reader | At bind or mount; reuses an idle reader first | Returned to idle (`IDLE_READERS` = 4) if it served without failure | same |
+| Control reader (session 0) | At open on SQLite, or at first use with shared readers (PostgreSQL) | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| Pooled readers (sessions ≥ 1) | Lent per demand from a daemon-wide pool (`POOL_MIN` = 2 idle retention floor, growing lazily to `POOL_CAP` = 8 total pool slots); mount opens none. One idle prefill after readiness on shared readers (`prefill_reader`); none at Store open | Returned to idle at demand end when healthy; trimmed to `POOL_MIN` idle when the last Workspace unmounts; closed at `stop_reads` or when the pool drops | same, [`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) |
 
 Every published-history lookup (`Store::published`) uses the read-only
 control session, so no read waits for a Commit holding the publication
 lane ([`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs)).
-A session whose demand had an unknown outcome keeps that failure, refuses
-later demands and never returns to the idle pool
-([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)).
-A Workspace reader whose opening failed holds no slot: the refused bind
-frees it, and the failed opening kept no reader or connection, so the
-daemon's connection bound (`IDLE_READERS`) is unchanged. An opening with an unknown outcome
-stays recorded (`ReadServiceWork::opening_failures`, one entry per
-identity for the service's life), and that identity is refused
-`ReadAdmission(Stopped)` from then on (#1250).
-A PostgreSQL Store opens with shared readers; an idle one is checked
-(`StoreReader::usable`) before reuse and dropped, not retried, if it fails.
+A non-reopening session (SQLite) whose demand had an unknown outcome keeps
+that failure, refuses later demands and never returns to idle; a PostgreSQL
+pooled reader (`StoreReader::reopening`) instead reopens on a fresh
+connection per [`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)
+(only a poisoned session quarantines on PostgreSQL).
+Quarantine belongs to the pooled connection, not to a Workspace: a
+quarantined pooled reader stays in the pool until daemon exit, reported by
+`Store::reader_failures`, `ReadServiceWork::quarantined` and
+`StoreSession::Quarantined`, occupying one of its `POOL_CAP` slots without
+being reopened, while sibling and later reads borrow healthy pool readers.
+Pooled reader close therefore does not fail a Workspace's unmount: pool
+quarantine is retained on the pool and `CloseError::Reader` is returned only
+when the pool state itself is poisoned (`PortError::Poisoned`).
+
+Pool slots count every live or uncertain pooled resource: `idle`, `lent`,
+`checking`, `opening`, `closing` (held until connection close completes
+outside the lock), `quarantined` and `opening_failures`, so live connections
+never exceed `POOL_CAP`. A demand at cap waits on a condition variable for a
+reader to return (recorded in `lock_wait_ns` and `Wait::ReadSession`) and is
+woken by `stop_reads` with `ReadAdmission(Stopped)`. An opening with an
+unknown outcome (including in `prefill`) is never retried and permanently
+consumes one pool slot (`ReadServiceWork::opening_failures`) until daemon
+exit; once every slot is held by quarantined readers or unknown-outcome
+openings with none idle, lent, checking, opening or closing, mount and
+demand borrows refuse `ReadAdmission(NoReaders)` at once without calling
+the factory. A pooled reader popped from idle is checked outside the pool
+lock (`ReadSession::usable` / `StoreReader::usable` on PostgreSQL) before it
+is lent and closed rather than reused if it cannot serve.
 
 ### Operator calls
 

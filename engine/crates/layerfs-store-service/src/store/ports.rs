@@ -1,5 +1,8 @@
 //! One operation's original failures over batched public Store demands.
-use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
+use super::{
+    super::workspace::bind::{reader::ReadSession, readers::ReaderLease},
+    ReadAdmissionError, Store,
+};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
@@ -11,6 +14,7 @@ use layerfs_vfs::{
 };
 use std::{
     fmt,
+    ops::Deref,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -92,11 +96,34 @@ impl std::error::Error for PortError {
 pub type ObjectRead = Result<Vec<u8>, Arc<PortError>>;
 /// One regular file's length in a per-object demand, or its own failure.
 pub type LengthRead = Result<u64, Arc<PortError>>;
+/// Where a demand's read session is lent from: the Store's control reader,
+/// or the pool while this mount incarnation's liveness token stays set.
+#[derive(Clone)]
+pub(crate) enum ReaderTarget {
+    Control,
+    Workspace(Option<Arc<AtomicBool>>),
+}
+/// One demand's borrowed session; dropping it returns a pooled reader to the pool.
+pub(crate) enum SessionRef {
+    Control(Arc<ReadSession>),
+    Pooled(ReaderLease),
+}
+impl Deref for SessionRef {
+    type Target = ReadSession;
+    fn deref(&self) -> &ReadSession {
+        match self {
+            Self::Control(session) => session,
+            Self::Pooled(lease) => lease,
+        }
+    }
+}
 /// Fresh demand custody for one operation, never stored in the immutable cache.
+/// Each demand borrows a reader for that demand only; a closed mount's ports
+/// hold a cleared liveness token and never borrow again.
 pub struct StorePorts {
     store: Arc<Store>,
     scope: ObjectId,
-    reader: Result<Arc<ReadSession>, Arc<PortError>>,
+    target: ReaderTarget,
     captured_reads: Option<Arc<CapturedLocators>>,
     failure: Mutex<Option<Arc<PortError>>>,
     attempting: AtomicBool,
@@ -122,16 +149,14 @@ impl Store {
         workspace: Option<WorkspaceId>,
         captured_reads: Option<Arc<CapturedLocators>>,
     ) -> Arc<StorePorts> {
+        let target = match workspace {
+            None => ReaderTarget::Control,
+            Some(workspace) => ReaderTarget::Workspace(self.workspace_token(workspace).ok()),
+        };
         Arc::new(StorePorts {
             store: self.clone(),
             scope,
-            // the control reader may open here, at its first use (#64)
-            reader: match workspace {
-                None => self.readers.control(),
-                Some(_) => self
-                    .reader(workspace)
-                    .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
-            },
+            target,
             captured_reads,
             failure: Mutex::new(None),
             attempting: AtomicBool::new(false),
@@ -146,13 +171,13 @@ impl StorePorts {
     pub fn recognizer(&self) -> &super::Recognizer {
         &self.store.recognizer
     }
-    /// Fresh demand custody over the same scope and opened reader. A failure in
-    /// it stays there and never becomes this operation's.
+    /// Fresh demand custody over the same scope and mount liveness target. A
+    /// failure in it stays there and never becomes this operation's.
     pub fn fresh(&self) -> Arc<Self> {
         Arc::new(Self {
             store: self.store.clone(),
             scope: self.scope,
-            reader: self.reader.clone(),
+            target: self.target.clone(),
             captured_reads: self.captured_reads.clone(),
             failure: Mutex::new(None),
             attempting: AtomicBool::new(false),
@@ -217,12 +242,8 @@ impl StorePorts {
         let low_water = self.store.serial_low_water.load(Ordering::Relaxed);
         workspace.next_serial_with_low_water(self, &EarlyRefill(self), low_water)
     }
-    fn reader(&self) -> Result<&Arc<ReadSession>, Arc<PortError>> {
-        self.store
-            .readers
-            .admit()
-            .map_err(|e| Arc::new(PortError::ReadAdmission(e)))?;
-        self.reader.as_ref().map_err(Arc::clone)
+    fn reader(&self) -> Result<SessionRef, Arc<PortError>> {
+        self.store.borrow_reader(&self.target)
     }
     /// Bounded grouped metadata demand, with original cardinality/order.
     pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {

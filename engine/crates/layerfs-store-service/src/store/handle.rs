@@ -1,7 +1,8 @@
-//! Opened provider ownership and one reader per mounted Workspace.
+//! Opened provider ownership and the daemon's pooled Store readers.
 use super::{
-    super::workspace::bind::readers::ReadSet, PortError, ReadServiceWork, ReaderFactory,
-    StoreReader,
+    super::workspace::bind::readers::ReadSet,
+    ports::{ReaderTarget, SessionRef},
+    PortError, ReadAdmissionError, ReadServiceWork, ReaderFactory, StoreReader,
 };
 use layerfs_content::ObjectId;
 use layerfs_history::{HistoryCatalog, WorkspaceId};
@@ -11,7 +12,7 @@ use layerfs_storage::{
 };
 use layerfs_vfs::{CanonicalCache, CanonicalClient, ClientWork};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -27,7 +28,8 @@ pub struct StoreWork {
 /// Fixed per-call handles made and reused (#352 F-025 fix 4).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReuseWork {
-    /// Workspace readers opened, and SDK private ones reused from the pool.
+    /// Workspace readers opened from the factory, and pooled borrows of
+    /// already-open idle readers.
     pub readers_opened: u64,
     pub readers_reused: u64,
     /// Producer Storage handles made (each reads the policy and hints).
@@ -71,7 +73,7 @@ pub struct MergeCounters {
     pub lane_refused: u64,
     pub naming: layerfs_content::compare::NamingWork,
 }
-/// One global Store binding, with mounted readers and a shared immutable cache.
+/// One global Store binding, with a daemon-wide reader pool and a shared immutable cache.
 /// Opened providers must belong to the same validated authority. Application
 /// composition owns that selection; this adapter knows only the public ports.
 pub struct Store {
@@ -184,10 +186,9 @@ impl Store {
         )
     }
     /// [`Self::new`] with shared readers (#64), as a PostgreSQL Store opens:
-    /// no control reader opens until its first use, and every Workspace's
-    /// reader comes from and returns to the idle readers
-    /// ([`super::read_service::IDLE_READERS`]), so a mount after an unmount
-    /// opens no connection.
+    /// no control reader opens until its first use, and pooled readers open
+    /// lazily per demand (plus one prefill after readiness), independent of
+    /// mounted Workspace count.
     pub fn with_shared_readers(
         writer: Arc<dyn PackPersistence>,
         history: Arc<dyn HistoryCatalog>,
@@ -483,7 +484,7 @@ impl Store {
     /// Opens one idle Store reader ahead of the first mount, once, on a
     /// Store with shared readers (PostgreSQL); the reader set's `prefill`.
     /// The daemon calls it after it reported ready, on a thread of its own.
-    pub fn prefill_reader(&self) -> Option<StorageResult<()>> {
+    pub fn prefill_reader(&self) -> Option<Result<(), Arc<PortError>>> {
         self.readers.prefill()
     }
     /// Whether the Store's provider pays a round trip per demand and reads
@@ -499,12 +500,25 @@ impl Store {
     pub fn close_reader(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
         self.readers.close(workspace)
     }
-    pub(crate) fn reader(
+    pub(crate) fn workspace_token(
         &self,
-        workspace: Option<WorkspaceId>,
-    ) -> Result<Arc<super::super::workspace::bind::reader::ReadSession>, super::ReadAdmissionError>
-    {
-        self.readers.session(workspace)
+        workspace: WorkspaceId,
+    ) -> Result<Arc<AtomicBool>, ReadAdmissionError> {
+        self.readers.token(workspace)
+    }
+    pub(crate) fn borrow_reader(
+        &self,
+        target: &ReaderTarget,
+    ) -> Result<SessionRef, Arc<PortError>> {
+        match target {
+            ReaderTarget::Control => self.readers.control().map(SessionRef::Control),
+            ReaderTarget::Workspace(Some(live)) => {
+                self.readers.borrow(live).map(SessionRef::Pooled)
+            }
+            ReaderTarget::Workspace(None) => Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::NoReaders,
+            ))),
+        }
     }
     pub fn read_work(&self) -> ReadServiceWork {
         self.readers.work()

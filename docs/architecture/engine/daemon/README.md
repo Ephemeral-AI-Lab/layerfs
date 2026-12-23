@@ -237,7 +237,7 @@ kernel request (FUSE loop or NFS export)
     -> FilesystemPort(StoreOperation, Fence)      one per request
          fence checked only before an attempt
          call(job): one overlay job under the Workspace lock
-         base_client(): this Workspace's own Store reader
+         base_client(): pooled Store reader lent per demand
 ```
 
 | `RequestServices` method | Runs |
@@ -245,7 +245,7 @@ kernel request (FUSE loop or NFS export)
 | `observe_visit`, `mutate_visit` | One kernel visit job: lookup/getattr, or a mutation with its reply custody |
 | `directory_visit`, `publish_cookies`, `close_directory` | READDIR page, cookies, RELEASEDIR |
 | `read_visit`, `close_file` | READ window, RELEASE |
-| `base` | The immutable base view through the Workspace's Store reader |
+| `base` | The immutable base view through pooled Store readers borrowed per demand |
 | `recognize` | Compare written bytes with committed content to form `WriteClaims`; no SQL, outside the owner job |
 | `forget`, `reserve_serial`, `reply_attempted` | `kernel_forget`; one inode serial (one early refill at low water); settle a reply ticket |
 

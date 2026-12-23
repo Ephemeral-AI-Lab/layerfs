@@ -1,7 +1,7 @@
 //! Fresh operation custody over shared Workspace identity, base and serial
 //! ranges, and the logical history sizes reused by incremental canonical
 //! accounting.
-use crate::store::{Store, StorePorts};
+use crate::store::{ports::ReaderTarget, PortError, Store, StorePorts};
 use crate::OwnerClient;
 use layerfs_history::{BranchSnapshot, HistoryError, HistoryResult, NodeId, WorkspaceId};
 use layerfs_storage::read::CapturedLocators;
@@ -63,19 +63,15 @@ impl BoundWorkspace {
         }
         result
     }
-    /// Terminal local close, then the Workspace's opened Store reader, then
-    /// the mount admission intent on the writer. A failed boundary retains
-    /// its original cause and permits no replay.
+    /// Terminal local close, then release of this Workspace's mount token in
+    /// the Store's reader pool, then the mount admission intent on the writer.
+    /// Pooled readers belong to the daemon: a quarantined one stays with the
+    /// pool (`Store::reader_failures`) and does not fail this close, which
+    /// reports `CloseError::Reader` only if the pool state itself is poisoned.
     ///
     /// Once the owner has closed, the mount is no longer live, so its intent
-    /// is released (or marked uncertain) even when the reader close fails
-    /// (#776 G5, #768 review): no later unmount passes the closed owner
-    /// again, so nothing else would release the row, and its keys would
-    /// refuse removals and compaction for the daemon's lifetime. The reader
-    /// only reads, so a read with an unknown outcome is no reason to keep
-    /// them. The reader's failure is still returned (before the intent's,
-    /// which a refused release has already marked uncertain), and nothing
-    /// with an unknown outcome is sent again.
+    /// is released (or marked uncertain) even when pool close fails (#776 G5,
+    /// #768 review). Nothing with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
         layerfs_persistence::one_call(|| self.close_once())
     }
@@ -134,16 +130,19 @@ impl BoundWorkspace {
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
     }
-    /// One lookup in published history on this Workspace's own reader, the
-    /// one its bind read the snapshot on, so the mount opens no other
-    /// session (#768). It sees what is published when it runs.
+    /// One lookup in published history on a pooled reader borrowed for this
+    /// lookup while this mount stays live (#394). It sees what is published
+    /// when it runs.
     pub(crate) fn published<T>(
         &self,
         lookup: impl FnOnce(&dyn layerfs_history::HistoryCatalog) -> layerfs_history::HistoryResult<T>,
     ) -> Result<T, Arc<crate::store::PortError>> {
+        let live = self
+            .store
+            .workspace_token(self.identity)
+            .map_err(|error| Arc::new(PortError::ReadAdmission(error)))?;
         self.store
-            .reader(Some(self.identity))
-            .map_err(|error| Arc::new(crate::store::PortError::ReadAdmission(error)))?
+            .borrow_reader(&ReaderTarget::Workspace(Some(live)))?
             .published(lookup)
     }
     /// The `history_serial` of one Commit or Layer, for `remove_file`

@@ -965,14 +965,16 @@ Keys and their custody:
 - §5.2 item 34 is kept: the lock and unlock statements return
   `pg_backend_pid()`, compared with the session's recorded backend, and a
   transaction-pooled connection is `Unsupported`.
-- An unmount releases the intent on the writer even when closing the
-  Workspace's reader failed (`BoundWorkspace::close`, #768 review): the
-  healthy writer deletes the row and gives back the keys instead of keeping
-  them until the service exits. The release runs once, after the local
-  close succeeded; nothing with an unknown outcome is sent again. A reader
-  whose backend was terminated no longer fails: its next read reopens it
-  ([Writer reopen](#writer-reopen)), so its reads and the unmount succeed
-  (`tester768_stale_reader` `a_mounted_workspace_reader_terminated`).
+- An unmount releases the intent on the writer once the local close
+  succeeded (`BoundWorkspace::close`): pooled readers belong to the daemon
+  pool, so a quarantined pooled reader is retained on the pool
+  (`Store::reader_failures`) rather than failing unmount and withholding
+  intent release, and `CloseError::Reader` is reserved for a poisoned pool
+  state. The release runs once; nothing with an unknown outcome is sent
+  again. A reader whose backend was terminated no longer fails: its next
+  read reopens it ([Writer reopen](#writer-reopen)), so its reads and the
+  unmount succeed (`tester768_stale_reader`
+  `a_mounted_workspace_reader_terminated`).
 
 **Not done, and why.** #768 proposed two more cuts that the source does
 not support:
@@ -1033,9 +1035,10 @@ writer, and none on a reader; it never opens or uses the control reader
          marker of its project)
 ```
 
-The Workspace reader is still opened at a first mount (or prefilled after
-readiness) for the Workspace's own reads; a first mount on a new reader
-pays its open and the root's first demand there, a repeated mount nothing.
+Pooled readers serve the Workspace's demands borrowed per demand from the
+daemon pool (or one prefilled after readiness for the first demand); a
+first demand on a new reader pays its open, a repeated demand on a warm
+pooled reader reuses its `KeptReads`.
 SQLite keeps the earlier route: the snapshot and the markers on the
 Workspace reader, the registration on the writer, as below:
 
@@ -1115,11 +1118,12 @@ prepared before the mount, in one flight each
   first create then saves 16 round trips (`write.new_file` cold 96 → 80).
   A reopened writer prepares them again with the mount statements, in one
   flight (step 5 below).
-- **A Workspace reader**, when it opens (at the mount that opens it, or
-  after readiness for the idle reader, `Store::prefill_reader`): the
-  snapshot by Branch id and by name, the markers, and the root's first
-  demand (the chain locate, the pack ranges, the inode value blocks), each
-  in its fenced autocommit form. The control reader prepares none.
+- **A pooled reader**, when it opens (at its first demand borrowed from the
+  pool, or after readiness for the prefilled idle reader,
+  `Store::prefill_reader`): the snapshot by Branch id and by name, the
+  markers, and the root's first demand (the chain locate, the pack ranges,
+  the inode value blocks), each in its fenced autocommit form. The control
+  reader prepares none.
 - **Since step B** the snapshot (by id and by name) and the markers run on
   the writer, so the writer's open flight prepares them with the admission
   message's lock and insert statements and the separate path's texts; a
@@ -1257,45 +1261,49 @@ prefilled reader is now: the daemon's Store open 10 RT (9 plus the
 prepare), the idle reader's prefill 2, mount 7 (2 on the writer), unmount
 1; a later mount, after a Commit or not, 2.
 
-**The idle reader's check** (`PostgresStorage::usable`, called when a mount
-takes a pooled reader) is local first: two runtime turns, then whether the
-client or its connection task has ended, which catches a connection the
-server closed (a restart, a terminated backend, an idle timeout) with no
-round trip. A reader whose connection has been silent at least
+**The idle reader's check** (`PostgresStorage::usable` through
+`ReadSession::usable`, called when a demand borrows a pooled reader from
+idle outside the pool lock) is local first: two runtime turns, then whether
+the client or its connection task has ended, which catches a connection
+the server closed (a restart, a terminated backend, an idle timeout) with
+no round trip. A reader whose connection has been silent at least
 `READER_IDLE_CHECK_MS` (30 s, the selection's `reader_idle_check_ms`) must
-also answer an empty query within
-`READER_CHECK_TIMEOUT` (5 s, one counted round trip), as every reuse did
-before step B: a path that ends an idle connection without telling the
+also answer an empty query within `READER_CHECK_TIMEOUT` (5 s, one counted
+round trip): a path that ends an idle connection without telling the
 client (a load balancer or NAT that resets it at the next packet, a cloud
 path that drops it silently, where a read would wait for the TCP
-retransmission timeout) is found here, and the mount gets a fresh reader
-instead of a failed or stalled first read. This is a readiness check
-before the reader serves anything, not a retry. Silence counts from the
-connection's last reply from the server (a result or a server error, kept
-in the session, `Driver::silent`), not from the reader's return to the
-pool: a Workspace that held the reader for minutes without reading leaves
-it as silent as one that sat in the pool, and its next checkout checks it.
-Back-to-back per-tool-call mounts reuse a reader that heard the server well
-under 30 s ago and send nothing for it (step B first made the check local
-only; the 30 s query and the reply clock are review fixes).
-`postgresql_reader_idle.rs` checks a fresh reader (nothing sent), an aged
-one whose path resets (replaced), one that went silent while a Workspace
-held it and was handed back just before the next mount (checked, replaced)
-and an aged one whose backend was terminated behind a silent path
-(replaced after the 5 s bound).
+retransmission timeout) is found here, and the pool closes that reader and
+lends a fresh one for the demand instead of a failed or stalled read. This
+is a readiness check before the reader serves anything, not a retry.
+Silence counts from the connection's last reply from the server (a result
+or a server error, kept in the session, `Driver::silent`), not from the
+reader's return to the pool: a reader idle between two demands across a
+long pause is checked at its next checkout.
+`postgresql_reader_idle.rs` checks a fresh reader (no check sent), an aged
+one whose path resets (replaced), one that went silent past the threshold
+before its next checkout (checked, replaced) and an aged one whose backend
+was terminated behind a silent path (replaced after the 5 s bound).
 
-**Known limit: a reader close that fails leaves its session entry.**
-`ReadService::close` (`read_service.rs`) returns the error of
-`session.release()?` before it removes the Workspace's session entry, so a
-reader whose close fails stays listed under that Workspace (its counters
-are not retired either). The unmount still releases its intent (step C's
-custody fix in the daemon); only the read service's bookkeeping keeps the
-entry. Recorded by review, not fixed in #768.
+**Daemon reader pool.** Readers belong to one daemon-wide pool
+(`ReadSet` in [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs)),
+lent per demand from `StorePorts` (on a per-mount liveness token),
+per snapshot lookup on SQLite and per `BoundWorkspace::published` lookup.
+Mount registers only a liveness token and opens no reader connection.
+`POOL_MIN` is 2 and `POOL_CAP` is 8: nothing opens at Store open; one idle
+reader opens after readiness via `Store::prefill_reader`; demand borrows
+grow the pool lazily up to 8 live or reserved pool slots and idle returns
+trim back to 2 once the last Workspace unmounts. A daemon's PostgreSQL
+backends stay bounded at writer + admission/lane + control + at most
+`POOL_CAP` pool readers, independent of mounted Workspace count.
+Quarantine stays per connection and unknown-outcome pool openings
+(including `prefill`) keep one pool slot each until daemon exit. Pooled
+readers (sessions ≥ 1) serve both PostgreSQL (reopening on a lost reply) and
+SQLite, and each keeps its bounded `KeptReads` while pooled.
 
 | Test | Checks |
 | --- | --- |
 | [`mount_pipeline.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/mount_pipeline.rs) | the random equivalence and edge cases above; a mount racing a compaction or a project removal on another session is never both admitted; two sessions mounting one Branch are both admitted; a backend terminated while the insert waits on a table lock is an unknown outcome with no row and no key, and the session refuses further calls; an insert reaching the lock timeout gives its keys back and the fallback reports `Busy`; a release whose delete the server refuses keeps its row and keys, and the next release frees both in one round trip; a release whose generation moves after its delete gives its keys back; a `BEGIN` batch that meets the lock timeout answers `Busy` within about the lock timeout, with no row and no key; a `BEGIN` batch cancelled while it waits (`57014`) falls back once and the mount is admitted when the lock goes |
-| [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the idle reader's check: under the threshold nothing is sent; past it, a reset path and a silently dead backend both get the mount a fresh reader, the second within the 5 s bound; a reader silent past the threshold while checked out is checked at its next checkout, however short its time in the pool |
+| [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the pool reader's idle check at checkout: under the threshold no check query is sent; past it, a reset path and a silently dead backend both get the demand a fresh reader, the second within the 5 s bound; a reader silent past the threshold is checked at its next checkout |
 | [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every server message of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen takes again; a fresh service mounts; no backend is left in a transaction |
 | [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | [Writer reopen](#writer-reopen): a terminated writer backend and a dropped writer connection reopen at the next Commit, which lands (`reopens` 1, the old backend gone); an uncertain fused Commit that the server committed is installed once (`resolve_retained` `Committed`, then `UpToDate`) and one cut before its `COMMIT` folds back and lands once; a mount kept across the reopen keeps its row and its keys move to the new backend (removal and compaction still `MountsActive`, the unmount releases both); a key another session holds exclusively refuses the reopen (a definite refusal, no reopen counted, the row kept), the writer stays quarantined and a later call reopens once the key is free; a mount whose reply was lost after its `COMMIT` leaves no row after the reopen; a reopen against a server that refuses connections fails once and the next call reopens; two Commits queued when the writer died reopen it once |
 | [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/standalone/writer_reopen_sweep.rs), [`resolve_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/resolve_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | The independent tester's: queued and racing calls reopen once and keep every key level; an unmount whose reopen is refused leaves no keys held and its row is released by the next reopen; an orphan whose delete was never executed (its prepare's reply lost) is still released by a later reopen; a drop or kill at every message of a reopen and its Commit (each half of the flight in its own test) keeps every live mount's row and all four keys on at most one backend, never resends, and leaves no orphaned row at the end; every message of an uncertain Commit's resolution; after a server restart, and after one lost control-reader reply, a retained Commit still resolves, installed once |

@@ -103,7 +103,9 @@ use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, P
 
 /// SQLite: `[0, 0, statements, transactions]` per role. Baseline,
 /// 3a904ac225 (production source identical to 056e920166), then lane W's
-/// items (module comment).
+/// items (module comment). #394: `.warm` pool-reader statements drop where
+/// a pooled reader kept across private binds serves its `KeptReads` instead
+/// of reopening its caches per call (cold and writer/control unchanged).
 const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
@@ -116,7 +118,7 @@ const SQLITE: &[Pin] = &[
         "write.new_file.warm",
         [0, 0, 42, 7],
         [0, 0, 0, 0],
-        [0, 0, 14, 2],
+        [0, 0, 10, 2],
     ),
     // probe write.overwrite: 54
     pin(
@@ -142,17 +144,17 @@ const SQLITE: &[Pin] = &[
         "edit.2000_lines.warm",
         [0, 0, 32, 3],
         [0, 0, 0, 0],
-        [0, 0, 9, 2],
+        [0, 0, 8, 2],
     ),
     // probe mkdir: 69
     pin("mkdir.cold", [0, 0, 77, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
-    pin("mkdir.warm", [0, 0, 46, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mkdir.warm", [0, 0, 46, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe cp.file: 64
     pin("cp.file.cold", [0, 0, 73, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
-    pin("cp.file.warm", [0, 0, 45, 7], [0, 0, 0, 0], [0, 0, 9, 2]),
+    pin("cp.file.warm", [0, 0, 45, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe mv.file: 60
     pin("mv.file.cold", [0, 0, 77, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
-    pin("mv.file.warm", [0, 0, 49, 7], [0, 0, 0, 0], [0, 0, 17, 2]),
+    pin("mv.file.warm", [0, 0, 49, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe rm.file: 58
     pin("rm.file.cold", [0, 0, 83, 9], [0, 0, 0, 0], [0, 0, 86, 4]),
     pin("rm.file.warm", [0, 0, 33, 6], [0, 0, 0, 0], [0, 0, 8, 2]),
@@ -167,7 +169,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_writes.warm",
         [0, 0, 56, 7],
         [0, 0, 0, 0],
-        [0, 0, 9, 2],
+        [0, 0, 7, 2],
     ),
     // probe rm.dir_100_recursive: 179
     pin(
@@ -180,7 +182,7 @@ const SQLITE: &[Pin] = &[
         "rm.dir_100_recursive.warm",
         [0, 0, 42, 6],
         [0, 0, 0, 0],
-        [0, 0, 17, 2],
+        [0, 0, 14, 2],
     ),
     pin(
         "apply.10_dirs.cold",
@@ -192,7 +194,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_dirs.warm",
         [0, 0, 51, 7],
         [0, 0, 0, 0],
-        [0, 0, 27, 2],
+        [0, 0, 19, 2],
     ),
 ];
 

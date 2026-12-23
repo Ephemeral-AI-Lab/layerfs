@@ -1,4 +1,4 @@
-//! One Workspace's opened read-only session and exact unknown-outcome custody.
+//! One pooled or control read-only session and exact unknown-outcome custody.
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
 use layerfs_content::{ObjectId, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
@@ -37,7 +37,7 @@ impl StoreReader {
         self.reopens = true;
         self
     }
-    /// Says whether an idle reader can still serve before a mount takes it:
+    /// Says whether an idle reader can still serve before a demand borrows it:
     /// a PostgreSQL reader whose connection closed or was quarantined, or
     /// (silent 30 s) does not answer, cannot.
     pub fn with_usable(mut self, usable: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -62,8 +62,8 @@ impl Drop for StoreReader {
 
 struct State {
     reader: Option<StoreReader>,
-    /// A Workspace reader's storage caches, kept across its demands for as
-    /// long as it is mounted (see [`ReadSession::cached`]).
+    /// This pooled session's storage caches, kept across the demands it serves
+    /// for as long as the session stays in the pool (see [`ReadSession::cached`]).
     cache: Option<KeptReads>,
 }
 pub(crate) struct ReadSession {
@@ -284,19 +284,18 @@ impl ReadSession {
             })
         })
     }
-    /// One demand through this session's kept caches. A Workspace reader
-    /// keeps one [`KeptReads`] from its first demand until it is released,
-    /// so a later demand reuses the pack bodies, decoded groups and pooled
+    /// One demand through this session's kept caches. A pooled reader
+    /// keeps one [`KeptReads`] while it lives in the pool, so later demands
+    /// that borrow it reuse the pack bodies, decoded groups and pooled
     /// values an earlier one read instead of a fresh reader's. Its rows never
     /// change once visible and every object is authenticated as before; it
     /// keeps only what was read, never an absence. It is kept only after a
     /// demand that succeeded and left at most [`KeptReads::ORDINARY_BYTES`]
     /// (3 MiB; each demand's decode arena is its own, as before); otherwise
-    /// it is dropped and the
-    /// next demand starts empty. Session 0 is the Store's control reader
-    /// (`ReadSet::new`), which serves every SDK call and Store-level
-    /// operation: it keeps none, and each of its demands reads through a
-    /// fresh reader as before.
+    /// it is dropped and the next demand starts empty. Session 0 is the
+    /// Store's control reader (`ReadSet::new`), which serves every SDK call
+    /// and Store-level operation: it keeps none, and each of its demands
+    /// reads through a fresh reader as before.
     fn cached<T>(
         &self,
         slot: &mut Option<KeptReads>,
@@ -357,6 +356,17 @@ impl ReadSession {
         }
         state.cache = None;
         Ok(state.reader.take())
+    }
+    /// Whether this session can serve a demand right now: not quarantined,
+    /// not closed, and its underlying reader answers `usable`.
+    pub fn usable(&self) -> bool {
+        if self.quarantined() {
+            return false;
+        }
+        self.lock()
+            .ok()
+            .and_then(|state| state.reader.as_ref().map(|reader| reader.usable()))
+            .unwrap_or(false)
     }
     pub fn quarantined(&self) -> bool {
         self.failure.get().is_some() || self.state.is_poisoned()
