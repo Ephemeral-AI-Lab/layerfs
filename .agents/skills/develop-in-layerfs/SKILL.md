@@ -150,7 +150,10 @@ The user decides. Propose these with their cost, and record the answers
 2. **A `file` call sees Commits only; a mount sees its Branch only at its
    next commit.** After `file` edits, run `workspace commit <ws> -m sync` or
    mount again before building. `workspace status` answers `branch_moved`
-   when a mount is behind its Branch.
+   when a mount is behind its Branch. A sync gives every file whose content
+   it changed the time of the merge, so a mount with no edits of its own can
+   still make a small Commit of those times: take the new head from its
+   answer. Never sync a mount while a build runs in it.
 3. **One writer per Branch.** Each agent works on its own Branch; work meets
    only through `branch merge`. On a shared Branch a broken file stops every
    agent at once, and nothing can check it before it lands: one bad
@@ -200,7 +203,9 @@ The user decides. Propose these with their cost, and record the answers
      `--unchanged-since` ([your build](#your-build)): on a busy Branch it
      refuses for every unrelated Commit, and a file call checks it only
      when it starts, as it does `--unchanged-since`.
-   - On `Conflict`, read the file again and redo the change.
+   - On `Conflict`, read the file again and redo the change. A new file time
+     alone counts as a change, and a `workspace commit` that took the file in
+     may have given it one (rule 2).
    - `file edit` needs no guard: its old text must still be there.
 10. **Check that every write landed before the next step.** A refused write
     changes nothing, and inside a chain its refusal is one line of output
