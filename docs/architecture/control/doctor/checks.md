@@ -40,6 +40,7 @@ this order; the next shows once that one is fixed.
 | `daemon.answer` | daemon | error | the daemon does not connect, authenticate or answer Hello within 5 s (in a Sandbox other than the host environment; the host's is `daemon.ended`) |
 | `daemon.phase` | daemon | warning, error | the daemon is installing or starting (warning) or retains a startup failure (error) |
 | `daemon.store_session` | daemon | error | Hello's `store_session` is quarantined, uncertain or stale (`StaleStore`): the daemon cannot read its Store |
+| `daemon.login` | daemon | warning | the daemon is fine by itself, but was started before `store connect` last changed its PostgreSQL Store's address or login, so it may still dial the earlier one ([a changed login](../stores-and-projects/sqlite-and-postgresql.md#a-running-daemon-and-a-changed-address-or-login)). Told from the home's records alone: the Store's `dial_revision` and the Sandbox's entry of the daemon |
 | `workspace.listed` | workspace | error | a recorded Workspace is not listed by its daemon, or a listed one is not recorded |
 | `workspace.root` | workspace | error | the daemon does not report a ready kernel mount for the Workspace |
 | `workspace.activity` | workspace | error | an uncertain outcome or retained custody (Ephemeral-AI-Lab/layerfs#747) |
@@ -98,6 +99,7 @@ that reports a breach.
 | The worker is this build's | worker | `worker.build` |
 | A Sandbox's runtime is the recorded one (pid, start, boot) | sandbox | `sandbox.runtime` |
 | A daemon's Store session is usable | daemon | `daemon.store_session` |
+| A daemon dials its Store as the home records it | daemon | `daemon.login` |
 | Every recorded Workspace is listed by its daemon, and every listed one is recorded | workspace | `workspace.listed` |
 | No Workspace holds an uncertain outcome | workspace | `workspace.activity` |
 | The Store's id and format match its record | store | `store.identity`, `store.format` |

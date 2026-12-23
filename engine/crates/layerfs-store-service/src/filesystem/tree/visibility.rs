@@ -19,8 +19,9 @@ use layerfs_content::AuthenticatedObjects;
 use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{HistoryError, LayerStackId, LayerStackRecord, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// True for a provider whose catalog bodies return `Unsupported`; every
 /// other marker or serial read failure is a refusal, never "no markers".
@@ -36,10 +37,20 @@ pub fn unsupported(error: &Arc<PortError>) -> bool {
 /// once, the listing's own 64-entry window.
 pub const HIDDEN_WINDOW: usize = 64;
 
+/// Frontier questions one call may ask; [`MarkerIndex`] is built at the
+/// eighth question. A read or stat asks once, a small listing few times;
+/// hashing and boxing every marker path costs several scans of the markers,
+/// so only a call that keeps asking pays for it.
+const INDEX_AFTER: usize = 8;
+
 /// The markers and node position one snapshot's reads filter against.
 pub struct Visibility {
     serial: u64,
     markers: Vec<PathRemovalRecord>,
+    /// Built at the call's eighth frontier question, see [`INDEX_AFTER`].
+    index: OnceLock<MarkerIndex>,
+    /// Frontier questions counted before the index exists.
+    queries: AtomicUsize,
 }
 
 impl Visibility {
@@ -56,7 +67,12 @@ impl Visibility {
         removals: root::Removals,
     ) -> Result<Self, SdkRefusal> {
         match removals {
-            Ok(Some((serial, markers))) => Ok(Self { serial, markers }),
+            Ok(Some((serial, markers))) => Ok(Self {
+                serial,
+                markers,
+                index: OnceLock::new(),
+                queries: AtomicUsize::new(0),
+            }),
             Ok(None) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) if unsupported(&error) => Self::for_stack(store, stack.id, snap.serial),
             Err(error) => Err(lookup::published(error)),
@@ -70,6 +86,8 @@ impl Visibility {
             None => Ok(Self {
                 serial: snap.serial,
                 markers: Vec::new(),
+                index: OnceLock::new(),
+                queries: AtomicUsize::new(0),
             }),
         }
     }
@@ -81,6 +99,8 @@ impl Visibility {
             None => Ok(Self {
                 serial: 0,
                 markers: Vec::new(),
+                index: OnceLock::new(),
+                queries: AtomicUsize::new(0),
             }),
         }
     }
@@ -107,7 +127,12 @@ impl Visibility {
             Err(error) if unsupported(&error) => Vec::new(),
             Err(error) => return Err(lookup::published(error)),
         };
-        Ok(Self { serial, markers })
+        Ok(Self {
+            serial,
+            markers,
+            index: OnceLock::new(),
+            queries: AtomicUsize::new(0),
+        })
     }
 
     /// The filter over markers and a node position the caller already holds,
@@ -115,7 +140,12 @@ impl Visibility {
     /// the node's `history_serial`; a node without one, or a provider that
     /// keeps no markers, passes 0 and none, as [`Self::for_node`] reads them.
     pub fn from_markers(serial: u64, markers: Vec<PathRemovalRecord>) -> Self {
-        Self { serial, markers }
+        Self {
+            serial,
+            markers,
+            index: OnceLock::new(),
+            queries: AtomicUsize::new(0),
+        }
     }
 
     /// The node's `history_serial`, or 0 for a provider that keeps none. A
@@ -137,8 +167,16 @@ impl Visibility {
     /// The governing frontier for a relative path: the maximum marker frontier
     /// over the path and its `/`-boundary ancestors, if any marker applies.
     fn frontier(&self, relative: &[u8]) -> Option<u64> {
-        if relative.is_empty() {
+        // Most projects have no marker: nothing to count, index or probe.
+        if relative.is_empty() || self.markers.is_empty() {
             return None;
+        }
+        if let Some(index) = self.index.get() {
+            return index.frontier(relative);
+        }
+        if self.queries.fetch_add(1, Ordering::Relaxed) + 1 >= INDEX_AFTER {
+            let index = self.index.get_or_init(|| MarkerIndex::build(&self.markers));
+            return index.frontier(relative);
         }
         self.markers
             .iter()
@@ -359,33 +397,51 @@ pub fn refuse(path: &str, visibility: &Visibility) -> Option<SdkRefusal> {
         .map(|frontier| Visibility::refusal(path, frontier))
 }
 
-/// Replaces a list or glob answer: hidden entries are dropped and the one
-/// top-level `removed_count` is the caller's page-independent total.
-pub fn settle(mut value: SdkValue, visibility: &Visibility, removed: i64) -> SdkValue {
-    if let SdkValue::Map(fields) = &mut value {
-        if let Some((_, SdkValue::List(items))) = fields.iter_mut().find(|(k, _)| k == "items") {
-            items.retain(|item| {
-                let path = match item {
-                    SdkValue::Text(path) => path.clone(),
-                    other => other
-                        .get_text("path")
-                        .map(str::to_owned)
-                        .unwrap_or_default(),
-                };
-                path.is_empty() || visibility.hidden(&path).is_none()
-            });
-        }
-        fields.push(("removed_count".into(), SdkValue::Int(removed)));
-    }
-    value
-}
-
-/// The answer of a listing whose every entry is visible: only the top-level
-/// `removed_count` is added, as [`settle`] adds it after dropping the hidden
-/// entries, with no per-entry predicate.
+/// Adds the top-level `removed_count` to a list or glob answer: the caller's
+/// page-independent total. The answer's entries were already filtered while
+/// they were collected, so no per-entry visibility predicate runs here.
 pub fn with_removed_count(mut value: SdkValue, removed: i64) -> SdkValue {
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("removed_count".into(), SdkValue::Int(removed)));
     }
     value
+}
+
+/// The markers of one snapshot grouped by exact path, each carrying the
+/// greatest frontier any marker at that path has. A governing frontier is the
+/// maximum over the path and its `/`-boundary ancestors, the same set
+/// `governs` selects.
+struct MarkerIndex {
+    paths: HashMap<Box<[u8]>, u64>,
+}
+
+impl MarkerIndex {
+    fn build(markers: &[PathRemovalRecord]) -> Self {
+        let mut paths: HashMap<Box<[u8]>, u64> = HashMap::with_capacity(markers.len());
+        for marker in markers {
+            match paths.get_mut(marker.path.as_slice()) {
+                Some(frontier) => *frontier = (*frontier).max(marker.frontier_serial),
+                None => {
+                    paths.insert(
+                        marker.path.clone().into_boxed_slice(),
+                        marker.frontier_serial,
+                    );
+                }
+            }
+        }
+        Self { paths }
+    }
+
+    fn frontier(&self, relative: &[u8]) -> Option<u64> {
+        let mut best = self.paths.get(relative).copied();
+        for (offset, byte) in relative.iter().enumerate() {
+            if *byte != b'/' {
+                continue;
+            }
+            if let Some(frontier) = self.paths.get(&relative[..offset]) {
+                best = Some(best.map_or(*frontier, |best| best.max(*frontier)));
+            }
+        }
+        best
+    }
 }

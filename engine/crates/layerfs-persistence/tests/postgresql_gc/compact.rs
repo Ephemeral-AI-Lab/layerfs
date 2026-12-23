@@ -62,6 +62,7 @@ impl Schema {
             binding,
         };
         schema.drop_schema();
+        support::pg::amcheck::install(url);
         schema
     }
     fn open(&self) -> PostgresHandles {
@@ -2357,14 +2358,17 @@ fn a_lost_swap_reply_from_an_ended_owner_resumes_at_g_plus_1() {
 
 // --- AC-44: the privilege half ---------------------------------------------
 
-/// The base URL with `role` as the login user, for either the keyword or the
-/// URL form.
-fn role_url(url: &str, role: &str) -> String {
+/// The base URL with `role` and its password as the login, for either the
+/// keyword form (no quoted value with a space) or the URL form.
+fn role_url(url: &str, role: &str, password: &str) -> String {
     if let Some((scheme, tail)) = url.split_once("://") {
         let authority_end = tail.find('/').unwrap_or(tail.len());
         let authority = &tail[..authority_end];
         let host = authority.rsplit('@').next().unwrap_or(authority);
-        format!("{scheme}://{role}@{host}{}", &tail[authority_end..])
+        format!(
+            "{scheme}://{role}:{password}@{host}{}",
+            &tail[authority_end..]
+        )
     } else {
         let mut parts = Vec::new();
         let mut replaced = false;
@@ -2372,13 +2376,14 @@ fn role_url(url: &str, role: &str) -> String {
             if part.starts_with("user=") {
                 parts.push(format!("user={role}"));
                 replaced = true;
-            } else {
+            } else if !part.starts_with("password=") {
                 parts.push(part.to_owned());
             }
         }
         if !replaced {
             parts.push(format!("user={role}"));
         }
+        parts.push(format!("password={password}"));
         parts.join(" ")
     }
 }
@@ -2435,8 +2440,14 @@ impl Role {
         let mut admin =
             postgres::Client::connect(&schema.url, postgres::NoTls).expect("role admin");
         let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {name}"));
+        // Of its own, for a server that asks for one; one that does not
+        // ignores it.
+        let password: String = admin
+            .query_one("SELECT gen_random_uuid()::text", &[])
+            .expect("role password")
+            .get(0);
         admin
-            .batch_execute(&format!("CREATE ROLE {name} LOGIN"))
+            .batch_execute(&format!("CREATE ROLE {name} LOGIN PASSWORD '{password}'"))
             .expect("role creation");
         let database: String = admin
             .query_one("SELECT current_database()", &[])
@@ -2479,7 +2490,7 @@ impl Role {
                 .expect("relation ownership");
         }
         Self {
-            url: role_url(&schema.url, &name),
+            url: role_url(&schema.url, &name, &password),
             name,
             admin_url: schema.url.clone(),
             database,
@@ -3222,12 +3233,12 @@ fn the_collected_projects_lineage_goes_with_the_project() {
     clean(&schema.open());
 }
 
-/// §8 step 3: Phase A copies exactly one location row per visited object. A
-/// second row for a retained object is refused as `Integrity` before the swap:
-/// the Store stays at `G` with its tables untouched, and the op row still
-/// names the scratch schema the failed build left (§9).
+/// A second location row for a retained object, made possible only by
+/// dropping the unique `object_location_object_id` key, is refused as
+/// `Integrity` by the mark (#1417): nothing is installed, no op row or scratch
+/// schema is left, and the tables are untouched.
 #[test]
-fn a_duplicate_retained_location_row_refuses_the_build() {
+fn a_duplicate_retained_location_row_refuses_the_mark() {
     let Some(url) = url() else { return };
     let schema = Schema::new(&url, "duprow");
     let handles = schema.create();
@@ -3262,17 +3273,22 @@ fn a_duplicate_retained_location_row_refuses_the_build() {
         "a duplicate location row is an Integrity refusal: {error:?}"
     );
     assert_eq!(db_generation(&schema), before, "nothing was installed");
-    assert!(
-        schema.scratch_exists(),
-        "the failed build leaves its scratch"
-    );
+    // #1417: the mark walks the locators in the order of the unique
+    // `object_location_object_id` key, one row an identity. Both copies here
+    // come back in the same `locations_after` read (up to 8,192 rows), so the
+    // duplicate breaks that order and the mark refuses it before any scratch
+    // is built. A duplicate split across two reads is skipped by the mark;
+    // when the round rebuilds, Phase A's copy set counts it twice and refuses
+    // it (`Integrity("compaction copy set")`): the old outcome, nothing
+    // installed but the scratch schema and the op row naming it left (§9).
     assert_eq!(
-        schema.count_where(&format!(
-            "SELECT count(*) FROM {{s}}.gc_op WHERE scratch_schema='{}'",
-            schema.scratch()
-        )),
-        1,
-        "the op row names the leftover scratch schema"
+        schema.count_where("SELECT count(*) FROM {s}.gc_op"),
+        0,
+        "the refused mark leaves no op row"
+    );
+    assert!(
+        !schema.scratch_exists(),
+        "the refused mark builds no scratch"
     );
     assert_eq!(schema.count("object_location"), objects + 1);
     assert_eq!(schema.count("pack"), packs);

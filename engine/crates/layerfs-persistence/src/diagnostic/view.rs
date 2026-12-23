@@ -93,13 +93,13 @@ impl View for crate::backend::postgresql::session::transaction::Transaction<'_> 
         page: &mut dyn FnMut(Vec<Record>) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
         options.check()?;
-        // The prefix index is not unique. A cursor walks an equal-identity
-        // run across page boundaries without skipping any locator rows.
+        // One cursor walks the locators in the order of the unique
+        // `object_location_object_id` key, a page at a time, skipping none.
         self.batch(
             "DECLARE layerfs_verify_inventory NO SCROLL CURSOR FOR
              SELECT object_id,pack_id,role::bigint,canonical_length::bigint FROM object_location
              WHERE octet_length(object_id)=32
-             ORDER BY (('x'||encode(substring(object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint),object_id",
+             ORDER BY object_id",
         )?;
         loop {
             options.check()?;
