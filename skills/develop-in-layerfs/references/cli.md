@@ -78,10 +78,12 @@ is refused.
 
 `--unchanged-since <commit>` (`file write`, `edit`, `apply`, `rm`, `mv`,
 `cp`) refuses `Conflict` if a path the call changes differs, at the head the
-call starts from, from that Commit; unrelated Commits do not matter. A Commit
-that lands on the same file while the call runs is merged with the change, a
-text file line by line (`merged: true`): only a change to the same lines, or
-to a binary or oversized file, is refused `Conflict`.
+call starts from, from that Commit; unrelated Commits do not matter. A file
+time alone counts as a difference: after a `workspace commit` took in the
+file and gave it a new time, read it again. A Commit that lands on the same
+file while the call runs is merged with the change, a text file line by line
+(`merged: true`): only a change to the same lines, or to a binary or
+oversized file, is refused `Conflict`.
 
 **A write's answer:** `commit`, the new head; `unchanged: true` when nothing
 changed (no Commit; `commit` is the head); `merged: true` when the Branch
@@ -110,7 +112,7 @@ numbers: there is no fuzz, so a hunk whose lines moved is refused
 | `workspace mount <project> <branch> --host --path <empty folder> --name N [--allow-other]` | a host mount, `host:<name>`; for git and pull requests; `--allow-other` lets Windows programs open it on WSL2 (needs `user_allow_other` in `/etc/fuse.conf`) |
 | `workspace exec <ws> '<command>' [--cwd D] [--env K=V]... [--stdin]` | one `bash -c` in the Workspace's root; prints its output when it ends and exits with its code |
 | `workspace cancel <ws> [--exec E]` | ends every running command of the Workspace, or one |
-| `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained |
+| `workspace commit <ws> -m M` | saves the mount's changes; takes in Commits its Branch gained, and gives each file whose content that changed the time of the merge. With no edits of your own it still makes one Commit of those times; `unchanged: true` when the mount already shows the head's content |
 | `workspace status <ws> [--path P]` | uncommitted changes (first 20), and `branch_moved` when the mount is behind |
 | `workspace changes <ws>` | every uncommitted path, paged |
 | `workspace unmount <ws> [--discard]` | `--discard` drops uncommitted changes |
