@@ -360,6 +360,23 @@ impl Candidates {
         Some(self.admitted.get(&found).copied().unwrap_or(found))
     }
 
+    /// The proposal and whether an earlier Save admitted it. A remapped proposal
+    /// defers its presence check until its PREFIX wins.
+    pub(crate) fn propose_with_status(
+        &self,
+        target_id: ObjectId,
+        signature: &[u64; 8],
+    ) -> Option<(ObjectId, Option<bool>)> {
+        let (found, age) = self.find_with_age(target_id, signature)?;
+        if let Some(proposal) = self.admitted.get(&found) {
+            return Some((*proposal, None));
+        }
+        let before_save = self
+            .save_floor
+            .is_some_and(|floor| self.stamp.saturating_sub(age as u64) <= floor);
+        Some((found, Some(before_save)))
+    }
+
     /// Admits a PREFIX winner stored against `proposal`, an entry an earlier
     /// Save admitted (see [`Self::admitted_before_save`]).
     ///
@@ -483,6 +500,14 @@ impl Candidates {
     /// holding its hash, so an older version is reached only through a hash
     /// no newer version holds.
     pub fn find(&self, target_id: ObjectId, signature: &[u64; 8]) -> Option<ObjectId> {
+        self.find_with_age(target_id, signature).map(|(id, _)| id)
+    }
+
+    fn find_with_age(
+        &self,
+        target_id: ObjectId,
+        signature: &[u64; 8],
+    ) -> Option<(ObjectId, usize)> {
         let query = fold(signature);
         // (overlap, age, identity): age 0 is the entry inserted last.
         let mut best: Option<(usize, usize, ObjectId)> = None;
@@ -510,6 +535,6 @@ impl Candidates {
                 best = Some((overlap, age, entry.id));
             }
         }
-        best.map(|(_, _, id)| id)
+        best.map(|(_, age, id)| (id, age))
     }
 }

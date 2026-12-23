@@ -51,14 +51,18 @@ impl State<'_> {
         let mut physical_candidates = advisory.clone();
         let mut full = self.take_ahead(object.id())?;
         let mut ring_lost = false;
-        let sig = if PackLane::for_role(object.role()) == PackLane::WholeFile {
-            let sig = signature(raw_payload(object.canonical(), object.role())?);
+        let mut sig = None;
+        if PackLane::for_role(object.role()) == PackLane::WholeFile {
+            let raw = raw_payload(object.canonical(), object.role())?;
             // An unloaded ring means this Save has inserted nothing, so what it
             // would propose is no object pending here; selection loads it if
             // its fallback needs it (#352 record 034, S1-b).
             let mut proposed = match self.candidates.needs_load() || base.is_some() {
                 true => None,
-                false => self.candidates.propose(object.id(), &sig),
+                false => {
+                    let sig = sig.get_or_insert_with(|| signature(raw));
+                    self.candidates.propose(object.id(), sig)
+                }
             };
             // A proposal this Save still holds would be sealed and published
             // below before selection may use it. When no PREFIX record can beat
@@ -131,10 +135,7 @@ impl State<'_> {
                 let _site = storage.source.locate_site(LocateSite::Proposal);
                 self.storage.source.locate(&[id])?;
             }
-            Some(sig)
-        } else {
-            None
-        };
+        }
         // A pending base must have an acknowledged first-wins representation
         // before selection charges its chain cost. A concurrent winner may carry
         // a deeper PREFIX chain than this producer's private FULL copy. A
