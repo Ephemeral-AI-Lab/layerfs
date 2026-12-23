@@ -132,14 +132,15 @@ const HIDDEN: &[Pin] = &[Pin {
 const POSTGRESQL: &[Wire] = &[
     Wire {
         scenario: "commit.warm",
-        writer: [0, 22, 25, 3],
+        // #1409: the logical count reads the pages the Save carried: 22, 25
+        // before, one trip of it in `logical.count`.
+        writer: [0, 21, 24, 3],
         workspace: [0, 0, 0, 0],
         phases: &[
             ("begin", 3),
             ("bindings", 1),
             ("construct", 9),
             ("finish", 5),
-            ("logical.count", 1),
             ("logical.known", 2),
             ("publish.fused", 1),
         ],

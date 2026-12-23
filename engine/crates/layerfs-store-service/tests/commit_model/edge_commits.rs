@@ -20,7 +20,7 @@ use crate::adversary;
 
 use adversary::{
     apply, assert_linear, commit, random_bytes, text_bytes, tree_of, verdict, write, Op, TestStore,
-    Verdict,
+    Tree, Verdict,
 };
 
 const SEED: &[(&str, &[u8])] = &[
@@ -69,6 +69,13 @@ fn script() -> Vec<(&'static str, bool, Vec<Op>)> {
                 Op::Write("/t3".into(), b"t".to_vec()),
                 Op::Unlink("/t3".into()),
             ],
+        ),
+        // Its time is the merge's own clock (#1409): without it both
+        // backends hold one root again.
+        (
+            "remove-what-the-merge-brought",
+            false,
+            vec![Op::Unlink("/moved-by-other-1".into())],
         ),
         (
             "after-net-zero",
@@ -159,8 +166,17 @@ fn script() -> Vec<(&'static str, bool, Vec<Op>)> {
     ]
 }
 
+/// What a step left at the head, for the two backends to agree on.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Root(Option<[u8; 32]>),
+    /// A merged root holds the merge's clock, so no two are equal: every
+    /// path with what it holds instead.
+    Merged(Tree),
+}
+
 /// The answers and roots of the script on one Store.
-fn run(store: &TestStore) -> Vec<(String, String, Option<[u8; 32]>)> {
+fn run(store: &TestStore) -> Vec<(String, String, Outcome)> {
     let service = store.open();
     let branch = store.fork("edges");
     let main = service.bind(branch);
@@ -183,7 +199,13 @@ fn run(store: &TestStore) -> Vec<(String, String, Option<[u8; 32]>)> {
             apply(&main, op).unwrap_or_else(|e| panic!("{at}: {op:?}: {e}"));
         }
         let before = store.chain(branch).first().map(|r| r.id);
-        let view = tree_of(&main);
+        let mut view = tree_of(&main);
+        if move_head {
+            // The merge brings in what the other Workspace committed.
+            let path = format!("/moved-by-other-{moves}");
+            let brought = store.tree(branch).remove(&path);
+            view.insert(path, brought.expect("the other Workspace's file"));
+        }
         let answer = verdict(&commit(&main));
         let chain = store.chain(branch);
         assert_linear(&chain);
@@ -205,6 +227,7 @@ fn run(store: &TestStore) -> Vec<(String, String, Option<[u8; 32]>)> {
             }
             Verdict::UpToDate => {
                 assert_eq!(head.map(|r| r.id), before, "{at}: UpToDate moved the head");
+                assert!(!move_head, "{at}: the merge's times are a Commit");
                 "uptodate"
             }
             other => panic!("{at}: {other:?}"),
@@ -218,7 +241,11 @@ fn run(store: &TestStore) -> Vec<(String, String, Option<[u8; 32]>)> {
         out.push((
             label.to_owned(),
             kind.to_owned(),
-            head.map(|r| *r.root.as_bytes()),
+            if move_head {
+                Outcome::Merged(store.tree(branch))
+            } else {
+                Outcome::Root(head.map(|r| *r.root.as_bytes()))
+            },
         ));
     }
     service.unmount(main);

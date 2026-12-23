@@ -89,10 +89,13 @@ struct Measured {
 // with one value lookup each. These pins cover all five integrated fixes.
 // F2 uses fewer packs for edits and adds, while each exact root and object
 // count stays the same. F5 batches the Workspace reader's base-file reads.
+// #1409: the logical count finds the inode pages the Save carried and reads
+// nothing for `edits` and `one` (SQLite 12 and 13 statements before,
+// PostgreSQL `one` 3 trips).
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "edits",
-        work: [[0, 87], [0, 2], [0, 12], [0, 0], [0, 119], [0, 1]],
+        work: [[0, 87], [0, 2], [0, 0], [0, 0], [0, 107], [0, 1]],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
     },
@@ -105,7 +108,7 @@ const SQLITE: &[Pin] = &[
     },
     Pin {
         scenario: "one",
-        work: [[0, 26], [0, 5], [0, 13], [0, 0], [0, 58], [0, 0]],
+        work: [[0, 26], [0, 5], [0, 0], [0, 0], [0, 45], [0, 0]],
         saved: [5, 0, 2, 573],
         root: "70ed856c5cc7ac85d11a4710a8abe1f6e2b81f9ad25c7c2158e2fa79c11204a8",
     },
@@ -147,7 +150,7 @@ const POSTGRESQL: &[Pin] = &[
     },
     Pin {
         scenario: "one",
-        work: [[9, 9], [4, 4], [3, 3], [0, 0], [17, 26], [0, 0]],
+        work: [[9, 9], [4, 4], [0, 0], [0, 0], [14, 23], [0, 0]],
         saved: [5, 0, 2, 573],
         root: "70ed856c5cc7ac85d11a4710a8abe1f6e2b81f9ad25c7c2158e2fa79c11204a8",
     },

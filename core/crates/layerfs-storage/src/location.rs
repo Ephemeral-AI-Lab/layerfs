@@ -223,6 +223,13 @@ pub trait Source {
     fn hinted(&self, _id: ObjectId) -> bool {
         false
     }
+    /// Whether what this source reads for `id` is the Store's own
+    /// representation of it, which never changes: not one a chain hint
+    /// located, and not one of this writer's that is still to be published
+    /// and may lose to another writer's (#1409). Default: unless hinted.
+    fn settled(&self, id: ObjectId) -> bool {
+        !self.hinted(id)
+    }
     /// After a failure a stale hint may have caused on the walk of `chain`
     /// (empty: any walk): drops every hint; true when a hinted locator was on
     /// it, so the caller rebuilds once.

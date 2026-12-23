@@ -6,12 +6,16 @@ use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{
     compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
     filesystem::FilesystemRootId,
-    merge::{merge_roots, paths_with_markers, LoadedRules, MergeInput, RulesFrom, WalkSide},
+    merge::{
+        merge_roots, paths_with_markers, stamp_workspace_merge, LoadedRules, MergeInput, RulesFrom,
+        WalkSide, WorkspaceMergeTime,
+    },
     ContentError, ContentResult,
 };
-use layerfs_content::{AuthenticatedObjects, ObjectId};
-use layerfs_history::BranchSnapshot;
+use layerfs_content::{AuthenticatedObjects, IndexedConstructionBacking, ObjectId};
+use layerfs_history::{BranchSnapshot, CommitVia};
 use layerfs_storage::Save;
+use layerfs_telemetry::timer::{Active, TimingScope};
 use layerfs_vfs::{InodeSerials, WorkspaceError};
 
 /// Serials one reservation takes while a merge needs fresh ones.
@@ -132,13 +136,15 @@ impl BoundWorkspace {
     /// base a fold-back left ([`PendingMerge::merge_base`]). Merged files
     /// and the merged root go into the same Save. Runs before the
     /// publication lane; its build state goes to merge records in the
-    /// Store file.
+    /// Store file. Files whose content the merge changed get the merge's
+    /// time ([`Self::stamp_merged`]).
     pub(super) fn merge_candidate(
         &self,
         save: &Save<'_>,
         bound: &BranchSnapshot,
         current: &BranchSnapshot,
         candidate: FilesystemRootId,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let over = self
             .pending
@@ -147,7 +153,9 @@ impl BoundWorkspace {
             .as_ref()
             .and_then(|pending| pending.merge_base)
             .map(FilesystemRootId);
-        self.merge_stage(save, bound, current, candidate, candidate, None, over, None)
+        self.merge_stage(
+            save, bound, current, candidate, candidate, None, over, None, via,
+        )
     }
 
     /// The in-lane step (#355): the head moved from `merged_with` to
@@ -160,6 +168,7 @@ impl BoundWorkspace {
     /// `rules` are what the merge before the lane loaded: the step reuses
     /// them when every rule file still carries the same identity at the
     /// head, and loads again otherwise (#341).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn merge_in_lane(
         &self,
         save: &Save<'_>,
@@ -168,6 +177,7 @@ impl BoundWorkspace {
         result: FilesystemRootId,
         candidate: FilesystemRootId,
         rules: Option<&LoadedRules>,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport), CommitError> {
         let merged = self.merge_stage(
             save,
@@ -178,6 +188,7 @@ impl BoundWorkspace {
             Some(LANE_MERGE_PATHS),
             None,
             rules,
+            via,
         );
         match &merged {
             Ok((_, report, _)) => self.store.note_lane(report.lane_paths),
@@ -209,6 +220,7 @@ impl BoundWorkspace {
         lane: Option<usize>,
         over: Option<FilesystemRootId>,
         reuse_rules: Option<&LoadedRules>,
+        via: CommitVia,
     ) -> Result<(FilesystemRootId, MergeReport, Option<LoadedRules>), CommitError> {
         let ports = self.store.ports(bound.scope);
         let mut range = (0u64, 0u64);
@@ -298,7 +310,7 @@ impl BoundWorkspace {
             }),
         };
         let (merged, scratch) = merged.map_err(|error| CommitError::Storage(error.into()))?;
-        let merged = match (merged, refused) {
+        let mut merged = match (merged, refused) {
             (Ok(merged), _) => {
                 self.store.note_merge(&merged);
                 merged
@@ -347,6 +359,25 @@ impl BoundWorkspace {
                 })
             }
         };
+        let stamped = self.stamp_merged(
+            save,
+            &WorkspaceMergeTime {
+                base,
+                shown: ours,
+                merged: merged.root,
+                time: merge_clock()?,
+                // A `file` call's private Workspace is built in by nobody:
+                // what others committed keeps the times they gave it.
+                head: (via == CommitVia::Files).then_some(other),
+                rules: merged.rules.as_ref().or(reuse_rules),
+                hints: Some(&hints),
+                lane,
+            },
+        );
+        if let Some(error) = hints.failure.take() {
+            return Err(CommitError::History(error));
+        }
+        let untimed = std::mem::replace(&mut merged.root, stamped?);
         let (written, written_truncated) = if merged.clean() || lane.is_some() {
             (Vec::new(), false)
         } else {
@@ -363,10 +394,67 @@ impl BoundWorkspace {
                 written,
                 written_truncated,
                 lane_paths: lane.map(|_| merged.decided),
+                untimed,
             },
             merged.rules,
         ))
     }
+
+    /// Gives each file whose content a merge changed from what the Workspace
+    /// showed the merge's time (#1409): a build made before the merge must
+    /// not look newer than a source the merge brought in. Everything else
+    /// keeps its merged time, and a merge that changed no content its root.
+    fn stamp_merged(
+        &self,
+        save: &Save<'_>,
+        input: &WorkspaceMergeTime<'_>,
+    ) -> Result<FilesystemRootId, CommitError> {
+        fn stamp(
+            save: &Save<'_>,
+            input: &WorkspaceMergeTime<'_>,
+            records: Option<&mut dyn IndexedConstructionBacking>,
+            timing: &TimingScope<'_, Active>,
+        ) -> ContentResult<FilesystemRootId> {
+            stamp_workspace_merge(save, &mut save.sink(), input, records, timing)
+        }
+        let (stamped, scratch) = if input.lane.is_some() {
+            let stamped = crate::telemetry::timed("merge.lane.time", |timing| {
+                stamp(save, input, None, timing)
+            });
+            (stamped, None)
+        } else {
+            crate::telemetry::timed("merge.time", |timing| {
+                self.store
+                    .merge_records(|records| stamp(save, input, Some(records), timing))
+            })
+            .map_err(|error| CommitError::Storage(error.into()))?
+        };
+        stamped.map_err(|error| match (scratch, save.take_failure()) {
+            (Some(failure), _) => CommitError::Storage(failure.into()),
+            (None, Some(failure)) => CommitError::Storage(failure),
+            (None, None) => match error {
+                ContentError::BoundedCapacityExceeded {
+                    what: "merge.bound",
+                    limit,
+                    actual,
+                } => CommitError::LaneMerge {
+                    paths: actual,
+                    limit,
+                },
+                error => content(error),
+            },
+        })
+    }
+}
+
+/// The wall clock a merge gives the files it changed.
+fn merge_clock() -> Result<(i64, u32), CommitError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CommitError::Context("merge clock before 1970"))?;
+    let seconds =
+        i64::try_from(now.as_secs()).map_err(|_| CommitError::Context("merge clock range"))?;
+    Ok((seconds, now.subsec_nanos()))
 }
 
 /// One kernel cache entry an install made stale.

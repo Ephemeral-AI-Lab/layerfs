@@ -32,11 +32,14 @@ use crate::merge::plan::codec::{put_entry, Cursor};
 use crate::merge::plan::spill::{
     single, Run, RunReader, RunWriter, Spill, DROP, REVIVE, REVIVE_ALL, SURVIVE,
 };
-use crate::object::inode_leaf::{InodeKind, InodeValue};
+use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer, FinalizedObject, ObjectId};
 
 /// Changed serials whose other values are read together.
 const WINDOW: usize = 256;
+/// Files a bounded merge takes whose inline mode or time alone the walked
+/// side changed, for each other change its bound allows.
+pub(crate) const TIMES_PER_BOUND: usize = 8;
 
 /// One changed serial: its base, `from` and `into` values.
 #[derive(Clone, Copy)]
@@ -76,6 +79,19 @@ pub(crate) fn built(value: InodeValue) -> ContentResult<InodeValue> {
     })
 }
 
+/// True when nothing about the metadata and kinds of an inode's three values
+/// needs its path: all are of one kind, with inline metadata and no mode
+/// changed two ways.
+fn nameless([b, f, i]: [InodeValue; 3]) -> bool {
+    let [InodeMetadata::Inline(pb), InodeMetadata::Inline(pf), InodeMetadata::Inline(pi)] =
+        [b, f, i].map(|side| side.metadata_root)
+    else {
+        return false;
+    };
+    let modes_differ = pf.mode != pb.mode && pi.mode != pb.mode && pf.mode != pi.mode;
+    !modes_differ && f.kind == b.kind && i.kind == b.kind
+}
+
 /// One merge's state.
 pub(crate) struct Ctx<'a, 'r> {
     pub(crate) reader: &'a dyn AuthenticatedObjects,
@@ -95,6 +111,8 @@ pub(crate) struct Ctx<'a, 'r> {
     pub(crate) paths: std::collections::HashMap<(usize, u64), String>,
     /// Changed serials decided, and the caller's bound on them.
     pub(crate) decided: usize,
+    /// Of them, the files whose inline metadata alone the walked side changed.
+    pub(crate) times: usize,
     pub(crate) bound: Option<usize>,
     /// Set when a walk of theirs meets a case only a walk of ours decides
     /// as today: the merge walks ours instead.
@@ -216,16 +234,32 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Counts one decided serial against the caller's bound.
-    fn count(&mut self) -> ContentResult<()> {
+    /// Counts one decided serial against the caller's bound. A file whose
+    /// inline mode or time alone the walked side changed costs no lookup and
+    /// no payload, and another Workspace's merge can write such times to all
+    /// the files of one large change (#1409): those are held to
+    /// [`TIMES_PER_BOUND`] times the bound.
+    fn count(&mut self, c: Change) -> ContentResult<()> {
         self.decided += 1;
-        match self.bound {
-            Some(limit) if self.decided > limit => Err(ContentError::BoundedCapacityExceeded {
+        if let (Some(b), Some(f), Some(i)) = (c.b, c.f, c.i) {
+            let content = f.content_root == b.content_root;
+            if content && f.kind != InodeKind::Directory && nameless([b, f, i]) {
+                self.times += 1;
+            }
+        }
+        let (times, others) = (self.times, self.decided - self.times);
+        let refused = |limit: usize| {
+            let most = limit.saturating_mul(TIMES_PER_BOUND);
+            let over = |count, limit| (count > limit).then_some((count, limit));
+            over(others, limit).or(over(times, most))
+        };
+        match self.bound.and_then(refused) {
+            Some((actual, limit)) => Err(ContentError::BoundedCapacityExceeded {
                 what: "merge.bound",
                 limit: limit as u64,
-                actual: self.decided as u64,
+                actual: actual as u64,
             }),
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 
@@ -365,7 +399,7 @@ impl Ctx<'_, '_> {
 
     /// Deciding pass, one changed serial.
     fn decide_change(&mut self, c: Change, deferred: &mut RunWriter) -> ContentResult<()> {
-        self.count()?;
+        self.count(c)?;
         let one_sided = same(c.i, c.b);
         let deleted_and_changed = match (c.b, c.f, c.i) {
             (Some(_), Some(_), None) => true,
@@ -401,6 +435,12 @@ impl Ctx<'_, '_> {
                 }
             }
             (_, Some(f), Some(i)) if !one_sided => {
+                if let Some(value) = self.unnamed(c)? {
+                    if !same_value(&value, &i) {
+                        self.plan.value(c.serial, value)?;
+                    }
+                    return Ok(());
+                }
                 let path = self.path(self.namer(c), c.serial)?;
                 let entry = |value| {
                     Some(EntryFacts {
@@ -467,6 +507,32 @@ impl Ctx<'_, '_> {
             }
         }
         Ok(Some(value))
+    }
+
+    /// The value of a file both sides changed, when nothing about it needs
+    /// its path (#1409): at most one side changed its content root, and its
+    /// inline metadata has no mode changed two ways, so no `/.lww` rule and
+    /// no conflict applies. The side that changed the content gives it,
+    /// theirs when neither did. The times other Commits' merges write make
+    /// most files two Workspaces of one Branch edit such files, and naming
+    /// one asks the Store for its recorded names.
+    fn unnamed(&mut self, c: Change) -> ContentResult<Option<InodeValue>> {
+        let (Some(b), Some(f), Some(i)) = (c.b, c.f, c.i) else {
+            return Ok(None);
+        };
+        if !nameless([b, f, i]) {
+            return Ok(None);
+        }
+        let (o, t) = if self.from == OURS { (f, i) } else { (i, f) };
+        let value = if [b.content_root, t.content_root].contains(&o.content_root) {
+            t
+        } else if t.content_root == b.content_root {
+            o
+        } else {
+            return Ok(None);
+        };
+        let serial = c.serial;
+        self.result_value(c, Some(Ok(EntryFacts { serial, value })), None)
     }
 
     /// The three listings of one changed directory, built on its own serial.

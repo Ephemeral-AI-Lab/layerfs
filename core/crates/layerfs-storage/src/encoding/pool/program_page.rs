@@ -319,6 +319,8 @@ impl PoolReader {
         // The first hinted element, root first: it and every element below
         // it were located through a record not yet authenticated.
         let first_hinted = hinted.iter().position(|from_hint| *from_hint);
+        // Only settled elements are kept, so a known one below is settled.
+        let mut settled = true;
         for (position, ((location, record), from_hint)) in
             chain.iter().zip(&hinted).rev().enumerate()
         {
@@ -376,7 +378,8 @@ impl PoolReader {
                 return Err(StorageError::Integrity("branch chain role"));
             }
             highest_pack = highest_pack.max(location.pack_id);
-            if let Some(memo) = self.memo.as_mut() {
+            settled &= connection.settled(location.object_id);
+            if let Some(memo) = self.memo.as_mut().filter(|_| settled) {
                 // Authenticated just above, with the chain facts up to here.
                 memo.insert(
                     location.object_id,

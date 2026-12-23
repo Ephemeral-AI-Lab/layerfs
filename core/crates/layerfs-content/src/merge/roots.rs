@@ -12,7 +12,7 @@ use crate::compare::pages::LeafProbe;
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::pages::format::CompactInodes;
-use crate::filesystem::FilesystemObjects;
+use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
 use crate::IndexedConstructionBacking;
 
@@ -60,6 +60,13 @@ pub fn merge_roots(
         walked: Side::Ours,
     };
     if input.ours == input.base || input.ours == input.theirs {
+        // The caller goes on with the rules it holds: they must be theirs'.
+        if let Some(reuse) = input.reuse_rules.filter(|_| input.ours != input.theirs) {
+            let mut resolver = entries::Resolver::new(reader, [input.theirs; 3])?;
+            if !reuse.reusable(&mut resolver, entries::THEIRS)? {
+                outcome.rules = Some(LoadedRules::read(reader, input.theirs, timing)?);
+            }
+        }
         return Ok(outcome);
     }
     if input.theirs == input.base {
@@ -227,6 +234,7 @@ impl Walk<'_, '_> {
             objects: &mut objects,
             paths: Default::default(),
             decided: 0,
+            times: 0,
             bound: input.bound,
             rerun: false,
         };
@@ -305,6 +313,26 @@ impl LoadedRules {
             decider.text(reader, entry)
         })?;
         Ok(Self { rules, files })
+    }
+
+    /// The rules `root` holds, for a merge that needed none to decide.
+    pub(super) fn read(
+        reader: &dyn AuthenticatedObjects,
+        root: FilesystemRootId,
+        timing: &TimingScope<'_, Active>,
+    ) -> ContentResult<Self> {
+        let mut resolver = entries::Resolver::new(reader, [root; 3])?;
+        let decider = entries::Decider {
+            labels: [""; 2],
+            rules: &Rules::default(),
+            timing,
+            conflicts: Vec::new(),
+            lww: Vec::new(),
+            verdicts: Vec::new(),
+            compared: 0,
+            lane: false,
+        };
+        Self::load(&mut resolver, entries::THEIRS, &decider, reader)
     }
 
     /// True when every path this load resolved carries the same identity

@@ -235,6 +235,12 @@ impl State<'_> {
                     decoded: &mut self.groups,
                 }),
             )?;
+            if self.storage.carries_pages() {
+                // A merge in this Commit compares the same page.
+                let lent = self.pool.memo_bytes();
+                let stored = source.settled(*id);
+                self.resolved.keep(*id, canonical.as_bytes(), lent, stored);
+            }
             let stored = PoolingLeaf::decode(canonical.as_bytes())?;
             for (row, pooled) in stored.rows().iter().zip(leaf::rows(&body)?) {
                 known.entry(row.value).or_insert(pooled.ordinal);

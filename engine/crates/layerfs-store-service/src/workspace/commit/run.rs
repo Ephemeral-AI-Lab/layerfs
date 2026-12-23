@@ -256,6 +256,9 @@ impl BoundWorkspace {
                     .map_err(CommitError::Storage)
             })?;
             let built = (|| {
+                // The merge, the logical count and the binding hints walk
+                // inode pages this Commit's Saves already read.
+                let _pages = storage.carrying_pages();
                 let save = phase(timing, "begin", || {
                     storage
                         .begin_save()
@@ -335,13 +338,10 @@ impl BoundWorkspace {
                 let mut changed = Vec::new();
                 let root = if moved && !force {
                     let (root, report, rules) = phase(timing, "merge", || {
-                        self.merge_candidate(&save, &snapshot, &current, candidate)
+                        self.merge_candidate(&save, &snapshot, &current, candidate, via)
                     })?;
                     merge = Some(report);
                     merge_rules = rules;
-                    changed = phase(timing, "merge.changed", || {
-                        super::live::changed_serials(&save, candidate, root)
-                    })?;
                     root
                 } else {
                     candidate
@@ -379,10 +379,11 @@ impl BoundWorkspace {
                 // Use the canonical construction transitions only if the chosen
                 // comparison has exactly those roots. A merge or whiteout
                 // rewrite can require the ordinary inode-table difference.
+                let counted = merge.as_ref().map_or(root, |report| report.untimed);
                 let (logical, directories, prepared_bindings) =
                     phase(timing, "logical.count", || {
                         if let Some(changes) = captured_logical.filter(|changes| {
-                            changes.matches(FilesystemRootId(current.effective_root), root)
+                            changes.matches(FilesystemRootId(current.effective_root), counted)
                         }) {
                             let (logical, directories, bindings) =
                                 changes.count(&self.owner, &reader, known)?;
@@ -392,7 +393,7 @@ impl BoundWorkspace {
                         let logical = self.logical_after(
                             &reader,
                             current.effective_root,
-                            root,
+                            counted,
                             known,
                             Some(&mut directories),
                         )?;
@@ -413,6 +414,14 @@ impl BoundWorkspace {
                     )
                     .map(|_| None),
                 })?;
+                // Read from the finished Save, as stored: the count stops at
+                // the root from before the merge's times, and no page those
+                // rewrote is published unread (#1409).
+                if merge.is_some() {
+                    changed = phase(timing, "merge.changed", || {
+                        super::live::changed_serials(&reader, candidate, root)
+                    })?;
+                }
                 drop(reader);
                 // Rows written since the capture are checked first here,
                 // before the lane and unheld: an overlap already present
@@ -496,6 +505,7 @@ impl BoundWorkspace {
                         root,
                         logical,
                         options,
+                        via,
                         &mut retained,
                         timing,
                     )?;
@@ -595,6 +605,7 @@ impl BoundWorkspace {
                                 root,
                                 candidate,
                                 merge_rules.as_ref(),
+                                via,
                             )
                         })?;
                         let step_saved = phase(timing, "finish.lane", || {
@@ -610,7 +621,7 @@ impl BoundWorkspace {
                             self.logical_after(
                                 &reader,
                                 root.0,
-                                stepped,
+                                step.untimed,
                                 logical,
                                 Some(&mut directories),
                             )

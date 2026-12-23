@@ -181,6 +181,10 @@ pub struct MergeReport {
     /// Paths the in-lane step decided when the head moved again after the
     /// merge; `None` when it did not (#355).
     pub lane_paths: Option<usize>,
+    /// The merged root before its changed files got the merge's time
+    /// (#1409). It has the installed root's sizes and names, so both are
+    /// counted on it, without reading back the inodes that time rewrote.
+    pub untimed: FilesystemRootId,
 }
 /// Known history publication followed by a known paired local base install,
 /// or a conflicted merge installed locally with nothing published.

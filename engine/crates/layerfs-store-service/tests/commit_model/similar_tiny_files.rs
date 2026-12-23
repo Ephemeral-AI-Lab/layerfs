@@ -95,17 +95,18 @@ struct Measured {
     metadata_bytes: u64,
 }
 
+// #1409 (pages carried through a Commit): one writer statement less each.
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "commit.overwrite",
-        counts: [[0, 0, 28, 2], [0, 0, 0, 0], [0, 0, 1, 0]],
+        counts: [[0, 0, 27, 2], [0, 0, 0, 0], [0, 0, 1, 0]],
         publications: 1,
         storage: [155, 153, 2, 2, 10_232],
         depths: [150, 0, 0],
     },
     Pin {
         scenario: "commit.add",
-        counts: [[0, 0, 27, 2], [0, 0, 0, 0], [0, 0, 0, 0]],
+        counts: [[0, 0, 26, 2], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 1,
         storage: [164, 161, 3, 2, 7_872],
         depths: [150, 0, 0],
@@ -113,7 +114,7 @@ const SQLITE: &[Pin] = &[
     Pin {
         scenario: "commit.families",
         // #414: writer statements 35 → 34.
-        counts: [[0, 0, 34, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
+        counts: [[0, 0, 33, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 2,
         storage: [159, 35, 124, 3, 16_327],
         depths: [30, 120, 0],

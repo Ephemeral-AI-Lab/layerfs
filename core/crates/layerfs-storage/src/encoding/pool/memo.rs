@@ -12,19 +12,26 @@
 //! What is held is exactly what the next element's delta is applied to: the
 //! canonical page of a program role, or the physical body of a pooled leaf.
 //! An entry is admitted only after the reader checked the element's canonical
-//! bytes against the identity its locator states, and an identity names one
-//! byte string, so an entry answers for that identity for as long as it is
-//! held. With the bytes it keeps the chain facts a full walk would have
-//! measured below the element (depth, canonical and record bytes, highest
-//! pack), so a reconstruction that stops here enforces the same depth cap,
-//! work allowances and visibility ceiling as one that walks on.
+//! bytes against the identity its locator states, and only when it and the
+//! chain below it are the Store's own representation (`Source::settled`):
+//! a body's ordinals and the facts below belong to that representation, which
+//! never changes, while a writer's own unpublished copy may lose to another
+//! writer's. So an entry answers for its identity for as long as it is held.
+//! With the bytes it keeps the chain facts a full walk would have measured
+//! below the element (depth, canonical and record bytes, highest pack), so a
+//! reconstruction that stops here enforces the same depth cap, work
+//! allowances and visibility ceiling as one that walks on.
 //!
 //! Owner: the reader, and through it the reader's operation. Bound: the byte
 //! limit the owner chose, in two generations; when the young one reaches half
 //! the limit the old one is dropped. Release: with the reader.
 use crate::error::{StorageError, StorageResult};
 use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+/// What one held element is charged besides its bytes: its key, facts and
+/// allocation headers.
+const ENTRY_CHARGE: usize = 160;
 
 /// What a held element keeps: a program page with the identity its bytes
 /// were checked against, or a pooled leaf's physical body, which is not a
@@ -33,8 +40,9 @@ use std::collections::HashMap;
 pub(super) enum Element {
     /// The canonical page of a program role.
     Page(VerifiedObject),
-    /// The physical body of a pooled inode leaf.
-    Body(Vec<u8>),
+    /// The physical body of a pooled inode leaf, shared with the chains
+    /// rebuilt on it.
+    Body(Arc<Vec<u8>>),
 }
 
 /// One rebuilt chain element and the chain below it.
@@ -63,7 +71,7 @@ impl Known {
     }
 
     /// The physical body this pooled leaf is.
-    pub(super) fn body(self) -> StorageResult<Vec<u8>> {
+    pub(super) fn body(self) -> StorageResult<Arc<Vec<u8>>> {
         match self.element {
             Element::Body(body) => Ok(body),
             Element::Page(_) => Err(StorageError::Integrity("chain memo element")),
@@ -73,18 +81,19 @@ impl Known {
     /// Bytes the memo keeps for this element.
     fn byte_len(&self) -> usize {
         match &self.element {
-            Element::Page(page) => page.len(),
-            Element::Body(body) => body.len(),
+            Element::Page(page) => page.len() + ENTRY_CHARGE,
+            Element::Body(body) => body.len() + ENTRY_CHARGE,
         }
     }
 }
 
 /// A byte-bounded memo of [`Known`] elements by identity.
 #[derive(Debug)]
-pub(super) struct ChainMemo {
+pub(crate) struct ChainMemo {
     young: HashMap<ObjectId, Known>,
     old: HashMap<ObjectId, Known>,
     young_bytes: usize,
+    old_bytes: usize,
     limit: usize,
 }
 
@@ -95,8 +104,14 @@ impl ChainMemo {
             young: HashMap::new(),
             old: HashMap::new(),
             young_bytes: 0,
+            old_bytes: 0,
             limit,
         }
+    }
+
+    /// Bytes of the elements held now.
+    pub(super) fn bytes(&self) -> usize {
+        self.young_bytes + self.old_bytes
     }
 
     /// The held element `id` of `role`, when its whole chain is visible
@@ -107,7 +122,7 @@ impl ChainMemo {
             None => {
                 // Used again: it moves to the young generation and outlives
                 // the next drop of the old one.
-                let known = self.old.remove(id)?;
+                let known = self.leave_old(id)?;
                 self.admit(*id, known);
                 self.young.get(id)?
             }
@@ -126,14 +141,20 @@ impl ChainMemo {
         if known.byte_len() > self.limit / 2 || self.young.contains_key(&id) {
             return;
         }
-        self.old.remove(&id);
+        self.leave_old(&id);
         self.admit(id, known);
+    }
+
+    fn leave_old(&mut self, id: &ObjectId) -> Option<Known> {
+        let known = self.old.remove(id)?;
+        self.old_bytes -= known.byte_len();
+        Some(known)
     }
 
     fn admit(&mut self, id: ObjectId, known: Known) {
         if self.young_bytes + known.byte_len() > self.limit / 2 {
             self.old = std::mem::take(&mut self.young);
-            self.young_bytes = 0;
+            self.old_bytes = std::mem::take(&mut self.young_bytes);
         }
         self.young_bytes += known.byte_len();
         self.young.insert(id, known);

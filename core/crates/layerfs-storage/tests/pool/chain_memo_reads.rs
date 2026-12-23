@@ -20,7 +20,9 @@ use layerfs_content::filesystem::tree::attribute::portable::PortableMetadata;
 use layerfs_content::filesystem::tree::inode::apply_inode_values;
 use layerfs_content::filesystem::{FilesystemObjects, MAXIMUM_SCRATCH_BYTES};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
-use layerfs_content::{ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole};
+use layerfs_content::{
+    AdvisoryPredecessors, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+};
 use layerfs_storage::encoding::delta::read::{BodyCaches, ChainCounters, Resolver};
 use layerfs_storage::encoding::pool::PoolReader;
 use layerfs_storage::encoding::{DecompressionWorkspace, GroupCache, PackAcquisition, PackCache};
@@ -327,4 +329,119 @@ fn a_memo_reader_refuses_the_chains_a_plain_reader_refuses() {
             );
         }
     }
+}
+
+/// The stored versions of the fixture's inode leaves.
+fn leaf_versions(pages: &[ObjectLocation]) -> Vec<ObjectId> {
+    let leaves = pages
+        .iter()
+        .filter(|page| page.role == ObjectRole::InodeLeaf);
+    leaves.map(|page| page.object_id).collect()
+}
+
+/// A merge asks a Save for several versions of one page in one demand, and
+/// their chains share elements that none of them has checked yet (#1409).
+#[test]
+fn a_save_reads_versions_of_a_page_together_as_a_reader_reads_each() {
+    let (Rows(metadata), pages) = chained();
+    let mut ids = leaf_versions(&pages);
+    assert!(ids.len() as u64 > ROUNDS);
+    let storage = Storage::new(metadata).unwrap();
+    for _ in 0..2 {
+        let each: Vec<Vec<u8>> = ids
+            .iter()
+            .flat_map(|id| storage.reader().unwrap().read_objects(&[*id]).unwrap())
+            .collect();
+        let save = storage.begin_save().unwrap();
+        assert!(save.read_objects(&ids).unwrap() == each);
+        ids.reverse();
+    }
+}
+
+/// One wrong stored value refuses, in a Save's joint demand, every version
+/// whose chain holds it, also one that does not show it: sharing a rebuilt
+/// element never skips its identity check.
+#[test]
+fn a_wrong_value_in_a_shared_chain_refuses_what_a_reader_refuses() {
+    let (Rows(metadata), pages) = chained();
+    let ids = leaf_versions(&pages);
+    let newest = metadata.state.lock().unwrap().values.len() as u32;
+    let mut refused = 0;
+    // The values the later Saves stored, one for each round.
+    for ordinal in (newest - ROUNDS as u32 + 1)..=newest {
+        let good = metadata.state.lock().unwrap().values[&ordinal];
+        let mut wrong = good;
+        wrong[40] ^= 1;
+        let set = |value| metadata.state.lock().unwrap().values.insert(ordinal, value);
+        set(wrong);
+        let storage = Storage::new(metadata.clone()).unwrap();
+        let read = |id: &ObjectId| storage.reader().unwrap().read_objects(&[*id]);
+        let sound: Vec<bool> = ids.iter().map(|id| read(id).is_ok()).collect();
+        for (at, id) in ids.iter().enumerate() {
+            // Each version after the one before it, in one demand.
+            let pair = [ids[at.saturating_sub(1)], *id];
+            let save = storage.begin_save().unwrap();
+            let expected = sound[at.saturating_sub(1)] && sound[at];
+            assert_eq!(save.read_objects(&pair).is_ok(), expected, "version {at}");
+            refused += usize::from(!expected);
+        }
+        set(good);
+    }
+    assert!(refused as u64 > ROUNDS, "{refused} refused");
+}
+
+/// Selection prepares the bases of several objects together. When the first
+/// object turns out to be a duplicate, its base is never checked, and the next
+/// one, written against it, must not be used on its word.
+#[test]
+fn a_leaf_prepared_on_a_base_nothing_checked_is_rebuilt_in_full() {
+    let (Rows(metadata), pages) = chained();
+    let ids = leaf_versions(&pages);
+    // A leaf's second version, whose record names its first.
+    let edges = |id: &ObjectId| {
+        let storage = Storage::new(metadata.clone()).unwrap();
+        let reader = storage.reader().unwrap();
+        reader.read_objects(&[*id]).unwrap();
+        reader.pooled_read_counters().chain_edges
+    };
+    let second = *ids.iter().find(|id| edges(id) == 1).unwrap();
+    let mut emitted = Emitted::default();
+    {
+        let storage = Storage::new(metadata.clone()).unwrap();
+        let reader = storage.reader().unwrap();
+        let rows = (1..=200).map(|serial| Ok((serial, Some(value(serial, 99)))));
+        let mut objects = FilesystemObjects::new(&reader, &mut emitted);
+        apply_inode_values(&mut objects, None, rows, MAXIMUM_SCRATCH_BYTES).unwrap();
+    }
+    let leaf = |object: &FinalizedObject| object.role() == ObjectRole::InodeLeaf;
+    let new: Vec<FinalizedObject> = emitted.0.into_iter().filter(leaf).collect();
+    let on = |object: &FinalizedObject, base: ObjectId| {
+        let base = AdvisoryPredecessors::explicit(base).unwrap();
+        object.clone().with_predecessors(base)
+    };
+    // Inode 2 changed in the second version: its first value is only in the
+    // first one's rows.
+    let whole: Vec<ObjectId> = ids.iter().filter(|id| edges(id) == 0).copied().collect();
+    let content = ObjectId::for_bytes(&2_u64.to_le_bytes()).to_bytes();
+    let mut state = metadata.state.lock().unwrap();
+    let shows = |value: &&mut [u8; 73]| value.windows(32).any(|part| part == content);
+    state.values.values_mut().find(shows).unwrap()[72] ^= 1;
+    drop(state);
+    let storage = Storage::new(metadata).unwrap();
+    let broken = |id: &ObjectId| storage.reader().unwrap().read_objects(&[*id]).is_err();
+    let first = *whole.iter().find(|id| broken(id)).unwrap();
+    assert!(
+        broken(&second),
+        "the second version is read through the first"
+    );
+    let save = storage.begin_save().unwrap();
+    let objects = [new[0].clone(), on(&new[0], first), on(&new[1], second)];
+    let accepted = objects
+        .into_iter()
+        .try_for_each(|object| save.accept(object));
+    let finished = accepted.and_then(|()| save.finish());
+    assert!(
+        matches!(finished, Err(StorageError::Integrity(_))),
+        "{finished:?}"
+    );
 }

@@ -5,7 +5,9 @@ use crate::{
     pack::layout::PackLane,
     storage::Storage,
 };
-use layerfs_content::{ContentError, ContentResult, FinalizedConsumer, FinalizedObject};
+use layerfs_content::{
+    ContentError, ContentResult, FinalizedConsumer, FinalizedObject, ObjectRole,
+};
 use std::cell::{Cell, RefCell};
 
 /// One bounded producer. Published reference-closed batches survive later failure.
@@ -70,6 +72,15 @@ impl<'a> Save<'a> {
                     && self.join_metadata_reads
                     && storage.source.metadata.batched_chain_reads(),
             );
+            if matches!(
+                object.role(),
+                ObjectRole::InodeLeaf | ObjectRole::InodeBranch
+            ) && storage.carries_pages()
+            {
+                let lent = state.pool.memo_bytes();
+                let pages = &mut state.resolved;
+                pages.keep(object.id(), object.canonical(), lent, false);
+            }
             if let Some(objects) = state.pending.push(object)? {
                 state.captured_output = captured;
                 if captured && storage.source.metadata.batched_chain_reads() {
@@ -185,6 +196,9 @@ impl<'a> Save<'a> {
         // An idle handle holds only its own connection (#342): this Save's
         // peers close; no other Save's are touched.
         state.peers.fill(None);
+        // This Save reads no more: a Commit's next reads may use its pages.
+        let State { resolved, pool, .. } = &mut *state;
+        storage.carry(resolved, pool);
         Ok(held)
     }
     /// After every batch was acknowledged: the unused pack ids and the kept
@@ -244,6 +258,10 @@ impl<'a> Save<'a> {
     pub fn chain_counters(&self) -> crate::encoding::delta::read::ChainCounters {
         self.state.borrow().chain_total
     }
+    /// Actual pooled reconstruction work of this producer's reads and bases.
+    pub fn pooled_read_counters(&self) -> crate::encoding::pool::PoolReadCounters {
+        self.state.borrow().pool.counters()
+    }
     /// Bytes charged by this Save's bounded memo of the values it assigned.
     pub fn pooled_index_bytes(&self) -> usize {
         self.state.borrow().value_memo.len() * 12
@@ -278,6 +296,7 @@ impl Drop for Save<'_> {
             // or its owner returns the ordinals before an orderly drop.
             state.storage.kept.set(state.unused_rest());
             state.storage.source.forget_published();
+            drop(state.storage.take_carried());
             state.storage.source.close_window(false);
             state.storage.source.close_ring();
             state.storage.source.close_own_packs();

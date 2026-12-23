@@ -198,10 +198,13 @@ const POSTGRESQL: &[Pin] = &[
 // alternative, not taken: a producer handle that keeps no ordinal (pack ids
 // only) sends nothing at close, but its second Commit reserves ordinals
 // again: 21 statements in 2 transactions instead of 16 in 1.
+//
+// #1409 carries the inode pages one Commit read or wrote to its logical count
+// and merge, so the first Commit reads one page less: 35 -> 34 statements.
 const SQLITE_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 0, 35, 5],
+        writer: [0, 0, 34, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -297,10 +300,11 @@ const SQLITE_COMMIT: &[Pin] = &[
 // statements in its existing single startup flight (zero extra RTs on
 // `store.prepare`), cutting `commit.first` from 23 -> 18 RTs (-5 RTs) and
 // `commit.second` from 3 -> 2 RTs (0 cold prepares).
+// #1409 (see `SQLITE_COMMIT`): `commit.first` 18 -> 17.
 const POSTGRESQL_COMMIT: &[Pin] = &[
     Pin {
         scenario: "commit.first",
-        writer: [0, 18, 21, 3],
+        writer: [0, 17, 20, 3],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -371,7 +375,7 @@ const SQLITE_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 0, 35, 5],
+        writer: [0, 0, 34, 5],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },
@@ -463,7 +467,7 @@ const POSTGRESQL_CYCLE: &[Pin] = &[
     },
     Pin {
         scenario: "cycle.commit",
-        writer: [0, 18, 21, 3],
+        writer: [0, 17, 20, 3],
         control: [0, 0, 0, 0],
         workspace: [0, 0, 0, 0],
     },

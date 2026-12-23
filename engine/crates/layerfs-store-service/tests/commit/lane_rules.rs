@@ -235,7 +235,8 @@ fn a_rule_file_changed_at_the_head_is_reloaded() {
 /// No `/.lww` exists before the lane; the head move in the lane adds one
 /// governing the file and rewrites it. The in-lane step must load it: the
 /// rule decides for the head's newer write instead of a conflict, and with
-/// every change of ours lost the Commit answers `UpToDate`.
+/// every change of ours lost the Commit holds the head's files, at the times
+/// this merge gave them (#1409).
 #[test]
 fn a_rule_file_added_at_the_head_is_reloaded() {
     tmp();
@@ -272,9 +273,14 @@ fn a_rule_file_added_at_the_head_is_reloaded() {
     });
     let committed = committed.unwrap_or_else(|failure| panic!("{failure:?}"));
     assert!(
-        !matches!(committed.history, Some(CommitOutcome::Committed { .. })),
-        "nothing of ours survived the merge: {:?}",
+        matches!(committed.history, Some(CommitOutcome::Committed { .. })),
+        "the merge's times are a Commit: {:?}",
         committed.history
+    );
+    assert_eq!(
+        live::committed(&fixture, "lane", "/governed.txt").as_deref(),
+        Some("theirs two\n"),
+        "nothing of ours survived the merge"
     );
     let merge = committed.merge.expect("a merge ran");
     assert!(

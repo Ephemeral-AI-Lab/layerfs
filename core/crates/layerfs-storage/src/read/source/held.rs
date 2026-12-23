@@ -106,6 +106,11 @@ impl Fetch {
         }
         found
     }
+    /// Whether a held publication has `id`'s location.
+    pub(super) fn is_held(&self, id: &ObjectId) -> bool {
+        let held = self.held.borrow();
+        held.iter().any(|(_, held)| held.locations.contains_key(id))
+    }
     /// A held pack body.
     pub(super) fn held_body(&self, id: i64) -> Option<(PackInfo, Arc<Vec<u8>>)> {
         self.held

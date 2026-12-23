@@ -1,5 +1,6 @@
 mod canonical_lengths;
 mod captured_payload_retention;
+mod carried_pages;
 #[path = "../support/chain_provider.rs"]
 mod chains;
 mod concurrent_winner_chain;
