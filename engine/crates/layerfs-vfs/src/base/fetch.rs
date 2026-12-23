@@ -416,7 +416,7 @@ impl CanonicalClient {
         if capacity < READ_AHEAD_CACHE {
             return None;
         }
-        let (until, failed) =
+        let (stream, until, failed) =
             state
                 .streams
                 .follow(root, start, end, capacity / READ_AHEAD_CACHE)?;
@@ -425,9 +425,9 @@ impl CanonicalClient {
             // At most one window of the read itself: a larger read fetches the
             // rest of its own range on demand.
             let range = until.max(start).max(end.saturating_sub(READ_AHEAD))..through;
-            state.streams.fetched(range.start, through);
+            state.streams.fetched(stream, range.start, through);
             let guard = self.cache.prefetcher.register_sync(root, range.clone());
-            return Some(ReadAheadPlan::Sync(range, guard));
+            return Some(ReadAheadPlan::Sync(stream, range, guard));
         }
         // Double-buffer the next window once foreground enters the second half.
         if !failed
@@ -438,7 +438,7 @@ impl CanonicalClient {
         {
             let through = until.saturating_add(READ_AHEAD).min(length);
             if through > until {
-                return Some(ReadAheadPlan::Async(until..through));
+                return Some(ReadAheadPlan::Async(stream, until..through));
             }
         }
         None

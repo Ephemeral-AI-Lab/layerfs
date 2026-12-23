@@ -180,8 +180,8 @@ impl ReadState {
                         root.role,
                         layerfs_content::ObjectRole::Chunk | layerfs_content::ObjectRole::WholeFile
                     ) {
-                        if let Ok(Some(selected)) =
-                            self.packs.group(source, root.pack_id, root.group_number)
+                        if let Some(selected) =
+                            self.packs.group(source, root.pack_id, root.group_number)?
                         {
                             tasks.push((offset, position, root, selected));
                         }
@@ -194,8 +194,8 @@ impl ReadState {
                         .clamp(2, 6)
                         .min(tasks.len() / 4)
                         .max(1);
-                    let mut decoded: Vec<Option<layerfs_content::VerifiedObject>> =
-                        vec![None; tasks.len()];
+                    let mut decoded: Vec<StorageResult<Option<layerfs_content::VerifiedObject>>> =
+                        (0..tasks.len()).map(|_| Ok(None)).collect();
                     let chunk_size = tasks.len().div_ceil(workers);
                     let decode_slice = |t_slice: &[(
                         usize,
@@ -203,16 +203,17 @@ impl ReadState {
                         crate::location::ObjectLocation,
                         crate::encoding::GroupSlice<'_>,
                     )],
-                                        o_slice: &mut [Option<
-                        layerfs_content::VerifiedObject,
+                                        o_slice: &mut [StorageResult<
+                        Option<layerfs_content::VerifiedObject>,
                     >]| {
                         let mut ws = None;
                         for ((_, _, root, selected), slot) in t_slice.iter().zip(o_slice.iter_mut())
                         {
-                            if let Ok(Some(canonical)) = crate::encoding::decode_independent_record(
+                            *slot = crate::encoding::decode_independent_record(
                                 *selected, root, capacities, &mut ws,
-                            ) {
-                                *slot = Some(canonical);
+                            );
+                            if slot.is_err() {
+                                break;
                             }
                         }
                     };
@@ -231,10 +232,10 @@ impl ReadState {
                         }
                         Ok(())
                     })?;
-                    for ((offset, position, _, _), canonical) in
+                    for ((offset, position, _, _), result) in
                         tasks.into_iter().zip(decoded.into_iter())
                     {
-                        if let Some(canonical) = canonical {
+                        if let Some(canonical) = result? {
                             out[position] = Some(canonical);
                             parallel_done[offset] = true;
                         }

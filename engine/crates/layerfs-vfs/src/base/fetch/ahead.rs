@@ -3,23 +3,30 @@ use super::*;
 
 /// Next sequential read-ahead step: synchronous before reading, or background.
 pub(crate) enum ReadAheadPlan {
-    Sync(Range<u64>, crate::base::cache::SyncGuard),
-    Async(Range<u64>),
+    Sync(
+        crate::base::streams::StreamId,
+        Range<u64>,
+        crate::base::cache::SyncGuard,
+    ),
+    Async(crate::base::streams::StreamId, Range<u64>),
 }
 
 impl CanonicalClient {
-    pub(crate) fn read_ahead_failed(&self, root: ObjectId, planned: u64) {
+    pub(crate) fn read_ahead_failed(&self, stream: crate::base::streams::StreamId, planned: u64) {
         if let Ok(mut state) = self.state() {
-            state.streams.mark_failed(root, planned);
+            state.streams.mark_failed(stream, planned);
         }
     }
     pub(crate) fn schedule_read_ahead(
         &self,
-        root: ObjectId,
+        stream: crate::base::streams::StreamId,
         file_state: FileState,
         range: Range<u64>,
     ) {
         let Ok(mut state) = self.state() else { return };
+        if !state.streams.can_schedule(stream, range.start) {
+            return;
+        }
         let from = range.start.saturating_sub(READ_AHEAD);
         let through = range.end;
         if self
@@ -28,12 +35,12 @@ impl CanonicalClient {
             .try_schedule(crate::base::cache::PrefetchJob {
                 source: self.source.clone(),
                 cache: Arc::downgrade(&self.cache),
-                root,
+                stream,
                 state: file_state,
                 range,
             })
         {
-            state.streams.fetched(from, through);
+            state.streams.fetched(stream, from, through);
         }
     }
     pub(crate) fn wait_read_ahead(&self, root: ObjectId, start: u64, end: u64) {
@@ -153,9 +160,15 @@ impl CanonicalClient {
     /// up to `stop`, so the read that passes `stop` reads ahead again. A
     /// failed read-ahead leaves the stream as [`Self::read_through`]
     /// recorded it: nothing is retried.
-    pub(crate) fn read_ahead_stopped(&self, root: ObjectId, planned: u64, read: u64, stop: u64) {
+    pub(crate) fn read_ahead_stopped(
+        &self,
+        stream: crate::base::streams::StreamId,
+        planned: u64,
+        read: u64,
+        stop: u64,
+    ) {
         if let Ok(mut state) = self.state() {
-            state.streams.stopped(root, planned, read, stop);
+            state.streams.stopped(stream, planned, read, stop);
         }
     }
 }

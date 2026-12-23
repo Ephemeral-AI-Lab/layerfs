@@ -20,7 +20,7 @@ use std::{
 pub(crate) struct PrefetchJob {
     pub(crate) source: Arc<dyn layerfs_content::AuthenticatedObjects + Send + Sync>,
     pub(crate) cache: Weak<CanonicalCache>,
-    pub(crate) root: ObjectId,
+    pub(crate) stream: crate::base::streams::StreamId,
     pub(crate) state: layerfs_content::file::mapping::FileState,
     pub(crate) range: Range<u64>,
 }
@@ -133,7 +133,7 @@ impl Prefetcher {
                 .as_ref()
                 .is_some_and(|(r, range)| *r == root && range.start < end && start < range.end);
             let covers_pending = q.pending.as_ref().is_some_and(|job| {
-                job.root == root && job.range.start < end && start < job.range.end
+                job.stream.root == root && job.range.start < end && start < job.range.end
             });
             let covers_sync = q.sync_active.iter().any(|(_, tid, r, range)| {
                 *tid != me && *r == root && range.start < end && start < range.end
@@ -214,7 +214,7 @@ fn prefetch_loop(queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>) {
                     return;
                 }
                 if let Some(job) = q.pending.take() {
-                    q.active = Some((job.root, job.range.clone()));
+                    q.active = Some((job.stream.root, job.range.clone()));
                     break job;
                 }
                 q = wake.wait(q).unwrap_or_else(|poison| poison.into_inner());
@@ -227,12 +227,12 @@ fn prefetch_loop(queue: Arc<(Mutex<PrefetchQueue>, Condvar, Condvar)>) {
             match client.read_ahead(job.state, job.range.clone()) {
                 Ok(stop) => {
                     if let Ok(mut state) = cache.state.lock() {
-                        state.streams.stopped(job.root, planned, 0, stop);
+                        state.streams.stopped(job.stream, planned, 0, stop);
                     }
                 }
                 Err(_) => {
                     if let Ok(mut state) = cache.state.lock() {
-                        state.streams.failed(job.root, planned, job.range.start);
+                        state.streams.failed(job.stream, planned, job.range.start);
                     }
                 }
             }

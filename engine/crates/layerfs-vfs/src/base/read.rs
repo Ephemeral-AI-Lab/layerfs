@@ -513,26 +513,21 @@ impl BaseRead {
                     self.end,
                     self.file.logical_len(),
                 ) {
-                    Some(crate::base::fetch::ReadAheadPlan::Sync(ahead, _guard)) => {
+                    Some(crate::base::fetch::ReadAheadPlan::Sync(stream, ahead, _guard)) => {
                         let planned = ahead.end;
                         match self.client.read_ahead(state, ahead) {
                             Ok(stop) => {
-                                self.client.read_ahead_stopped(
-                                    self.file.root(),
-                                    planned,
-                                    self.end,
-                                    stop,
-                                );
+                                self.client
+                                    .read_ahead_stopped(stream, planned, self.end, stop);
                             }
                             Err(error) => {
-                                self.client.read_ahead_failed(self.file.root(), planned);
+                                self.client.read_ahead_failed(stream, planned);
                                 return Err(error);
                             }
                         }
                     }
-                    Some(crate::base::fetch::ReadAheadPlan::Async(ahead)) => {
-                        self.client
-                            .schedule_read_ahead(self.file.root(), state, ahead);
+                    Some(crate::base::fetch::ReadAheadPlan::Async(stream, ahead)) => {
+                        self.client.schedule_read_ahead(stream, state, ahead);
                     }
                     None => {}
                 }
