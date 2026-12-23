@@ -7,6 +7,7 @@ mod connection;
 #[allow(unused_imports)] // binaries that use no PostgreSQL support
 pub use connection::*;
 pub mod accept;
+pub mod amcheck;
 pub mod fault_proxy;
 pub mod fixture;
 pub mod wire_tap;
