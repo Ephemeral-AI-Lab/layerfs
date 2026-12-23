@@ -167,7 +167,8 @@ impl Visibility {
     /// The governing frontier for a relative path: the maximum marker frontier
     /// over the path and its `/`-boundary ancestors, if any marker applies.
     fn frontier(&self, relative: &[u8]) -> Option<u64> {
-        if relative.is_empty() {
+        // Most projects have no marker: nothing to count, index or probe.
+        if relative.is_empty() || self.markers.is_empty() {
             return None;
         }
         if let Some(index) = self.index.get() {
