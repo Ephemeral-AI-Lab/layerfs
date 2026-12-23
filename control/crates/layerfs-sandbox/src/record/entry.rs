@@ -3,8 +3,10 @@
 //! starts), whether its start is known to have finished (`starting` is
 //! written under the home lock before the mount that starts it is sent, so
 //! a Store in-use check sees it from then on) and, where the home reaches
-//! that daemon directly (#535 G4), the forward of its port. One entry per
-//! Store: a Sandbox runs at most one daemon of each Store. As the Sandbox
+//! that daemon directly (#535 G4), the forward of its port, and, for a
+//! PostgreSQL Store whose address or login changed since it was connected,
+//! which one its last mount dialled (`dials`, a token, never a login). One
+//! entry per Store: a Sandbox runs at most one daemon of each Store. As the Sandbox
 //! record does, it keeps unknown, null and mistyped fields as read.
 use super::daemon::Forward;
 use layerfs_home::record::fields::{self, Fields};
@@ -17,6 +19,7 @@ enum Field {
     Workspaces(i64),
     State(String),
     Forward(Forward),
+    Dials(String),
 }
 
 /// A daemon whose start was sent and whose outcome is not yet recorded.
@@ -31,6 +34,7 @@ impl fields::Field for Field {
             "workspaces" => Self::Workspaces(fields::int(value)?),
             "state" => Self::State(fields::text(value)?),
             "forward" => Self::Forward(Forward::decode(value)?),
+            "dials" => Self::Dials(fields::text(value)?),
             _ => return None,
         })
     }
@@ -41,6 +45,7 @@ impl fields::Field for Field {
             Self::Workspaces(_) => "workspaces",
             Self::State(_) => "state",
             Self::Forward(_) => "forward",
+            Self::Dials(_) => "dials",
         }
     }
 
@@ -48,7 +53,7 @@ impl fields::Field for Field {
         match self {
             Self::Workspaces(n) => SdkValue::Int(*n),
             Self::Forward(forward) => forward.encode(),
-            Self::Store(text) | Self::State(text) => SdkValue::text(text),
+            Self::Store(text) | Self::State(text) | Self::Dials(text) => SdkValue::text(text),
         }
     }
 }
@@ -116,6 +121,23 @@ impl DaemonEntry {
     /// The entry of a daemon whose start finished.
     pub fn started(mut self) -> Self {
         self.fields.set(Field::State(STARTED.to_owned()));
+        self
+    }
+
+    /// The Store's `dial_revision` when a mount last found or started its
+    /// daemon with that address and login; `None` for one never changed.
+    pub fn dials(&self) -> Option<&str> {
+        self.fields.get(|f| match f {
+            Field::Dials(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The entry of a daemon that dials the Store as of `revision`.
+    pub fn dialling(mut self, revision: Option<&str>) -> Self {
+        if let Some(revision) = revision {
+            self.fields.set(Field::Dials(revision.to_owned()));
+        }
         self
     }
 

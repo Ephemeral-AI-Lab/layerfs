@@ -9,7 +9,7 @@
 use crate::support;
 
 use layerfs_content::{construct_bytes, read_range, ObjectId};
-use layerfs_history::HistoryCatalogConfig;
+use layerfs_history::{HistoryCatalog, HistoryCatalogConfig};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreFile};
 use layerfs_storage::port::{PackPersistence, Reserve};
 use layerfs_storage::{Storage, StoragePolicy};
@@ -301,6 +301,42 @@ fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
             handles.storage.checkpoint().unwrap();
         }
     }
+    assert!(handles.checkpoint_failure().is_none());
+}
+
+/// #1414: the quiet pass copies nothing while a writer holds the lane, since
+/// that writer may be writing the wal-index header the pass would re-read
+/// under SQLite's write lock. A free lane alone starts no pass: this session's
+/// next committed write starts another quiet period, and that pass empties
+/// the log.
+#[test]
+fn the_quiet_pass_leaves_the_log_to_a_writer_in_the_lane() {
+    let temp = Temp::new("background-checkpoint-laned");
+    let path = temp.join("store.sqlite");
+    let handles = create(&path, SqlitePersistenceProfile::Normal);
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    let other = SqliteHandles::open_writable(
+        PersistenceConfig::sqlite(&path).with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        b"background-checkpoint",
+        [47; 32],
+    )
+    .unwrap();
+    // On a stalled host the quiet pass can come before the lane is taken;
+    // another write then starts another quiet period.
+    let held = (0..20u8).find_map(|n| {
+        save(&storage, &[n; 4096]);
+        let lane = other.history.publish_lane().unwrap();
+        let (_, log, checkpointed) = checkpoint_counts(&path);
+        (checkpointed < log).then_some((lane, log, checkpointed))
+    });
+    let (lane, log, checkpointed) = held.expect("a log the quiet pass has not copied");
+    std::thread::sleep(Duration::from_millis(750));
+    assert_eq!(checkpoint_counts(&path), (0, log, checkpointed));
+    drop(lane);
+    save(&storage, b"the next write");
+    assert!(wait_until(Duration::from_secs(5), || {
+        size(&wal_path(&path)) == 0
+    }));
     assert!(handles.checkpoint_failure().is_none());
 }
 

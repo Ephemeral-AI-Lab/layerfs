@@ -361,7 +361,10 @@ On a connected Store `connect` changes its address, user, password or
 `synchronous_commit`: an omitted user or password keeps the saved one, and
 the server must be reached with the result and hold the same Store (its
 `binding`) before anything is saved. The Store's open connections in this
-process are closed; a running Sandbox keeps the connection it started with.
+process are closed. A running Sandbox's daemon keeps the connection it started
+with until the Store's next mount there, which [replaces
+it](../../control/stores-and-projects/sqlite-and-postgresql.md#a-running-daemon-and-a-changed-address-or-login)
+once it holds no Workspace; `sandbox doctor` warns of it (`daemon.login`).
 Then, as a first connect does, the projects the schema holds that this home
 has no record of become its project records: those another home made since
 this one connected (#1372). Only missing records are added: a project

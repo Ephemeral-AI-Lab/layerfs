@@ -20,6 +20,9 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 /// The record field of a PostgreSQL Store's [`StoreRecord::login_revision`].
 const LOGIN_REVISION: &str = "login_revision";
 
+/// The record field of a PostgreSQL Store's [`StoreRecord::dial_revision`].
+const DIAL_REVISION: &str = "dial_revision";
+
 /// The kind a Store record names; a record with no `kind`, or any other
 /// text, is refused, never read as sqlite.
 pub fn kind_of(record: &SdkValue) -> Result<StoreKind> {
@@ -408,6 +411,22 @@ impl StoreRecord {
     pub fn with_new_login_revision(self) -> Result<Self> {
         let token = layerfs_protocol::sdk::hex(&layerfs_home::record::token::random()?[..16]);
         Ok(self.with(LOGIN_REVISION, SdkValue::text(token)))
+    }
+
+    /// A PostgreSQL Store's dial revision (Ephemeral-AI-Lab/layerfs#1277): a
+    /// non-secret token `store connect` writes when it saves another address,
+    /// user or password than the record's. A daemon a mount found at an
+    /// earlier one (its Sandbox's `DaemonEntry`) still dials what it was
+    /// started with. `None` until the first such change.
+    pub fn dial_revision(&self) -> Option<&str> {
+        self.text(DIAL_REVISION)
+            .filter(|revision| !revision.is_empty())
+    }
+
+    /// The record with a new [`Self::dial_revision`].
+    pub fn with_new_dial_revision(self) -> Result<Self> {
+        let token = layerfs_protocol::sdk::hex(&layerfs_home::record::token::random()?[..16]);
+        Ok(self.with(DIAL_REVISION, SdkValue::text(token)))
     }
 
     /// The record without field `field`.

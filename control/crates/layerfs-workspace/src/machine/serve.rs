@@ -27,6 +27,7 @@ use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::refusal;
 use layerfs_sandbox::route::machine::Host;
+use layerfs_sandbox::route::place::PLACED;
 use layerfs_sandbox::OperationCause;
 use layerfs_sandbox::Unmounted;
 
@@ -56,10 +57,12 @@ pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
 
 /// A refusal of a mount after its placement: its detail says a daemon of
 /// its Store runs in the Sandbox (`daemon: true`), which the caller records
-/// as started (D6).
+/// as started (D6), and that it dials what this mount carried ([`PLACED`]).
 fn placed(refusal: SdkRefusal) -> SdkRefusal {
+    use layerfs_home::disk::with_field;
+    let detail = with_field(refusal.detail, "daemon", SdkValue::Bool(true));
     SdkRefusal {
-        detail: layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true)),
+        detail: with_field(detail, PLACED, SdkValue::Bool(true)),
         ..refusal
     }
 }
@@ -85,10 +88,11 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// releases it with one discarding unmount and answers the refusal without
 /// it, unless that unmount fails or the attach's outcome is not known; the
 /// refusal then names the Workspace that stays bound (`mount_failure`). `force` lets the placement end a daemon
-/// that gave no answer in time (one-root §3.4a) or a host daemon of
+/// that gave no answer in time (one-root §3.4a), one started with another
+/// address or login of its PostgreSQL Store (#1277), or a host daemon of
 /// another build that serves Workspaces, closing them (§3.4). A refusal
-/// after the placement says a
-/// daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
+/// after the placement says a daemon runs (`daemon: true`) and that it
+/// dials what this mount carried (`placed: true`). A host mount's `target` (`--path`) is the
 /// existing empty folder its caller checked: the daemon mounts there
 /// instead of in the environment's mount home, and the Workspace's record
 /// keeps that path.
@@ -152,12 +156,18 @@ pub fn mount(
     // checked again under the guard, where it holds
     free(sandbox, &workspaces_now, name.as_ref())?;
     let k = workspaces.unwrap_or(WORKSPACES);
-    let (state, _) = layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
-        match refusal.code.as_str() {
-            "NoSuchSandbox" => no_sandbox(refusal),
-            _ => refusal,
-        }
-    })?;
+    let (state, fresh) =
+        layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
+            match refusal.code.as_str() {
+                "NoSuchSandbox" => no_sandbox(refusal),
+                _ => refusal,
+            }
+        })?;
+    // a daemon started here ended the one before with its Workspaces
+    let workspaces_now = match fresh {
+        true => layerfs_sandbox::record::discovery::workspaces(&directory)?,
+        false => workspaces_now,
+    };
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
         .count();
@@ -213,7 +223,10 @@ pub fn mount(
             (project, branch),
             name.as_ref().map(WorkspaceName::as_str),
         )
-        .map_err(|failure| super::mount_failure::finish_mount_failure(&mut api, sandbox, failure))
+        .map_err(|failure| {
+            let place = (sandbox, host.store.as_str());
+            super::mount_failure::finish_mount_failure(&mut api, place, failure)
+        })
     };
     let mounted = mounted.map_err(placed)?;
     let mut value = values::mounted(&mounted, branch);

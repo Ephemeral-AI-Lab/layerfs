@@ -51,6 +51,7 @@ pub const CHECKS: &[Check] = &[
     check("daemon.answer", Kind::Daemon, &[E], "the daemon does not connect, authenticate or answer Hello"),
     check("daemon.phase", Kind::Daemon, &[W, E], "the daemon is installing or starting (warning) or retains a startup failure (error)"),
     check("daemon.store_session", Kind::Daemon, &[E], "the daemon's Store session is quarantined, uncertain or stale"),
+    check("daemon.login", Kind::Daemon, &[W], "the daemon was started before `store connect` last changed its Store's address or login"),
     check("workspace.listed", Kind::Workspace, &[E], "a recorded Workspace is not listed by its daemon, or a listed one is not recorded"),
     check("workspace.root", Kind::Workspace, &[E], "the Workspace's root does not answer"),
     check("workspace.activity", Kind::Workspace, &[E], "an uncertain outcome or retained custody (Ephemeral-AI-Lab/layerfs#747)"),

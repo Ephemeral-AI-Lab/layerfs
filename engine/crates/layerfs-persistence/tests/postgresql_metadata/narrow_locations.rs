@@ -171,16 +171,12 @@ fn ids_that_share_a_prefix_are_distinct_and_a_repeat_is_lost_to_the_first() {
         schema.count(&format!("SELECT count(*) FROM {s}.object_location")),
         4
     );
-    // The lookup goes through an index (the prefix index, or schema 7's
-    // unique `object_id` key), not a scan.
+    // The lookup goes through the unique `object_id` key, not a scan.
     let mut client = postgres::Client::connect(&schema.url, postgres::NoTls).unwrap();
     let plan: Vec<String> = client
         .query(
-            &format!(
-                "EXPLAIN SELECT 1 FROM {s}.object_location o WHERE \
-                 ('x'||encode(substring(o.object_id FROM 1 FOR 8),'hex'))::bit(64)::bigint=$1 AND o.object_id=$2"
-            ),
-            &[&0x0101_0101_0101_0101_i64, &a.as_bytes().as_slice()],
+            &format!("EXPLAIN SELECT 1 FROM {s}.object_location o WHERE o.object_id=$1"),
+            &[&a.as_bytes().as_slice()],
         )
         .unwrap()
         .iter()
@@ -188,8 +184,7 @@ fn ids_that_share_a_prefix_are_distinct_and_a_repeat_is_lost_to_the_first() {
         .collect();
     assert!(
         plan.iter()
-            .any(|line| line.contains("object_location_prefix")
-                || line.contains("object_location_object_id"))
+            .any(|line| line.contains("object_location_object_id"))
             && !plan.iter().any(|line| line.contains("Seq Scan")),
         "{plan:?}"
     );

@@ -142,6 +142,9 @@ pub fn reached(
     )?
 }
 
+/// Whether the server holds the project, or another Store.
+type Reached = std::result::Result<bool, layerfs_store::backend::postgresql::reader::OtherStore>;
+
 /// The reach check of a PostgreSQL Sandbox's create (#535 §7.4 step 4), on
 /// the side that launches it: one session to the server it will dial (this
 /// process's held host session for the Store at `key`, #65) reads the
@@ -158,40 +161,47 @@ fn reach_check(
     postgresql: &PgSelection,
     hint: Option<&str>,
 ) -> Result<()> {
+    let reached =
+        layerfs_store::backend::postgresql::reader::reach(key, store, postgresql, project);
+    reach_answer(who, (store, project), postgresql, hint, reached)
+}
+
+/// What [`reach_check`] says of the check's own answer `reached`.
+fn reach_answer(
+    who: &str,
+    (store, project): (&StoreRecord, &str),
+    postgresql: &PgSelection,
+    hint: Option<&str>,
+    reached: Result<Reached>,
+) -> Result<()> {
     let url = postgresql.url.as_deref().unwrap_or("");
     let host = layerfs_machine::table::postgresql_url::url_hosts(url)
         .map(|hosts| hosts.join(","))
         .unwrap_or_default();
-    let reached =
-        layerfs_store::backend::postgresql::reader::reach(key, store, postgresql, project)
-            .map_err(|refusal| {
-                let name = store.name();
-                let message = match (refusal.code.as_str(), hint) {
-                    ("Unsupported", _) => {
-                        return refused(
-                            "Unsupported",
-                            format!(
-                                "{who} cannot check PostgreSQL Store {name}'s server: {}",
-                                refusal.message
-                            ),
-                        )
-                    }
-                    (_, Some(hint))
-                        if layerfs_store::backend::postgresql::open::not_connected(
-                            &refusal.message,
-                        ) =>
-                    {
-                        format!("{}; {hint}", refusal.message)
-                    }
-                    _ => refusal.message,
-                };
-                refused(
-                    "Unavailable",
+    let reached = reached.map_err(|refusal| {
+        let name = store.name();
+        let message = match (refusal.code.as_str(), hint) {
+            ("Unsupported", _) => {
+                return refused(
+                    "Unsupported",
                     format!(
-                        "{who} cannot reach PostgreSQL Store {name}'s server at {host}: {message}"
+                        "{who} cannot check PostgreSQL Store {name}'s server: {}",
+                        refusal.message
                     ),
                 )
-            })?;
+            }
+            (_, Some(hint))
+                if layerfs_store::backend::postgresql::open::not_connected(&refusal.message) =>
+            {
+                format!("{}; {hint}", refusal.message)
+            }
+            _ => refusal.message,
+        };
+        refused(
+            "Unavailable",
+            format!("{who} cannot reach PostgreSQL Store {name}'s server at {host}: {message}"),
+        )
+    })?;
     match reached {
         Ok(true) => Ok(()),
         Ok(false) => Err(refused(
@@ -209,6 +219,26 @@ fn reach_check(
             ),
         )),
     }
+}
+
+/// [`reach_check`] of the server Sandbox call `host` carries, on the side
+/// that runs its Sandbox: a mount makes it before it ends a running daemon
+/// for one that dials that server (`route::place`), under the Sandbox
+/// folder's guard, so its wait is bounded (`reader::reach_in_time`). A call
+/// that carries none has nothing to reach.
+pub(crate) fn reaches(host: &Host) -> Result<()> {
+    let (Some(record), Some(postgresql)) = (&host.store_record, &host.postgresql) else {
+        return Ok(());
+    };
+    let who = match host.sandbox()? {
+        layerfs_home::names::HOST_ENVIRONMENT => "this host".to_owned(),
+        sandbox => format!("the machine of Sandbox {sandbox}"),
+    };
+    let hint = host.reach_hint.as_deref();
+    let project = host.project.as_str();
+    let reach_in_time = layerfs_store::backend::postgresql::reader::reach_in_time;
+    let reached = reach_in_time(record, postgresql, project);
+    reach_answer(&who, (record, project), postgresql, hint, reached)
 }
 
 /// The path the open-Store cache keys `store` by: its file, or for a

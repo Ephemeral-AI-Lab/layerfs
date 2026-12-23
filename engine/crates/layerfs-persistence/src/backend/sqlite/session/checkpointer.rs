@@ -18,9 +18,10 @@
 //! lane. Counting there, not on the thread, also keeps the decision
 //! independent of how many of the session's writers are queued.
 //!
-//! After 250 ms without a committed write, the thread makes a PASSIVE attempt
-//! without the writer lane, then takes that lane without waiting for one
-//! `PRAGMA wal_checkpoint(TRUNCATE)` attempt.
+//! After 250 ms without a committed write, the thread finds the writer lane
+//! free (a held one ends the attempt: a commit may be writing the header),
+//! makes a PASSIVE attempt without it, then takes the lane without waiting for
+//! one `PRAGMA wal_checkpoint(TRUNCATE)` attempt.
 //! A held lane or reader leaves the frames valid and the log as it is; a later
 //! committed write starts a new maintenance cycle, not a replay of the failed
 //! checkpoint. The session stays open throughout.
@@ -413,6 +414,20 @@ impl Checkpointer {
                                 CheckpointArmError
                             )
                             .map_err(|error| format!("checkpoint_fullfsync=1: {error:?}"))?;
+                            // A holder of the lane may be writing the
+                            // wal-index header this pass reads first; the
+                            // re-read would take SQLite's write lock from the
+                            // next write (#1414). The frames then stay in the
+                            // log, not yet synced, until a later pass copies
+                            // them: this thread makes one only after its
+                            // session's next committed write.
+                            // A free lane goes back at once: the copy and its
+                            // sync never hold it.
+                            match Writer::try_acquire(&path) {
+                                Ok(Some(free)) => drop(free),
+                                Ok(None) => return Ok(()),
+                                Err(error) => return Err(format!("writer lane: {error:?}")),
+                            }
                             // Copy before taking the directory lane, leaving
                             // TRUNCATE with no frame copy or file sync to do.
                             let passive = checkpoint_result(

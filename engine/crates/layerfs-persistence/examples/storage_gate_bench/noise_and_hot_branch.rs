@@ -26,7 +26,8 @@ type PipelinedStep<'a> = (
 
 use sha2::{Digest, Sha256};
 
-const SCHEMA_V7: &str = include_str!("../../sql/postgresql/schema/store.sql");
+/// Schema 7 as #1298 shipped it: this bench models that release.
+const SCHEMA_V7: &str = include_str!("../../sql/upgrade/postgresql/v7/schema.sql");
 const SCHEMA_GC: &str = include_str!("../../sql/postgresql/schema/gc.sql");
 
 fn store_lane_key(schema: &str) -> (i32, i32) {
