@@ -3,10 +3,19 @@ use super::mutation::{Mutation, Result};
 use crate::lookup as args;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_vfs::Operation;
+use std::fmt::Write;
+
 impl Mutation<'_> {
     /// Replaces `old` with `new` in the file at `path`: its one occurrence,
     /// or with `all` every one; answers how many were replaced.
-    pub fn edit(&mut self, path: &str, old: &str, new: &str, all: bool) -> Result<u64> {
+    pub fn edit(
+        &mut self,
+        path: &str,
+        old: &str,
+        new: &str,
+        all: bool,
+        before: Option<&str>,
+    ) -> Result<u64> {
         if old.is_empty() {
             return Err(args::invalid("oldText is empty"));
         }
@@ -28,6 +37,9 @@ impl Mutation<'_> {
             failure[i] = j;
         }
         let (mut offset, mut state, mut found, mut utf8) = (0u64, 0usize, Vec::new(), Vec::new());
+        let mut lines = MatchLines::default();
+        let mut occurrences = 0u64;
+        let initial = pattern[0];
         const EDIT_WINDOW: u32 = layerfs_overlay::READ_WINDOW as u32;
         while offset < file.logical_len {
             let bytes = self.read(file.serial, offset, EDIT_WINDOW)?;
@@ -49,7 +61,11 @@ impl Mutation<'_> {
                 return Err(binary(path));
             }
             utf8.drain(..valid);
+            let first = found.len();
             for (i, byte) in bytes.iter().enumerate() {
+                if state == 0 && *byte != initial {
+                    continue;
+                }
                 while state > 0 && *byte != pattern[state] {
                     state = failure[state - 1];
                 }
@@ -61,17 +77,40 @@ impl Mutation<'_> {
                     state = 0;
                 }
             }
+            // With a preview, count lines only on refusal. Otherwise use the
+            // windows already in hand, even for a match spanning two windows.
+            occurrences += (found.len() - first) as u64;
+            if !all && before.is_none() {
+                lines.observe(&bytes, offset, &found[first..], pattern.len());
+                // Ambiguous already. Keep counting and checking for binary
+                // data, but never retain past windows of unusable offsets.
+                if occurrences > 1 {
+                    found.clear();
+                }
+            }
             offset += bytes.len() as u64;
         }
-        if found.is_empty() || (!all && found.len() != 1) {
-            let (code, message) = match found.len() {
-                0 => ("NoMatch", format!("the old text is not in {path}")),
-                n => (
-                    "AmbiguousMatch",
-                    format!("the old text occurs {n} times in {path}; replace all of them or give more context"),
-                ),
+        if occurrences == 0 || (!all && occurrences != 1) {
+            let (code, message) = match occurrences {
+                0 => {
+                    let mut message = format!("the old text is not in {path}");
+                    if let Some(text) = before {
+                        super::closest::append(&mut message, text, old);
+                    }
+                    ("NoMatch", message)
+                }
+                n => {
+                    if let Some(text) = before {
+                        lines.observe(text.as_bytes(), 0, &found, pattern.len());
+                    }
+                    let locations = lines.describe(pattern);
+                    let message = format!(
+                        "the old text occurs {n} times in {path}\n{locations}; replace all of them or give more context"
+                    );
+                    ("AmbiguousMatch", message)
+                }
             };
-            let matches = SdkValue::map([("matches", SdkValue::Int(found.len() as i64))]);
+            let matches = SdkValue::map([("matches", SdkValue::Int(occurrences as i64))]);
             return Err(args::refuse(code, message, matches));
         }
         if old == new {
@@ -143,6 +182,67 @@ impl Mutation<'_> {
         Ok(())
     }
 }
+
+/// Count LF through the end of each match, the point known to be in
+/// this window. All matches span the same number of line breaks.
+#[derive(Default)]
+struct MatchLines {
+    breaks: u64,
+    ends: [u64; SHOWN + 1],
+    count: usize,
+}
+
+const SHOWN: usize = 8;
+
+impl MatchLines {
+    fn observe(&mut self, bytes: &[u8], offset: u64, starts: &[u64], len: usize) {
+        if self.count > SHOWN {
+            return;
+        }
+        let mut from = 0;
+        for &start in starts {
+            let end = (start + len as u64 - offset) as usize;
+            self.breaks += newlines(&bytes[from..end]);
+            from = end;
+            if self.ends[..self.count].last() != Some(&self.breaks) {
+                self.ends[self.count] = self.breaks;
+                self.count += 1;
+                if self.count > SHOWN {
+                    return;
+                }
+            }
+        }
+        self.breaks += newlines(&bytes[from..]);
+    }
+
+    fn describe(&self, pattern: &[u8]) -> String {
+        let span = newlines(pattern);
+        if self.count == 1 {
+            return format!("all on line {}", self.ends[0] - span + 1);
+        }
+        let mut message = String::from("at lines ");
+        for (i, end) in self.ends[..self.count.min(SHOWN)].iter().enumerate() {
+            if i != 0 {
+                message.push_str(", ");
+            }
+            let _ = write!(message, "{}", end - span + 1);
+        }
+        if self.count > SHOWN {
+            message.push_str(", ...");
+        }
+        message
+    }
+}
+
+fn newlines(bytes: &[u8]) -> u64 {
+    // Reduce short blocks in bytes before widening the sum. A block
+    // contributes at most 128, even when every byte is LF.
+    bytes
+        .chunks(128)
+        .map(|block| block.iter().map(|&b| u8::from(b == b'\n')).sum::<u8>() as u64)
+        .sum()
+}
+
 fn binary(path: &str) -> layerfs_protocol::sdk::SdkRefusal {
     let message = format!("{path} is not UTF-8 text");
     args::refuse("Binary", message, SdkValue::Null)
