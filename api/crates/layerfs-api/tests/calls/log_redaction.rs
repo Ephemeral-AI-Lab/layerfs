@@ -136,6 +136,60 @@ fn removed_path(refusal: &SdkRefusal) -> &str {
 }
 
 #[test]
+fn a_refused_edit_shows_the_current_view_only_to_the_caller() {
+    let _env = serial();
+    let (home, folder) = project();
+    let branch = || ("branch", t("dev"));
+    let head = || {
+        ok(&home, "branch.get", &[p(), branch()])
+            .get_text("commit")
+            .unwrap()
+            .to_owned()
+    };
+    ok(
+        &home,
+        "branch.fork",
+        &[p(), ("name", t("dev")), ("from", t("main"))],
+    );
+    let before = head();
+    let changes = SdkValue::List(vec![
+        map(&[
+            ("op", t("write")),
+            ("path", t("/base.txt")),
+            ("content", t("intro\nprivate_marker=5000;\nend\n")),
+        ]),
+        map(&[
+            ("op", t("edit")),
+            ("path", t("/base.txt")),
+            ("old_string", t("private_marker=3000;")),
+            ("new_string", t("never_written")),
+        ]),
+    ]);
+    let error = refused(&home, "file.apply", &[p(), branch(), ("changes", changes)]);
+    assert_eq!(error.code, "NotFound");
+    assert_eq!(error.detail.get_int("index"), Some(1));
+    assert_eq!(error.detail.get_text("code"), Some("NoMatch"));
+    assert_eq!(
+        error.message,
+        "changes[1] (edit /base.txt): the old text is not in /base.txt\nclosest match\n1| intro\n2| private_marker=5000;\n3| end"
+    );
+    assert_eq!(last(&home).get_text("outcome"), Some("NoMatch"));
+    assert_eq!(head(), before);
+    let read = ok(
+        &home,
+        "file.read",
+        &[p(), branch(), ("path", t("/base.txt"))],
+    );
+    assert_eq!(read.get_text("text"), Some("hello\n"));
+    let log = log_text(&home);
+    for private in ["private_marker", "never_written", "closest match"] {
+        assert!(!log.contains(private));
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn path_arguments_are_byte_counts_in_the_call_log() {
     let _env = serial();
     let (home, folder) = project();
