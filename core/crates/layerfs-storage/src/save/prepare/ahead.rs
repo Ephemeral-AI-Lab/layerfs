@@ -16,6 +16,10 @@
 //! the slice, workers claim nothing more: a record admission did not need is
 //! not encoded at all.
 //!
+//! A slice with few new bytes is admitted without workers ([`MIN_BYTES`]):
+//! waking them costs more CPU than encoding its records on the Save's thread,
+//! for little or no time (#1440).
+//!
 //! The workers live as long as the process ([`Pool`]): a slice is a job they
 //! take from a queue, not threads of its own. A 1.8 GB Commit admits about
 //! 180 slices, and starting eight threads for each cost more CPU than the
@@ -52,7 +56,17 @@ fn workers() -> usize {
         .clamp(1, 8)
 }
 
-/// The process's encode workers, started at the first slice.
+/// The fewest canonical bytes of new objects for which a slice is offered to
+/// the workers. Each worker readies an encode region before it claims an
+/// object, about 25 ms of CPU over eight workers for a small file write.
+/// Measured with and without the workers (#1440), below this they save no time
+/// for one file, and about 5 ms for a Commit of 100 small files; from 1 MiB of
+/// text they save more, growing with the size. The bound is per slice: a slice
+/// of a wave's 512 objects, each under 1 KiB, stays under it however large the
+/// Commit, and a Commit of 10,000 such files took as long either way.
+const MIN_BYTES: usize = 512 * 1024;
+
+/// The process's encode workers, started at the first slice offered to them.
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 /// No one has claimed the object.
@@ -343,18 +357,18 @@ impl Drop for Stop<'_> {
 }
 
 /// Runs `admit` with the objects of `todo` (indexes into `objects`) offered
-/// to `pool`'s workers. With fewer than two workers or objects, nothing is
+/// to `pool`'s workers. With no pool or fewer than two workers, nothing is
 /// offered and `admit` sees no shared slice.
 fn with_workers<R>(
-    pool: &Pool,
+    pool: Option<&Pool>,
     objects: &Arc<[FinalizedObject]>,
     todo: Vec<usize>,
     capacities: StorageCapacities,
     admit: impl FnOnce(Option<&Arc<Shared>>) -> R,
 ) -> R {
-    if pool.size < 2 || todo.len() < 2 {
+    let Some(pool) = pool.filter(|pool| pool.size >= 2) else {
         return admit(None);
-    }
+    };
     let shared = Arc::new(Shared::new(Arc::clone(objects), todo, capacities));
     pool.offer(&shared);
     let _stop = Stop {
@@ -381,7 +395,8 @@ impl State<'_> {
     }
 
     /// Runs `admit` over the slice `objects[slice]` while workers encode its
-    /// FULL records ahead (`take_ahead`).
+    /// FULL records ahead (`take_ahead`), when it has at least two of them
+    /// and [`MIN_BYTES`].
     pub(crate) fn with_encode_ahead(
         &mut self,
         objects: &Arc<[FinalizedObject]>,
@@ -389,8 +404,10 @@ impl State<'_> {
         admit: impl FnOnce(&mut Self) -> StorageResult<()>,
     ) -> StorageResult<()> {
         let todo = self.ahead_todo(objects, slice);
+        let bytes: usize = todo.iter().map(|&at| objects[at].canonical().len()).sum();
+        let pool = (todo.len() >= 2 && bytes >= MIN_BYTES).then(Pool::process);
         let capacities = self.storage.capacities();
-        let result = with_workers(Pool::process(), objects, todo, capacities, |shared| {
+        let result = with_workers(pool, objects, todo, capacities, |shared| {
             self.ahead = shared.cloned();
             let admitted = admit(self);
             if let Some(shared) = shared {
