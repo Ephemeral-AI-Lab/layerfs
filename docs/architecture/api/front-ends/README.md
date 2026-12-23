@@ -23,9 +23,9 @@ The `layerfs` command, the Node binding and the MCP server: each turns its own i
        |               layerfs-node (napi)
        | SdkValue             | JSON text
        v                      v
-  call_scoped          call_json             (layerfs-api)
+  call_cli_with_stop   call_json_cancellable   (layerfs-api)
        |                      |
-  stdout JSON / exit   value | LayerFSError
+  text or --json       value | LayerFSError
   --progress           on_progress function
   --detail --with
 
@@ -42,8 +42,8 @@ call's events.
 
 | Front end | Turns its input into | Library entry | Answer | Source |
 | --- | --- | --- | --- | --- |
-| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_scoped` | one JSON line on stdout; a refusal as JSON on stderr, exit 125 (`130` for `Stopped`; `3` when a second signal ends it before its answer is written) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
-| Node | positionals, then an options object | `call_json` | a resolved value, or a thrown `LayerFSError` | [bindings](bindings.md#layerfs-node) |
+| `layerfs` command | positionals in table order, then `--options`; content and JSON positionals from stdin or `--from` | `call_cli_with_stop` | readable text or `--json` on stdout. Refusals go to stderr with exit 125 or 130 for `Stopped`. See [stop requests](../calls/errors-and-events.md#stop-requests) for a second signal | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs), [`parse.rs`](../../../../api/crates/layerfs-cli/src/parse.rs) |
+| Node | positionals, then an options object | `call_json_cancellable` | a promise that resolves with the answer or rejects with `LayerFSError` | [bindings](bindings.md#layerfs-node) |
 | MCP | one tool per call in a launch profile | the Node binding | a JSON text block, or `isError` | [MCP](mcp.md) |
 
 Entries outside the table: `close` in Node
@@ -63,7 +63,8 @@ layerfs <family> <call> <positionals...> [--options] [switches]
   help --json                -> {calls, commands, switches} (no home)
   worker                     -> worker::main                (outside table)
   <family> <call>            -> find -> parse -> Scope::parse
-                                -> call_scoped once -> layerfs_api::close()
+                                -> call_cli_with_stop once
+                                -> layerfs_api::close()
                                 -> print result or refusal
 ```
 
@@ -95,7 +96,7 @@ unknown call suggests the closest one in its family
 | --- | --- | --- |
 | default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
-| `--progress` | the 19 with `on_progress` | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
+| `--progress` | calls declaring [`on_progress`](../calls/errors-and-events.md#progress-events) | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |
 
 `layerfs help [<family> [<call>]]` and `layerfs <family> <call> -h` print
@@ -141,7 +142,7 @@ nine `quiet` calls write none.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (`{"error","message","fix",…}` on stderr, with `detail` under `--detail`); 130 stopped (`Stopped` on the first `SIGINT`/`SIGTERM` for a stoppable call); 3 outcome unknown: a second `SIGINT`/`SIGTERM` before the answer is written in full (the call running, `layerfs_api::close`, or the answer's write blocked or partial) exits at once with 3, never 130; once the answer is written (marked right after its last write returns) a second signal changes neither the code nor the output (owner decision I2). A signal wait that fails is not retried: `layerfs: waiting for SIGINT and SIGTERM failed (…)` goes to stderr first, then both signals are unblocked (so one already pending cannot end the process unreported), and either then ends the process at once with 3, outcome unknown, until the answer is written, and changes nothing after (a handler, not the signal's default action, which a shell shows as 130 for `SIGINT`; layerfs-project#373 review 7) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, `UNKNOWN`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
+| CLI exit codes | 0 result (`workspace exec`: the command's code); 1 when a doctor reaches its `--fail-on` threshold or `backup test-write` answered `ok: false`; 2 wrong command line (`layerfs: <message>` on stderr), nothing called; 125 refusal (stderr, JSON with `--json`, including `detail` with `--detail`); 130 stopped (a `Stopped` refusal after a [stop request](../calls/errors-and-events.md#stop-requests)); 3 outcome unknown: a second `SIGINT`/`SIGTERM` before the answer is written in full (the call running, `layerfs_api::close`, or the answer's write blocked or partial) exits at once with 3, never 130; once the answer is written (marked right after its last write returns) a second signal changes neither the code nor the output (owner decision I2). A signal wait that fails is not retried: `layerfs: waiting for SIGINT and SIGTERM failed (…)` goes to stderr first, then both signals are unblocked (so one already pending cannot end the process unreported), and either then ends the process at once with 3, outcome unknown, until the answer is written, and changes nothing after (a handler, not the signal's default action, which a shell shows as 130 for `SIGINT`; layerfs-project#373 review 7) | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) `USAGE`, `REFUSED`, `STOPPED`, `UNKNOWN`, [`signals.rs`](../../../../api/crates/layerfs-cli/src/signals.rs), [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stdout cannot be written after the call | 125; the call was made and its effects stay; nothing is repeated | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) |
 | stderr cannot be written | the line is lost; the exit stays the outcome's | [`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs) `diagnostic` |
 | `workspace exec`: a command exiting 2 or 125 | same exit as a usage error or refusal; stderr tells them apart | [`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs) |

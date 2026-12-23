@@ -16,38 +16,35 @@ The call table and the one dispatcher every front end goes through: what a call 
 ## Picture
 
 ```text
- layerfs CLI         Node addon
- (parse.rs)          (layerfs-node)
-     |                   | JSON text
-     | SdkValue          v
-     |               call_json(home, scope, name, args, client)
-     |                   |  text.rs: parse; answer {value} | {refused}
-     v                   v
- call_scoped(home, scope, name, args, events, client)    dispatch.rs
-   take log_tag, detail, with --> find --> check --> render argv --> scope.apply
-   --> home --> platform_policy --> home::open --> ensure_built_ins
-       (skipped for a call whose entry has opens false: home.init, home.get
-       and the seven doctors)
-   --> scope.owns --> Call.run(Context{home, asked, events}) --> keys::snake
-   --> shape (its short or long form, and the sections asked)
-   --> one line in <home>/trace/calls.jsonl --> refusal::public (13 codes)
-     |
-     v
- <family>/<call>.rs  run: one typed request, one function of a control
- crate (layerfs-store, -sandbox, -machine, -control, -home)
-     |
-     v
- in process | machine's worker | Sandbox daemon     (see Control)
+ layerfs CLI                   Node addon
+     | SdkValue + Stop             | JSON text + optional cancellation flag
+     v                             v
+ call_cli_with_stop            call_json_cancellable
+     |                             | call_json_with_stop (parse JSON)
+     |                             v
+     |                         call_scoped_with_stop
+     v                             v
+ call_from --> scoped                                    run/call.rs
+   take log_tag --> find --> take detail, with, caller --> check arguments
+   --> render argv --> scope.apply
+   --> home --> platform_policy
+   --> if opens: home::open --> ensure_built_ins (machine feature)
+   --> scope.owns --> stop check --> Context::with_stop
+   --> Call.run in families/<family>/.../<call>.rs
+       control crate --> in process | machine's worker | Sandbox daemon
+   --> on success: scope.answer --> keys::snake --> shape
+   --> log the outcome when enabled
+   --> on refusal: refusal::public (14 codes)
 ```
 
 ## What it does
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| Table | ten `Family { name, list }`; a `Call` is `{ family, call, args, options, help, run, quiet, writes, opens, form, with, paging, profile, scope, policy, saves }`, an `Arg` `{ name, kind, optional, redact, shell, repeat, required }`; 90 calls, help order. Everything the machinery needs to know about one call is on its entry: no file under `calls/` lists call names | [`table.rs`](../../../../api/crates/layerfs-api/src/dispatch/table.rs), [`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs) `families` |
+| Table | Each `Family` lists its calls in help order. A `Call` declares its arguments, options, help, handler, answer form, paging, progress phases and execution policies. The [SDK inventory](../sdk/README.md) lists the calls by family | [`table.rs`](../../../../api/crates/layerfs-api/src/dispatch/table.rs), [`lib.rs`](../../../../api/crates/layerfs-api/src/lib.rs) `families` |
 | JSON form | `table_json()`: `[{ family, call, args: [{ name, kind, optional, shell?, repeat?, required? }], options, help, form }]` (an option that must be given is `required: true` and `optional: false`); every call's `form` is `{ short: { always, sometimes }, long, parts?, with: { <section>: { where, keys, form? } }, paging, progress, phases?, quiet, writes, profile }` (`phases` lists `{ name, commit, bytes }` in order for calls with `progress: true`); Node's `table`; the CLI parser and help read the same `Call` values | `table.rs` `table_json` |
 | Forms | every entry declares its answer ([forms](#forms)); the dispatcher shapes the one full map its run function returns into the short or the long form | [`form.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`shape.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs) |
-| Global options | `log_tag`, `detail` (Bool) and `with` (a list of section names, or one comma-separated text) are taken out of the arguments before the check, on every call; no entry declares them. A `with` name the entry does not list is `InvalidInput`, naming the ones it takes | `dispatch.rs` `take_tag`, `take_asked` |
+| Global options | `log_tag`, `detail` (Bool), `with` (a list of sections or comma-separated text) and `caller` are taken out before checking the call's arguments. Every call needs `caller` or `LAYERFS_CALLER`. A `with` name the entry does not list is `InvalidInput`, naming the ones it takes | [`run/call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `take_tag`, `take_asked`, `take_caller` |
 | Refusals | a refusal leaves the dispatcher with one of fourteen public codes; the raised code stays in `detail.code` and in the call log ([errors](errors-and-events.md#refusals)) | [`refusal.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/refusal.rs), [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS` |
 | Shared options | `MESSAGE` (`message`, redacted) and `PROGRESS` (`on_progress`) are the two entries use; each list spells its own `limit` and redacted `cursor`. `CURSOR`, `WINDOW` and `FILES` are still defined but no entry uses them, and neither does `PAGE`, the 1.x paging (was `page_size`, `page_pos`; removed with no alias) | `table.rs` |
 | Kinds | below | `table.rs` `Kind` |
@@ -56,7 +53,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | Home | found in the LayerFS root: the root explicitly named, else `LAYERFS_ROOT`, else `$HOME/.layerfs` (absolute); the home is `<root>/home`, or the root while it holds `layerfs.json` | [`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home` |
 | Platform policy | new work on a machine of a removed platform is `Unsupported` before the home is opened, in every build; reads and teardown keep their routes; an entry says where its machine is found (`Call.policy`, a `Policy`: `None` by default, `Machine`, `Store`, `Project`, `Sandbox`, …) | [`platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | Built-ins | `machine/macos-host/` (macOS) or `machine/linux-host/` (Linux) and `machine/docker/` exist from the first call (builds with the `machine` feature), checked once per process per home | `dispatch.rs` |
-| Context | the running call's home, what the caller asked of the answer (`context.detail()`, `context.with("tree")`) and its one event stream: `{ progress }` and a worker's events as they came | [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
+| Context | the running call's home, what the caller asked of the answer (`context.detail()`, `context.with("tree")`), its event stream and the per-call [stop request](errors-and-events.md#stop-requests) shared with `Events` | [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
 | Keys | result keys become snake_case before they leave the library; only identifier-like keys starting lowercase change, so a path or name key never does (`exitCode` → `exit_code`, `/src/main.rs` stays) | [`keys.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/keys.rs) |
 | Text form | `call_json` takes and answers JSON text, bytes as `{ "base64": … }`; the answer is `{ value }` or `{ refused: { error, message, fix?, …fields, detail? } }` (the refusal in the form the call asked); arguments or a scope that do not parse are refused and logged as the dispatcher would | [`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs) |
 | Scoped `branch.get` | the answer's `name` is made relative to the namespace again (the entry's `Rule::BranchGet`) | `scope.rs` `answer` |
@@ -118,7 +115,7 @@ anywhere in the mounted tree.
 
 ### The call log
 
-Every call made through `call_scoped` (and `call_json`, which uses it) ends
+Calls through the shared dispatcher (`call_from`) end
 with one line in `<home>/trace/calls.jsonl`, except a call whose entry is
 `quiet` (`home.get`, `home.log`, `home.clear_log`, `sandbox.files`,
 `sandbox.log`, `machine.stats`, `machine.files`, `machine.log`: a client
@@ -223,13 +220,13 @@ is empty (`calls`, `old_names`, `not_built` and `spec_sync`); the test's
 
 | Rule | Enforced by |
 | --- | --- |
-| Every front end goes through the same table and dispatcher | the CLI calls `call_scoped` ([`run.rs`](../../../../api/crates/layerfs-cli/src/run.rs)); Node calls `call_json`, which calls `call_scoped` ([`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs)) |
+| Every front end goes through the same table and dispatcher | The [CLI](../../../../api/crates/layerfs-cli/src/run.rs) calls `call_cli_with_stop`. [Node](../../../../api/crates/layerfs-node/src/call.rs) calls `call_json_cancellable` and passes through the [JSON parser](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs). Both [entry points](../../../../api/crates/layerfs-api/src/dispatch/run/entry.rs) reach [`call_from`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | One call, one log line, from its caller; a machine's worker serves host operations, not table calls | [`call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | A call runs once; nothing retries | `dispatch.rs` |
 | No effect before every argument and the scope are checked | `check.rs`, `scope.rs` (applied before `home`) |
 | A function never crosses into the library | `check.rs` refuses a `Function` argument as unknown |
 | `help` is the one line in each `CALL` entry; nothing else writes help | [`help.rs`](../../../../api/crates/layerfs-cli/src/help.rs) |
-| One file per call under its family, nothing else beside `calls/` (the doctors' shared answer is `calls/doctor/`) | `the_source_is_one_file_per_call_under_its_family` in [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) |
+| Each call has one source file under `families/<family>/`, optionally in a subfolder | `the_source_is_one_file_per_call_under_its_family` in [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) |
 
 ## Limits and failures
 
@@ -252,7 +249,7 @@ is empty (`calls`, `old_names`, `not_built` and `spec_sync`); the test's
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
-| [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host, temporary folders | ten families and 90 calls; unknown calls and arguments refused before any effect; each family reached; JSON round trips; sizes and keys; a relative home refused; one source file per call |
+| [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host, temporary folders | nonempty families and unique call names; unknown calls and arguments refused before any effect; each family reached; JSON round trips; sizes and keys; a relative home refused; one source file per call |
 | [`allowed.rs`](../../../../api/crates/layerfs-api/tests/scope/allowed.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope allowed` | any Unix host | a scope names its project, refuses every call it does not cover, needs a Sandbox of its project, and a scoped `branch.list` reads every page |
 | [`references.rs`](../../../../api/crates/layerfs-api/tests/scope/references.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope references` | any Unix host | fork and publish references outside the namespace refused before any effect; the JSON form refuses the same |
 | [`log.rs`](../../../../api/crates/layerfs-api/tests/calls/log.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls log` | any Unix host | one line per call, rendering and redaction, `home.log` and `home.clear_log` |
