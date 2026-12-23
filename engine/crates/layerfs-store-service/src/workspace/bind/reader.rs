@@ -6,10 +6,23 @@ use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache,
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, TryLockError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+pub(crate) enum TryAttempt<T> {
+    Busy,
+    Done(Result<T, Arc<PortError>>),
+}
+impl<T> TryAttempt<T> {
+    pub fn into_result(self) -> Result<T, Arc<PortError>> {
+        match self {
+            Self::Busy => unreachable!("blocking read attempt returned Busy"),
+            Self::Done(result) => result,
+        }
+    }
+}
 
 pub struct StoreReader {
     pub(crate) storage: Storage,
@@ -96,14 +109,13 @@ impl ReadSession {
         })
     }
 
-    fn attempt<T>(
+    fn execute<T>(
         &self,
+        state: &mut State,
+        waited: Duration,
         call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
     ) -> Result<T, Arc<PortError>> {
-        let before = Instant::now();
-        let mut state = self.lock()?;
-        let State { reader, cache } = &mut *state;
-        let waited = before.elapsed();
+        let State { reader, cache } = state;
         layerfs_telemetry::timer::waits::add(
             layerfs_telemetry::timer::waits::Wait::ReadSession,
             waited,
@@ -129,29 +141,71 @@ impl ReadSession {
             }
         })
     }
+    fn attempt<T>(
+        &self,
+        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+    ) -> Result<T, Arc<PortError>> {
+        let before = Instant::now();
+        let mut state = self.lock()?;
+        self.execute(&mut state, before.elapsed(), call)
+    }
+    fn try_attempt<T>(
+        &self,
+        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+    ) -> TryAttempt<T> {
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return TryAttempt::Busy,
+            Err(TryLockError::Poisoned(_)) => {
+                return TryAttempt::Done(Err(self
+                    .failure
+                    .get_or_init(|| Arc::new(PortError::Poisoned))
+                    .clone()));
+            }
+        };
+        TryAttempt::Done(self.execute(&mut state, Duration::ZERO, call))
+    }
+    fn run_attempt<T>(
+        &self,
+        block: bool,
+        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+    ) -> TryAttempt<T> {
+        if block {
+            TryAttempt::Done(self.attempt(call))
+        } else {
+            self.try_attempt(call)
+        }
+    }
     /// One object demand within `budget` canonical bytes, refused before
     /// any fetch otherwise (#272; `usize::MAX` for the Store's own bound).
-    pub fn objects(
+    pub(crate) fn run_objects(
         &self,
         ids: &[ObjectId],
         captured: Option<&Arc<CapturedLocators>>,
         budget: usize,
-    ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
-        Ok(self
-            .objects_verified(ids, captured, budget)?
-            .into_iter()
-            .map(VerifiedObject::into_bytes)
-            .collect())
+        block: bool,
+    ) -> TryAttempt<Vec<Vec<u8>>> {
+        match self.run_objects_verified(ids, captured, budget, block) {
+            TryAttempt::Busy => TryAttempt::Busy,
+            TryAttempt::Done(result) => TryAttempt::Done(result.map(|objects| {
+                objects
+                    .into_iter()
+                    .map(VerifiedObject::into_bytes)
+                    .collect()
+            })),
+        }
     }
-    /// [`Self::objects`], each object carrying the identity its bytes were
-    /// hashed to where they were read, so the caller hashes them no more.
-    pub fn objects_verified(
+    /// One object demand within `budget` canonical bytes, each object
+    /// carrying the identity its bytes were hashed to where they were read,
+    /// so the caller hashes them no more.
+    pub(crate) fn run_objects_verified(
         &self,
         ids: &[ObjectId],
         captured: Option<&Arc<CapturedLocators>>,
         budget: usize,
-    ) -> Result<Vec<VerifiedObject>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
+        block: bool,
+    ) -> TryAttempt<Vec<VerifiedObject>> {
+        self.run_attempt(block, |handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
             counts
                 .object_ids
@@ -170,12 +224,13 @@ impl ReadSession {
     }
     /// Each object's own result, in one demand through the mounted reader's
     /// ordinary kept pack cache, every object carrying the identity its bytes
-    /// were hashed to where they were read, as [`Self::objects_verified`].
-    pub fn objects_each_verified(
+    /// were hashed to where they were read, as [`Self::run_objects_verified`].
+    pub(crate) fn run_objects_each_verified(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Vec<layerfs_storage::StorageResult<VerifiedObject>>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
+        block: bool,
+    ) -> TryAttempt<Vec<layerfs_storage::StorageResult<VerifiedObject>>> {
+        self.run_attempt(block, |handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
             counts
                 .object_ids
@@ -186,7 +241,7 @@ impl ReadSession {
             })
         })
     }
-    /// [`Self::objects`] through a caller's caches; the lock is held for
+    /// [`Self::run_objects`] through a caller's caches; the lock is held for
     /// this one demand only.
     pub fn objects_with(
         &self,
@@ -207,11 +262,12 @@ impl ReadSession {
     }
     /// Canonical lengths of `ids` from one authoritative locate, no body
     /// fetched (#272); `None` when one is absent. It needs no kept cache.
-    pub fn canonical_lengths(
+    pub(crate) fn run_canonical_lengths(
         &self,
         ids: &[ObjectId],
-    ) -> Result<Option<Vec<usize>>, Arc<PortError>> {
-        self.attempt(|handle, _, _| {
+        block: bool,
+    ) -> TryAttempt<Option<Vec<usize>>> {
+        self.run_attempt(block, |handle, _, _| {
             handle
                 .storage
                 .canonical_lengths(ids)
@@ -254,7 +310,7 @@ impl ReadSession {
                 .map_err(PortError::Storage)
         })
     }
-    /// [`Self::file_lengths`] through a caller's caches (#818 R4); the lock
+    /// [`Self::run_file_lengths`] through a caller's caches (#818 R4); the lock
     /// is held for this one demand only.
     pub fn lengths_with(
         &self,
@@ -272,8 +328,8 @@ impl ReadSession {
                 .map_err(PortError::Storage)
         })
     }
-    pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
-        self.attempt(|handle, cache, counts| {
+    pub(crate) fn run_file_lengths(&self, ids: &[ObjectId], block: bool) -> TryAttempt<Vec<u64>> {
+        self.run_attempt(block, |handle, cache, counts| {
             counts.lengths.fetch_add(1, Ordering::Relaxed);
             counts
                 .length_ids

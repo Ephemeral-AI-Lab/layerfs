@@ -370,14 +370,27 @@ Save before the ordinary merge. The decision algorithm is in
 | Handle | Opened | Closed | Source |
 | --- | --- | --- | --- |
 | Control reader (session 0) | At open, or at first use with shared readers | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
-| Private or mounted Workspace reader | At bind or mount; reuses an idle reader first | Returned to idle (`IDLE_READERS` = 4) if it served without failure | same |
+| Private or mounted Workspace reader | At bind or mount; reuses an idle reader first (`shared` or `pooled`). Non-pooled SQLite mounts also lazily open up to `available_parallelism.clamp(4, 8) - 1` auxiliary readers when concurrent uncaptured reads contend on `try_lock()` | Returned to idle (`IDLE_READERS` = 4) if `shared` or `pooled` and healthy; auxiliary readers and non-pooled SQLite readers close at unmount or `stop_reads` | same, [`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) |
 
 Every published-history lookup (`Store::published`) uses the read-only
 control session, so no read waits for a Commit holding the publication
 lane ([`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs)).
+On a mounted non-pooled SQLite Workspace (`!shared && !pooled`),
+`StorePorts` routes uncaptured base reads (`objects`, `read_siblings`,
+`file_lengths`, `canonical_lengths`) through `ReadSet::run_workspace`: the
+uncontended fast path runs immediately via `try_lock()` on the primary
+session without opening extra connections; only `WouldBlock` lock
+contention spills to an existing idle auxiliary session or lazily opens one
+up to `available_parallelism().clamp(4, 8) - 1` auxiliary sessions (total
+`4..=8` per mount generation, keyed by mount generation against ABA races and
+falling back to round-robin once the cap is reached). No read error or
+quarantined session ever falls back or retries on another session, and any
+quarantined session suppresses further auxiliary opens for that mount.
 A session whose demand had an unknown outcome keeps that failure, refuses
 later demands and never returns to the idle pool
-([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)).
+([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs));
+at Workspace close, healthy sibling readers still release and close before
+the quarantine error is returned so no handle leaks.
 A Workspace reader whose opening failed holds no slot: the refused bind
 frees it, and the failed opening kept no reader or connection, so the
 daemon's connection bound (`IDLE_READERS`) is unchanged. An opening with an unknown outcome

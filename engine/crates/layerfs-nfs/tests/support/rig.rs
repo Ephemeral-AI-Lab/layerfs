@@ -292,6 +292,14 @@ impl Rig {
             .kernel_mount(self.bound.route(), self.mount.root_serial())
             .unwrap();
     }
+    /// Current Store reader-service summary (`readers`, `quarantined`, waits).
+    pub fn read_work(&self) -> layerfs_daemon::store::ReadServiceWork {
+        self.store.read_work()
+    }
+    /// Total Store readers opened so far on this rig's Store.
+    pub fn readers_opened(&self) -> u64 {
+        self.store.reuse_work().readers_opened
+    }
     /// Revokes the engine mount, closes the Workspace and stops the owner.
     /// Returns the Store readers still open or quarantined afterwards.
     pub fn stop(self, served: Released) -> (Released, u64) {

@@ -7,7 +7,7 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex},
 };
 use {
-    super::reader::ReadSession,
+    super::reader::{ReadSession, TryAttempt},
     crate::store::{handle::Counts, PortError, StoreReader},
 };
 
@@ -24,6 +24,16 @@ pub type ReaderFactory = Arc<dyn Fn(usize) -> StorageResult<StoreReader> + Send 
 /// control reader and one per mounted Workspace, they bound a daemon's
 /// PostgreSQL connections.
 pub const IDLE_READERS: usize = 4;
+const MIN_WORKSPACE_READERS: usize = 4;
+const MAX_WORKSPACE_READERS_CAP: usize = 8;
+
+fn max_aux() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(MIN_WORKSPACE_READERS)
+        .clamp(MIN_WORKSPACE_READERS, MAX_WORKSPACE_READERS_CAP)
+        .saturating_sub(1)
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadAdmissionError {
     Capacity,
@@ -47,9 +57,80 @@ pub struct ReadServiceWork {
     pub requests: u64,
     pub lock_wait_ns: u64,
 }
+struct AuxReaders {
+    sessions: Vec<Arc<ReadSession>>,
+    opening: usize,
+    next_pick: usize,
+    closing: bool,
+}
+impl AuxReaders {
+    fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+            opening: 0,
+            next_pick: 0,
+            closing: false,
+        }
+    }
+    fn healthy(&self) -> Vec<Arc<ReadSession>> {
+        let mut out = self
+            .sessions
+            .iter()
+            .filter(|session| !session.quarantined())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !out.is_empty() {
+            let start = self.next_pick % out.len();
+            out.rotate_left(start);
+        }
+        out
+    }
+}
+struct OpeningGuard<'a> {
+    readers: &'a ReadSet,
+    workspace: WorkspaceId,
+    gen: u64,
+    armed: bool,
+}
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self
+            .readers
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(aux) = state.aux.get_mut(&(self.workspace, self.gen)) {
+            aux.opening = aux.opening.saturating_sub(1);
+            if aux.sessions.is_empty() && aux.opening == 0 {
+                state.aux.remove(&(self.workspace, self.gen));
+            }
+        }
+    }
+}
+enum AuxPlan {
+    BlockPrimary,
+    TryExisting {
+        gen: u64,
+        sessions: Vec<Arc<ReadSession>>,
+    },
+}
+enum AuxClaim<'a> {
+    Block(Arc<ReadSession>),
+    TryMore(Vec<Arc<ReadSession>>),
+    Open {
+        index: usize,
+        guard: OpeningGuard<'a>,
+    },
+}
 struct State {
     sessions: BTreeMap<Option<WorkspaceId>, Option<Arc<ReadSession>>>,
+    aux: BTreeMap<(WorkspaceId, u64), AuxReaders>,
+    generations: BTreeMap<WorkspaceId, u64>,
     next: usize,
+    next_generation: u64,
     stopping: bool,
     retired_requests: u64,
     retired_wait_ns: u64,
@@ -66,6 +147,7 @@ pub(crate) struct ReadSet {
     factory: ReaderFactory,
     counts: Arc<Counts>,
     capacity: usize,
+    max_aux: usize,
     policy: StoragePolicy,
     /// Every Workspace takes and returns idle readers, not only pooled ones.
     shared: bool,
@@ -88,7 +170,10 @@ impl ReadSet {
         Arc::new(Self {
             state: Mutex::new(State {
                 sessions: BTreeMap::from_iter(control.map(|control| (None, Some(control)))),
+                aux: BTreeMap::new(),
+                generations: BTreeMap::new(),
                 next: 1,
+                next_generation: 1,
                 stopping: false,
                 retired_requests: 0,
                 retired_wait_ns: 0,
@@ -99,6 +184,7 @@ impl ReadSet {
             factory,
             counts,
             capacity,
+            max_aux: max_aux(),
             policy,
             shared,
             opening_control: Mutex::new(()),
@@ -245,7 +331,23 @@ impl ReadSet {
                         ReadAdmissionError::Stopped,
                     )));
                 }
+                let generation = state.next_generation;
+                let Some(next_generation) = generation.checked_add(1) else {
+                    drop(state);
+                    let _ = reader.close();
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| Arc::new(PortError::Poisoned))?;
+                    state.sessions.remove(&Some(workspace));
+                    state.pooled.remove(&workspace);
+                    return Err(Arc::new(PortError::Storage(StorageError::Integrity(
+                        "reader generation exhausted",
+                    ))));
+                };
+                state.next_generation = next_generation;
                 state.sessions.insert(Some(workspace), Some(reader));
+                state.generations.insert(workspace, generation);
                 Ok(())
             }
             Err(error) => {
@@ -333,39 +435,351 @@ impl ReadSet {
             .and_then(Clone::clone)
             .ok_or(ReadAdmissionError::NoReaders)
     }
+    /// Runs one mounted Workspace read, starting non-blockingly on `primary`
+    /// and lazily expanding a bounded per-mount SQLite auxiliary session pool
+    /// (`max_aux`) only on lock contention.
+    pub(crate) fn run_workspace<T>(
+        &self,
+        workspace: WorkspaceId,
+        primary: &Arc<ReadSession>,
+        mut call: impl FnMut(&ReadSession, bool) -> TryAttempt<T>,
+    ) -> Result<T, Arc<PortError>> {
+        if let TryAttempt::Done(result) = call(primary, false) {
+            return result;
+        }
+        let (gen, mut to_try) = match self.snapshot_aux(workspace, primary)? {
+            AuxPlan::BlockPrimary => return call(primary, true).into_result(),
+            AuxPlan::TryExisting { gen, sessions } => (gen, sessions),
+        };
+        let mut tried = Vec::with_capacity(self.max_aux);
+        loop {
+            for session in to_try.drain(..) {
+                if let TryAttempt::Done(result) = call(&session, false) {
+                    return result;
+                }
+                tried.push(session);
+            }
+            match self.reserve_aux_open(workspace, primary, gen, &tried)? {
+                AuxClaim::Block(session) => return call(&session, true).into_result(),
+                AuxClaim::TryMore(more) => to_try = more,
+                AuxClaim::Open { index, guard } => {
+                    self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);
+                    let opened = (self.factory)(index);
+                    match self.finish_aux_open(workspace, primary, gen, index, guard, opened)? {
+                        Some(session) => return call(&session, true).into_result(),
+                        None => return call(primary, true).into_result(),
+                    }
+                }
+            }
+        }
+    }
+    fn snapshot_aux(
+        &self,
+        workspace: WorkspaceId,
+        primary: &Arc<ReadSession>,
+    ) -> Result<AuxPlan, Arc<PortError>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Arc::new(PortError::Poisoned))?;
+        if state.stopping || self.shared || state.pooled.contains(&workspace) || self.max_aux == 0 {
+            return Ok(AuxPlan::BlockPrimary);
+        }
+        let active_primary = state
+            .sessions
+            .get(&Some(workspace))
+            .and_then(Option::as_ref)
+            .is_some_and(|session| Arc::ptr_eq(session, primary));
+        let Some(gen) = state.generations.get(&workspace).copied() else {
+            return Ok(AuxPlan::BlockPrimary);
+        };
+        if !active_primary {
+            return Ok(AuxPlan::BlockPrimary);
+        }
+        let sessions = match state.aux.get_mut(&(workspace, gen)) {
+            Some(aux) if aux.closing => return Ok(AuxPlan::BlockPrimary),
+            Some(aux) => {
+                let sessions = aux.healthy();
+                if !sessions.is_empty() {
+                    aux.next_pick = aux.next_pick.wrapping_add(1);
+                }
+                sessions
+            }
+            None => Vec::new(),
+        };
+        Ok(AuxPlan::TryExisting { gen, sessions })
+    }
+    fn reserve_aux_open(
+        &self,
+        workspace: WorkspaceId,
+        primary: &Arc<ReadSession>,
+        gen: u64,
+        tried: &[Arc<ReadSession>],
+    ) -> Result<AuxClaim<'_>, Arc<PortError>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Arc::new(PortError::Poisoned))?;
+        let valid_mount = !state.stopping
+            && state.generations.get(&workspace).copied() == Some(gen)
+            && state
+                .sessions
+                .get(&Some(workspace))
+                .and_then(Option::as_ref)
+                .is_some_and(|session| Arc::ptr_eq(session, primary));
+        if !valid_mount {
+            return Ok(AuxClaim::Block(primary.clone()));
+        }
+        if state
+            .aux
+            .get(&(workspace, gen))
+            .is_some_and(|aux| aux.closing)
+        {
+            return Ok(AuxClaim::Block(primary.clone()));
+        }
+        if let Some(aux) = state.aux.get_mut(&(workspace, gen)) {
+            let unseen = aux
+                .healthy()
+                .into_iter()
+                .filter(|s| !tried.iter().any(|seen| Arc::ptr_eq(seen, s)))
+                .collect::<Vec<_>>();
+            if !unseen.is_empty() {
+                aux.next_pick = aux.next_pick.wrapping_add(1);
+                return Ok(AuxClaim::TryMore(unseen));
+            }
+        }
+        let any_quarantined = primary.quarantined()
+            || state.opening_failures.contains_key(&workspace)
+            || state
+                .aux
+                .get(&(workspace, gen))
+                .is_some_and(|aux| aux.sessions.iter().any(|s| s.quarantined()));
+        let in_flight = state
+            .aux
+            .get(&(workspace, gen))
+            .map_or(0, |aux| aux.sessions.len() + aux.opening);
+        if any_quarantined || in_flight >= self.max_aux {
+            return Ok(AuxClaim::Block(
+                self.pick_round_robin(&mut state, workspace, gen, primary),
+            ));
+        }
+        let index = state.next;
+        let next = index.checked_add(1).ok_or_else(|| {
+            Arc::new(PortError::Storage(StorageError::Integrity(
+                "reader identity exhausted",
+            )))
+        })?;
+        state.next = next;
+        let aux = state
+            .aux
+            .entry((workspace, gen))
+            .or_insert_with(AuxReaders::new);
+        aux.opening += 1;
+        Ok(AuxClaim::Open {
+            index,
+            guard: OpeningGuard {
+                readers: self,
+                workspace,
+                gen,
+                armed: true,
+            },
+        })
+    }
+    fn pick_round_robin(
+        &self,
+        state: &mut State,
+        workspace: WorkspaceId,
+        gen: u64,
+        primary: &Arc<ReadSession>,
+    ) -> Arc<ReadSession> {
+        let Some(aux) = state.aux.get_mut(&(workspace, gen)) else {
+            return primary.clone();
+        };
+        let mut pool = Vec::with_capacity(1 + aux.sessions.len());
+        if !primary.quarantined() {
+            pool.push(primary.clone());
+        }
+        pool.extend(aux.sessions.iter().filter(|s| !s.quarantined()).cloned());
+        if pool.is_empty() {
+            return primary.clone();
+        }
+        let pick = aux.next_pick % pool.len();
+        aux.next_pick = aux.next_pick.wrapping_add(1);
+        pool.swap_remove(pick)
+    }
+    fn finish_aux_open(
+        &self,
+        workspace: WorkspaceId,
+        primary: &Arc<ReadSession>,
+        gen: u64,
+        index: usize,
+        mut guard: OpeningGuard<'_>,
+        opened: StorageResult<StoreReader>,
+    ) -> Result<Option<Arc<ReadSession>>, Arc<PortError>> {
+        let session =
+            match opened {
+                Ok(reader) if reader.storage.policy() == self.policy => Ok(Arc::new(
+                    ReadSession::new(index, reader, self.counts.clone()),
+                )),
+                Ok(_reader) => Err(StorageError::Integrity("auxiliary Workspace reader policy")),
+                Err(error) => Err(error),
+            };
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Arc::new(PortError::Poisoned))?;
+        let mut closing = false;
+        if let Some(aux) = state.aux.get_mut(&(workspace, gen)) {
+            aux.opening = aux.opening.saturating_sub(1);
+            closing = aux.closing;
+        }
+        guard.armed = false;
+        let valid_mount = !state.stopping
+            && !closing
+            && state.generations.get(&workspace).copied() == Some(gen)
+            && state
+                .sessions
+                .get(&Some(workspace))
+                .and_then(Option::as_ref)
+                .is_some_and(|session| Arc::ptr_eq(session, primary));
+        match session {
+            Ok(session) => {
+                let any_quarantined = primary.quarantined()
+                    || state.opening_failures.contains_key(&workspace)
+                    || state
+                        .aux
+                        .get(&(workspace, gen))
+                        .is_some_and(|aux| aux.sessions.iter().any(|s| s.quarantined()));
+                if valid_mount && !any_quarantined {
+                    if let Some(aux) = state.aux.get_mut(&(workspace, gen)) {
+                        aux.sessions.push(session.clone());
+                        return Ok(Some(session));
+                    }
+                }
+                if let Some(aux) = state.aux.get(&(workspace, gen)) {
+                    if aux.sessions.is_empty() && aux.opening == 0 {
+                        state.aux.remove(&(workspace, gen));
+                    }
+                }
+                drop(state);
+                let _ = session.close();
+                Ok(None)
+            }
+            Err(error) => {
+                let unknown = error.is_unknown_outcome();
+                let error = Arc::new(PortError::Storage(error));
+                if unknown && valid_mount {
+                    state
+                        .opening_failures
+                        .entry(workspace)
+                        .or_insert((index, error.clone()));
+                }
+                if let Some(aux) = state.aux.get(&(workspace, gen)) {
+                    if aux.sessions.is_empty() && aux.opening == 0 {
+                        state.aux.remove(&(workspace, gen));
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
     pub fn close(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| Arc::new(PortError::Poisoned))?;
         let pooled = state.pooled.remove(&workspace);
-        if let Some(session) = state.sessions.get(&Some(workspace)).and_then(Clone::clone) {
-            let reader = session.release()?;
-            state.retired_requests = state
-                .retired_requests
-                .saturating_add(session.requests.load(Ordering::Relaxed));
-            state.retired_wait_ns = state
-                .retired_wait_ns
-                .saturating_add(session.wait_ns.load(Ordering::Relaxed));
-            if let Some(reader) = reader.filter(|_| pooled) {
-                if !state.stopping && state.idle.len() < IDLE_READERS {
-                    state.idle.push((session.index, reader));
+        let gen = state.generations.get(&workspace).copied();
+        if let Some(gen) = gen {
+            if let Some(aux) = state.aux.get_mut(&(workspace, gen)) {
+                aux.closing = true;
+            }
+        }
+        let primary = state.sessions.get(&Some(workspace)).and_then(Clone::clone);
+        let aux_sessions = gen
+            .and_then(|gen| state.aux.get(&(workspace, gen)))
+            .map(|aux| aux.sessions.clone())
+            .unwrap_or_default();
+        let mut first_error = None;
+        let mut primary_released = false;
+        if let Some(session) = primary {
+            match session.release() {
+                Ok(reader) => {
+                    primary_released = true;
+                    state.retired_requests = state
+                        .retired_requests
+                        .saturating_add(session.requests.load(Ordering::Relaxed));
+                    state.retired_wait_ns = state
+                        .retired_wait_ns
+                        .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+                    if let Some(reader) = reader.filter(|_| pooled) {
+                        if !state.stopping && state.idle.len() < IDLE_READERS {
+                            state.idle.push((session.index, reader));
+                        }
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        if let Some((_, cause)) = state.opening_failures.get(&workspace) {
-            return Err(cause.clone());
+        for session in aux_sessions {
+            match session.release() {
+                Ok(_reader) => {
+                    state.retired_requests = state
+                        .retired_requests
+                        .saturating_add(session.requests.load(Ordering::Relaxed));
+                    state.retired_wait_ns = state
+                        .retired_wait_ns
+                        .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(gen) = gen {
+            if let Some(aux) = state.aux.get_mut(&(workspace, gen)) {
+                aux.sessions.retain(|session| session.failure().is_some());
+                if aux.sessions.is_empty() && aux.opening == 0 {
+                    state.aux.remove(&(workspace, gen));
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            if primary_released {
+                if let Some(slot) = state.sessions.get_mut(&Some(workspace)) {
+                    *slot = None;
+                }
+            }
+            return Err(error);
+        }
+        if let Some(cause) = state
+            .opening_failures
+            .get(&workspace)
+            .map(|(_, cause)| cause.clone())
+        {
+            if primary_released {
+                if let Some(slot) = state.sessions.get_mut(&Some(workspace)) {
+                    *slot = None;
+                }
+            }
+            return Err(cause);
         }
         state.sessions.remove(&Some(workspace));
+        state.generations.remove(&workspace);
         Ok(())
     }
     fn sessions(&self) -> Vec<Arc<ReadSession>> {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(|poison| poison.into_inner());
+        state
             .sessions
             .values()
             .flatten()
+            .chain(state.aux.values().flat_map(|aux| aux.sessions.iter()))
             .cloned()
             .collect()
     }
@@ -388,6 +802,7 @@ impl ReadSet {
                     .sessions
                     .values()
                     .flatten()
+                    .chain(state.aux.values().flat_map(|aux| aux.sessions.iter()))
                     .cloned()
                     .collect::<Vec<_>>(),
             )
@@ -461,5 +876,18 @@ impl ReadSet {
                 .as_ref()
                 .is_none_or(|session| session.failure().is_some())
         });
+        state.aux.retain(|_, aux| {
+            aux.closing = true;
+            aux.sessions.retain(|session| session.failure().is_some());
+            !aux.sessions.is_empty() || aux.opening > 0
+        });
+        let State {
+            ref sessions,
+            ref aux,
+            ref mut generations,
+            ..
+        } = *state;
+        generations
+            .retain(|ws, gen| sessions.contains_key(&Some(*ws)) || aux.contains_key(&(*ws, *gen)));
     }
 }

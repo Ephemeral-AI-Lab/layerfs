@@ -2,6 +2,7 @@
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
 mod bind_failure;
+mod concurrent_readers;
 mod fault_drop;
 mod fault_kill;
 #[allow(dead_code)]
