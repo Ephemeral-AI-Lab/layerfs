@@ -475,7 +475,7 @@ class ProductBoundaryTests(unittest.TestCase):
             "backend/namespaces/linux/mounts.rs",
             "backend/namespaces/network/setup.rs",
             "backend/process/groups.rs",
-            "bin/layerfs-sandbox-helper/exec.rs",
+            "bin/layerfs-sandbox-helper/commands.rs",
         ):
             with self.subTest(sibling=sibling):
                 path = Path("control/crates/layerfs-sandbox/src") / sibling

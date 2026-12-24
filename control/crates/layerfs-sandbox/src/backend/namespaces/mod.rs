@@ -36,7 +36,7 @@ pub use instance::cgroup::{give_controllers, leaf, split};
 #[cfg(target_os = "linux")]
 pub use instance::daemon::Daemon;
 #[cfg(target_os = "linux")]
-pub use instance::exec::NO_HELPER_COPY;
+pub use instance::exec::NO_COMMANDS;
 #[cfg(target_os = "linux")]
 pub use instance::handle::Sandbox;
 pub use instance::spec::{
@@ -44,8 +44,10 @@ pub use instance::spec::{
     SANDBOX_STORE,
 };
 #[cfg(target_os = "linux")]
+pub use instance::start::{listen, Inherited, Program, Start, LIMIT_NAMES};
+#[cfg(target_os = "linux")]
 pub use provider::NamespaceProvider;
 #[cfg(target_os = "linux")]
 pub use rootfs::ImageRoot;
 #[cfg(target_os = "linux")]
-pub use seccomp::{deny_user_namespaces, OneThread};
+pub use seccomp::{default_signals, deny_user_namespaces, set_nice, OneThread};
