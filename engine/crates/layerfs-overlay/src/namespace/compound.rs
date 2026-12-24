@@ -192,12 +192,11 @@ impl Overlay {
         let mut inodes = 0_i64;
         let mut layers = Vec::with_capacity(changes.inodes.len());
         for inode in &changes.inodes {
-            let (added, layer) = self.put_inode_domain(
-                &state,
-                inode,
-                changes.open.is_some(),
-                changes.created == Some(inode.serial),
-            )?;
+            // A removed file or folder that something still holds is read from
+            // its orphan's row, so a change of it is written there, named by
+            // a descriptor or not.
+            let (added, layer) =
+                self.put_inode_domain(&state, inode, true, changes.created == Some(inode.serial))?;
             inodes += i64::from(added);
             layers.push((inode.serial, layer));
         }
