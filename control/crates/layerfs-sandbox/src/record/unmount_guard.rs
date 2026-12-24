@@ -9,11 +9,11 @@
 //! - Version 0 (no `v`) has `state`, `startedMs`, `path`, `code`, `message`
 //!   and `detail`, and nothing else. It predates any forced attempt.
 //! - Version 1 ([`VERSION`]) adds `forced`, whether this attempt was started
-//!   with `force`, and — in a published result — `stage`, the daemon's own
-//!   retained teardown stage (`Null` when the failure never got a daemon
-//!   answer). Both are extra fields: a version-0 reader reads the version-0
-//!   fields unchanged and ignores them, which is what
-//!   `tests/unmount_record.rs` checks.
+//!   with `force`, optional `name` (the Workspace name when known), and — in a
+//!   published result — `stage`, the daemon's own retained teardown stage
+//!   (`Null` when the failure never got a daemon answer). All are extra
+//!   fields: a version-0 reader reads the version-0 fields unchanged and
+//!   ignores them, which is what `tests/unmount_record.rs` checks.
 //! - A record whose `v` is above [`VERSION`] is answered as it stands and is
 //!   never forceable: the only step that could destroy unknown custody is the
 //!   one this version does not take. Every reader keeps answering version-0
