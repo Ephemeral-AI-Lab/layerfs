@@ -17,9 +17,9 @@
 //! exactly one Commit past it whose tree is the seed plus the edits; a
 //! Commit answered `Committed` is that head; a definite refusal left the old
 //! head (unless the follow-up published the change); after an unknown
-//! outcome the follow-up is refused. With [`Lengths::Elsewhere`] another
-//! Workspace of the service stated the files first, so the armed Commit's
-//! reader also sends its batched length demand. With [`Lengths::Replaced`]
+//! outcome the follow-up is refused. With [`Lengths::Elsewhere`] the Store's
+//! control reader stated the files first, so the armed Commit's reader also
+//! sends its batched length demand. With [`Lengths::Replaced`]
 //! the edited files, `CHUNKED` larger ones among them, are unlinked and
 //! written again (#414), one of them with the bytes it had, so the reader
 //! resolves the versions they replace: their roots, and the larger ones'
@@ -33,8 +33,13 @@ use super::adversary::{
     Tree, Verdict,
 };
 use super::fault_proxy::{Fault, FaultProxy, Window};
-use layerfs_store_service::filesystem::change::mutation::Mutation;
-use layerfs_vfs::Operation;
+use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::{
+    families::args::snapshot,
+    filesystem::{change::mutation::Mutation, text::window},
+};
+use layerfs_vfs::{FileLengths, Operation};
 use std::time::{Duration, Instant};
 
 const LOCK_TIMEOUT_MS: u32 = 5_000;
@@ -119,13 +124,38 @@ pub enum Lengths {
     /// batched length demand is answered from the locators that read and
     /// sends nothing.
     Stated,
-    /// Another Workspace of the same service stated the files first: the
-    /// lengths are remembered in the shared cache, so the changes' stats
-    /// demand nothing on this Workspace's reader, whose Commit then sends
-    /// its batched length demand (one locate) and its prefetch.
+    /// The Store's control reader stated the files first: the lengths are
+    /// remembered in the shared cache, so the changes' stats demand nothing
+    /// on a pooled reader, and the Commit then sends its batched length
+    /// demand (one locate) and its prefetch. Another Workspace cannot state
+    /// them: Workspaces borrow their readers from one pool (#394), so the
+    /// Commit would borrow the reader that kept the locators and send no
+    /// length demand.
     Elsewhere,
     /// As `Stated`, and the edited files are new inodes at their paths.
     Replaced,
+}
+
+/// Remembers the base files' lengths in the service's shared cache, asked on
+/// the Store's control reader: no pooled reader keeps their locators.
+fn state_on_control(service: &Service, branch: &str) {
+    let args = SdkValue::map([
+        ("project", SdkValue::text(adversary::PROJECT)),
+        ("branch", SdkValue::text(branch)),
+    ]);
+    let (_, control, snap) = snapshot(&service.service.store, &args).unwrap();
+    let client = control.client();
+    let mut stated = 0;
+    window::walk(&control, &snap, "/base", |_, entry| {
+        if entry.value.kind == InodeKind::RegularFile {
+            let length = client.file_length(entry.value.content_root).unwrap();
+            assert_eq!(length, LENGTH as u64);
+            stated += 1;
+        }
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(stated, EDITED + KEPT);
 }
 
 struct Run {
@@ -168,15 +198,9 @@ fn run(
         Verdict::Committed(id) => Some(id),
         other => panic!("{name}: warm-up Commit: {other:?}"),
     };
-    let peer = (lengths == Lengths::Elsewhere).then(|| {
-        let peer = service.bind(branch);
-        let m = Mutation::new(&peer).unwrap();
-        for n in 0..EDITED + KEPT {
-            m.resolve(&format!("/base/f{n}")).unwrap();
-        }
-        m.finish().unwrap();
-        peer
-    });
+    if lengths == Lengths::Elsewhere {
+        state_on_control(&service, name);
+    }
     {
         let mut m = Mutation::new(&workspace).unwrap();
         m.now = adversary::NOW;
@@ -201,9 +225,6 @@ fn run(
     let window = proxy.disarm();
     let follow = verdict(&commit(&workspace));
     let _ = service.try_unmount(workspace);
-    if let Some(peer) = peer {
-        let _ = service.try_unmount(peer);
-    }
     service.abandon();
     Run {
         window,
