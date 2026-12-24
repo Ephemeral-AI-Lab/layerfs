@@ -1,6 +1,6 @@
-//! A large file with many scattered small edits keeps its edit records in the
-//! construction's bounded memory: record jobs on the Workspace's connection
-//! follow the edits, not the draft records the edit reads and rewrites.
+//! A large file with many scattered small edits holds its changed mapping pages
+//! in the construction's memory: jobs on the Workspace's connection are those of
+//! the captured runs and of the edit plan, many rows to a job.
 use crate::captured_support::*;
 use crate::common;
 use layerfs_content::Edit;
@@ -22,7 +22,7 @@ fn noise(length: usize) -> Vec<u8> {
 }
 
 #[test]
-fn scattered_edits_of_a_large_file_cost_a_few_record_jobs_each() {
+fn scattered_edits_of_a_large_file_share_their_jobs() {
     const EDITS: usize = 96;
     let base = noise(16 * 1024 * 1024);
     let case = Case::over(common::fixture_with(base.clone()));
@@ -48,11 +48,21 @@ fn scattered_edits_of_a_large_file_cost_a_few_record_jobs_each() {
             edits,
         }),
     );
-    assert_eq!(attempt.custody.work.normalized_edits, EDITS as u64);
-    // Every record job: the plan's numbered edits and context, and the edit
-    // engine's. A few per edit, however many draft records each edit visits.
+    let work = attempt.custody.work;
+    assert_eq!(work.normalized_edits, EDITS as u64);
+    // One pass finds the runs, 64 rows to a job; the other reads their bytes
+    // until a job's 128 KiB have no room for one more row of 32 KiB.
+    println!("run jobs: {work:?}");
+    assert!(
+        work.normalization_steps <= EDITS as u64 / 64 + 2,
+        "{work:?}"
+    );
+    let blocks = (96 * 1024 / BLOCK) as u64;
+    assert!(work.source_steps <= EDITS as u64 / blocks + 2, "{work:?}");
+    // Every record job is the plan's: its context and its numbered edits, 64 to
+    // a job, written once and read once. The edit itself has none.
     let jobs = attempt.custody.records.work.calls;
     println!("record jobs: {jobs} for {EDITS} edits");
-    assert!(jobs <= 6 * EDITS as u64 + 32, "{jobs} record jobs");
+    assert!(jobs <= 16, "{jobs} record jobs");
     case.release(attempt.custody, false);
 }

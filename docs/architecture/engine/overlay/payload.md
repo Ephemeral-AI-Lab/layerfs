@@ -119,14 +119,14 @@ file bytes [file_offset, file_offset+length) of this layer
 | `source_read` | Current view over an owned `BaseSource`; an orphan reads its own composition | same |
 | `read_file` | A descriptor read window (`FileRead`), valid after the descriptor closes | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | `captured_read` | Sealed view of a capture | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
-| `captured_run_step` | One forward unit of a captured file: `Continue`, `Gap` (`Inherited` or `Zero`), `Window`, `Local`, `Reference` or `End` | [`runs.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/runs.rs), [`cursor.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/cursor.rs) |
+| `captured_runs` | The forward units of a captured file from a cursor on: `Continue`, `Gap` (`Inherited` or `Zero`), `Window`, `Local`, `Reference` or `End`. The job starts no further unit after 64 metadata rows (`JOB_ROWS`), or when one `READ_WINDOW` of payload has no room for another row; the cells' metadata is read up to 64 rows per statement | [`runs.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/runs.rs), [`cursor.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/cursor.rs) |
 
 A larger write or read is several jobs; the windows bound one job, not a
 file. A captured `Window` is at most `READ_WINDOW`: while the cursor's bytes
 lie in consecutive live dense rows of the newest layer, they are read by one
 `CELL_RANGE` statement and copied once (`dense_window`); any other shape is
 composed by `compose_layers`. A shapes-only cursor reports such a run as
-`Local`, up to 64 rows (`SHAPE_ROWS`). `PayloadWork` counts copied and zeroed
+`Local`, up to 64 rows. `PayloadWork` counts copied and zeroed
 bytes per engine ([`payload/work.rs`](../../../../engine/crates/layerfs-overlay/src/payload/work.rs)).
 
 ## Related

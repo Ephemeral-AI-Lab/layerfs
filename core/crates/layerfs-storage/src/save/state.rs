@@ -4,8 +4,9 @@ use crate::{
     encoding::{
         delta::{
             candidates::Candidates,
+            losing::LosingBases,
             read::ChainCounters,
-            select::{DeltaCounters, DepthCache, LosingBases},
+            select::{DeltaCounters, DepthCache},
         },
         pool::PoolReader,
         regions::RegionPool,

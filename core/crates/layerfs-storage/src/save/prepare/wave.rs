@@ -129,7 +129,7 @@ impl State<'_> {
             // the cache holds, and one demand for all of them would evict most
             // before their pages are admitted, each then located alone.
             let membership = self.storage.work.span(super::super::Stage::Membership);
-            let (end, ids) = demand(&objects, start);
+            let (end, ids) = demand(&objects, start, &self.wanted(&objects[start..]));
             // The slice is cut as before; the ids this Save holds itself are
             // answered from memory, not located (#414).
             let named = ids.len();
@@ -139,26 +139,7 @@ impl State<'_> {
                 .collect();
             self.profile.index.membership_own += (named - ids.len()) as u64;
             self.profile.index.membership_located += ids.len() as u64;
-            {
-                let storage = self.storage;
-                let _site = storage.source.locate_site(LocateSite::Membership);
-                self.storage.source.locate(&ids)?;
-            }
-            // The stored bases, none of them private to the Save, of each
-            // object that is not stored itself (an exact reuse reads none).
-            let fetch = &self.storage.source;
-            let bases: Vec<Vec<ObjectLocation>> = objects[start..end]
-                .iter()
-                .map(
-                    |object| match fetch.located(std::iter::once(object.id())).is_empty() {
-                        true => {
-                            let ids = object.predecessors().ids();
-                            fetch.located(ids.filter(|id| self.packer.location(*id).is_none()))
-                        }
-                        false => Vec::new(),
-                    },
-                )
-                .collect();
+            self.locate_members(&ids)?;
             drop(membership);
             // Exact reuse and representation selection walk and authenticate
             // their own required chains. Consume those inputs with the object
@@ -173,26 +154,113 @@ impl State<'_> {
                 let mut index = start;
                 while index < end {
                     let admission = state.storage.work.span(super::super::Stage::Admission);
-                    let pages = bases[index - start..].iter().map(Vec::as_slice);
+                    let bases = state.wanted_bases(&objects[index..end]);
+                    let pages = bases.iter().map(Vec::as_slice);
                     let next = match state.storage.source.page(pages, &mut state.packs)? {
                         0 => end,
                         covered => index + covered,
                     };
-                    let page = &bases[index - start..next - start];
+                    let mut page = &bases[..next - index];
                     state.locate_bases(&objects[index..next], page)?;
-                    for at in index..next {
-                        state.prepare_bases(&objects[at..next], &page[at - index..])?;
-                        state.admit(&objects, at, &mut prepared)?;
+                    while index < next {
+                        state.read_base_groups(page)?;
+                        state.prepare_bases(&objects[index..next], page)?;
+                        let losing = state.losing.file_keeps_losing();
+                        state.admit(&objects, index, &mut prepared)?;
                         // Selection read bases into the chain memo.
                         state.resolved.trim(state.pool.memo_bytes());
+                        let file_ended = objects[index].role() == ObjectRole::FileState;
+                        index += 1;
+                        page = &page[1..];
+                        if losing != state.losing.file_keeps_losing() && !file_ended {
+                            // The file began to lose or to win: the bases
+                            // wanted from here on are others.
+                            if losing {
+                                let wanted = state.wanted(&objects[index..end]);
+                                let bases = predecessors(&objects[index..end], &wanted);
+                                state.locate_members(&bases.collect::<Vec<_>>())?;
+                            }
+                            break;
+                        }
                     }
                     drop(admission);
-                    index = next;
                 }
                 Ok(())
             })?;
             start = end;
         }
+        Ok(())
+    }
+    /// Locates ids a wave names, together.
+    fn locate_members(&self, ids: &[ObjectId]) -> StorageResult<()> {
+        let source = &self.storage.source;
+        let _site = source.locate_site(LocateSite::Membership);
+        source.locate(ids)
+    }
+    /// Which of `objects`, admitted next, are to have their bases located and
+    /// read: not one that is stored itself (an exact reuse reads none), as far
+    /// as it was located, nor a chunk whose offer the losing memo is to skip.
+    fn wanted(&self, objects: &[FinalizedObject]) -> Vec<bool> {
+        let fetch = &self.storage.source;
+        let mut forecast = self.losing.forecast();
+        let wanted = objects.iter().map(|object| {
+            if object.role() == ObjectRole::FileState {
+                forecast.end_file();
+            }
+            let offered = object.predecessors().ids().next().is_some()
+                && fetch.located(std::iter::once(object.id())).is_empty();
+            offered && (object.role() != ObjectRole::Chunk || forecast.tries())
+        });
+        wanted.collect()
+    }
+    /// The stored bases, none of them private to the Save, of each of
+    /// `objects` that wants them (`Self::wanted`).
+    fn wanted_bases(&self, objects: &[FinalizedObject]) -> Vec<Vec<ObjectLocation>> {
+        let fetch = &self.storage.source;
+        let bases = objects.iter().zip(self.wanted(objects));
+        bases
+            .map(|(object, wanted)| match wanted {
+                true => {
+                    let ids = object.predecessors().ids();
+                    fetch.located(ids.filter(|id| self.packer.location(*id).is_none()))
+                }
+                false => Vec::new(),
+            })
+            .collect()
+    }
+    /// Before the object of `bases[0]` is admitted: when its payload base is
+    /// not held yet, reads the groups that it and the objects after it name in
+    /// that base's pack, in one read. The edits of a file name its chunks in
+    /// the order the packs hold them, and a read of one group walks the pack's
+    /// stored bytes from the start.
+    fn read_base_groups(&mut self, bases: &[Vec<ObjectLocation>]) -> StorageResult<()> {
+        let payload = |bases: &Vec<ObjectLocation>| {
+            let base = bases.first().copied()?;
+            matches!(base.role, ObjectRole::Chunk | ObjectRole::WholeFile).then_some(base)
+        };
+        let Some(first) = bases.first().and_then(payload) else {
+            return Ok(());
+        };
+        if self.packs.held(first.pack_id, first.group_number).is_some() {
+            return Ok(());
+        }
+        let groups: BTreeSet<usize> = bases
+            .iter()
+            .filter_map(payload)
+            .filter(|base| base.pack_id == first.pack_id)
+            .map(|base| base.group_number)
+            .collect();
+        if groups.len() < 2 {
+            return Ok(());
+        }
+        let view = WaveSource {
+            fetch: &self.storage.source,
+            packer: &self.packer,
+            signatures: &self.signatures,
+            values: &self.values,
+        };
+        let groups: Vec<usize> = groups.into_iter().collect();
+        self.packs.acquire_groups(&view, first.pack_id, &groups)?;
         Ok(())
     }
     /// Admits `objects[index]`: a duplicate in the wave, an exact reuse or a
@@ -495,17 +563,28 @@ impl State<'_> {
     }
 }
 
+/// The predecessors of the `objects` that are `wanted`.
+fn predecessors<'a>(
+    objects: &'a [FinalizedObject],
+    wanted: &'a [bool],
+) -> impl Iterator<Item = ObjectId> + 'a {
+    let objects = objects.iter().zip(wanted);
+    let wanted = objects.filter_map(|(object, wanted)| wanted.then_some(object));
+    wanted.flat_map(|object| object.predecessors().ids())
+}
+
 /// The end of the slice of `objects` from `start` whose ids, direct
-/// references and predecessors fit the locator cache together, and those ids
-/// sorted. A slice holds at least one object, however many ids it names.
-fn demand(objects: &[FinalizedObject], start: usize) -> (usize, Vec<ObjectId>) {
+/// references and `wanted` predecessors fit the locator cache together, and
+/// those ids sorted. A slice holds at least one object, however many ids it
+/// names. `wanted` begins with the object at `start`.
+fn demand(objects: &[FinalizedObject], start: usize, wanted: &[bool]) -> (usize, Vec<ObjectId>) {
     let mut ids = BTreeSet::new();
     let mut end = start;
-    for object in &objects[start..] {
+    for (at, object) in objects[start..].iter().enumerate() {
         let named = || {
             std::iter::once(object.id())
                 .chain(object.references().iter().copied())
-                .chain(object.predecessors().ids())
+                .chain(predecessors(&objects[end..=end], &wanted[at..=at]))
         };
         let added = named().filter(|id| !ids.contains(id)).count();
         if end > start && ids.len() + added > READ_OBJECT_LIMIT {

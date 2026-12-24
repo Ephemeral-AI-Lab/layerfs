@@ -28,7 +28,12 @@
 //! A chunk offered a base that its last trials in this Save all lost against,
 //! or won by less than 1/8 of the FULL record, is stored FULL without a trial,
 //! with retries at doubling gaps ([`LosingBases`]): an incompressible append
-//! pays a few trials, not one per chunk.
+//! pays a few trials, not one per chunk. So is a chunk of a file whose last
+//! trials all stored FULL, whatever their bases: new bytes written at many
+//! places of a file are each offered the chunk they replace, and pay a few
+//! reads and trials, not one per place. A trial that stored a PREFIX, however
+//! small its saving, ends the file's run: old bytes that help keep their
+//! deltas (rule D).
 
 use std::collections::BTreeMap;
 
@@ -40,6 +45,7 @@ use crate::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use crate::encoding::delta::candidates::{signature, Candidates};
 use crate::encoding::delta::chain_root::chain_root;
 use crate::encoding::delta::full::{encode_full, encode_prefix, raw_payload, EncodedRecord};
+use crate::encoding::delta::losing::{LosingBases, LOSING_BASE_MIN_SAVING};
 use crate::encoding::delta::read::{ChainBases, ChainCounters, ChainEdge, Resolver};
 use crate::encoding::limits;
 use crate::error::{StorageError, StorageResult};
@@ -87,7 +93,8 @@ pub struct DeltaCounters {
     /// for program pages.
     pub rebased_full: u64,
     /// Chunk candidates not tried because this Save's trials against the same
-    /// base kept losing ([`LosingBases`]); each stored FULL without a trial.
+    /// base, or in the same file, kept losing ([`LosingBases`]); each stored
+    /// FULL without a trial.
     pub losing_skipped: u64,
     /// Whole-file objects stored, by chain depth (FULL is 0).
     pub whole_file_depths: DepthHistogram,
@@ -333,21 +340,6 @@ impl DepthCache {
     }
 }
 
-/// Consecutive lost trials against one chunk base after which a Save starts
-/// skipping that base.
-pub const LOSING_BASE_TRIALS: u32 = 8;
-/// A trial against a chunk base counts as won for [`LosingBases`] only when
-/// its PREFIX record is at least 1/8 smaller than the FULL record. Every chunk
-/// of a log append is offered the old last chunk; on a 100 MiB log append
-/// those deltas saved about 1% each (at most 5%), not worth a base read and a
-/// second compression per chunk. An edited chunk's delta against the chunk it
-/// replaces, or text repeating its base's phrases, saves far more.
-pub const LOSING_BASE_MIN_SAVING: usize = 8;
-/// Largest gap, as a power of two, between two trials of a losing base.
-const LOSING_BASE_MAX_GAP_LOG2: u32 = 16;
-/// Live entries of the per-save losing-base memo.
-const LOSING_BASE_ENTRIES: usize = 4_096;
-
 /// A re-based delta is kept only when its record is at most 1/`REBASED_DELTA_DIVISOR`
 /// of the object's FULL record (#758).
 ///
@@ -367,61 +359,6 @@ pub fn rebased_delta_kept(delta: usize, full: usize) -> bool {
     delta.saturating_mul(REBASED_DELTA_DIVISOR) <= full
 }
 
-/// Per-save memo of chunk delta bases whose trials keep losing.
-///
-/// A content hint names the same base for many chunks when nothing in the
-/// base overlaps them: every chunk appended past the old end of a file is
-/// offered the old file's last chunk. Text repeating that tail's phrases wins
-/// its trials; incompressible bytes lose every one, each after a base read and
-/// a compression. A win saving less than 1/[`LOSING_BASE_MIN_SAVING`] of the
-/// FULL record counts as a loss here, though the smaller record is still
-/// stored. After [`LOSING_BASE_TRIALS`] consecutive losses against one
-/// base, a chunk offered it is stored FULL without a trial, and the base is
-/// tried again after a gap that doubles with every further loss, up to
-/// 2^16 offers. A win forgets the base, so trials resume at once. The memo
-/// changes which records a Save stores, never what an object is: a hint is
-/// advisory.
-#[derive(Debug, Default)]
-pub struct LosingBases {
-    /// Per base: consecutive lost trials, and offers still to skip.
-    streaks: BTreeMap<ObjectId, (u32, u32)>,
-}
-
-impl LosingBases {
-    /// Empty memo.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Whether a chunk offered `base` is tried; false counts one skipped offer.
-    pub fn admits(&mut self, base: ObjectId) -> bool {
-        match self.streaks.get_mut(&base) {
-            Some((_, skip)) if *skip > 0 => {
-                *skip -= 1;
-                false
-            }
-            _ => true,
-        }
-    }
-
-    /// Records the outcome of one trial against `base`.
-    pub fn note(&mut self, base: ObjectId, won: bool) {
-        if won {
-            self.streaks.remove(&base);
-            return;
-        }
-        if self.streaks.len() >= LOSING_BASE_ENTRIES && !self.streaks.contains_key(&base) {
-            // Bounded live capacity: the memo is dropped whole rather than grown.
-            self.streaks.clear();
-        }
-        let (losses, skip) = self.streaks.entry(base).or_default();
-        *losses = losses.saturating_add(1);
-        if *losses >= LOSING_BASE_TRIALS {
-            *skip = 1 << (*losses - LOSING_BASE_TRIALS).min(LOSING_BASE_MAX_GAP_LOG2);
-        }
-    }
-}
-
 /// Everything one selection needs besides the object itself.
 pub struct SelectInput<'a> {
     /// Bounded physical source for candidate lookup and base reconstruction.
@@ -432,7 +369,7 @@ pub struct SelectInput<'a> {
     pub candidates: &'a mut Candidates,
     /// Bounded chain-depth cache.
     pub depths: &'a mut DepthCache,
-    /// Chunk bases whose trials keep losing in this Save.
+    /// Chunk bases, and the file, whose trials keep losing in this Save.
     pub losing: &'a mut LosingBases,
     /// Pack bodies this operation already read, bounded by
     /// [`crate::policy::DEPENDENCY_PACK_CACHE_BYTES`] and released wholesale when
@@ -552,6 +489,9 @@ pub(crate) fn select_after_trial(
         // - which may take a COPY/INSERT program against it (`branch`); that
         // program never competes with payload deltas, whose counts above it does
         // not touch.
+        if role == ObjectRole::FileState {
+            input.losing.end_file();
+        }
         // A record encoded ahead was counted when its caller took it.
         let record = match input.full.take() {
             Some(record) => record,
@@ -608,8 +548,9 @@ pub(crate) fn select_after_trial(
         // decision the whole-file lane applies. An absent or ineligible one
         // selects FULL by policy; it is never acquired and never fails the save.
         ObjectRole::Chunk => match advisory.first().copied() {
-            // A base this Save's trials keep losing against is skipped before
-            // anything of it is located or read (`LosingBases`).
+            // A base this Save's trials keep losing against, or one offered
+            // in a file whose trials keep losing, is skipped before anything
+            // of it is located or read (`LosingBases`).
             Some(id) if !input.losing.admits(id) => {
                 input.counters.losing_skipped = input.counters.losing_skipped.saturating_add(1);
                 input.counters.note_depth(role, 0);
@@ -749,13 +690,12 @@ pub(crate) fn select_after_trial(
     }
     if let Some(offered) = offered {
         // A win that saves less than 1/LOSING_BASE_MIN_SAVING of the FULL
-        // record is still stored, but counts as a loss for the memo; so does a
-        // PREFIX not stored.
+        // record is still stored, and ends the file's losing run; only the
+        // per-base memo counts it as a loss, as the base build did. A PREFIX
+        // not stored counts as a loss for both.
         let saving = full.record.len().saturating_sub(prefix.record.len());
-        input.losing.note(
-            offered,
-            won && saving * LOSING_BASE_MIN_SAVING >= full.record.len(),
-        );
+        let large_win = won && saving * LOSING_BASE_MIN_SAVING >= full.record.len();
+        input.losing.note(offered, won, large_win);
     }
     if won {
         let depth = base_cost.depth.saturating_add(1);

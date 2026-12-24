@@ -146,6 +146,41 @@ impl MappingWalk {
         }
     }
 
+    /// The leaf page of byte `offset`, between the one before it and the one
+    /// after it where this walk knows them. The leaves are not read, the
+    /// branch pages above the byte are. A later call names this byte or one
+    /// after it.
+    pub(crate) fn leaves(
+        &mut self,
+        offset: u64,
+        source: &mut dyn PageSource,
+    ) -> ContentResult<[Option<ObjectId>; 3]> {
+        let mut before = None;
+        while let Some(entry) = self.stack.last().copied() {
+            let end = entry
+                .base
+                .checked_add(entry.summary.bytes)
+                .ok_or(ContentError::LengthOverflow)?;
+            let leaf = entry.summary.level == 0;
+            if end > offset && leaf {
+                break;
+            }
+            self.stack.pop();
+            if end > offset {
+                let canonical = self.fetch(entry, offset, source)?;
+                let opened = children(entry, checked(entry, &canonical)?)?;
+                self.stack.extend(opened.into_iter().rev());
+            } else {
+                before = leaf.then_some(entry.summary.id);
+            }
+        }
+        let mut pending = self.stack.iter().rev().map(|entry| entry.summary);
+        let mut leaf = || pending.next().filter(|page| page.level == 0);
+        let own = leaf().map(|page| page.id);
+        let after = leaf().map(|page| page.id);
+        Ok([before, own, after])
+    }
+
     /// Drops the fetched pages the walk has not reached; one is fetched
     /// again if the walk reaches it. A walk kept between reads holds no
     /// page bytes ([`super::read::ReadStream`]).

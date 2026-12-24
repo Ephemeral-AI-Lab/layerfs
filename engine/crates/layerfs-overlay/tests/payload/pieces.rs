@@ -506,8 +506,12 @@ pub fn walk(
     most: u64,
 ) -> (Vec<u8>, Vec<u8>, Steps) {
     let (mut bytes, mut classes, mut steps) = (Vec::new(), Vec::new(), Steps::default());
+    let mut job = std::collections::VecDeque::new();
     for _ in 0..200_000 {
-        let reply = db.captured_run_step(cursor).unwrap();
+        if job.is_empty() {
+            job.extend(db.captured_runs(cursor).unwrap());
+        }
+        let reply: CapturedRunReply = job.pop_front().unwrap();
         steps.units += 1;
         steps.rows += reply.work.metadata_rows;
         assert!(reply.work.metadata_rows <= most);

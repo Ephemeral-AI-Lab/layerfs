@@ -1,16 +1,13 @@
 //! Fallible indexed replacements over a retained authenticated public FileView.
 use crate::support;
-use layerfs_content::file::{
-    apply_indexed_edits_view_backed, IndexedEditRequest, IndexedEditSource,
-};
+use layerfs_content::file::{apply_indexed_edits_view, IndexedEditRequest, IndexedEditSource};
 use layerfs_content::{
-    apply_edits, apply_edits_backed, AuthenticatedObjects, ConstructedFile, ConstructionCapacities,
-    ConstructionPolicy, ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange,
-    EditRecordKey, EditRequest, EditSequence, EditSource, FileRun, FileView, FinalizedConsumer,
-    FinalizedObject, IndexedEditBacking, ObjectId, ObjectRole,
+    apply_edits, AuthenticatedObjects, ConstructedFile, ConstructionCapacities, ConstructionPolicy,
+    ContentError, ContentResult, Edit, EditRequest, EditSequence, EditSource, FileRun, FileView,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use std::cell::{Cell, RefCell};
-use support::edit_runs::{Backing, Counted, Piece, Sparse};
+use support::edit_runs::{Counted, Piece, Sparse};
 use support::{build_file, disabled_scope, edits::Edits, noise, read_back, MemoryStore};
 
 struct Indexed {
@@ -74,7 +71,6 @@ fn run(
     edits: &dyn EditSequence,
     source: &dyn IndexedEditSource,
     consumer: &mut dyn FinalizedConsumer,
-    backing: &mut dyn IndexedEditBacking,
 ) -> ContentResult<ConstructedFile> {
     let policy = ConstructionPolicy::frozen_default();
     configured(
@@ -85,7 +81,6 @@ fn run(
         edits,
         source,
         consumer,
-        backing,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -97,10 +92,9 @@ fn configured(
     edits: &dyn EditSequence,
     source: &dyn IndexedEditSource,
     consumer: &mut dyn FinalizedConsumer,
-    backing: &mut dyn IndexedEditBacking,
 ) -> ContentResult<ConstructedFile> {
     disabled_scope(|scope| {
-        apply_indexed_edits_view_backed(
+        apply_indexed_edits_view(
             policy,
             capacities,
             reader,
@@ -110,7 +104,6 @@ fn configured(
                 source,
             },
             consumer,
-            backing,
             scope.child("indexed-edit"),
         )
     })
@@ -120,43 +113,28 @@ fn legacy(
     root: ObjectId,
     edits: &Edits,
     source: &dyn EditSource,
-    backed: bool,
 ) -> ConstructedFile {
     let policy = ConstructionPolicy::frozen_default();
     let mut output = MemoryStore::new();
-    let mut backing = Backing::default();
     disabled_scope(|scope| {
-        let request = EditRequest {
-            root,
-            edits,
-            source,
-        };
-        if backed {
-            apply_edits_backed(
-                policy,
-                &policy.capacities(),
-                store,
-                request,
-                &mut output,
-                &mut backing,
-                scope.child("legacy"),
-            )
-        } else {
-            apply_edits(
-                policy,
-                &policy.capacities(),
-                store,
-                request,
-                &mut output,
-                scope.child("legacy"),
-            )
-        }
+        apply_edits(
+            policy,
+            &policy.capacities(),
+            store,
+            EditRequest {
+                root,
+                edits,
+                source,
+            },
+            &mut output,
+            scope.child("legacy"),
+        )
     })
     .unwrap()
 }
 
 #[test]
-fn retained_view_and_fallible_runs_keep_memory_backed_and_transition_roots() {
+fn retained_view_and_fallible_runs_keep_the_byte_route_and_transition_roots() {
     for (base_len, start, end, replacement) in [
         (31_337, 11, 29, 211_117),
         (2 * 1024 * 1024 + 19, 11, 29, 211_117),
@@ -168,11 +146,7 @@ fn retained_view_and_fallible_runs_keep_memory_backed_and_transition_roots() {
         let (store, built) = build_file(&base);
         let source = Indexed::new(vec![vec![Piece::Zero(replacement)]]);
         let edits = Edits::new(base_len as u64, vec![Edit::new(start, end, replacement)]).unwrap();
-        let expected = legacy(&store, built.root, &edits, &source.sparse, false);
-        assert_eq!(
-            legacy(&store, built.root, &edits, &source.sparse, true).root,
-            expected.root
-        );
+        let expected = legacy(&store, built.root, &edits, &source.sparse);
         let reader = Counted::new(&store);
         let view = open(&reader, built.root);
         // A reacquisition would receive this original refusal. The view still
@@ -184,8 +158,7 @@ fn retained_view_and_fallible_runs_keep_memory_backed_and_transition_roots() {
             },
         ));
         let mut output = MemoryStore::new();
-        let mut backing = Backing::default();
-        let actual = run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap();
+        let actual = run(&reader, &view, &edits, &source, &mut output).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
             reader
@@ -205,25 +178,11 @@ fn retained_view_and_fallible_runs_keep_memory_backed_and_transition_roots() {
         bytes.resize(bytes.len() + replacement as usize, 0);
         bytes.extend_from_slice(&base[end as usize..]);
         assert_eq!(read_back(&merged, actual.root).unwrap(), bytes);
-        if actual.logical_len < 131_072 {
-            assert_eq!(backing.calls, 0);
-        } else if base_len >= 131_072 {
-            assert!(backing.calls > 0);
-            assert_eq!(
-                backing.values[&EditRecordKey {
-                    kind: 10,
-                    key: [0; 32]
-                }],
-                vec![1]
-            );
-        } else {
-            assert_eq!(backing.calls, 0);
-        }
     }
 }
 
 #[test]
-fn original_indexed_length_refusals_stop_before_reads_backing_or_output() {
+fn original_indexed_length_refusals_stop_before_reads_or_output() {
     for base_len in [31_337, 512 * 1024] {
         let (store, built) = build_file(&noise(base_len));
         for edit in [
@@ -242,24 +201,19 @@ fn original_indexed_length_refusals_stop_before_reads_backing_or_output() {
             *source.length_error.borrow_mut() = Some(original.clone());
             let edits = Edits::new(base_len as u64, vec![edit]).unwrap();
             let mut output = MemoryStore::new();
-            let mut backing = Backing {
-                forbidden: true,
-                ..Backing::default()
-            };
             assert_eq!(
-                run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap_err(),
+                run(&reader, &view, &edits, &source, &mut output).unwrap_err(),
                 original
             );
             assert_eq!(*source.lengths.borrow(), vec![0]);
             assert!(source.reads.borrow().is_empty());
             assert_eq!(*reader.requests.borrow(), vec![built.root]);
-            assert_eq!(backing.calls, 0);
             assert!(output.is_empty());
             assert!(source.length_error.borrow().is_none());
         }
     }
     // A successful comparison metadata wave does not make a later original
-    // metadata failure infallible. No split/backing/provider work precedes this
+    // metadata failure infallible. No split or provider work precedes this
     // second planned request for a length-changing chunked edit.
     let (store, built) = build_file(&noise(512 * 1024));
     let reader = Counted::new(&store);
@@ -272,18 +226,13 @@ fn original_indexed_length_refusals_stop_before_reads_backing_or_output() {
     *source.length_error.borrow_mut() = Some(original.clone());
     let edits = Edits::new(view.logical_len(), vec![Edit::insert(11, 18)]).unwrap();
     let mut output = MemoryStore::new();
-    let mut backing = Backing {
-        forbidden: true,
-        ..Backing::default()
-    };
     assert_eq!(
-        run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap_err(),
+        run(&reader, &view, &edits, &source, &mut output).unwrap_err(),
         original
     );
     assert_eq!(*source.lengths.borrow(), vec![0, 0]);
     assert!(source.reads.borrow().is_empty());
     assert_eq!(*reader.requests.borrow(), vec![built.root]);
-    assert_eq!(backing.calls, 0);
     assert!(output.is_empty());
 }
 
@@ -300,50 +249,33 @@ fn original_indexed_comparison_read_refusal_is_not_flattened_or_replayed() {
         *source.read_error.borrow_mut() = Some(original.clone());
         let edits = Edits::new(base_len as u64, vec![Edit::overwrite(11, 29)]).unwrap();
         let mut output = MemoryStore::new();
-        let mut backing = Backing {
-            forbidden: true,
-            ..Backing::default()
-        };
         assert_eq!(
-            run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap_err(),
+            run(&reader, &view, &edits, &source, &mut output).unwrap_err(),
             original
         );
         assert_eq!(*source.lengths.borrow(), vec![0]);
         assert_eq!(*source.reads.borrow(), vec![(0, 0, 18)]);
         assert_eq!(*reader.requests.borrow(), vec![built.root]);
-        assert_eq!(backing.calls, 0);
         assert!(output.is_empty());
         assert!(source.read_error.borrow().is_none());
     }
 }
 
 #[test]
-fn retained_view_no_ops_precede_occupied_backing_and_empty_edits_request_no_source() {
+fn retained_view_no_ops_emit_nothing_and_empty_edits_request_no_source() {
     for base_len in [31, 512 * 1024] {
         let (store, built) = build_file(&vec![0; base_len]);
         let reader = Counted::new(&store);
         let view = open(&reader, built.root);
         let source = Indexed::new(vec![vec![Piece::Zero(base_len as u64)]]);
         let edits = Edits::new(base_len as u64, vec![Edit::overwrite(0, base_len as u64)]).unwrap();
-        let mut backing = Backing {
-            forbidden: true,
-            ..Backing::default()
-        };
-        backing.values.insert(
-            EditRecordKey {
-                kind: 10,
-                key: [0; 32],
-            },
-            vec![2],
-        );
         let mut output = MemoryStore::new();
-        let result = run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap();
+        let result = run(&reader, &view, &edits, &source, &mut output).unwrap();
         assert_eq!(result.root, built.root);
         assert_eq!(
             result.counters,
             layerfs_content::file::EditCounters::default()
         );
-        assert_eq!(backing.calls, 0);
         assert!(output.is_empty());
         assert_eq!(source.reads.borrow().len(), 1);
         let before = reader.requests.borrow().len();
@@ -352,7 +284,7 @@ fn retained_view_no_ops_precede_occupied_backing_and_empty_edits_request_no_sour
         *unused.length_error.borrow_mut() = Some(ContentError::IncompleteOperation);
         *unused.read_error.borrow_mut() = Some(ContentError::IncompleteOperation);
         assert_eq!(
-            run(&reader, &view, &empty, &unused, &mut output, &mut backing)
+            run(&reader, &view, &empty, &unused, &mut output)
                 .unwrap()
                 .root,
             built.root
@@ -360,7 +292,6 @@ fn retained_view_no_ops_precede_occupied_backing_and_empty_edits_request_no_sour
         assert!(unused.lengths.borrow().is_empty());
         assert!(unused.reads.borrow().is_empty());
         assert_eq!(reader.requests.borrow().len(), before);
-        assert_eq!(backing.calls, 0);
         assert!(output.is_empty());
     }
 }
@@ -376,10 +307,6 @@ fn borrowed_view_configuration_and_base_length_refuse_before_effects() {
     let empty = Edits::new(view.logical_len(), Vec::new()).unwrap();
     let policy = ConstructionPolicy::frozen_default();
     let mut output = MemoryStore::new();
-    let mut backing = Backing {
-        forbidden: true,
-        ..Backing::default()
-    };
     let invalid = ConstructionPolicy::new(131_073, 8, 4);
     assert_eq!(
         configured(
@@ -389,8 +316,7 @@ fn borrowed_view_configuration_and_base_length_refuse_before_effects() {
             &view,
             &empty,
             &source,
-            &mut output,
-            &mut backing
+            &mut output
         )
         .unwrap_err(),
         ContentError::UnsupportedPolicy {
@@ -412,8 +338,7 @@ fn borrowed_view_configuration_and_base_length_refuse_before_effects() {
                 &view,
                 &empty,
                 &source,
-                &mut output,
-                &mut backing
+                &mut output
             )
             .unwrap_err(),
             ContentError::InvalidRecord("edit policy capacities")
@@ -421,7 +346,7 @@ fn borrowed_view_configuration_and_base_length_refuse_before_effects() {
     }
     let wrong = Edits::new(view.logical_len() + 1, Vec::new()).unwrap();
     assert_eq!(
-        run(&reader, &view, &wrong, &source, &mut output, &mut backing).unwrap_err(),
+        run(&reader, &view, &wrong, &source, &mut output).unwrap_err(),
         ContentError::InvalidEdit {
             what: "declared base length"
         }
@@ -429,7 +354,6 @@ fn borrowed_view_configuration_and_base_length_refuse_before_effects() {
     assert_eq!(*reader.requests.borrow(), vec![built.root]);
     assert!(source.lengths.borrow().is_empty());
     assert!(source.reads.borrow().is_empty());
-    assert_eq!(backing.calls, 0);
     assert!(output.is_empty());
 }
 
@@ -446,41 +370,9 @@ impl AuthenticatedObjects for WatchedReader<'_> {
         self.reader.read_canonical_batch(ids)
     }
 }
-struct WatchedBacking<'a> {
-    backing: Backing,
-    stopped: &'a Cell<bool>,
-}
-impl IndexedEditBacking for WatchedBacking<'_> {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        assert!(
-            !self.stopped.get(),
-            "backing membership after original failure"
-        );
-        self.backing.contains(key)
-    }
-    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        assert!(!self.stopped.get(), "backing read after original failure");
-        self.backing.get(key)
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        assert!(
-            !self.stopped.get(),
-            "backing mutation after original failure"
-        );
-        self.backing.apply(changes)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        assert!(!self.stopped.get(), "backing window after original failure");
-        self.backing.first_keys(kind, excluded)
-    }
-}
 
 #[test]
-fn late_indexed_run_failure_retains_accepted_chunks_and_does_no_cleanup_job() {
+fn late_indexed_run_failure_retains_accepted_chunks_and_demands_nothing_more() {
     let (store, built) = build_file(&noise(512 * 1024));
     let mut source = Indexed::new(vec![vec![Piece::Data(noise(600_000))]]);
     let original = ContentError::ProviderFailure {
@@ -494,26 +386,14 @@ fn late_indexed_run_failure_retains_accepted_chunks_and_does_no_cleanup_job() {
     };
     let view = open(&reader, built.root);
     let edits = Edits::new(view.logical_len(), vec![Edit::insert(0, 600_000)]).unwrap();
-    let mut backing = WatchedBacking {
-        backing: Backing::default(),
-        stopped: &source.failed,
-    };
     let mut output = MemoryStore::new();
     assert_eq!(
-        run(&reader, &view, &edits, &source, &mut output, &mut backing).unwrap_err(),
+        run(&reader, &view, &edits, &source, &mut output).unwrap_err(),
         original
     );
     assert_eq!(source.reads.borrow().len(), 2);
     assert!(output.roles().contains(&ObjectRole::Chunk));
     assert!(!output.roles().contains(&ObjectRole::FileState));
-    assert!(backing.backing.calls > 0);
-    assert_eq!(
-        backing.backing.values[&EditRecordKey {
-            kind: 10,
-            key: [0; 32]
-        }],
-        vec![0]
-    );
     assert!(source.read_error.borrow().is_none());
 }
 
@@ -552,15 +432,8 @@ fn borrowed_view_consumer_refusal_keeps_original_object_and_hint_without_later_w
         attempts: 0,
         error: Some(original.clone()),
     };
-    let mut backing = WatchedBacking {
-        backing: Backing {
-            forbidden: true,
-            ..Backing::default()
-        },
-        stopped: &stopped,
-    };
     assert_eq!(
-        run(&reader, &view, &edits, &source, &mut consumer, &mut backing).unwrap_err(),
+        run(&reader, &view, &edits, &source, &mut consumer).unwrap_err(),
         original
     );
     assert_eq!(consumer.attempts, 1);
@@ -575,7 +448,6 @@ fn borrowed_view_consumer_refusal_keeps_original_object_and_hint_without_later_w
         layerfs_content::PredecessorProvenance::OriginalBase
     );
     assert_eq!(source.reads.borrow().len(), 1);
-    assert_eq!(backing.backing.calls, 0);
     assert_eq!(*reader.reader.requests.borrow(), vec![built.root]);
     assert_eq!(view.root(), built.root);
 }

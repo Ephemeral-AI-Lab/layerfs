@@ -260,18 +260,32 @@ fn a_write_of_many_slots_replaces_every_row_of_its_last_one() {
         let mut cursor = CapturedRunCursor::new(reader, 9, 0, size as u64).unwrap();
         let mut bytes = Vec::new();
         while bytes.len() < size {
-            cursor = match db.captured_run_step(cursor).unwrap().step {
-                CapturedRunStep::Continue(next) => next,
-                CapturedRunStep::Gap { length, next, .. } => {
-                    bytes.resize(bytes.len() + length as usize, 0);
-                    next
+            let mut next = None;
+            for reply in db.captured_runs(cursor).unwrap() {
+                match reply.step {
+                    CapturedRunStep::Continue(step) => next = Some(step),
+                    CapturedRunStep::Gap {
+                        length, next: step, ..
+                    } => {
+                        bytes.resize(bytes.len() + length as usize, 0);
+                        next = Some(step);
+                    }
+                    CapturedRunStep::Window { read, next: step } => {
+                        bytes.extend(read.data);
+                        next = Some(step);
+                    }
+                    CapturedRunStep::End => {
+                        next = None;
+                        break;
+                    }
+                    step => panic!("{step:?}"),
                 }
-                CapturedRunStep::Window { read, next } => {
-                    bytes.extend(read.data);
-                    next
-                }
-                step => panic!("{step:?}"),
-            };
+            }
+            match next {
+                Some(step) => cursor = step,
+                None if bytes.len() >= size => break,
+                None => panic!("captured runs ended before the file"),
+            }
         }
         assert!(bytes == file.expect, "case {case}");
     }
