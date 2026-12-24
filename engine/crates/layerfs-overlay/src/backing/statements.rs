@@ -57,6 +57,53 @@ pub(crate) const CELL_PUT: &str =
 /// A new row in cells that hold none.
 pub(crate) const RUN_INSERT: &str =
     "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data) VALUES(?1,?2,?3,?4,?5)";
+/// Most new rows one [`cell_puts`] or [`cell_zeros`] statement writes: the
+/// slots one write window can touch.
+pub(crate) const CELL_PUT_ROWS: usize = crate::WRITE_WINDOW / crate::RUN_BYTES + 1;
+/// [`CELL_PUT`] for `rows` rows of one layer in one statement, 2 to
+/// [`CELL_PUT_ROWS`]: ?1 inode, ?2 generation, ?3 epoch, then each row's
+/// offset and bytes, with no validity mask. One fixed text per row count,
+/// built once.
+pub(crate) fn cell_puts(rows: usize) -> &'static str {
+    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let texts = TEXTS.get_or_init(|| {
+        (0..=CELL_PUT_ROWS)
+            .map(|rows| {
+                let values: Vec<String> = (0..rows)
+                    .map(|row| format!("(?1,?2,?{},?3,?{},NULL)", 4 + 2 * row, 5 + 2 * row))
+                    .collect();
+                format!(
+                    "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data,validity) VALUES{}
+    ON CONFLICT(inode,generation,cell_offset) DO UPDATE SET epoch=excluded.epoch,
+    data=excluded.data,validity=excluded.validity",
+                    values.join(",")
+                )
+            })
+            .collect()
+    });
+    &texts[rows]
+}
+/// [`RUN_INSERT`] for `rows` rows whose data is a zero blob of the given
+/// length, returning each row's offset and rowid so the caller writes its
+/// bytes into the row it made. ?1 inode, ?2 generation, ?3 epoch, then each
+/// row's offset and length. One fixed text per row count, built once.
+pub(crate) fn cell_zeros(rows: usize) -> &'static str {
+    static TEXTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let texts = TEXTS.get_or_init(|| {
+        (0..=CELL_PUT_ROWS)
+            .map(|rows| {
+                let values: Vec<String> = (0..rows)
+                    .map(|row| format!("(?1,?2,?{},?3,zeroblob(?{}))", 4 + 2 * row, 5 + 2 * row))
+                    .collect();
+                format!(
+                    "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data) VALUES{} RETURNING cell_offset,rowid",
+                    values.join(",")
+                )
+            })
+            .collect()
+    });
+    &texts[rows]
+}
 /// The bytes ?3 in place of a row's, dense and with the stamp ?2. A record of
 /// the same size is written over the old one, page by page.
 pub(crate) const ROW_RENEW: &str =

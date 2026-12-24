@@ -19,8 +19,9 @@
 //!   `src/ll/flags/init_flags.rs` at the pinned Ephemeral-AI-Lab/fuser revision
 //!   in layerfs-fuse/Cargo.toml; the daemon package has no direct dependency
 //!   on that library, so they are written here.
-//! - The receipt's limits are section 8.1's: `max_write` and `max_readahead`
-//!   131072, `max_background` 1, congestion threshold 1.
+//! - The receipt's limits: `max_write` 262144 (the engine's write window,
+//!   since layerfs-project#413), `max_readahead` 131072, `max_background` 1,
+//!   congestion threshold 1.
 //! - The kernel's own mount-table row of the mount (`/proc/self/mountinfo`)
 //!   has exactly the options of section 8.1 and the receipt's mount id and
 //!   device, and the connection's own `/sys/fs/fuse/connections/<minor>/`
@@ -39,8 +40,9 @@
 //! third test (owner decision C-2, 2026-10-10): the request service's own
 //! accounting reports the largest READ size and WRITE length the kernel
 //! sent, and one megabyte written and read back in single calls must stay
-//! at or below the negotiated 131072 in both directions. The observation is
-//! the product's, at the callback; it is not an independent trace.
+//! at or below the negotiated limits: 131072 read, 262144 written. The
+//! observation is the product's, at the callback; it is not an independent
+//! trace.
 //!
 //! Loops: section 8.1 said "Loops | 2" until 2026-10-10, when owner decision
 //! C-9 corrected it to the product's one receive loop per mount
@@ -151,8 +153,10 @@ const FORBIDDEN: [&str; 12] = [
     "FUSE_CACHE_SYMLINKS",
     "FUSE_EXPLICIT_INVAL_DATA",
 ];
-/// Section 8.1, "Request window".
+/// Section 8.1, "Request window": the read window.
 const WINDOW: u32 = 131_072;
+/// The write window, `max_write` since layerfs-project#413.
+const WRITE_WINDOW: u32 = 262_144;
 
 fn bit(name: &str) -> u64 {
     let (_, shift) = NAMED
@@ -340,7 +344,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     assert_eq!(receipt.abi_major, 7);
     assert_eq!(
         (receipt.max_write, receipt.max_readahead),
-        (WINDOW, WINDOW),
+        (WRITE_WINDOW, WINDOW),
         "request window"
     );
     assert_eq!(
@@ -567,17 +571,19 @@ fn field(receipt: &str, name: &str) -> u64 {
 
 /// FP-2, request maxima: one megabyte handed to the kernel in one write and
 /// asked back in one direct read reaches the daemon in frames of at most the
-/// negotiated 131072 bytes, by the request service's own accounting.
+/// negotiated 131072 read and 262144 written bytes, by the request
+/// service's own accounting.
 #[test]
-fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
-    const LIMIT: u64 = 131_072;
+fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_limits() {
+    const LIMIT: u64 = WINDOW as u64;
+    const WRITE_LIMIT: u64 = WRITE_WINDOW as u64;
     const LENGTH: usize = 1 << 20;
     let rig = Rig::new("fp2-maxima");
     let helper = rig.harness.bind(1);
     let ready = rig.mount(2);
     let guard = Mounted(ready.directory.clone());
     let mount = root(&ready);
-    assert_eq!(u64::from(ready.receipt.max_write), LIMIT);
+    assert_eq!(u64::from(ready.receipt.max_write), WRITE_LIMIT);
     assert_eq!(u64::from(ready.receipt.max_readahead), LIMIT);
 
     let bytes: Vec<u8> = (0..LENGTH).map(|index| (index % 251) as u8).collect();
@@ -605,18 +611,21 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
         field(&receipt, "largest_write"),
     );
     println!(
-        "FP-2 request maxima: largest_read={read} largest_write={write} limit={LIMIT} read_frames={} write_frames={} bytes={LENGTH}",
+        "FP-2 request maxima: largest_read={read} largest_write={write} limit={LIMIT} write_limit={WRITE_LIMIT} read_frames={} write_frames={} bytes={LENGTH}",
         count(Opcode::Read),
         count(Opcode::Write),
     );
     assert!(read > 0 && read <= LIMIT, "largest READ {read}: {receipt}");
     assert!(
-        write > 0 && write <= LIMIT,
+        write > 0 && write <= WRITE_LIMIT,
         "largest WRITE {write}: {receipt}"
     );
     // Frames of at most the limit need at least this many for a megabyte.
     assert!(count(Opcode::Read) >= LENGTH as u64 / LIMIT, "{receipt}");
-    assert!(count(Opcode::Write) >= LENGTH as u64 / LIMIT, "{receipt}");
+    assert!(
+        count(Opcode::Write) >= LENGTH as u64 / WRITE_LIMIT,
+        "{receipt}"
+    );
     drop(guard);
     let closed = rig.harness.try_unmount(helper).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(helper));

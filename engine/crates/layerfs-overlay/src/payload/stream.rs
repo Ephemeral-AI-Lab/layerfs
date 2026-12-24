@@ -83,6 +83,11 @@ impl Overlay {
         // it covers from the start.
         let bare = meets == Meets::Nothing;
         let unshaped = bare || (meets == Meets::End && layer.height == 0);
+        // The whole-cell runs of such a window, one per slot: each is a new
+        // row with no row in its way, so they go to SQLite together as one
+        // statement (`put_runs`), before any partly covered cell is read.
+        let mut runs = [(0_i64, 0_i64); sql::CELL_PUT_ROWS];
+        let mut pending = 0;
         let mut at = offset;
         while at < end {
             let cell = at - at % CELL;
@@ -103,8 +108,35 @@ impl Overlay {
                 .saturating_add(u64::from(!whole));
             self.payload_work.set(observed);
             let unread = !unshaped && at >= ahead_to;
-            // One whole cell whose slot is not read yet is a point read, too.
-            if whole && !(unread && to - at == CELL) {
+            if whole && unshaped {
+                // A write window touches at most `CELL_PUT_ROWS` slots; a
+                // longer caller window is put in several statements.
+                if pending == runs.len() {
+                    self.put_runs(
+                        serial,
+                        layer,
+                        offset,
+                        bytes,
+                        &runs[..pending],
+                        placed,
+                        &mut blob,
+                    )?;
+                    pending = 0;
+                }
+                runs[pending] = (at as i64, to as i64);
+                pending += 1;
+            } else if whole {
+                self.put_runs(
+                    serial,
+                    layer,
+                    offset,
+                    bytes,
+                    &runs[..pending],
+                    placed,
+                    &mut blob,
+                )?;
+                pending = 0;
+                // One whole cell whose slot is not read yet is a point read, too.
                 if unread {
                     let window = at - at % RUN + read_ahead;
                     ahead_to = (end - end % CELL).min(window);
@@ -114,6 +146,16 @@ impl Overlay {
                 let ahead = (&ahead[..], placed);
                 self.write_whole(serial, layer, at as i64, source, ahead, &mut blob)?;
             } else {
+                self.put_runs(
+                    serial,
+                    layer,
+                    offset,
+                    bytes,
+                    &runs[..pending],
+                    placed,
+                    &mut blob,
+                )?;
+                pending = 0;
                 let (cell, low) = (cell as i64, (at - cell) as usize);
                 let vacant = bare || (unshaped && low == 0);
                 let grown =
@@ -124,9 +166,92 @@ impl Overlay {
             }
             at = to;
         }
+        self.put_runs(
+            serial,
+            layer,
+            offset,
+            bytes,
+            &runs[..pending],
+            placed,
+            &mut blob,
+        )?;
         match blob {
             Some(open) => open.close().map_err(|cause| self.failed(cause.into())),
             None => Ok(()),
+        }
+    }
+    /// New dense rows `[from, to)` of `bytes` starting at `offset`, one per
+    /// slot and none in the way of another row: one `RUN_INSERT` for one row
+    /// and one `cell_zeros` or `cell_puts` statement for several. A row a
+    /// shrink left at cell 0 (epoch is not zero) takes the bound form.
+    #[allow(clippy::too_many_arguments)]
+    fn put_runs<'a>(
+        &'a self,
+        serial: i64,
+        layer: &Layer,
+        offset: u64,
+        bytes: &[u8],
+        runs: &[(i64, i64)],
+        placed: bool,
+        blob: &mut Option<Blob<'a>>,
+    ) -> OverlayResult<()> {
+        let part = |(from, to): (i64, i64)| {
+            &bytes[(from as u64 - offset) as usize..(to as u64 - offset) as usize]
+        };
+        let mut runs = runs;
+        if runs.is_empty() {
+            return Ok(());
+        }
+        if placed && layer.epoch != 0 && runs[0].0 == 0 {
+            self.put_run(serial, layer, (0, None), part(runs[0]), (true, blob))?;
+            runs = &runs[1..];
+        }
+        match runs {
+            [] => Ok(()),
+            [run] => self.put_run(serial, layer, (run.0, None), part(*run), (placed, blob)),
+            _ if placed => {
+                let cells: Vec<i64> = runs.iter().map(|run| run.0).collect();
+                let lengths: Vec<i64> = runs.iter().map(|run| run.1 - run.0).collect();
+                let mut params: Vec<&dyn ToSql> = vec![&serial, &layer.gen, &layer.epoch];
+                for (cell, length) in cells.iter().zip(&lengths) {
+                    params.push(cell);
+                    params.push(length);
+                }
+                let rows = self.query(
+                    StatementKind::Payload,
+                    sql::cell_zeros(runs.len()),
+                    &params,
+                    24 + 16 * runs.len() as u64,
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?;
+                for (cell, row) in rows {
+                    let run = runs
+                        .iter()
+                        .find(|run| run.0 == cell)
+                        .ok_or(OverlayError::Invalid("cell row of the written window"))?;
+                    self.write_in_place(blob, row, 0, part(*run))?;
+                }
+                Ok(())
+            }
+            _ => {
+                let parts: Vec<&[u8]> = runs.iter().map(|run| part(*run)).collect();
+                let mut params: Vec<&dyn ToSql> = vec![&serial, &layer.gen, &layer.epoch];
+                for (run, part) in runs.iter().zip(&parts) {
+                    params.push(&run.0);
+                    params.push(part);
+                }
+                let bound = runs
+                    .iter()
+                    .map(|run| 16 + (run.1 - run.0) as u64)
+                    .sum::<u64>();
+                self.execute(
+                    StatementKind::Payload,
+                    sql::cell_puts(runs.len()),
+                    &params,
+                    24 + bound,
+                )?;
+                Ok(())
+            }
         }
     }
     /// Whole cells `[from, from + source.len())` inside one slot. `ahead`

@@ -185,6 +185,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             issued: Default::default(),
             profile,
             allocation: allocation.take().expect("allocation created"),
+            digest_worker: Default::default(),
         })
     })();
     let physical = result

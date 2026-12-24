@@ -260,6 +260,85 @@ fn a_descriptor_write_closed_before_capture_carries_its_digest() {
     assert_eq!(captured(&db), digest(&whole));
 }
 
+/// Deterministic bytes of one window.
+fn window(length: usize, seed: u8) -> Vec<u8> {
+    (0..length)
+        .map(|at| (at as u8).wrapping_mul(29).wrapping_add(seed))
+        .collect()
+}
+
+/// #413: appends of mixed sizes through a held descriptor, the large ones
+/// hashed by the engine's hashing thread, give BLAKE3 of the whole file
+/// once the descriptor closes (`a_file_open_at_capture_has_no_digest`
+/// covers the open file).
+#[test]
+fn mixed_appends_through_a_descriptor_digest_the_whole_file() {
+    let (_temp, db) = created();
+    let open = opened(&db);
+    let mut file = Vec::new();
+    for (round, length) in [10, WRITE_WINDOW, 65_536, 1, 200_000, WRITE_WINDOW, 4_097]
+        .into_iter()
+        .enumerate()
+    {
+        let data = window(length, round as u8);
+        let offset = file.len() as u64;
+        file.extend_from_slice(&data);
+        write(&db, Some(open), offset, &data, file.len() as u64);
+    }
+    db.close_file(open).unwrap();
+    assert_eq!(captured(&db), Some(*blake3::hash(&file).as_bytes()));
+}
+
+/// #413: a write back at an earlier offset (a muxer patching its header)
+/// ends the following for good, also with large windows still queued.
+#[test]
+fn a_seek_back_write_ends_the_following() {
+    let (_temp, db) = created();
+    let open = opened(&db);
+    let mut size = 0;
+    for round in 0..4 {
+        let data = window(WRITE_WINDOW, round);
+        write(&db, Some(open), size, &data, size + WRITE_WINDOW as u64);
+        size += WRITE_WINDOW as u64;
+    }
+    write(&db, Some(open), 8, b"moov", size);
+    let data = window(WRITE_WINDOW, 9);
+    write(&db, Some(open), size, &data, size + WRITE_WINDOW as u64);
+    db.close_file(open).unwrap();
+    assert_eq!(captured(&db), None);
+}
+
+/// #413: a window wider than one read window, at an offset that is not
+/// cell aligned, reads back byte for byte.
+#[test]
+fn a_write_window_wider_than_a_read_window_reads_back() {
+    let (_temp, db) = created();
+    let open = opened(&db);
+    let head = window(1_000, 3);
+    let body = window(WRITE_WINDOW, 4);
+    write(&db, Some(open), 0, &head, head.len() as u64);
+    let size = (head.len() + body.len()) as u64;
+    write(&db, Some(open), head.len() as u64, &body, size);
+    db.close_file(open).unwrap();
+    let mut file = head.clone();
+    file.extend_from_slice(&body);
+    let capture = db.capture().unwrap();
+    let mut back = Vec::new();
+    while (back.len() as u64) < size {
+        let read = db
+            .captured_read(capture, FILE, back.len() as u64, READ_WINDOW as u32)
+            .unwrap()
+            .expect("a local file");
+        assert!(!read.data.is_empty());
+        back.extend_from_slice(&read.data);
+    }
+    assert!(back == file, "the written window reads back differently");
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    let digest = db.captured_digests(reader, &[FILE]).unwrap()[0].map(|row| row.digest);
+    db.release_captured_reader(reader).unwrap();
+    assert_eq!(digest, Some(*blake3::hash(&file).as_bytes()));
+}
+
 #[test]
 fn a_finished_file_opened_again_during_the_commit_has_no_digest() {
     let (_temp, db) = created();

@@ -5,9 +5,11 @@
 //! bytes only its length is kept: most files stay below, and no digest of
 //! them is of use. The write that takes it there reads the bytes before it
 //! back from the file's rows, at most one read window, and from then on the
-//! BLAKE3 state of its bytes so far is kept, about 2 KiB and no byte.
-//! Anything else that could change its bytes ends the following for good: a
-//! write at another offset, a cell change, a size that is not
+//! BLAKE3 state of its bytes so far is kept, about 2 KiB and no byte. A large
+//! append through a held descriptor is hashed by the engine's hashing thread,
+//! off the WRITE's critical path (`hashing.rs`); finishing the digest waits
+//! for it. Anything else that could change its bytes ends the following for
+//! good: a write at another offset, a cell change, a size that is not
 //! the followed length, a second link, a removal or a failed job. When the file has no
 //! open descriptor, the digest is written to `fs_digest`, pinned to the
 //! content sequence of the row that holds those bytes. A content below
@@ -17,12 +19,14 @@
 //! its row; every other row write leaves it behind, so a digest is only read
 //! for the row it describes.
 //! The digest leaves with the last row carrying its sequence (`drop_inode`).
+use super::hashing::Hashed;
 use crate::namespace::recent::LocalRow;
 use crate::{
     db::{integer, unsigned},
     CapturedReader, Changes, InodeKind, Overlay, OverlayResult, StatementKind, WorkspaceState,
     READ_WINDOW,
 };
+use std::sync::Arc;
 
 /// No Store keeps a digest of a content below its small-file threshold (#91),
 /// which is never lower than this, so none is written for one.
@@ -38,11 +42,23 @@ pub struct CapturedDigest {
 }
 
 /// The followed bytes of one file: their length and, once a digest of them
-/// can be kept, their BLAKE3 state.
-#[derive(Clone, Default)]
+/// can be kept, their BLAKE3 state, which may still have windows queued for
+/// the engine's hashing thread.
+#[derive(Default)]
 pub(crate) struct Digesting {
-    hasher: Option<Box<blake3::Hasher>>,
+    hashed: Option<Arc<Hashed>>,
     length: u64,
+}
+/// A copy (the resumable slot, or the value a finish keeps) settles the
+/// queued windows first and then follows on its own: two followed states
+/// never share a hasher.
+impl Clone for Digesting {
+    fn clone(&self) -> Self {
+        Self {
+            hashed: self.hashed.as_ref().map(|hashed| Arc::new(hashed.copy())),
+            length: self.length,
+        }
+    }
 }
 impl Digesting {
     /// Whether a digest row of these bytes is of any use.
@@ -164,6 +180,12 @@ impl Overlay {
         changes: &Changes,
         carried: &[i64],
     ) -> OverlayResult<()> {
+        // A file no descriptor holds is finished by this job, which then
+        // waits for its windows anyway: its append is hashed here.
+        let queue = match &changes.write {
+            Some(write) => self.file_opens(integer(write.serial)?) != 0,
+            None => false,
+        };
         {
             let mut open = self.open.borrow_mut();
             if let Some((serial, _)) = &changes.cell {
@@ -173,12 +195,13 @@ impl Overlay {
                 let key = integer(write.serial)?;
                 // The running hasher is followed in place: an append extends it
                 // where it is, so a window never clones its state to advance it.
+                // The window is shared with the hashing thread, never copied.
                 let appended = open.digests.amend(key).is_none_or(|followed| {
                     let appended = followed.length == write.offset;
                     if appended {
                         followed.length += write.data.len() as u64;
-                        if let Some(hasher) = &mut followed.hasher {
-                            hasher.update(&write.data);
+                        if let Some(hashed) = &followed.hashed {
+                            hashed.append(&write.data, queue, &self.digest_worker);
                         }
                     }
                     appended
@@ -240,13 +263,13 @@ impl Overlay {
             .rows
             .get(&serial)
             .is_some_and(|followed| {
-                followed.hasher.is_none()
+                followed.hashed.is_none()
                     && (followed.length >= DIGEST_FLOOR || changes.claims.is_some())
             });
         if !due {
             return Ok(());
         }
-        let mut hasher = Box::<blake3::Hasher>::default();
+        let mut hasher = blake3::Hasher::new();
         if write.offset != 0 {
             let (top, floor) = (state.active.0, state.installed);
             let length = u32::try_from(write.offset).unwrap_or(u32::MAX);
@@ -261,7 +284,7 @@ impl Overlay {
         }
         hasher.update(&write.data);
         if let Some(followed) = self.open.borrow_mut().digests.amend(serial) {
-            followed.hasher = Some(hasher);
+            followed.hashed = Some(Arc::new(Hashed::from_hasher(hasher)));
         }
         Ok(())
     }
@@ -306,24 +329,31 @@ impl Overlay {
     }
 
     /// Writes the followed digest of `serial` for the row with content
-    /// sequence `sequence`, if it is kept, and stops following it.
+    /// sequence `sequence`, if it is kept, and stops following it. The copy
+    /// waits for its queued windows, so the digest covers exactly the
+    /// followed bytes.
     fn finish_digest(&self, serial: i64, sequence: i64) -> OverlayResult<()> {
         let Some(followed) = self.open.borrow().digests.rows.get(&serial).cloned() else {
             return Ok(());
         };
+        let digest = followed.hashed.as_ref().and_then(|hashed| hashed.digest());
         {
             let mut open = self.open.borrow_mut();
             open.digests.remove(serial);
-            open.resumable.put((), (serial, sequence, followed.clone()));
+            // A state below the floor keeps its resumable slot; a failed
+            // hashing takes none, as the digest would describe no sequence.
+            if followed.hashed.is_none() || digest.is_some() {
+                open.resumable.put((), (serial, sequence, followed.clone()));
+            }
         }
         if !followed.kept() {
             return Ok(());
         }
         // Every content this long has its state since the write that made it so.
-        let Some(hasher) = &followed.hasher else {
+        // Hashing failed: no digest describes the file.
+        let Some(digest) = digest else {
             return Ok(());
         };
-        let digest = hasher.finalize();
         self.execute(
             StatementKind::Inode,
             PUT,
