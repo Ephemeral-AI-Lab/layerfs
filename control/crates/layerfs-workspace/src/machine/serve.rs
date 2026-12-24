@@ -850,6 +850,12 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     };
     let outcome = match outcome {
         Err(refusal) if refusal.code == "Dirty" => Err(dirty(&state, path, refusal)),
+        Err(refusal)
+            if refusal.code == "Busy"
+                && refusal.detail.get_text("phase") == Some("unmount:kernel") =>
+        {
+            Err(super::busy::attach_holders(path, refusal))
+        }
         other => other,
     };
     if outcome.is_ok() || terminal {

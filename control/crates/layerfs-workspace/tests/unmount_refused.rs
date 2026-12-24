@@ -231,10 +231,13 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
             std::thread::spawn(move || serve(stream, code, phase, &seen));
         }
     });
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let home = std::env::temp_dir().join(format!(
-        "lfs-unmref-{}-{}",
+        "lfs-unmref-{}-{}-{}",
         phase.replace(':', "-"),
-        std::process::id()
+        std::process::id(),
+        seq,
     ));
     let _ = std::fs::remove_dir_all(&home);
     private(&home);
@@ -455,6 +458,35 @@ fn a_detailed_commit_is_answered_with_its_timings() {
     let row = layerfs_workspace::answers::committed(&answered);
     assert_eq!(row.get("timings"), Some(timings), "{row:?}");
     assert_eq!(row.get("unchanged"), Some(&SdkValue::Bool(true)), "{row:?}");
+    SANDBOXES
+        .lock()
+        .unwrap()
+        .retain(|(directory, _), _| !directory.starts_with(&home));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A `Busy` unmount at `unmount:kernel` attaches the mount `path` in `next`
+/// so the caller can name `lsof +D <path>`, and leaves the Workspace usable.
+#[test]
+fn a_busy_kernel_unmount_attaches_mount_path_and_leaves_workspace_usable() {
+    let (home, sent) = mounted(ControlCode::Busy, "unmount:kernel");
+    let refused = unmount(&home, false).expect_err("busy");
+    assert_eq!(refused.code, "Busy");
+    assert_eq!(refused.detail.get_text("phase"), Some("unmount:kernel"));
+    assert_eq!(
+        refused
+            .detail
+            .get("next")
+            .and_then(|next| next.get_text("path")),
+        Some(MOUNT),
+        "{refused:?}"
+    );
+    let discarded = unmount(&home, true);
+    assert!(
+        discarded.is_ok(),
+        "the discarding unmount reaches the daemon: {discarded:?}"
+    );
+    assert_eq!(*sent.lock().unwrap(), ["unmount", "discard"]);
     SANDBOXES
         .lock()
         .unwrap()
