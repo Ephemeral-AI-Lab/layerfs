@@ -167,9 +167,10 @@ reply Dirty(DirtyReport { paths <= 256, inodes, entries,
 
 The check is an observation before admission; a write after it is closed
 with the Workspace. No-op rows (an unbound local inode, a base directory
-with an unchanged mode) neither refuse nor truncate. A failed Commit's
-capture still folding back (`consolidating`) is a change: it refuses and sets
-`truncated`, since its paths are not in the active windows. The whole Unmount
+with an unchanged mode) neither refuse nor truncate. An in-flight capture
+(`captured`) or a failed Commit's capture folding back (`consolidating`)
+refuses unmount and sets `truncated`. The active windows still list later
+changes but cannot enumerate the captured paths. The whole Unmount
 runs under a maintenance hold, and a refused one hands the queue back to the
 reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
