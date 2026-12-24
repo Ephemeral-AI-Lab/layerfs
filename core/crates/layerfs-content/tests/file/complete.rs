@@ -355,3 +355,42 @@ fn whole_file_payload_is_classified_without_a_db() {
         }
     );
 }
+
+#[test]
+fn encode_whole_file_payload_matches_whole_file_envelope() {
+    let capacities = policy().capacities();
+    for len in [1, 4_096, CUTOFF - 1] {
+        let raw = patterned(len);
+        assert_eq!(
+            layerfs_content::encode_whole_file_payload(&raw).unwrap(),
+            layerfs_content::file::encode_whole_file(&capacities, &raw).unwrap(),
+            "len={len}"
+        );
+    }
+    let oversized = vec![0u8; layerfs_content::policy::MAX_OBJECT_FIELD_BYTES];
+    assert!(matches!(
+        layerfs_content::encode_whole_file_payload(&oversized),
+        Err(ContentError::ObjectLimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn multi_wave_chunk_construction_matches_readback_and_stream_order() {
+    let bytes = noise(2 * 1024 * 1024 + 123);
+    let (known_store, known) = build(&bytes);
+    assert_eq!(read_back(&known_store, known.root).unwrap(), bytes);
+
+    let mut stream_store = MemoryStore::new();
+    let streamed = disabled_scope(|scope| {
+        construct_stream(
+            policy(),
+            &policy().capacities(),
+            bytes.as_slice(),
+            &mut stream_store,
+            scope.child("content"),
+        )
+    })
+    .unwrap();
+    assert_eq!(known.root, streamed.root);
+    assert_eq!(known_store.order(), stream_store.order());
+}

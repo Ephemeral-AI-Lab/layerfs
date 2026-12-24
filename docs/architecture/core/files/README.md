@@ -126,9 +126,16 @@ Engine callers: Project Init imports with `construct_stream`
 ([`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs));
 Commit builds captured files with `construct_runs`, its predecessor form or
 an edit ([`file/owner.rs`](../../../../engine/crates/layerfs-vfs/src/construction/file/owner.rs)).
+Predecessor-free streaming chunked construction emits the first chunk directly
+and finalizes subsequent chunks in bounded waves of 64 across up to 6 scoped
+worker threads (`layerfs-chunk-*`), passing finalized chunks to
+`ExtentBuilder` and the consumer in logical order
+([`mapping/build.rs`](../../../../core/crates/layerfs-content/src/file/mapping/build.rs)).
 A whole-file payload peaks at about twice its size during complete
 construction (value and envelope are separate allocations); the edit route
-writes into one pre-sized object.
+writes into one pre-sized object, and `encode_whole_file_payload` encodes a
+stored whole-file payload into a single canonical allocation
+([`construction/bytes.rs`](../../../../core/crates/layerfs-content/src/file/construction/bytes.rs)).
 
 ### Reads and views
 
