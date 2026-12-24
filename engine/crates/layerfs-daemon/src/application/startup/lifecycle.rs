@@ -368,8 +368,14 @@ impl Application {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let (status, session) = self.observation(&state);
+        let (mut status, session) = self.observation(&state);
         drop(state);
+        // The reserved slot closes after one request, so the caller is told
+        // now: what it would send after that could not be told from a
+        // request that was lost.
+        if class == SlotClass::Reserved && status.phase == DaemonPhase::ControlReady {
+            status.phase = DaemonPhase::Recovery;
+        }
         Ok(finished(status, session))
     }
     /// The bounded retained-failure store, pruned at this observation.

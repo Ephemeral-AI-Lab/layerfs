@@ -79,6 +79,29 @@ fn every_store_session_round_trips_as_one_byte_before_the_build() {
     }
 }
 
+/// A daemon that is ready says so for an ordinary connection (4) and for one
+/// on its reserved slot (5), with the same facts; no other phase follows.
+#[test]
+fn a_ready_daemon_says_when_a_connection_is_on_its_reserved_slot() {
+    let trailing = |bytes: &mut Vec<u8>| {
+        bytes.push(StoreSession::Open as u8);
+        bytes.extend_from_slice(&blob(&build().to_text()));
+    };
+    let mut expected = answer(StoreSession::Open);
+    if let Reply::Hello(status) = &mut expected.reply {
+        status.phase = DaemonPhase::Recovery;
+    }
+    let mut bytes = before_trailing(5, ["3.50.4", "postgresql/17.6"]);
+    trailing(&mut bytes);
+    assert_eq!(expected.encode().unwrap(), bytes);
+    assert_eq!(Answer::decode(&bytes).unwrap(), expected);
+    for (phase, versions) in [(5, ["", ""]), (6, ["3.50.4", "postgresql/17.6"])] {
+        let mut bytes = before_trailing(phase, versions);
+        trailing(&mut bytes);
+        assert!(Answer::decode(&bytes).is_err(), "{phase}");
+    }
+}
+
 #[test]
 fn an_unknown_store_session_byte_or_a_trailing_byte_is_refused() {
     for bad in [6u8, 7, 0x80, 0xff] {
