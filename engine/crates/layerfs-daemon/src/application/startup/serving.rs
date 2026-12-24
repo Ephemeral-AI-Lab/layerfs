@@ -213,8 +213,9 @@ mod linux {
         .map_err(|failure| io::Error::other(failure.to_string()))
     }
     /// The command identity must never open the FUSE device. The deployment
-    /// supplies the daemon's own device node; one attempt narrows it to its
-    /// owner before control readiness. A node the daemon does not own, or one
+    /// supplies the daemon's own device node (a namespaces Sandbox makes one,
+    /// already 0600); one attempt narrows it to its owner before control
+    /// readiness. A node the daemon does not own, or one
     /// that stays reachable, refuses startup rather than serving unprotected.
     fn device() -> io::Result<()> {
         let path = Path::new("/dev/fuse");

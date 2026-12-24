@@ -392,7 +392,8 @@ environment
                                                  and starts the commands
           helper init-inner --spec <spec>          PID 1 of the namespace
             overlay(lower = image, upper/work = the Sandbox's), /proc,
-            /dev (fuse null zero full random urandom tty, pts, shm), /tmp,
+            /dev (fuse, a 0600 node of its own; null zero full random
+            urandom tty, bound from the machine's; pts, shm), /tmp,
             the Sandbox directory at /layerfs/daemon, each Bind at its guest
             path, the directory's tmp/ at /layerfs/home, the runtime layer
             read-only at /layerfs/tools, a tmpfs at /layerfs/workspaces,
