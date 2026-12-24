@@ -1,13 +1,13 @@
 WITH RECURSIVE src AS MATERIALIZED (
 SELECT n.*,EXISTS (SELECT 1 FROM object_location x WHERE x.object_id=n.i OFFSET 0) AS lost 
 FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bytea[],$20::bigint[],$21::bigint[],$22::bigint[],$23::bigint[]) n(i,r,l,p,g,c,b,bp,bg,bc,d)), 
-lists(i,a,d) AS (
+lists(i,a,d,b) AS (
 SELECT s.i,CASE WHEN s.b IS NULL THEN ''::bytea ELSE (SELECT CASE WHEN w.p<>s.bp OR w.g<>s.bg OR w.c<>s.bc THEN ln(-1-w.g)::text::bytea ELSE ancestor_entry(w.z,w.g,w.c,w.m)||w.a END FROM (
 SELECT x.pack_id AS p,((x.pack_id-s.p)<<1)#((x.pack_id-s.p)>>63) AS z,x.group_number::bigint AS g,x.record_number::bigint AS c,x.canonical_length::bigint-1 AS m,x.ancestors AS a 
-FROM object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1 
+FROM object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1,s.b 
 FROM src s WHERE NOT s.lost AND (s.b IS NULL OR NOT EXISTS (SELECT 1 FROM src t WHERE t.i=s.b AND NOT t.lost)) 
 UNION ALL 
-SELECT s.i,ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src t ON t.i=l.i JOIN src s ON s.b=t.i AND NOT s.lost, 
+SELECT s.i,ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1,NULL::bytea FROM lists l JOIN src t ON t.i=l.i JOIN src s ON s.b=t.i AND NOT s.lost, 
 LATERAL (SELECT ((t.p-s.p)<<1)#((t.p-s.p)>>63) AS z,t.g,t.c,t.l-1 AS m OFFSET 0) e WHERE l.d<64), 
 ins AS (
 INSERT INTO object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) 
@@ -29,8 +29,11 @@ released AS (UPDATE store_policy SET next_ordinal=$11::bigint WHERE $13::boolean
 signed AS (INSERT INTO content_signature(slot,stamp,object_id,signature) 
 SELECT * FROM unnest($14::bigint[],$15::bigint[],$16::bytea[],$17::bytea[]) 
 ON CONFLICT(slot) DO UPDATE SET stamp=excluded.stamp,object_id=excluded.object_id,signature=excluded.signature 
-WHERE excluded.stamp>=content_signature.stamp) 
+WHERE excluded.stamp>=content_signature.stamp), 
+gone AS (SELECT count(*) AS n FROM lists l WHERE l.a IS NULL AND l.b IS NOT NULL 
+AND NOT EXISTS (SELECT 1 FROM object_location x WHERE x.object_id=l.b OFFSET 0)) 
 SELECT object_id FROM ins 
+UNION ALL SELECT width_bucket(0::float8,0::float8,1::float8,(-n)::int)::text::bytea FROM gone WHERE n>0 
 UNION ALL SELECT NULL::bytea WHERE (SELECT count(*) FROM values_)<>cardinality($9::bigint[]) 
 UNION ALL SELECT NULL::bytea WHERE EXISTS (SELECT 1 FROM unnest($16::bytea[]) s(i) 
 WHERE NOT EXISTS (SELECT 1 FROM unnest($1::bytea[]) b(i) WHERE b.i=s.i) 

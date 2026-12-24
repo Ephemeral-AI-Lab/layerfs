@@ -18,3 +18,4 @@ mod support;
 mod unsettled_bases;
 mod unsettled_not_sent;
 mod value_block_plans;
+mod vanished_bases;

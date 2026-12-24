@@ -86,6 +86,9 @@ pub fn sqlstate(code: &str) -> BackendError {
         // invalid_argument_for_logarithm: the row statements take that of a
         // negative number where a record's base is not where the Save read it.
         "2201E" => BackendError::BaseElsewhere,
+        // invalid_argument_for_width_bucket_function: the row statements take
+        // a bucket count below one where a record's base is not stored at all.
+        "2201G" => BackendError::LostBase,
         _ if code.starts_with("23") || code.starts_with("22") || code.starts_with("42") => {
             BackendError::Integrity
         }

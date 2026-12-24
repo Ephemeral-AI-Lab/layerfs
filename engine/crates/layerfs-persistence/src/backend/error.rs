@@ -71,6 +71,9 @@ pub enum BackendError {
     /// A delta record's base is not stored where the Save read it, so what the
     /// Save measured says nothing about the chain: refused whole (#1439).
     BaseElsewhere,
+    /// A publication's delta record names a base that is not stored, so nobody
+    /// could read it: refused whole, nothing stored.
+    LostBase,
     /// The outcome is not proven: the failure may have committed.
     Unknown,
 }
@@ -87,6 +90,8 @@ pub(crate) const DEEP_CHAIN: &str = "delta chain past its depth cap; nothing was
 /// The refusal of a record whose base lies elsewhere than it was read (#1439).
 pub(crate) const BASE_ELSEWHERE: &str =
     "delta base stored elsewhere than the Save read it; nothing was stored";
+/// The refusal of a publication on a base that was removed from outside.
+pub(crate) const LOST_BASE: &str = "delta base is no longer stored; nothing was stored";
 /// The refusal a schema version 1 SQLite Store gets at open.
 pub(crate) const SCHEMA_VERSION_1: &str =
     "schema version 1 Store (one row per inode value and binding hint, before #91): \
@@ -214,6 +219,9 @@ impl From<BackendError> for layerfs_storage::port::PersistenceError {
             BackendError::BaseElsewhere => Self::Refused {
                 status: BASE_ELSEWHERE.to_owned(),
             },
+            BackendError::LostBase => Self::Refused {
+                status: LOST_BASE.to_owned(),
+            },
             // §10: the definite out-of-space refusal, named explicitly so a
             // new variant cannot silently inherit a capacity verdict.
             BackendError::Capacity => Self::Refused {
@@ -240,6 +248,7 @@ impl From<BackendError> for layerfs_history::HistoryError {
             BackendError::Integrity => Self::Integrity("persistence"),
             BackendError::DeepChain => Self::Integrity(DEEP_CHAIN),
             BackendError::BaseElsewhere => Self::Integrity(BASE_ELSEWHERE),
+            BackendError::LostBase => Self::Integrity(LOST_BASE),
             BackendError::SchemaVersion1 => Self::Integrity(SCHEMA_VERSION_1),
             BackendError::SchemaVersion2 => Self::Integrity(SCHEMA_VERSION_2),
             BackendError::SchemaVersion3 => Self::Integrity(SCHEMA_VERSION_3),

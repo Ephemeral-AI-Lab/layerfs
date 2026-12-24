@@ -43,8 +43,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const BINDING: &[u8] = b"commit-batched-base-files";
-const CURSOR: [u8; 32] = [81; 32];
+pub(super) const BINDING: &[u8] = b"commit-batched-base-files";
+pub(super) const CURSOR: [u8; 32] = [81; 32];
 const PROJECT: &str = "f5";
 const DIRS: usize = 21;
 const SUBDIRS: usize = 10;

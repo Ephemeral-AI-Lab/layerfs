@@ -523,7 +523,10 @@ what holds `heads.rs` to that filter.
 On layouts 37 and 38 a pack is a `control` row plus one `pack_unit` row per
 group, so a selected group is read without the rest of the pack. Publication
 writes the pack (or its control and unit rows), `object_location ... ON
-CONFLICT DO NOTHING RETURNING`, `store_totals` when bytes were added,
+CONFLICT DO NOTHING RETURNING`, `store_totals` when bytes were added (the
+same `UPDATE` probes each delta base the publication did not insert and refuses
+the publication when one is not stored: its row was removed from outside while
+a Save remembered it),
 `inode_value_block` only where no stored block overlaps, the released ordinal
 tail (since #768 the tail past the 128 ordinals a keeping Storage handle
 keeps for its next Save; a publication of the kept ordinals alone, `BEGIN

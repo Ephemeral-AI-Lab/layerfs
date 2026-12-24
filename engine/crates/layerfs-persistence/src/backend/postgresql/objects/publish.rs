@@ -108,6 +108,13 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// [`BackendError::BaseElsewhere`]). The first holds a Save that counted right
 /// to the Store's cap; a count that is itself too small passes. The second
 /// looks at the direct base only.
+///
+/// `gone` refuses a row whose list is NULL although its base is named, when no
+/// location row stores that base (`2201G`, [`BackendError::LostBase`]): a Save
+/// can find one in memory after its row was removed from outside, and nobody
+/// could read a record on it. Only a row whose own base gives it a NULL list
+/// is looked at, one probe of the unique id key each, so a batch whose lists
+/// are all recorded pays none.
 pub(crate) const ROWS: &str = include_str!("../../../../sql/postgresql/metadata/publish_rows.sql");
 
 /// Where the Save measured each row's base, in three columns; NULL is not
