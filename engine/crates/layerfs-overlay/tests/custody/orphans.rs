@@ -1286,6 +1286,12 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         before_inodes + 1,
         "SETATTR must materialize the generation=-1 row first"
     );
+    let changed = db.source_inode(source, 40).unwrap().unwrap();
+    assert_eq!(
+        (changed.mode, changed.nlink, changed.size),
+        (0o600, 0, 256),
+        "the change is not in the row the removed file is read from"
+    );
 
     db.kernel_forget(mount, 40, 1).unwrap();
     maintain(&db);

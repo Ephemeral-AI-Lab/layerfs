@@ -19,7 +19,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{FileExt, MetadataExt},
+            fs::{FileExt, MetadataExt, PermissionsExt},
             process::CommandExt,
         },
     },
@@ -331,9 +331,28 @@ fn removed_references_keep_exact_state_without_open_custody() {
         }
         Err(error) => println!("KERNEL_REOPEN_REMOVED errno={:?}", errno(&error)),
     }
-    // fchmod names no handle to the daemon; the removed inode has no name.
-    let mode = Errno::result(unsafe { libc::fchmod(old.as_raw_fd(), 0o600) });
-    println!("KERNEL_FCHMOD_REMOVED result={mode:?}");
+    // A mode or time change names no handle to the daemon, and the removed
+    // inode has no name: the kernel's reference to it is enough.
+    old.set_permissions(fs::Permissions::from_mode(0o600))
+        .expect("chmod of a removed open file");
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    old.set_modified(time)
+        .expect("times of a removed open file");
+    let changed = old.metadata().unwrap();
+    assert_eq!(
+        (changed.mode() & 0o7777, changed.mtime(), changed.nlink()),
+        (0o600, 1_000_000, 0)
+    );
+    assert_eq!(forced(&old).unwrap().mode, changed.mode());
+    let left = root.join("left");
+    fs::create_dir(&left).unwrap();
+    let held = File::open(&left).unwrap();
+    fs::remove_dir(&left).unwrap();
+    held.set_permissions(fs::Permissions::from_mode(0o700))
+        .expect("chmod of a removed open directory");
+    assert_eq!(held.metadata().unwrap().mode() & 0o7777, 0o700);
+    missing(&left);
+    drop(held);
 
     drop((reference, directory, replaced, alias, writer, fresh, old));
     quiet(&h, ready.token);
