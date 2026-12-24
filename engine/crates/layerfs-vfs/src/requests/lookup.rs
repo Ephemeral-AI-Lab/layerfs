@@ -1,6 +1,7 @@
 //! LOOKUP/GETATTR/OPEN/OPENDIR share the existing atomic semantic plan.
-use crate::ports::mount::{
-    stale, BaseDemandFailed, Fenced, RequestServices, ServiceError, ServiceReply,
+use crate::ports::{
+    mount::{stale, BaseDemandFailed, Fenced, RequestServices, ServiceError, ServiceReply},
+    wait::wait,
 };
 use crate::{
     KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome, KernelReadValue,
@@ -112,7 +113,7 @@ impl ReadFailure {
     /// serial is stale. It holds nothing in the engine, so nothing is
     /// released and no job is submitted. Any other failure is returned
     /// unchanged.
-    pub async fn relinquish(self) -> Result<(), ReadFailure> {
+    pub fn relinquish(self) -> Result<(), ReadFailure> {
         if !self.fenced() && self.base_demand().is_none() && !self.stale() {
             return Err(self);
         }
@@ -120,7 +121,7 @@ impl ReadFailure {
     }
 }
 impl KernelRead {
-    pub async fn prepare(
+    pub fn prepare(
         services: Arc<dyn RequestServices>,
         mount: KernelMount,
         request: u64,
@@ -129,7 +130,7 @@ impl KernelRead {
         operation: KernelReadOperation,
     ) -> Result<Self, ReadFailure> {
         let mut custody = Custody::unowned(services, mount, request, protected, handle, operation);
-        let original = match custody.visit().await {
+        let original = match custody.visit() {
             Ok(original) => original,
             Err(reason) => return Err(ReadFailure::new(reason, custody)),
         };
@@ -155,7 +156,7 @@ impl KernelRead {
     }
     /// Reacquires one lookup and returns its exact engine owner for disposal
     /// if the export already adopted another reference or removed the entry.
-    pub async fn reacquire_leaf(
+    pub fn reacquire_leaf(
         services: Arc<dyn RequestServices>,
         mount: KernelMount,
         request: u64,
@@ -169,7 +170,7 @@ impl KernelRead {
             None,
             KernelReadOperation::ReacquireLeaf { serial },
         );
-        let original = match custody.visit().await {
+        let original = match custody.visit() {
             Ok(original) => original,
             Err(reason) => return Err(ReadFailure::new(reason, custody)),
         };
@@ -203,7 +204,7 @@ impl KernelRead {
     /// Called only after the single reply attempt and disposal of its payload.
     /// It drops the visit's receipt; nothing is released in the
     /// engine and the kernel's owners stay live.
-    pub async fn dispose(self) -> Result<(), ReadFailure> {
+    pub fn dispose(self) -> Result<(), ReadFailure> {
         drop(self);
         Ok(())
     }
@@ -238,21 +239,18 @@ impl Custody {
     /// afterwards. An undecided visit changed nothing; the base facts it
     /// asked for are read here, outside the owner, before the next visit.
     /// The visit that decides an OPEN or OPENDIR wrote its descriptor.
-    async fn visit(&mut self) -> Result<Arc<KernelReadOutcome>, ServiceError> {
+    fn visit(&mut self) -> Result<Arc<KernelReadOutcome>, ServiceError> {
         let mut facts = Arc::new(VisitFacts::default());
         loop {
             let started = std::time::Instant::now();
-            let receipt = self
-                .services
-                .observe_visit(
-                    self.mount,
-                    self.request,
-                    self.protected,
-                    self.handle,
-                    self.operation.clone(),
-                    facts.clone(),
-                )
-                .await;
+            let receipt = wait(self.services.observe_visit(
+                self.mount,
+                self.request,
+                self.protected,
+                self.handle,
+                self.operation.clone(),
+                facts.clone(),
+            ));
             crate::requests::phase::charge(crate::requests::phase::Phase::ReadVisit, started);
             let receipt = receipt?;
             let original = receipt.get().clone();
@@ -279,7 +277,7 @@ impl Custody {
             drop(receipt);
             // The receive worker running this request performs its provider read.
             let started = std::time::Instant::now();
-            let base = self.services.base().await?;
+            let base = wait(self.services.base())?;
             let result = Arc::make_mut(&mut facts).supply(&base, needs, None);
             drop(base); // Return the actual reader before another SQL wait.
             crate::requests::phase::charge(crate::requests::phase::Phase::ReadSupply, started);

@@ -27,6 +27,8 @@ pub struct MetadataState {
     pub next_ordinal: u64,
     pub registrations: Vec<Publication>,
     pub fail_register: Option<PersistenceError>,
+    /// Answer a publication with a malformed lost list and store nothing (#1439).
+    pub malformed_lost: bool,
 }
 impl Default for MetadataState {
     fn default() -> Self {
@@ -40,6 +42,7 @@ impl Default for MetadataState {
             next_ordinal: 1,
             registrations: Vec::new(),
             fail_register: None,
+            malformed_lost: false,
         }
     }
 }
@@ -193,6 +196,12 @@ impl PackPersistence for MemoryMetadata {
         let mut state = self.state.lock().unwrap();
         if let Some(error) = state.fail_register.take() {
             return Err(error);
+        }
+        if state.malformed_lost {
+            if let Some(row) = batch.objects.first() {
+                let id = row.object_id;
+                return Ok(Published { lost: vec![id, id] });
+            }
         }
         let mut next = state.clone();
         let mut lost = Vec::new();

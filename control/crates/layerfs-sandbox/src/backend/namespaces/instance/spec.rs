@@ -69,8 +69,8 @@ const RESOLVER: &str = "resolver";
 /// per processor: memory a thread frees then serves other threads instead of
 /// staying in one of dozens of arenas. Fewer costs speed: with eight busy
 /// Workspaces on eight processors, two arenas doubled the time of the same
-/// Commits and four added a fifth. And the fixed `mmap` threshold of every
-/// such process ([`heap::allocator_limits`]).
+/// Commits and four added a fifth. The other limits are every such process's
+/// ([`heap::allocator_limits`]).
 pub(crate) fn allocator_limits() -> String {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     heap::allocator_limits(processors.max(heap::ARENAS))

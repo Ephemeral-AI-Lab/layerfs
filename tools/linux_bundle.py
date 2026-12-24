@@ -127,6 +127,9 @@ ARCHES = {"arm64": "aarch64", "aarch64": "aarch64", "amd64": "x86_64", "x86_64":
 RUNTIME = "runtime"
 LOADERS = {"aarch64": "ld-linux-aarch64.so.1", "x86_64": "ld-linux-x86-64.so.2"}
 STATIC = {"bash": ("bash-static", "bin/bash-static"), "busybox": ("busybox-static", "bin/busybox")}
+# a package the three binaries link into themselves, named in `licenses/SOURCES`
+# instead of a runtime/ file
+LINKED = "binaries/linked-into"
 LICENSES = "licenses"
 # the runtime layer's written source offer (GPL-2.0 §3(b), GPL-3.0 §6(b), LGPL-2.1 §6(c)):
 # `licenses/SOURCES` names every Debian source package and version it was built from,
@@ -134,9 +137,11 @@ LICENSES = "licenses"
 SOURCES = "SOURCES"
 SNAPSHOT = "https://snapshot.debian.org"
 OFFER = """The Sandbox runtime layer (runtime/) of this LayerFS bundle holds unmodified
-binaries from Debian packages: each file below names its Debian package and
-the Debian source package and version it was built from. Their licences are in this
-folder (<package>.copyright); several are GPL or LGPL.
+binaries from Debian packages, and the bundle's layerfs, layerfs-daemon and
+layerfs-sandbox-helper link OpenSSL into themselves from the build image's Debian
+libssl-dev. Each entry below names its Debian package and the Debian source
+package and version it was built from. Their licences are in this folder
+(<package>.copyright); several are GPL or LGPL.
 
 Written offer. For at least three years after this bundle was published, the LayerFS
 maintainers will give anyone who asks a complete machine-readable copy of the
@@ -249,13 +254,18 @@ def target_volume(record):
     return name
 
 
-def docker_build(record, command, extra=(), network="none", root=False):
+def docker_build(record, command, extra=(), network="none", root=False, env=None):
     """`command` in the build image: the clone read-only at /work, its Linux target
     at /work/target and its Cargo home at /cargo-home. Cargo runs as this user, so
     what it writes in the clone is the user's; `root` is for apt and dpkg."""
     Path(record["cargo_home"]).mkdir(parents=True, exist_ok=True)
     volume = target_volume(record)
-    env = {**identity(record), "CARGO_HOME": "/cargo-home", "CARGO_TARGET_DIR": "/work/target"}
+    env = {
+        **identity(record),
+        "CARGO_HOME": "/cargo-home",
+        "CARGO_TARGET_DIR": "/work/target",
+        **(env or {}),
+    }
     user = [] if root else ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
     return [
         "docker",
@@ -416,11 +426,27 @@ def build(record, step, profile, timeout):
     """One package, in the clone's Linux target; records the inputs it built."""
     if not (Path(record["cargo_home"]) / "registry").is_dir():
         raise Refused("fetch the dependencies first: python3 tools/linux_bundle.py fetch")
+    # OpenSSL (`native-tls` on Linux) is linked into the three binaries only in
+    # this build, whose image's Debian `libssl-dev` archives stand alone: a
+    # process start then loads none of it. A build on a host links the system
+    # OpenSSL as before (Debian 13's archives need zlib; Fedora's live elsewhere).
+    static_openssl = {
+        "OPENSSL_STATIC": "1",
+        "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR": "/usr/lib/x86_64-linux-gnu",
+        "X86_64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR": "/usr/include",
+        "AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR": "/usr/lib/aarch64-linux-gnu",
+        "AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR": "/usr/include",
+    }
     before = inputs(record)
     command = cargo_command(step, profile, record["jobs"])
     receipt = operation(record, "bundle-" + step)
     started = time.monotonic()
-    execute(docker_build(record, command), record["repo"], timeout=timeout, log=receipt / "output.log")
+    execute(
+        docker_build(record, command, env=static_openssl),
+        record["repo"],
+        timeout=timeout,
+        log=receipt / "output.log",
+    )
     seconds = round(time.monotonic() - started, 1)
     if inputs(record) != before:
         raise Refused(f"the source changed while {step} built; build it again")
@@ -530,9 +556,18 @@ def sources_text(by_source):
         lines.append(f"{source} {version}")
         lines.append(f"  {snapshot_url(source, version)}")
         for package, files in sorted(binaries.items()):
-            lines.append(f"  {package}: " + ", ".join(sorted(files)))
+            if files == [LINKED]:
+                lines.append(f"  {package}: linked into " + ", ".join(BINARIES))
+            else:
+                lines.append(f"  {package}: " + ", ".join(sorted(files)))
         lines.append("")
     return "\n".join(lines)
+
+
+def upstream_version(version):
+    """A Debian version's upstream part: the epoch and the Debian revision out."""
+    version = version.split(":", 1)[-1]
+    return version.rsplit("-", 1)[0]
 
 
 def interpreter(path):
@@ -573,6 +608,15 @@ awk '$2 == "=>" && $3 ~ /^\// { print $1, $3 } $1 ~ /^\// { n = split($1, a, "/"
 cp /usr/bin/getent "$bin/getent"
 owner=$(dpkg -S "$(readlink -f /usr/bin/getent)" | head -n 1 | cut -d: -f1)
 echo "$owner" >> /export/.owners; printf 'bin/getent\t%s\n' "$owner" >> /export/.files
+# OpenSSL is linked into the three binaries (the build sets OPENSSL_STATIC):
+# the package that owns the archives is part of the bundle, its licence and
+# version with it. A build without a static archive records none.
+for archive in /usr/lib/*-linux-gnu/libssl.a; do
+  [ -f "$archive" ] || continue
+  owner=$(dpkg -S "$archive" 2>/dev/null | head -n 1 | cut -d: -f1)
+  [ -n "$owner" ] || continue
+  echo "$owner" >> /export/.owners; printf 'binaries/linked-into\t%s\n' "$owner" >> /export/.files
+done
 for pkg in $(sort -u /export/.owners); do
   cp "/usr/share/doc/$pkg/copyright" "/export/licenses/$pkg.copyright"
   dpkg-query -W -f='${Package}\t${Version}\t${source:Package}\t${source:Version}\n' "$pkg" >> /export/.sources
@@ -647,6 +691,23 @@ def runtime_layer(stage, arch_name, fetched):
         if not package or package not in built:
             raise Refused(f"runtime/{path} has no Debian package and source on record")
         by_source.setdefault(built[package], {}).setdefault(package, []).append(path)
+    # packages linked into the binaries themselves (static OpenSSL from the
+    # build image): their licences and sources travel with the bundle though
+    # no runtime/ file belongs to them
+    linked = {}
+    for path, package in sorted(owners.items()):
+        if path.startswith(RUNTIME + "/") or path.startswith("bin/") or not path.startswith("binaries/"):
+            continue
+        if package not in built:
+            raise Refused(f"{path} has no Debian package and source on record")
+        source, version = built[package]
+        linked[package] = {
+            "source": source,
+            "source_version": version,
+            "upstream": upstream_version(version),
+            "linked_into": list(BINARIES),
+        }
+        by_source.setdefault((source, version), {}).setdefault(package, []).append(path)
     versions = {}
     for source, version in by_source:
         if versions.setdefault(source, version) != version:
@@ -668,7 +729,7 @@ def runtime_layer(stage, arch_name, fetched):
         "packages": {p: v["version"] for p, v in fetched_record["packages"].items()},
         "sources": dict(sorted(versions.items())),
     }
-    return sandbox_runtime, files
+    return sandbox_runtime, files, linked
 
 
 def bundle_hash(files):
@@ -734,7 +795,9 @@ def seal(record, profile, image, dest, timeout):
         saved.unlink()
         # a guest and the docker worker read it as root through a mount
         (stage / ARCHIVE).chmod(0o644)
-        sandbox_runtime, layer = runtime_layer(stage, name.removeprefix("linux-"), runtime_dir(record))
+        sandbox_runtime, layer, linked = runtime_layer(
+            stage, name.removeprefix("linux-"), runtime_dir(record)
+        )
         files = {f: digest(stage / f) for f in (*BINARIES, ARCHIVE)}
         files.update(layer)
         manifest = {
@@ -746,6 +809,7 @@ def seal(record, profile, image, dest, timeout):
             "protocol": protocol(record["repo"]),
             "runtime": bundle_hash({f: files[f] for f in BINARIES}),
             "sandbox_runtime": sandbox_runtime,
+            "linked": linked,
             "saved_from": image,
             "source": {"head": now["head"], "dirty": now["dirty"], "sha256": now["sha256"]},
             "toolchain": TOOLCHAIN,

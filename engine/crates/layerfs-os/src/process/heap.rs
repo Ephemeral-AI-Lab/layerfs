@@ -6,7 +6,8 @@
 //! in the arena that held it, and a daemon's or a worker's threads spread
 //! those buffers over every arena: an idle daemon stayed at the peak of its
 //! largest Commit (780 MiB measured, against 30 MiB fresh). Each call that
-//! may have freed much is noted here ([`Quiet::note`]). One watcher thread
+//! may have freed much is noted here ([`Quiet::note`]), and each pause of the
+//! read-aheads behind a daemon's reads (layerfs-project#413). One watcher thread
 //! waits until no note came for [`QUIET`], then asks the allocator once to
 //! give every whole free page back ([`trim`]). Notes less than [`QUIET`]
 //! apart trim at most once per [`LONGEST`]; notes further apart trim after
@@ -25,17 +26,38 @@ use std::{
 pub const ARENAS: usize = 8;
 /// A block this large or larger is mapped on its own.
 const MAPPED: usize = 8 << 20;
+/// Free memory at the end of an arena's heap goes back once it is this large.
+const TRIMMED: usize = 512 << 10;
+/// How many freed blocks of one size a thread keeps for its next requests.
+const KEPT: usize = 16;
 
 /// The `GLIBC_TUNABLES` of such a process: at most `arenas` arenas, a number
 /// or the shell variable that holds it, and a fixed `mmap` threshold of
 /// [`MAPPED`], so a block that large (an encode region the pool no longer
 /// keeps) goes back to the machine when freed; left alone glibc raises the
 /// threshold past such a block once one is freed and keeps every later one.
+///
+/// Setting that threshold also stops glibc from moving the trim threshold,
+/// which stays at 128 KiB, less than the buffer of one 128 KiB read: where such
+/// a buffer lies at the end of an arena's heap, each request gave its memory
+/// back and faulted it in again, up to a third more instructions for reading a
+/// changed file. Whether it lies there is chance, different for each daemon.
+/// [`TRIMMED`] keeps it, and is the most an idle arena's heap keeps at its end.
+///
+/// And [`KEPT`] freed blocks of one size (up to 1 KiB) for each thread, where
+/// glibc keeps seven: a change of an overlay asks for four blocks of 1 KiB for
+/// each page it changes, SQLite's journal in memory, and frees them together,
+/// 12 to 20 for a write of 4 KiB. Each one past the kept ones goes through the
+/// arena. More of them save little more and cost memory: with 32, eight busy
+/// Workspaces kept 7 MiB more than with seven.
 pub fn allocator_limits(arenas: impl std::fmt::Display) -> String {
-    format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}")
+    format!(
+        "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}:\
+         glibc.malloc.trim_threshold={TRIMMED}:glibc.malloc.tcache_count={KEPT}"
+    )
 }
 
-/// How long no note must come before the heap is trimmed.
+/// How long nothing must be noted before the heap is trimmed.
 const QUIET: Duration = Duration::from_secs(2);
 /// The longest a trim waits after the first note, however busy the process.
 const LONGEST: Duration = Duration::from_secs(10);
@@ -48,7 +70,8 @@ pub struct Quiet {
 }
 
 impl Quiet {
-    /// Notes that a call which may have freed much memory ended.
+    /// Notes that a call which may have freed much memory ended, or that a
+    /// daemon's reads paused.
     pub fn note(&self) {
         if let Ok(mut count) = self.count.lock() {
             *count = count.wrapping_add(1);

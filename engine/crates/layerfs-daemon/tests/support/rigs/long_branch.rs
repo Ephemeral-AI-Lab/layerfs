@@ -302,15 +302,20 @@ impl Daemon {
         }
         (Sql::of(&all.writer), readers)
     }
-    /// Storage counts of the fixed read handles together.
+    /// Storage counts of the live pooled and control read handles together.
     pub fn reads(&self) -> Diagnostics {
         let mut total = Diagnostics::default();
-        for index in 0..self.opened.store.read_handles() {
+        for index in self
+            .opened
+            .reader_indices()
+            .into_iter()
+            .filter(|index| *index != usize::MAX)
+        {
             let one = self
                 .opened
                 .store
                 .reader_storage_diagnostics(index)
-                .expect("an idle reader");
+                .expect("an open pooled or control reader");
             total = plus(total, one);
         }
         total

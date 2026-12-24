@@ -1,118 +1,257 @@
 //! Bounded live garbage and generation-selective retirement, metadata first.
 use crate::{
     db::unsigned,
-    reclaim::{Item, OPERATION_RECORD, PAGE, STALE, STALE_PIECES, STEPS},
-    sql, Overlay, OverlayResult, StatementKind,
+    layers::Layer,
+    reclaim::{Item, Page, CELLS, OPERATION_RECORD, PAGE, STALE, STALE_PIECES, STEPS},
+    Overlay, OverlayResult, StatementKind,
 };
 
+// The limits of the statements below that read one page of keys, and of
+// `Page::asked`.
+const _: () = assert!(CELLS == 14 && PAGE.bytes == 65_536 && PAGE.rows == 64);
+/// The last name of a page of a generation's names: none when fewer are left.
+const NAMES_END: &str = "SELECT parent,name FROM fs_entry INDEXED BY fs_entry_capture
+    WHERE generation=?1 ORDER BY parent,name LIMIT 1 OFFSET ?2";
+const NAMES_DROP: &str = "DELETE FROM fs_entry INDEXED BY fs_entry_capture
+    WHERE generation=?1 AND (parent,name)<=(?2,?3)";
+const NAMES_DROP_ALL: &str = "DELETE FROM fs_entry INDEXED BY fs_entry_capture WHERE generation=?1";
+/// Whether any file from serial ?1 to ?2 has a digest or a predecessor row.
+const FACTS: &str = "SELECT EXISTS(SELECT 1 FROM fs_digest WHERE inode>=?1 AND inode<=?2),
+    EXISTS(SELECT 1 FROM fs_predecessor WHERE inode>=?1 AND inode<=?2)";
+/// `sql::DIGEST_DROP_UNPINNED` for the inode rows of generation ?1 from ?2 to
+/// ?3, before they go.
+const DIGESTS_DROP: &str = "DELETE FROM fs_digest WHERE inode IN(SELECT inode FROM fs_inode
+    INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>=?2 AND inode<=?3)
+    AND NOT EXISTS(SELECT 1 FROM fs_inode i WHERE i.inode=fs_digest.inode
+    AND i.generation<>?1 AND i.sequence=fs_digest.sequence)";
+/// `sql::PREDECESSOR_DROP_ROWLESS` for the same rows, before they go.
+const PREDECESSORS_DROP: &str =
+    "DELETE FROM fs_predecessor WHERE inode IN(SELECT inode FROM fs_inode
+    INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>=?2 AND inode<=?3)
+    AND NOT EXISTS(SELECT 1 FROM fs_inode i WHERE i.inode=fs_predecessor.inode
+    AND i.generation<>?1)";
+const INODES_DROP: &str = "DELETE FROM fs_inode INDEXED BY fs_inode_capture
+    WHERE generation=?1 AND inode>=?2 AND inode<=?3";
+
+/// A layer's cells after ?3 and before ?5 with their stamps, the last first:
+/// one page if that has an older stamp than ?4, the layer's own, and else as
+/// many rows as a step may look at.
+const STALE_PAGE: &str = "SELECT cell_offset,epoch,length(data)+ifnull(length(validity),0)
+    FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>?3 AND cell_offset<?5
+    ORDER BY cell_offset DESC
+    LIMIT ifnull((SELECT CASE WHEN epoch<?4 THEN min(14,65536/length(data)+1) ELSE 64 END
+    FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>?3 AND cell_offset<?5
+    ORDER BY cell_offset DESC LIMIT 1),0)";
+const STALE_DROP: &str = "DELETE FROM fs_data
+    WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<=?4";
+
+/// A row of a retired generation: its serial, then its offset or depth.
+type Key = (i64, i64);
+/// What a step took from one table.
+#[derive(Default)]
+struct Taken {
+    rows: usize,
+    /// What its rows take of the page's bytes.
+    held: usize,
+    bytes: u64,
+    next: Then,
+}
+/// Where the step goes after what it took from a table.
+#[derive(Default, PartialEq, Eq)]
+enum Then {
+    /// The page is spent.
+    #[default]
+    Stop,
+    /// The table gave all it was asked for, and may have more.
+    Again,
+    /// The generation has no row left in the table behind the cursor.
+    Next,
+}
+
 impl Overlay {
+    /// One step of retiring an installed generation. Its tables are emptied
+    /// one after the other in key order, and one page bounds what the step
+    /// takes from all of them: a small generation goes in one step. A table
+    /// tells the keys of its page, and one statement deletes from the first
+    /// to the last of them. What is deleted needs no cursor; the item's moves
+    /// only past rows an orphan still reads, which its own release retires.
     pub(crate) fn retire_generation(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
-        let gen = item.target;
-        let mut bytes = 0;
-        let count = match item.phase {
+        let from = (item.phase, (item.cursor, item.aux));
+        let (mut phase, mut cursor) = from;
+        let mut page = PAGE;
+        let (mut rows, mut bytes) = (0, 0);
+        // An engine that never wrote a piece has none to retire.
+        let tables = if self.pieces_seen.get() { 5 } else { 4 };
+        while phase < tables && page.rows != 0 {
+            let taken = match phase {
+                2 => self.retire_names(item.target, page)?,
+                _ => self.retire_rows(phase, item.target, &mut cursor, page)?,
+            };
+            page.rows -= taken.rows;
+            page.bytes -= taken.held;
+            rows += taken.rows as u64;
+            bytes += taken.bytes;
+            match taken.next {
+                Then::Stop => break,
+                Then::Again if phase == 0 && page.spent() => break,
+                Then::Again => {}
+                Then::Next => (phase, cursor) = (phase + 1, (0, -1)),
+            }
+        }
+        let done = phase >= tables;
+        if done {
+            self.finish_item(item)?;
+        } else if (phase, cursor) != from {
+            self.advance_item(item, phase, cursor.0, cursor.1, &[])?;
+        }
+        Ok((rows, bytes, done))
+    }
+    /// One table's part of a step: cells, shrink rows, inode rows or pieces.
+    fn retire_rows(
+        &self,
+        phase: i64,
+        gen: i64,
+        cursor: &mut Key,
+        page: Page,
+    ) -> OverlayResult<Taken> {
+        let (select, most) = match phase {
+            0 => (
+                "SELECT inode,cell_offset,length(data)+ifnull(length(validity),0)
+                FROM fs_data INDEXED BY fs_data_generation
+                WHERE generation=?1 AND (inode,cell_offset)>(?2,?3)
+                ORDER BY inode,cell_offset
+                LIMIT ifnull((SELECT min(14,65536/length(data)+1)
+                FROM fs_data INDEXED BY fs_data_generation
+                WHERE generation=?1 AND (inode,cell_offset)>(?2,?3)
+                ORDER BY inode,cell_offset LIMIT 1),0)",
+                CELLS,
+            ),
+            1 => (
+                "SELECT inode,depth,0 FROM fs_truncate INDEXED BY fs_truncate_generation
+                WHERE generation=?1 AND (inode,depth)>(?2,?3) ORDER BY inode,depth LIMIT 64",
+                PAGE.rows,
+            ),
+            // An inode row has no second key: the cursor's stands for it.
+            3 => (
+                "SELECT inode,?3,0 FROM fs_inode INDEXED BY fs_inode_capture
+                WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT 64",
+                PAGE.rows,
+            ),
+            _ => (
+                "SELECT inode,file_offset,0 FROM fs_data_ref
+                WHERE generation=?1 AND (inode,file_offset)>(?2,?3)
+                ORDER BY inode,file_offset LIMIT 64",
+                PAGE.rows,
+            ),
+        };
+        let most = most.min(page.rows);
+        let found = self.query_rows(
+            (StatementKind::Reclaim, select),
+            &[&gen, &cursor.0, &cursor.1],
+            24,
+            most,
+            |r| Ok(((r.get(0)?, r.get(1)?), unsigned(r, 2)?)),
+        )?;
+        let first = found.first().map_or(0, |row: &(Key, u64)| row.1);
+        let (rows, held, most) = match phase {
+            // One page of payload, however wide its rows are.
             0 => {
-                let rows=self.query(StatementKind::Reclaim,"SELECT inode,cell_offset,length(data)+ifnull(length(validity),0)
-                    FROM fs_data INDEXED BY fs_data_generation WHERE generation=?1 AND (inode,cell_offset)>(?2,?3)
-                    ORDER BY inode,cell_offset LIMIT 14", &[&gen,&item.cursor,&item.aux],32,
-                    |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,unsigned(r,2)?)))?;
-                // One page of cells, however wide the rows that hold them.
-                let rows = &rows[..PAGE.fit(rows.iter().map(|row| row.2)).0];
-                for (serial, cell, size) in rows {
-                    if self.orphan_holds(*serial, gen)? {
-                        continue;
-                    }
-                    self.execute(
-                        StatementKind::Reclaim,
-                        sql::CELL_DROP,
-                        &[serial, &gen, cell],
-                        32,
-                    )?;
-                    bytes += size;
+                let (rows, held) = page.fit(found.iter().map(|row| row.1));
+                (rows, held, most.min(Page::asked(first)))
+            }
+            _ => (found.len(), 0, most),
+        };
+        let mut taken = Taken {
+            rows,
+            held,
+            bytes: 0,
+            next: match rows {
+                _ if rows < found.len() => Then::Stop,
+                _ if rows < most => Then::Next,
+                _ => Then::Again,
+            },
+        };
+        // Rows an orphan reads stay, and part the page's range.
+        let mut run: Option<(Key, Key)> = None;
+        for (key, size) in &found[..rows] {
+            if self.orphan_holds(key.0, gen)? {
+                if let Some(run) = run.take() {
+                    self.retire_run(phase, gen, run)?;
                 }
-                if let Some((serial, cell, _)) = rows.last() {
-                    self.advance_item(item, 0, *serial, *cell, &[])?
-                }
-                rows.len()
+                *cursor = *key;
+            } else {
+                run = Some((run.map_or(*key, |run| run.0), *key));
+                taken.bytes += size;
+            }
+        }
+        if let Some(run) = run {
+            self.retire_run(phase, gen, run)?;
+        }
+        Ok(taken)
+    }
+    /// Deletes the rows from one key of a page to another.
+    fn retire_run(&self, phase: i64, gen: i64, (from, to): (Key, Key)) -> OverlayResult<()> {
+        let delete = match phase {
+            0 => {
+                "DELETE FROM fs_data INDEXED BY fs_data_generation WHERE generation=?1
+                AND (inode,cell_offset)>=(?2,?3) AND (inode,cell_offset)<=(?4,?5)"
             }
             1 => {
-                let rows = self.query(
-                    StatementKind::Reclaim,
-                    "SELECT inode,depth FROM fs_truncate INDEXED BY fs_truncate_generation
-                    WHERE generation=?1 AND (inode,depth)>(?2,?3) ORDER BY inode,depth LIMIT 64",
-                    &[&gen, &item.cursor, &item.aux],
-                    32,
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-                )?;
-                for (serial, depth) in &rows {
-                    if self.orphan_holds(*serial, gen)? {
-                        continue;
-                    }
-                    self.execute(
-                        StatementKind::Reclaim,
-                        "DELETE FROM fs_truncate WHERE inode=?1 AND generation=?2 AND depth=?3",
-                        &[serial, &gen, depth],
-                        32,
-                    )?;
-                }
-                if let Some((serial, depth)) = rows.last() {
-                    self.advance_item(item, 1, *serial, *depth, &[])?
-                }
-                rows.len()
+                "DELETE FROM fs_truncate INDEXED BY fs_truncate_generation WHERE generation=?1
+                AND (inode,depth)>=(?2,?3) AND (inode,depth)<=(?4,?5)"
             }
-            2 => {
-                let rows = self.query(
-                    StatementKind::Reclaim,
-                    "SELECT parent,name FROM fs_entry INDEXED BY fs_entry_capture
-                    WHERE generation=?1 AND (parent,name)>(?2,?3) ORDER BY parent,name LIMIT 64",
-                    &[&gen, &item.cursor, &item.name],
-                    24 + item.name.len() as u64,
-                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )?;
-                for (parent, name) in &rows {
-                    self.execute(
-                        StatementKind::Reclaim,
-                        sql::DIRECTORY_ENTRY_DROP,
-                        &[parent, name, &gen],
-                        24 + name.len() as u64,
-                    )?;
-                    bytes += name.len() as u64;
-                }
-                if let Some((parent, name)) = rows.last() {
-                    self.advance_item(item, 2, *parent, -1, name)?
-                }
-                rows.len()
-            }
-            3 => {
-                let rows = self.query(
-                    StatementKind::Reclaim,
-                    "SELECT inode FROM fs_inode INDEXED BY fs_inode_capture
-                    WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT 64",
-                    &[&gen, &item.cursor],
-                    24,
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for serial in &rows {
-                    if self.orphan_holds(*serial, gen)? {
-                        continue;
-                    }
-                    self.drop_inode(StatementKind::Reclaim, *serial, gen)?;
-                }
-                if let Some(serial) = rows.last() {
-                    self.advance_item(item, 3, *serial, -1, &[])?
-                }
-                rows.len()
-            }
-            // An engine that never wrote a piece has none to retire.
-            4 if self.pieces_seen.get() => self.retire_pieces(item, 4)?,
+            3 => return self.retire_inodes(gen, from.0, to.0),
             _ => {
-                self.finish_item(item)?;
-                return Ok((0, 0, true));
+                "DELETE FROM fs_data_ref WHERE generation=?1
+                AND (inode,file_offset)>=(?2,?3) AND (inode,file_offset)<=(?4,?5)"
             }
         };
-        if count == 0 {
-            self.advance_item(item, item.phase + 1, 0, -1, &[])?
+        let kind = StatementKind::Reclaim;
+        self.execute(kind, delete, &[&gen, &from.0, &from.1, &to.0, &to.1], 40)?;
+        Ok(())
+    }
+    /// `drop_inode` for the inode rows of one page, from serial `from` to
+    /// `to`. Other generations may hold any number of files between them, so
+    /// the digests and predecessors that go are named by the page's rows.
+    fn retire_inodes(&self, gen: i64, from: i64, to: i64) -> OverlayResult<()> {
+        let kind = StatementKind::Reclaim;
+        let (digests, predecessors) = self
+            .query(kind, FACTS, &[&from, &to], 16, |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .pop()
+            .unwrap_or((false, false));
+        if digests {
+            self.execute(kind, DIGESTS_DROP, &[&gen, &from, &to], 24)?;
         }
-        Ok((count as u64, bytes, false))
+        if predecessors {
+            self.execute(kind, PREDECESSORS_DROP, &[&gen, &from, &to], 24)?;
+        }
+        self.execute(kind, INODES_DROP, &[&gen, &from, &to], 24)?;
+        Ok(())
+    }
+    /// The names' part of a step. No orphan reads one, so only the last of
+    /// the page is read.
+    fn retire_names(&self, gen: i64, page: Page) -> OverlayResult<Taken> {
+        let kind = StatementKind::Reclaim;
+        let end = self.query(kind, NAMES_END, &[&gen, &(page.rows as i64 - 1)], 16, |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let rows = match end.first() {
+            Some((parent, name)) => {
+                let bound = 16 + name.len() as u64;
+                self.execute(kind, NAMES_DROP, &[&gen, parent, name], bound)?
+            }
+            None => self.execute(kind, NAMES_DROP_ALL, &[&gen], 8)?,
+        };
+        Ok(Taken {
+            rows: rows as usize,
+            next: match end.is_empty() {
+                true => Then::Next,
+                false => Then::Stop,
+            },
+            ..Taken::default()
+        })
     }
     pub(crate) fn clean_live_item(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         if item.kind == OPERATION_RECORD {
@@ -121,80 +260,118 @@ impl Overlay {
         let layer = self
             .layers(item.resource, item.target, item.target - 1)?
             .pop();
-        let mut bytes = 0;
-        let count = if item.kind == STALE {
-            let rows=self.query(StatementKind::Reclaim,"SELECT cell_offset,epoch,length(data)+ifnull(length(validity),0)
-                FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>?3 ORDER BY cell_offset LIMIT 14",
-                &[&item.resource,&item.target,&item.cursor],32,
-                |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,unsigned(r,2)?)))?;
-            let rows = &rows[..PAGE.fit(rows.iter().map(|row| row.2)).0];
-            for (cell, stamp, size) in rows {
-                let stale = match layer {
-                    Some(ref layer) => self.stale(item.resource, layer, *cell, *stamp)?,
-                    None => true,
-                };
-                if stale {
-                    self.execute(StatementKind::Reclaim,"DELETE FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset=?3 AND epoch=?4",
-                        &[&item.resource,&item.target,cell,stamp],40)?;
-                    bytes += size;
-                }
-            }
-            if let Some((cell, _, _)) = rows.last() {
-                self.advance_item(item, item.phase, *cell, -1, &[])?
-            }
-            rows.len()
-        } else {
-            debug_assert_eq!(item.kind, STEPS);
-            let floor = layer.map_or(0, |layer| layer.height).max(item.cursor);
-            let rows = self.query(
-                StatementKind::Reclaim,
-                "SELECT depth FROM fs_truncate
-                WHERE inode=?1 AND generation=?2 AND depth>?3 ORDER BY depth LIMIT 64",
-                &[&item.resource, &item.target, &floor],
-                32,
-                |r| r.get::<_, i64>(0),
-            )?;
-            for depth in &rows {
-                self.execute(
-                    StatementKind::Reclaim,
-                    "DELETE FROM fs_truncate WHERE inode=?1 AND generation=?2 AND depth=?3",
-                    &[&item.resource, &item.target, depth],
-                    32,
-                )?;
-            }
-            if let Some(depth) = rows.last() {
-                self.advance_item(item, item.phase, *depth, -1, &[])?
-            }
-            rows.len()
-        };
-        if count == 0 {
+        if item.kind == STALE {
+            return self.clean_stale(item, layer);
+        }
+        debug_assert_eq!(item.kind, STEPS);
+        let floor = layer.map_or(0, |layer| layer.height).max(item.cursor);
+        let count = self.drop_layer_steps((item.resource, item.target), floor, PAGE.rows)?;
+        let done = count < PAGE.rows as u64;
+        if done {
             self.finish_item(item)?
         }
-        Ok((count as u64, bytes, count == 0))
+        Ok((count, 0, done))
     }
-    fn clean_operation_record(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
-        let (count, bytes) = self.delete_indexed_operation_record(item.resource)?;
-        if count == 0 {
-            self.finish_item(item)?;
+    /// One page of the cells beyond a shrink.
+    fn clean_stale(&self, item: &Item, layer: Option<Layer>) -> OverlayResult<(u64, u64, bool)> {
+        // No row of a layer that is gone lives.
+        let now = layer.map_or(i64::MAX, |layer| layer.epoch);
+        let (serial, gen, below) = (item.resource, item.target, item.below());
+        let within: [&dyn rusqlite::ToSql; 5] = [&serial, &gen, &item.cursor, &now, &below];
+        let rows = self.query(StatementKind::Reclaim, STALE_PAGE, &within, 40, |r| {
+            Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?))
+        })?;
+        let asked = match rows.first() {
+            Some((_, stamp, size)) if *stamp < now => Page::asked(*size),
+            _ => PAGE.rows,
+        };
+        self.drop_hidden(item, layer, (&rows, asked), STALE_DROP)
+    }
+    /// Goes through rows of a layer beyond a shrink, from the last one down:
+    /// `(offset, stamp, stored bytes)`, as many as were `asked` for or all
+    /// there are. Those it hid are deleted, neighbours with one run of `drop`,
+    /// and take the page's bytes. The others were written since: they are only
+    /// looked at, and the next step goes on below them (`Item::below`). A file
+    /// written again from its start takes over the rows it lost; so it meets
+    /// the cleanup once instead of running beside it.
+    pub(crate) fn drop_hidden(
+        &self,
+        item: &Item,
+        layer: Option<Layer>,
+        (rows, asked): (&[(i64, i64, u64)], usize),
+        drop: &str,
+    ) -> OverlayResult<(u64, u64, bool)> {
+        let (serial, gen) = (item.resource, item.target);
+        let drop_run = |run: Option<(i64, i64)>| match run {
+            Some((from, to)) => {
+                let kind = StatementKind::Reclaim;
+                self.execute(kind, drop, &[&serial, &gen, &from, &to], 32)
+            }
+            None => Ok(0),
+        };
+        let (mut page, mut below, mut bytes, mut run) = (PAGE, item.below(), 0, None);
+        let (mut seen, mut newest) = (0, None);
+        for (offset, stamp, size) in rows {
+            let hidden = match layer {
+                None => true,
+                Some(ref layer) if *stamp == layer.epoch || layer.height == 0 => false,
+                Some(ref layer) => {
+                    // The newest live step decides every row beyond its
+                    // boundary: it is read once.
+                    let (boundary, epoch) = match newest {
+                        Some(step) => step,
+                        None => *newest.insert(self.step(serial, gen, layer.height)?),
+                    };
+                    match *offset >= boundary {
+                        true => *stamp < epoch,
+                        false => self.stale(serial, layer, *offset, *stamp)?,
+                    }
+                }
+            };
+            if hidden {
+                if *size != 0 {
+                    let (fit, held) = page.fit([*size].into_iter());
+                    if fit == 0 {
+                        break;
+                    }
+                    page.bytes -= held;
+                }
+                run = Some((*offset, run.map_or(*offset, |(_, to)| to)));
+                bytes += size;
+            } else {
+                drop_run(run.take())?;
+                below = *offset;
+            }
+            seen += 1;
         }
-        Ok((count, bytes, count == 0))
+        drop_run(run)?;
+        let done = seen == rows.len() && seen < asked;
+        if done {
+            self.finish_item(item)?;
+        } else if below != item.below() {
+            self.advance_item(item, item.phase, item.cursor, below, &[])?;
+        }
+        Ok((seen as u64, bytes, done))
     }
-    /// Queues the cleanup of what one shrink hid: cells, superseded steps
-    /// and, for a layer that holds pieces, its pieces beyond the boundary.
+    /// Queues the cleanup of what one shrink hid: cells, for a layer that
+    /// holds pieces its pieces beyond the boundary, and the steps above depth
+    /// `steps` if the shrink superseded more than the one it replaced.
     pub(crate) fn schedule_shrink(
         &self,
         serial: i64,
         (gen, referenced): (i64, bool),
         boundary: i64,
-        height: i64,
+        steps: Option<i64>,
     ) -> OverlayResult<()> {
         let pieces = referenced.then_some((STALE_PIECES, boundary - 1));
-        for (kind, cursor) in [(STALE, boundary - 1), (STEPS, height)]
+        let steps = steps.map(|depth| (STEPS, depth));
+        for (kind, cursor) in [(STALE, boundary - 1)]
             .into_iter()
+            .chain(steps)
             .chain(pieces)
         {
             self.execute(StatementKind::Reclaim,"INSERT INTO cleanup_task(kind,resource,target,cursor) VALUES(?1,?2,?3,?4)
-                ON CONFLICT(kind,resource,target) DO UPDATE SET cursor=min(cursor,excluded.cursor),ready=1",
+                ON CONFLICT(kind,resource,target) DO UPDATE SET cursor=min(cursor,excluded.cursor),aux=-1,ready=1",
                 &[&kind,&serial,&gen,&cursor],40)?;
         }
         self.maintenance_ready.set(true);

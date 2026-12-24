@@ -8,3 +8,4 @@ mod inode;
 mod stale;
 mod timestamps;
 mod visit;
+mod wait;

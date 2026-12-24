@@ -8,22 +8,44 @@ use crate::{
     READ_WINDOW, RUN_BYTES,
 };
 use rusqlite::types::ValueRef;
+use std::{collections::VecDeque, ops::ControlFlow};
 
 const CELL: u64 = CELL_BYTES as u64;
 const RUN: u64 = RUN_BYTES as u64;
-/// Rows one shapes-only unit may join; a fixed bound on its statements.
-const SHAPE_ROWS: usize = 64;
+/// Metadata rows after which a job starts no further unit, those of one
+/// shapes-only unit and those of one statement; a fixed bound on each.
+const JOB_ROWS: usize = 64;
+
+/// What the units of one job share.
+#[derive(Default)]
+pub(crate) struct RunJob {
+    /// Rows of each layer read and not yet used.
+    rows: [LayerRows; 4],
+    /// Payload bytes of the units so far; the job holds one [`READ_WINDOW`].
+    payload: usize,
+}
+#[derive(Default)]
+struct LayerRows {
+    ahead: VecDeque<(CellMetadata, i64)>,
+    /// The layer holds no row after them.
+    ended: bool,
+}
 
 impl Overlay {
-    /// Consume at most one metadata row per relevant retained layer (the
-    /// existing at-most-four layer invariant), plus the newest layer's
+    /// The units of a captured file from `cursor` on, in order: each goes on
+    /// where the one before it ends, and the next call where the last one
+    /// does. A job ends with the file, after [`JOB_ROWS`] metadata rows, or
+    /// when one [`READ_WINDOW`] of payload has no room for another row.
+    ///
+    /// A unit consumes at most one metadata row per relevant retained layer
+    /// (the existing at-most-four layer invariant), plus the newest layer's
     /// following dense rows of a dense run (`local_shape`). Stale rows return
     /// continuation; their original indexed seek positions survive later
     /// windows/gaps.
-    pub fn captured_run_step(
+    pub fn captured_runs(
         &self,
         mut cursor: CapturedRunCursor,
-    ) -> OverlayResult<CapturedRunReply> {
+    ) -> OverlayResult<Vec<CapturedRunReply>> {
         self.check_captured_reader(cursor.reader)?;
         let reader = cursor.reader;
         let serial = integer(cursor.serial)?;
@@ -52,18 +74,43 @@ impl Overlay {
             cursor.layer_count = Some(layers.len());
             cursor.generations = generations;
         }
+        let mut job = RunJob::default();
+        let mut replies = Vec::new();
+        let mut rows = 0;
+        loop {
+            let reply = self.captured_unit(serial, &layers, cursor, &mut job)?;
+            rows += reply.work.metadata_rows;
+            if let CapturedRunStep::Window { read, .. } = &reply.step {
+                job.payload += read.data.len();
+            }
+            let next = reply.step.next();
+            replies.push(reply);
+            match next {
+                Some(next) if rows < JOB_ROWS as u64 && job.payload + RUN_BYTES <= READ_WINDOW => {
+                    cursor = next;
+                }
+                _ => return Ok(replies),
+            }
+        }
+    }
+    fn captured_unit(
+        &self,
+        serial: i64,
+        layers: &[Layer],
+        mut cursor: CapturedRunCursor,
+        job: &mut RunJob,
+    ) -> OverlayResult<CapturedRunReply> {
         let mut work = CapturedRunWork::default();
         if cursor.at == cursor.size {
             return Ok(reply(CapturedRunStep::End, work));
         }
         if layers.iter().any(|layer| layer.referenced) {
             // A layer holds pieces: the layers decide in order.
-            return self.captured_piece_step(serial, layers, cursor, work);
+            return self.captured_piece_step(serial, layers, cursor, work, job);
         }
-        let (needed, mut end, zero) = gap_bounds(&layers, cursor.at, cursor.size);
+        let (needed, mut end, zero) = gap_bounds(layers, cursor.at, cursor.size);
         for (slot, layer) in layers.iter().take(needed).enumerate() {
-            let probe = &mut cursor.probes[slot];
-            self.probe_cell(serial, layer, probe, cursor.at, &mut work)?;
+            self.probe_cell(serial, layer, slot, &mut cursor, &mut work, job)?;
         }
         if cursor.probes[..needed].iter().any(|probe| !probe.ready) {
             return Ok(reply(CapturedRunStep::Continue(cursor), work));
@@ -81,14 +128,14 @@ impl Overlay {
                 }
             }
         }
-        let step = if let Some(next) = self.local_shape(serial, &layers, cursor, &mut work)? {
+        let step = if let Some(next) = self.local_shape(serial, layers, cursor, &mut work, job)? {
             self.dense_step(serial, &layers[0], cursor, next)?
         } else if let Some(row_end) = window {
             let to = cursor.size.min(row_end);
             let mut read = self
-                .compose_layers(serial, cursor.at, (to - cursor.at) as u32, layers)?
+                .compose_layers(serial, cursor.at, (to - cursor.at) as u32, layers.to_vec())?
                 .ok_or(OverlayError::Invalid("captured run layers"))?;
-            read.base_root = Some(reader.capture().base_root);
+            read.base_root = Some(cursor.reader.capture().base_root);
             CapturedRunStep::Window {
                 read: Box::new(read),
                 next: cursor.advance(to),
@@ -113,23 +160,27 @@ impl Overlay {
 }
 
 impl Overlay {
-    /// Makes one layer's probe ready for byte `at`, or consumes one stale
-    /// row on the way: at most one metadata row. A ready probe holds the
+    /// Makes one layer's probe ready for the cursor's byte, or consumes one
+    /// stale row on the way: at most one metadata row. A ready probe holds the
     /// first live row of the layer that ends beyond the byte, or none.
     pub(crate) fn probe_cell(
         &self,
         serial: i64,
         layer: &Layer,
-        probe: &mut super::cursor::Probe,
-        at: u64,
+        slot: usize,
+        cursor: &mut CapturedRunCursor,
         work: &mut CapturedRunWork,
+        job: &mut RunJob,
     ) -> OverlayResult<()> {
+        let at = cursor.at;
+        let probe = &mut cursor.probes[slot];
         if probe.ready || probe.after >= layer.size {
             probe.ready = true;
             return Ok(());
         }
         let floor = at - at % CELL;
-        match self.next_cell(serial, layer, probe.after, floor)? {
+        let rows = &mut job.rows[slot];
+        match self.next_cell(serial, layer, probe.after, floor, rows)? {
             None => probe.ready = true,
             Some((cell, epoch)) => {
                 work.metadata_rows += 1;
@@ -149,15 +200,28 @@ impl Overlay {
         Ok(())
     }
     /// The first physical row of one layer at or after `after` that ends
-    /// beyond `floor`, with its epoch. One indexed statement.
+    /// beyond `floor`, with its epoch: one the job read before, or the first
+    /// of the next ones. One indexed statement reads those, up to
+    /// [`JOB_ROWS`] or until they hold a [`READ_WINDOW`].
     fn next_cell(
         &self,
         serial: i64,
         layer: &Layer,
         after: u64,
         floor: u64,
+        rows: &mut LayerRows,
     ) -> OverlayResult<Option<(CellMetadata, i64)>> {
-        let rows = self.query(
+        while let Some((cell, epoch)) = rows.ahead.pop_front() {
+            if cell.offset >= after && cell.offset + cell.length > floor {
+                return Ok(Some((cell, epoch)));
+            }
+        }
+        if rows.ended {
+            return Ok(None);
+        }
+        let mut bytes = 0;
+        let mut full = false;
+        let read = self.query_until(
             StatementKind::Payload,
             sql::CAPTURED_CELL_METADATA,
             &[
@@ -187,31 +251,37 @@ impl Overlay {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 let dense = mask.is_none();
-                Ok((
-                    CellMetadata {
-                        offset,
-                        length,
-                        dense,
-                    },
-                    epoch,
-                ))
+                let cell = CellMetadata {
+                    offset,
+                    length,
+                    dense,
+                };
+                bytes += length;
+                full = bytes >= READ_WINDOW as u64;
+                Ok(match full {
+                    true => ControlFlow::Break((cell, epoch)),
+                    false => ControlFlow::Continue((cell, epoch)),
+                })
             },
         )?;
-        Ok(rows.into_iter().next())
+        rows.ended = !full && read.len() < JOB_ROWS;
+        rows.ahead = read.into();
+        Ok(rows.ahead.pop_front())
     }
     /// For a cursor whose first byte lies in a live dense row of the newest
     /// layer: the cursor after that row and the dense live rows that follow
     /// it without a gap. The newest layer decides those bytes whatever lower
-    /// layers hold. A shapes-only cursor takes at most `SHAPE_ROWS` physical
+    /// layers hold. A shapes-only cursor takes at most `JOB_ROWS` physical
     /// rows and composes no payload; a payload cursor takes rows only while
-    /// the interval fits one `READ_WINDOW`, read by `dense_window`. None
-    /// leaves the cursor to the ordinary window.
+    /// the interval fits what is left of the job's `READ_WINDOW`, read by
+    /// `dense_window`. None leaves the cursor to the ordinary window.
     pub(crate) fn local_shape(
         &self,
         serial: i64,
         layers: &[Layer],
         mut cursor: CapturedRunCursor,
         work: &mut CapturedRunWork,
+        job: &mut RunJob,
     ) -> OverlayResult<Option<CapturedRunCursor>> {
         let Some(layer) = layers.first() else {
             return Ok(None);
@@ -225,17 +295,20 @@ impl Overlay {
         let reach = if cursor.shapes {
             cursor.size
         } else {
-            cursor.size.min(cursor.at + READ_WINDOW as u64)
+            let room = READ_WINDOW - job.payload;
+            cursor.size.min(cursor.at + room as u64)
         };
         let mut to = cursor.size.min(first.offset + first.length);
         let mut rows = 1;
         // A row that stops inside a cell leaves that cell's tail undecided.
-        while rows < SHAPE_ROWS && to < reach && to % CELL == 0 {
+        while rows < JOB_ROWS && to < reach && to % CELL == 0 {
             let probe = &mut cursor.probes[0];
             if probe.after >= layer.size {
                 break;
             }
-            let Some((cell, epoch)) = self.next_cell(serial, layer, probe.after, to)? else {
+            let ahead = &mut job.rows[0];
+            let found = self.next_cell(serial, layer, probe.after, to, ahead)?;
+            let Some((cell, epoch)) = found else {
                 probe.cell = None;
                 probe.ready = true;
                 break;

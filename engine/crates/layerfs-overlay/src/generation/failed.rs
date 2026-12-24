@@ -65,20 +65,10 @@ impl Overlay {
                     .pop();
                 let final_serial = active.unwrap_or(serial);
                 let delta = if final_serial.is_some() || inherited {
-                    self.execute(
-                        StatementKind::DirectoryEntry,
-                        sql::DIRECTORY_ENTRY_PUT,
-                        &[&parent, &name, &state.active.0, &final_serial, &inherited],
-                        33 + name.len() as u64,
-                    )?;
+                    self.bind_name(&state, parent, &name, final_serial, inherited)?;
                     i64::from(active.is_none())
                 } else if active.is_some() {
-                    self.execute(
-                        StatementKind::DirectoryEntry,
-                        sql::DIRECTORY_ENTRY_DROP,
-                        &[&parent, &name, &state.active.0],
-                        24 + name.len() as u64,
-                    )?;
+                    self.unbind_name(StatementKind::DirectoryEntry, parent, &name, state.active.0)?;
                     -1
                 } else {
                     0
@@ -86,12 +76,7 @@ impl Overlay {
                 if delta != 0 {
                     self.dirty_counts(0, delta)?;
                 }
-                self.execute(
-                    StatementKind::Reclaim,
-                    sql::DIRECTORY_ENTRY_DROP,
-                    &[&parent, &name, &item.target],
-                    24 + name.len() as u64,
-                )?;
+                self.unbind_name(StatementKind::Reclaim, parent, &name, item.target)?;
                 self.advance_item(item, 0, parent, -1, &name)?;
                 return Ok((1, name.len() as u64, false));
             }

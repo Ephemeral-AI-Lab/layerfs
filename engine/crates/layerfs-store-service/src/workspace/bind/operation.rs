@@ -1,14 +1,15 @@
 //! Fresh operation custody over shared Workspace identity, base and serial
 //! ranges, and the logical history sizes reused by incremental canonical
 //! accounting.
-use crate::store::{Store, StorePorts};
+use crate::store::{ports::ReaderTarget, PortError, Recognizer, Store, StorePorts};
 use crate::OwnerClient;
+use layerfs_content::ObjectId;
 use layerfs_history::{BranchSnapshot, HistoryError, HistoryResult, NodeId, WorkspaceId};
 use layerfs_storage::read::CapturedLocators;
-use layerfs_vfs::{CanonicalClient, Workspace, WorkspaceResult};
+use layerfs_vfs::{CanonicalClient, InodeSerials, Workspace, WorkspaceError, WorkspaceResult};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock, PoisonError,
 };
 
 pub struct BoundWorkspace {
@@ -46,6 +47,13 @@ pub struct StoreOperation {
     client: Arc<CanonicalClient>,
     owner: OwnerClient,
 }
+/// One kernel request over its bound Workspace. The request reads the Store
+/// through an operation of its own, made at its first such read: one that the
+/// overlay and the daemon's memory answer makes none.
+pub struct RequestScope {
+    bound: Arc<BoundWorkspace>,
+    operation: OnceLock<StoreOperation>,
+}
 impl BoundWorkspace {
     /// Runs `run` with `notifier` available to its merged-install checks,
     /// then removes it: it is held for this call only.
@@ -63,19 +71,19 @@ impl BoundWorkspace {
         }
         result
     }
-    /// Terminal local close, then the Workspace's opened Store reader, then
-    /// the mount admission intent on the writer. A failed boundary retains
-    /// its original cause and permits no replay.
+    /// Terminal local close, then release of this Workspace's mount token in
+    /// the Store's reader pool, then the mount admission intent on the writer.
+    /// Pooled readers belong to the daemon: a quarantined one stays with the
+    /// pool (`Store::reader_failures`) and does not fail this close, which
+    /// reports `CloseError::Reader` only if the pool state itself is poisoned.
+    /// A borrowed demand is ended: a reader with a stop (PostgreSQL) is
+    /// stopped after the reader close grace; one without a stop (SQLite) is
+    /// waited for until its demand returns. No other Workspace's reader is
+    /// stopped.
     ///
     /// Once the owner has closed, the mount is no longer live, so its intent
-    /// is released (or marked uncertain) even when the reader close fails
-    /// (#776 G5, #768 review): no later unmount passes the closed owner
-    /// again, so nothing else would release the row, and its keys would
-    /// refuse removals and compaction for the daemon's lifetime. The reader
-    /// only reads, so a read with an unknown outcome is no reason to keep
-    /// them. The reader's failure is still returned (before the intent's,
-    /// which a refused release has already marked uncertain), and nothing
-    /// with an unknown outcome is sent again.
+    /// is released (or marked uncertain) even when pool close fails (#776 G5,
+    /// #768 review). Nothing with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
         layerfs_persistence::one_call(|| self.close_once())
     }
@@ -100,7 +108,7 @@ impl BoundWorkspace {
         intent.map_err(crate::store::CloseError::Intent)
     }
     pub fn operation(&self) -> WorkspaceResult<StoreOperation> {
-        let ports = self.store.ports_for(self.snapshot()?.scope, self.identity);
+        let ports = self.store.ports_for(self.scope()?, self.identity);
         self.operation_with_ports(ports)
     }
     pub(crate) fn captured_operation(
@@ -109,7 +117,7 @@ impl BoundWorkspace {
     ) -> WorkspaceResult<StoreOperation> {
         let ports = self
             .store
-            .captured_ports_for(self.snapshot()?.scope, self.identity, reads);
+            .captured_ports_for(self.scope()?, self.identity, reads);
         self.operation_with_ports(ports)
     }
     fn operation_with_ports(&self, ports: Arc<StorePorts>) -> WorkspaceResult<StoreOperation> {
@@ -126,7 +134,13 @@ impl BoundWorkspace {
         self.snapshot
             .lock()
             .map(|snapshot| snapshot.clone())
-            .map_err(|_| layerfs_vfs::WorkspaceError::BindingPoisoned)
+            .map_err(|_| WorkspaceError::BindingPoisoned)
+    }
+    fn scope(&self) -> WorkspaceResult<ObjectId> {
+        self.snapshot
+            .lock()
+            .map(|snapshot| snapshot.scope)
+            .map_err(|_| WorkspaceError::BindingPoisoned)
     }
     pub const fn identity(&self) -> WorkspaceId {
         self.identity
@@ -134,16 +148,19 @@ impl BoundWorkspace {
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
     }
-    /// One lookup in published history on this Workspace's own reader, the
-    /// one its bind read the snapshot on, so the mount opens no other
-    /// session (#768). It sees what is published when it runs.
+    /// One lookup in published history on a pooled reader borrowed for this
+    /// lookup while this mount stays live (#394). It sees what is published
+    /// when it runs.
     pub(crate) fn published<T>(
         &self,
         lookup: impl FnOnce(&dyn layerfs_history::HistoryCatalog) -> layerfs_history::HistoryResult<T>,
     ) -> Result<T, Arc<crate::store::PortError>> {
+        let closing = self
+            .store
+            .workspace_closing(self.identity)
+            .map_err(|error| Arc::new(PortError::ReadAdmission(error)))?;
         self.store
-            .reader(Some(self.identity))
-            .map_err(|error| Arc::new(crate::store::PortError::ReadAdmission(error)))?
+            .borrow_reader(&ReaderTarget::Workspace(Ok(closing)))?
             .published(lookup)
     }
     /// The `history_serial` of one Commit or Layer, for `remove_file`
@@ -159,9 +176,6 @@ impl BoundWorkspace {
     }
 }
 impl StoreOperation {
-    pub fn client_handle(&self) -> Arc<CanonicalClient> {
-        self.client.clone()
-    }
     pub const fn workspace(&self) -> &Workspace {
         &self.workspace
     }
@@ -177,6 +191,112 @@ impl StoreOperation {
     }
     pub const fn overlay(&self) -> &OwnerClient {
         &self.owner
+    }
+}
+
+impl RequestScope {
+    /// Refuses a poisoned binding at once, as making an operation does.
+    pub fn new(bound: &Arc<BoundWorkspace>) -> WorkspaceResult<Self> {
+        if bound.snapshot.is_poisoned() || bound.workspace.poisoned() {
+            return Err(WorkspaceError::BindingPoisoned);
+        }
+        Ok(Self {
+            bound: bound.clone(),
+            operation: OnceLock::new(),
+        })
+    }
+    /// The bound Workspace itself: its base reads through no operation.
+    pub fn workspace(&self) -> &Workspace {
+        &self.bound.workspace
+    }
+    pub fn overlay(&self) -> &OwnerClient {
+        &self.bound.owner
+    }
+    /// What keeps the bound Workspace alive for a reply that outlives this
+    /// request.
+    pub fn bound(&self) -> &Arc<BoundWorkspace> {
+        &self.bound
+    }
+    /// The Store's memory-only client, for base facts read inside an owner job.
+    pub fn resident(&self) -> Arc<CanonicalClient> {
+        self.bound.store.resident.clone()
+    }
+    /// The daemon's write-recognizer slots.
+    pub fn recognizer(&self) -> &Recognizer {
+        &self.bound.store.recognizer
+    }
+    /// This request's own operation, with fresh failure custody over the
+    /// Workspace's opened reader.
+    pub fn operation(&self) -> WorkspaceResult<&StoreOperation> {
+        if let Some(operation) = self.operation.get() {
+            return Ok(operation);
+        }
+        let operation = self.bound.operation()?;
+        Ok(self.operation.get_or_init(|| operation))
+    }
+    /// The first failure of a Store read this request made.
+    pub fn failure(&self) -> Result<Option<Arc<PortError>>, PortError> {
+        match self.operation.get() {
+            Some(operation) => operation.ports.failure(),
+            None => Ok(None),
+        }
+    }
+    /// One unused serial for a create, as [`StorePorts::take_serial`]: only a
+    /// refill reaches the Store.
+    pub fn take_serial(&self) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
+        self.bound
+            .store
+            .take_serial(&self.bound.workspace, self, &EarlyRefill(self))
+    }
+}
+impl InodeSerials for RequestScope {
+    fn reserve(&self, count: u64) -> WorkspaceResult<(u64, u64)> {
+        self.operation()?.ports.reserve(count)
+    }
+}
+/// Fresh ports over the request's operation, created only when the attempt
+/// is made.
+struct EarlyRefill<'a>(&'a RequestScope);
+impl InodeSerials for EarlyRefill<'_> {
+    fn reserve(&self, count: u64) -> WorkspaceResult<(u64, u64)> {
+        self.0.operation()?.ports.fresh().reserve(count)
+    }
+}
+
+/// Workspaces an orderly end closes at the same time.
+const CLOSERS: usize = 16;
+impl Store {
+    /// Closes every one of `workspaces`, at most [`CLOSERS`] at once, as a
+    /// daemon does when it ends, and then releases the Store's producer
+    /// ([`Self::release_producer`], after every close handed its own to it).
+    /// Every Workspace's closing token is set before the first is waited for,
+    /// so no later demand borrows and its read-ahead fetches start no further
+    /// demands, and each close ends the demands its mount borrowed: a reader
+    /// with a stop is ended after the close grace, while one without a stop
+    /// is waited for until its demand returns. A close that takes time holds no
+    /// other Workspace's close: those give their mount intents back meanwhile.
+    /// This returns once every one has closed. A failed close is not repeated.
+    pub fn close_workspaces(&self, workspaces: Vec<Arc<BoundWorkspace>>) {
+        for workspace in &workspaces {
+            self.start_close_reader(workspace.identity);
+        }
+        let helpers = workspaces.len().min(CLOSERS).saturating_sub(1);
+        let left = Mutex::new(workspaces.into_iter());
+        let close = || loop {
+            let next = (left.lock().unwrap_or_else(PoisonError::into_inner)).next();
+            let Some(workspace) = next else { return };
+            let _ = workspace.close();
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..helpers {
+                // One that cannot start leaves its share to the others.
+                let _ = std::thread::Builder::new()
+                    .name("layerfs-close".into())
+                    .spawn_scoped(scope, close);
+            }
+            close();
+        });
+        self.release_producer();
     }
 }
 

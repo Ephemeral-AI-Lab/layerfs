@@ -178,7 +178,10 @@ fn a_start_limits_the_worker_s_heap_by_the_machine_s_processors() {
         let out = Command::new("sh").args(["-c", &script]).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608\n"),
+            format!(
+                "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608:\
+                 glibc.malloc.trim_threshold=524288:glibc.malloc.tcache_count=16\n"
+            ),
             "{script}: {out:?}"
         );
     }

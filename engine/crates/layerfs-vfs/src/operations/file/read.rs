@@ -1,8 +1,8 @@
 //! Composed file read: one local layered plan, then one inherited base range
 //! and the committed ranges its reference pieces name.
 use crate::{BaseView, OverlayFileRead, OverlayRead, SourceView, WorkspaceError, WorkspaceResult};
-use layerfs_content::ContentError;
-use layerfs_overlay::{CapturedReader, FileRead, InodeKind, LocalRead, READ_WINDOW};
+use layerfs_content::{ContentError, SharedSlice};
+use layerfs_overlay::{mask_runs, CapturedReader, FileRead, InodeKind, LocalRead, READ_WINDOW};
 use std::io::Write;
 
 impl SourceView {
@@ -114,10 +114,47 @@ impl SourceView {
             return Ok(plan.length());
         };
         let data = file_window(Some(base.as_ref()), serial, local)?;
-        sink.write_all(&data)
+        let data = data.as_slice();
+        sink.write_all(data)
             .map_err(|error| WorkspaceError::Service(Box::new(error)))?;
         Ok(data.len() as u64)
     }
+}
+/// The window with the base bytes of its span `[from, to)`, which start with
+/// the span, where the window inherits them. Bytes that are the whole window
+/// are the reply as they are, like those of a file nothing changed.
+fn inherit(local: &mut LocalRead, from: u64, to: u64, base: SharedSlice) -> Option<SharedSlice> {
+    let (first, end) = ((from - local.offset) as usize, (to - local.offset) as usize);
+    let (inherited, window) = (base.as_slice(), 0..local.data.len());
+    if inherited.len() == window.len()
+        && mask_runs(&local.inherited, window.clone()).next() == Some(window)
+    {
+        return Some(base);
+    }
+    for run in mask_runs(&local.inherited, first..end) {
+        // The base file ends where it ends; beyond that is zero.
+        let at = run.start - first;
+        let held = inherited.len().saturating_sub(at).min(run.len());
+        let (bytes, zeros) = local.data[run].split_at_mut(held);
+        bytes.copy_from_slice(&inherited[at..at + held]);
+        zeros.fill(0);
+    }
+    None
+}
+/// A regular file's local window whose span is `inherited`, for a window
+/// without a reference range.
+pub(crate) fn inherited_window(
+    mut local: LocalRead,
+    inherited: SharedSlice,
+) -> WorkspaceResult<SharedSlice> {
+    let (from, to) = local
+        .span
+        .filter(|(from, to)| {
+            *from >= local.offset && from <= to && to - local.offset <= local.data.len() as u64
+        })
+        .ok_or(ContentError::InvalidRecord("inherited read span"))?;
+    let whole = inherit(&mut local, from, to, inherited);
+    Ok(whole.unwrap_or_else(|| local.data.into()))
 }
 /// A regular file's local window with its inherited bytes read from `base`,
 /// which the caller bound to the root those bytes belong to, and the bytes
@@ -128,7 +165,7 @@ pub(crate) fn file_window(
     base: Option<&BaseView>,
     serial: u64,
     mut local: LocalRead,
-) -> WorkspaceResult<Vec<u8>> {
+) -> WorkspaceResult<SharedSlice> {
     if local.kind != InodeKind::File {
         return Err(ContentError::WrongLogicalRole.into());
     }
@@ -138,44 +175,9 @@ pub(crate) fn file_window(
             .ok()
             .filter(|span| *span as usize <= READ_WINDOW && from >= local.offset)
             .ok_or(ContentError::InvalidRecord("inherited read span"))?;
-        let plan = base.plan_read(serial, from, span)?;
-        let mut inherited = Vec::with_capacity(plan.length() as usize);
-        plan.emit(&mut inherited)?;
-        let first = (from - local.offset) as usize;
-        let end = first + span as usize;
-        let bit = |slot: usize| local.inherited[slot / 8] & (1 << (slot % 8)) != 0;
-        let mut slot = first;
-        while slot < end {
-            // Whole mask bytes move eight slots at a time, in a run or a gap.
-            let whole = |slot: usize, bits: u8| {
-                slot % 8 == 0 && slot + 8 <= end && local.inherited[slot / 8] == bits
-            };
-            if whole(slot, 0) {
-                slot += 8;
-                continue;
-            }
-            if !bit(slot) {
-                slot += 1;
-                continue;
-            }
-            let start = slot;
-            while slot < end {
-                if whole(slot, u8::MAX) {
-                    slot += 8;
-                } else if bit(slot) {
-                    slot += 1;
-                } else {
-                    break;
-                }
-            }
-            // The base file ends where it ends; beyond that is zero.
-            let held = inherited
-                .len()
-                .saturating_sub(start - first)
-                .min(slot - start);
-            local.data[start..start + held]
-                .copy_from_slice(&inherited[start - first..start - first + held]);
-            local.data[start + held..slot].fill(0);
+        let inherited = base.plan_read(serial, from, span)?.shared()?;
+        if let Some(window) = inherit(&mut local, from, to, inherited) {
+            return Ok(window);
         }
     }
     if !local.references.is_empty() {
@@ -209,12 +211,12 @@ pub(crate) fn file_window(
             content.read(range.source_offset, range.length, &mut bytes)?;
             // Ranges never overlap: a set bit inside one is a byte it supplies,
             // and a clear one a byte a cell decided.
-            for (slot, byte) in (first..).zip(&bytes) {
-                if local.referenced[slot / 8] & (1 << (slot % 8)) != 0 {
-                    local.data[slot] = *byte;
-                }
+            for run in mask_runs(&local.referenced, first..first + bytes.len()) {
+                let at = run.start - first;
+                let length = run.len();
+                local.data[run].copy_from_slice(&bytes[at..at + length]);
             }
         }
     }
-    Ok(local.data)
+    Ok(local.data.into())
 }

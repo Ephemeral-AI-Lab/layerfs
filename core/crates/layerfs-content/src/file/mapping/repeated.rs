@@ -132,8 +132,8 @@ impl ExtentBuilder {
             let node = uniform_node(entry, level)?;
             // One canonical page stands for `pages` pages of this level; it is
             // offered no positional base.
-            self.advance(level, pages, node.logical_len())?;
-            let summary = emit_node(consumer, &node, &mut self.build, false, None)?;
+            let start = self.advance(level, pages, node.logical_len())?;
+            let summary = emit_node(consumer, &node, start, &mut self.build, false, None)?;
             self.repeat(level + 1, Entry::Child(summary), pages, consumer)?;
         }
         Ok(())

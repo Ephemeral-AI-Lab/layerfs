@@ -37,6 +37,16 @@
 //! window. A batched pass over the committed content (one mapping walk,
 //! about 1 MiB object calls by byte budget) was measured at 73–83 for
 //! 16 MiB with the SDK's cache, above these pins, and was not kept.
+//!
+//! #1492 (layerfs-project#413, #451) gives a whole-file stream of a file of
+//! at most 64 MiB a three-quarter window (6 MiB) instead of the 8 MiB
+//! window, so a 16 MiB edit's sequential read makes more Store demands.
+//! The five 16 MiB cases move: the Workspace reader's statements on SQLite
+//! 82/88/96/101/99 -> 92/99/107/112/110, and on PostgreSQL the Workspace
+//! reader [1, 28, 26, 1]/[1, 32, 30, 1]/[1, 33, 31, 1]/[1, 33, 31, 1]/
+//! [1, 35, 33, 1] -> [1, 38, 36, 1]/[1, 43, 41, 1]/[1, 44, 42, 1]/
+//! [1, 44, 42, 1]/[1, 46, 44, 1]. The 1 MiB and 4 MiB cases and the control
+//! reader are unchanged; the writer stays within the SPREAD.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -111,31 +121,31 @@ const SQLITE: &[Pin] = &[
         "edit.16mib.start.same",
         [0, 0, 56, 6],
         [0, 0, 0, 0],
-        [0, 0, 82, 4],
+        [0, 0, 92, 4],
     ),
     pin(
         "edit.16mib.start.longer",
         [0, 0, 64, 6],
         [0, 0, 0, 0],
-        [0, 0, 88, 4],
+        [0, 0, 99, 4],
     ),
     pin(
         "edit.16mib.start.shorter",
         [0, 0, 67, 6],
         [0, 0, 0, 0],
-        [0, 0, 96, 4],
+        [0, 0, 107, 4],
     ),
     pin(
         "edit.16mib.end.same",
         [0, 0, 67, 6],
         [0, 0, 0, 0],
-        [0, 0, 101, 4],
+        [0, 0, 112, 4],
     ),
     pin(
         "edit.16mib.end.longer",
         [0, 0, 64, 6],
         [0, 0, 0, 0],
-        [0, 0, 99, 4],
+        [0, 0, 110, 4],
     ),
 ];
 
@@ -206,31 +216,31 @@ const POSTGRESQL: &[Pin] = &[
         "edit.16mib.start.same",
         [1, 36, 39, 6],
         [0, 0, 0, 0],
-        [1, 28, 26, 1],
+        [1, 38, 36, 1],
     ),
     pin(
         "edit.16mib.start.longer",
         [1, 37, 40, 6],
         [0, 0, 0, 0],
-        [1, 32, 30, 1],
+        [1, 43, 41, 1],
     ),
     pin(
         "edit.16mib.start.shorter",
         [1, 37, 40, 6],
         [0, 0, 0, 0],
-        [1, 33, 31, 1],
+        [1, 44, 42, 1],
     ),
     pin(
         "edit.16mib.end.same",
         [1, 36, 39, 6],
         [0, 0, 0, 0],
-        [1, 33, 31, 1],
+        [1, 44, 42, 1],
     ),
     pin(
         "edit.16mib.end.longer",
         [1, 39, 42, 6],
         [0, 0, 0, 0],
-        [1, 35, 33, 1],
+        [1, 46, 44, 1],
     ),
 ];
 

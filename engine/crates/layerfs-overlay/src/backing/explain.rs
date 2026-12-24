@@ -5,8 +5,8 @@ use crate::{
 };
 
 impl Overlay {
-    /// Plans for complete-key points, the one-root exclusion and both cleanup
-    /// prefixes, plus the UPSERT VM including accounting trigger programs.
+    /// Plans for complete-key points, a range of them, the one-root exclusion
+    /// and both cleanup prefixes, plus the programs of the writes.
     /// Human-readable output is an operator diagnostic, not a parsed contract.
     pub fn explain_indexed_operation_record(
         &self,
@@ -26,6 +26,7 @@ impl Overlay {
             &kind,
             &excluded_root.as_slice(),
         ];
+        let range: [&dyn rusqlite::ToSql; 5] = [point[0], point[1], point[2], point[3], point[3]];
         let operation_params: [&dyn rusqlite::ToSql; 1] = [&operation];
         let mut plans = Vec::new();
         for (label, statement, params, bytes) in [
@@ -40,6 +41,12 @@ impl Overlay {
                 sql::INDEXED_OPERATION_RECORD_GET,
                 point.as_slice(),
                 64,
+            ),
+            (
+                "range",
+                sql::INDEXED_OPERATION_RECORD_RANGE,
+                range.as_slice(),
+                96,
             ),
             (
                 "delete",
@@ -88,6 +95,12 @@ impl Overlay {
                 sql::INDEXED_OPERATION_RECORD_DELETE_OPERATION,
                 point.as_slice(),
                 64,
+            ),
+            (
+                "operation-cleanup-rest",
+                sql::INDEXED_OPERATION_RECORD_DELETE_REST,
+                operation_params.as_slice(),
+                16,
             ),
         ] {
             plans.extend(self.query(

@@ -1,12 +1,8 @@
-//! Record jobs of the backed edit engine against the number of edits and the
-//! length of the file: counts only, no timing. Kinds below 100 in the printed
-//! histogram are `get` by record kind; 100 and above are `contains`.
+//! Pages an edit opens and builds against the number of edits and the length of
+//! the file: counts only, no timing.
 use crate::support;
-use layerfs_content::{
-    apply_edits_backed, ConstructionPolicy, ContentResult, Edit, EditRecordApply, EditRecordChange,
-    EditRecordExpected, EditRecordKey, EditRequest, IndexedEditBacking,
-};
-use std::collections::BTreeMap;
+use layerfs_content::file::EditCounters;
+use layerfs_content::{apply_edits, ConstructionPolicy, Edit, EditRequest};
 use support::{
     build_file, disabled_scope,
     edits::{Edits, Parts},
@@ -15,74 +11,8 @@ use support::{
 
 const K: usize = 1024;
 
-/// Counts each kind of record job; holds the records in memory.
-#[derive(Default)]
-struct Backing {
-    values: BTreeMap<EditRecordKey, Vec<u8>>,
-    reads: u64,
-    kinds: BTreeMap<u32, u64>,
-    applies: u64,
-    changes: u64,
-    scans: u64,
-}
-impl IndexedEditBacking for Backing {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        self.reads += 1;
-        *self.kinds.entry(100 + key.kind).or_default() += 1;
-        Ok(self.values.contains_key(&key))
-    }
-    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        self.reads += 1;
-        *self.kinds.entry(key.kind).or_default() += 1;
-        Ok(self.values.get(&key).cloned())
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        self.applies += 1;
-        self.changes += changes.len() as u64;
-        for (index, change) in changes.iter().enumerate() {
-            let actual = self.values.get(&change.key);
-            let valid = match (&change.expected, actual) {
-                (EditRecordExpected::Missing, None) => true,
-                (EditRecordExpected::ExactBytes(a), Some(b)) => a == b,
-                _ => false,
-            };
-            if !valid {
-                return Ok(EditRecordApply::NotApplied {
-                    index,
-                    key: change.key,
-                    actual: actual.cloned(),
-                });
-            }
-        }
-        for change in changes {
-            match change.value {
-                Some(value) => self.values.insert(change.key, value),
-                None => self.values.remove(&change.key),
-            };
-        }
-        Ok(EditRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.scans += 1;
-        let range = EditRecordKey { kind, key: [0; 32] }..=EditRecordKey {
-            kind,
-            key: [255; 32],
-        };
-        Ok(self
-            .values
-            .range(range)
-            .filter_map(|(k, _)| (Some(k.key) != excluded).then_some(k.key))
-            .take(64)
-            .collect())
-    }
-}
-
-/// Jobs of `count` overwrites of 16 KiB, one every 64 KiB, on `length` bytes.
-fn jobs(length: usize, count: usize) -> (u64, u64, u64, u64) {
+/// Work of `count` overwrites of 16 KiB, one every 64 KiB, on `length` bytes.
+fn work(length: usize, count: usize) -> EditCounters {
     let base = noise(length);
     let (store, built) = build_file(&base);
     let mut source = Parts::new();
@@ -96,9 +26,9 @@ fn jobs(length: usize, count: usize) -> (u64, u64, u64, u64) {
     }
     let edits = Edits::new(length as u64, edits).unwrap();
     let policy = ConstructionPolicy::frozen_default();
-    let (mut backing, mut objects) = (Backing::default(), MemoryStore::new());
+    let mut objects = MemoryStore::new();
     disabled_scope(|scope| {
-        apply_edits_backed(
+        apply_edits(
             policy,
             &policy.capacities(),
             &store,
@@ -108,22 +38,15 @@ fn jobs(length: usize, count: usize) -> (u64, u64, u64, u64) {
                 source: &source,
             },
             &mut objects,
-            &mut backing,
-            scope.child("backed"),
+            scope.child("scaling"),
         )
     })
-    .unwrap();
-    println!("EDIT_KINDS edits={count} {:?}", backing.kinds);
-    (
-        backing.reads,
-        backing.applies,
-        backing.changes,
-        backing.scans,
-    )
+    .unwrap()
+    .counters
 }
 
 #[test]
-fn record_jobs_do_not_depend_on_the_length_and_grow_with_the_edits() {
+fn opened_pages_follow_the_edits_and_not_the_length_or_the_edits_before() {
     let mut rows = Vec::new();
     for (length, count) in [
         (12 * K * K, 8),
@@ -133,27 +56,35 @@ fn record_jobs_do_not_depend_on_the_length_and_grow_with_the_edits() {
         (48 * K * K, 128),
         (48 * K * K, 512),
     ] {
-        let (reads, applies, changes, scans) = jobs(length, count);
-        let total = reads + applies + scans;
+        let work = work(length, count);
         println!(
-            "EDIT_SCALING length={length} edits={count} reads={reads} applies={applies} \
-             changes={changes} scans={scans} jobs={total} per_edit={}",
-            total / count as u64
+            "EDIT_SCALING length={length} edits={count} opened={} per_edit={} {work:?}",
+            work.nodes_read,
+            work.nodes_read / count as u64
         );
-        rows.push((length, count as u64, total));
+        rows.push((count as u64, work.nodes_read));
     }
-    // The same edits on four times the bytes cost the same jobs, within the
+    // The same edits on four times the bytes open the same pages, within the
     // pages a longer mapping adds.
     for (short, long) in [(1, 3), (2, 4)] {
-        assert_eq!(rows[short].1, rows[long].1);
+        assert_eq!(rows[short].0, rows[long].0);
         assert!(
-            rows[long].2 <= rows[short].2 + rows[short].2 / 50,
+            rows[long].1 <= rows[short].1 + rows[short].1 / 50,
             "{rows:?}"
         );
     }
-    // Observed, not required: the jobs of one edit grow with the edits made
-    // before it, because every hold and release of a branch reads three
-    // records for each of its draft children. No bound on that growth is
-    // asserted here.
-    assert!(rows.windows(2).all(|pair| pair[0].2 > 0 && pair[1].2 > 0));
+    // One edit costs the pages on its own paths, the page before and after on
+    // each level and the alignment's window, not the pages of the mapping: on
+    // four times the bytes the same edits open the same pages (above). As the
+    // edits add extents the mapping grows taller, so a page per edit rises
+    // from 20 (8 edits) through 22 (32) to 24 (128) and stops: 512 edits on
+    // 48 MiB open 24 pages per edit, and 128 edits open 24 too. The measured
+    // rows are (8,159), (32,687), (128,3011), (32,687), (128,3040), (512,12273).
+    let per_edit = |row: (u64, u64)| row.1.div_ceil(row.0);
+    let (first, last) = (per_edit(rows[0]), per_edit(rows[5]));
+    assert!(last <= per_edit(rows[2]) + 1, "{rows:?}");
+    assert!(
+        rows.iter().all(|row| per_edit(*row) <= first + 4),
+        "{rows:?}"
+    );
 }

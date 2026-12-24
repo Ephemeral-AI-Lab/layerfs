@@ -1,6 +1,6 @@
 //! Open-file reference counts.
-use super::OpenState;
-use crate::{OpenFile, OverlayError, OverlayResult, ReferenceKind};
+use super::{state::KernelReference, OpenState};
+use crate::{KernelMount, OpenFile, OverlayError, OverlayResult, ReferenceKind};
 
 impl OpenState {
     /// Changes the writeback index in the same job as the exact descriptor.
@@ -22,6 +22,23 @@ impl OpenState {
             self.kernel_writers.put(key, count);
         }
         Ok(())
+    }
+    /// The attached or revoked mount, when it is `owner`.
+    pub fn held_mount(&self, owner: u64) -> Option<KernelMount> {
+        let (held, _) = self.mount?;
+        (held.owner == owner).then_some(held)
+    }
+    /// `serial`'s lookup row under `mount`; another mount's is not found.
+    pub fn kernel_reference(&self, mount: u64, serial: u64) -> Option<KernelReference> {
+        self.held_mount(mount)?;
+        self.kernel.rows.get(&serial).copied()
+    }
+    /// Every reference on one file: its custody row's and the one its lookup
+    /// row of the mount stands for.
+    pub fn references(&self, serial: i64) -> FileReferences {
+        let mut refs = self.custody.rows.get(&serial).copied().unwrap_or_default();
+        refs.lookups += u64::from(self.kernel.rows.contains_key(&(serial as u64)));
+        refs
     }
 }
 

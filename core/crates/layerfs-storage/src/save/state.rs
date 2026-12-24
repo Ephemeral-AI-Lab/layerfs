@@ -4,8 +4,9 @@ use crate::{
     encoding::{
         delta::{
             candidates::Candidates,
+            losing::LosingBases,
             read::ChainCounters,
-            select::{DeltaCounters, DepthCache, LosingBases},
+            select::{DeltaCounters, DepthCache},
         },
         pool::PoolReader,
         regions::RegionPool,
@@ -192,10 +193,15 @@ impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
         // The candidate ring loads at its first use, not here (#352 record
         // 034, S1-b; `Candidates::ensure_loaded`).
-        let mut candidates = storage
+        let mut held = storage
             .candidates
             .try_borrow_mut()
             .map_err(|_| crate::StorageError::Integrity("one save per storage handle"))?;
+        let ring = match held.take() {
+            Some(ring) => ring,
+            None => Candidates::new()?,
+        };
+        let mut candidates = RefMut::map(held, |held| held.insert(ring));
         candidates.begin_save();
         let Carried {
             pages: resolved,

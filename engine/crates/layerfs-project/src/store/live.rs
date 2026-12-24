@@ -13,7 +13,7 @@
 //! is the same on both: only the opened handles differ.
 use crate::init::init_unknown_state;
 use crate::store::{live_open::Opened, InitError};
-use crate::{InitCounters, InitStep, Initialized, ProjectError};
+use crate::{CommandUser, InitCounters, InitStep, Initialized, ProjectError};
 use layerfs_history::{
     BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig,
     HistoryError, HistoryName, HistoryResult, LayerStackId, LayerStackRecord, Page,
@@ -67,6 +67,9 @@ pub struct AddRequest {
     pub branch_name: HistoryName,
     /// Filesystem inode allocation scope seed.
     pub scope_seed: [u8; 32],
+    /// The user the project's mounts show as every file's owner, which a git
+    /// index is imported with.
+    pub commands: CommandUser,
     /// Explicit Init deadline.
     pub deadline: Instant,
 }
@@ -178,6 +181,7 @@ pub(crate) fn add_with_stop(
                 scope_seed: request.scope_seed,
                 deadline: request.deadline,
             },
+            request.commands,
             stop,
             timer,
             Arc::clone(&counters),

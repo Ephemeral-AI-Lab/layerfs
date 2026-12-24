@@ -93,6 +93,7 @@ fn visit_with(
                 offset,
                 after,
                 attributes,
+                names: PAGE_ROWS,
             },
         )
         .unwrap();
@@ -104,6 +105,32 @@ fn visit_with(
 /// The reply's entries, merged outside the owner when memory held too little.
 fn batch(b: &Bench, window: KernelDirectoryWindow) -> KernelDirectoryBatch {
     window.finish(Some(&b.workspace.base().unwrap())).unwrap()
+}
+/// A window names how much it reads: at least one name, at most a page.
+#[test]
+fn a_window_outside_its_bounds_is_refused() {
+    let b = Bench::new("kernel-directory-window-bounds");
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let directory = open(&b, mount, 1, 1);
+    let read = |names| {
+        let read = KernelDirectoryRead {
+            offset: 2,
+            after: None,
+            attributes: false,
+            names,
+        };
+        b.overlay
+            .read_kernel_directory_visit(mount, 1, directory.owner_id(), &read)
+            .map(|_| ())
+    };
+    assert!(read(1).is_ok() && read(PAGE_ROWS).is_ok());
+    for names in [0, PAGE_ROWS + 1] {
+        assert!(matches!(read(names), Err(OverlayError::Invalid(_))));
+    }
+    b.overlay
+        .close_kernel_directory(mount, 1, directory.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 #[test]
 fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies() {
@@ -211,10 +238,9 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
     assert_eq!(window.page.cursor().after_name(), Some(b"alias".as_slice()));
     let next = batch(&b, window);
     assert!(!next.entries.is_empty() && next.publish.is_some());
-    assert!(next
-        .entries
-        .iter()
-        .all(|e| e.name.as_slice() > b"alias" && e.name != b"file"));
+    assert!(next.entries.iter().all(
+        |e| e.name.as_slice() > b"alias".as_slice() && e.name.as_slice() != b"file".as_slice()
+    ));
     b.overlay
         .close_kernel_directory(directory.mount(), directory.serial(), directory.owner_id())
         .unwrap();

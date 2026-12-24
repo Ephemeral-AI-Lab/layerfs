@@ -14,7 +14,7 @@ use layerfs_home::record::token::random;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
 use layerfs_persistence::{PersistenceConfig, SealedStore, SqlitePersistenceProfile};
 use layerfs_project::store::{AddRequest, InitError, ProjectApi};
-use layerfs_project::{InitCounters, ProjectError};
+use layerfs_project::{CommandUser, InitCounters, ProjectError};
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::sdk::hex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -223,6 +223,14 @@ pub fn add_project_stoppable(request: &ProjectAdd, stop: Option<Arc<AtomicBool>>
         branch,
         branch_name: history("main")?,
         scope_seed: random()?,
+        // A Sandbox on this Mac runs its commands as this user.
+        commands: match worker_route || !cfg!(target_os = "macos") {
+            true => CommandUser::default(),
+            false => CommandUser {
+                uid: layerfs_home::lock::flock::euid(),
+                gid: layerfs_home::lock::flock::egid(),
+            },
+        },
         deadline,
     };
     let counters = Arc::new(InitCounters::new());

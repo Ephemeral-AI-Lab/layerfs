@@ -18,6 +18,7 @@ use layerfs_content::{
     ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking, ObjectId,
     ObjectRole,
 };
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use support::filesystem::{name_of, synthetic, value, Session, TreeStore};
 
@@ -78,9 +79,9 @@ impl IndexedConstructionBacking for Records {
         if self.fail_get == Some(key.kind) {
             return Err(self.fail());
         }
-        if self.disappear_replayed_root && key.kind == ROOT {
+        if key.kind == ROOT {
             self.root_reads += 1;
-            if self.root_reads == 2 {
+            if self.disappear_replayed_root && self.root_reads == 2 {
                 self.values.remove(&key);
                 self.terminal = true;
                 return Ok(None);
@@ -252,7 +253,13 @@ impl DirectoryChangeSource for Changes<'_> {
         Ok(self.0.next().cloned())
     }
 }
-struct Rows<'a>(&'a FilesystemInput<'a>);
+/// The rows, and how many names were asked for one at a time.
+struct Rows<'a>(&'a FilesystemInput<'a>, Cell<usize>);
+impl<'a> Rows<'a> {
+    fn of(input: &'a FilesystemInput<'a>) -> Self {
+        Self(input, Cell::new(0))
+    }
+}
 impl StreamedRowSource for Rows<'_> {
     fn directory_rows(&self) -> usize {
         self.0.directories.len()
@@ -291,6 +298,7 @@ impl StreamedRowSource for Rows<'_> {
         parent: u64,
         name: &PathName,
     ) -> ContentResult<DirectoryChangeLookup> {
+        self.1.set(self.1.get() + 1);
         Ok(self
             .0
             .directories
@@ -403,7 +411,7 @@ fn build(
     sink: &mut TreeStore,
 ) -> ContentResult<FilesystemResult> {
     let input = fixture.input(resources);
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     build_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&TreeStore::new(), sink),
         &prepared(&rows),
@@ -800,7 +808,7 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
         inodes: &[],
         new_inodes: &[],
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records::default();
     let mut emitted = TreeStore::new();
     let actual = update_filesystem_streamed_backed(
@@ -843,6 +851,81 @@ fn backed_update_consumes_rebuilt_roots_in_order_before_values_and_matches_move_
 }
 
 #[test]
+fn a_backed_update_checks_each_name_once_and_asks_no_file_for_a_root() {
+    let mut session = Session::new(1).unwrap();
+    let dir = session.allocate();
+    let folder = InodeUpdate {
+        serial: dir,
+        value: typed(InodeKind::Directory),
+    };
+    session
+        .apply(
+            &[
+                DirectoryUpdate {
+                    parent: 1,
+                    changes: vec![(name_of("dir"), Some(dir))],
+                },
+                DirectoryUpdate {
+                    parent: dir,
+                    changes: Vec::new(),
+                },
+            ],
+            &[folder],
+            &[dir],
+        )
+        .unwrap();
+    let new: Vec<u64> = (0..5).map(|_| session.allocate()).collect();
+    let directories = [
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name_of("a"), Some(new[0])), (name_of("b"), Some(new[1]))],
+        },
+        DirectoryUpdate {
+            parent: dir,
+            changes: vec![
+                (name_of("c"), Some(new[2])),
+                (name_of("d"), Some(new[3])),
+                (name_of("e"), Some(new[4])),
+            ],
+        },
+    ];
+    let mut inodes = vec![folder];
+    inodes.extend(new.iter().map(|serial| InodeUpdate {
+        serial: *serial,
+        value: typed(InodeKind::RegularFile),
+    }));
+    let input = FilesystemInput {
+        base: Some(FilesystemRootId(session.root)),
+        scope: session.scope,
+        root_serial: 1,
+        resources: FilesystemResources::default(),
+        directories: &directories,
+        inodes: &inodes,
+        new_inodes: &new,
+    };
+    let rows = Rows::of(&input);
+    let mut records = Records::default();
+    let mut emitted = TreeStore::new();
+    let actual = update_filesystem_streamed_backed(
+        &mut FilesystemObjects::new(&session.store, &mut emitted),
+        &prepared(&rows),
+        &mut records,
+        None,
+    )
+    .unwrap();
+    let expected = update_filesystem(
+        &mut FilesystemObjects::new(&session.store, &mut TreeStore::new()),
+        &input,
+        None,
+    )
+    .unwrap();
+    assert_eq!((actual.root, actual.value), (expected.root, expected.value));
+    assert_eq!(rows.1.get(), new.len());
+    // Both directories while they are replayed, and the one with a value.
+    assert_eq!(records.root_reads, 2 + 1);
+}
+
+#[test]
 fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_value() {
     let mut session = Session::new(1).unwrap();
     let file = session.allocate();
@@ -881,7 +964,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
         inodes: &inodes,
         new_inodes: &[],
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records {
         disappear_replayed_root: true,
         ..Default::default()
@@ -920,7 +1003,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
         directories: &[],
         ..input
     };
-    let rows = Rows(&metadata);
+    let rows = Rows::of(&metadata);
     let mut records = Records::default();
     let mut sink = TreeStore::new();
     let unchanged = update_filesystem_streamed_backed(
@@ -970,7 +1053,7 @@ fn canonical_logical_transitions_match_root_diff_across_the_length_window() {
         new_inodes: &[fresh],
         ..fixture.input(FilesystemResources::default())
     };
-    let rows = Rows(&input);
+    let rows = Rows::of(&input);
     let mut records = Records {
         spare_binding_capacity: true,
         ..Records::default()
@@ -1115,7 +1198,7 @@ fn canonical_logical_transitions_count_dropped_descendants_and_skip_unchanged_va
     let mut emitted = TreeStore::new();
     let (built, changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();
@@ -1183,7 +1266,7 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
     let mut emitted = TreeStore::new();
     let (built, mut changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();
@@ -1265,7 +1348,7 @@ fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
     let mut emitted = TreeStore::new();
     let (built, mut changes) = update_filesystem_streamed_backed_counted(
         &mut FilesystemObjects::new(&session.store, &mut emitted),
-        &prepared(&Rows(&input)),
+        &prepared(&Rows::of(&input)),
         &mut records,
     )
     .unwrap();

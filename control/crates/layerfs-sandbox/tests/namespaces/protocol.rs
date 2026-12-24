@@ -119,10 +119,14 @@ fn line(command: &std::process::Command) -> Vec<String> {
 }
 
 /// The daemon's allocator limits, with or without a runtime layer: one arena
-/// per processor and at least eight, and an 8 MiB `mmap` threshold.
+/// per processor and at least eight, an 8 MiB `mmap` threshold, a 512 KiB trim
+/// threshold, and 16 freed blocks of one size kept by a thread.
 fn limits() -> String {
     let arenas = std::thread::available_parallelism().unwrap().get().max(8);
-    format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608")
+    format!(
+        "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608:\
+         glibc.malloc.trim_threshold=524288:glibc.malloc.tcache_count=16"
+    )
 }
 
 /// What the command adds to the init stage's environment, by name.

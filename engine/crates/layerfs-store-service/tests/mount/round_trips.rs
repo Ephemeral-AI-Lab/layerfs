@@ -69,6 +69,10 @@ struct Pin {
 // statements, 1 transaction). Now both mount kinds touch only the writer
 // (admission) and their own reader: the snapshot, then one statement with
 // the serial and markers after the intent commits.
+// #394 (pool readers lent per request): a repeated mount borrows the pooled
+// reader that stayed idle across the unmount, so it skips `open_read_only`
+// and its `KeptReads` answer the root's content reads; only the snapshot and
+// the removal markers run (6 statements, 2 txs, down from 41 / 4).
 const SQLITE: &[Pin] = &[
     Pin {
         scenario: "mount.by_id.first",
@@ -80,7 +84,7 @@ const SQLITE: &[Pin] = &[
         scenario: "mount.by_id.again",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        workspace: [0, 0, 6, 2],
     },
     Pin {
         scenario: "mount.by_name.first",
@@ -389,7 +393,8 @@ const SQLITE_CYCLE: &[Pin] = &[
         scenario: "mount.after_commit",
         writer: [0, 0, 3, 1],
         control: [0, 0, 0, 0],
-        workspace: [0, 0, 41, 4],
+        // #394: pooled reader reuse and kept caches, as `mount.by_id.again`.
+        workspace: [0, 0, 6, 2],
     },
 ];
 

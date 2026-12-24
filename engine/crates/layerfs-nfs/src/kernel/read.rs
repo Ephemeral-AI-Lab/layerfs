@@ -7,7 +7,7 @@
 //! never this export's last observation: nothing ages such an observation, so
 //! a client that loaded it would restart its own `actimeo` on facts that do
 //! not change until the export happens to observe the directory again.
-use super::{mutation::Wcc, state::Kernel, wait::wait};
+use super::{mutation::Wcc, state::Kernel};
 use crate::protocol::attributes::{refusal, Status};
 use layerfs_content::{filesystem::PathName, object::inode_leaf::InodeKind};
 use layerfs_overlay::{OverlayError, READ_WINDOW};
@@ -95,13 +95,12 @@ impl Kernel {
             status,
             directory: None,
         })?;
-        let found = wait(KernelRead::prepare(
-            services, self.mount, request, protected, handle, operation,
-        ))
-        .map_err(|failure| Refused {
-            status: read_failure(failure),
-            directory: None,
-        })?;
+        let found =
+            KernelRead::prepare(services, self.mount, request, protected, handle, operation)
+                .map_err(|failure| Refused {
+                    status: read_failure(failure),
+                    directory: None,
+                })?;
         let answer = match found.value() {
             Ok(value) => Ok(Answer {
                 stat: value.stat.clone(),
@@ -116,7 +115,7 @@ impl Kernel {
                 directory: found.refused_directory().cloned(),
             }),
         };
-        wait(found.dispose()).map_err(|failure| Refused {
+        found.dispose().map_err(|failure| Refused {
             status: read_failure(failure),
             directory: None,
         })?;
@@ -252,14 +251,14 @@ impl Kernel {
             return Err(Status::Inval);
         }
         let (services, request) = self.request()?;
-        let data = wait(KernelData::read(
+        let data = KernelData::read(
             services,
             self.mount,
             request,
             serial,
             None,
             ReadDataInput::Link,
-        ))
+        )
         .map_err(read_failure)?
         .map_err(refusal)?;
         Ok(data.bytes().to_vec())
@@ -289,7 +288,7 @@ impl Kernel {
         }
         let open = self.open_file(serial, false)?;
         let (services, request) = self.request()?;
-        let data = wait(KernelData::read_guarded(
+        let data = KernelData::read_guarded(
             services,
             self.mount,
             request,
@@ -297,7 +296,7 @@ impl Kernel {
             Some(open.handle),
             ReadDataInput::File { offset, length },
             open,
-        ))
+        )
         .map_err(read_failure)?
         .map_err(refusal)?;
         let logical_len = data.logical_len().ok_or(Status::ServerFault)?;

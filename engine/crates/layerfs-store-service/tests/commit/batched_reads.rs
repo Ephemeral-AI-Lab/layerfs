@@ -135,13 +135,17 @@ const SQLITE: &[Pin] = &[
 // wave's second flight (one trip: the rows wait for the previous wave) add
 // 3 trips and 1 statement to construct in edits and adds; one sends a
 // single wave on the writer, unchanged. Saved objects and roots unchanged.
+// #1439: a Save takes no place from an ancestor list; it locates the ids below
+// its bases by id, in one call for a page of them. One more trip and statement
+// in each shape, in construct, for one in finish. Saved objects and roots
+// unchanged.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "edits",
         // #414: construct [27, 29] (main) → [18, 20] (round 1) → [19, 21],
         // total [31, 42] (main) → [22, 33] (round 1) → [23, 34]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[19, 21], [3, 3], [0, 0], [0, 0], [23, 34], [1, 1]],
+        work: [[20, 22], [3, 3], [0, 0], [0, 0], [24, 35], [1, 1]],
         wave: [3, 5],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
@@ -151,14 +155,14 @@ const POSTGRESQL: &[Pin] = &[
         // #414: construct [21, 24] (main) → [17, 20] (round 1) → [18, 21],
         // total [31, 44] (main) → [27, 40] (round 1) → [28, 41]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[18, 21], [9, 9], [0, 0], [0, 0], [28, 41], [0, 0]],
+        work: [[19, 22], [9, 9], [0, 0], [0, 0], [29, 42], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
     },
     Pin {
         scenario: "one",
-        work: [[9, 9], [4, 4], [0, 0], [0, 0], [14, 23], [0, 0]],
+        work: [[9, 9], [5, 5], [0, 0], [0, 0], [15, 24], [0, 0]],
         wave: [0, 0],
         saved: [5, 0, 2, 573],
         root: "70ed856c5cc7ac85d11a4710a8abe1f6e2b81f9ad25c7c2158e2fa79c11204a8",

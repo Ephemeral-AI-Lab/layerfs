@@ -15,6 +15,7 @@ use layerfs_content::{ObjectId, VerifiedObject};
 use crate::encoding::codec::DecompressionWorkspace;
 use crate::encoding::decode::{decode_selected_group, GroupCache};
 use crate::encoding::delta::full::raw_payload;
+use crate::encoding::limits;
 use crate::encoding::pool::PoolReader;
 use crate::error::{StorageError, StorageResult};
 use crate::location::ObjectLocation;
@@ -280,11 +281,11 @@ impl<'a> Resolver<'a> {
                 break;
             };
             if chain.len() > usize::from(role_depth) {
-                return Err(StorageError::Integrity("dependency chain depth"));
+                return Err(StorageError::Integrity(limits::PAYLOAD_DEPTH));
             }
             let location = self
                 .connection
-                .base_location(base, self.ceiling)?
+                .chain_base(&current, base, self.ceiling)?
                 .ok_or(StorageError::ObjectMissing(base))?;
             if location.role != current.role {
                 return Err(StorageError::Integrity("dependency role"));
@@ -362,14 +363,14 @@ impl<'a> Resolver<'a> {
         self.counters.objects = self.counters.objects.saturating_add(1);
         if charged {
             if location.canonical_length as u64 > self.capacities.chain_canonical_limit {
-                return Err(StorageError::Integrity("dependency canonical work"));
+                return Err(StorageError::Integrity(limits::PAYLOAD_CANONICAL));
             }
             let canonical = self
                 .counters
                 .canonical_bytes
                 .saturating_add(location.canonical_length as u64);
             if canonical > self.capacities.chain_canonical_limit {
-                return Err(StorageError::Integrity("dependency canonical work"));
+                return Err(StorageError::Integrity(limits::PAYLOAD_CANONICAL));
             }
             self.counters.canonical_bytes = canonical;
         }
@@ -392,7 +393,7 @@ impl<'a> Resolver<'a> {
         if charged {
             let encoded = self.counters.encoded_bytes.saturating_add(record_bytes);
             if encoded > self.capacities.chain_encoded_limit {
-                return Err(StorageError::Integrity("dependency encoded work"));
+                return Err(StorageError::Integrity(limits::PAYLOAD_ENCODED));
             }
             self.counters.encoded_bytes = encoded;
         }

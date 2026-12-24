@@ -1,5 +1,7 @@
 //! Resumable kernel stat/lookup decisions using the ordinary Workspace evaluator.
-use crate::{eval::Eval, BaseFacts, Need, Refusal, ViewStat, WorkspaceError, WorkspaceResult};
+use crate::{
+    eval::Eval, BaseFacts, BaseView, Need, Refusal, ViewStat, WorkspaceError, WorkspaceResult,
+};
 use layerfs_content::{filesystem::PathName, ContentError};
 use layerfs_overlay::{
     Inode, InodeKind, KernelDecision, KernelDirectory, KernelMount, KernelObservation, OpenFile,
@@ -89,10 +91,12 @@ impl std::error::Error for KernelReadFailure {
         }
     }
 }
-/// One evaluation of a kernel read over current rows and supplied facts.
+/// One evaluation of a kernel read over current rows, supplied facts and
+/// what memory holds of the job's own base.
 pub(crate) fn decide_read(
     operation: &KernelReadOperation,
     facts: &BaseFacts,
+    resident: Option<&BaseView>,
     mount: KernelMount,
     rows: SourceRows<'_>,
     protected: u64,
@@ -111,6 +115,8 @@ pub(crate) fn decide_read(
     let mut eval = Eval {
         rows,
         facts,
+        resident,
+        named: None,
         root: mount.root_serial(),
         open_serial: None,
         kernel: None,

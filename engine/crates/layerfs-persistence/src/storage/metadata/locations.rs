@@ -2,7 +2,6 @@
 use crate::backend::Mechanics;
 use layerfs_content::ObjectId;
 use layerfs_storage::{location::LocatedObject, policy, port::PersistenceError};
-use std::collections::BTreeSet;
 pub(crate) fn read<T: Mechanics + ?Sized>(
     tx: &T,
     ids: &[ObjectId],
@@ -12,12 +11,14 @@ pub(crate) fn read<T: Mechanics + ?Sized>(
         return Err(PersistenceError::Malformed);
     }
     tx.locate(ids, out)?;
-    let unique: BTreeSet<_> = ids.iter().copied().collect();
-    let mut seen = BTreeSet::new();
+    let mut demanded = ids.to_vec();
+    demanded.sort_unstable();
+    let mut answered = vec![false; demanded.len()];
     for row in out {
         let l = row.location;
-        if !unique.contains(&l.object_id)
-            || !seen.insert(l.object_id)
+        let place = demanded.partition_point(|id| *id < l.object_id);
+        if demanded.get(place) != Some(&l.object_id)
+            || std::mem::replace(&mut answered[place], true)
             || l.pack_id != row.pack.pack_id
             || l.canonical_length == 0
             || l.canonical_length > policy::CANONICAL_LIMIT

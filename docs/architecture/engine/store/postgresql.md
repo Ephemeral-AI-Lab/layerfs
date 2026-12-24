@@ -156,8 +156,7 @@ compaction holds one already and never retains the URL.
                                  client), with the id of its open
                                  lane transaction
    settings: schema, synchronous_commit, lock_timeout_ms
-   connector: Config + the process's one TLS connector, or none
-              for sslmode=disable
+   connector: Config; TLS as its sslmode says (`session/tls.rs`)
 ```
 
 | Event or counter | Meaning | Source |
@@ -239,8 +238,13 @@ loopback or private route can give `sslmode=disable`; other routes give
 `native-tls` connector built with its defaults). The client reads no
 `verify-ca` or `verify-full` and no certificate or key file: a connection
 string naming one is refused (`Malformed` here, `InvalidInput` at `store
-connect`). The TLS connector loads the system trust roots
-once per process, at the first connection whose `sslmode` may negotiate TLS.
+connect`). The process's one TLS connector is built, and the system trust
+roots loaded, at the first connection whose server accepts TLS
+([`tls.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/tls.rs)):
+a server that answers `prefer`'s request with no TLS, and `sslmode=disable`,
+load none. Building it (60 to 120 ms for 148 roots) counts against that
+connection's 5 s dial limit; a process whose TLS cannot start still reaches
+a server without TLS, and is refused (`Integrity`) by one that accepts it.
 A private CA is trusted the platform's way: on Linux `native-tls` is
 OpenSSL, which trusts the system's roots and those `openssl-probe` reads
 from `SSL_CERT_FILE` (and `SSL_CERT_DIR`) in the environment of the
@@ -302,7 +306,7 @@ dial, login and statement all within the connect limit, so a paused or
 full pooler is `Closed` rather than a wait); if the probe sees the same
 `pg_backend_pid()` or the probe token, the call is refused as
 `Unsupported("transaction-pooled PostgreSQL connection")` before writing
-anything. A Sandbox daemon's writable open (`with_deferred_pooler_probe`,
+anything. A Sandbox daemon's writable open (`PostgresSelection::mounts`,
 layerfs-project#274) opens no probe connection of its own: the probe's read
 rides on the first query of its mount admission peer, the second connection
 it opens at once (`prepare_mount_writes`), and a probe that peer did not
@@ -965,14 +969,16 @@ Keys and their custody:
 - §5.2 item 34 is kept: the lock and unlock statements return
   `pg_backend_pid()`, compared with the session's recorded backend, and a
   transaction-pooled connection is `Unsupported`.
-- An unmount releases the intent on the writer even when closing the
-  Workspace's reader failed (`BoundWorkspace::close`, #768 review): the
-  healthy writer deletes the row and gives back the keys instead of keeping
-  them until the service exits. The release runs once, after the local
-  close succeeded; nothing with an unknown outcome is sent again. A reader
-  whose backend was terminated no longer fails: its next read reopens it
-  ([Writer reopen](#writer-reopen)), so its reads and the unmount succeed
-  (`tester768_stale_reader` `a_mounted_workspace_reader_terminated`).
+- An unmount releases the intent on the writer once the local close
+  succeeded (`BoundWorkspace::close`): pooled readers belong to the daemon
+  pool, so a quarantined pooled reader is retained on the pool
+  (`Store::reader_failures`) rather than failing unmount and withholding
+  intent release, and `CloseError::Reader` is reserved for a poisoned pool
+  state. The release runs once; nothing with an unknown outcome is sent
+  again. A reader whose backend was terminated no longer fails: its next
+  read reopens it ([Writer reopen](#writer-reopen)), so its reads and the
+  unmount succeed (`tester768_stale_reader`
+  `a_mounted_workspace_reader_terminated`).
 
 **Not done, and why.** #768 proposed two more cuts that the source does
 not support:
@@ -1033,9 +1039,10 @@ writer, and none on a reader; it never opens or uses the control reader
          marker of its project)
 ```
 
-The Workspace reader is still opened at a first mount (or prefilled after
-readiness) for the Workspace's own reads; a first mount on a new reader
-pays its open and the root's first demand there, a repeated mount nothing.
+Pooled readers serve the Workspace's demands borrowed per demand from the
+daemon pool (or one prefilled after readiness for the first demand); a
+first demand on a new reader pays its open, a repeated demand on a warm
+pooled reader reuses its `KeptReads`.
 SQLite keeps the earlier route: the snapshot and the markers on the
 Workspace reader, the registration on the writer, as below:
 
@@ -1115,11 +1122,12 @@ prepared before the mount, in one flight each
   first create then saves 16 round trips (`write.new_file` cold 96 → 80).
   A reopened writer prepares them again with the mount statements, in one
   flight (step 5 below).
-- **A Workspace reader**, when it opens (at the mount that opens it, or
-  after readiness for the idle reader, `Store::prefill_reader`): the
-  snapshot by Branch id and by name, the markers, and the root's first
-  demand (the chain locate, the pack ranges, the inode value blocks), each
-  in its fenced autocommit form. The control reader prepares none.
+- **A pooled reader**, when it opens (at its first demand borrowed from the
+  pool, or after readiness for the prefilled idle reader,
+  `Store::prefill_reader`): the snapshot by Branch id and by name, the
+  markers, and the root's first demand (the chain locate, the pack ranges,
+  the inode value blocks), each in its fenced autocommit form. The control
+  reader prepares none.
 - **Since step B** the snapshot (by id and by name) and the markers run on
   the writer, so the writer's open flight prepares them with the admission
   message's lock and insert statements and the separate path's texts; a
@@ -1257,45 +1265,49 @@ prefilled reader is now: the daemon's Store open 10 RT (9 plus the
 prepare), the idle reader's prefill 2, mount 7 (2 on the writer), unmount
 1; a later mount, after a Commit or not, 2.
 
-**The idle reader's check** (`PostgresStorage::usable`, called when a mount
-takes a pooled reader) is local first: two runtime turns, then whether the
-client or its connection task has ended, which catches a connection the
-server closed (a restart, a terminated backend, an idle timeout) with no
-round trip. A reader whose connection has been silent at least
+**The idle reader's check** (`PostgresStorage::usable` through
+`ReadSession::usable`, called when a demand borrows a pooled reader from
+idle outside the pool lock) is local first: two runtime turns, then whether
+the client or its connection task has ended, which catches a connection
+the server closed (a restart, a terminated backend, an idle timeout) with
+no round trip. A reader whose connection has been silent at least
 `READER_IDLE_CHECK_MS` (30 s, the selection's `reader_idle_check_ms`) must
-also answer an empty query within
-`READER_CHECK_TIMEOUT` (5 s, one counted round trip), as every reuse did
-before step B: a path that ends an idle connection without telling the
+also answer an empty query within `READER_CHECK_TIMEOUT` (5 s, one counted
+round trip): a path that ends an idle connection without telling the
 client (a load balancer or NAT that resets it at the next packet, a cloud
 path that drops it silently, where a read would wait for the TCP
-retransmission timeout) is found here, and the mount gets a fresh reader
-instead of a failed or stalled first read. This is a readiness check
-before the reader serves anything, not a retry. Silence counts from the
-connection's last reply from the server (a result or a server error, kept
-in the session, `Driver::silent`), not from the reader's return to the
-pool: a Workspace that held the reader for minutes without reading leaves
-it as silent as one that sat in the pool, and its next checkout checks it.
-Back-to-back per-tool-call mounts reuse a reader that heard the server well
-under 30 s ago and send nothing for it (step B first made the check local
-only; the 30 s query and the reply clock are review fixes).
-`postgresql_reader_idle.rs` checks a fresh reader (nothing sent), an aged
-one whose path resets (replaced), one that went silent while a Workspace
-held it and was handed back just before the next mount (checked, replaced)
-and an aged one whose backend was terminated behind a silent path
-(replaced after the 5 s bound).
+retransmission timeout) is found here, and the pool closes that reader and
+lends a fresh one for the demand instead of a failed or stalled read. This
+is a readiness check before the reader serves anything, not a retry.
+Silence counts from the connection's last reply from the server (a result
+or a server error, kept in the session, `Driver::silent`), not from the
+reader's return to the pool: a reader idle between two demands across a
+long pause is checked at its next checkout.
+`postgresql_reader_idle.rs` checks a fresh reader (no check sent), an aged
+one whose path resets (replaced), one that went silent past the threshold
+before its next checkout (checked, replaced) and an aged one whose backend
+was terminated behind a silent path (replaced after the 5 s bound).
 
-**Known limit: a reader close that fails leaves its session entry.**
-`ReadService::close` (`read_service.rs`) returns the error of
-`session.release()?` before it removes the Workspace's session entry, so a
-reader whose close fails stays listed under that Workspace (its counters
-are not retired either). The unmount still releases its intent (step C's
-custody fix in the daemon); only the read service's bookkeeping keeps the
-entry. Recorded by review, not fixed in #768.
+**Daemon reader pool.** Readers belong to one daemon-wide pool
+(`ReadSet` in [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs)),
+lent per demand from `StorePorts` (on a per-mount closing token),
+per snapshot lookup on SQLite and per `BoundWorkspace::published` lookup.
+Mount registers only a closing token and opens no reader connection.
+`POOL_MIN` is 2 and `POOL_CAP` is 8: nothing opens at Store open; one idle
+reader opens after readiness via `Store::prefill_reader`; demand borrows
+grow the pool lazily up to 8 live or reserved pool slots and idle returns
+trim back to 2 once the last Workspace unmounts. A daemon's PostgreSQL
+backends stay bounded at writer + admission/lane + control + at most
+`POOL_CAP` pool readers, independent of mounted Workspace count.
+Quarantine stays per connection and unknown-outcome pool openings
+(including `prefill`) keep one pool slot each until daemon exit. Pooled
+readers (sessions ≥ 1) serve both PostgreSQL (reopening on a lost reply) and
+SQLite, and each keeps its bounded `KeptReads` while pooled.
 
 | Test | Checks |
 | --- | --- |
 | [`mount_pipeline.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_session/mount_pipeline.rs) | the random equivalence and edge cases above; a mount racing a compaction or a project removal on another session is never both admitted; two sessions mounting one Branch are both admitted; a backend terminated while the insert waits on a table lock is an unknown outcome with no row and no key, and the session refuses further calls; an insert reaching the lock timeout gives its keys back and the fallback reports `Busy`; a release whose delete the server refuses keeps its row and keys, and the next release frees both in one round trip; a release whose generation moves after its delete gives its keys back; a `BEGIN` batch that meets the lock timeout answers `Busy` within about the lock timeout, with no row and no key; a `BEGIN` batch cancelled while it waits (`57014`) falls back once and the mount is admitted when the lock goes |
-| [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the idle reader's check: under the threshold nothing is sent; past it, a reset path and a silently dead backend both get the mount a fresh reader, the second within the 5 s bound; a reader silent past the threshold while checked out is checked at its next checkout, however short its time in the pool |
+| [`reader_idle.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/reader_idle.rs) | the pool reader's idle check at checkout: under the threshold no check query is sent; past it, a reset path and a silently dead backend both get the demand a fresh reader, the second within the 5 s bound; a reader silent past the threshold is checked at its next checkout |
 | [`fault_drop.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_drop.rs), [`fault_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/fault_kill.rs) | a dropped connection, and a terminated backend, at every server message of a repeated mount and of an unmount (`support/mount_sweep.rs`): an answered mount holds its row and three keys (unless the backend ended after every reply); an answered unmount left neither; a failed call whose service still works left nothing (a mount) or kept both (an unmount); an unknown one closed the writer's connection, so no key, at most its row, and the next call reopened the writer (at most once): a mount's row is released by the reopen, an unmount's row is kept, and the old backend has ended; a backend terminated after every reply of a mount loses its keys, which the reopen takes again; a fresh service mounts; no backend is left in a transaction |
 | [`reopen.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/reopen.rs) | [Writer reopen](#writer-reopen): a terminated writer backend and a dropped writer connection reopen at the next Commit, which lands (`reopens` 1, the old backend gone); an uncertain fused Commit that the server committed is installed once (`resolve_retained` `Committed`, then `UpToDate`) and one cut before its `COMMIT` folds back and lands once; a mount kept across the reopen keeps its row and its keys move to the new backend (removal and compaction still `MountsActive`, the unmount releases both); a key another session holds exclusively refuses the reopen (a definite refusal, no reopen counted, the row kept), the writer stays quarantined and a later call reopens once the key is free; a mount whose reply was lost after its `COMMIT` leaves no row after the reopen; a reopen against a server that refuses connections fails once and the next call reopens; two Commits queued when the writer died reopen it once |
 | [`races.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/races.rs), [`orphan_release.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/orphan_release.rs), [`writer_reopen_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/standalone/writer_reopen_sweep.rs), [`resolve_sweep.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/resolve_sweep.rs), [`control_reader.rs`](../../../../engine/crates/layerfs-store-service/tests/writer_reopen/control_reader.rs) | The independent tester's: queued and racing calls reopen once and keep every key level; an unmount whose reopen is refused leaves no keys held and its row is released by the next reopen; an orphan whose delete was never executed (its prepare's reply lost) is still released by a later reopen; a drop or kill at every message of a reopen and its Commit (each half of the flight in its own test) keeps every live mount's row and all four keys on at most one backend, never resends, and leaves no orphaned row at the end; every message of an uncertain Commit's resolution; after a server restart, and after one lost control-reader reply, a retained Commit still resolves, installed once |
@@ -1938,7 +1950,7 @@ authoritative row ([physical storage](../../core/physical-storage/README.md)).
 | --- | --- | --- |
 | `object_location.ancestors` | The record's chain, nearest base first, ending at a FULL record: per base `varint(zigzag(pack - previous)) \|\| u8 group \|\| varint(record) \|\| varint(canonical_length - 1)`, `previous` starting at the row's own pack, so a child's list is its base's entry followed by the base's list verbatim. A FULL row stores `''`; `NULL` means unrecorded (never read as a chain). At most 850 bytes (50 entries of at most 17) | [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
 | `ancestor_varint`, `ancestor_entry`, `ancestor_entries` | SQL functions: the first two build an entry (inlinable SQL, not `STRICT`, operands passed as columns of `OFFSET 0` subqueries so they stay inlined); `ancestor_entries` decodes a list, answering one row with a NULL pack for a malformed list. They serve publication, compaction verification and the doctor; the read path decodes lists in Rust | same |
-| Publication | The rows statement ([`publish_rows.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/publish_rows.sql)) derives each new row's list from `ObjectLocation.base`: a base stored earlier gives its stored list (one more probe of the unique id key); a base in the same batch is resolved by a recursive CTE over the batch, children after their base, at most 64 levels. A row whose base is stored nowhere, or whose list would pass 850 bytes, is left `NULL`. A lost row keeps the winner's list. The pack COPY writes `directory` with the body; rows and packs are only inserted, never updated | [`objects/publish.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish.rs) |
+| Publication | The rows statement ([`publish_rows.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/publish_rows.sql)) derives each new row's list from `ObjectLocation.base`: a base stored earlier gives its stored list (one more probe of the unique id key); a base in the same batch is resolved by a recursive CTE over the batch, children after their base, at most 64 levels. A row whose base has no recorded list gets `NULL`, and so does one whose list would have more entries than the role's depth cap in `store_policy` or more than 850 bytes: a list is no proof of a chain's depth, so none refuses a row (#1439). A row whose base is stored nowhere refuses the whole publication (`2201G`, `delta base is no longer stored; nothing was stored`): its row was removed from outside while a Save remembered it; only rows with a `NULL` list are asked, one probe of the unique id key each. A lost row keeps the winner's list. The whole publication is refused when the depth the Save counted for a record is past that cap (`2201F`, `delta chain past its depth cap; nothing was stored`), or when a record's direct base is not stored where the Save found it when it packed the record (`2201E`, `delta base stored elsewhere than the Save read it; nothing was stored`). The statement does not count the chain again: a count that is itself too small passes. The pack COPY writes `directory` with the body; rows and packs are only inserted, never updated | [`objects/publish.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish.rs) |
 | `locate_chains` | Two autocommit statements. Statement 1 ([`roots.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/chain/roots.sql), `$1` ids `bytea[]`) probes each root through `object_location_object_id` as `locate` does and returns the rows with their raw lists, plus the roots' own pack rows with directories by `pack_pkey`. The lists are decoded in Rust ([`metadata/chains.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/metadata/chains.rs)): `NULL`, `''`, malformed lists and lists deeper than the role's depth cap are dropped (the root still locates). Statement 2 ([`packs.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/chain/packs.sql), `$1` member pack ids `bigint[]`) reads, by `pack_pkey`, only the member packs statement 1 did not return; it is skipped when there are none. The session keeps the pack rows both statements returned (`ChainPacks`: rows of immutable packs, per catalog incarnation, within 2 MiB of directories, cleared whole at the bound), so statement 2 reads only member packs the session has not seen; every pack a retained row's list names stays stored. A chain whose member pack is absent is dropped; a located row whose own pack row is absent refuses the call `Integrity`. `locate_chains_each` (#818 H5) sends the same statements and lists such a row as unpacked instead, answering the others | [`objects/provider.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/provider.rs) |
 | Captured Commit joined metadata read (#815 Stage 1 experiment) | The Save canonical-object read can append [a whole-pack selection](../../../../engine/crates/layerfs-persistence/sql/postgresql/metadata/chain/whole_packs.sql) to a root locate for two or more uncached object IDs. A candidate pack has only requested FULL inode/directory metadata rows, uses ordinary sized or pages framing, and has no resident groups or body. PostgreSQL returns at most 256 KiB of deduplicated whole bodies per root statement. The client verifies each descriptor and whole-pack digest, validates the requested group framing, and checks decoded canonical identities as in the original body path. Pack formats outside the selection, remaining bodies and pooled inode values use their ordinary reads. A failed joined statement ends the attempt. The same Save read barrier and existing connection are used. | [Storage admission](../../../../core/crates/layerfs-storage/src/read/source/joined.rs) |
 | Group reads | `read_groups` answers every read in one statement per 2 MiB of returned bytes through the multi-range `substring` reader (`objects::read::ranges`; ranges under 8 KiB apart are fetched as one span and cut in the statement): a ranged read's ranges, and a whole read's body as one range, authenticated against the descriptor it named; answers in request order, an absent pack `Missing`. `batched_chain_reads` is true, so core pages every demand (reads and Save slices) into such calls, with a handle's own published chains in the same pages | same |
@@ -2062,6 +2074,14 @@ reuses an operation id
 | [`placement.rs`](../../../../engine/crates/layerfs-persistence/tests/acquisition/placement.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-persistence --test acquisition placement` | Set-window placement gives the per-row loop's first refusal, rows and charges (repeated names and positions, unsigned positions, stored-row dependencies, all-hardlink and large mixed directories), both backends |
 | [`placement_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/placement_fault.rs) | same, `--test postgresql_acquisition placement_fault` | Drop and kill at every server message of a placement unit (72 + 72): the unit is atomic, never replayed |
 | [`save_flight_fault.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/save_flight_fault.rs) | same, `--test postgresql save_flight_fault` | A Save publishing in flights stores the ordinary Save's rows in fewer round trips; drop and kill at every server message of its finish (68 + 68): atomic, a dropped reply never a success, never replayed |
+| [`unsettled_bases.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/unsettled_bases.rs) | same, `--test postgresql unsettled_bases` | Another session stores a delta base, or the object a base's chain passes through, while the wave of a captured Save that carries it is in flight, at the depth cap: every object of the Save reads back (#1439). Below the cap is the control. The same with selection's checks off: the Save is refused, what is stored reads back, and the Save made again succeeds; also with no ancestor list recorded. A Save told a higher cap than the Store's: the publication statement refuses by the depth the Save counted, whatever the base's list is, and takes a record within the cap on a base with no list |
+| [`stale_lists.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/stale_lists.rs) | same, `--test postgresql stale_lists` | A list that is not the chain (#1439): the statement makes one when a base sent with its child loses to another writer during the `INSERT`; no Save was seen to send both together, so the test sends them by hand. For files, chunks and every page kind, on a new and on a kept handle: with a list shorter or longer than the chain, none, or that of a whole record, the next versions keep within the cap and read back; a chain past the cap already starts a new one; the last check alone refuses. A count past the cap, or a base stored elsewhere than the Save read it, is refused with nothing stored. Its parts: `too_long.rs`, chains past 50 deltas or over the byte budgets are no base and no failure; `damage.rs`, a ring, another role, a gap or an unreadable record in the same places refuses; a gap below a file, a chunk or a lone leaf, and a wrong role past the limit of one, are passed over and the object is stored whole; `base_lost.rs`, a base in flight that loses to a chain of each length |
+| [`unsettled_not_sent.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/unsettled_not_sent.rs) | same, `--test postgresql unsettled_not_sent` | The same with nothing in flight, on SQLite and PostgreSQL: the object waits in the open pack while another writer stores it first (#1439) |
+| [`leaf_ordinals.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/leaf_ordinals.rs) | same, `--test postgresql leaf_ordinals` | Another session stores an inode leaf first, with other ordinals, while this Save's leaf waits in its pack or its wave is in flight: the leaves made on it read back (#1439). On SQLite the same order is a control: it passes without the wait too |
+| [`random_races.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/random_races.rs) | same, `--test postgresql random_races` | Seeded races of two writers over files, chunks, pages and leaves, on SQLite and PostgreSQL: every object reads back, also with a landing between choice and check on PostgreSQL, and with selection's checks off the Save is refused or every object reads back (#1439). A run in which no race is lost fails |
+| [`vanished_bases.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/vanished_bases.rs) | same, `--test postgresql vanished_bases` | A delta base whose location row was removed while the handle remembers it, on SQLite and PostgreSQL, for files, chunks, pages and inode leaves, through plain and captured Saves: the Save is refused, nothing is stored, and the Save made again stores the object whole |
+| [`vanished_base.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/vanished_base.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-store-service --test commit vanished_base` | The same for a Workspace Commit on both backends: a file renamed away and written again, a small file replaced, a large file replaced, and nine bytes written into a large file |
+| [`base_race.rs`](../../../../engine/crates/layerfs-store-service/tests/postgresql/base_race.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-store-service --test postgresql base_race` | A large Commit and one-file Commits that store the same new files at once, through one service and through two: files are lost to the other Commit each time, and every file of both reads back (#1439). The first two tests are smoke tests: that a file was lost does not show that a delta was chosen on it in flight. A Commit refused for a base in flight keeps the Workspace's changes and succeeds when made again |
 | [`flights.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/flights.rs) | same, `--test postgresql_acquisition flights` | The no-wait write units give SQLite's answers and charges (recorded, repeated, missing, filled and unconvertible root positions, every phase, removal budgets, disposal with another operation live and of the last one, stale owners); a warm unit is one round trip and one transaction; drop and kill at every server message of each unit kind (251 + 251): atomic, a dropped reply never a success, never replayed |
 | [`units.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/units.rs) | same, `--test postgresql_acquisition units` | `put_entries` over flights gives SQLite's answers, charges and rows (independent windows, aliases in and across units, the first refusal of every tail order: `Changed`, `Bounds`, a stored key, a repeated position; stale owners); a warm independent window is two round trips and one transaction; drop and kill at every server message of three unit kinds (156 + 156): atomic, never replayed |
 | [`reads.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql_acquisition/reads.rs) | same, `--test postgresql_acquisition reads` | Every read window, paged under row and byte limits, equals SQLite's; empty, released, missing and foreign owners stay distinct; drop and kill at every server message of each read kind (78 + 78): never a wrong answer, no row changed, never replayed |

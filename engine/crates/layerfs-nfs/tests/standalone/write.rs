@@ -1533,15 +1533,12 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         mount: layerfs_overlay::KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: layerfs_overlay::KernelDirectoryRead,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<
         '_,
         layerfs_vfs::ports::mount::ServiceReply<Arc<layerfs_vfs::KernelDirectoryWindow>>,
     > {
-        self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+        self.inner.directory_visit(mount, serial, handle, read)
     }
     fn directory_attributes(
         &self,
@@ -1556,7 +1553,7 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
     fn publish_cookies(
         &self,
         offer: layerfs_overlay::KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<layerfs_vfs::NameBytes>,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
     {
         self.inner.publish_cookies(offer, names)

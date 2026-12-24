@@ -7,8 +7,8 @@ use crate::common;
 use captured_support::*;
 use layerfs_content::{Edit, ObjectId};
 
-use layerfs_overlay::{CapturedReader, ClaimedRange, IndexedOperationRecordScope, WriteClaims};
-use layerfs_vfs::{CapturedFileWork, Operation, OverlayOperationRecords, Position, WriteData};
+use layerfs_overlay::{CapturedReader, ClaimedRange, WriteClaims};
+use layerfs_vfs::{CapturedFileWork, Operation, Position, WriteData};
 
 const C: u64 = 4096;
 const N: u64 = 256 * C;
@@ -135,39 +135,6 @@ impl Run {
             }
         })
     }
-    fn edits(&self, scope: IndexedOperationRecordScope) -> Vec<Edit> {
-        let (mut edits, mut after) = (Vec::new(), None);
-        loop {
-            let keys = self
-                .case
-                .client
-                .operation_record_keys_after(scope, EDITS, after)
-                .unwrap()
-                .value;
-            if keys.is_empty() {
-                return edits;
-            }
-            for key in &keys {
-                let row = self
-                    .case
-                    .client
-                    .operation_record_get(
-                        scope,
-                        layerfs_overlay::IndexedOperationRecordKey {
-                            kind: EDITS,
-                            key: *key,
-                        },
-                    )
-                    .unwrap()
-                    .value
-                    .unwrap();
-                assert_eq!((row.len(), row[0]), (25, 1));
-                let number = |at: usize| u64::from_be_bytes(row[at..at + 8].try_into().unwrap());
-                edits.push(Edit::new(number(1), number(9), number(17)));
-            }
-            after = keys.last().copied();
-        }
-    }
     /// Reads the live and the sealed view, commits the file, and checks the
     /// sealed edits, the final bytes and the canonical root.
     fn commit(self, label: &str, edits: &[Edit]) -> (CapturedFileWork, u64) {
@@ -183,7 +150,11 @@ impl Run {
         let attempt = self.case.construct(reader, scope, FILE);
         let result = attempt.result.as_ref().unwrap();
         let reads: u64 = self.case.objects.calls.lock().unwrap().values().sum();
-        assert_eq!(self.edits(scope), edits, "{label}: sealed edits");
+        assert_eq!(
+            plan(&self.case.client, scope),
+            edits,
+            "{label}: sealed edits"
+        );
         // Wall times are observations, not counted work.
         let work = CapturedFileWork {
             bind_ns: 0,

@@ -33,9 +33,7 @@ pub struct Sent {
     pub choice: Choice,
     /// A PostgreSQL Store's server, resolved by the caller (#535 §7.4).
     pub postgresql: Option<PgSelection>,
-    /// The machine a PostgreSQL reach check names.
-    pub machine: Option<String>,
-    /// What a failed reach check suggests.
+    /// What a daemon that cannot reach its PostgreSQL server suggests.
     pub reach_hint: Option<String>,
     /// The Sandbox's other daemons' Stores (records layout 4, D3): each
     /// one's record and, for a PostgreSQL Store an operation dials, its
@@ -218,8 +216,7 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
     ];
     if let Some(postgresql) = &sent.postgresql {
         frame.push(("postgresql", postgresql.encode()));
-        // what the worker's reach check names and suggests
-        frame.extend(sent.machine.as_deref().map(|m| ("machine", text(m))));
+        // what a dial from there that made no connection suggests
         frame.extend(sent.reach_hint.as_deref().map(|h| ("reach_hint", text(h))));
     }
     if !sent.others.is_empty() {
@@ -305,7 +302,6 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
             archive: deploy.get_text("archive").map(str::to_owned),
         },
         postgresql: frame.get("postgresql").map(PgSelection::read),
-        machine: frame.get_text("machine").map(str::to_owned),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
         others,
         scope: frame.get_text("scope").map(str::to_owned),

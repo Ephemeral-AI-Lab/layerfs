@@ -5,10 +5,10 @@
 //! A Sandbox's create records its image's `Env` once, in its own
 //! `config/image.env` ([`FILE`]): each entry `K=V` followed by a NUL, root's
 //! 0600, so a reopen gives its commands the same variables whatever later
-//! happens to the image's records. The helper's exec stage reads that file
-//! (`--image-env`) before it enters the Sandbox and sets the result on the
-//! command alone: the image's variables never reach the helper's own
-//! process, which runs as root on the machine (an image's `LD_PRELOAD` or
+//! happens to the image's records. A command's start reads that file and
+//! sends the composed list as data to the command's own process, which sets
+//! it on its exec alone: the image's variables are never those of a process
+//! that runs as root on the machine (an image's `LD_PRELOAD` or
 //! `LD_LIBRARY_PATH` would otherwise act there).
 //!
 //! [`compose`] decides the order; a later entry of a name replaces an

@@ -85,6 +85,18 @@ pub struct Publication {
     pub packs: Vec<PublishedPack>,
     /// Insert-if-absent locators; the first writer wins.
     pub objects: Vec<ObjectLocation>,
+    /// Beside each of `objects`: where the Save found the record's base when it
+    /// packed the record. PostgreSQL refuses the batch where it has the base
+    /// elsewhere; `None`, or no entry, is not compared. SQLite compares neither
+    /// this nor `depths` (#1439).
+    pub bases: Vec<Option<BasePlace>>,
+    /// Beside each of `objects`: the delta records from it down to its chain's
+    /// FULL record, as the Save counted them; 0 for a FULL record. PostgreSQL
+    /// refuses the batch where one is past the Store's own cap (#1439), so a
+    /// Save that counted right and let the record through all the same, with
+    /// another cap for example, stores nothing. A count that is itself too
+    /// small passes: the provider does not count again. No entry is not checked.
+    pub depths: Vec<u8>,
     /// New inode values, each under an ordinal of this Save's reserved block.
     pub inode_values: Vec<InodeValueRow>,
     /// Advisory signature-ring changes published with their objects.
@@ -92,6 +104,9 @@ pub struct Publication {
     /// Unused tail to release, as first ordinal and count.
     pub release_ordinals: Option<(u32, usize)>,
 }
+
+/// The pack, group and record a delta's base was read from.
+pub type BasePlace = (i64, usize, usize);
 
 /// First-wins race result after successful atomic registration.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

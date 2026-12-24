@@ -77,8 +77,7 @@ impl Drop for MutationHold {
         if let Some(shared) = self.shared.upgrade() {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             state.mutation_holds -= 1;
-            drop(state);
-            shared.changed.notify_all();
+            shared.leave(state);
         }
     }
 }
