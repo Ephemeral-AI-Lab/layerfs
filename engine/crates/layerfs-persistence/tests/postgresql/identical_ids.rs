@@ -521,6 +521,7 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
             let digests: Vec<&[u8]> = vec![];
             let lasts: Vec<i64> = vec![];
             let bases: Vec<Option<&[u8]>> = vec![None];
+            let places: Vec<Option<i64>> = vec![None];
 
             barrier.wait();
             // Intentionally does NOT lock store_lane: schema UNIQUE + ON CONFLICT
@@ -531,7 +532,7 @@ fn two_writers_same_object_without_lane_enforces_unique_locator() {
                     &[
                         &ids, &roles, &lengths, &packs, &groups, &records, &stored, &metadata,
                         &ordinals, &bodies, &first, &count, &release, &slots, &stamps, &signed,
-                        &digests, &lasts, &bases,
+                        &digests, &lasts, &bases, &places, &places, &places, &places,
                     ],
                 )
                 .expect("publish_rows with ON CONFLICT must not error");

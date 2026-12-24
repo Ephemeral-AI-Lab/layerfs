@@ -1,9 +1,9 @@
 WITH RECURSIVE src AS MATERIALIZED (
 SELECT n.*,EXISTS (SELECT 1 FROM object_location x WHERE x.object_id=n.i OFFSET 0) AS lost 
-FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bytea[]) n(i,r,l,p,g,c,b)), 
+FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bytea[],$20::bigint[],$21::bigint[],$22::bigint[],$23::bigint[]) n(i,r,l,p,g,c,b,bp,bg,bc,d)), 
 lists(i,a,d) AS (
-SELECT s.i,CASE WHEN s.b IS NULL THEN ''::bytea ELSE (SELECT ancestor_entry(w.z,w.g,w.c,w.m)||w.a FROM (
-SELECT ((x.pack_id-s.p)<<1)#((x.pack_id-s.p)>>63) AS z,x.group_number::bigint AS g,x.record_number::bigint AS c,x.canonical_length::bigint-1 AS m,x.ancestors AS a 
+SELECT s.i,CASE WHEN s.b IS NULL THEN ''::bytea ELSE (SELECT CASE WHEN w.p<>s.bp OR w.g<>s.bg OR w.c<>s.bc THEN ln(-1-w.g)::text::bytea ELSE ancestor_entry(w.z,w.g,w.c,w.m)||w.a END FROM (
+SELECT x.pack_id AS p,((x.pack_id-s.p)<<1)#((x.pack_id-s.p)>>63) AS z,x.group_number::bigint AS g,x.record_number::bigint AS c,x.canonical_length::bigint-1 AS m,x.ancestors AS a 
 FROM object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1 
 FROM src s WHERE NOT s.lost AND (s.b IS NULL OR NOT EXISTS (SELECT 1 FROM src t WHERE t.i=s.b AND NOT t.lost)) 
 UNION ALL 
@@ -11,7 +11,11 @@ SELECT s.i,ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src t ON
 LATERAL (SELECT ((t.p-s.p)<<1)#((t.p-s.p)>>63) AS z,t.g,t.c,t.l-1 AS m OFFSET 0) e WHERE l.d<64), 
 ins AS (
 INSERT INTO object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) 
-SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN octet_length(l.a)<=850 THEN l.a END FROM src s LEFT JOIN lists l ON l.i=s.i WHERE NOT s.lost ORDER BY s.i 
+SELECT s.i,s.r,s.l,s.p,s.g,s.c,CASE WHEN s.d>c.n THEN sqrt(-1-s.d)::text::bytea WHEN octet_length(l.a)<=4*c.n THEN l.a 
+WHEN octet_length(l.a)<=850 AND (SELECT max(e.n) FROM ancestor_entries(s.p,l.a) e)<=c.n THEN l.a END 
+FROM src s LEFT JOIN lists l ON l.i=s.i, 
+LATERAL (SELECT CASE WHEN s.r=2 THEN (SELECT chunk_delta_max_depth FROM store_policy WHERE id=1) WHEN s.r IN (3,4,6,7,8,9) THEN (SELECT metadata_delta_max_depth FROM store_policy WHERE id=1) ELSE (SELECT whole_file_delta_max_depth FROM store_policy WHERE id=1) END AS n OFFSET 0) c 
+WHERE NOT s.lost ORDER BY s.i 
 ON CONFLICT (object_id) DO NOTHING 
 RETURNING object_id,canonical_length), 
 added AS (SELECT coalesce(sum(canonical_length),0)::bigint AS n FROM ins), 

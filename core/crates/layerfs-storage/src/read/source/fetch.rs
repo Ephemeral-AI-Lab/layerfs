@@ -136,11 +136,15 @@ pub(crate) struct Fetch {
     pub(crate) capacities: Cell<Option<crate::policy::StorageCapacities>>,
     /// Tests and benches: a stale hint fails as `delta chain hint`.
     pub(crate) strict_hints: Cell<bool>,
+    /// Off in tests only (`StorageHandle::set_save_settles`).
+    pub(crate) save_settles: Cell<bool>,
+    /// For tests only (`StorageHandle::set_lands_late`).
+    pub(crate) lands_late: Cell<(u32, u32)>,
+    /// Whether another writer was found to have stored an object of a Save
+    /// here: each delta is read back before it is sent (`publish/backstop.rs`).
+    pub(crate) own_met: Cell<bool>,
     /// A read binds members to locators; a Save only prefetches their groups.
     pub(super) bind_hints: Cell<bool>,
-    /// Program pages bind members too: set only while a Save rebuilds and
-    /// hashes its bases (`save/wave.rs`), never for a read.
-    pub(super) bind_pages: Cell<bool>,
     /// Set while a Save reads through a reader (its lost registrations'
     /// winners): those demands bind nothing either.
     saving: Cell<bool>,
@@ -180,8 +184,10 @@ impl Fetch {
             hints: RefCell::default(),
             capacities: Cell::new(None),
             strict_hints: Cell::new(false),
+            save_settles: Cell::new(true),
+            lands_late: Cell::new((0, 0)),
+            own_met: Cell::new(false),
             bind_hints: Cell::new(true),
-            bind_pages: Cell::new(false),
             saving: Cell::new(false),
             trust_hints: Cell::new(true),
             refused: RefCell::new(None),
@@ -276,8 +282,10 @@ impl Fetch {
             .or_else(|| self.descriptors.borrow().get(&id).copied())
     }
     /// Forgets every published body and value, and a held publication: a
-    /// Save on this handle did not finish.
+    /// Save on this handle did not finish. A locator may be of a record that
+    /// lost, or was never stored: the next Save asks the Store (#1439).
     pub(crate) fn forget_published(&self) {
+        self.locators.borrow_mut().clear();
         *self.published.borrow_mut() = Published::default();
         self.release_held();
     }
@@ -301,16 +309,6 @@ impl Fetch {
     /// Holds every demand to a Save's rule (no binding) until the guard drops.
     pub(crate) fn save_reads(&self) -> Restore<'_> {
         Restore(&self.saving, self.saving.replace(true))
-    }
-    /// Binds chain members, for a Save's check of its bases, until the guard
-    /// drops.
-    pub(crate) fn binding(&self) -> Restore<'_> {
-        Restore(&self.bind_hints, self.bind_hints.replace(true))
-    }
-    /// Lets program pages bind members too, for a Save's check of its
-    /// program-page bases, until the guard drops.
-    pub(crate) fn binding_pages(&self) -> Restore<'_> {
-        Restore(&self.bind_pages, self.bind_pages.replace(true))
     }
     pub(crate) fn invalidate_signatures(&self) {
         *self.signatures.borrow_mut() = None;
@@ -582,8 +580,7 @@ impl Fetch {
     /// contradicts a still-marked one makes the hint stale (counted, strict
     /// refuses) and drops every hint at once, so a later failure of that
     /// walk at a hinted element is no longer rebuilt on a read (the failure
-    /// stands) and is not counted again by a Save's check; one
-    /// that contradicts an unmarked descriptor fails as
+    /// stands); one that contradicts an unmarked descriptor fails as
     /// `inconsistent pack descriptor`. Pack ids are never reused, so either
     /// contradiction means a provider answered a chain unlike its own pack
     /// row.
@@ -756,6 +753,20 @@ impl Source for Fetch {
         // other writer published both after it was taken (F-036).
         self.absent.borrow_mut().remove(&id);
         self.location(id, ceiling)
+    }
+    fn chain_base(
+        &self,
+        child: &ObjectLocation,
+        id: ObjectId,
+        ceiling: i64,
+    ) -> StorageResult<Option<ObjectLocation>> {
+        match self.crosses(child, id) {
+            true => self.stored_location(id),
+            false => self.base_location(id, ceiling),
+        }
+    }
+    fn crosses(&self, child: &ObjectLocation, id: ObjectId) -> bool {
+        self.crossed(self.held_has(&id) && !self.held_row(child))
     }
     fn pack_bytes(&self, id: i64) -> StorageResult<Vec<u8>> {
         let info = self.descriptors.borrow().get(&id).copied();
@@ -938,11 +949,11 @@ impl Source for Fetch {
     fn bind_base(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         self.bind(child, base)
     }
-    fn settled(&self, id: ObjectId) -> bool {
-        !self.is_held(&id) && !self.hinted(id)
+    fn unpublished(&self, id: ObjectId) -> bool {
+        self.held_has(&id)
     }
-    fn hinted(&self, id: ObjectId) -> bool {
-        self.locators.borrow().is_hinted(&id)
+    fn settled(&self, id: ObjectId) -> bool {
+        !self.unpublished(id) && !self.locators.borrow().is_hinted(&id)
     }
     fn drop_hints(&self, chain: &[ObjectId]) -> StorageResult<bool> {
         Fetch::drop_hints(self, chain)

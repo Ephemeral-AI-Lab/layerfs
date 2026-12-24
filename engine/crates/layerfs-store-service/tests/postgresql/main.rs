@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
+mod base_race;
+#[path = "../../../layerfs-persistence/tests/support/pg/chains.rs"]
+mod chains;
 mod commit_bench;
 mod concurrent_commits;
 mod custody;

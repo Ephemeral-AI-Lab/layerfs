@@ -2,13 +2,13 @@
 use super::{super::state::State, source::WaveSource};
 use crate::{
     encoding::{
-        delta::read::{BodyCaches, ChainCounters, Resolver},
-        pool::{program_page::is_program_role, read::PooledCaches, PoolReader},
+        delta::read::{BodyCaches, Resolver},
+        limits,
+        pool::program_page::is_program_role,
     },
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
     policy::READ_OBJECT_LIMIT,
-    read::hint_failure,
     save::select::counters::LocateSite,
 };
 use layerfs_content::{FinalizedObject, ObjectId, ObjectRole};
@@ -179,7 +179,7 @@ impl State<'_> {
                         covered => index + covered,
                     };
                     let page = &bases[index - start..next - start];
-                    state.verify_bases(&objects[index..next], page)?;
+                    state.locate_bases(&objects[index..next], page)?;
                     for at in index..next {
                         state.prepare_bases(&objects[at..next], &page[at - index..])?;
                         state.admit(&objects, at, &mut prepared)?;
@@ -282,19 +282,14 @@ impl State<'_> {
         }
         Ok(())
     }
-    /// Rebuilds the stored base of each object whose chain selection may walk
-    /// and that came with a chain, binding its members (#758), and keeps the
-    /// bound locators as authoritative once the rebuild has hashed every
-    /// element of the chain, so selection walks those chains with no locate
-    /// per level. Selection still sees authoritative locators only: an
-    /// element whose hash failed is never kept, the rebuild falls back to
-    /// authoritative locates (a stale hint, counted), and a chain with no
-    /// member is walked as before. A program page is rebuilt by a pool
-    /// reader of its own (its counts are not the Save's): that reader has no
-    /// rebuild, so a failure at an element a hint located drops every hint
-    /// (counted) and selection walks that chain from authoritative locates,
-    /// as it did before; any other failure is the Save's.
-    fn verify_bases(
+    /// Locates the chains selection may walk for `objects`, below each stored
+    /// base that came with a list, in one call (#758). A list says where a
+    /// base was when it was made, not which record of it is stored: another
+    /// writer's can be, with a chain of its own (#1439). So the bytes at those
+    /// places, which the page has read, only name the ids; the places the
+    /// walks use are the rows'. A list that leads elsewhere costs its walk a
+    /// locate per level, as a base without one does.
+    fn locate_bases(
         &mut self,
         objects: &[FinalizedObject],
         bases: &[Vec<ObjectLocation>],
@@ -305,81 +300,23 @@ impl State<'_> {
             .iter()
             .zip(bases)
             .filter_map(|(object, stored)| self.walked_base(object, stored))
-            .filter(|base| fetch.has_hint(base.object_id))
             .filter(|base| seen.insert(base.object_id))
             .collect();
-        if chained.is_empty() {
-            return Ok(());
+        let ids = fetch.chain_ids(&chained, &self.packs, &self.groups, &mut self.decode);
+        match ids.is_empty() {
+            true => Ok(()),
+            false => fetch.locate(&ids),
         }
-        let _bind = fetch.binding();
-        let _pages = fetch.binding_pages();
-        let view = WaveSource {
-            fetch,
-            packer: &self.packer,
-            signatures: &self.signatures,
-            values: &self.values,
-        };
-        let capacities = self.storage.capacities();
-        let mut counters = ChainCounters::default();
-        let mut pages = PoolReader::new();
-        for base in chained {
-            // A stale hint on an earlier base drops every hint.
-            if !fetch.has_hint(base.object_id) {
-                continue;
-            }
-            if is_program_role(base.role) {
-                let stale_before = fetch.counters().chain_hint_stale;
-                let caches = PooledCaches {
-                    encoded: &mut self.packs,
-                    decoded: &mut self.groups,
-                };
-                let rebuilt = pages.branch_canonical_with_caches(
-                    &view,
-                    &capacities,
-                    i64::MAX,
-                    &mut self.decode,
-                    base,
-                    Some(caches),
-                );
-                match rebuilt {
-                    Ok(_) => {}
-                    Err(error) if hint_failure(&error) && pages.hint_blamed() => {
-                        // One stale hint, counted once.
-                        let counted = fetch.counters().chain_hint_stale > stale_before;
-                        fetch.hint_stale(counted)?;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            } else {
-                Resolver::new(
-                    &view,
-                    i64::MAX,
-                    &capacities,
-                    BodyCaches {
-                        packs: &mut self.packs,
-                        pool: &mut self.pool,
-                    },
-                    &mut self.groups,
-                    &mut self.decode,
-                    &mut counters,
-                )
-                .resolve_at(base)?;
-            }
-            fetch.promote_hints();
-        }
-        Ok(())
     }
     /// The stored base whose chain selection may walk for `object`, among
-    /// `stored` (its stored predecessors, none private, in order), if it is
-    /// one a Save checks. Wider than selection: `object` may still turn out
-    /// private to this Save or repeated in the wave (never selected), and an
-    /// ordinary role whose selection walks no base is checked too. A program
-    /// page's is its first advisory predecessor when stored with the page's
-    /// role (`encoding::delta::branch::trial`);
-    /// any other object's is its first stored predecessor of an ordinary
-    /// role, unless the Save already knows its depth. Pooled leaves bind no
-    /// member (`Fetch::bind`).
+    /// `stored` (its stored predecessors, none private, in order). Wider than
+    /// selection: `object` may still turn out private to this Save or repeated
+    /// in the wave (never selected), and an ordinary role whose selection walks
+    /// no base has one too. A program page's is its first advisory predecessor
+    /// when stored with the page's role (`encoding::delta::program_page`); any
+    /// other object's is its first stored predecessor of an ordinary role,
+    /// unless the Save already knows its depth. An inode leaf is none: its
+    /// chain is located with the other leaves' (`prepare_bases`).
     fn walked_base(
         &self,
         object: &FinalizedObject,
@@ -472,9 +409,8 @@ impl State<'_> {
             return Ok(());
         }
         // A Save read has already located its stored chains in read_inner.
-        // For selection, group the stored leaf bases here. The wave starts
-        // with binding disabled, and its guarded base verification has
-        // finished before selection, so a walk failure is authoritative.
+        // For selection, group the stored leaf bases here: a chain too long
+        // for it is no failure, and no base either.
         if !resolving {
             let stored: Vec<ObjectLocation> = leaves
                 .iter()
@@ -482,13 +418,13 @@ impl State<'_> {
                 .copied()
                 .collect();
             if stored.len() > 1 {
-                crate::read::prefetch_chains(
+                limits::within(crate::read::prefetch_chains(
                     &self.storage.source,
                     &stored,
                     &mut self.packs,
                     &mut self.decode,
                     &mut self.groups,
-                )?;
+                ))?;
             }
         }
         let capacities = self.storage.capacities();
@@ -498,6 +434,7 @@ impl State<'_> {
             i64::MAX,
             &mut self.decode,
             &leaves,
+            !resolving,
             Some(crate::encoding::pool::read::PooledCaches {
                 encoded: &mut self.packs,
                 decoded: &mut self.groups,

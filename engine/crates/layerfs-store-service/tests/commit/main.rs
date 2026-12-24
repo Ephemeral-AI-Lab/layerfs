@@ -17,6 +17,7 @@ mod pending_merge;
 mod pipeline;
 mod publish_expected_base;
 mod reclaim;
+mod refused_again;
 mod relink_commit;
 mod replaced_files;
 mod sealed_unlink;
