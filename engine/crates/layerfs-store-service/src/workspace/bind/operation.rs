@@ -1,7 +1,7 @@
 //! Fresh operation custody over shared Workspace identity, base and serial
 //! ranges, and the logical history sizes reused by incremental canonical
 //! accounting.
-use crate::store::{PortError, Recognizer, Store, StorePorts};
+use crate::store::{ports::ReaderTarget, PortError, Recognizer, Store, StorePorts};
 use crate::OwnerClient;
 use layerfs_content::ObjectId;
 use layerfs_history::{BranchSnapshot, HistoryError, HistoryResult, NodeId, WorkspaceId};
@@ -71,19 +71,19 @@ impl BoundWorkspace {
         }
         result
     }
-    /// Terminal local close, then the Workspace's opened Store reader, then
-    /// the mount admission intent on the writer. A failed boundary retains
-    /// its original cause and permits no replay.
+    /// Terminal local close, then release of this Workspace's mount token in
+    /// the Store's reader pool, then the mount admission intent on the writer.
+    /// Pooled readers belong to the daemon: a quarantined one stays with the
+    /// pool (`Store::reader_failures`) and does not fail this close, which
+    /// reports `CloseError::Reader` only if the pool state itself is poisoned.
+    /// A borrowed demand is ended: a reader with a stop (PostgreSQL) is
+    /// stopped after the reader close grace; one without a stop (SQLite) is
+    /// waited for until its demand returns. No other Workspace's reader is
+    /// stopped.
     ///
     /// Once the owner has closed, the mount is no longer live, so its intent
-    /// is released (or marked uncertain) even when the reader close fails
-    /// (#776 G5, #768 review): no later unmount passes the closed owner
-    /// again, so nothing else would release the row, and its keys would
-    /// refuse removals and compaction for the daemon's lifetime. The reader
-    /// only reads, so a read with an unknown outcome is no reason to keep
-    /// them. The reader's failure is still returned (before the intent's,
-    /// which a refused release has already marked uncertain), and nothing
-    /// with an unknown outcome is sent again.
+    /// is released (or marked uncertain) even when pool close fails (#776 G5,
+    /// #768 review). Nothing with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
         layerfs_persistence::one_call(|| self.close_once())
     }
@@ -148,16 +148,19 @@ impl BoundWorkspace {
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
     }
-    /// One lookup in published history on this Workspace's own reader, the
-    /// one its bind read the snapshot on, so the mount opens no other
-    /// session (#768). It sees what is published when it runs.
+    /// One lookup in published history on a pooled reader borrowed for this
+    /// lookup while this mount stays live (#394). It sees what is published
+    /// when it runs.
     pub(crate) fn published<T>(
         &self,
         lookup: impl FnOnce(&dyn layerfs_history::HistoryCatalog) -> layerfs_history::HistoryResult<T>,
     ) -> Result<T, Arc<crate::store::PortError>> {
+        let closing = self
+            .store
+            .workspace_closing(self.identity)
+            .map_err(|error| Arc::new(PortError::ReadAdmission(error)))?;
         self.store
-            .reader(Some(self.identity))
-            .map_err(|error| Arc::new(crate::store::PortError::ReadAdmission(error)))?
+            .borrow_reader(&ReaderTarget::Workspace(Ok(closing)))?
             .published(lookup)
     }
     /// The `history_serial` of one Commit or Layer, for `remove_file`
@@ -266,11 +269,13 @@ impl Store {
     /// Closes every one of `workspaces`, at most [`CLOSERS`] at once, as a
     /// daemon does when it ends, and then releases the Store's producer
     /// ([`Self::release_producer`], after every close handed its own to it).
-    /// Every reader starts to close before the first is waited for, so no
-    /// fetch begins any more, and one that waits for its running demand holds
-    /// no other Workspace's close: those give their mount intents back
-    /// meanwhile (layerfs-project#413). This returns once every one has
-    /// closed. A failed close is not repeated.
+    /// Every Workspace's closing token is set before the first is waited for,
+    /// so no later demand borrows and its read-ahead fetches start no further
+    /// demands, and each close ends the demands its mount borrowed: a reader
+    /// with a stop is ended after the close grace, while one without a stop
+    /// is waited for until its demand returns. A close that takes time holds no
+    /// other Workspace's close: those give their mount intents back meanwhile.
+    /// This returns once every one has closed. A failed close is not repeated.
     pub fn close_workspaces(&self, workspaces: Vec<Arc<BoundWorkspace>>) {
         for workspace in &workspaces {
             self.start_close_reader(workspace.identity);

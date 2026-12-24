@@ -41,12 +41,13 @@ const SIBLING_RAMP_MAX: usize = 128;
 pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
-/// Whose reads and fetches these are: the Store reader they demand from, by
-/// the flag it sets when it starts to close; none for a client without a
-/// fresh source. Every Workspace has a reader of its own, and the cache is
-/// shared, so a stream, its fetch and its walk belong to one reader: no
-/// reader continues, waits for, cancels or cuts short what another's do. Two
-/// that read the same content at once may both fetch it, unless the cache
+/// Whose reads and fetches these are: the closing token of the Workspace
+/// they demand under, by the flag it sets when the Workspace starts to close;
+/// none for a client without a fresh source. Every Workspace has its own
+/// closing token, pooled readers are lent per demand, and the cache is
+/// shared, so a stream, its fetch and its walk belong to one Workspace: no
+/// Workspace continues, waits for, cancels or cuts short what another's does.
+/// Two that read the same content at once may both fetch it, unless the cache
 /// already has it, as two always did (#413). Only the allowance is common: a
 /// full table forgets the least recently read stream, whoever's it is, and
 /// many streams share its room, whoever reads them (#412).
@@ -134,7 +135,7 @@ impl Allowed {
 
 /// One read-ahead running for a stream (#413), in the background or inside
 /// the read that continues it: the range it fetches, whether its stream was
-/// dropped or its reader is closing (a background one then demands nothing
+/// dropped or its Workspace is closing (a background one then demands nothing
 /// more), and its end, which the reads of that range wait for.
 pub(crate) struct Fetching {
     pub(crate) range: Range<u64>,
@@ -153,7 +154,7 @@ impl Fetching {
             ended: Condvar::new(),
         })
     }
-    /// Whether its stream was dropped or its reader is closing.
+    /// Whether its stream was dropped or its Workspace is closing.
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.owner.closing()
     }
@@ -172,7 +173,7 @@ impl Fetching {
     /// thread behind the reads, or the read that runs it inline (`finish`
     /// runs when either drops its fetch, even by a panic). It demands a
     /// bounded number of bytes, but its time is its Store connection's, which
-    /// has no limit of its own: the waiting read's own reader's, never
+    /// has no limit of its own: the waiting read's own Workspace's, never
     /// another Workspace's ([`Streams::running_over`]). A read never waits
     /// for a fetch it runs itself: it takes the fetches to wait for before it
     /// registers its own.
@@ -235,7 +236,7 @@ impl SiblingGroup {
 }
 
 /// The sequential streams one cache allowance follows, least recently read
-/// first, whichever reader's they are. They live with the cache, not with a
+/// first, whichever Workspace's they are. They live with the cache, not with a
 /// client: the daemon gives each kernel request its own operation client, so
 /// a stream must outlive the client that read it (layerfs-project #97).
 #[derive(Default)]
@@ -291,9 +292,9 @@ impl Streams {
             fetching: previous.and_then(|last| last.fetching),
         });
         let excess = self.ahead.len().saturating_sub(FOLLOWED * most.max(1));
-        // A stream this reader drops of its own cancels its background fetch.
-        // Another reader's fetch ends as it would have: what it brings is
-        // still that reader's to read.
+        // A stream this Workspace drops of its own cancels its background
+        // fetch. Another Workspace's fetch ends as it would have: what it
+        // brings is still that Workspace's to read.
         for dropped in self.ahead.drain(..excess) {
             if let Some(fetching) = dropped.fetching.filter(|_| dropped.owner == *owner) {
                 fetching.cancel();
@@ -327,7 +328,7 @@ impl Streams {
         }
     }
     /// `owner`'s fetches of `root` still running over any of `range`. Not
-    /// another reader's: how long those take is not this one's to wait for.
+    /// another Workspace's: how long those take is not this one's to wait for.
     /// None for a client without a fresh source: it cannot tell its own from
     /// another Workspace's, so it waits for nothing, as before #413.
     pub(crate) fn running_over(

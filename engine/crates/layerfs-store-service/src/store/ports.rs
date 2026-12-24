@@ -1,5 +1,8 @@
 //! One operation's original failures over batched public Store demands.
-use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
+use super::{
+    super::workspace::bind::{reader::ReadSession, readers::ReaderLease},
+    ReadAdmissionError, Store,
+};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
@@ -11,6 +14,7 @@ use layerfs_vfs::{
 };
 use std::{
     fmt,
+    ops::Deref,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -92,11 +96,36 @@ impl std::error::Error for PortError {
 pub type ObjectRead = Result<Vec<u8>, Arc<PortError>>;
 /// One regular file's length in a per-object demand, or its own failure.
 pub type LengthRead = Result<u64, Arc<PortError>>;
+/// Where a demand's read session is lent from: the Store's control reader,
+/// or the pool while this mount incarnation's closing token stays unset.
+#[derive(Clone)]
+pub(crate) enum ReaderTarget {
+    Control,
+    Workspace(Result<Arc<AtomicBool>, ReadAdmissionError>),
+}
+/// One demand's borrowed session; dropping it returns a pooled reader to the pool.
+pub(crate) enum SessionRef {
+    Control(Arc<ReadSession>),
+    Pooled(ReaderLease),
+}
+impl Deref for SessionRef {
+    type Target = ReadSession;
+    fn deref(&self) -> &ReadSession {
+        match self {
+            Self::Control(session) => session,
+            Self::Pooled(lease) => lease,
+        }
+    }
+}
 /// Fresh demand custody for one operation, never stored in the immutable cache.
+/// Each demand borrows a reader for that demand only; a closed mount's ports
+/// hold a set closing token and never borrow again.
 pub struct StorePorts {
     store: Arc<Store>,
     scope: ObjectId,
-    reader: Result<Arc<ReadSession>, Arc<PortError>>,
+    target: ReaderTarget,
+    /// The token read-ahead fetches watch; set when the target is closing.
+    closing: Option<Arc<AtomicBool>>,
     captured_reads: Option<Arc<CapturedLocators>>,
     failure: Arc<Mutex<Option<Arc<PortError>>>>,
     /// Whether these read what their operation may turn out not to need: an
@@ -125,16 +154,18 @@ impl Store {
         workspace: Option<WorkspaceId>,
         captured_reads: Option<Arc<CapturedLocators>>,
     ) -> Arc<StorePorts> {
+        let (target, closing) = match workspace {
+            None => (ReaderTarget::Control, Some(self.readers.control_closing())),
+            Some(workspace) => match self.workspace_closing(workspace) {
+                Ok(closing) => (ReaderTarget::Workspace(Ok(closing.clone())), Some(closing)),
+                Err(error) => (ReaderTarget::Workspace(Err(error)), None),
+            },
+        };
         Arc::new(StorePorts {
             store: self.clone(),
             scope,
-            // the control reader may open here, at its first use (#64)
-            reader: match workspace {
-                None => self.readers.control(),
-                Some(_) => self
-                    .reader(workspace)
-                    .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
-            },
+            target,
+            closing,
             captured_reads,
             failure: Arc::default(),
             guesses: false,
@@ -163,8 +194,8 @@ impl StorePorts {
     pub fn recognizer(&self) -> &super::Recognizer {
         &self.store.recognizer
     }
-    /// Fresh demand custody over the same scope and opened reader. A failure in
-    /// it stays there and never becomes this operation's.
+    /// Fresh demand custody over the same scope and mount liveness target. A
+    /// failure in it stays there and never becomes this operation's.
     pub fn fresh(&self) -> Arc<Self> {
         self.over_the_same(Arc::default(), false)
     }
@@ -176,7 +207,8 @@ impl StorePorts {
         Arc::new(Self {
             store: self.store.clone(),
             scope: self.scope,
-            reader: self.reader.clone(),
+            target: self.target.clone(),
+            closing: self.closing.clone(),
             captured_reads: self.captured_reads.clone(),
             failure,
             guesses,
@@ -190,20 +222,19 @@ impl StorePorts {
             // A stream's later read-aheads run behind the read that plans
             // them, each under fresh demand custody of its own: a failure
             // there never becomes this operation's (#413).
-            // They end with the reader: once it starts to close, none
-            // demands anything more.
+            // They end with the mount's closing token, or with the control
+            // reader's close: once set, none demands anything more.
             let client = client.with_sibling_reads(self.clone());
-            match &self.reader {
-                Ok(reader) => {
-                    let ports = self.clone();
-                    client.with_fresh_source(
-                        Arc::new(move || -> Arc<dyn AuthenticatedObjects + Send + Sync> {
-                            ports.fresh()
-                        }),
-                        reader.closing().clone(),
-                    )
-                }
-                Err(_) => client,
+            if let Some(closing) = self.closing.clone() {
+                let ports = self.clone();
+                client.with_fresh_source(
+                    Arc::new(move || -> Arc<dyn AuthenticatedObjects + Send + Sync> {
+                        ports.fresh()
+                    }),
+                    closing,
+                )
+            } else {
+                client
             }
         } else {
             client
@@ -258,12 +289,8 @@ impl StorePorts {
     ) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
         self.store.take_serial(workspace, self, &EarlyRefill(self))
     }
-    fn reader(&self) -> Result<&Arc<ReadSession>, Arc<PortError>> {
-        self.store
-            .readers
-            .admit()
-            .map_err(|e| Arc::new(PortError::ReadAdmission(e)))?;
-        self.reader.as_ref().map_err(Arc::clone)
+    fn reader(&self) -> Result<SessionRef, Arc<PortError>> {
+        self.store.borrow_reader(&self.target)
     }
     /// Bounded grouped metadata demand, with original cardinality/order.
     pub fn file_lengths(&self, ids: &[ObjectId]) -> Result<Vec<u64>, Arc<PortError>> {
