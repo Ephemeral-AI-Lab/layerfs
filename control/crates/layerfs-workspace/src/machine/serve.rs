@@ -939,33 +939,32 @@ fn dirty(
 /// type }`, `type` left out for a file), `changes_count` only beside a cut
 /// list (RC-A F3), and `pending_merge`. With no read, the daemon's own
 /// paths stand, each as `{ path }`. The message counts the same changes
-/// the fields list, "or more" when the list is cut: the daemon's own
-/// paths stop at 256, so their number is no count.
+/// the fields list ([`values::uncommitted`]). The list is cut when the read
+/// was, and when the daemon's check omitted paths, as it does while a Commit
+/// runs: the read does not list what that Commit captured either.
 pub fn dirty_fields(mut refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
-    let (entries, partial) = match read.and_then(|found| found.get("entries")) {
+    let omitted = refusal.detail.get_bool("truncated");
+    let (entries, cut): (Vec<SdkValue>, bool) = match read.and_then(|found| found.get("entries")) {
         Some(SdkValue::List(entries)) => (
             entries.iter().map(status_entry).collect(),
-            read.is_some_and(|found| found.get_bool("partial")),
+            omitted || read.is_some_and(|found| found.get_bool("partial")),
         ),
         _ => match refusal.detail.get("changed") {
             Some(SdkValue::List(paths)) => (
                 (paths.iter())
                     .map(|path| SdkValue::map([("path", path.clone())]))
                     .collect(),
-                refusal.detail.get_bool("truncated"),
+                omitted,
             ),
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), omitted),
         },
     };
     let pending = refusal.detail.get_bool("pendingMerge");
-    let more = if partial { " or more" } else { "" };
-    refusal.message = format!(
-        "{}{more} uncommitted change(s); unmount with discard to drop them",
-        entries.len()
-    );
-    let (shown, count) = layerfs_home::reply::values::shown(entries, 0, partial);
+    refusal.message = values::uncommitted(entries.len(), cut);
+    let (shown, count) = layerfs_home::reply::values::shown(entries, 0, cut);
     let mut refusal = with_next(refusal, "changes", shown);
-    if count != SdkValue::Null {
+    // a cut list with nothing in it has no number to give
+    if !matches!(count, SdkValue::Null | SdkValue::Int(0)) {
         refusal = with_next(refusal, "changes_count", count);
     }
     with_next(refusal, "pending_merge", SdkValue::Bool(pending))
