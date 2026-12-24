@@ -53,7 +53,10 @@ impl KernelFilesystem {
             Ok(Ok(permit)) => permit,
             // Terminal admission: the kernel reference stays in indexed custody
             // until drain-qualified revocation. No decrement is guessed.
-            Ok(Err(_)) | Err(_) => return self.accounting.disposed(Disposal::Terminal),
+            Ok(Err(_)) | Err(_) => {
+                self.accounting.disposed(Disposal::Terminal);
+                return self.log_stopped();
+            }
         };
         let serial = self.identity.serial(inode);
         let shared = self.shared.clone();

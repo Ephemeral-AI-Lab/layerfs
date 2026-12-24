@@ -14,7 +14,12 @@ use layerfs_overlay::KernelMount;
 use layerfs_vfs::ports::mount::{Fence, MountServices, RequestServices, ServiceError};
 use layerfs_vfs::KernelReadOperation;
 use std::{
-    sync::{Arc, OnceLock},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::Instant,
 };
 
@@ -38,6 +43,10 @@ impl Shared {
 }
 pub struct KernelFilesystem {
     pub(super) queue: MountRequests,
+    /// The mount directory, which names the mount in the daemon's log.
+    directory: PathBuf,
+    /// The line for the failure that stopped this mount had its attempt.
+    logged: AtomicBool,
     pub(super) shared: Arc<Shared>,
     pub(super) identity: Identity,
     pub(super) negotiation: Arc<OnceLock<Negotiation>>,
@@ -53,6 +62,7 @@ pub struct KernelFilesystem {
 impl KernelFilesystem {
     pub fn new(
         queue: MountRequests,
+        directory: PathBuf,
         services: Arc<dyn MountServices>,
         identity: Identity,
         writeback: bool,
@@ -71,6 +81,8 @@ impl KernelFilesystem {
                 room: DirectoryRoom::default(),
             }),
             queue,
+            directory,
+            logged: AtomicBool::new(false),
             identity,
             negotiation: Arc::new(OnceLock::new()),
             accounting,
@@ -90,6 +102,24 @@ impl KernelFilesystem {
     }
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
+    }
+    /// Writes the failure that stopped this mount to stderr (`daemon.log`), in
+    /// one attempt, for the first request refused after it. Called once that
+    /// request has its reply: a failing disk can hold the log too, and its
+    /// write must not keep the caller waiting.
+    pub(super) fn log_stopped(&self) {
+        if self.logged.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(cause) = self.queue.stopped_by() else {
+            return;
+        };
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            let directory = self.directory.display();
+            let line = format!("LAYERFS_MOUNT_STOPPED {directory}: {cause}");
+            let line = line.replace(char::is_control, " ") + "\n";
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
     }
     pub(super) fn receive_request(
         &self,
@@ -114,6 +144,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
                 return None;
             }
         };
@@ -175,6 +206,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }
@@ -189,6 +221,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }

@@ -230,6 +230,23 @@ pub(crate) enum Kernel {
     ExportKept(Box<super::nfs::export::ExportKept>),
 }
 impl Kernel {
+    /// Why a FUSE mount this entry owns stopped serving: a request that
+    /// failed for good, after which every later one is refused.
+    pub(super) fn stopped_by(&self) -> Option<String> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Ready(attached) => attached.session.observer().stopped_by(),
+            #[cfg(target_os = "linux")]
+            Self::Leaving(leaving) => leaving.observer.stopped_by(),
+            #[cfg(target_os = "linux")]
+            Self::Retained(kept) => kept.observer.as_ref()?.stopped_by(),
+            Self::Unattached
+            | Self::Attaching
+            | Self::Exported(_)
+            | Self::ExportLeaving(_)
+            | Self::ExportKept(_) => None,
+        }
+    }
     /// Maintained observations only: no syscall, SQL job or kernel request.
     pub(super) fn block(&self) -> MountStatus {
         let plain = |phase| MountStatus {

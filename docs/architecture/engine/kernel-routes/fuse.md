@@ -105,6 +105,14 @@ request is answered, which a receive loop must never wait for.
      Retained(error) or panic -> failure kept, mount terminal
 ```
 
+The first request refused after a retained failure writes one stderr line
+(`daemon.log`), `LAYERFS_MOUNT_STOPPED <mount directory>: <cause>`, in one
+attempt and after its own reply, so a log that blocks does not hold the
+caller; a mount nobody uses after the failure gets no line. The doctor
+reports the same cause as [`workspace.activity`](../../control/doctor/checks.md). Both take only
+the innermost cause: the outer errors print the request, which can hold file
+bytes.
+
 A request that ends itself (fenced, failed base demand, stale serial) is
 `Complete`, not `Retained`, so it never makes the mount terminal.
 
