@@ -30,7 +30,7 @@ fn t(text: &str) -> SdkValue {
     SdkValue::text(text)
 }
 
-fn answer(home: &Path, method: &str, args: SdkValue) -> Result<SdkValue, SdkRefusal> {
+pub(crate) fn answer(home: &Path, method: &str, args: SdkValue) -> Result<SdkValue, SdkRefusal> {
     let root = Some(crate::root::root_of(home));
     let call = layerfs_api::call_scoped;
     call(root, None, method, args, &mut |_| {}, Client::Cli)
@@ -41,7 +41,7 @@ fn cli(home: &Path, method: &str, args: SdkValue) -> SdkValue {
 }
 
 /// Role `name`, dropped at the end.
-struct Role(postgres::Config, String);
+pub(crate) struct Role(pub(crate) postgres::Config, pub(crate) String);
 
 impl Drop for Role {
     fn drop(&mut self) {
@@ -52,16 +52,16 @@ impl Drop for Role {
 }
 
 /// The password of the second login.
-const SECRET: &str = "only-this-test-s";
+pub(crate) const SECRET: &str = "only-this-test-s";
 
 /// Store `shop` with project `shop/api`, connected with the server's own
 /// login; `role` is another one.
-struct Fixture {
+pub(crate) struct Fixture {
     scratch: PathBuf,
-    home: PathBuf,
-    folder: PathBuf,
+    pub(crate) home: PathBuf,
+    pub(crate) folder: PathBuf,
     deploy: Deploy,
-    role: Role,
+    pub(crate) role: Role,
     database: TestDatabase,
 }
 
@@ -76,7 +76,7 @@ impl Drop for Fixture {
 
 impl Fixture {
     /// `None` where no server is given or the daemon cannot run.
-    fn new(tag: &str) -> Option<Self> {
+    pub(crate) fn new(tag: &str) -> Option<Self> {
         let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
             eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
             return None;
@@ -124,16 +124,16 @@ impl Fixture {
         cli(&self.home, "store.connect", SdkValue::map(args));
     }
 
-    fn first_login(&self) {
+    pub(crate) fn first_login(&self) {
         self.connect(&self.database.pg.user, &self.database.pg.password);
     }
 
-    fn second_login(&self) {
+    pub(crate) fn second_login(&self) {
         self.connect(&self.role.1, SECRET);
     }
 
     /// The host environment, running.
-    fn environment(&self) {
+    pub(crate) fn environment(&self) {
         layerfs_home::disk::private_dir(&self.folder).unwrap();
         let platform = match cfg!(target_os = "linux") {
             true => "linux",
@@ -144,14 +144,14 @@ impl Fixture {
     }
 
     /// The daemon the home's records name.
-    fn daemon(&self) -> LocalProcess {
+    pub(crate) fn daemon(&self) -> LocalProcess {
         let record = discovery::daemon_record(&self.folder, "shop").unwrap();
         let pid = u32::try_from(record.unwrap().pid().unwrap()).unwrap();
         LocalProcess::observe(pid).unwrap()
     }
 
     /// A mount of Store `shop` as its record and saved login are now.
-    fn host(&self) -> Host {
+    pub(crate) fn host(&self) -> Host {
         host(&self.home, &self.deploy)
     }
 
@@ -183,13 +183,32 @@ impl Fixture {
     }
 
     /// Whether a mount as `host` started a daemon, and the one it is on.
-    fn place(&self, host: &Host, force: bool) -> Result<(bool, LocalProcess), SdkRefusal> {
+    pub(crate) fn place(
+        &self,
+        host: &Host,
+        force: bool,
+    ) -> Result<(bool, LocalProcess), SdkRefusal> {
         let (_, started) = place::place(host, 4, force)?;
         Ok((started, self.daemon()))
     }
 
     fn record_workspace(&self) -> PathBuf {
         record_workspace(&self.folder)
+    }
+
+    /// The build the calls start this Store's daemon from, and the Store
+    /// attached to this host. The caller holds the environment's turn.
+    pub(crate) fn callable(&self) {
+        let build = self.scratch.join("build");
+        let bin = match cfg!(target_os = "linux") {
+            true => (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH)),
+            false => build.join("bin"),
+        };
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(daemon(), bin.join("layerfs-daemon")).unwrap();
+        std::env::set_var("LAYERFS_BUILD", &build);
+        let host = [("store", t("shop")), ("machine", t(HOST_MACHINE))];
+        cli(&self.home, "store.attach", SdkValue::map(host));
     }
 }
 
@@ -414,21 +433,12 @@ fn a_forced_mount_over_a_full_daemon_of_an_earlier_login_settles_it() {
         return;
     };
     let _turn = crate::env::env_lock();
-    let build = fixture.scratch.join("build");
-    let bin = match cfg!(target_os = "linux") {
-        true => (build.join("bundle")).join(format!("linux-{}", std::env::consts::ARCH)),
-        false => build.join("bin"),
-    };
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(daemon(), bin.join("layerfs-daemon")).unwrap();
-    std::env::set_var("LAYERFS_BUILD", &build);
+    fixture.callable();
     let one = [
         ("machine", t(HOST_MACHINE)),
         ("workspaces", SdkValue::Int(1)),
     ];
     cli(&fixture.home, "machine.update", SdkValue::map(one));
-    let host = [("store", t("shop")), ("machine", t(HOST_MACHINE))];
-    cli(&fixture.home, "store.attach", SdkValue::map(host));
 
     // the Branch is not there: the daemon is placed, then refuses the mount
     let mount = |force: bool| {

@@ -8,4 +8,5 @@ pub(crate) mod profile;
 pub(crate) mod publication;
 pub(crate) mod reopen;
 pub(crate) mod rows;
+pub(crate) mod tls;
 pub(crate) mod transaction;

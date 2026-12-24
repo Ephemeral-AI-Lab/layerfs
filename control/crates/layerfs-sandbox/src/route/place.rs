@@ -3,7 +3,8 @@
 //! one mount request (no separate operation, no window between them). A
 //! Sandbox runs at most one daemon per Store (D9). What the recorded daemon
 //! of the call's Store (`host.store`) is comes from one look at its
-//! recorded endpoint (one-root §3.4a, `discovery::answer`):
+//! recorded endpoint (one-root §3.4a), on a connection this process holds to
+//! it when there is one ([`look`]):
 //!
 //! - gone (a definitive answer: nothing listens there, or another daemon
 //!   answers; or no answer and its recorded process is proven gone): its
@@ -50,7 +51,7 @@ pub fn place(
 ) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
     let env = registry::environment(host)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let heard = crate::record::discovery::answer(&directory, &host.store, ANSWER_WAIT)?;
+    let (heard, held) = look(&directory, &host.store)?;
     match heard {
         // no daemon of that Store recorded
         None => {}
@@ -65,7 +66,7 @@ pub fn place(
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
         Some(heard) => match another_build(host, &heard) {
-            None => match registry::daemon_live(host, &host.store) {
+            None => match held.map_or_else(|| registry::daemon_live(host, &host.store), Ok) {
                 Ok(state) => {
                     if dials_this(host, &directory, &state.controls, force)? {
                         return Ok((state, false));
@@ -105,6 +106,7 @@ pub fn place(
     {
         crate::lifecycle::boot::start_daemon(host, env, store, workspaces)
             .map(|state| (state, true))
+            .map_err(|refusal| not_served(host, refusal))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -113,6 +115,59 @@ pub fn place(
             "Unsupported",
             "a Sandbox runs on Linux (namespaces) or macOS (native)",
         ))
+    }
+}
+
+/// The one look at the recorded daemon of Store `store` in Sandbox folder
+/// `directory` (`discovery::answer`), asked on a connection this process
+/// holds to it when there is one; with this process's state of it, when that
+/// connection answered. A record this build cannot read is gone, as
+/// `discovery::answer` reads it: it names nothing to dial.
+#[allow(clippy::type_complexity)]
+pub fn look(
+    directory: &std::path::Path,
+    store: &str,
+) -> Result<(Option<Heard>, Option<Arc<SandboxState>>), SdkRefusal> {
+    match registry::held(directory, store)? {
+        Some(state) => {
+            let heard = state.controls.answers(ANSWER_WAIT);
+            match crate::record::discovery::daemon_record(directory, store) {
+                Ok(Some(value)) => {
+                    let heard = crate::record::discovery::busy_or_gone(&value, heard);
+                    let state = matches!(heard, Heard::Answered(_)).then_some(state);
+                    Ok((Some(heard), state))
+                }
+                Ok(None) => Ok((None, None)),
+                Err(_) => Ok((
+                    Some(Heard::Gone(
+                        crate::record::discovery::UNREADABLE_RECORD.to_owned(),
+                    )),
+                    None,
+                )),
+            }
+        }
+        None => {
+            let answer = crate::record::discovery::answer;
+            Ok((answer(directory, store, ANSWER_WAIT)?, None))
+        }
+    }
+}
+
+/// The refusal of a daemon of the call's Store that did not start: `Failed`
+/// says only where it stopped, so its PostgreSQL server is asked once, here,
+/// and what it says is the mount's answer when that explains it: a login it
+/// refuses, or another Store's schema. One that made no connection said so
+/// itself (`Unavailable`). Its log stays in the detail.
+fn not_served(host: &Host, refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.code != "Failed" {
+        return refusal;
+    }
+    match crate::route::machine::send::reaches(host) {
+        Err(why) if why.code == "Unavailable" => SdkRefusal {
+            detail: refusal.detail,
+            ..why
+        },
+        _ => refusal,
     }
 }
 

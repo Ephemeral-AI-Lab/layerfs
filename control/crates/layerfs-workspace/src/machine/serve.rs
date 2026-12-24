@@ -139,7 +139,7 @@ pub fn mount(
         Some(text) => Some(WorkspaceName::parse(text)?),
         None => None,
     };
-    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    let _guard = super::turn::turn(host, &directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
@@ -287,7 +287,7 @@ fn reclaim_if_gone(
     directory: &std::path::Path,
     matches: impl Fn(&WorkspaceRecord) -> bool,
 ) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
-    use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    use layerfs_sandbox::route::daemon::channel::pool::Heard;
     let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
     let store = (records.iter())
         .find(|(_, record)| matches(record))
@@ -295,7 +295,7 @@ fn reclaim_if_gone(
     let Some(store) = store else {
         return Ok(None);
     };
-    match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
+    match layerfs_sandbox::route::place::look(directory, &store)?.0 {
         Some(Heard::Gone(_)) => {
             let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
             Ok(Some((store, handed)))

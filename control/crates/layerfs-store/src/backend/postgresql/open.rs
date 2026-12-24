@@ -230,11 +230,10 @@ fn binding(url: &str, schema: &str, sync: &str) -> Result<Vec<u8>, SdkRefusal> {
     )
 }
 
-/// The PostgreSQL Store a `sandbox.create` call's daemon opens (#506), or
-/// None when the call's Store is not one. The URL is the call's
-/// (`postgresql.url`) and goes only into the daemon's private config. The
-/// caller's reach check found the project in the schema on its one session
-/// (#65; every route to `sandbox.create` runs it), so nothing is read here.
+/// The PostgreSQL Store a mount's daemon opens (#506), or None when the
+/// call's Store is not one. The URL is the call's (`postgresql.url`) and goes
+/// only into the daemon's private config. Nothing is read here: the daemon's
+/// open checks the Store, and its bind finds the project.
 pub fn sandbox_store(open: &OpenArgs) -> Result<Option<layerfs_protocol::DaemonStore>, SdkRefusal> {
     if !stores::postgresql(open)? {
         return Ok(None);

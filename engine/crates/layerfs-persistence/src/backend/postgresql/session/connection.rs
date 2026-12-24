@@ -1,11 +1,14 @@
 //! One PostgreSQL connection per session, with TLS and counted work.
-use super::{profile::Settings, rows};
+use super::{
+    profile::Settings,
+    rows,
+    tls::{self, Tls},
+};
 use crate::backend::postgresql::server::status::PostgresStatusError;
 use crate::backend::{admission::Admission, error::BackendError};
 use crate::{PostgresSelection, SqlWork};
 use layerfs_storage::StoragePolicy;
-use postgres::{Client, NoTls, SimpleQueryMessage, SimpleQueryRow, Statement};
-use postgres_native_tls::MakeTlsConnector;
+use postgres::{Client, SimpleQueryMessage, SimpleQueryRow, Statement};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -17,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_postgres::{
-    config::{Host, LoadBalanceHosts, SslMode},
+    config::{Host, LoadBalanceHosts},
     Config,
 };
 
@@ -204,32 +207,13 @@ impl Drop for State {
     }
 }
 
-/// The process's one TLS connector (#63): building one loads the system's
-/// trust roots, so every connection shares it. `None` when it could not be
-/// built; every connection that may negotiate TLS is then refused as before.
-/// A connection string with `sslmode=disable` never builds it (#96): the
-/// driver never negotiates TLS for one, and on Linux the build costs a
-/// process about 40-70 ms (`postgresql_first_open`).
-fn tls() -> Result<MakeTlsConnector, BackendError> {
-    static TLS: OnceLock<Option<MakeTlsConnector>> = OnceLock::new();
-    TLS.get_or_init(|| {
-        native_tls::TlsConnector::new()
-            .ok()
-            .map(MakeTlsConnector::new)
-    })
-    .clone()
-    .ok_or(BackendError::Integrity)
-}
-
 /// Connects new clients for this session's selection; TLS follows the
 /// connection string's `sslmode` exactly as given (the driver's default is
 /// `prefer`, which costs one SSLRequest round trip on a server without TLS);
-/// nothing here changes it.
+/// nothing here changes it ([`Tls`]).
 #[derive(Clone)]
 pub(crate) struct Connector {
     pub(super) config: Config,
-    /// `None` for `sslmode=disable`, which never uses TLS.
-    pub(super) tls: Option<MakeTlsConnector>,
     /// The selection's `closes_after`.
     pub(super) closes_after: Option<Duration>,
     /// Ends every connection of this connector's session, for good.
@@ -262,13 +246,8 @@ impl Connector {
                 }
             }
         }
-        let tls = match config.get_ssl_mode() {
-            SslMode::Disable => None,
-            _ => Some(tls()?),
-        };
         Ok(Self {
             config,
-            tls,
             closes_after: selection.closes_after,
             stop: Default::default(),
         })
@@ -283,13 +262,9 @@ impl Connector {
     pub(crate) fn connect_raw(&self) -> Result<Client, Dial> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
-        let tls = self.tls.clone();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         let dial = move || {
-            let _ = answer.send(match tls {
-                Some(tls) => config.connect(tls),
-                None => config.connect(NoTls),
-            });
+            let _ = answer.send(config.connect(Tls));
         };
         let thread = std::thread::Builder::new().name("layerfs-pg-dial".to_owned());
         thread
@@ -310,10 +285,7 @@ impl Connector {
     /// Sends `token`'s cancel request with this connector's TLS: a new
     /// connection, no login, no reply awaited beyond its close.
     pub(crate) fn cancel(&self, token: &postgres::CancelToken) -> Result<(), postgres::Error> {
-        match &self.tls {
-            Some(tls) => token.cancel_query(tls.clone()),
-            None => token.cancel_query(NoTls),
-        }
+        token.cancel_query(Tls)
     }
     /// One new client that runs `sql` and answers its one row, all of it
     /// (dial, login and statement) within [`Self::limit`]: a proxy that
@@ -326,15 +298,11 @@ impl Connector {
     fn one_row(&self, sql: &'static str, work: &LaneWork) -> Result<postgres::Row, BackendError> {
         let limit = self.limit();
         let config = postgres::Config::from(self.config.clone());
-        let tls = self.tls.clone();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         let (connected, dial_report) = std::sync::mpsc::sync_channel(1);
         let run = move || {
             let started = Instant::now();
-            let dialled = match tls {
-                Some(tls) => config.connect(tls),
-                None => config.connect(NoTls),
-            };
+            let dialled = config.connect(Tls);
             if dialled.is_ok() {
                 let _ = connected.send(started.elapsed().as_nanos() as u64);
             }
@@ -413,9 +381,11 @@ pub(crate) enum Dial {
 impl Dial {
     /// The refusal of a dial: no session exists, so no work can have
     /// started: the server refused it with an error, or no connection was
-    /// made.
+    /// made. A server that speaks TLS where this process cannot is
+    /// `Integrity`, as a URL that does not parse is.
     pub(super) fn refused(self) -> BackendError {
         match self {
+            Self::Driver(e) if tls::unstarted(&e) => BackendError::Integrity,
             Self::Driver(e) => match e.code().map(|c| rows::sqlstate(c.code())) {
                 Some(BackendError::Unknown) => BackendError::Rejected,
                 Some(other) => other,

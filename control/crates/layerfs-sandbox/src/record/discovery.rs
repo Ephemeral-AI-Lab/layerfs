@@ -84,6 +84,17 @@ pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecor
     let value = read_record(&daemon_dir(directory, store).join("record.json"))?;
     Ok(value.as_ref().and_then(DaemonRecord::decode))
 }
+/// A daemon record this build cannot read names no daemon to dial: [`answer`]
+/// reads it as gone, and a mount's folder turn treats it as no recorded
+/// daemon.
+pub const UNREADABLE_RECORD: &str = "its record is not one this build reads";
+/// Whether a daemon of Store `store` is recorded in Sandbox folder
+/// `directory` by a record this build reads: `false` when none is recorded or
+/// its record is not one this build reads ([`answer`] reads that as gone;
+/// [`daemon_record`]'s error is taken the same way here).
+pub fn daemon_recorded(directory: &Path, store: &str) -> bool {
+    matches!(daemon_record(directory, store), Ok(Some(_)))
+}
 /// The Stores whose daemons Sandbox folder `directory` records.
 pub fn daemon_stores(directory: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(directory.join("daemon")) {
@@ -142,7 +153,7 @@ pub fn answer(
     let value = match daemon_record(directory, store) {
         Ok(Some(value)) => value,
         Ok(None) => return Ok(None),
-        Err(_) => return gone("its record is not one this build reads"),
+        Err(_) => return gone(UNREADABLE_RECORD),
     };
     let folder = daemon_dir(directory, store);
     let keys = match layerfs_home::secret::keys::daemon_keys(&folder) {

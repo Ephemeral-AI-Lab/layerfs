@@ -156,8 +156,7 @@ compaction holds one already and never retains the URL.
                                  client), with the id of its open
                                  lane transaction
    settings: schema, synchronous_commit, lock_timeout_ms
-   connector: Config + the process's one TLS connector, or none
-              for sslmode=disable
+   connector: Config; TLS as its sslmode says (`session/tls.rs`)
 ```
 
 | Event or counter | Meaning | Source |
@@ -239,8 +238,13 @@ loopback or private route can give `sslmode=disable`; other routes give
 `native-tls` connector built with its defaults). The client reads no
 `verify-ca` or `verify-full` and no certificate or key file: a connection
 string naming one is refused (`Malformed` here, `InvalidInput` at `store
-connect`). The TLS connector loads the system trust roots
-once per process, at the first connection whose `sslmode` may negotiate TLS.
+connect`). The process's one TLS connector is built, and the system trust
+roots loaded, at the first connection whose server accepts TLS
+([`tls.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/tls.rs)):
+a server that answers `prefer`'s request with no TLS, and `sslmode=disable`,
+load none. Building it (60 to 120 ms for 148 roots) counts against that
+connection's 5 s dial limit; a process whose TLS cannot start still reaches
+a server without TLS, and is refused (`Integrity`) by one that accepts it.
 A private CA is trusted the platform's way: on Linux `native-tls` is
 OpenSSL, which trusts the system's roots and those `openssl-probe` reads
 from `SSL_CERT_FILE` (and `SSL_CERT_DIR`) in the environment of the
@@ -302,7 +306,7 @@ dial, login and statement all within the connect limit, so a paused or
 full pooler is `Closed` rather than a wait); if the probe sees the same
 `pg_backend_pid()` or the probe token, the call is refused as
 `Unsupported("transaction-pooled PostgreSQL connection")` before writing
-anything. A Sandbox daemon's writable open (`with_deferred_pooler_probe`,
+anything. A Sandbox daemon's writable open (`PostgresSelection::mounts`,
 layerfs-project#274) opens no probe connection of its own: the probe's read
 rides on the first query of its mount admission peer, the second connection
 it opens at once (`prepare_mount_writes`), and a probe that peer did not
