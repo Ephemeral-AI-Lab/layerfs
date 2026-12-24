@@ -1,31 +1,17 @@
 //! `layerfs worker` (#533 step 15): it serves behind its secret file and
 //! answers a ping; without its settings it refuses to start.
+#[path = "../support/mod.rs"]
+mod common;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;
 use layerfs_api::worker::{ping, Endpoint};
 use std::io::Read;
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
-
-static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn tempdir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "layerfs-cli-worker-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .unwrap();
-    dir
-}
 
 /// Whether process `pid` has a thread named `name` by `deadline`: a thread
 /// names itself once it runs. Only asked where `/proc` lists threads.
@@ -44,7 +30,7 @@ fn runs(pid: u32, name: &str, deadline: Instant) -> bool {
 
 #[test]
 fn the_worker_answers_its_secret() {
-    let dir = tempdir();
+    let dir = common::tempdir("worker");
     let secret = dir.join("secret");
     {
         use std::io::Write;

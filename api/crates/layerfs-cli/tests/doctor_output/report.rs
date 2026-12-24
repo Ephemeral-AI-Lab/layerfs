@@ -15,10 +15,9 @@ use std::process::Command;
 
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
+/// A home that is not there yet, alone in a fresh folder.
 fn home_path(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-doctor-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
+    crate::common::tempdir(&format!("doctor-{tag}")).join("home")
 }
 
 fn layerfs(home: &Path, words: &[&str]) -> std::process::Output {
@@ -57,6 +56,7 @@ fn home_doctor_reports_an_absent_home_and_makes_none() {
     let last = text.lines().last().unwrap_or("");
     assert!(last.contains("counts: "), "{text}");
     assert!(!home.exists(), "the doctor made the home");
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn home_doctor_text_names_each_node_that_is_not_ok() {
         layerfs(&home, &["home", "doctor", "--all"]).status.code(),
         Some(2)
     );
-    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn doctor_fail_on_gates_on_the_rollup() {
     ] {
         assert_eq!(layerfs(&home, words).status.code(), Some(2), "{words:?}");
     }
-    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -185,5 +185,5 @@ fn home_leftovers_and_home_prune_are_gone() {
         !help.contains("leftovers") && !help.contains("home prune"),
         "{help}"
     );
-    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }

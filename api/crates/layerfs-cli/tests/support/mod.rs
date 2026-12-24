@@ -2,8 +2,8 @@
 //! streams that are closed, full or whose reader is gone.
 #![allow(dead_code)]
 use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
@@ -20,15 +20,22 @@ const O_NONBLOCK: i32 = 0x4;
 /// A run that outlasts this is a hang, not a slow machine.
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// A fresh private folder, to be used as a home or a scratch directory.
+/// A fresh private folder, to be used as a home or a scratch directory. One
+/// that is there already is left alone, and the next name taken: two runs in
+/// containers that share this folder can have the same process id.
 pub fn tempdir(tag: &str) -> PathBuf {
     let base = std::env::var_os("LAYERFS_TEST_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!("lfs-cli-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&base).unwrap();
+    let name = format!("lfs-cli-{tag}-{}", std::process::id());
+    let mut dir = base.join(&name);
+    let mut next = 1;
+    while let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{}", dir.display());
+        dir = base.join(format!("{name}-{next}"));
+        next += 1;
+    }
     dir
 }
 

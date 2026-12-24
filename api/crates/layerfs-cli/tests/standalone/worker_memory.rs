@@ -34,8 +34,8 @@ mod linux {
     const ROUNDS: usize = 5;
     const MIB: u64 = 1 << 20;
     /// What the burst must leave over the fresh worker before the test judges
-    /// what is given back. A round leaves about 55 to 80 MiB, less on a slow
-    /// host; rounds do not add up.
+    /// what is given back. A round leaves about 50 to 80 MiB, or less on a
+    /// slow host; rounds do not add up.
     const LEFT: u64 = 48 * MIB;
     /// What may stay, as a share of what the burst left. Once trimmed at most
     /// 23 MiB stayed; without a trim all of it does. The wait ends at the first
