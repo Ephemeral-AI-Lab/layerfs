@@ -1,4 +1,4 @@
-//! One Workspace's opened read-only session and exact unknown-outcome custody.
+//! One pooled or control read-only session and exact unknown-outcome custody.
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
 use layerfs_content::{ObjectId, VerifiedObject};
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
@@ -39,7 +39,7 @@ impl StoreReader {
         self.reopens = true;
         self
     }
-    /// Says whether an idle reader can still serve before a mount takes it:
+    /// Says whether an idle reader can still serve before a demand borrows it:
     /// a PostgreSQL reader whose connection closed or was quarantined, or
     /// (silent 30 s) does not answer, cannot.
     pub fn with_usable(mut self, usable: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -71,8 +71,8 @@ impl Drop for StoreReader {
 
 struct State {
     reader: Option<StoreReader>,
-    /// A Workspace reader's storage caches, kept across its demands for as
-    /// long as it is mounted (see [`ReadSession::cached`]).
+    /// This pooled session's storage caches, kept across the demands it serves
+    /// for as long as the session stays in the pool (see [`ReadSession::cached`]).
     cache: Option<KeptReads>,
 }
 /// How long a close waits for the demand its reader is running before it
@@ -104,6 +104,16 @@ pub(crate) struct ReadSession {
 }
 impl ReadSession {
     pub fn new(index: usize, reader: StoreReader, counts: Arc<Counts>) -> Self {
+        Self::with_closing(index, reader, counts, Arc::default())
+    }
+    /// A session whose close is driven by a flag its creator shares, such as
+    /// the Store's control reader; read-ahead fetches watch the same flag.
+    pub fn with_closing(
+        index: usize,
+        reader: StoreReader,
+        counts: Arc<Counts>,
+        closing: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             index,
             running: Mutex::new(false),
@@ -115,7 +125,7 @@ impl ReadSession {
             }),
             counts,
             failure: OnceLock::new(),
-            closing: Arc::default(),
+            closing,
             closer: Mutex::new(()),
             requests: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
@@ -325,19 +335,18 @@ impl ReadSession {
             })
         })
     }
-    /// One demand through this session's kept caches. A Workspace reader
-    /// keeps one [`KeptReads`] from its first demand until it is released,
-    /// so a later demand reuses the pack bodies, decoded groups and pooled
+    /// One demand through this session's kept caches. A pooled reader
+    /// keeps one [`KeptReads`] while it lives in the pool, so later demands
+    /// that borrow it reuse the pack bodies, decoded groups and pooled
     /// values an earlier one read instead of a fresh reader's. Its rows never
     /// change once visible and every object is authenticated as before; it
     /// keeps only what was read, never an absence. It is kept only after a
     /// demand that succeeded and left at most [`KeptReads::ORDINARY_BYTES`]
     /// (3 MiB; each demand's decode arena is its own, as before); otherwise
-    /// it is dropped and the
-    /// next demand starts empty. Session 0 is the Store's control reader
-    /// (`ReadSet::new`), which serves every SDK call and Store-level
-    /// operation: it keeps none, and each of its demands reads through a
-    /// fresh reader as before.
+    /// it is dropped and the next demand starts empty. Session 0 is the
+    /// Store's control reader (`ReadSet::new`), which serves every SDK call
+    /// and Store-level operation: it keeps none, and each of its demands
+    /// reads through a fresh reader as before.
     fn cached<T>(
         &self,
         slot: &mut Option<KeptReads>,
@@ -389,10 +398,6 @@ impl ReadSession {
     pub fn close(&self) -> Result<(), Arc<PortError>> {
         self.release().map(drop)
     }
-    /// Whether this session has started to close.
-    pub fn closing(&self) -> &Arc<AtomicBool> {
-        &self.closing
-    }
     /// Closes this session and hands back its reader, which served without
     /// a failure; a failed or poisoned session keeps its cause and gives none.
     /// It waits for the demand running now; the ones queued behind it are
@@ -411,6 +416,25 @@ impl ReadSession {
         let reader = state.reader.take();
         drop(state);
         Ok(reader.filter(|_| !stopped))
+    }
+    /// Ends this session's connection while preserving any failure it holds.
+    /// A quarantined pooled reader keeps its cause for reporting, but nothing
+    /// keeps a live connection (and a pool slot) for the daemon's life.
+    pub fn discard_connection(&self) {
+        self.start_close();
+        let _closer = self
+            .closer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _ = self.stop_running();
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poison) => poison.into_inner(),
+        };
+        state.cache = None;
+        let reader = state.reader.take();
+        drop(state);
+        drop(reader);
     }
     /// Starts to close: no demand begins from here on.
     pub fn start_close(&self) {
@@ -432,6 +456,22 @@ impl ReadSession {
             stop();
         }
         late
+    }
+    /// Whether this session can serve a demand right now: not quarantined,
+    /// not closed, and its underlying reader answers `usable`.
+    pub fn usable(&self) -> bool {
+        if self.quarantined() || self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        self.lock()
+            .ok()
+            .and_then(|state| state.reader.as_ref().map(|reader| reader.usable()))
+            .unwrap_or(false)
+    }
+    /// Whether this session has started to close; a demand that returns
+    /// now must close it instead of lending it to another mount.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
     }
     pub fn quarantined(&self) -> bool {
         self.failure.get().is_some() || self.state.is_poisoned()

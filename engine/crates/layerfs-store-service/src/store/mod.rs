@@ -16,7 +16,9 @@ pub use super::workspace::bind::operation::{
     BoundWorkspace, EntryNotifier, RequestScope, StoreOperation,
 };
 pub use super::workspace::bind::reader::StoreReader;
-pub use super::workspace::bind::readers::{ReadAdmissionError, ReadServiceWork, ReaderFactory};
+pub use super::workspace::bind::readers::{
+    ReadAdmissionError, ReadServiceWork, ReaderFactory, POOL_CAP, POOL_MIN,
+};
 pub use super::workspace::bind::request::{
     BindError, BindIntent, BindPhase, BindRefusal, BindRequest, BindSuccess, CloseError,
     NamedBindRequest,

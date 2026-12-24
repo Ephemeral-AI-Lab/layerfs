@@ -296,12 +296,20 @@ fn postgresql_open_costs_on_the_wire() {
         opened.prepare_mounts().unwrap();
         row("daemon Store open", &wire);
         let ws = |n: u8| layerfs_history::WorkspaceId::from_authority([n; 32]).unwrap();
+        let read = |store: &std::sync::Arc<layerfs_store_service::store::Store>, n: u8| {
+            let ports = store.ports_for(id(1), ws(n));
+            ports.canonical_lengths(&[id(3)]).unwrap();
+        };
         opened.store.mount_reader(ws(1)).unwrap();
-        row("mount reader open (first)", &wire);
+        row("mount reader (first, no reader opened at mount)", &wire);
+        read(&opened.store, 1);
+        row("first demand (opens pooled reader)", &wire);
         opened.store.close_reader(ws(1)).unwrap();
-        row("unmount reader close (first)", &wire);
+        row("unmount (idle reader kept in pool)", &wire);
         opened.store.mount_reader(ws(2)).unwrap();
-        row("mount reader open (second)", &wire);
+        row("mount reader (second, no reader opened)", &wire);
+        read(&opened.store, 2);
+        row("second demand (reuses pooled reader)", &wire);
         opened.store.close_reader(ws(2)).unwrap();
         settle();
         wire.take();
@@ -346,24 +354,24 @@ fn postgresql_open_costs_on_the_wire() {
             .unwrap();
         assert_eq!(missing, layerfs_history::NamedSnapshot::NoStack);
         row("daemon named snapshot misses (warm, two)", &wire);
-        // #64: the second mount took the first one's idle reader
+        // #394: a pooled reader whose connection ended (the proxy cuts every
+        // connection) fails checkout and is replaced on the next borrow.
         let reuse = opened.store.reuse_work();
         assert_eq!((reuse.readers_opened, reuse.readers_reused), (1, 1));
-        // an idle reader whose connection ended (the proxy cuts every
-        // connection) is dropped at the next mount, which opens a new one
         wire.cut();
         settle();
         wire.take();
         opened.store.mount_reader(ws(3)).unwrap();
-        row("mount after the idle reader's connection ended", &wire);
+        read(&opened.store, 3);
+        row("demand after the idle reader's connection ended", &wire);
         let reuse = opened.store.reuse_work();
         assert_eq!((reuse.readers_opened, reuse.readers_reused), (2, 1));
         drop(opened);
         settle();
         wire.take();
 
-        // #64 eager reader: a daemon opens one idle reader after it reported
-        // ready (on a thread of its own), once; its first mount takes it
+        // #64 eager reader: one idle reader opens after readiness; the first
+        // demand borrows it from the pool.
         let opened = open_store_observed(
             layerfs_persistence::StoreSelection::Postgres(light.clone()),
             BINDING,
@@ -373,6 +381,10 @@ fn postgresql_open_costs_on_the_wire() {
             ReservationBlocks::default(),
         )
         .unwrap();
+        let read = |store: &std::sync::Arc<layerfs_store_service::store::Store>, n: u8| {
+            let ports = store.ports_for(id(1), ws(n));
+            ports.canonical_lengths(&[id(3)]).unwrap();
+        };
         // the daemon prepares its writer's mount statements at open (#768)
         opened.prepare_mounts().unwrap();
         row("daemon Store open (eager reader daemon)", &wire);
@@ -380,7 +392,15 @@ fn postgresql_open_costs_on_the_wire() {
         row("idle reader after readiness", &wire);
         assert!(opened.store.prefill_reader().is_none(), "opened once");
         opened.store.mount_reader(ws(4)).unwrap();
-        row("first mount after readiness (takes the idle reader)", &wire);
+        row(
+            "first mount after readiness (no reader open at mount)",
+            &wire,
+        );
+        read(&opened.store, 4);
+        row(
+            "first demand after readiness (takes the idle reader)",
+            &wire,
+        );
         let reuse = opened.store.reuse_work();
         assert_eq!(
             (
@@ -392,7 +412,7 @@ fn postgresql_open_costs_on_the_wire() {
             (0, 1, 1, 0)
         );
         // an idle reader that cannot open is one counted failure; the first
-        // mount then opens its own and nothing opens it again
+        // demand then opens a pool reader and nothing opens it again
         drop(opened);
         settle();
         wire.take();
@@ -410,6 +430,8 @@ fn postgresql_open_costs_on_the_wire() {
         wire.refuse.store(false, Ordering::SeqCst);
         assert!(opened.store.prefill_reader().is_none(), "never tried again");
         opened.store.mount_reader(ws(5)).unwrap();
+        read(&opened.store, 5);
+        row("demand after the refused prefill (opens fresh)", &wire);
         let reuse = opened.store.reuse_work();
         assert_eq!(
             (
@@ -428,4 +450,172 @@ fn postgresql_open_costs_on_the_wire() {
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }
+}
+
+/// #394: 64 mounted Workspaces share at most `POOL_CAP` pooled readers, so
+/// PostgreSQL backends stay bounded by `4 + POOL_CAP` (writer + admission /
+/// lane + control + pool), independent of Workspace count.
+#[test]
+fn postgresql_64_mounted_workspaces_stay_within_the_pool_cap() {
+    use crate::adversary::{self, TestStore};
+    use crate::fault_proxy;
+    use layerfs_history::{GcIntentKind, GcScopeKind, WorkspaceId};
+    use layerfs_store_service::{
+        filesystem::change::mutation::Mutation,
+        store::{BindRequest, POOL_CAP, POOL_MIN},
+        Owner, OwnerConfig,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const WORKSPACES: usize = 64;
+    const THREADS: usize = 16;
+    let contents: Vec<(String, Vec<u8>)> = (0..WORKSPACES)
+        .map(|n| {
+            (
+                format!("/pool-{n}.bin"),
+                adversary::random_bytes(0x6400 + n as u64, 16 * 1024),
+            )
+        })
+        .collect();
+    let seed: Vec<(&str, &[u8])> = contents
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+        .collect();
+    let Some(store) = TestStore::postgres("pool64", &seed) else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let branch = store.fork("pool64");
+    let (url, _) = store.postgres.clone().unwrap();
+    let (proxy, proxied) = fault_proxy::FaultProxy::start(&url);
+    let selection = store.selection_via(&proxied);
+    let opened = open_store_observed(
+        selection,
+        &store.binding,
+        adversary::CURSOR,
+        WORKSPACES,
+        0,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    opened.prepare_mounts().unwrap();
+    let overlay_dir = store.dir.join("pool64-overlay");
+    std::fs::create_dir_all(&overlay_dir).unwrap();
+    let owner = Owner::start(
+        &overlay_dir.join("overlay.sqlite"),
+        layerfs_overlay::ProfileConfig::default(),
+        OwnerConfig {
+            namespaces: WORKSPACES,
+        },
+    )
+    .unwrap();
+    let mut bounds = Vec::with_capacity(WORKSPACES);
+    for n in 0..WORKSPACES {
+        let mut bytes = [0u8; 32];
+        bytes[0] = n as u8 + 1;
+        bytes[1] = 0x64;
+        let workspace = WorkspaceId::from_authority(bytes).unwrap();
+        bounds.push(
+            opened
+                .store
+                .bind(owner.client(), BindRequest { branch, workspace })
+                .unwrap()
+                .workspace,
+        );
+    }
+    let mount_intents = |store: &layerfs_store_service::store::Store| {
+        store
+            .history()
+            .gc_intents(GcScopeKind::Branch, branch.as_slice())
+            .unwrap()
+            .into_iter()
+            .filter(|intent| intent.kind == GcIntentKind::Mount)
+            .count()
+    };
+    assert_eq!(mount_intents(&opened.store), WORKSPACES);
+
+    let live_backends = |admin: &mut postgres::Client, proxy: &fault_proxy::FaultProxy| {
+        let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
+        if pids.is_empty() {
+            return 0;
+        }
+        admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1)",
+                &[&pids],
+            )
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let store_ref = &opened.store;
+    let stop = AtomicBool::new(false);
+    let peak_backends = AtomicUsize::new(0);
+    let peak_readers = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let monitor = scope.spawn(|| {
+            let mut admin = store.admin();
+            while !stop.load(Ordering::Relaxed) {
+                let live = live_backends(&mut admin, &proxy).max(0) as usize;
+                peak_backends.fetch_max(live, Ordering::Relaxed);
+                peak_readers.fetch_max(store_ref.read_work().readers, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            live_backends(&mut admin, &proxy)
+        });
+        let mut workers = Vec::with_capacity(THREADS);
+        let bounds_ref = &bounds;
+        let contents_ref = &contents;
+        for t in 0..THREADS {
+            workers.push(scope.spawn(move || {
+                for n in (t..WORKSPACES).step_by(THREADS) {
+                    let view = Mutation::new(&bounds_ref[n]).unwrap();
+                    let path = &contents_ref[n].0;
+                    let stat = view.optional(path).unwrap().unwrap();
+                    let bytes = view
+                        .read(stat.serial, 0, contents_ref[n].1.len() as u32)
+                        .unwrap();
+                    assert_eq!(bytes, contents_ref[n].1, "bytes of {path}");
+                    view.finish().unwrap();
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let last_backends = monitor.join().unwrap();
+        peak_backends.fetch_max(last_backends.max(0) as usize, Ordering::Relaxed);
+    });
+
+    let during = store_ref.read_work();
+    assert_eq!(during.lent, 0, "{during:?}");
+    assert_eq!(during.quarantined, 0, "{during:?}");
+    let max_backends = peak_backends.load(Ordering::Relaxed);
+    let max_readers = peak_readers.load(Ordering::Relaxed);
+    assert!(
+        max_backends <= 4 + POOL_CAP,
+        "peak PostgreSQL backends {max_backends} exceeds 4 + POOL_CAP"
+    );
+    assert!(
+        max_readers <= 1 + POOL_CAP,
+        "peak Store readers {max_readers} exceeds 1 + POOL_CAP"
+    );
+    assert!(
+        opened.store.reuse_work().readers_opened <= POOL_CAP as u64,
+        "{:?}",
+        opened.store.reuse_work()
+    );
+    for bound in bounds {
+        bound.close().unwrap();
+    }
+    let after = opened.store.read_work();
+    assert_eq!(after.lent, 0, "{after:?}");
+    assert!(after.readers <= 1 + POOL_MIN, "{after:?}");
+    assert_eq!(
+        mount_intents(&opened.store),
+        0,
+        "all mount intents released"
+    );
+    drop(opened);
+    owner.stop().unwrap();
 }

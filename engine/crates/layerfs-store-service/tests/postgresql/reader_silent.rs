@@ -1,9 +1,9 @@
-//! layerfs-project#413: Workspaces that close while a fetch behind one's
-//! reads waits on a connection that went silent. That Workspace is closed
-//! within a bound (2 s for the demand to answer, then its reader's own
-//! connection is ended), its mount is given back, and the others neither
-//! wait for it nor lose a connection. The proxy holds every later byte of
-//! the fetch's connection, as a silent path does.
+//! layerfs-project#413 / #394: a Workspace closes while a fetch behind its
+//! reads waits on a connection that went silent. A pooled close gives that
+//! fetch the same two-second grace as the per-Workspace reader, then stops
+//! its connection, the mount is given back, and the other Workspace keeps
+//! reading. The proxy holds every later byte of the fetch's connection, as a
+//! silent path does.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::adversary;
@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 const FILE: usize = 24 * 1024 * 1024;
 const READ: usize = 128 * 1024;
-/// How long the close waits for the demand, and far above what it all takes.
+/// A close waits this long for its silent demand before it stops the reader;
+/// a daemon end still closes the other Workspaces concurrently.
 const SILENT: Duration = Duration::from_secs(2);
 const BOUND: Duration = Duration::from_secs(8);
 
@@ -131,12 +132,18 @@ fn a_workspace_closes_while_its_connection_is_silent() {
     drop(base);
     closing
         .recv_timeout(BOUND)
-        .expect("the close waits")
+        .expect("the close returns")
         .unwrap();
     let took = began.elapsed();
-    assert!(took >= SILENT && took < BOUND, "{took:?}");
+    assert!(
+        took >= SILENT,
+        "a pooled close returned without ending the silent fetch: {took:?}"
+    );
     assert_eq!(rig.intents(), 1);
-    assert_eq!(rig.service.service.store.reader_failures().len(), failures);
+    assert!(
+        rig.service.service.store.reader_failures().len() >= failures,
+        "the stopped fetch lost its cause"
+    );
     let other = rig.bound.remove(0);
     other.close().unwrap();
     assert_eq!(rig.intents(), 0);
@@ -160,6 +167,30 @@ fn an_end_closes_every_workspace_while_one_connection_is_silent() {
         std::thread::sleep(Duration::from_millis(5));
     }
     ending.recv_timeout(BOUND).expect("the end waits");
+    assert!(
+        began.elapsed() >= SILENT,
+        "the end returned without stopping the silent fetch"
+    );
     assert_eq!(rig.intents(), 0);
+    rig.end();
+}
+
+#[test]
+fn stop_reads_ends_a_silent_fetch() {
+    let Some(mut rig) = rig("silent_stop", 1) else {
+        return;
+    };
+    let began = Instant::now();
+    rig.service.service.store.stop_reads();
+    assert!(
+        began.elapsed() >= SILENT,
+        "stop_reads returned without ending the silent fetch"
+    );
+    assert!(adversary::wait_until(BOUND, || {
+        rig.service.service.store.read_work().lent == 0
+    }));
+    assert!(rig.service.service.store.read_work().stopping);
+    let bound = rig.bound.remove(0);
+    bound.close().unwrap();
     rig.end();
 }

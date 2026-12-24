@@ -93,8 +93,8 @@ struct Page {
 impl CanonicalClient {
     /// The read of `range` of chunked content `root` (`state`), made by
     /// `read` over the walk its stream kept, with its stream's read-ahead.
-    /// Its own Store reader's fetches of `root` still running over the range
-    /// are waited for first, so that reader fetches no byte twice; another
+    /// Its own Workspace's fetches of `root` still running over the range are
+    /// waited for first, so that Workspace fetches no byte twice; another
     /// Workspace's never are, whatever they fetch. A read that continues a
     /// followed stream and passes what it fetched, when the stream has
     /// nothing fetched past the read's start (its first window) or has no
@@ -138,7 +138,7 @@ impl CanonicalClient {
         Ok(())
     }
     /// Records the read of `range` of `root` (of `length` bytes) in its
-    /// stream. Answers its reader's fetches of `root` it must wait for,
+    /// stream. Answers its Workspace's fetches of `root` it must wait for,
     /// and what it must fetch ahead itself: when it continues a followed
     /// stream and passes what that stream fetched, the rest of its own range
     /// and up to [`READ_AHEAD`] past it, unless the background takes that
@@ -234,15 +234,16 @@ impl CanonicalClient {
     /// fetches a window itself ([`Self::read_through`]), even while an earlier
     /// fetch of its stream still runs: that one then counts as the stream's
     /// last, so a stream can have more than one running, within that limit. A
-    /// stream its own reader pushes out of the table, or a Store reader that
-    /// starts to close, cancels its fetch, which then demands nothing more
-    /// and is no failure. The fetch is one attempt under its own demand
-    /// custody: its failure is counted (`read_ahead_failures`) and fails no
-    /// read by itself. The reads it was for then read on their own demand, as
-    /// reads after a failed read-ahead always did, unless the Store reader
-    /// they share keeps the failure: after a demand whose outcome is unknown,
-    /// as a failed disk read is on SQLite, it refuses its later demands, and
-    /// they fail with that cause. Nothing is retried.
+    /// stream its own Workspace pushes out of the table, or a Workspace whose
+    /// closing token is set, cancels its fetch, which then demands nothing
+    /// more and is no failure. The fetch is one attempt under its own demand custody: its
+    /// failure is counted (`read_ahead_failures`) and fails no read by itself.
+    /// The reads it was for then read on their own demand, as reads after a
+    /// failed read-ahead always did. A demand whose outcome is unknown, as a
+    /// failed disk read is on SQLite, quarantines the pooled reader that
+    /// served it: its cause is kept in the pool's bounded reporting history,
+    /// its connection is closed, and later demands borrow a healthy pooled
+    /// reader. Nothing is retried.
     ///
     /// [`Fetchers`]: super::fetchers::Fetchers
     fn start_behind(&self, state: FileState, root: ObjectId, end: u64) {
@@ -292,7 +293,7 @@ impl CanonicalClient {
             let planned = range.end;
             let fetched = client.read_ahead(state, range, Some(&ended.fetching));
             match fetched {
-                // Cancelled: its stream was dropped or its reader closes.
+                // Cancelled: its stream was dropped or its Workspace is closing.
                 _ if ended.fetching.cancelled() => failure.armed = false,
                 Ok(stop) => {
                     client.read_ahead_stopped(&owner, root, planned, end, stop);
@@ -302,7 +303,7 @@ impl CanonicalClient {
             }
             drop(failure);
             // Before the thread is listed: this may be the last use of a
-            // closing reader, and the next fetch may be another one's.
+            // closing Workspace, and the next fetch may be another one's.
             drop(client);
             drop(ended);
         }));
@@ -336,7 +337,7 @@ impl CanonicalClient {
     /// is written anywhere and no fetched byte is held past the call except
     /// in the cache. A failure is answered to the caller and keeps nothing of
     /// the batch. A background fetch whose stream was dropped or whose
-    /// reader is closing (`cancel`) demands nothing more.
+    /// Workspace is closing (`cancel`) demands nothing more.
     pub(crate) fn read_ahead(
         &self,
         state: FileState,
@@ -581,7 +582,7 @@ impl Drop for Ended {
 
 /// Counts a background fetch as a failure as it leaves its closure unused:
 /// on an error (the `armed` flag was left on) or on a panic. It is dropped
-/// before the thread is listed idle, so a reader that waits for the fetch to
+/// before the thread is listed idle, so a read that waits for the fetch to
 /// end sees the count.
 struct FailureOnDrop {
     cache: Arc<CanonicalCache>,
