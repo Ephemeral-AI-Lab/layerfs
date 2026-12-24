@@ -623,3 +623,19 @@ fn fp2_the_largest_read_and_write_frames_stay_within_the_negotiated_131072() {
     drop(closed);
     rig.finish();
 }
+
+#[test]
+fn io_uring_absence_accepts_only_its_two_errno_values() {
+    for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+        assert!(layerfs_fuse::mount::io_uring_absent(
+            &std::io::Error::from_raw_os_error(errno)
+        ));
+    }
+    assert!(!layerfs_fuse::mount::io_uring_absent(&std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "required kernel capability absent",
+    )));
+    assert!(!layerfs_fuse::mount::io_uring_absent(
+        &std::io::Error::from_raw_os_error(libc::EINVAL)
+    ));
+}

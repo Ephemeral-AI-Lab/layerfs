@@ -11,7 +11,7 @@ use super::{
 use layerfs_fuse::{
     attributes::Identity,
     mount::Mounting,
-    session::{AttachRemainder, KernelSession, SessionConfig},
+    session::{AttachPhase, AttachRemainder, KernelSession, SessionConfig},
     DispatchError,
 };
 use layerfs_overlay::KernelMount;
@@ -310,7 +310,10 @@ impl Service {
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
-        } else if io_uring && failure.cause.kind() == std::io::ErrorKind::Unsupported {
+        } else if io_uring
+            && matches!(failure.phase, AttachPhase::Handshake | AttachPhase::Serving)
+            && layerfs_fuse::mount::io_uring_absent(&failure.cause)
+        {
             "attach:io-uring"
         } else if failure.mounted {
             "attach:session"

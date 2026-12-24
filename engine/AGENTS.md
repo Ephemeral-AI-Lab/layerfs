@@ -339,8 +339,8 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
 Owner direction 2026-11-15 (superseding the crates.io-only and local-patch
 rules): use [Ephemeral-AI-Lab/fuser](https://github.com/Ephemeral-AI-Lab/fuser)
 directly as a Git dependency at revision
-`211c8a008627ba69cbe8a37fb572ffdfbed9c761` (package 0.18.0), kept reachable by
-the fork's tag `v0.18.0-layerfs.3`.
+`17cbf64399ca7af00de74efbeb45303fa4a324f7` (package 0.18.0), kept reachable by
+the fork's tag `v0.18.0-layerfs.4`.
 
 - The fork owns its timestamp correction, observable receive-loop lifecycle,
   negotiated receive buffers and opt-in FUSE-over-io_uring transport,

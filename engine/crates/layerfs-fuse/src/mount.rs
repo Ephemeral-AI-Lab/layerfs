@@ -279,6 +279,12 @@ pub const WRITEBACK_ABSENT: &str = "kernel writeback cache not offered";
 pub fn writeback_absent(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Unsupported && error.to_string() == WRITEBACK_ABSENT
 }
+/// True only for a requested ring the kernel cannot provide: negotiation
+/// returns EOPNOTSUPP and ring setup/registration preserves ENOSYS. Other
+/// Unsupported handshake errors are not ring-absence evidence.
+pub fn io_uring_absent(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS))
+}
 pub(crate) fn negotiate(
     config: &mut KernelConfig,
     writeback: bool,
@@ -296,7 +302,7 @@ pub(crate) fn negotiate(
     if io_uring {
         config
             .add_capabilities(InitFlags::FUSE_OVER_IO_URING)
-            .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "FUSE_OVER_IO_URING absent"))?;
+            .map_err(|_| io::Error::from_raw_os_error(libc::EOPNOTSUPP))?;
         selected |= InitFlags::FUSE_OVER_IO_URING;
     }
     let background = if writeback {

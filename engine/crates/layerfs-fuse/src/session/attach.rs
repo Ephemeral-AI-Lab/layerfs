@@ -217,6 +217,11 @@ impl KernelSession {
                 }))
             }
         };
+        let cause = if phase == AttachPhase::Serving {
+            io_uring_receiver_error(&remainder).unwrap_or(cause)
+        } else {
+            cause
+        };
         Box::new(AttachFailure {
             phase,
             cause,
@@ -224,6 +229,25 @@ impl KernelSession {
             remainder,
         })
     }
+}
+/// A failed ring registration is a receiver outcome, not wait_ready's generic
+/// serving observation. Preserve the original outcome in Drained and copy its
+/// errno as the attach cause; a retained session instead keeps custody.
+fn io_uring_receiver_error(remainder: &AttachRemainder) -> Option<io::Error> {
+    let AttachRemainder::Disposed(Some(drained)) = remainder else {
+        return None;
+    };
+    drained
+        .outcome
+        .as_ref()?
+        .receivers
+        .iter()
+        .find_map(|receiver| match &receiver.result {
+            Ok(Err(error)) if mount::io_uring_absent(error) => {
+                error.raw_os_error().map(io::Error::from_raw_os_error)
+            }
+            _ => None,
+        })
 }
 /// The first receiver exit or unwind refuses later receives and wakes every
 /// drain waiter. It depends on no request capacity, kernel
