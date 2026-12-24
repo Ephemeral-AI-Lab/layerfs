@@ -8,7 +8,9 @@
 //! (2 KiB chunks: one demand takes 1,023 of a window's 4,096) resumes at the
 //! read that passes where it stopped (layerfs-project#272 P4a). With a fresh
 //! source a stream's first 2 MiB are fetched in the read that continues it
-//! and the rest behind the reads, on one thread it keeps, 6 MiB at a time:
+//! and the rest behind the reads, on one thread it keeps, a short step at a time
+//! for a lone short file (2 MiB for this 32 MiB file), three quarters of a window
+//! otherwise:
 //! each chunk is still fetched once (a read arriving while the first fetch
 //! runs waits for it), a stream keeps to one thread, which its cache keeps
 //! until it is dropped and which holds nothing meanwhile, a stream has less than one
@@ -41,8 +43,11 @@ const LARGE: usize = 32 * MIB;
 /// The read-ahead window the client fetches.
 const WINDOW: usize = 8 * MIB;
 /// What one fetch behind the reads fetches, and how little is left ahead
-/// before the next starts (#413): three quarters of a window.
+/// before the next starts (#413): three quarters of a window; a lone
+/// short-read file uses a quarter window.
 const STEP: usize = 6 * MIB;
+/// The step of a lone short-read file (this 32 MiB fixture).
+const SHORT_STEP: usize = 2 * MIB;
 /// What a stream's first fetch reaches past the read that continues it,
 /// with a fresh source (#413).
 const RAMP: usize = 2 * MIB;
@@ -643,7 +648,11 @@ fn a_fetch_after_a_pause_runs_on_the_same_thread() {
     let (base, recording, cache) = open_behind(&f, 64 * MIB);
     let r = READ as usize;
     let holders = Arc::strong_count(&cache);
-    for (fetches, range) in [(1, 0..2 * r), (2, 2 * r..19 * r), (3, 19 * r..67 * r)] {
+    for (fetches, range) in [
+        (1, 0..2 * r),
+        (2, 2 * r..2 * MIB + 2 * r),
+        (3, 2 * MIB + 2 * r..4 * MIB + 2 * r),
+    ] {
         if fetches > 1 {
             std::thread::sleep(Duration::from_millis(1500));
         }
@@ -1178,15 +1187,15 @@ fn a_stream_on_a_mount_fetches_in_steps_and_its_first_window_inline() {
     // Behind the reads: whole steps, the last one cut at the file's end.
     let steps: Vec<usize> = behind.iter().map(|(_, bytes)| *bytes).collect();
     let (last, whole) = steps.split_last().expect("fetches behind the reads");
-    assert!(*last <= STEP + MIB, "{steps:?}");
+    assert!(*last <= SHORT_STEP + MIB, "{steps:?}");
     assert!(
         whole
             .iter()
-            .all(|bytes| (STEP - MIB..=STEP + MIB).contains(bytes)),
+            .all(|bytes| (SHORT_STEP - MIB..=SHORT_STEP + MIB).contains(bytes)),
         "{steps:?}"
     );
     let after_first = LARGE - 2 * READ as usize - RAMP;
-    assert_eq!(steps.len(), after_first.div_ceil(STEP), "{steps:?}");
+    assert_eq!(steps.len(), after_first.div_ceil(SHORT_STEP), "{steps:?}");
     assert!(behind.iter().all(|(ids, _)| *ids > 32), "{behind:?}");
     // One demand per fetch behind the reads (each step's leaves came with
     // the fetch before it), so no more in all than inline but for the
@@ -1273,7 +1282,7 @@ fn a_file_read_from_its_start_is_fetched_alike_with_any_buffer() {
         let inline = ahead(&recording.demands.lock().unwrap());
         assert!(inline.len() == 1 && inline[0].1 >= RAMP, "{inline:?}");
         let behind = recording.fresh.demands();
-        let steps = (LARGE - RAMP) / STEP;
+        let steps = (LARGE - RAMP) / SHORT_STEP;
         assert_eq!(behind.len(), steps, "{requests:?}: {behind:?}");
         assert_eq!(cache.diagnostics().unwrap().read_ahead_failures, 0);
     }

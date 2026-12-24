@@ -27,6 +27,24 @@ const LEAST_AHEAD: u64 = 256 * 1024;
 /// waits for the Store at every read, as those of eight files read at once
 /// did while four streams were followed.
 const FOLLOWED: usize = 8;
+/// A whole-file stream of a file no larger than this gets the short
+/// read-ahead step while it has not served more than [`SHORT_SERVED`] (32 MiB
+/// plus a margin for the kernel's read-ahead past the last read): a reader
+/// that stops around 32 MiB wastes at most that step rather than most of a
+/// window. A larger file, or a stream that has served past that, keeps the
+/// full window step so a long read keeps the Store busy.
+pub(crate) const SHORT_FILE: u64 = 64 * 1024 * 1024;
+const SHORT_SERVED: u64 = 33 * 1024 * 1024;
+pub(crate) const SHORT_STEP: u64 = 2 * 1024 * 1024;
+/// At most this many streams are followed when the short-read step applies;
+/// with more streams the shared room already cuts every step, and cutting it
+/// again would spend more demands than the bytes saved are worth.
+const SHORT_STREAMS: usize = 4;
+/// The behind step for a whole-file stream of a file of at most [`SHORT_FILE`]
+/// when the short-read step does not apply, and for a stream that began inside
+/// its file: three quarters of a window. A whole-file stream of a larger file
+/// keeps the window step.
+const THREE_QUARTERS: u64 = 6 * 1024 * 1024;
 /// Reads after which a stream no program goes on reading no longer takes
 /// room from the others ([`Streams::share`], #412).
 const RECENT_READS: u64 = 128;
@@ -377,16 +395,41 @@ impl Streams {
         if self.running.len() >= most.max(1) {
             return None;
         }
+        let (short, begins_inside) = match self.ahead.iter().find(|ahead| {
+            ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
+        }) {
+            Some(ahead) => (
+                ahead.begin == 0
+                    && length <= SHORT_FILE
+                    && end.saturating_sub(ahead.begin) <= SHORT_SERVED
+                    && self.ahead.len() <= SHORT_STREAMS,
+                ahead.begin != 0,
+            ),
+            None => (false, false),
+        };
+        let step = if short {
+            step.min(SHORT_STEP)
+        } else if begins_inside || length <= SHORT_FILE {
+            step.min(THREE_QUARTERS)
+        } else {
+            step
+        };
         let share = self.share(step, most);
         let ahead = self.ahead.iter_mut().find(|ahead| {
             ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
         })?;
         let step = share.of(step.min(ahead.earned()));
+        let ahead_by = ahead.until.saturating_sub(end);
+        let waiting = if short {
+            ahead_by > step
+        } else {
+            ahead_by >= step
+        };
         if ahead
             .fetching
             .as_ref()
             .is_some_and(|fetching| fetching.running())
-            || ahead.until.saturating_sub(end) >= step
+            || waiting
         {
             return None;
         }
