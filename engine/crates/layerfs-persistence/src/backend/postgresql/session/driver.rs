@@ -4,11 +4,11 @@ use super::{
     connection::{Connector, Dial},
     pipeline::{self, Bound, Flight},
     rows,
+    tls::Tls,
 };
 use crate::backend::error::BackendError;
 use crate::PostgresSelection;
 use postgres::{types::ToSql, Row, SimpleQueryMessage, SimpleQueryRow, Statement};
-use postgres_native_tls::MakeTlsConnector;
 use std::{
     future::Future,
     pin::Pin,
@@ -115,7 +115,6 @@ pub(crate) struct Diagnostic {
     connection: tokio::task::JoinHandle<()>,
     runtime: tokio::runtime::Runtime,
     deadline: Option<Instant>,
-    tls: Option<MakeTlsConnector>,
     released: std::cell::Cell<Option<bool>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
@@ -315,50 +314,25 @@ impl Driver {
                 "{original} -c statement_timeout={milliseconds} -c lock_timeout={milliseconds}"
             ));
         }
-        let tls = match config.get_ssl_mode() {
-            tokio_postgres::config::SslMode::Disable => None,
-            _ => Some(MakeTlsConnector::new(
-                native_tls::TlsConnector::new().map_err(|_| BackendError::Integrity)?,
-            )),
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| BackendError::Closed)?;
-        let (client, connection) = match &tls {
-            Some(tls) => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tls.clone()),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-            None => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tokio_postgres::NoTls),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-        };
+        let (client, connection) = connect(
+            &runtime,
+            Some(connect_deadline),
+            cancelled,
+            stopped.as_deref(),
+            config.connect(Tls),
+        )?;
+        let connection = runtime.spawn(async move {
+            let _ = connection.await;
+        });
         Ok(Self::Diagnostic(Diagnostic {
             client,
             connection,
             runtime,
             deadline,
-            tls,
             released: std::cell::Cell::new(None),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopped,
@@ -650,8 +624,7 @@ impl Connector {
             return Err(BackendError::Closed);
         }
         let limits = (self.limit(), self.closes_after);
-        Ordinary::connect(&self.config, self.tls.as_ref(), limits, &self.stop)
-            .map_err(Dial::refused)
+        Ordinary::connect(&self.config, limits, &self.stop).map_err(Dial::refused)
     }
 }
 
@@ -664,7 +637,6 @@ impl Ordinary {
     /// waiting on it then fails; `stop` closes it whenever it is stopped.
     pub(crate) fn connect(
         config: &tokio_postgres::Config,
-        tls: Option<&MakeTlsConnector>,
         (limit, closes_after): (Duration, Option<Duration>),
         stop: &Stop,
     ) -> Result<Self, Dial> {
@@ -673,27 +645,14 @@ impl Ordinary {
             .enable_all()
             .build()
             .map_err(|_| Dial::Silent(Duration::ZERO))?;
-        // Each arm spawns its own connection: the TLS and plain connections
-        // are different types.
         let made = runtime.block_on(async {
-            match tls {
-                Some(tls) => tokio::time::timeout(limit, config.connect(tls.clone()))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(until(connection, closes, stop.clone()));
-                            (client, task)
-                        })
-                    }),
-                None => tokio::time::timeout(limit, config.connect(tokio_postgres::NoTls))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(until(connection, closes, stop.clone()));
-                            (client, task)
-                        })
-                    }),
-            }
+            let dial = tokio::time::timeout(limit, config.connect(Tls)).await;
+            dial.map(|made| {
+                made.map(|(client, connection)| {
+                    let task = tokio::spawn(until(connection, closes, stop.clone()));
+                    (client, task)
+                })
+            })
         });
         match made {
             Ok(Ok((client, connection))) => Ok(Self {
@@ -802,10 +761,7 @@ impl Diagnostic {
                         .cleanup_until
                         .get_or_init(|| Instant::now() + Duration::from_millis(750));
                     tokio::time::timeout_at(until.into(), async {
-                        match &self.tls {
-                            Some(tls) => token.cancel_query(tls.clone()).await?,
-                            None => token.cancel_query(tokio_postgres::NoTls).await?,
-                        }
+                        token.cancel_query(Tls).await?;
                         self.client.batch_execute("ROLLBACK").await
                     })
                     .await

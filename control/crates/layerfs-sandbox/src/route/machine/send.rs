@@ -142,64 +142,52 @@ pub fn reached(
     )?
 }
 
-/// Whether the server holds the project, or another Store.
-type Reached = std::result::Result<bool, layerfs_store::backend::postgresql::reader::OtherStore>;
-
-/// The reach check of a PostgreSQL Sandbox's create (#535 §7.4 step 4), on
-/// the side that launches it: one session to the server it will dial (this
-/// process's held host session for the Store at `key`, #65) reads the
-/// LayerFS schema's binding, which must be the Store record's, and finds
-/// `project` there. It proves the server is reached and is the same Store;
-/// a failure names the machine and the hosts it tried, never the URL, and
-/// adds `hint` when no connection was made (not when the server answered,
-/// a refused login say). A build without the PostgreSQL engine says so,
-/// not that it cannot reach. A project the schema does not hold is
-/// `NoSuchProject`.
-fn reach_check(
-    who: &str,
-    (store, key, project): (&StoreRecord, &Path, &str),
-    postgresql: &PgSelection,
-    hint: Option<&str>,
-) -> Result<()> {
-    let reached =
-        layerfs_store::backend::postgresql::reader::reach(key, store, postgresql, project);
-    reach_answer(who, (store, project), postgresql, hint, reached)
-}
-
-/// What [`reach_check`] says of the check's own answer `reached`.
-fn reach_answer(
-    who: &str,
-    (store, project): (&StoreRecord, &str),
-    postgresql: &PgSelection,
-    hint: Option<&str>,
-    reached: Result<Reached>,
-) -> Result<()> {
+/// Whether the server Sandbox call `host` carries is reached from the side
+/// that runs its Sandbox, and is the Store's: one session of its own reads
+/// the LayerFS schema's binding, which must be the Store record's, and finds
+/// the project there. A mount asks it before it ends a running daemon for
+/// one that dials that server, to say why a daemon did not start on its
+/// Store (`route::place`, both under the Sandbox folder's guard), and when
+/// it waits for that guard longer than a start takes; its own wait is
+/// bounded (`reader::reach_in_time`). A failure names the machine and the
+/// hosts it tried, never the URL, and adds the caller's hint when no
+/// connection was made (not when the server answered, a refused login say).
+/// A build without the PostgreSQL engine says so, not that it cannot reach.
+/// A project the schema does not hold is `NoSuchProject`. A call that
+/// carries no server has nothing to reach.
+pub fn reaches(host: &Host) -> Result<()> {
+    use layerfs_store::backend::postgresql::{open, reader};
+    let (Some(record), Some(postgresql)) = (&host.store_record, &host.postgresql) else {
+        return Ok(());
+    };
+    let who = match host.sandbox()? {
+        layerfs_home::names::HOST_ENVIRONMENT => "this host".to_owned(),
+        sandbox => format!("the machine of Sandbox {sandbox}"),
+    };
+    let (store, project) = (record.name(), host.project.as_str());
     let url = postgresql.url.as_deref().unwrap_or("");
-    let host = layerfs_machine::table::postgresql_url::url_hosts(url)
+    let at = layerfs_machine::table::postgresql_url::url_hosts(url)
         .map(|hosts| hosts.join(","))
         .unwrap_or_default();
-    let reached = reached.map_err(|refusal| {
-        let name = store.name();
-        let message = match (refusal.code.as_str(), hint) {
+    let reached = reader::reach_in_time(record, postgresql, project).map_err(|refusal| {
+        let message = match (refusal.code.as_str(), &host.reach_hint) {
             ("Unsupported", _) => {
                 return refused(
                     "Unsupported",
                     format!(
-                        "{who} cannot check PostgreSQL Store {name}'s server: {}",
+                        "{who} cannot check PostgreSQL Store {store}'s server: {}",
                         refusal.message
                     ),
                 )
             }
-            (_, Some(hint))
-                if layerfs_store::backend::postgresql::open::not_connected(&refusal.message) =>
-            {
+            (_, Some(hint)) if open::not_connected(&refusal.message) => {
                 format!("{}; {hint}", refusal.message)
             }
             _ => refusal.message,
         };
         refused(
             "Unavailable",
-            format!("{who} cannot reach PostgreSQL Store {name}'s server at {host}: {message}"),
+            format!("{who} cannot reach PostgreSQL Store {store}'s server at {at}: {message}"),
         )
     })?;
     match reached {
@@ -211,34 +199,11 @@ fn reach_answer(
                 postgresql.schema.as_deref().unwrap_or("")
             ),
         )),
-        Err(layerfs_store::backend::postgresql::reader::OtherStore) => Err(refused(
+        Err(reader::OtherStore) => Err(refused(
             "Unavailable",
-            format!(
-                "the PostgreSQL server {who} reaches at {host} holds another Store than {}",
-                store.name()
-            ),
+            format!("the PostgreSQL server {who} reaches at {at} holds another Store than {store}"),
         )),
     }
-}
-
-/// [`reach_check`] of the server Sandbox call `host` carries, on the side
-/// that runs its Sandbox: a mount makes it before it ends a running daemon
-/// for one that dials that server (`route::place`), under the Sandbox
-/// folder's guard, so its wait is bounded (`reader::reach_in_time`). A call
-/// that carries none has nothing to reach.
-pub(crate) fn reaches(host: &Host) -> Result<()> {
-    let (Some(record), Some(postgresql)) = (&host.store_record, &host.postgresql) else {
-        return Ok(());
-    };
-    let who = match host.sandbox()? {
-        layerfs_home::names::HOST_ENVIRONMENT => "this host".to_owned(),
-        sandbox => format!("the machine of Sandbox {sandbox}"),
-    };
-    let hint = host.reach_hint.as_deref();
-    let project = host.project.as_str();
-    let reach_in_time = layerfs_store::backend::postgresql::reader::reach_in_time;
-    let reached = reach_in_time(record, postgresql, project);
-    reach_answer(&who, (record, project), postgresql, hint, reached)
 }
 
 /// The path the open-Store cache keys `store` by: its file, or for a
@@ -458,14 +423,6 @@ fn host_op(
         let (postgresql, _) = resolved(&other)?;
         others.push((other.store, other.record, postgresql));
     }
-    // a mount whose Store's daemon has not started yet starts it: a
-    // PostgreSQL Store's is checked to reach its server first
-    let starts = matches!(call, Call::Mount { .. })
-        && target.as_ref().is_some_and(|target| {
-            record
-                .daemon_of(&target.store)
-                .is_none_or(|entry| entry.is_starting())
-        });
     // a Sandbox's host operations run where its machine runs them, for
     // either Store kind (#535 §7.4)
     let mut executor = executor::on_machine(&home, machine)?;
@@ -518,20 +475,6 @@ fn host_op(
             if op == Op::SandboxCreate {
                 crate::record::sweep::run_root(&home);
             }
-            if let (Some(target), Some(postgresql), true) = (&target, &postgresql, starts) {
-                let key = store_path(
-                    &home,
-                    &target.store,
-                    &target.record,
-                    target.store_ref.kind(),
-                );
-                reach_check(
-                    &format!("machine {machine}"),
-                    (&target.record, &key, &target.project),
-                    postgresql,
-                    hint.as_deref(),
-                )?;
-            }
             let how = deploy::resolve(&Side::Home(&home), &choice)?;
             let named = |target: &Option<resolve::Target>| match target {
                 Some(target) => (target.store.clone(), target.project.clone()),
@@ -568,9 +511,9 @@ fn host_op(
             // the host code reads the project's Branches through its open
             // Store, which this process leases. A PostgreSQL Store opens no
             // Store service (#65): the lease covers this call, and a read
-            // (a mount's reach check, a status's head) runs on the
+            // (a status's head) runs on the
             // process's one held read session, opened when one is needed;
-            // exec, Commit, unmount and close open nothing. A create runs
+            // a mount, exec, Commit, unmount and close open nothing. A create runs
             // on no Store. A sqlite Store of an older format, which this
             // build does not open, does not stop an unmount ([`opened_for`]):
             // the lease alone covers it then. A close here keeps the
@@ -648,7 +591,6 @@ fn host_op(
                 store_record,
                 project_record,
                 choice,
-                machine: postgresql.as_ref().map(|_| machine.to_owned()),
                 reach_hint: postgresql.as_ref().and(hint),
                 postgresql,
                 others,
@@ -723,7 +665,6 @@ pub fn in_worker(
         project_record,
         choice,
         postgresql,
-        machine,
         reach_hint,
         others,
         scope,
@@ -832,24 +773,6 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    // a mount that starts its Store's daemon here checks it reaches its
-    // server first
-    if let (Some(record), Some(postgresql), Op::Mount) = (&record, &postgresql, op) {
-        let folder = paths::sandbox_dir(root, sandbox.as_deref().unwrap_or_default());
-        if crate::record::discovery::daemon_record(&folder, store)?.is_none() {
-            let who = match &machine {
-                Some(machine) => format!("machine {machine}"),
-                None => "the worker's machine".to_owned(),
-            };
-            let key = store_path(root, store, record, StoreKind::Postgresql);
-            reach_check(
-                &who,
-                (record, &key, project),
-                postgresql,
-                reach_hint.as_deref(),
-            )?;
-        }
-    }
     let held = pg || !named;
     let host = Host {
         reach_hint,

@@ -188,7 +188,7 @@ impl HistoryCatalog for HistoryProvider {
         })
     }
 
-    // One statement (#96): a Sandbox create's reach check finds its project.
+    // One statement (#96): a Sandbox's reach check finds its project.
     fn layer_stack_named(&self, name: &HistoryName) -> HistoryResult<Option<LayerStackRecord>> {
         self.read_statement(|tx| layerstack::layer_stack_named(tx, name))
     }
