@@ -85,10 +85,11 @@ pub fn setup(
             // 64 MiB by owner decision (#359 warm daemon, record 031).
             cache_bytes: 64 * 1024 * 1024,
             namespaces: WORKSPACES,
-            // 4 MiB (1,024 pages), not 1 MiB: one 256 KiB write window's
-            // transaction dirties a few hundred pages, and a 1 MiB pager
-            // spilled it while it was still writing.
-            pager_kib: 4096,
+            // 64 MiB dynamic per-Workspace page-cache ceiling; the Workspace
+            // cache controller shrinks idle mounts and scales busy shares to
+            // host RAM and pressure so 1..few mounts run hot while many stay
+            // bounded.
+            pager_kib: 65536,
             serial_low_water: 256,
         },
         store,

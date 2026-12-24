@@ -50,6 +50,7 @@ pub struct Shared {
     /// an ending hold hands the queue over.
     pub deferred: AtomicBool,
     pub reclaimer: Arc<Reclaimer>,
+    pub cache: crate::workspace::owner::roster::cache_watcher::CacheState,
 }
 impl Shared {
     pub fn new(namespace: i64, reclaimer: Arc<Reclaimer>) -> Self {
@@ -60,6 +61,7 @@ impl Shared {
             retired: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
             reclaimer,
+            cache: crate::workspace::owner::roster::cache_watcher::CacheState::default(),
             route: OnceLock::new(),
             state: Mutex::new(State {
                 db: None,
