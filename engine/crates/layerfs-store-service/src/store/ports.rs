@@ -1,5 +1,5 @@
 //! One operation's original failures over batched public Store demands.
-use super::{super::workspace::bind::reader::ReadSession, ReadAdmissionError, Store};
+use super::{super::workspace::bind::reader::ReadSession, CallReader, ReadAdmissionError, Store};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, VerifiedObject,
 };
@@ -125,16 +125,31 @@ impl Store {
         workspace: Option<WorkspaceId>,
         captured_reads: Option<Arc<CapturedLocators>>,
     ) -> Arc<StorePorts> {
+        // the control reader may open here, at its first use (#64)
+        let reader = match workspace {
+            None => self.readers.control(),
+            Some(_) => self
+                .reader(workspace)
+                .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
+        };
+        Self::ports_over(self, scope, reader, captured_reads)
+    }
+    /// Ports over a call's own reader session ([`Self::call_reader`]) at the
+    /// same scope: fresh demand custody on that session, as a mounted
+    /// Workspace's ports are on its reader.
+    pub fn call_ports(self: &Arc<Self>, call: &CallReader, scope: ObjectId) -> Arc<StorePorts> {
+        Self::ports_over(self, scope, Ok(call.session().clone()), None)
+    }
+    fn ports_over(
+        store: &Arc<Self>,
+        scope: ObjectId,
+        reader: Result<Arc<ReadSession>, Arc<PortError>>,
+        captured_reads: Option<Arc<CapturedLocators>>,
+    ) -> Arc<StorePorts> {
         Arc::new(StorePorts {
-            store: self.clone(),
+            store: store.clone(),
             scope,
-            // the control reader may open here, at its first use (#64)
-            reader: match workspace {
-                None => self.readers.control(),
-                Some(_) => self
-                    .reader(workspace)
-                    .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
-            },
+            reader,
             captured_reads,
             failure: Arc::default(),
             guesses: false,

@@ -1,7 +1,8 @@
-//! Opened provider ownership and one reader per mounted Workspace.
+//! Opened provider ownership, one reader per mounted Workspace, and a call's
+//! own readers.
 use super::{
-    super::workspace::bind::readers::ReadSet, PortError, ReadServiceWork, ReaderFactory,
-    StoreReader,
+    super::workspace::bind::readers::ReadSet, CallReader, PortError, ReadServiceWork,
+    ReaderFactory, StoreReader,
 };
 use layerfs_content::ObjectId;
 use layerfs_history::{HistoryCatalog, WorkspaceId};
@@ -492,6 +493,11 @@ impl Store {
     /// The daemon calls it after it reported ready, on a thread of its own.
     pub fn prefill_reader(&self) -> Option<StorageResult<()>> {
         self.readers.prefill()
+    }
+    /// A reader session of its own for a call that reads on several at once
+    /// (an export): the call's until it lets the [`CallReader`] go.
+    pub fn call_reader(self: &Arc<Self>) -> Result<CallReader, Arc<PortError>> {
+        self.readers.call()
     }
     /// Whether the Store's provider pays a round trip per demand and reads
     /// a grouped demand in one (PostgreSQL): a planned read pays only there

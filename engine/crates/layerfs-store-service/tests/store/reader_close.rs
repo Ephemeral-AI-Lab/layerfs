@@ -6,9 +6,11 @@
 //! reader is closed; a second close, or the Store's stop, returns only then;
 //! and a failed reader keeps its cause and its slot. A reader whose demand can
 //! be stopped is waited for 2 s only, and a daemon's end closes all its
-//! Workspaces at once, so one that waits holds no other. A real SQLite Store,
-//! whose Workspace readers hold the demands of the read-ahead threads, and
-//! only those, at a gate at the public pack port.
+//! Workspaces at once, so one that waits holds no other. A call's own readers
+//! (an export's, layerfs-project#405) take no Workspace's capacity and close
+//! with the call. A real SQLite Store, whose Workspace readers hold the
+//! demands of the read-ahead threads, and only those, at a gate at the
+//! public pack port.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use crate::installed;
@@ -735,4 +737,42 @@ fn an_end_closes_every_workspace_that_does_not_wait() {
     rig.await_fetches(1);
     rig.end();
     owner.stop().unwrap();
+}
+
+/// A call that reads on several sessions at once opens readers of its own,
+/// an export's (layerfs-project#405): they take no Workspace's capacity, each
+/// reads through its own session, and each closes when the call lets it go,
+/// kept for no mount.
+#[test]
+fn a_calls_readers_are_its_own_take_no_slot_and_close_with_the_call() {
+    let rig = rig("call-readers", true);
+    let store = &rig.store;
+    let closed = rig.closed.load(Ordering::SeqCst);
+    let calls: Vec<_> = (0..CAPACITY + 2)
+        .map(|_| store.call_reader().unwrap())
+        .collect();
+    assert_eq!(store.read_work().readers, CAPACITY + 2);
+    {
+        let ports = store.call_ports(&calls[0], rig.snapshot.scope);
+        whole(&checked_base(ports.client(), &rig.snapshot).unwrap(), 0, 0);
+    }
+    for tag in 1..=CAPACITY as u8 {
+        store.mount_reader(ws(tag)).unwrap();
+    }
+    refused(store.mount_reader(ws(9)), ReadAdmissionError::Capacity);
+    drop(calls);
+    rig.await_fetches(1);
+    assert_eq!(rig.closed.load(Ordering::SeqCst), closed + CAPACITY + 2);
+    assert_eq!(store.read_work().readers, CAPACITY);
+    assert_eq!(store.reuse_work().readers_reused, 0);
+    let cap: Vec<_> = (0..layerfs_store_service::workspace::bind::readers::CALL_READERS)
+        .map(|_| store.call_reader().unwrap())
+        .collect();
+    refused(
+        store.call_reader().map(|_| ()),
+        ReadAdmissionError::Capacity,
+    );
+    drop(cap);
+    rig.await_fetches(1);
+    rig.end();
 }

@@ -371,6 +371,7 @@ Save before the ordinary merge. The decision algorithm is in
 | --- | --- | --- | --- |
 | Control reader (session 0) | At open, or at first use with shared readers | With the Store | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
 | Private or mounted Workspace reader | At bind or mount; reuses an idle reader first | Returned to idle (`IDLE_READERS` = 4) if it served without failure | same |
+| A call's reader | By a call that reads on several sessions at once, one for each of its reading threads (`Store::call_reader`: an export opens at most 4, bounded store-wide by `CALL_READERS` = 32, [`StorePorts::call_ports`] over each) | When the call lets its `CallReader` go: closed here, never lent to a mount or a later call. It takes no Workspace's capacity, refuses `Capacity` past `CALL_READERS`, and is refused once the set stops | same, [`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) |
 
 Every published-history lookup (`Store::published`) uses the read-only
 control session, so no read waits for a Commit holding the publication

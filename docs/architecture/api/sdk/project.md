@@ -364,6 +364,16 @@ Both snapshots and their metadata stay immutable
 | sqlite on a worker machine | that worker, streaming bounded entry and byte frames over one request | this computer |
 | PostgreSQL | the caller's process | this computer |
 
+The reading process takes the snapshot on several Store sessions at once,
+in batches: the whole files and links of a directory page are read as one
+job, their roots up to 64 or 4 MiB a demand, and each larger file is
+streamed on its own. Up to four readers run at once, each through a reader
+session of its own that closes when the export ends, stops or fails; one
+file or symlink, and a tree too small to queue 64 whole-file units for a
+first reader, open none
+([`export/pipeline.rs`](../../../../control/crates/layerfs-store/src/data/project/export/pipeline.rs),
+layerfs-project#405).
+
 | Refusal | When |
 | --- | --- |
 | `InvalidInput` | a bad path or Branch; a destination that is not empty (raised `NotEmpty`) or whose parent is not a folder (raised `NotDirectory`); an ambiguous prefix (`matches`) |

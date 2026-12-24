@@ -424,6 +424,16 @@ then the attempt lookup installs it or folds it back. Nothing is resent.
 `SqlWork.reopens` counts reopens that served and `last_reopen_ms` records
 the last one; neither is in the observation wire format.
 
+**Read sessions take the server's JIT settings.** No reader sends a `jit`
+setting. With PostgreSQL 17.12 at its defaults (`jit_above_cost` 100,000) an
+export's statements plan far under that threshold (measured 2026-12-24,
+layerfs-project#405, `auto_explain` on every statement): a 4,000-file tree's
+7,496 statements cost at most 294 before its whole files were batched and
+1,194 after (up to 64 roots a demand), one with 48 files of 4 MiB to 12 MiB
+at most 3,759 and 5,629, and none was compiled. Lowering `jit_above_cost`
+in a control run on the same server compiled, confirming JIT was enabled. A locate plans higher with more
+identities, and stays far from the threshold at an export's batch bound.
+
 **Known limit: a lost backend that can never be ended.** A closed
 connection's backend whose start the role could not read, or one a session
 lock showed on another backend (a transaction-pooling proxy), cannot be

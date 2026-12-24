@@ -27,9 +27,11 @@ use layerfs_protocol::sdk::unhex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::history::MAIN;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use super::destination::{check_destination, sweep_dead_staging, StagingOwner};
-use super::walk::{pin_snapshot, stream_snapshot, Counts};
+use super::pipeline::stream_snapshot;
+use super::walk::{pin_snapshot, Counts};
 use super::writer::LocalWriter;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
@@ -187,12 +189,8 @@ fn export_in_process(
         }
         let entry = pinned.entry().map(<[u8]>::to_vec);
         let mut writer = LocalWriter::start(context, owner, dest, pinned.total, entry)?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
-            if context.stopped() {
-                return Err(stopped(Some("export"), false, None));
-            }
-            writer.write_part(context, part)
-        })?;
+        let stop = context.stop().share();
+        let counts = stream_snapshot(&pinned, &stop, &mut |part| writer.write_part(context, part))?;
         let counts = writer.finish(context, dest, counts)?;
         Ok(SnapshotSummary {
             node: pinned.node,
@@ -329,7 +327,7 @@ pub fn in_worker(
                 .map(|name| ("entry", SdkValue::Bytes(name.to_vec()))),
         );
         events(map_of(prepare))?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
+        let counts = stream_snapshot(&pinned, &AtomicBool::new(false), &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;
         let mut answer = vec![

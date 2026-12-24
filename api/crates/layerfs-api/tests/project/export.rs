@@ -24,7 +24,10 @@
 //!    because the contract promises none;
 //! 6. A schema version 1 SQLite Store (before #91) is refused at the Store
 //!    open: no `prepare` event, no staging directory, an existing empty
-//!    destination and the source Store left untouched.
+//!    destination and the source Store left untouched;
+//! 7. The read on several Store sessions at once (layerfs-project#405): a
+//!    tree of many files exports identically, whole and by `path`, a stop
+//!    leaves nothing, and an export whose readers all fail is refused once.
 use layerfs_api::home::{self, paths, read_record, write_record};
 use layerfs_api::worker;
 use layerfs_protocol::sdk::SdkValue;
@@ -1770,7 +1773,7 @@ fn export_progress_events_follow_time_not_entry_count() {
     let mut exports = 0u128;
     let started = std::time::Instant::now();
     let res = call_with_events(&home, "project.export", &export_args(&dest), &mut |ev| {
-        if phase_of(&ev).as_deref() == Some("export") {
+        if ev.get("progress").and_then(|p| p.get_text("phase")) == Some("export") {
             exports += 1;
         }
     })
@@ -2280,6 +2283,165 @@ fn path_refusals_write_nothing() {
     assert_eq!(std::fs::read_dir(&out_parent).unwrap().count(), 1);
 
     for d in [home, source, out_parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A tree past several directory pages, with files above the whole-file
+/// threshold, links, nested and empty folders and its own time on every
+/// entry, is read in batches on several Store sessions at once
+/// (layerfs-project#405). The export is the same tree, whole and by `path`,
+/// and a stop between two parts or before a first one leaves nothing.
+#[test]
+fn many_files_read_in_batches_on_several_sessions_export_the_same_tree() {
+    let home = private_home("many-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("many-src");
+    let mut at = 1_700_030_000i64;
+    let mut stamp = |path: &Path| {
+        set_mtime(path, at, at * 7919 % 1_000_000_000);
+        at += 1;
+    };
+    for folder in 0..6 {
+        let dir = source.join(format!("d{folder}"));
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::create_dir_all(dir.join("nested/deeper")).unwrap();
+        for n in 0..70 {
+            let bytes: Vec<u8> = (0..n * 3017 % 200_000)
+                .map(|i| (i * (folder + 3) % 251) as u8)
+                .collect();
+            let path = dir.join(format!("f{n:03}"));
+            std::fs::write(&path, bytes).unwrap();
+            stamp(&path);
+        }
+        std::fs::write(dir.join("nested/deeper/one"), b"one\n").unwrap();
+        stamp(&dir.join("nested/deeper/one"));
+        std::os::unix::fs::symlink("../d0/f000", dir.join("link")).unwrap();
+        stamp(&dir.join("link"));
+        // a folder's time is set after its children's
+        for inner in ["nested/deeper", "nested", "empty"] {
+            stamp(&dir.join(inner));
+        }
+        stamp(&dir);
+    }
+    std::fs::write(source.join("top.bin"), big_bytes()).unwrap();
+    stamp(&source.join("top.bin"));
+    stamp(&source);
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let parent = tempdir("many-out");
+
+    let whole = ok(&home, "project.export", &export_args(&parent.join("whole")));
+    assert_eq!(whole.get_int("file_count"), Some(427));
+    assert_eq!(whole.get_int("dir_count"), Some(24));
+    assert_eq!(whole.get_int("symlink_count"), Some(6));
+    assert_same_tree(&source, &parent.join("whole"));
+
+    let part = ok(
+        &home,
+        "project.export",
+        &[
+            ("project", t("shop/app")),
+            ("destination", t(&parent.join("part").display().to_string())),
+            ("path", t("/d3")),
+        ],
+    );
+    assert_eq!(part.get_int("file_count"), Some(71));
+    assert_same_tree(&source.join("d3"), &parent.join("part"));
+
+    // A stop between two parts, and before the first part of a tree or of a
+    // single file (read on the calling thread), leaves nothing.
+    for path in [None, Some("/d0/f000"), Some("/top.bin")] {
+        let stop = layerfs_api::Stop::new();
+        let mut args = export_args(&parent.join("stopped"))
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect::<Vec<_>>();
+        if let Some(path) = path {
+            args.push(("path".to_owned(), t(path)));
+        }
+        let err = layerfs_api::call_with_stop(
+            Some(&home),
+            "project.export",
+            SdkValue::Map(args),
+            &mut |ev| {
+                if ev.get("progress").and_then(|p| p.get_text("phase")) == Some("export") {
+                    stop.request();
+                }
+            },
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "Stopped", "{path:?}");
+        assert_eq!(err.detail.get_text("phase"), Some("export"), "{path:?}");
+    }
+    let mut left: Vec<_> = std::fs::read_dir(&parent)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["part", "whole"], "no destination, no staging folder");
+
+    for d in [home, source, parent] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Every reader of one export fails, as each opens its session: the export
+/// is refused once, leaves no destination and no staging folder, and the
+/// Store serves the next export (layerfs-project#405).
+#[test]
+fn readers_failing_at_once_refuse_once_and_leave_no_destination() {
+    let home = private_home("readers-fail-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("readers-fail-src");
+    for folder in 0..6 {
+        let dir = source.join(format!("d{folder}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 0..70 {
+            std::fs::write(dir.join(format!("f{n:03}")), vec![n as u8; 3_000]).unwrap();
+        }
+    }
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let store_file = paths::store_file(&home, "shop");
+    let version = read_user_version(&store_file);
+    let parent = tempdir("readers-fail-out");
+    let dest = parent.join("exported");
+    // The first `export` event comes before any part is read: from there the
+    // header names a schema no session opens, and every reader fails at its open.
+    let (code, message) =
+        call_with_events(&home, "project.export", &export_args(&dest), &mut |ev| {
+            if ev.get("progress").and_then(|p| p.get_text("phase")) == Some("export") {
+                write_user_version(&store_file, 22);
+            }
+        })
+        .unwrap_err();
+    assert_eq!(code, "Unknown", "{message}");
+    assert!(!dest.exists());
+    assert_eq!(
+        std::fs::read_dir(&parent).unwrap().count(),
+        0,
+        "no staging folder is left"
+    );
+
+    write_user_version(&store_file, version);
+    ok(&home, "project.export", &export_args(&dest));
+    assert_same_tree(&source, &dest);
+
+    for d in [home, source, parent] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

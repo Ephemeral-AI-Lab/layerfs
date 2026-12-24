@@ -133,8 +133,13 @@ process, SQLite behind a worker
  check destination (before any Store or staging)
  resolve, lease::claim
  pin selected snapshot and optional comparison
-   -> depth-first walk with paired directory pages -> tree records
-     (here, or worker op project.export streaming parts as events)
+   -> depth-first walk on a thread of its own: a directory page's folders,
+      then its files and links as jobs        (here, or worker op project.export
+     -> up to 4 readers on threads of their own,   streaming parts as events)
+          each through a Store session of its own:
+          whole-file roots and link targets in batches, larger files streamed
+     -> bounded queues of jobs and of record parts
+   -> the calling thread hands the parts to one writer, in order
  one writer applies records strictly into <parent>/.layerfs-export-<id>
  rename staging -> destination           progress prepare/export/finalize
 ```
@@ -145,8 +150,12 @@ process, SQLite behind a worker
 | Destination refusals | `InvalidInput`, `Exists`, `NotEmpty`, `NotFound` (parent), `NotDirectory` | same |
 | Staging | hidden sibling `.layerfs-export-<id>`, tracked with `flock`, owner identity and `(dev, ino)` under `store/<store>/export-staging/<id>.json` (its file created and locked under the folder's own lock, which a sweep takes before touching a `.tmp-<id>`; the folder is never removed while exports may use it); removed on drop (including 0555 folders) unless committed by the one rename, or swept on the next `project.export` or Store maintenance call when killed | same |
 | Strict apply | a folder or file already there is `Conflict` (including `A` and `a` on a case-insensitive host), never merged; every folder on a record's way must already be a real directory | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) `write_exported` |
-| Build times | compare files by path and bytes against the supplied immutable snapshot in bounded directory windows. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
-| Bounds | part at most 2 MiB; file piece at most 256 KiB; directory entries read 64 at a time | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Walk | depth-first through `Cached` + `Memo`; one `lengths` demand per directory page names its regular files. The whole files and links of a page are one job, each file at or above the Store's whole-file threshold (128 KiB by default) a job of its own | [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Readers | at most 4 per export (bounded store-wide by `CALL_READERS` = 32), each on a thread of its own through a call's reader session (a `CallReader`), closed when the export ends, stops or fails. A reader takes up to 4 consecutive jobs and reads link targets 64 a demand and the whole files' roots 64 (4 MiB of roots) a demand; a larger file is streamed in ~1 MiB demands. Readers start as the queued work passes 64 whole files for each one started, or the job queue is full, never more than jobs waiting: one file or symlink, and a tree that never queues that much, open none. The walk reads a job itself when the queue is full | [`export/pipeline.rs`](../../../../control/crates/layerfs-store/src/data/project/export/pipeline.rs), [`export/read.rs`](../../../../control/crates/layerfs-store/src/data/project/export/read.rs), [`readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| Order | the parts come from several threads; the calling thread hands them to the writer in the strict writer's order: every folder before what is below it, and a folder's own metadata once its jobs are done and every folder below it had its own | [`export/pipeline.rs`](../../../../control/crates/layerfs-store/src/data/project/export/pipeline.rs) |
+| Build times | compare files by path and bytes against the supplied immutable snapshot, each on the reader that writes the file. Only emitted regular-file and symlink mtime records change: equal entries keep the comparison time, while additions and changes use the caller's clock. | [`export/read.rs`](../../../../control/crates/layerfs-store/src/data/project/export/read.rs) |
+| Bounds | part at most 2 MiB (allocated lazily so small folder pages hold no 2 MiB buffer); file piece at most 256 KiB; directory entries read 64 at a time; 16 jobs queued at most, and 8 parts (16 MiB by capacity) besides the one each of the five producing threads holds. A reader holds at most 64 link targets or 4 MiB of roots, one part and one ~1 MiB stream wave besides its call caches (3 MiB of kept reads and the decode arena), the walk the same when it reads a job itself | [`export/records.rs`](../../../../control/crates/layerfs-store/src/data/project/export/records.rs), [`export/pipeline.rs`](../../../../control/crates/layerfs-store/src/data/project/export/pipeline.rs), [`export/walk.rs`](../../../../control/crates/layerfs-store/src/data/project/export/walk.rs) |
+| Failure and stop | the first failure of the walk or of a reader, the writer's own failure, or a stop between two parts ends the other threads at their next check; the refusal is that first one and staging goes, so nothing of the destination is left | [`export/pipeline.rs`](../../../../control/crates/layerfs-store/src/data/project/export/pipeline.rs) |
 | Progress | `prepare`, `export`, `finalize`, at most every 200 ms | [`export/writer.rs`](../../../../control/crates/layerfs-store/src/data/project/export/writer.rs) |
 
 ## Delete (`delete/`)

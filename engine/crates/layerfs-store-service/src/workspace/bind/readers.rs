@@ -1,4 +1,6 @@
 //! Readers opened at mount, with no shared admission queue or request quota.
+//! A call that reads on several sessions at once opens readers of its own
+//! ([`ReadSet::call`]).
 use layerfs_history::WorkspaceId;
 use layerfs_storage::{StorageError, StoragePolicy, StorageResult};
 use std::{
@@ -10,6 +12,15 @@ use {
     super::reader::ReadSession,
     crate::store::{handle::Counts, PortError, StoreReader},
 };
+
+/// Whose session a listed reader is: the Store's control reader, a
+/// Workspace's, or one a call opened to read on several sessions at once.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Key {
+    Control,
+    Workspace(WorkspaceId),
+    Call(usize),
+}
 
 pub type ReaderFactory = Arc<dyn Fn(usize) -> StorageResult<StoreReader> + Send + Sync>;
 /// Readers of closed SDK private Workspaces kept for the next one (#352
@@ -24,6 +35,9 @@ pub type ReaderFactory = Arc<dyn Fn(usize) -> StorageResult<StoreReader> + Send 
 /// control reader and one per mounted Workspace, they bound a daemon's
 /// PostgreSQL connections.
 pub const IDLE_READERS: usize = 4;
+/// Most live call-owned readers ([`ReadSet::call`]) open at once on a Store,
+/// bounding connections when several exports run concurrently.
+pub const CALL_READERS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadAdmissionError {
     Capacity,
@@ -37,6 +51,24 @@ impl fmt::Display for ReadAdmissionError {
     }
 }
 impl std::error::Error for ReadAdmissionError {}
+/// A call's reader session ([`ReadSet::call`]), open for as long as its call holds it.
+pub struct CallReader {
+    set: Arc<ReadSet>,
+    key: Key,
+    session: Arc<ReadSession>,
+}
+impl CallReader {
+    /// The session the call's demands go through.
+    pub(crate) fn session(&self) -> &Arc<ReadSession> {
+        &self.session
+    }
+}
+impl Drop for CallReader {
+    /// Closes the session now: it stays for no mount and no later call.
+    fn drop(&mut self) {
+        self.set.release_call(self.key, &self.session);
+    }
+}
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReadServiceWork {
     pub stopping: bool,
@@ -48,7 +80,7 @@ pub struct ReadServiceWork {
     pub lock_wait_ns: u64,
 }
 struct State {
-    sessions: BTreeMap<Option<WorkspaceId>, Option<Arc<ReadSession>>>,
+    sessions: BTreeMap<Key, Option<Arc<ReadSession>>>,
     next: usize,
     stopping: bool,
     retired_requests: u64,
@@ -64,7 +96,7 @@ struct State {
 impl State {
     /// Removes a closed session and keeps its counts, once: another close, or
     /// the stop, may have removed it already, and `key` may name a later one.
-    fn retire(&mut self, key: Option<WorkspaceId>, session: &Arc<ReadSession>) {
+    fn retire(&mut self, key: Key, session: &Arc<ReadSession>) {
         let listed = self.sessions.get(&key).and_then(Option::as_ref);
         if !listed.is_some_and(|listed| Arc::ptr_eq(listed, session)) {
             return;
@@ -104,7 +136,7 @@ impl ReadSet {
         let control = control.map(|control| Arc::new(ReadSession::new(0, control, counts.clone())));
         Arc::new(Self {
             state: Mutex::new(State {
-                sessions: BTreeMap::from_iter(control.map(|control| (None, Some(control)))),
+                sessions: BTreeMap::from_iter(control.map(|control| (Key::Control, Some(control)))),
                 next: 1,
                 stopping: false,
                 retired_requests: 0,
@@ -178,6 +210,7 @@ impl ReadSet {
     /// Opens `workspace`'s reader; a `pooled` (SDK private) Workspace takes
     /// an idle one first and gives it back at close.
     pub fn mount(&self, workspace: WorkspaceId, pooled: bool) -> Result<(), Arc<PortError>> {
+        let key = Key::Workspace(workspace);
         let candidate = {
             let mut state = self
                 .state
@@ -186,19 +219,24 @@ impl ReadSet {
             // An identity whose reader opening had an unknown outcome never
             // opens again; its failed mount gave its slot back (#1250).
             if state.stopping
-                || state.sessions.contains_key(&Some(workspace))
+                || state.sessions.contains_key(&key)
                 || state.opening_failures.contains_key(&workspace)
             {
                 return Err(Arc::new(PortError::ReadAdmission(
                     ReadAdmissionError::Stopped,
                 )));
             }
-            if state.sessions.keys().flatten().count() >= self.capacity {
+            let workspaces = state
+                .sessions
+                .keys()
+                .filter(|key| matches!(key, Key::Workspace(_)))
+                .count();
+            if workspaces >= self.capacity {
                 return Err(Arc::new(PortError::ReadAdmission(
                     ReadAdmissionError::Capacity,
                 )));
             }
-            state.sessions.insert(Some(workspace), None);
+            state.sessions.insert(key, None);
             match pooled || self.shared {
                 true => {
                     state.pooled.insert(workspace);
@@ -227,7 +265,7 @@ impl ReadSet {
                     match index.checked_add(1) {
                         Some(next) => state.next = next,
                         None => {
-                            state.sessions.remove(&Some(workspace));
+                            state.sessions.remove(&key);
                             return Err(Arc::new(PortError::Storage(StorageError::Integrity(
                                 "reader identity exhausted",
                             ))));
@@ -264,12 +302,12 @@ impl ReadSet {
                         .lock()
                         .map_err(|_| Arc::new(PortError::Poisoned))?
                         .sessions
-                        .remove(&Some(workspace));
+                        .remove(&key);
                     return Err(Arc::new(PortError::ReadAdmission(
                         ReadAdmissionError::Stopped,
                     )));
                 }
-                state.sessions.insert(Some(workspace), Some(reader));
+                state.sessions.insert(key, Some(reader));
                 Ok(())
             }
             Err(error) => {
@@ -285,7 +323,7 @@ impl ReadSet {
                         .opening_failures
                         .insert(workspace, (index, error.clone()));
                 }
-                state.sessions.remove(&Some(workspace));
+                state.sessions.remove(&key);
                 state.pooled.remove(&workspace);
                 Err(error)
             }
@@ -337,7 +375,7 @@ impl ReadSet {
             session.close()?;
             return Err(admission(ReadAdmissionError::Stopped));
         }
-        state.sessions.insert(None, Some(session.clone()));
+        state.sessions.insert(Key::Control, Some(session.clone()));
         Ok(session)
     }
     pub fn session(
@@ -351,9 +389,10 @@ impl ReadSet {
         if state.stopping {
             return Err(ReadAdmissionError::Stopped);
         }
+        let key = workspace.map_or(Key::Control, Key::Workspace);
         state
             .sessions
-            .get(&workspace)
+            .get(&key)
             .and_then(Clone::clone)
             .ok_or(ReadAdmissionError::NoReaders)
     }
@@ -365,7 +404,7 @@ impl ReadSet {
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(Some(session)) = state.sessions.get(&Some(workspace)) {
+        if let Some(Some(session)) = state.sessions.get(&Key::Workspace(workspace)) {
             session.start_close();
         }
     }
@@ -381,14 +420,18 @@ impl ReadSet {
         let lock = || self.state.lock().map_err(|_| Arc::new(PortError::Poisoned));
         let session = {
             let mut state = lock()?;
-            match state.sessions.get(&Some(workspace)).and_then(Clone::clone) {
+            match state
+                .sessions
+                .get(&Key::Workspace(workspace))
+                .and_then(Clone::clone)
+            {
                 Some(session) => session,
                 None => {
                     state.pooled.remove(&workspace);
                     if let Some((_, cause)) = state.opening_failures.get(&workspace) {
                         return Err(cause.clone());
                     }
-                    state.sessions.remove(&Some(workspace));
+                    state.sessions.remove(&Key::Workspace(workspace));
                     return Ok(());
                 }
             }
@@ -402,7 +445,7 @@ impl ReadSet {
             // Taken by the close that ends the session, under its `closer`:
             // one that waited for it finds neither the mark nor a reader.
             let mut state = lock()?;
-            let current = state.sessions.get(&Some(workspace));
+            let current = state.sessions.get(&Key::Workspace(workspace));
             let current = current.and_then(Option::as_ref);
             if current.is_some_and(|current| Arc::ptr_eq(current, &session))
                 && state.pooled.remove(&workspace)
@@ -416,8 +459,118 @@ impl ReadSet {
         }
         // A reader not kept closes here, before its slot is given back.
         drop(reader);
-        lock()?.retire(Some(workspace), &session);
+        lock()?.retire(Key::Workspace(workspace), &session);
         Ok(())
+    }
+    /// Opens a reader for one call that reads on several sessions at once,
+    /// each on a thread of its own (an export). It is that call's while it
+    /// holds the [`CallReader`]: not a Workspace's, so it takes no mount
+    /// capacity, it is never lent to a mount or a later call, and it closes
+    /// when the call lets it go. The opening is one attempt, the call's: a
+    /// failure opens nothing and is not kept.
+    pub fn call(self: &Arc<Self>) -> Result<CallReader, Arc<PortError>> {
+        let (index, key) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| Arc::new(PortError::Poisoned))?;
+            if state.stopping {
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::Stopped,
+                )));
+            }
+            if state
+                .sessions
+                .keys()
+                .filter(|key| matches!(key, Key::Call(_)))
+                .count()
+                >= CALL_READERS
+            {
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::Capacity,
+                )));
+            }
+            let index = state.next;
+            match index.checked_add(1) {
+                Some(next) => state.next = next,
+                None => {
+                    return Err(Arc::new(PortError::Storage(StorageError::Integrity(
+                        "reader identity exhausted",
+                    ))));
+                }
+            }
+            let key = Key::Call(index);
+            state.sessions.insert(key, None);
+            (index, key)
+        };
+        self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);
+        let reader = match (self.factory)(index).and_then(|reader| {
+            match reader.storage.policy() == self.policy {
+                true => Ok(reader),
+                false => Err(StorageError::Integrity("call reader policy")),
+            }
+        }) {
+            Ok(reader) => reader,
+            Err(error) => {
+                if let Ok(mut state) = self.state.lock() {
+                    state.sessions.remove(&key);
+                }
+                return Err(Arc::new(PortError::Storage(error)));
+            }
+        };
+        let session = Arc::new(ReadSession::new(index, reader, self.counts.clone()));
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                let _ = session.close();
+                return Err(Arc::new(PortError::Poisoned));
+            }
+        };
+        if state.stopping {
+            // Closed with the set unlocked, as a mount's refused reader is.
+            drop(state);
+            let closed = session.close();
+            if let Ok(mut state) = self.state.lock() {
+                state.sessions.remove(&key);
+            }
+            closed?;
+            return Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::Stopped,
+            )));
+        }
+        state.sessions.insert(key, Some(session.clone()));
+        Ok(CallReader {
+            set: self.clone(),
+            key,
+            session,
+        })
+    }
+    /// Closes a call's session once its call let it go: it waits for the
+    /// demand it is running, as a Workspace's close does, and its reader
+    /// closes here, never kept for a mount. A session that stopped with the
+    /// set is the set's and is left alone.
+    fn release_call(&self, key: Key, session: &Arc<ReadSession>) {
+        let lock = || {
+            self.state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+        };
+        let listed = lock()
+            .sessions
+            .get(&key)
+            .and_then(Option::as_ref)
+            .is_some_and(|listed| Arc::ptr_eq(listed, session));
+        if !listed {
+            return;
+        }
+        let _closer = session
+            .closer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A failed session keeps its reader and its cause for the call that
+        // owned it; both go when its last handle does.
+        drop(session.release().ok().flatten());
+        lock().retire(key, session);
     }
     fn sessions(&self) -> Vec<Arc<ReadSession>> {
         self.state
