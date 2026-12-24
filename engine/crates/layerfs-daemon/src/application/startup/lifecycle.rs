@@ -135,120 +135,108 @@ impl Application {
                 ))
             })
         };
-        let started = Owner::start_observed(
-            std::path::Path::new(&setup.overlay),
-            ProfileConfig {
-                pager_kib: l.pager_kib,
-                max_pages: None,
-            },
-            OwnerConfig {
-                namespaces: l.namespaces as usize,
-            },
-        );
+        let overlay_path = std::path::Path::new(&setup.overlay);
+        let overlay_profile = ProfileConfig {
+            pager_kib: l.pager_kib,
+            max_pages: None,
+        };
+        let overlay_config = OwnerConfig {
+            namespaces: l.namespaces as usize,
+        };
+        let (started, rest) = std::thread::scope(|scope| {
+            let overlay_handle = std::thread::Builder::new()
+                .name("layerfs-overlay-start".into())
+                .spawn_scoped(scope, || {
+                    Owner::start_observed(overlay_path, overlay_profile, overlay_config)
+                })
+                .ok();
+            let rest = (|| -> Result<_, ApplicationError> {
+                let instance = transport::generate_keypair()
+                    .map_err(ApplicationError::Channel)?
+                    .public;
+                let cache_bytes = usize_value(l.cache_bytes)?;
+                let selected = match &setup.store {
+                    layerfs_protocol::DaemonStore::Sqlite {
+                        install: Some(m),
+                        locator,
+                    } => Some((
+                        layerfs_persistence::StoreSelection::Sqlite(
+                            PersistenceConfig::sqlite(locator)
+                                .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+                        ),
+                        m.binding.as_slice(),
+                        m.cursor_key,
+                    )),
+                    layerfs_protocol::DaemonStore::Postgres {
+                        url,
+                        schema,
+                        synchronous_commit,
+                        authority,
+                    } => Some((
+                        layerfs_persistence::StoreSelection::Postgres(
+                            postgres(url, schema, synchronous_commit).with_mounts(),
+                        ),
+                        authority.binding.as_slice(),
+                        authority.cursor_key,
+                    )),
+                    layerfs_protocol::DaemonStore::Sqlite { install: None, .. } => None,
+                };
+                let existing = match selected {
+                    Some((selection, binding, cursor_key)) => {
+                        let mut opened = open_store_observed(
+                            selection,
+                            binding,
+                            cursor_key,
+                            l.namespaces as usize,
+                            cache_bytes,
+                            ReservationBlocks::default(),
+                        )
+                        .map_err(|cause| store_failure(&setup.store, cause))?;
+                        // #768: the daemon mounts, so the statements of its
+                        // mounts and Commits are prepared now.
+                        opened
+                            .prepare_mounts()
+                            .map_err(|cause| store_failure(&setup.store, cause))?;
+                        if matches!(setup.store, layerfs_protocol::DaemonStore::Postgres { .. }) {
+                            // the status carries one printable word: `postgresql/17.6`
+                            opened.sqlite_version = opened
+                                .sqlite_version
+                                .split_whitespace()
+                                .take(2)
+                                .collect::<Vec<_>>()
+                                .join("/")
+                                .chars()
+                                .take(64)
+                                .collect();
+                        }
+                        Some(opened)
+                    }
+                    None => None,
+                };
+                let kernel = super::serving::assemble(&setup).map_err(ApplicationError::Io)?;
+                let export =
+                    super::serving::assemble_export(&setup).map_err(ApplicationError::Io)?;
+                Ok((instance, existing, kernel, export))
+            })();
+            let started = match overlay_handle {
+                Some(handle) => match handle.join() {
+                    Ok(started) => started,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                None => Owner::start_observed(overlay_path, overlay_profile, overlay_config),
+            };
+            (started, rest)
+        });
         if started.result.is_err() {
             return Err(ApplicationError::Owner(Box::new(started)));
         }
         let owner = started.result.expect("original successful Overlay start");
-        let instance = match transport::generate_keypair() {
-            Ok(keys) => keys.public,
-            Err(cause) => {
-                return Err(ApplicationError::AfterOverlay {
-                    owner: Box::new(owner),
-                    cause: Box::new(ApplicationError::Channel(cause)),
-                })
-            }
-        };
-        let cache_bytes = match usize_value(l.cache_bytes) {
-            Ok(value) => value,
+        let (instance, existing, kernel, export) = match rest {
+            Ok(parts) => parts,
             Err(cause) => {
                 return Err(ApplicationError::AfterOverlay {
                     owner: Box::new(owner),
                     cause: Box::new(cause),
-                })
-            }
-        };
-        let selected = match &setup.store {
-            layerfs_protocol::DaemonStore::Sqlite {
-                install: Some(m),
-                locator,
-            } => Some((
-                layerfs_persistence::StoreSelection::Sqlite(
-                    PersistenceConfig::sqlite(locator)
-                        .with_sqlite_profile(SqlitePersistenceProfile::Normal),
-                ),
-                m.binding.as_slice(),
-                m.cursor_key,
-            )),
-            layerfs_protocol::DaemonStore::Postgres {
-                url,
-                schema,
-                synchronous_commit,
-                authority,
-            } => Some((
-                layerfs_persistence::StoreSelection::Postgres(
-                    postgres(url, schema, synchronous_commit).with_mounts(),
-                ),
-                authority.binding.as_slice(),
-                authority.cursor_key,
-            )),
-            layerfs_protocol::DaemonStore::Sqlite { install: None, .. } => None,
-        };
-        let existing = match selected {
-            Some((selection, binding, cursor_key)) => match open_store_observed(
-                selection,
-                binding,
-                cursor_key,
-                l.namespaces as usize,
-                cache_bytes,
-                ReservationBlocks::default(),
-            ) {
-                Ok(mut opened) => {
-                    // #768: the daemon mounts, so the statements of its
-                    // mounts and Commits are prepared now.
-                    if let Err(cause) = opened.prepare_mounts() {
-                        return Err(ApplicationError::AfterOverlay {
-                            owner: Box::new(owner),
-                            cause: Box::new(store_failure(&setup.store, cause)),
-                        });
-                    }
-                    if matches!(setup.store, layerfs_protocol::DaemonStore::Postgres { .. }) {
-                        // the status carries one printable word: `postgresql/17.6`
-                        opened.sqlite_version = opened
-                            .sqlite_version
-                            .split_whitespace()
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                            .chars()
-                            .take(64)
-                            .collect();
-                    }
-                    Some(opened)
-                }
-                Err(cause) => {
-                    return Err(ApplicationError::AfterOverlay {
-                        owner: Box::new(owner),
-                        cause: Box::new(store_failure(&setup.store, cause)),
-                    });
-                }
-            },
-            None => None,
-        };
-        let kernel = match super::serving::assemble(&setup) {
-            Ok(kernel) => kernel,
-            Err(cause) => {
-                return Err(ApplicationError::AfterOverlay {
-                    owner: Box::new(owner),
-                    cause: Box::new(ApplicationError::Io(cause)),
-                })
-            }
-        };
-        let export = match super::serving::assemble_export(&setup) {
-            Ok(export) => export,
-            Err(cause) => {
-                return Err(ApplicationError::AfterOverlay {
-                    owner: Box::new(owner),
-                    cause: Box::new(ApplicationError::Io(cause)),
                 })
             }
         };

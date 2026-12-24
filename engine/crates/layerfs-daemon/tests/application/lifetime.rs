@@ -489,3 +489,41 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
     assert_eq!(status.code(), Some(0), "{status:?}");
     assert!(marked(&launched));
 }
+
+#[test]
+fn overlay_failure_precedes_after_overlay_when_both_startup_branches_fail() {
+    let directory = directory("owner-precedence");
+    let setup = ready_setup(&directory, "owner-precedence");
+    let DaemonStore::Sqlite { locator, .. } = &setup.store else {
+        panic!("expected sqlite store");
+    };
+    fs::write(locator, b"not-a-sqlite-store").unwrap();
+    fs::set_permissions(locator, fs::Permissions::from_mode(0o600)).unwrap();
+    let overlay_dir = directory.join("overlay");
+    private_directory(&overlay_dir);
+    let blocking_dir = overlay_dir.join("template.sqlite");
+    private_directory(&blocking_dir);
+    let mut launched = launch(directory, &setup, &[], false, false);
+    let status = ended(&mut launched, Duration::from_secs(10)).expect("daemon ended");
+    assert!(!status.success());
+    let log = fs::read_to_string(&launched.stderr).unwrap();
+    assert!(log.starts_with("Overlay startup:"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parallel_startup_leaves_no_overlay_start_thread() {
+    let directory = directory("no-thread-leak");
+    let setup = ready_setup(&directory, "no-thread-leak");
+    let launched = launch(directory, &setup, &[], false, true);
+    let pid = launched.child.id();
+    let mut comms = Vec::new();
+    for entry in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let comm = fs::read_to_string(entry.unwrap().path().join("comm")).unwrap();
+        comms.push(comm.trim().to_owned());
+    }
+    assert!(
+        !comms.iter().any(|name| name.starts_with("layerfs-overlay")),
+        "unexpected startup thread still alive: {comms:?}"
+    );
+}
