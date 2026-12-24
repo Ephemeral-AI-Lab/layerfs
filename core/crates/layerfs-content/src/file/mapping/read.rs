@@ -548,6 +548,116 @@ impl<'a, 'r, 's> RangeCursor<'a, 'r, 's> {
     }
 }
 
+/// One forward reader of a chunked file, kept between reads (#413).
+///
+/// [`read_range`] descends from the root for each range. A caller that serves
+/// one sequential stream in many reads (a kernel's windows of one file) keeps
+/// a `ReadStream` between them instead: each read resumes the walk where the
+/// previous one stopped, so the stream acquires and decodes each mapping page
+/// on its way once, not once per read. Payloads are demanded per read, exactly
+/// as [`read_range`] demands them, and each range is served exactly or
+/// refused. Between reads the stream holds only the walk: its pending subtrees
+/// (at most the tree's depth times a page's entries) and the extents left of
+/// one decoded leaf. Pages fetched ahead that the walk has not reached, and
+/// the read's page cache ([`READ_NAVIGATION_CACHE_PAGES`]), are dropped at the
+/// end of each read, so it keeps no page bytes. A stream that
+/// refused a range is done; its caller drops it.
+pub struct ReadStream {
+    state: FileState,
+    walk: MappingWalk,
+    /// The extent the previous read ended inside, or before.
+    held: Option<(u64, u64, ExtentSlice)>,
+    /// Where the previous read ended.
+    next: u64,
+}
+
+impl ReadStream {
+    /// A stream from the first extent of `state`. Reads nothing.
+    pub fn new(state: FileState) -> Self {
+        Self {
+            state,
+            walk: MappingWalk::new(state),
+            held: None,
+            next: 0,
+        }
+    }
+
+    /// The file this stream reads.
+    pub const fn state(&self) -> FileState {
+        self.state
+    }
+
+    /// Where the previous read ended; the next read starts here or later.
+    pub const fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Reads `range`, appending it to `sink`, as [`read_range`] reads it. The
+    /// range must lie inside the file and start at or after [`Self::next`].
+    pub fn read(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        sink: &mut dyn Write,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        self.advance(reader, range, Sink::Legacy(sink), scope)
+    }
+
+    /// [`Self::read`] as shared bodies (#393): one slice per demanded chunk
+    /// range, appended to `output` in order.
+    pub fn read_shared(
+        &mut self,
+        reader: &dyn AuthenticatedObjects,
+        range: Range<u64>,
+        output: &mut Vec<SharedSlice>,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        self.advance(reader, range, Sink::Shared(output), scope)
+    }
+
+    fn advance<'a>(
+        &mut self,
+        reader: &'a dyn AuthenticatedObjects,
+        range: Range<u64>,
+        sink: Sink<'a>,
+        scope: &TimingScope<'_, Active>,
+    ) -> ContentResult<ReadCounters> {
+        if range.start > range.end || range.end > self.state.logical_len || range.start < self.next
+        {
+            return Err(ContentError::InvalidRange {
+                start: range.start,
+                end: range.end,
+                length: self.state.logical_len,
+            });
+        }
+        self.next = range.end;
+        if range.start == range.end {
+            return Ok(ReadCounters::default());
+        }
+        let requested = range.end - range.start;
+        let mut cache = PageCache::new();
+        let mut pages = CachedPages::new(reader, scope, &mut cache);
+        let mut wave = Wave::new(reader, sink, scope, ReadBudget::STREAM);
+        let pushed = push_range(
+            &mut self.walk,
+            &mut self.held,
+            &range,
+            range.end,
+            &mut pages,
+            &mut wave,
+        );
+        self.walk.shed();
+        pushed?;
+        let mut counters = wave.finish()?;
+        pages.charge(&mut counters);
+        if counters.payload_bytes_read != requested {
+            return Err(ContentError::InvalidRecord("mapping coverage"));
+        }
+        Ok(counters)
+    }
+}
+
 /// Adds one traversal's work to a cursor's running totals.
 fn merge(total: &mut ReadCounters, wave: ReadCounters) {
     total.nodes_read = total.nodes_read.saturating_add(wave.nodes_read);

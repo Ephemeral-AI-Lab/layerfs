@@ -252,6 +252,7 @@ impl Application {
                 })
             }
         };
+        let quiet = Arc::default();
         let service = existing.as_ref().map(|opened| {
             super::serving::service(
                 opened.store.clone(),
@@ -260,6 +261,7 @@ impl Application {
                 export.as_ref(),
                 l.serial_low_water,
                 &setup.overlay,
+                &quiet,
             )
         });
         let phase = if service.is_some() {
@@ -290,7 +292,7 @@ impl Application {
             changed: Condvar::new(),
             fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
-            quiet: Arc::default(),
+            quiet,
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;

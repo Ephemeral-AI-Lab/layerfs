@@ -369,7 +369,7 @@ Save before the ordinary merge. The decision algorithm is in
 
 | Handle | Opened | Closed | Source |
 | --- | --- | --- | --- |
-| Control reader (session 0) | At open, or at first use with shared readers | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| Control reader (session 0) | At open, or at first use with shared readers | With the Store | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
 | Private or mounted Workspace reader | At bind or mount; reuses an idle reader first | Returned to idle (`IDLE_READERS` = 4) if it served without failure | same |
 
 Every published-history lookup (`Store::published`) uses the read-only
@@ -378,6 +378,21 @@ lane ([`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/stor
 A session whose demand had an unknown outcome keeps that failure, refuses
 later demands and never returns to the idle pool
 ([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)).
+A SQLite reader answers a disk read error so, whether a read or a fetch behind
+the reads meets it; a PostgreSQL one reads again on a new connection.
+A close waits for the one demand its reader is running; demands queued behind
+that one are refused, and the fetches behind the reads stop
+(layerfs-project#413). On PostgreSQL it waits 2 s (`CLOSE_WAIT`), then ends that
+reader's own connection, which ends the demand, and the reader is not kept for
+the next mount; a dial under way then still ends at its own limit. On SQLite it
+waits as long as the disk read takes. It holds no lock another Workspace needs
+meanwhile, and its slot and identity stay taken until the reader is closed; a
+second close waits for it. A daemon that ends marks every reader closing and then
+closes its Workspaces at the same time, at most 16
+(`Store::close_workspaces`), so one that waits keeps no other's mount intent;
+the Store's producer is released after the last. What none of this bounds is
+the writer's connection, on which the intents are given back: a close waits for
+its reply, as before.
 A Workspace reader whose opening failed holds no slot: the refused bind
 frees it, and the failed opening kept no reader or connection, so the
 daemon's connection bound (`IDLE_READERS`) is unchanged. An opening with an unknown outcome

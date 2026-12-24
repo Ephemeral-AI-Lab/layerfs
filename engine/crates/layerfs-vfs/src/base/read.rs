@@ -1,5 +1,6 @@
 //! Demand reads through current public content APIs, without a base-tree mirror.
 use crate::{base::streams::Sibling, CanonicalClient, WorkspaceResult};
+use layerfs_content::file::mapping::{FileState, ReadStream};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
     list_after, lookup_counted, lookup_many as names_in, root_shapes, DirectoryReadWork,
@@ -474,7 +475,7 @@ impl BaseContent {
         self.file.logical_len()
     }
     /// The mapping root of content in chunks; none for a whole-file payload.
-    pub(crate) fn state(&self) -> ContentResult<Option<layerfs_content::file::mapping::FileState>> {
+    pub(crate) fn state(&self) -> ContentResult<Option<FileState>> {
         self.file.file_state()
     }
     /// Appends exactly `length` committed bytes from `offset`. A range that
@@ -499,44 +500,45 @@ impl BaseRead {
         self.file.logical_len()
     }
     /// Streams the already planned range; a failed sink may contain partial data.
-    /// A sequential read of chunked content first fetches ahead into the
-    /// cache ([`CanonicalClient::read_through`],
-    /// [`CanonicalClient::read_ahead`]) and records where that stopped;
-    /// those bytes are not written. A failure there fails this read like any
-    /// other Store failure.
-    fn prepare(&self) -> ContentResult<()> {
-        if self.start < self.end {
-            if let Ok(Some(state)) = self.file.file_state() {
-                if let Some(ahead) = self.client.read_through(
-                    self.file.root(),
-                    self.start,
-                    self.end,
-                    self.file.logical_len(),
-                ) {
-                    let (planned, stop) = (ahead.end, self.client.read_ahead(state, ahead)?);
-                    self.client
-                        .read_ahead_stopped(self.file.root(), planned, self.end, stop);
-                }
-            }
-        }
-        Ok(())
-    }
-
+    /// A read of chunked content goes through its stream
+    /// ([`CanonicalClient::read_streamed`]): it continues the stream's kept
+    /// mapping walk, and its stream reads ahead into the cache, in this read
+    /// or behind it. A failure of a read-ahead made in this read fails it
+    /// like any other Store failure.
     pub fn emit(&self, sink: &mut dyn Write) -> ContentResult<()> {
-        self.prepare()?;
-        Timing::disabled("base.read", |scope| {
-            self.file
-                .read_range(self.client.as_ref(), self.start..self.end, sink, scope)
+        let range = self.start..self.end;
+        Timing::disabled("base.read", |scope| match self.chunked() {
+            Some(state) => {
+                let read = |walk: &mut ReadStream| {
+                    walk.read(self.client.as_ref(), range.clone(), sink, scope)
+                };
+                self.client
+                    .read_streamed(state, self.file.root(), range.clone(), read)
+            }
+            None => self
+                .file
+                .read_range(self.client.as_ref(), range, sink, scope),
         })
         .0
     }
-    /// The planned range as one reply body (#393). One demanded range is
-    /// retained as its shared body; several are flattened once for the reply.
+    /// The planned range as one reply body (#393), read as [`Self::emit`]
+    /// reads it. One demanded range is retained as its shared body; several
+    /// are flattened once for the reply.
     pub fn shared(&self) -> ContentResult<SharedSlice> {
-        self.prepare()?;
-        let mut slices = Timing::disabled("base.read", |scope| {
-            self.file
-                .read_shared_range(self.client.as_ref(), self.start..self.end, scope)
+        let range = self.start..self.end;
+        let mut slices = Timing::disabled("base.read", |scope| match self.chunked() {
+            Some(state) => {
+                let mut slices = Vec::new();
+                let read = |walk: &mut ReadStream| {
+                    walk.read_shared(self.client.as_ref(), range.clone(), &mut slices, scope)
+                };
+                self.client
+                    .read_streamed(state, self.file.root(), range.clone(), read)?;
+                Ok(slices)
+            }
+            None => self
+                .file
+                .read_shared_range(self.client.as_ref(), range, scope),
         })
         .0?;
         if slices.len() == 1 {
@@ -549,5 +551,12 @@ impl BaseRead {
             data.extend_from_slice(slice.as_slice());
         }
         Ok(data.into())
+    }
+    /// The mapping of a nonempty planned range of chunked content.
+    fn chunked(&self) -> Option<FileState> {
+        if self.start == self.end {
+            return None;
+        }
+        self.file.file_state().ok().flatten()
     }
 }

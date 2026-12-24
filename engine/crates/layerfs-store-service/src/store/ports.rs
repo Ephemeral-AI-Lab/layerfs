@@ -162,7 +162,24 @@ impl StorePorts {
         let client =
             CanonicalClient::with_cache(self.clone(), Some(self.clone()), self.store.cache.clone());
         Arc::new(if self.captured_reads.is_none() {
-            client.with_sibling_reads(self.clone())
+            // A stream's later read-aheads run behind the read that plans
+            // them, each under fresh demand custody of its own: a failure
+            // there never becomes this operation's (#413).
+            // They end with the reader: once it starts to close, none
+            // demands anything more.
+            let client = client.with_sibling_reads(self.clone());
+            match &self.reader {
+                Ok(reader) => {
+                    let ports = self.clone();
+                    client.with_fresh_source(
+                        Arc::new(move || -> Arc<dyn AuthenticatedObjects + Send + Sync> {
+                            ports.fresh()
+                        }),
+                        reader.closing().clone(),
+                    )
+                }
+                Err(_) => client,
+            }
         } else {
             client
         })

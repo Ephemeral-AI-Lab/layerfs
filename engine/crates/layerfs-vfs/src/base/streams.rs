@@ -1,11 +1,35 @@
 //! Sequential read-ahead streams (#97/#272) and directory-keyed small-file
 //! sibling prefetch groups (#288 A2), kept alongside the shared cache allowance.
+use layerfs_content::file::mapping::ReadStream;
 use layerfs_content::{policy::WHOLE_FILE_CANONICAL_OVERHEAD, ObjectId};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Range,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, PoisonError,
+    },
 };
 
+/// A step behind the reads that would leave less than this of its file
+/// reaches the end of the file instead (#413); a step shorter than this
+/// leaves less than itself. The fold is `min(this, step)`.
+const LAST_STEP_FOLD: u64 = 1024 * 1024;
+/// What a stream that began inside its file may have fetched at once (#412):
+/// this many times what it has read, and at least [`LEAST_AHEAD`]. The steps
+/// of a file read whole, 8 MiB after the second read of every place where a
+/// build reads in its libraries, fetched 2.6 times what the build read. A
+/// smaller least saves few bytes and makes the reads wait for more demands.
+const EARNED: u64 = 2;
+const LEAST_AHEAD: u64 = 256 * 1024;
+/// Streams followed for each fetch that may run at once (#412), about 130
+/// bytes each. A stream forgotten between two of its reads starts again and
+/// waits for the Store at every read, as those of eight files read at once
+/// did while four streams were followed.
+const FOLLOWED: usize = 8;
+/// Reads after which a stream no program goes on reading no longer takes
+/// room from the others ([`Streams::share`], #412).
+const RECENT_READS: u64 = 128;
 /// Small-file sibling prefetch bounds (#288 A2, disjoint from chunked read-ahead).
 pub(crate) const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
 const SIBLING_ENTRY_CHARGE: usize = 192;
@@ -17,15 +41,150 @@ const SIBLING_RAMP_MAX: usize = 128;
 pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
-/// One followed stream: a read of content `root` that starts at `next`
-/// continues it. `until` is how far it has fetched: the planned end of its
-/// last read-ahead, lowered to where that read-ahead stopped once it
-/// succeeded.
-#[derive(Clone, Copy)]
+/// Whose reads and fetches these are: the Store reader they demand from, by
+/// the flag it sets when it starts to close; none for a client without a
+/// fresh source. Every Workspace has a reader of its own, and the cache is
+/// shared, so a stream, its fetch and its walk belong to one reader: no
+/// reader continues, waits for, cancels or cuts short what another's do. Two
+/// that read the same content at once may both fetch it, unless the cache
+/// already has it, as two always did (#413). Only the allowance is common: a
+/// full table forgets the least recently read stream, whoever's it is, and
+/// many streams share its room, whoever reads them (#412).
+#[derive(Clone, Default)]
+pub(crate) struct Owner(pub(crate) Option<Arc<AtomicBool>>);
+impl Owner {
+    fn closing(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|closing| closing.load(Ordering::Acquire))
+    }
+}
+impl PartialEq for Owner {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(own), Some(other)) => Arc::ptr_eq(own, other),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// One followed stream: a read by `owner` of content `root` that starts at
+/// `next` continues it. `begin` is where its first read started (#412).
+/// `until` is how far it has fetched: the planned end of
+/// its last read-ahead, lowered to where that read-ahead stopped once it
+/// succeeded. `ended` once it reached the end of the file, and `at` counts
+/// the reads until its last one (#412). `continued` once a read continued it;
+/// `fetching` is its last fetch, inside a read or behind it (#413).
 struct Ahead {
+    owner: Owner,
     root: ObjectId,
+    begin: u64,
+    ended: bool,
+    at: u64,
     next: u64,
     until: u64,
+    continued: bool,
+    fetching: Option<Arc<Fetching>>,
+}
+impl Ahead {
+    /// Most bytes one fetch may bring ahead of this stream's reads, within
+    /// the limits every stream has. One that began at the start of its file
+    /// is taken for a program that reads the file whole and has only those
+    /// limits. A build reads inside its libraries, in thousands of places,
+    /// mostly one to three reads each: such a stream has what it earned (#412).
+    fn earned(&self) -> u64 {
+        if self.begin == 0 {
+            return u64::MAX;
+        }
+        let read = self.next.saturating_sub(self.begin);
+        LEAST_AHEAD.max(read.saturating_mul(EARNED))
+    }
+}
+
+/// The part of its bytes that each fetch may have now (#412): `.0 / .1`.
+#[derive(Clone, Copy)]
+struct Share(u64, u64);
+impl Share {
+    /// Of `size`, at least [`LEAST_AHEAD`].
+    fn of(self, size: u64) -> u64 {
+        (size.saturating_mul(self.0) / self.1).max(LEAST_AHEAD)
+    }
+}
+
+/// What one fetch may bring ahead of a stream's reads (#412).
+#[derive(Clone, Copy)]
+pub(crate) struct Allowed {
+    share: Share,
+    earned: u64,
+}
+impl Allowed {
+    /// Of `size`: the stream's share of what it has earned.
+    pub(crate) fn of(self, size: u64) -> u64 {
+        self.share.of(size.min(self.earned))
+    }
+    /// The same for a client that fetches every window inside a read. It
+    /// keeps whole windows, not the stream's earned step: its read waits for
+    /// the fetch itself, while a mounted client has a fresh source and
+    /// fetches behind its reads.
+    pub(crate) fn window(self, size: u64) -> u64 {
+        self.share.of(size)
+    }
+}
+
+/// One read-ahead running for a stream (#413), in the background or inside
+/// the read that continues it: the range it fetches, whether its stream was
+/// dropped or its reader is closing (a background one then demands nothing
+/// more), and its end, which the reads of that range wait for.
+pub(crate) struct Fetching {
+    pub(crate) range: Range<u64>,
+    cancelled: AtomicBool,
+    owner: Owner,
+    done: Mutex<bool>,
+    ended: Condvar,
+}
+impl Fetching {
+    fn new(owner: Owner, range: Range<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            range,
+            cancelled: AtomicBool::new(false),
+            owner,
+            done: Mutex::new(false),
+            ended: Condvar::new(),
+        })
+    }
+    /// Whether its stream was dropped or its reader is closing.
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.owner.closing()
+    }
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    fn running(&self) -> bool {
+        !*self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The fetch ended, however it ended: its waiters go on.
+    pub(crate) fn finish(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.ended.notify_all();
+    }
+    /// Waits until the fetch has ended. Whoever runs it always ends it: its
+    /// thread behind the reads, or the read that runs it inline (`finish`
+    /// runs when either drops its fetch, even by a panic). It demands a
+    /// bounded number of bytes, but its time is its Store connection's, which
+    /// has no limit of its own: the waiting read's own reader's, never
+    /// another Workspace's ([`Streams::running_over`]). A read never waits
+    /// for a fetch it runs itself: it takes the fetches to wait for before it
+    /// registers its own.
+    pub(crate) fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*done {
+            done = self
+                .ended
+                .wait(done)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// A directory or inode serial in a particular immutable filesystem view.
@@ -76,12 +235,22 @@ impl SiblingGroup {
 }
 
 /// The sequential streams one cache allowance follows, least recently read
-/// first. They live with the cache, not with a client: the daemon gives each
-/// kernel request its own operation client, so a stream must outlive the
-/// client that read it (layerfs-project #97).
+/// first, whichever reader's they are. They live with the cache, not with a
+/// client: the daemon gives each kernel request its own operation client, so
+/// a stream must outlive the client that read it (layerfs-project #97).
 #[derive(Default)]
 pub(crate) struct Streams {
     ahead: Vec<Ahead>,
+    /// Reads recorded so far (#412).
+    reads: u64,
+    /// Fetches still running, with their content roots: those behind the
+    /// reads, which start only while fewer run in all than the allowance has
+    /// places (one per two windows), and the ones reads run inline, even over
+    /// one of the same stream (#413).
+    running: Vec<(ObjectId, Arc<Fetching>)>,
+    /// Mapping walks kept for the reads that continue them, least recently
+    /// kept first: at most one per place (#413).
+    walks: VecDeque<(Owner, ObjectId, ReadStream)>,
     sibling_groups: BTreeMap<Binding, SiblingGroup>,
     sibling_lru: BTreeMap<(u64, Binding), ()>,
     /// A singly linked inode's parent and name, within its own base.
@@ -91,43 +260,213 @@ pub(crate) struct Streams {
     sibling_epoch: u64,
 }
 impl Streams {
-    /// Records a read of `start..end` of `root` and returns how far its
-    /// stream had fetched when it continues one.
+    /// Records a read by `owner` of `start..end` of `root`. When it continues
+    /// a stream: how far that had fetched, whether this is the first read to
+    /// continue it, and how much one fetch may bring ahead of it now, with
+    /// steps of `step` in a file of `length`. [`FOLLOWED`] streams are kept
+    /// for each of the `most` fetches that may run at once.
     pub(crate) fn follow(
         &mut self,
+        owner: &Owner,
         root: ObjectId,
-        start: u64,
-        end: u64,
-        most: usize,
-    ) -> Option<u64> {
+        (start, end, length): (u64, u64, u64),
+        (step, most): (u64, usize),
+    ) -> Option<(u64, bool, Allowed)> {
+        self.reads += 1;
         let found = self
             .ahead
             .iter()
-            .position(|last| last.root == root && last.next == start);
-        let until = found.map(|index| self.ahead.remove(index).until);
+            .position(|last| last.owner == *owner && last.root == root && last.next == start);
+        let previous = found.map(|index| self.ahead.remove(index));
+        let followed = previous.as_ref().map(|last| (last.until, !last.continued));
         self.ahead.push(Ahead {
+            owner: owner.clone(),
             root,
+            begin: previous.as_ref().map_or(start, |last| last.begin),
+            ended: end >= length,
+            at: self.reads,
             next: end,
-            until: until.unwrap_or(end).max(end),
+            until: followed.map_or(end, |(until, _)| until.max(end)),
+            continued: previous.is_some(),
+            fetching: previous.and_then(|last| last.fetching),
         });
-        let excess = self.ahead.len().saturating_sub(most.max(1));
-        self.ahead.drain(..excess);
-        until
+        let excess = self.ahead.len().saturating_sub(FOLLOWED * most.max(1));
+        // A stream this reader drops of its own cancels its background fetch.
+        // Another reader's fetch ends as it would have: what it brings is
+        // still that reader's to read.
+        for dropped in self.ahead.drain(..excess) {
+            if let Some(fetching) = dropped.fetching.filter(|_| dropped.owner == *owner) {
+                fetching.cancel();
+            }
+        }
+        let (until, first) = followed?;
+        let share = self.share(step, most);
+        let earned = self.ahead.last()?.earned();
+        Some((until, first, Allowed { share, earned }))
     }
-    /// The latest read's stream has fetched up to `until`.
-    pub(crate) fn fetched(&mut self, until: u64) {
-        if let Some(last) = self.ahead.last_mut() {
-            last.until = last.until.max(until);
+    /// The part of its earned step that each stream gets now (#412): all of
+    /// it while the streams that programs go on reading have earned no more
+    /// in all than `most` whole steps, as up to `most` files read whole have.
+    /// More would push out of the cache what was fetched and not read yet, so
+    /// all steps are then cut alike, to half of `most` whole ones in all:
+    /// what was read lately takes room as well. A stream at the end of its
+    /// file, or that none of the last [`RECENT_READS`] reads was of, takes no
+    /// room.
+    fn share(&self, step: u64, most: usize) -> Share {
+        let goes_on = |stream: &&Ahead| {
+            stream.continued && !stream.ended && self.reads - stream.at < RECENT_READS
+        };
+        let room = step.saturating_mul(most.max(1) as u64);
+        let wanted = (self.ahead.iter().filter(goes_on))
+            .map(|stream| stream.earned().min(step))
+            .sum::<u64>();
+        if wanted > room {
+            Share(room, 2 * wanted)
+        } else {
+            Share(1, 1)
         }
     }
-    /// The stream that a read of `root` ending at `read` continued, with a
-    /// read-ahead planned up to `planned`, fetched only up to `stop`.
-    pub(crate) fn stopped(&mut self, root: ObjectId, planned: u64, read: u64, stop: u64) {
-        if let Some(ahead) = self
-            .ahead
-            .iter_mut()
-            .find(|ahead| ahead.root == root && ahead.until == planned && ahead.next >= read)
+    /// `owner`'s fetches of `root` still running over any of `range`. Not
+    /// another reader's: how long those take is not this one's to wait for.
+    /// None for a client without a fresh source: it cannot tell its own from
+    /// another Workspace's, so it waits for nothing, as before #413.
+    pub(crate) fn running_over(
+        &self,
+        owner: &Owner,
+        root: ObjectId,
+        range: &Range<u64>,
+    ) -> Vec<Arc<Fetching>> {
+        if owner.0.is_none() {
+            return Vec::new();
+        }
+        self.running
+            .iter()
+            .filter(|(of, fetching)| {
+                *of == root
+                    && fetching.owner == *owner
+                    && fetching.range.start < range.end
+                    && range.start < fetching.range.end
+            })
+            .map(|(_, fetching)| fetching.clone())
+            .collect()
+    }
+    /// Fetches still running.
+    pub(crate) fn running(&self) -> usize {
+        self.running.len()
+    }
+    /// Starts the background fetch of `owner`'s stream of `root` that a read
+    /// ending at `end` continued, when its last one has ended and less than
+    /// `step` is fetched past `end`: `step` bytes from where it fetched (or
+    /// from `end`), within the file's `length`. The stream then has less than
+    /// two steps fetched past `end`, and a fetch starts as soon as the one
+    /// before it ended and the reads passed it, so the reads never wait on an
+    /// idle Store. At most `most` fetches run at once. None when nothing is
+    /// to be fetched now. A step that would leave less than the step, at most
+    /// 1 MiB, of the file reaches its end. A stream that began inside its file gets steps
+    /// of what it has earned ([`Ahead::earned`]), and one among many its
+    /// [`Self::share`] of that (#412).
+    pub(crate) fn start_fetching(
+        &mut self,
+        owner: &Owner,
+        root: ObjectId,
+        end: u64,
+        length: u64,
+        (step, most): (u64, usize),
+    ) -> Option<Arc<Fetching>> {
+        if self.running.len() >= most.max(1) {
+            return None;
+        }
+        let share = self.share(step, most);
+        let ahead = self.ahead.iter_mut().find(|ahead| {
+            ahead.owner == *owner && ahead.root == root && ahead.next == end && ahead.continued
+        })?;
+        let step = share.of(step.min(ahead.earned()));
+        if ahead
+            .fetching
+            .as_ref()
+            .is_some_and(|fetching| fetching.running())
+            || ahead.until.saturating_sub(end) >= step
         {
+            return None;
+        }
+        let from = ahead.until.max(end);
+        let mut through = from.saturating_add(step).min(length);
+        if length.saturating_sub(through) < LAST_STEP_FOLD.min(step) {
+            through = length;
+        }
+        if from >= through {
+            return None;
+        }
+        ahead.until = through;
+        let fetching = Fetching::new(owner.clone(), from..through);
+        ahead.fetching = Some(fetching.clone());
+        self.running.push((root, fetching.clone()));
+        Some(fetching)
+    }
+    /// The latest read's stream fetches `range` inside that read: it has
+    /// fetched up to the range's end, and the fetch runs as the stream's
+    /// until it is [`Self::ended`], so the reads of its range wait for it
+    /// and no fetch behind them starts meanwhile (#413).
+    pub(crate) fn fetch_inline(&mut self, root: ObjectId, range: Range<u64>) -> Arc<Fetching> {
+        let last = self.ahead.last_mut();
+        let owner = last.as_ref().map(|last| last.owner.clone());
+        let fetching = Fetching::new(owner.unwrap_or_default(), range.clone());
+        if let Some(last) = last {
+            last.until = last.until.max(range.end);
+            last.fetching = Some(fetching.clone());
+        }
+        self.running.push((root, fetching.clone()));
+        fetching
+    }
+    /// A fetch ended: it no longer runs.
+    pub(crate) fn ended(&mut self, fetching: &Arc<Fetching>) {
+        self.running
+            .retain(|(_, running)| !Arc::ptr_eq(running, fetching));
+    }
+    /// The walk kept by `owner`'s stream of `root` whose last read ended at
+    /// `next`.
+    pub(crate) fn take_walk(
+        &mut self,
+        owner: &Owner,
+        root: ObjectId,
+        next: u64,
+    ) -> Option<ReadStream> {
+        let at = self
+            .walks
+            .iter()
+            .position(|(by, of, walk)| by == owner && *of == root && walk.next() == next)?;
+        self.walks.remove(at).map(|(_, _, walk)| walk)
+    }
+    /// Keeps `owner`'s `walk` of `root` for the read that continues it; the least
+    /// recently kept walk beyond `most` is dropped.
+    pub(crate) fn keep_walk(
+        &mut self,
+        owner: &Owner,
+        root: ObjectId,
+        walk: ReadStream,
+        most: usize,
+    ) {
+        self.walks.push_back((owner.clone(), root, walk));
+        while self.walks.len() > most.max(1) {
+            self.walks.pop_front();
+        }
+    }
+    /// `owner`'s stream that a read of `root` ending at `read` continued, with a
+    /// read-ahead planned up to `planned`, fetched only up to `stop`.
+    pub(crate) fn stopped(
+        &mut self,
+        owner: &Owner,
+        root: ObjectId,
+        planned: u64,
+        read: u64,
+        stop: u64,
+    ) {
+        if let Some(ahead) = self.ahead.iter_mut().find(|ahead| {
+            ahead.owner == *owner
+                && ahead.root == root
+                && ahead.until == planned
+                && ahead.next >= read
+        }) {
             ahead.until = ahead.until.min(stop);
         }
     }

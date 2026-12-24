@@ -683,9 +683,11 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
     assert_eq!(held(&service), before);
     assert!(!cached(&ports, changed_file));
 
-    // The large file: the read-ahead whose batch holds the changed chunk is
-    // refused, so the read that asked for it fails, and none of that batch
-    // is kept.
+    // The large file: the read-ahead whose batch holds the changed chunk
+    // (the first step behind the reads, past the 2 MiB the read that
+    // continues the stream fetched itself) runs under custody of its own
+    // (#413). It is refused and counted, none of its batch is kept, and the
+    // reads are served from their own demand.
     let (base, ports) = view(&service, &snapshot);
     let large_serial = base.child(root, &name("large.bin")).unwrap().serial;
     assert_eq!(
@@ -693,12 +695,31 @@ fn a_pack_byte_changed_under_an_object_is_refused_and_never_cached() {
         bytes[..READ as usize]
     );
     let kept = held_chunks(&ports, &ids);
-    let refused = window(&base, large_serial, READ as usize).unwrap_err();
-    println!("VERIFIED_READS read-ahead refused: {refused}");
-    assert_eq!(refused, INTEGRITY);
+    let failures = service.store.cache_work().unwrap().read_ahead_failures;
+    assert_eq!(
+        window(&base, large_serial, READ as usize).unwrap(),
+        bytes[READ as usize..2 * READ as usize]
+    );
+    // The read-ahead keeps no chunk, so this count holds however far it got.
+    let served = held_chunks(&ports, &ids);
+    assert!(served > kept, "the read kept its own chunks");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let work = loop {
+        let work = service.store.cache_work().unwrap();
+        if work.read_ahead_failures > failures {
+            break work;
+        }
+        assert!(std::time::Instant::now() < deadline, "{work:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    println!(
+        "VERIFIED_READS read-ahead refused under its own custody: {}",
+        work.read_ahead_failures - failures
+    );
+    assert_eq!(work.read_ahead_failures, failures + 1);
     assert_eq!(
         held_chunks(&ports, &ids),
-        kept,
+        served,
         "none of the refused batch is kept"
     );
 

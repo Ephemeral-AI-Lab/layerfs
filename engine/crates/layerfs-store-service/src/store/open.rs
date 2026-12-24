@@ -448,8 +448,10 @@ fn open_postgres(
         }
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let session = opened.storage.clone();
+        let stop = opened.storage.stopper();
         let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history))
             .with_usable(move || session.usable())
+            .with_stop(stop)
             .reopening();
         observe(&registry, index, provider, reader)
     });

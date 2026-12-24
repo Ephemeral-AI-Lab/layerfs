@@ -227,11 +227,13 @@ fn tls() -> Result<MakeTlsConnector, BackendError> {
 /// nothing here changes it.
 #[derive(Clone)]
 pub(crate) struct Connector {
-    config: Config,
+    pub(super) config: Config,
     /// `None` for `sslmode=disable`, which never uses TLS.
-    tls: Option<MakeTlsConnector>,
+    pub(super) tls: Option<MakeTlsConnector>,
     /// The selection's `closes_after`.
-    closes_after: Option<Duration>,
+    pub(super) closes_after: Option<Duration>,
+    /// Ends every connection of this connector's session, for good.
+    pub(crate) stop: super::driver::Stop,
 }
 
 /// Whether `config` names more than one server or enables host load balancing:
@@ -268,6 +270,7 @@ impl Connector {
             config,
             tls,
             closes_after: selection.closes_after,
+            stop: Default::default(),
         })
     }
     /// One new client, made within [`HANDSHAKE`] (the URL's
@@ -298,7 +301,7 @@ impl Connector {
         }
     }
     /// The dial limit: the URL's `connect_timeout`, else [`HANDSHAKE`].
-    fn limit(&self) -> Duration {
+    pub(super) fn limit(&self) -> Duration {
         self.config
             .get_connect_timeout()
             .copied()
@@ -356,13 +359,6 @@ impl Connector {
     pub(crate) fn connect(&self) -> Result<Client, BackendError> {
         self.connect_raw().map_err(Dial::refused)
     }
-    /// One new ordinary session connection, within the same limit, dialed
-    /// on its own runtime instead of a thread.
-    pub(crate) fn connect_ordinary(&self) -> Result<super::driver::Ordinary, BackendError> {
-        let limits = (self.limit(), self.closes_after);
-        super::driver::Ordinary::connect(&self.config, self.tls.as_ref(), limits)
-            .map_err(Dial::refused)
-    }
     /// One new client for a status read: a refused login or a database that
     /// does not exist is `Denied`, anything else `Unreachable`, each with
     /// the step the doctor's connection check gives it. An error the server
@@ -418,7 +414,7 @@ impl Dial {
     /// The refusal of a dial: no session exists, so no work can have
     /// started: the server refused it with an error, or no connection was
     /// made.
-    fn refused(self) -> BackendError {
+    pub(super) fn refused(self) -> BackendError {
         match self {
             Self::Driver(e) => match e.code().map(|c| rows::sqlstate(c.code())) {
                 Some(BackendError::Unknown) => BackendError::Rejected,

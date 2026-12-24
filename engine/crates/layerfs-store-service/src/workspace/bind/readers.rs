@@ -61,6 +61,23 @@ struct State {
     /// Workspaces whose reader goes back to `idle` at close.
     pooled: std::collections::BTreeSet<WorkspaceId>,
 }
+impl State {
+    /// Removes a closed session and keeps its counts, once: another close, or
+    /// the stop, may have removed it already, and `key` may name a later one.
+    fn retire(&mut self, key: Option<WorkspaceId>, session: &Arc<ReadSession>) {
+        let listed = self.sessions.get(&key).and_then(Option::as_ref);
+        if !listed.is_some_and(|listed| Arc::ptr_eq(listed, session)) {
+            return;
+        }
+        self.sessions.remove(&key);
+        self.retired_requests = self
+            .retired_requests
+            .saturating_add(session.requests.load(Ordering::Relaxed));
+        self.retired_wait_ns = self
+            .retired_wait_ns
+            .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+    }
+}
 pub(crate) struct ReadSet {
     state: Mutex<State>,
     factory: ReaderFactory,
@@ -239,8 +256,15 @@ impl ReadSet {
         match result {
             Ok(reader) => {
                 if state.stopping {
+                    // Closed with the set unlocked; its slot stays taken
+                    // until then. Nothing else has this session.
+                    drop(state);
                     reader.close()?;
-                    state.sessions.remove(&Some(workspace));
+                    self.state
+                        .lock()
+                        .map_err(|_| Arc::new(PortError::Poisoned))?
+                        .sessions
+                        .remove(&Some(workspace));
                     return Err(Arc::new(PortError::ReadAdmission(
                         ReadAdmissionError::Stopped,
                     )));
@@ -333,30 +357,66 @@ impl ReadSet {
             .and_then(Clone::clone)
             .ok_or(ReadAdmissionError::NoReaders)
     }
-    pub fn close(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
-        let mut state = self
+    /// Starts to close `workspace`'s reader, if it has one: the demand it is
+    /// running goes on, no other begins, and the fetches behind its reads
+    /// stop. [`Self::close`] ends it.
+    pub fn start_close(&self, workspace: WorkspaceId) {
+        let state = self
             .state
             .lock()
-            .map_err(|_| Arc::new(PortError::Poisoned))?;
-        let pooled = state.pooled.remove(&workspace);
-        if let Some(session) = state.sessions.get(&Some(workspace)).and_then(Clone::clone) {
-            let reader = session.release()?;
-            state.retired_requests = state
-                .retired_requests
-                .saturating_add(session.requests.load(Ordering::Relaxed));
-            state.retired_wait_ns = state
-                .retired_wait_ns
-                .saturating_add(session.wait_ns.load(Ordering::Relaxed));
-            if let Some(reader) = reader.filter(|_| pooled) {
-                if !state.stopping && state.idle.len() < IDLE_READERS {
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(Some(session)) = state.sessions.get(&Some(workspace)) {
+            session.start_close();
+        }
+    }
+    /// Closes `workspace`'s reader. It waits for the one demand that reader
+    /// is running, at most [`CLOSE_WAIT`](super::reader) on PostgreSQL, and
+    /// never with the set locked: every other Workspace takes
+    /// that lock for each demand, mount and close, and a fetch behind this
+    /// one's reads can still be running (layerfs-project#413). Until the
+    /// reader is closed the slot stays taken and the identity refused. A
+    /// second close waits for the first; a failed one leaves the session, and
+    /// its cause, in place.
+    pub fn close(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
+        let lock = || self.state.lock().map_err(|_| Arc::new(PortError::Poisoned));
+        let session = {
+            let mut state = lock()?;
+            match state.sessions.get(&Some(workspace)).and_then(Clone::clone) {
+                Some(session) => session,
+                None => {
+                    state.pooled.remove(&workspace);
+                    if let Some((_, cause)) = state.opening_failures.get(&workspace) {
+                        return Err(cause.clone());
+                    }
+                    state.sessions.remove(&Some(workspace));
+                    return Ok(());
+                }
+            }
+        };
+        let _closer = session
+            .closer
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut reader = session.release()?;
+        {
+            // Taken by the close that ends the session, under its `closer`:
+            // one that waited for it finds neither the mark nor a reader.
+            let mut state = lock()?;
+            let current = state.sessions.get(&Some(workspace));
+            let current = current.and_then(Option::as_ref);
+            if current.is_some_and(|current| Arc::ptr_eq(current, &session))
+                && state.pooled.remove(&workspace)
+                && !state.stopping
+                && state.idle.len() < IDLE_READERS
+            {
+                if let Some(reader) = reader.take() {
                     state.idle.push((session.index, reader));
                 }
             }
         }
-        if let Some((_, cause)) = state.opening_failures.get(&workspace) {
-            return Err(cause.clone());
-        }
-        state.sessions.remove(&Some(workspace));
+        // A reader not kept closes here, before its slot is given back.
+        drop(reader);
+        lock()?.retire(Some(workspace), &session);
         Ok(())
     }
     fn sessions(&self) -> Vec<Arc<ReadSession>> {
@@ -438,28 +498,33 @@ impl ReadSet {
             state.stopping = true;
             state.idle.clear();
         }
-        let sessions = self.sessions();
-        for session in &sessions {
+        let sessions: Vec<_> = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .sessions
+            .iter()
+            .filter_map(|(key, session)| Some((*key, session.clone()?)))
+            .collect();
+        for (_, session) in &sessions {
+            session.start_close();
+        }
+        for (_, session) in &sessions {
+            // One a Workspace is closing now is closed when this returns.
+            let _closer = session
+                .closer
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             let _ = session.close();
         }
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        for session in sessions {
+        for (key, session) in &sessions {
             if session.failure().is_none() {
-                state.retired_requests = state
-                    .retired_requests
-                    .saturating_add(session.requests.load(Ordering::Relaxed));
-                state.retired_wait_ns = state
-                    .retired_wait_ns
-                    .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+                state.retire(*key, session);
             }
         }
-        state.sessions.retain(|_, session| {
-            session
-                .as_ref()
-                .is_none_or(|session| session.failure().is_some())
-        });
     }
 }
