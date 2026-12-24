@@ -102,6 +102,9 @@ pub struct Diagnostics {
     pub chain_members: u64,
     /// Bases located from a member, with no locate.
     pub chain_hinted_bases: u64,
+    /// Always 0: a Save binds no hint, so it verifies none (#1439). Kept only
+    /// because it is a public field.
+    pub chain_verified_bases: u64,
     /// Hints dropped at the walk or at reconstruction.
     pub chain_hint_stale: u64,
     /// Delta roots a read walked without a chain, level by level.

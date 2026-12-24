@@ -264,11 +264,16 @@ pub trait Source {
     fn unpublished(&self, _id: ObjectId) -> bool {
         false
     }
+    /// Whether `id`'s locator came from a chain hint (#758) and is not
+    /// authoritative. Default: never.
+    fn hinted(&self, _id: ObjectId) -> bool {
+        false
+    }
     /// Whether what this source reads for `id` is the Store's own
     /// representation of it, which never changes: not one a chain hint
     /// located, and not an unpublished one (#1409).
     fn settled(&self, id: ObjectId) -> bool {
-        !self.unpublished(id)
+        !self.unpublished(id) && !self.hinted(id)
     }
     /// After a failure a stale hint may have caused on the walk of `chain`
     /// (empty: any walk): drops every hint; true when a hinted locator was on

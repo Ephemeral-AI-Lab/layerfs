@@ -83,6 +83,34 @@ fn stores_and_asks(label: &str, objects: &[FinalizedObject]) -> String {
     seen
 }
 
+/// A wave in flight that is answered with a malformed lost list is refused,
+/// and what the handle held of it is released at once: a reader is not served
+/// the wave's objects while the failed Save is still open. A Save that is
+/// dropped releases everything, so the read comes before the drop.
+#[test]
+fn a_malformed_lost_list_releases_the_held_publication() {
+    let store = Arc::new(MemoryMetadata::default());
+    store.state.lock().unwrap().policy = StoragePolicy::default();
+    store.state.lock().unwrap().malformed_lost = true;
+    let (handle, script) = Peered::new(store.clone());
+    let storage = Storage::new(handle).unwrap();
+    let objects = payloads(600, 0);
+    let save = storage.begin_save().unwrap();
+    let refused = {
+        let mut sink = save.captured_sink();
+        objects
+            .iter()
+            .any(|object| sink.accept(object.clone()).is_err())
+    };
+    assert!(refused, "no wave was refused");
+    assert!(script.sent.load(Ordering::SeqCst) > 0, "no wave was sent");
+    let error = save.take_failure().unwrap().to_string();
+    assert!(error.contains("registration lost identities"), "{error}");
+    let read = storage.reader().unwrap().read_objects(&[objects[0].id()]);
+    assert!(read.is_err(), "the held publication still serves an object");
+    drop(save);
+}
+
 /// Edits of files stored before this Save, among unlike files.
 #[test]
 fn edits_of_stored_files() {

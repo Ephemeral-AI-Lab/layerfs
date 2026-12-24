@@ -172,6 +172,9 @@ impl Source for WaveSource<'_> {
     fn unpublished(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_some() || self.fetch.unpublished(id)
     }
+    fn hinted(&self, id: ObjectId) -> bool {
+        self.packer.location(id).is_none() && self.fetch.hinted(id)
+    }
     fn settled(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_none() && self.fetch.settled(id)
     }
