@@ -55,6 +55,7 @@ pub struct Overlay {
     /// Tickets issued by the running atomic job, withdrawn if it fails.
     pub(crate) issued: RefCell<Vec<i64>>,
     pub(super) profile: DatabaseProfile,
+    pub(crate) pager_kib: Cell<u32>,
     pub(super) allocation: crate::backing::physical::Allocation,
 }
 /// An atomic job starts its SQLite transaction at its first writing statement.

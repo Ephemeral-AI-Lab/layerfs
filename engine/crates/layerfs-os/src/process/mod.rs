@@ -36,3 +36,9 @@ pub use inherit::close_inherited;
 pub use linux::{boot, processes, stat};
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
+
+mod memory;
+pub use memory::{
+    memory_info, parse_linux_meminfo, pressure_from_darwin_level, pressure_from_ratio, MemoryInfo,
+    MemoryPressure, PressureMonitor, PressureWake,
+};

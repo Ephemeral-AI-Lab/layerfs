@@ -353,3 +353,35 @@ fn rolled_back_first_write_restores_empty_overlay_hint() {
     db.release_base_source(source).unwrap();
     db.close().unwrap();
 }
+
+#[test]
+fn dynamic_cache_resize_and_release_do_not_mark_overlay_written() {
+    let dir = crate::support::fixture::Temp::new();
+    let config = ProfileConfig {
+        pager_kib: 4096,
+        ..ProfileConfig::default()
+    };
+    let db = Overlay::create(&dir.0.join("overlay.sqlite"), config).unwrap();
+    assert_eq!(db.pager_kib(), 4096);
+    assert_eq!(db.query_cache_size().unwrap(), -4096);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(65536).unwrap();
+    assert_eq!(db.pager_kib(), 65536);
+    assert_eq!(db.query_cache_size().unwrap(), -65536);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(512).unwrap();
+    assert_eq!(db.pager_kib(), 512);
+    assert_eq!(db.query_cache_size().unwrap(), -512);
+    assert!(!db.overlay_write_seen());
+
+    db.set_pager_kib(0).unwrap();
+    assert_eq!(db.pager_kib(), 1);
+    assert_eq!(db.query_cache_size().unwrap(), -1);
+    assert!(!db.overlay_write_seen());
+
+    db.release_cache_memory().unwrap();
+    assert_eq!(db.pager_kib(), 1);
+    assert!(!db.overlay_write_seen());
+}

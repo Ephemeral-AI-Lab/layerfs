@@ -38,6 +38,171 @@ fn sysctl(name: &str, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(size.min(buffer.len()))
 }
 
+fn sysctl_uint(name: &str) -> Option<u64> {
+    let mut buffer = [0u8; 8];
+    let len = sysctl(name, &mut buffer).ok()?;
+    match len {
+        8 => Some(u64::from_ne_bytes(buffer)),
+        4 => Some(u64::from(u32::from_ne_bytes([
+            buffer[0], buffer[1], buffer[2], buffer[3],
+        ]))),
+        _ => None,
+    }
+}
+
+fn sysctl_i32(name: &str) -> Option<i32> {
+    let mut buffer = [0u8; 4];
+    let len = sysctl(name, &mut buffer).ok()?;
+    (len == 4).then(|| i32::from_ne_bytes(buffer))
+}
+
+/// Samples macOS physical RAM, reclaimable/free page budget, and VM pressure.
+pub(super) fn host_memory_info() -> Option<super::memory::MemoryInfo> {
+    let total_bytes = sysctl_uint("hw.memsize")?;
+    let page_size = sysctl_uint("vm.pagesize").filter(|&p| p > 0)?;
+    let free = sysctl_uint("vm.page_free_count").unwrap_or(0);
+    let external = sysctl_uint("vm.page_pageable_external_count").unwrap_or(0);
+    let purgeable = sysctl_uint("vm.page_purgeable_count").unwrap_or(0);
+    let available_bytes = free
+        .saturating_add(external)
+        .saturating_add(purgeable)
+        .saturating_mul(page_size)
+        .min(total_bytes);
+    let level = sysctl_i32("kern.memorystatus_vm_pressure_level").unwrap_or(1);
+    let pressure = super::memory::pressure_from_darwin_level(level);
+    Some(super::memory::MemoryInfo {
+        total_bytes,
+        available_bytes,
+        pressure,
+    })
+}
+
+const PRESSURE_MASK: usize = 0x01 | 0x02 | 0x04;
+const DISPATCH_QUEUE_PRIORITY_DEFAULT: libc::c_long = 0;
+
+#[repr(C)]
+struct DispatchSourceTypeS {
+    _opaque: [u8; 0],
+}
+
+extern "C" {
+    static _dispatch_source_type_memorypressure: DispatchSourceTypeS;
+    fn dispatch_get_global_queue(
+        identifier: libc::c_long,
+        flags: libc::uintptr_t,
+    ) -> *mut libc::c_void;
+    fn dispatch_source_create(
+        source_type: *const DispatchSourceTypeS,
+        handle: libc::uintptr_t,
+        mask: libc::uintptr_t,
+        queue: *mut libc::c_void,
+    ) -> *mut libc::c_void;
+    fn dispatch_set_context(object: *mut libc::c_void, context: *mut libc::c_void);
+    fn dispatch_source_set_event_handler_f(
+        source: *mut libc::c_void,
+        handler: extern "C" fn(*mut libc::c_void),
+    );
+    fn dispatch_source_set_cancel_handler_f(
+        source: *mut libc::c_void,
+        handler: extern "C" fn(*mut libc::c_void),
+    );
+    fn dispatch_source_get_data(source: *mut libc::c_void) -> libc::uintptr_t;
+    fn dispatch_source_cancel(source: *mut libc::c_void);
+    fn dispatch_resume(object: *mut libc::c_void);
+    fn dispatch_release(object: *mut libc::c_void);
+}
+
+struct PressureContext {
+    source: *mut libc::c_void,
+    signal: std::sync::Arc<super::memory::PressureSignal>,
+}
+
+#[allow(unsafe_code)]
+extern "C" fn on_memory_pressure(raw: *mut libc::c_void) {
+    // SAFETY: `raw` points to a heap-allocated `PressureContext` installed by
+    // `DarwinPressureSource::new` and freed only in `on_memory_pressure_cancel`
+    // strictly after libdispatch has drained all event handlers.
+    let ctx = unsafe { &*(raw as *const PressureContext) };
+    // SAFETY: `ctx.source` is the active libdispatch memorypressure source
+    // invoking this handler.
+    let bits = unsafe { dispatch_source_get_data(ctx.source) };
+    let pressure = super::memory::pressure_from_darwin_level(bits as i32);
+    ctx.signal.notify_pressure(pressure);
+}
+
+#[allow(unsafe_code)]
+extern "C" fn on_memory_pressure_cancel(raw: *mut libc::c_void) {
+    // SAFETY: `raw` was produced by `Box::into_raw` in
+    // `DarwinPressureSource::new`; libdispatch runs this cancel handler at
+    // most once after all event handlers complete.
+    drop(unsafe { Box::from_raw(raw as *mut PressureContext) });
+}
+
+/// macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` subscription forwarding kernel
+/// pressure transitions to a `PressureSignal`.
+pub(super) struct DarwinPressureSource {
+    source: *mut libc::c_void,
+}
+
+// SAFETY: libdispatch source handles are thread-safe reference-counted kernel
+// objects; `DarwinPressureSource` only cancels and releases its own handle on
+// Drop.
+#[allow(unsafe_code)]
+unsafe impl Send for DarwinPressureSource {}
+// SAFETY: `DarwinPressureSource` holds an immutable thread-safe dispatch
+// source handle with no interior unsynchronized mutation.
+#[allow(unsafe_code)]
+unsafe impl Sync for DarwinPressureSource {}
+
+impl DarwinPressureSource {
+    #[allow(unsafe_code)]
+    pub(super) fn new(signal: std::sync::Arc<super::memory::PressureSignal>) -> io::Result<Self> {
+        // SAFETY: `dispatch_get_global_queue(0, 0)` returns the process-wide
+        // default concurrent queue; all C dispatch calls below check `null` on
+        // `source` before configuring or resuming it.
+        unsafe {
+            let queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+            if queue.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dispatch_get_global_queue returned null",
+                ));
+            }
+            let source = dispatch_source_create(
+                &_dispatch_source_type_memorypressure,
+                0,
+                PRESSURE_MASK,
+                queue,
+            );
+            if source.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "dispatch_source_create(MEMORYPRESSURE) returned null",
+                ));
+            }
+            let ctx = Box::into_raw(Box::new(PressureContext { source, signal }));
+            dispatch_set_context(source, ctx.cast());
+            dispatch_source_set_event_handler_f(source, on_memory_pressure);
+            dispatch_source_set_cancel_handler_f(source, on_memory_pressure_cancel);
+            dispatch_resume(source);
+            Ok(Self { source })
+        }
+    }
+}
+
+impl Drop for DarwinPressureSource {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.source` is an active retained dispatch source created in
+        // `Self::new`; cancelling triggers `on_memory_pressure_cancel` to free
+        // `PressureContext`, and `dispatch_release` balances our retain.
+        unsafe {
+            dispatch_source_cancel(self.source);
+            dispatch_release(self.source);
+        }
+    }
+}
+
 fn invalid(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }

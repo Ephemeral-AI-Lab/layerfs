@@ -51,3 +51,12 @@ pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
     }
     Ok(table)
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn host_memory_info() -> Option<super::memory::MemoryInfo> {
+    use std::io::Read;
+    let file = std::fs::File::open("/proc/meminfo").ok()?;
+    let mut text = String::new();
+    file.take(16 * 1024).read_to_string(&mut text).ok()?;
+    super::memory::parse_linux_meminfo(&text)
+}

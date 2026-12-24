@@ -53,6 +53,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 | Routes the first record | `InitialRecord::decode` chooses `Control(Call)` or `Install(StoreManifest)` by magic; anything else is refused with no fallback | [`initial_record.rs`](../../../../engine/crates/layerfs-protocol/src/initial_record.rs) |
 | Resolves names with a deadline | `resolve_within` / `resolve_all_within`: numeric IPs directly; otherwise one `getent ahosts` (Linux; in a Sandbox with the runtime layer, `LAYERFS_SANDBOX_RUNTIME`, the bundle's `getent` run by the bundle's loader) or `dscacheutil` (macOS) child, output at most 64 KiB, killed and reaped on every exit; `TimedOut` at the deadline; no shell, no retry, no resolver thread | [`network.rs`](../../../../engine/crates/layerfs-os/src/network.rs) |
 | Names a local process | `LocalProcess { pid, start, boot }` (Linux, macOS) | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
+| Reads host memory and kernel pressure | `memory_info` and `PressureMonitor` (`sysctl` + libdispatch `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` on macOS, `/proc/meminfo` + condvar on Linux) | [`process/memory.rs`](../../../../engine/crates/layerfs-os/src/process/memory.rs), [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`process/linux.rs`](../../../../engine/crates/layerfs-os/src/process/linux.rs) |
 
 ### Control records
 
