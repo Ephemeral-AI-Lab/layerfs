@@ -115,7 +115,8 @@ runs `namespaces` Sandboxes inside it, as a VM's worker does.
           cgroup root into /sys/fs/cgroup/layerfs-worker, then
           "+memory +pids" to the root's cgroup.subtree_control);
           echo $$ > /layerfs/state/worker.pid; wait
-          <= 60 s for the secret;
+          <= 60 s for the secret; export GLIBC_TUNABLES (the worker's
+          heap limits);
           exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1
    macOS: docker port <vm> 7070/tcp -> host port
    docker exec: write /layerfs/state/secret (0600, stdin); ready <= 60 s

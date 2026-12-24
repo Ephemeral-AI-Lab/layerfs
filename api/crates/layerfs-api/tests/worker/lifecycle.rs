@@ -28,12 +28,14 @@ fn a_worker_serves_with_the_incarnation_the_host_persisted() {
     let address = listener.local_addr().unwrap();
     let served = root.clone();
     let token = "p1:worker:0000000000000001:aa";
+    let (ended, ends) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         layerfs_api::worker::serve::serve_with_incarnation(
             listener,
             "s".to_owned(),
             served,
             Some(token.to_owned()),
+            move || ended.send(()).unwrap(),
         )
     });
     let endpoint = Endpoint {
@@ -50,6 +52,15 @@ fn a_worker_serves_with_the_incarnation_the_host_persisted() {
     }
     let answered = answered.expect("the worker answers");
     assert_eq!(answered.get_text("incarnation"), Some(token));
+    // told of the operation it answered, not of a connection it denied
+    let wait = std::time::Duration::from_secs(5);
+    ends.recv_timeout(wait).unwrap();
+    let mut wrong = endpoint.clone();
+    wrong.secret = "other".to_owned();
+    ping(&wrong).unwrap_err();
+    ping(&endpoint).unwrap();
+    ends.recv_timeout(wait).unwrap();
+    assert!(ends.try_recv().is_err());
     // the same value was durable before the first request was served
     let recorded = layerfs_home::disk::read_record(&root.join("worker-incarnation.json"))
         .expect("the worker's incarnation record is readable")

@@ -114,7 +114,7 @@ pub fn service(
     export: Option<&Arc<ExportServing>>,
     serial_low_water: u64,
     overlay: &str,
-    quiet: &Arc<super::trim::Quiet>,
+    quiet: &Arc<layerfs_os::process::heap::Quiet>,
 ) -> Arc<Service> {
     let quiet = quiet.clone();
     store.on_read_pause(move || quiet.note());

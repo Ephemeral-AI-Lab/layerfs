@@ -42,6 +42,7 @@
 //! launcher's.
 use crate::network::pool::{Ipv4Net, LINK_PREFIX};
 use crate::{Bind, RuntimeError};
+use layerfs_os::process::heap;
 use std::{
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
@@ -61,47 +62,18 @@ const NETWORK: &str = "network";
 /// The key of the optional resolver line.
 const RESOLVER: &str = "resolver";
 
-/// The fewest glibc arenas a daemon is limited to.
-const ARENAS: usize = 8;
-/// A block this large or larger is mapped on its own.
-const MAPPED: usize = 8 << 20;
-/// Free memory at the end of an arena's heap goes back once it is this large.
-const TRIMMED: usize = 512 << 10;
-/// How many freed blocks of one size a thread keeps for its next requests.
-const KEPT: usize = 16;
-
 /// The daemon's glibc allocator limits, given to the daemon's process alone (a
 /// command's environment is cleared).
 ///
-/// One arena per processor and at least [`ARENAS`], where glibc allows eight
+/// One arena per processor and at least [`heap::ARENAS`], where glibc allows eight
 /// per processor: memory a thread frees then serves other threads instead of
 /// staying in one of dozens of arenas. Fewer costs speed: with eight busy
 /// Workspaces on eight processors, two arenas doubled the time of the same
-/// Commits and four added a fifth. And a fixed `mmap` threshold of
-/// [`MAPPED`], so a block that large (an encode region the pool no longer
-/// keeps) goes back to the machine when freed; left alone glibc raises the
-/// threshold past such a block once one is freed and keeps every later one.
-///
-/// Setting that threshold also stops glibc from moving the trim threshold,
-/// which stays at 128 KiB, less than the buffer of one 128 KiB read: where such
-/// a buffer lies at the end of an arena's heap, each request gave its memory
-/// back and faulted it in again, up to a third more instructions for reading a
-/// changed file. Whether it lies there is chance, different for each daemon.
-/// [`TRIMMED`] keeps it, and is the most an idle arena's heap keeps at its end.
-///
-/// And [`KEPT`] freed blocks of one size (up to 1 KiB) for each thread, where
-/// glibc keeps seven: a change of an overlay asks for four blocks of 1 KiB for
-/// each page it changes, SQLite's journal in memory, and frees them together,
-/// 12 to 20 for a write of 4 KiB. Each one past the kept ones goes through the
-/// arena. More of them save little more and cost memory: with 32, eight busy
-/// Workspaces kept 7 MiB more than with seven.
+/// Commits and four added a fifth. The other limits are every such process's
+/// ([`heap::allocator_limits`]).
 pub(crate) fn allocator_limits() -> String {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    let arenas = processors.max(ARENAS);
-    format!(
-        "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold={MAPPED}:\
-         glibc.malloc.trim_threshold={TRIMMED}:glibc.malloc.tcache_count={KEPT}"
-    )
+    heap::allocator_limits(processors.max(heap::ARENAS))
 }
 
 /// A Sandbox's network as its spec names it.
