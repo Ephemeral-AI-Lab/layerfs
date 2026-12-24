@@ -62,6 +62,10 @@ pub struct Overlay {
     pub(crate) issued: RefCell<Vec<i64>>,
     pub(super) profile: DatabaseProfile,
     pub(super) allocation: crate::backing::physical::Allocation,
+    /// The thread that hashes appended windows of followed files off the
+    /// WRITE (`generation/captured/hashing.rs`). Declared last: the open
+    /// state, which holds the followed files, drops before it is joined.
+    pub(crate) digest_worker: crate::generation::captured::hashing::Worker,
 }
 /// An atomic job starts its SQLite transaction at its first writing statement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

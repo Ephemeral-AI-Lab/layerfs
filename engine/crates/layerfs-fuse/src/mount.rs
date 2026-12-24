@@ -299,8 +299,15 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         1
     };
     let refused = |_| io::Error::new(io::ErrorKind::Unsupported, "kernel profile limit refused");
-    let window = layerfs_overlay::READ_WINDOW as u32;
-    config.set_max_write(window).map_err(refused)?;
+    // A WRITE carries up to one engine write window (256 KiB), so a 256 KiB
+    // `write(2)` at a page-aligned offset is one request and one job, not
+    // two. The library derives `max_pages` from the larger of the two
+    // limits. Read-ahead stays one read window.
+    let (write, window) = (
+        layerfs_overlay::WRITE_WINDOW as u32,
+        layerfs_overlay::READ_WINDOW as u32,
+    );
+    config.set_max_write(write).map_err(refused)?;
     config.set_max_readahead(window).map_err(refused)?;
     config
         .set_max_background(background)
@@ -320,7 +327,7 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         abi: config.kernel_abi(),
         offered,
         selected,
-        max_write: window,
+        max_write: write,
         max_readahead: window,
         max_background: background,
         congestion_threshold: background,
