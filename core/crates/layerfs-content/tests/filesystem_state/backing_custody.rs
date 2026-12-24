@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use layerfs_content::filesystem::construction::reference_count::backing::{
-    FileBacking, OrderingBacking,
+    FileBacking, LazyFileBacking, OrderingBacking,
 };
 use layerfs_content::ContentError;
 use support::filesystem::TempDir;
@@ -219,4 +219,137 @@ fn a_released_run_takes_no_further_rows() {
     assert_eq!(backing.held_bytes(), 0);
     assert!(!backing.owns_storage());
     assert!(!backing.cleanup_failed());
+}
+
+#[test]
+fn lazy_file_backing_defers_dir_until_spill_and_cleans_up() {
+    let parent = TempDir::new("lazy-backing-parent");
+    let unused_dir = parent.path().join("ord-unused");
+    let mut unused = LazyFileBacking::new(&unused_dir);
+    assert_eq!(unused.held_bytes(), 0);
+    assert!(unused.capacity_bytes().is_some());
+    unused.release().expect("unused release");
+    assert!(
+        !unused_dir.exists(),
+        "unused lazy backing must not create scratch dir"
+    );
+    drop(unused);
+    assert!(!unused_dir.exists());
+
+    let spilled_dir = parent.path().join("ord-spilled");
+    let mut spilled = LazyFileBacking::new(&spilled_dir);
+    let mut run = spilled.create_run().expect("spilled run");
+    assert!(spilled_dir.is_dir(), "spill creates scratch dir lazily");
+    run.append(&[9; 64]).expect("append");
+    run.flush().expect("flush");
+    assert_eq!(spilled.held_bytes(), 64);
+    drop(run);
+    spilled.release().expect("spilled release");
+    assert_eq!(spilled.held_bytes(), 0);
+    assert!(
+        !spilled_dir.exists(),
+        "released lazy backing must remove its scratch dir"
+    );
+
+    let dropped_dir = parent.path().join("ord-dropped");
+    let mut dropped = LazyFileBacking::new(&dropped_dir);
+    let run = dropped.create_run().expect("dropped run");
+    assert!(dropped_dir.is_dir());
+    drop(run);
+    drop(dropped);
+    assert!(
+        !dropped_dir.exists(),
+        "dropping un-released lazy backing must remove its scratch dir"
+    );
+}
+
+#[test]
+fn lazy_file_backing_reports_directory_cleanup_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = TempDir::new("lazy-backing-dir-cleanup");
+    let directory = parent.path().join("ord-cleanup");
+    let mut backing = LazyFileBacking::new(&directory);
+    let run = backing.create_run().expect("run");
+    drop(run);
+
+    let foreign = directory.join("foreign");
+    std::fs::create_dir(&foreign).expect("foreign directory");
+    std::fs::write(foreign.join("kept"), b"kept").expect("foreign file");
+    let mut permissions = std::fs::metadata(&directory)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o555);
+    std::fs::set_permissions(&directory, permissions).expect("read-only directory");
+
+    let outcome = backing.release();
+    let cleanup_failed = backing.cleanup_failed();
+    let remained = directory.exists();
+
+    let mut permissions = std::fs::metadata(&directory)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&directory, permissions).expect("restore directory access");
+
+    assert_eq!(
+        outcome,
+        Err(ContentError::ResourceUnavailable {
+            what: "ordering run cleanup"
+        }),
+        "directory cleanup failure must fail release"
+    );
+    assert!(cleanup_failed, "directory cleanup failure must be visible");
+    assert!(remained, "the failed cleanup must retain the directory");
+}
+
+#[test]
+fn a_failed_lazy_release_is_final_for_drop() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = TempDir::new("lazy-backing-failed-drop");
+    let directory = parent.path().join("ord-cleanup");
+    let mut backing = LazyFileBacking::new(&directory);
+    let run = backing.create_run().expect("run");
+    drop(run);
+    let foreign = directory.join("foreign");
+    std::fs::create_dir(&foreign).expect("foreign directory");
+    std::fs::write(foreign.join("kept"), b"kept").expect("foreign file");
+    let mut permissions = std::fs::metadata(&directory)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o555);
+    std::fs::set_permissions(&directory, permissions).expect("read-only directory");
+    assert!(backing.release().is_err(), "directory cleanup must fail");
+    let mut permissions = std::fs::metadata(&directory)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&directory, permissions).expect("restore directory access");
+
+    drop(backing);
+    assert!(
+        directory.exists(),
+        "a failed release must not be replayed on drop"
+    );
+
+    let caller = parent.path().join("ord-caller");
+    std::fs::create_dir(&caller).expect("caller directory");
+    std::fs::write(caller.join("marker"), b"caller").expect("caller file");
+    let mut backing = LazyFileBacking::new(&caller);
+    let run = backing.create_run().expect("run");
+    let run_path = run_files(&caller).into_iter().next().expect("run file");
+    std::fs::remove_file(&run_path).expect("remove run file");
+    std::fs::create_dir(&run_path).expect("block run removal");
+    assert!(backing.release().is_err(), "run cleanup must fail");
+    std::fs::remove_dir(&run_path).expect("restore run path");
+    std::fs::write(&run_path, b"retained").expect("retained run file");
+
+    drop(run);
+    drop(backing);
+    assert!(caller.join("marker").exists(), "caller content stays");
+    assert!(
+        run_path.exists(),
+        "a failed release is not replayed on drop"
+    );
 }

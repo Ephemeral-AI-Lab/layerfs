@@ -113,7 +113,7 @@ references belong to [Objects](../objects/README.md).
 | Ordering record | fixed 96 bytes: serial, version, tag (1 new-inode count, 2 effect total), length, value flag, tally, optional 73-byte value, reserved zeros | [`record.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/record.rs) |
 | Pending map | at most `maximum_pending_records` rows in memory | [`runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs) |
 | Runs | sorted spilled batches merged into tiers; the newer row wins on equal keys; at most 32 tiers | [`runs.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/runs.rs), [`merge.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/merge.rs) |
-| Ordering backing | caller-supplied run storage with one byte account, released exactly once; `FileBacking` is the local implementation | [`backing.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/backing.rs) |
+| Ordering backing | caller-supplied run storage with one byte account, released exactly once; `FileBacking` and `LazyFileBacking` are the local implementations | [`backing.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/backing.rs) |
 | Indexed state | with backed serial state, the same meanings in caller records instead of runs | [`reduce.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count_index/reduce.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/operation.rs) |
 
 ## statistics.rs
