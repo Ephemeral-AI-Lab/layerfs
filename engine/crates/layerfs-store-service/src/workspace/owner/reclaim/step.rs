@@ -40,6 +40,24 @@ pub fn due(shared: &Shared, state: &State) -> bool {
     !shared.deferred.load(Ordering::Acquire)
         && serving(shared, state).is_some_and(Overlay::maintenance_pending)
 }
+/// Before a capture: maintenance that stopped because the disk was full may
+/// go on, since there may be room again and a capture can wait for nothing
+/// else than its next step. That step was rolled back as a whole, so the
+/// queue is what it was, and the reclaim thread takes the same item when the
+/// capture hands the queue over. A capture asks once, before it waits: a step
+/// refused again is retained again and ends the capture. Every other failure
+/// stays, and so does this one in an engine that has closed itself since, or
+/// while an unmount holds the queue and no step would run.
+pub fn ask_again(shared: &Shared, state: &mut State) {
+    let full = |cause: &Arc<OverlayError>| cause.is_no_space();
+    let open = |db: &Overlay| !db.quarantined();
+    if state.maintenance_error.as_ref().is_some_and(full)
+        && state.db.as_deref().is_some_and(open)
+        && shared.held.load(Ordering::Acquire) == 0
+    {
+        state.maintenance_error = None;
+    }
+}
 /// Whether a mutation runs the queue before itself: work is ready and the
 /// file has little room to grow. What a deferred job left counts too, and
 /// what forgotten files still hold, since the space is needed now. A space
@@ -74,7 +92,8 @@ pub fn make_room<'a>(
 }
 /// Runs one step of a `due` Workspace. Returns whether it progressed, and the
 /// detached reply allocations the caller drops after the lock. A failed step
-/// is retained as the maintenance failure and never repeated.
+/// is retained as the maintenance failure and no step follows it, unless it
+/// was refused for lack of space and a capture asks again (`ask_again`).
 pub fn step(state: &mut State) -> (bool, OpenDisposals) {
     let State {
         db: Some(db),

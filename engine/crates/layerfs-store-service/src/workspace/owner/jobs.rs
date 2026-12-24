@@ -37,7 +37,7 @@ pub enum OwnerError {
     Stopped,
     Retained(Arc<OwnerError>),
     /// The retained maintenance failure, refusing a capture whose fold-back
-    /// can no longer run.
+    /// has stopped. One for lack of space is tried again by the next capture.
     MaintenanceStopped(Arc<OverlayError>),
     Attempted(Box<WorkspaceCallFailure>),
     AdmissionFull,
@@ -518,6 +518,9 @@ impl<'a> Admitted<'a> {
         if drain && class == ServiceClass::Mutation {
             state = step::make_room(shared, state).map_err(|_| OwnerError::Stopped)?;
         }
+        if matches!(ready, Some(Readiness::Capture)) {
+            step::ask_again(shared, &mut state);
+        }
         // A waiting Capture or known install owns a finite frontier: mutations
         // and source acquisitions that arrive later wait behind it here, before
         // any effect, so sustained traffic cannot keep extending what it awaits.
@@ -582,7 +585,7 @@ impl<'a> Admitted<'a> {
             let frontier = matches!(observed_ready, Ok(Err(true)));
             let refused = match observed_ready {
                 // A capture behind a fold-back: only a step ends that wait,
-                // and no step runs after a failed one.
+                // and none runs after one that failed since the capture came.
                 Ok(Err(false)) => state
                     .maintenance_error
                     .clone()
