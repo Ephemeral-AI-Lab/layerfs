@@ -292,6 +292,11 @@ pub(crate) fn rows_of(session: &mut Session, daemon: &Id) -> Result<Vec<Row>, Bo
             by: daemon.clone(),
             status: Status::Error,
         }))),
+        // the reserved slot serves no Workspace list, so none is asked for
+        DaemonPhase::Recovery => Err(Box::new(unchecked(
+            Reason::Busy,
+            "other calls hold every ordinary control slot of its daemon",
+        ))),
         _ => Err(Box::new(unchecked(
             Reason::Busy,
             "its daemon is still starting",

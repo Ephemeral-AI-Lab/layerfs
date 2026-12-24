@@ -1,0 +1,326 @@
+//! A daemon whose ordinary control slots are all taken, as separate caller
+//! processes meet it: a call waits its turn, inside its own time limit, and
+//! is then served whole; one that gets no turn is refused as not attempted.
+//!
+//! The daemon keeps one reserved slot beside its ordinary ones. It serves
+//! one request of the recovery set and is then closed, so a caller must
+//! never take it for an ordinary connection: 16 `workspace commit` at once
+//! did, and 1 to 8 of them ended "the request was sent; its outcome is not
+//! known" at their second request, with nothing done for them.
+//!
+//! The daemon is the actual executable with an installed Store. Each `Dial`
+//! stands for one caller process.
+#![cfg(target_os = "linux")]
+#[path = "../support/daemon_binary.rs"]
+mod daemon_binary;
+#[allow(dead_code)]
+#[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
+mod support;
+use layerfs_history::{CommitOutcome, WorkspaceId};
+use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken, OPERATION};
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::{
+    duplex,
+    provision::daemon_setup::{DaemonLimits, DaemonSetup},
+    DaemonStore, KernelRoute,
+};
+use layerfs_sandbox::internal::{workspace, Control};
+use layerfs_sandbox::route::daemon::channel::operator;
+use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial, Heard};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// The daemon's ordinary slots; the reserved one is beside them.
+const SLOTS: u16 = 2;
+/// How long a caller that is to get its turn may wait for it.
+const WAIT: Duration = Duration::from_secs(20);
+/// How long a caller that is to get none waits.
+const SHORT: Duration = Duration::from_millis(600);
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A ready daemon with one Workspace bound and every ordinary slot free.
+struct Daemon {
+    process: Process,
+    fixture: support::Fixture,
+    dial: Dial,
+    token: WorkspaceToken,
+}
+
+impl Daemon {
+    fn start(label: &str) -> Self {
+        let fixture = support::Fixture::new(label, None);
+        fs::set_permissions(&fixture.directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let within = |name: &str| fixture.directory.join(name).to_str().unwrap().to_owned();
+        let setup = DaemonSetup {
+            listen: "127.0.0.1:0".into(),
+            private_key: support::SERVER_PRIVATE,
+            control_peer: duplex::public_key(&support::CLIENT_PRIVATE).unwrap(),
+            // nothing is mounted: this route needs no device and no root
+            route: KernelRoute::Nfs,
+            overlay: within("overlay/overlay.sqlite"),
+            mounts: within("mounts"),
+            command_uid: 65534,
+            command_gid: 65534,
+            limits: DaemonLimits {
+                connections: SLOTS,
+                handshake_ms: 5_000,
+                idle_ttl_ms: 60_000,
+                request_deadline_ms: 60_000,
+                cache_bytes: 1024 * 1024,
+                namespaces: 8,
+                pager_kib: 1024,
+                serial_low_water: 0,
+            },
+            store: DaemonStore::Sqlite {
+                locator: fixture.project.manifest.locator.clone(),
+                install: None,
+            },
+            idle_exit: None,
+        };
+        let config = fixture.directory.join("daemon.config");
+        fs::write(&config, setup.encode().unwrap()).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let log = File::create(fixture.directory.join("daemon.stderr")).unwrap();
+        let mut process = Process(
+            Command::new(daemon_binary::path())
+                .arg("--config")
+                .arg(&config)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = process.0.stdout.take().unwrap();
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(stdout.take(256)).read_line(&mut line);
+            let _ = send.send(read.map(|_| line));
+        });
+        let line = receive.recv_timeout(Duration::from_secs(10));
+        let endpoint: SocketAddr = (line.unwrap().unwrap())
+            .strip_prefix("LAYERFS_DAEMON_LISTEN ")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stream = TcpStream::connect_timeout(&endpoint, Duration::from_secs(5)).unwrap();
+        let peer = duplex::public_key(&support::SERVER_PRIVATE).unwrap();
+        let mut channel =
+            duplex::initiate(support::socket(stream), &support::CLIENT_PRIVATE, peer).unwrap();
+        layerfs_sandbox::internal::install(&fixture.project, &mut channel).unwrap();
+        let mut control = Control::new(channel);
+        let ready = control.call(Request::Hello(HelloRequest {
+            expected_instance: None,
+            wait_for_store: true,
+        }));
+        let Reply::Hello(status) = ready.unwrap() else {
+            panic!("no Hello answer");
+        };
+        let id = WorkspaceId::from_authority([88; 32]).unwrap();
+        let bound = workspace(&mut control)
+            .bind(id, fixture.project.branch.branch.id)
+            .unwrap();
+        end(control);
+        Self {
+            process,
+            fixture,
+            dial: Dial {
+                endpoint,
+                secret: support::CLIENT_PRIVATE,
+                peer,
+                instance: status.instance,
+            },
+            token: bound.token,
+        }
+    }
+
+    /// One connection on each ordinary slot, each served once so that it is
+    /// known to be an ordinary one.
+    fn fill(&self) -> Vec<Control> {
+        (0..SLOTS)
+            .map(|_| {
+                let mut control = self.dial.open_waiting(WAIT).unwrap();
+                for _ in 0..2 {
+                    workspace(&mut control).status(self.token).unwrap();
+                }
+                control
+            })
+            .collect()
+    }
+
+    fn stop(self) {
+        drop(self.process);
+        self.fixture.cleanup();
+    }
+}
+
+fn end(mut control: Control) {
+    assert_eq!(
+        control.call(Request::EndSession).unwrap(),
+        Reply::SessionEnded
+    );
+}
+
+/// What one `workspace commit` process asks of the daemon: the status of a
+/// Workspace on record, twice, then its Commit.
+fn commit(control: &mut Control, token: WorkspaceToken) -> CommitOutcome {
+    for _ in 0..2 {
+        workspace(control).status(token).unwrap();
+    }
+    workspace(control).commit(token).unwrap()
+}
+
+/// Refused for want of a slot, nothing attempted and a later call safe.
+fn not_attempted(refusal: &SdkRefusal) {
+    assert_eq!(refusal.code, "Capacity", "{refusal:?}");
+    assert!(refusal.detail.get_bool("retryable"), "{refusal:?}");
+    assert!(!refusal.detail.get_bool("attempted"), "{refusal:?}");
+    let admission = refusal.detail.get_text("admission");
+    assert_eq!(admission, Some("no-pool-slot"), "{refusal:?}");
+    assert!(
+        refusal.message.contains("not admitted"),
+        "{}",
+        refusal.message
+    );
+}
+
+#[test]
+fn a_caller_waits_for_an_ordinary_slot_and_is_then_served_whole() {
+    let daemon = Daemon::start("full-pool-waits");
+    let mut held = daemon.fill();
+    let (dial, token) = (daemon.dial.clone(), daemon.token);
+    let (sent, admitted) = mpsc::channel();
+    let caller = thread::spawn(move || {
+        let mut control = dial.open_waiting(WAIT).unwrap();
+        sent.send(()).unwrap();
+        let outcome = commit(&mut control, token);
+        end(control);
+        outcome
+    });
+    // its turn has not come while both ordinary slots are taken
+    let early = admitted.recv_timeout(SHORT);
+    end(held.pop().unwrap());
+    let outcome = caller.join().expect("the caller is served whole");
+    assert!(matches!(outcome, CommitOutcome::UpToDate { .. }));
+    assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+    drop(held);
+    daemon.stop();
+}
+
+#[test]
+fn many_callers_at_once_are_all_served() {
+    let daemon = Daemon::start("full-pool-many");
+    let start = std::sync::Arc::new(std::sync::Barrier::new(12));
+    let callers: Vec<_> = (0..12)
+        .map(|_| {
+            let (dial, token, start) = (daemon.dial.clone(), daemon.token, start.clone());
+            thread::spawn(move || {
+                start.wait();
+                // as a process does: one look first, whose connection it
+                // keeps when it can
+                let mut control = match dial.hello_kept(WAIT) {
+                    (Heard::Answered(_), Some(control)) => control,
+                    (Heard::Answered(_), None) => dial.open_waiting(WAIT).unwrap(),
+                    (heard, _) => panic!("{heard:?}"),
+                };
+                for _ in 0..8 {
+                    workspace(&mut control).status(token).unwrap();
+                }
+                end(control);
+            })
+        })
+        .collect();
+    let failed = (callers.into_iter())
+        .filter_map(|caller| caller.join().err())
+        .count();
+    assert_eq!(failed, 0, "of 12 callers");
+    daemon.stop();
+}
+
+#[test]
+fn a_caller_whose_turn_does_not_come_is_refused_as_not_attempted() {
+    let daemon = Daemon::start("full-pool-refused");
+    let held = daemon.fill();
+    let started = Instant::now();
+    let refusal = (daemon.dial.open_waiting(SHORT).err()).expect("no ordinary slot is free");
+    not_attempted(&refusal);
+    let waited = started.elapsed();
+    assert!(waited >= SHORT, "{waited:?}");
+    assert!(waited < SHORT + Duration::from_secs(3), "{waited:?}");
+    drop(held);
+    daemon.stop();
+}
+
+/// A process that holds a connection takes turns on it instead of adding
+/// the reserved slot's to its pool.
+#[test]
+fn a_process_that_holds_a_connection_takes_turns_on_it() {
+    let daemon = Daemon::start("full-pool-turns");
+    let mut held = daemon.fill();
+    let controls = Controls::new(held.pop().unwrap(), daemon.dial.clone());
+    let mut lent = controls.lend_within(SHORT).unwrap();
+    let busy = (controls.lend_within(SHORT).err()).expect("its one connection is lent");
+    assert_eq!(busy.code, "Busy", "{busy:?}");
+    assert!(busy.message.contains("nothing was attempted"), "{busy:?}");
+    commit(&mut lent, daemon.token);
+    drop(lent);
+    for _ in 0..2 {
+        let mut lent = controls.lend_within(SHORT).unwrap();
+        commit(&mut lent, daemon.token);
+    }
+    drop((held, controls));
+    daemon.stop();
+}
+
+/// The reserved slot still does what it is for: the capacity read, one
+/// bounded request, is answered while every ordinary slot is taken.
+#[test]
+fn the_capacity_read_is_answered_on_the_reserved_slot() {
+    let daemon = Daemon::start("full-pool-recovery");
+    let held = daemon.fill();
+    let (mut control, fence) = daemon.dial.open_within(WAIT).unwrap();
+    let model = operator::call(&mut control, OPERATION, SdkValue::Null).unwrap();
+    let running = model
+        .get("admission")
+        .and_then(|a| a.get_int("pool_running"));
+    assert_eq!(running, Some(i64::from(SLOTS)), "{model:?}");
+    drop((fence, control, held));
+    daemon.stop();
+}
+
+/// The daemon dies while a caller waits: refused at once, not at the end of
+/// its wait, and as nothing it sent.
+#[test]
+fn a_daemon_that_dies_ends_the_wait() {
+    let mut daemon = Daemon::start("full-pool-dies");
+    let held = daemon.fill();
+    let dial = daemon.dial.clone();
+    let caller = thread::spawn(move || {
+        let refusal = dial.open_waiting(WAIT).err().expect("nothing is served");
+        (refusal, Instant::now())
+    });
+    thread::sleep(SHORT);
+    let _ = daemon.process.0.kill();
+    let _ = daemon.process.0.wait();
+    let died = Instant::now();
+    let (refusal, ended) = caller.join().unwrap();
+    assert!(!refusal.detail.get_bool("attempted"), "{refusal:?}");
+    assert!(ended.saturating_duration_since(died) < Duration::from_secs(5));
+    drop(held);
+    daemon.stop();
+}

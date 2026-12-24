@@ -45,6 +45,10 @@ rustix = { version = "=1.1.5", features = ["fs", "net", "process"] }
 machine = ["layerfs-machine/machine", "layerfs-store/machine"]
 
 [[test]]
+name = "full_pool"
+path = "tests/standalone/full_pool.rs"
+
+[[test]]
 name = "kernel_application"
 path = "tests/standalone/kernel_application.rs"
 
