@@ -1552,6 +1552,35 @@ fn a_sandbox_resolves_through_a_server_its_network_reaches() {
     sandbox.delete().unwrap();
 }
 
+/// A daemon narrows its FUSE device to its owner. The device is the
+/// Sandbox's own node, so the machine's keeps the mode it has and its other
+/// users keep their FUSE mounts.
+#[test]
+fn a_sandbox_has_a_fuse_device_of_its_own() {
+    if let Some(reason) = unavailable() {
+        eprintln!("SKIPPED namespaces fuse device: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("fuse-device");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let own = fs::metadata(daemon_side(&sandbox, "/dev/fuse")).unwrap();
+    let machine = fs::metadata("/dev/fuse").unwrap();
+    assert_eq!(own.rdev(), machine.rdev(), "not the FUSE device");
+    assert_ne!(
+        (own.dev(), own.ino()),
+        (machine.dev(), machine.ino()),
+        "the machine's node: a mode set here is set for the machine"
+    );
+    assert_eq!((own.uid(), own.mode() & 0o7777), (0, 0o600));
+    // it opens for the daemon's side alone
+    fs::File::open(daemon_side(&sandbox, "/dev/fuse")).unwrap();
+    let (code, _, _) = run(&sandbox, &["/bin/cat", "/dev/fuse"], &[]);
+    assert_ne!(code, 0, "a command opened the FUSE device");
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+}
+
 /// The table, as `nft` lists it, when the machine has `nft`: the rules the
 /// design names, with a closed port.
 #[test]
