@@ -103,6 +103,15 @@
 //! - layerfs #1409: a Commit's logical count and merge read the inode pages
 //!   its Save read or wrote from memory. Every writer pin is lower, none
 //!   higher: 1 to 11 statements on SQLite, 1 to 5 trips on PostgreSQL.
+//! - layerfs #1433 (layerfs-project#394), not lane W: a Store reader kept
+//!   across private binds serves its `KeptReads` instead of reopening its
+//!   caches per call. Its PR moved the SQLite `.warm` pins; PostgreSQL's
+//!   `.warm` workspace reader moves one round trip and statement lower in
+//!   five cases: `write.new_file` [0, 5, 5, 0] -> [0, 4, 4, 0], `cp.file`
+//!   [0, 2, 2, 0] -> [0, 1, 1, 0], `apply.10_writes` [0, 2, 2, 0] ->
+//!   [0, 1, 1, 0], `rm.dir_100_recursive` [0, 9, 9, 0] -> [0, 8, 8, 0] and
+//!   `apply.10_dirs` [0, 7, 7, 0] -> [0, 6, 6, 0]. Cold cases, the other
+//!   `.warm` cases and the writer and control roles are unchanged.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -219,7 +228,7 @@ const POSTGRESQL: &[Pin] = &[
         "write.new_file.warm",
         [0, 26, 24, 5],
         [0, 0, 0, 0],
-        [0, 5, 5, 0],
+        [0, 4, 4, 0],
     ),
     // probe write.overwrite: 24
     pin(
@@ -252,7 +261,7 @@ const POSTGRESQL: &[Pin] = &[
     pin("mkdir.warm", [0, 26, 24, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
     // probe cp.file: 44
     pin("cp.file.cold", [2, 55, 44, 9], [0, 0, 0, 0], [1, 27, 25, 1]),
-    pin("cp.file.warm", [0, 26, 24, 5], [0, 0, 0, 0], [0, 2, 2, 0]),
+    pin("cp.file.warm", [0, 26, 24, 5], [0, 0, 0, 0], [0, 1, 1, 0]),
     // probe mv.file: 40
     pin("mv.file.cold", [2, 54, 40, 8], [0, 0, 0, 0], [1, 19, 17, 1]),
     pin("mv.file.warm", [0, 26, 24, 5], [0, 0, 0, 0], [0, 4, 4, 0]),
@@ -270,7 +279,7 @@ const POSTGRESQL: &[Pin] = &[
         "apply.10_writes.warm",
         [0, 27, 25, 5],
         [0, 0, 0, 0],
-        [0, 2, 2, 0],
+        [0, 1, 1, 0],
     ),
     // probe rm.dir_100_recursive: 151
     pin(
@@ -283,7 +292,7 @@ const POSTGRESQL: &[Pin] = &[
         "rm.dir_100_recursive.warm",
         [0, 25, 25, 4],
         [0, 0, 0, 0],
-        [0, 9, 9, 0],
+        [0, 8, 8, 0],
     ),
     pin(
         "apply.10_dirs.cold",
@@ -295,7 +304,7 @@ const POSTGRESQL: &[Pin] = &[
         "apply.10_dirs.warm",
         [0, 29, 27, 5],
         [0, 0, 0, 0],
-        [0, 7, 7, 0],
+        [0, 6, 6, 0],
     ),
 ];
 
