@@ -686,12 +686,11 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
     }
     // its commands' output files, beside the environment's log
-    let scratch = (crate::lifecycle::registry::environment(host).ok())
-        .map(|runtime| crate::backend::select::scratch(&runtime));
+    let runtime = crate::lifecycle::registry::environment(host).ok();
     {
         let _sandbox = crate::record::lock_in(&directory, id)?;
-        if let (Some(wsid), Some(scratch)) = (record.id(), &scratch) {
-            crate::exec::output::remove(scratch, wsid)?;
+        if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
+            crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid)?;
         }
         if let Some(overlay) = &overlay {
             remove_overlay(overlay)?;
@@ -699,6 +698,13 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         forget_records(&json)?;
     }
     drop(turn);
+    // its commands' group is removed after the Sandbox folder's guard and its
+    // record lock are dropped: removing a cgroup waits on the kernel's one
+    // cgroup lock, and held under them every mount, unmount and Exec of the
+    // Sandbox would wait for it (N1)
+    if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
+        runtime.forget_workspace(wsid);
+    }
     Ok(true)
 }
 /// The overlay file of Workspace `record` in the run folder of Sandbox

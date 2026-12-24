@@ -98,6 +98,9 @@ class LinuxBundleTests(unittest.TestCase):
         (Path(self.record["cargo_home"]) / "registry").mkdir(parents=True)
         self.source = {"head": "abc", "dirty": False, "sha256": "src1", "files": {}}
         self.commands = []
+        # a package linked into the binaries (static OpenSSL), which the fake
+        # COLLECT records only when a test asks for it
+        self.linked_package = None
         protocol = self.repo / "control/crates/layerfs-machine/src/route/guest/hello.rs"
         protocol.parent.mkdir(parents=True)
         protocol.write_text("pub const PROTOCOL: i64 = 3;\n")
@@ -106,7 +109,11 @@ class LinuxBundleTests(unittest.TestCase):
             patch.object(
                 bundle,
                 "docker_build",
-                lambda record, command, extra=(), network="none", root=False: ["docker-run", *extra, *command],
+                lambda record, command, extra=(), network="none", root=False, env=None: [
+                    "docker-run",
+                    *extra,
+                    *command,
+                ],
             ),
             patch.object(bundle, "execute", self.execute),
             patch.object(bundle, "arch", lambda image: "aarch64"),
@@ -140,19 +147,37 @@ class LinuxBundleTests(unittest.TestCase):
             if bundle.COLLECT in command:
                 for directory in ("runtime/lib", "runtime/bin", "licenses"):
                     (export / directory).mkdir(parents=True, exist_ok=True)
-                for name in self.copied:
+                # static OpenSSL (linked into the binaries) is no ldd library
+                copied = [
+                    n
+                    for n in self.copied
+                    if not (self.linked_package and n.startswith("libssl"))
+                ]
+                for name in copied:
                     (export / "runtime/lib" / name).write_bytes(name.encode())
                 (export / "runtime/bin/getent").write_bytes(b"getent")
                 (export / "licenses/libc6.copyright").write_text("LGPL-2.1+")
-                (export / ".ldd").write_text(self.ldd)
+                ldd = "\n".join(
+                    line
+                    for line in self.ldd.splitlines()
+                    if not (self.linked_package and "libssl" in line)
+                )
+                (export / ".ldd").write_text(ldd + "\n")
                 (export / ".glibc").write_text("2.36\n")
                 (export / ".owners").write_text("libssl3\nlibc6\nlibc6\nlibc-bin\n")
                 owners = {"libssl.so.3": "libssl3", "libc.so.6": "libc6", "ld-linux-aarch64.so.1": "libc6"}
-                files = "".join(f"lib/{n}\t{owners.get(n, 'libc6')}\n" for n in self.copied) + "bin/getent\tlibc-bin\n"
+                files = "".join(f"lib/{n}\t{owners.get(n, 'libc6')}\n" for n in copied) + "bin/getent\tlibc-bin\n"
                 (export / ".files").write_text(files)
                 (export / ".sources").write_text(
                     "libssl3\t3.0.15-1\topenssl\t3.0.15-1\nlibc6\t2.36-9\tglibc\t2.36-9\nlibc-bin\t2.36-9\tglibc\t2.36-9\n"
                 )
+                if self.linked_package:
+                    with (export / ".files").open("a") as sink:
+                        sink.write(f"{bundle.LINKED}\t{self.linked_package}\n")
+                    with (export / ".owners").open("a") as sink:
+                        sink.write(f"{self.linked_package}\n")
+                    with (export / ".sources").open("a") as sink:
+                        sink.write(f"{self.linked_package}\t1:3.0.22-1~deb12u1\topenssl\t1:3.0.22-1~deb12u1\n")
                 return
             for name in bundle.BINARIES:
                 (export / name).write_bytes(name.encode())
@@ -170,6 +195,26 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertTrue(all(c[c.index("-j") + 1] == "6" for c in cargo))
         steps = json.loads((self.state / "steps/debug.json").read_text())
         self.assertEqual(steps["worker"]["source"], {"head": "abc", "dirty": False, "sha256": "src1"})
+
+    def test_the_bundle_build_links_openssl_statically(self):
+        # the static link is the bundle build's alone: a host build stays dynamic
+        seen = {}
+
+        def capture(record, command, extra=(), network="none", root=False, env=None):
+            seen["env"] = dict(env or {})
+            return ["docker-run", *extra, *command]
+
+        with patch.object(bundle, "docker_build", capture):
+            bundle.build(self.record, "daemon", "debug", 120)
+        self.assertEqual(seen["env"]["OPENSSL_STATIC"], "1")
+        self.assertEqual(
+            seen["env"]["X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR"],
+            "/usr/lib/x86_64-linux-gnu",
+        )
+        self.assertEqual(
+            seen["env"]["AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR"],
+            "/usr/include",
+        )
 
     def test_the_job_count_is_an_option(self):
         record = bundle.setup(self.repo, "sha256:b", "sha256:s", jobs=2)
@@ -195,7 +240,7 @@ class LinuxBundleTests(unittest.TestCase):
         with patch.object(
             bundle,
             "docker_build",
-            lambda record, command, extra=(), network="none", root=False: (
+            lambda record, command, extra=(), network="none", root=False, env=None: (
                 networks.append(network) or ["docker-run", *command]
             ),
         ):
@@ -553,6 +598,34 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertEqual(bundle.main(["daemon", "--timeout", "301"]), 2)
         self.assertEqual(bundle.main(["daemon", "--timeout", "0"]), 2)
         self.assertEqual(self.commands, [])
+
+    def test_a_linked_package_is_in_the_source_offer_and_the_manifest(self):
+        # OpenSSL is linked into the binaries: no runtime/ file is its own, yet
+        # its licence, source package and version travel with the bundle (F7)
+        dest = self.root / "build"
+        for step in ("daemon", "worker", "helper"):
+            bundle.build(self.record, step, "debug", 120)
+        self.fetched()
+        self.linked_package = "libssl-dev"
+        final = bundle.seal(self.record, "debug", None, dest, 120)
+        offer = (final / "licenses/SOURCES").read_text()
+        self.assertIn("openssl 1:3.0.22-1~deb12u1\n", offer)
+        self.assertIn(
+            "  libssl-dev: linked into layerfs, layerfs-daemon, layerfs-sandbox-helper\n",
+            offer,
+        )
+        manifest = json.loads((final / "bundle.json").read_text())
+        self.assertEqual(
+            manifest["linked"],
+            {
+                "libssl-dev": {
+                    "source": "openssl",
+                    "source_version": "1:3.0.22-1~deb12u1",
+                    "upstream": "3.0.22",
+                    "linked_into": list(bundle.BINARIES),
+                }
+            },
+        )
 
     def test_seal_and_sources_need_the_build_folder(self):
         # no default place (no cache): the bundle goes beside the build's CLI

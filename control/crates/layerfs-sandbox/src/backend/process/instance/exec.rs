@@ -136,10 +136,10 @@ impl Sandbox {
         // a name left behind is harmless: its group is checked again when ended
         let _ = groups::forget_if_empty(self.directory(), leader);
         let driven = driven?;
-        let status = driven.status;
-        let code = status
-            .code()
-            .or_else(|| status.signal().map(|signal| 128 + signal))
+        let code = (driven.status)
+            .and_then(|status| {
+                (status.code()).or_else(|| status.signal().map(|signal| 128 + signal))
+            })
             .ok_or_else(|| self.invalid("local command exit status"))?;
         Ok(ExecExit {
             code,

@@ -40,13 +40,12 @@ fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
     refusal
 }
 
-/// The request on the Store and project of the Workspace at `path` (a
-/// path, or a name) in the Sandbox `host` names (records layout 4: each
+/// The request on the Store and project of the Workspace whose record is
+/// `record`, in the Sandbox `host` names (records layout 4: each
 /// Workspace's calls go to its Store's daemon): `host` itself when no
 /// Workspace record there names it, so the call's own refusal answers.
-pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
-    match layerfs_sandbox::record::discovery::workspace_at(&directory, path)? {
+pub fn on_workspace(host: &Host, record: Option<&WorkspaceRecord>) -> Result<Host, SdkRefusal> {
+    match record {
         Some(record) => host.select(
             record.store().unwrap_or(&host.store),
             record.project().unwrap_or_default(),
@@ -329,15 +328,25 @@ fn free(
 /// record in the Sandbox's folder that carries the name or the id. Refused
 /// `NotMounted` when none does.
 pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRefusal> {
-    let Some(name) = path.filter(|path| !path.starts_with('/')) else {
-        return Ok(path.map(str::to_owned));
-    };
-    let id = layerfs_home::names::is_workspace_id(name);
-    let name = match id {
-        true => WorkspaceName::listed(name.to_owned()),
-        false => WorkspaceName::parse(name)?,
-    };
+    match path {
+        Some(name) if !name.starts_with('/') => Ok(Some(recorded(host, name)?.0)),
+        _ => Ok(path.map(str::to_owned)),
+    }
+}
+
+/// The path of the Workspace `path` names ([`by_name`]) and its record, read
+/// once for the whole call: none where an absolute `path` has none.
+pub fn recorded(host: &Host, path: &str) -> Result<(String, Option<WorkspaceRecord>), SdkRefusal> {
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    if path.starts_with('/') {
+        let record = layerfs_sandbox::record::discovery::workspace_at(&directory, path)?;
+        return Ok((path.to_owned(), record));
+    }
+    let id = layerfs_home::names::is_workspace_id(path);
+    let name = match id {
+        true => WorkspaceName::listed(path.to_owned()),
+        false => WorkspaceName::parse(path)?,
+    };
     let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     let found = records.into_iter().find(|(_, record)| match id {
         true => record.id() == Some(name.as_str()),
@@ -354,7 +363,7 @@ pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRef
     if let Some(id) = record.id() {
         layerfs_home::log::calls::note_workspace_id(id);
     }
-    Ok(Some(path))
+    Ok((path, Some(record)))
 }
 
 /// A record's `platform` (#529), or null for a record from before it, which
@@ -850,6 +859,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         other => other,
     };
     if outcome.is_ok() || terminal {
+        let group = state.runtime().ok();
         let cleanup = (|| {
             let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
@@ -868,7 +878,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
                 _ => {}
             }
             // its commands' output files, beside the daemon's log
-            if let Ok(runtime) = state.runtime() {
+            if let Some(runtime) = &group {
                 layerfs_sandbox::exec::output::remove(
                     &layerfs_sandbox::backend::select::scratch(runtime),
                     &wsid,
@@ -880,6 +890,9 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         if let Err(error) = cleanup {
             return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error);
         }
+        // Its command group goes after the guards above are dropped: removing a
+        // cgroup waits on the kernel's one cgroup lock (N1); best effort.
+        let _ = group.as_ref().map(|rt| rt.forget_workspace(&wsid));
     }
     outcome
 }

@@ -265,7 +265,10 @@ memory_file_bytes, pid_count, oom_kill_count}` of its cgroup, or null with
 `usage_reason`: `host_process`, `not_supported`, `cgroup_v1`, `no_cgroup`,
 `not_observed`, `no_controller`), `daemon_capacity` (the daemon's
 control-capacity model, one more bounded call) and `workspaces`
-(`[{workspace, overlay_bytes, usage, usage_reason}]`).
+(`[{workspace, overlay_bytes, usage, usage_reason}]`). A Workspace's `usage` is
+that of its `ws-<workspace>` group: the usage of its commands since the
+Workspace's first command; a Workspace with no command running is omitted from
+the list.
 
 Run on macOS (`macos-host`) with a debug build:
 
