@@ -81,6 +81,7 @@ pub struct Attempt {
     path: PathBuf,
     started: i64,
     forced: bool,
+    name: Option<String>,
     /// The record this attempt replaced, put back when the attempt has no
     /// effect of its own (see [`restore`]).
     prior: Option<SdkValue>,
@@ -278,10 +279,14 @@ pub fn terminalize_missing(state: &SandboxState, path: &str) -> Result<bool, Sdk
         }
         let json = file.with_extension("json");
         // A record of another Store's Workspace is not this daemon's entry.
+        let mut ws_name = value.get_text("name").map(str::to_owned);
         if json.exists() {
             if let Some(record) = WorkspaceRecord::read(&json)? {
                 if record.store() != Some(state.store.as_str()) {
                     continue;
+                }
+                if ws_name.is_none() {
+                    ws_name = record.name().map(str::to_owned);
                 }
             }
         }
@@ -292,20 +297,21 @@ pub fn terminalize_missing(state: &SandboxState, path: &str) -> Result<bool, Sdk
                 .cloned()
                 .unwrap_or(SdkValue::Bool(false));
             let version = value.get("v").cloned().unwrap_or(SdkValue::Int(VERSION));
-            layerfs_store::data::project::record::discovery::save(
-                &file,
-                SdkValue::map([
-                    ("v", version),
-                    ("state", SdkValue::text("Unmounted")),
-                    ("startedMs", SdkValue::Int(started)),
-                    ("path", SdkValue::text(path)),
-                    ("forced", forced),
-                    (
-                        "detail",
-                        SdkValue::map([("detached", SdkValue::Bool(true))]),
-                    ),
-                ]),
-            )?;
+            let mut fields = vec![
+                ("v".to_owned(), version),
+                ("state".to_owned(), SdkValue::text("Unmounted")),
+                ("startedMs".to_owned(), SdkValue::Int(started)),
+                ("path".to_owned(), SdkValue::text(path)),
+                ("forced".to_owned(), forced),
+                (
+                    "detail".to_owned(),
+                    SdkValue::map([("detached", SdkValue::Bool(true))]),
+                ),
+            ];
+            if let Some(name) = ws_name {
+                fields.push(("name".to_owned(), SdkValue::text(name)));
+            }
+            layerfs_store::data::project::record::discovery::save(&file, SdkValue::Map(fields))?;
         }
         remove_workspace_json(&json)?;
         // A Workspace terminalized here had no unmount clean-up: its commands'
@@ -478,31 +484,51 @@ pub fn begin(
     path: &str,
     forced: bool,
 ) -> Result<Attempt, SdkRefusal> {
-    begin_at(record(state, token), path, forced)
+    let name = WorkspaceRecord::read(&discovery::workspace_file(state, token))
+        .ok()
+        .flatten()
+        .and_then(|record| record.name().map(str::to_owned));
+    begin_at_named(record(state, token), path, name, forced)
 }
 /// [`begin`] at the record file `path_record` (a Workspace's
 /// `workspace/<id>.unmount`), holding its lease and replacing the record it
 /// found with this attempt's `Unmounting` record.
 pub fn begin_at(path_record: PathBuf, path: &str, forced: bool) -> Result<Attempt, SdkRefusal> {
+    begin_at_named(path_record, path, None, forced)
+}
+fn begin_at_named(
+    path_record: PathBuf,
+    path: &str,
+    name: Option<String>,
+    forced: bool,
+) -> Result<Attempt, SdkRefusal> {
     let file = lease(&path_record.with_extension("unmount-lock"), true)?
         .ok_or_else(|| refused("Busy", "Workspace is Unmounting"))?;
+    let prior = observed(&path_record)?;
+    let name = name.or_else(|| {
+        prior
+            .as_ref()
+            .and_then(|value| value.get_text("name").map(str::to_owned))
+    });
     let attempt = Attempt {
         _lease: file,
-        prior: observed(&path_record)?,
+        prior,
         path: path_record,
         started: millis(),
         forced,
+        name,
     };
-    layerfs_store::data::project::record::discovery::save(
-        &attempt.path,
-        SdkValue::map([
-            ("v", SdkValue::Int(VERSION)),
-            ("state", SdkValue::text("Unmounting")),
-            ("startedMs", SdkValue::Int(attempt.started)),
-            ("path", SdkValue::text(path)),
-            ("forced", SdkValue::Bool(attempt.forced)),
-        ]),
-    )?;
+    let mut fields = vec![
+        ("v".to_owned(), SdkValue::Int(VERSION)),
+        ("state".to_owned(), SdkValue::text("Unmounting")),
+        ("startedMs".to_owned(), SdkValue::Int(attempt.started)),
+        ("path".to_owned(), SdkValue::text(path)),
+        ("forced".to_owned(), SdkValue::Bool(attempt.forced)),
+    ];
+    if let Some(name) = &attempt.name {
+        fields.push(("name".to_owned(), SdkValue::text(name)));
+    }
+    layerfs_store::data::project::record::discovery::save(&attempt.path, SdkValue::Map(fields))?;
     Ok(attempt)
 }
 /// Undo this attempt's own record: what it replaced comes back, or the file
@@ -550,20 +576,21 @@ fn unchanged(error: &SdkRefusal) -> bool {
 /// Write the detached terminal a call that already left the kernel's
 /// ownership ends in: `{state:Unmounted, detail:{detached:true}}`.
 fn terminal(attempt: &Attempt, path: &str) -> Result<(), SdkRefusal> {
-    layerfs_store::data::project::record::discovery::save(
-        &attempt.path,
-        SdkValue::map([
-            ("v", SdkValue::Int(VERSION)),
-            ("state", SdkValue::text("Unmounted")),
-            ("startedMs", SdkValue::Int(attempt.started)),
-            ("path", SdkValue::text(path)),
-            ("forced", SdkValue::Bool(attempt.forced)),
-            (
-                "detail",
-                SdkValue::map([("detached", SdkValue::Bool(true))]),
-            ),
-        ]),
-    )
+    let mut fields = vec![
+        ("v".to_owned(), SdkValue::Int(VERSION)),
+        ("state".to_owned(), SdkValue::text("Unmounted")),
+        ("startedMs".to_owned(), SdkValue::Int(attempt.started)),
+        ("path".to_owned(), SdkValue::text(path)),
+        ("forced".to_owned(), SdkValue::Bool(attempt.forced)),
+        (
+            "detail".to_owned(),
+            SdkValue::map([("detached", SdkValue::Bool(true))]),
+        ),
+    ];
+    if let Some(name) = &attempt.name {
+        fields.push(("name".to_owned(), SdkValue::text(name)));
+    }
+    layerfs_store::data::project::record::discovery::save(&attempt.path, SdkValue::Map(fields))
 }
 /// Publish while the Workspace lease prevents another terminal request.
 /// No Sandbox guard is needed to replace this attempt's own result file.
@@ -617,20 +644,21 @@ pub fn finish(
         Ok(_) => SdkValue::Null,
         Err(error) => error.detail.get("stage").cloned().unwrap_or(SdkValue::Null),
     };
-    layerfs_store::data::project::record::discovery::save(
-        &attempt.path,
-        SdkValue::map([
-            ("v", SdkValue::Int(VERSION)),
-            ("state", SdkValue::text(state)),
-            ("startedMs", SdkValue::Int(attempt.started)),
-            ("path", SdkValue::text(path)),
-            ("forced", SdkValue::Bool(attempt.forced)),
-            ("stage", stage),
-            ("code", SdkValue::text(code)),
-            ("message", SdkValue::text(message)),
-            ("detail", detail),
-        ]),
-    )?;
+    let mut fields = vec![
+        ("v".to_owned(), SdkValue::Int(VERSION)),
+        ("state".to_owned(), SdkValue::text(state)),
+        ("startedMs".to_owned(), SdkValue::Int(attempt.started)),
+        ("path".to_owned(), SdkValue::text(path)),
+        ("forced".to_owned(), SdkValue::Bool(attempt.forced)),
+        ("stage".to_owned(), stage),
+        ("code".to_owned(), SdkValue::text(code)),
+        ("message".to_owned(), SdkValue::text(message)),
+        ("detail".to_owned(), detail),
+    ];
+    if let Some(name) = &attempt.name {
+        fields.push(("name".to_owned(), SdkValue::text(name)));
+    }
+    layerfs_store::data::project::record::discovery::save(&attempt.path, SdkValue::Map(fields))?;
     Ok(false)
 }
 pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
@@ -654,4 +682,95 @@ pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {
 }
 pub fn repeat(value: &SdkValue) -> Outcome {
     result(value)
+}
+
+/// Records a completed `Unmounted` terminal beside `ws_file` so a repeated
+/// unmount of the same Workspace replays it without hitting `NotMounted`.
+pub fn record_unmounted(
+    ws_file: &std::path::Path,
+    path: &str,
+    name: Option<&str>,
+    forced: bool,
+) -> Result<(), SdkRefusal> {
+    if let Some(parent) = ws_file.parent() {
+        layerfs_home::disk::private_dir(parent)?;
+    }
+    let record_path = ws_file.with_extension("unmount");
+    let _lease = lease(&ws_file.with_extension("unmount-lock"), true)?
+        .ok_or_else(|| refused("Busy", "Workspace is Unmounting"))?;
+    let mut fields = vec![
+        ("v".to_owned(), SdkValue::Int(VERSION)),
+        ("state".to_owned(), SdkValue::text("Unmounted")),
+        ("startedMs".to_owned(), SdkValue::Int(millis())),
+        ("path".to_owned(), SdkValue::text(path)),
+        ("forced".to_owned(), SdkValue::Bool(forced)),
+        ("stage".to_owned(), SdkValue::Null),
+        ("code".to_owned(), SdkValue::text("")),
+        ("message".to_owned(), SdkValue::text("")),
+        ("detail".to_owned(), SdkValue::Null),
+    ];
+    if let Some(name) = name {
+        fields.push(("name".to_owned(), SdkValue::text(name)));
+    }
+    layerfs_store::data::project::record::discovery::save(&record_path, SdkValue::Map(fields))
+}
+
+/// Resolves a terminal `Unmounted` record's `path` in `directory` by its
+/// Workspace `name` (`by_id = false`) or 64-hex `id` (`by_id = true`).
+pub fn find_terminal_path(
+    directory: &std::path::Path,
+    target: &str,
+    by_id: bool,
+) -> Result<Option<String>, SdkRefusal> {
+    for entry in unmounts_in(directory)? {
+        let entry = entry.map_err(failed)?;
+        let file = entry.path();
+        if file.extension().is_none_or(|ext| ext != "unmount") {
+            continue;
+        }
+        let Some(value) = inspect(&file)? else {
+            continue;
+        };
+        if value.get_text("state") != Some("Unmounted") {
+            continue;
+        }
+        let matched = if by_id {
+            file.file_stem().and_then(|s| s.to_str()) == Some(target)
+        } else {
+            value.get_text("name") == Some(target)
+        };
+        if matched {
+            return Ok(value.get_text("path").map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// Removes superseded terminal unmount records matching `path` or `name` when a
+/// new Workspace mounts there, so a later unmount never replays the old record.
+pub(crate) fn clear_for_mount(
+    directory: &std::path::Path,
+    path: &str,
+    name: Option<&str>,
+) -> Result<(), SdkRefusal> {
+    for entry in unmounts_in(directory)? {
+        let entry = entry.map_err(failed)?;
+        let file = entry.path();
+        if file.extension().is_none_or(|ext| ext != "unmount") {
+            continue;
+        }
+        let Some(value) = observed(&file)? else {
+            continue;
+        };
+        if value.get_text("state") == Some("Unmounting") {
+            continue;
+        }
+        let same = value.get_text("path") == Some(path)
+            || name.is_some_and(|n| value.get_text("name") == Some(n));
+        if same && lease_free(&file)? {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(file.with_extension("unmount-lock"));
+        }
+    }
+    Ok(())
 }

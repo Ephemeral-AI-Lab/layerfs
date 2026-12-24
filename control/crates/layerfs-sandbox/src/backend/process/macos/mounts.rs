@@ -74,7 +74,10 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     }
     let home_real = home.canonicalize().ok();
     let in_home = |point: &&PathBuf| {
-        point.starts_with(home) || home_real.as_deref().is_some_and(|r| point.starts_with(r))
+        point.starts_with(home)
+            || home_real.as_deref().is_some_and(|r| {
+                point.starts_with(r) || real(point).is_some_and(|p| p.starts_with(r))
+            })
     };
     for point in points.iter().filter(in_home) {
         drop(std::fs::remove_dir(point));
@@ -82,26 +85,35 @@ pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The mount points of `points` in the mount table now, each matched by
-/// its path or by its folder's real path and its own name (the table names
-/// real paths): the point itself is never resolved or `stat`ed, which can
-/// block on a dead NFS soft mount.
+/// The mount points of `points` in the mount table now, deepest first and
+/// deduplicated, each matched by its path or by its folder's real path and
+/// its own name (the table names real paths): the point itself is never
+/// resolved or `stat`ed, which can block on a dead NFS soft mount.
 pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
-    let real = |point: &PathBuf| -> Option<PathBuf> {
-        Some(
-            point
-                .parent()?
-                .canonicalize()
-                .ok()?
-                .join(point.file_name()?),
-        )
-    };
     let table = super::mount_points()?;
-    Ok((points.iter())
+    let mut found: Vec<PathBuf> = (points.iter())
         .flat_map(|point| [Some(point.clone()), real(point)])
         .flatten()
         .filter(|point| table.contains(point))
-        .collect())
+        .collect();
+    found.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    found.dedup();
+    Ok(found)
+}
+
+fn real(point: &Path) -> Option<PathBuf> {
+    Some(
+        point
+            .parent()?
+            .canonicalize()
+            .ok()?
+            .join(point.file_name()?),
+    )
 }
 
 /// The target of `directory`'s `workspaces` when it is a link: the mount

@@ -21,7 +21,6 @@ use layerfs_home::reply::values::required;
 use layerfs_protocol::daemon::CommitControl;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::internal::workspace;
-use layerfs_sandbox::lifecycle::mount_intents::Bound;
 use layerfs_sandbox::lifecycle::registry::{sandbox, Mount};
 use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
@@ -147,7 +146,7 @@ pub fn mount(
     // first: that daemon's Workspaces are closed as placement closes them
     // (one-root §3.4a), so the same name mounts again
     if let Some(name) = name.as_ref() {
-        let _ = reclaim_if_gone(host, &directory, |record| {
+        let _ = super::unmount::reclaim_if_gone(host, &directory, |record| {
             record.name() == Some(name.as_str())
         })?;
     }
@@ -273,36 +272,6 @@ pub fn mount(
 
 pub use super::mount_failure::still_bound;
 
-/// One-root §3.4a: when the recorded daemon of the Store of the Workspace
-/// record `matches` picks is definitively gone (its endpoint refuses, or
-/// another daemon answers there), its Workspaces are closed now, as
-/// placement closes them (`serve::reclaim_daemon`: their mounts detached,
-/// records removed, overlays discarded), returning the reclaimed Store and any
-/// handed mount intents when it did. A daemon that answers, or gives no answer
-/// in time (busy), is left as it is. Under the Sandbox folder's guard, which
-/// the caller holds.
-fn reclaim_if_gone(
-    host: &Host,
-    directory: &std::path::Path,
-    matches: impl Fn(&WorkspaceRecord) -> bool,
-) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
-    use layerfs_sandbox::route::daemon::channel::pool::Heard;
-    let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
-    let store = (records.iter())
-        .find(|(_, record)| matches(record))
-        .and_then(|(_, record)| record.store().map(str::to_owned));
-    let Some(store) = store else {
-        return Ok(None);
-    };
-    match layerfs_sandbox::route::place::look(directory, &store)?.0 {
-        Some(Heard::Gone(_)) => {
-            let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
-            Ok(Some((store, handed)))
-        }
-        _ => Ok(None),
-    }
-}
-
 /// Refused `Exists` when one of Sandbox `sandbox`'s Workspace records
 /// carries `name` (#536 C3).
 fn free(
@@ -364,6 +333,22 @@ pub fn recorded(host: &Host, path: &str) -> Result<(String, Option<WorkspaceReco
         layerfs_home::log::calls::note_workspace_id(id);
     }
     Ok((path, Some(record)))
+}
+
+/// [`recorded`], falling back to terminal `.unmount` records so a repeated
+/// `workspace.unmount` by `<sandbox>:<name>` or `<sandbox>:<id>` replays its
+/// first terminal outcome.
+pub fn recorded_or_unmounted(
+    host: &Host,
+    path: &str,
+) -> Result<(String, Option<WorkspaceRecord>), SdkRefusal> {
+    match recorded(host, path) {
+        Ok(found) => Ok(found),
+        Err(refusal) if refusal.code == "NotMounted" => {
+            Ok((super::unmount::terminal_path(host, path, refusal)?, None))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 /// A record's `platform` (#529), or null for a record from before it, which
@@ -700,12 +685,18 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     // its daemon definitively gone: it is closed with that daemon's
     // Workspaces, its stale mount detached first (one-root §3.4a)
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
-    if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
-        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        if let Some((store, handed)) =
-            reclaim_if_gone(host, &directory, |record| record.path() == Some(path))?
+    if let Some(directory) = directory.as_deref().filter(|directory| directory.is_dir()) {
+        let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
+        if let Some(reclaimed) =
+            super::unmount::reclaim_if_gone(host, directory, |record| record.path() == Some(path))?
         {
-            return values::unmounted_reclaimed(&store, &handed);
+            layerfs_sandbox::record::unmount_guard::record_unmounted(
+                &reclaimed.file,
+                path,
+                reclaimed.record.name(),
+                force,
+            )?;
+            return values::unmounted_reclaimed(&reclaimed.store, &reclaimed.handed);
         }
     }
     let state = match sandbox(host) {
@@ -713,11 +704,14 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         // No daemon of its Store runs here: it ended or crashed, and the
         // Workspace with it. The records it left are forgotten with its
         // overlay, so the Workspace leaves `workspace list`.
-        Err(refusal) if orphaned(host, &refusal) => {
-            return match layerfs_sandbox::record::discovery::forget_orphan(host, path, force)? {
-                true => values::unmounted(&Unmounted::Closed),
-                false => Err(refusal),
-            };
+        Err(refusal) if super::unmount::orphaned(host, &refusal) => {
+            return super::unmount::forget_or_replay(
+                host,
+                directory.as_deref(),
+                path,
+                force,
+                refusal,
+            );
         }
         Err(refusal) => return Err(refusal),
     };
@@ -895,21 +889,6 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         let _ = group.as_ref().map(|rt| rt.forget_workspace(&wsid));
     }
     outcome
-}
-
-/// Whether `refusal`, the daemon lookup's for the call's Store, says no
-/// daemon of it runs in a Sandbox whose environment does: none is recorded
-/// (`NotMounted`), or the recorded one is gone (`containerGone`) while the
-/// environment itself still runs. A gone environment keeps its refusal:
-/// `sandbox remove` reclaims it.
-fn orphaned(host: &Host, refusal: &SdkRefusal) -> bool {
-    match refusal.code.as_str() {
-        "NotMounted" => true,
-        _ if refusal.detail.get_bool("containerGone") => {
-            layerfs_sandbox::lifecycle::registry::environment(host).is_ok()
-        }
-        _ => false,
-    }
 }
 
 /// A Dirty refusal of the Workspace at `path`, with what [`dirty_fields`]

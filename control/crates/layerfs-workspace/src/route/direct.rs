@@ -109,7 +109,10 @@ pub fn call(
             discard,
             force,
         } => {
-            let path = serve::by_name(&host, path.as_deref())?;
+            let path = path
+                .as_deref()
+                .map(|p| serve::recorded_or_unmounted(&host, p).map(|(p, _)| p))
+                .transpose()?;
             let (discard, force) = (discard.unwrap_or(false), force.unwrap_or(false));
             serve::unmount(&host, path.as_deref(), discard, force).map(|answer| {
                 layerfs_sandbox::lifecycle::mount_intents::end_reclaimed_handed(

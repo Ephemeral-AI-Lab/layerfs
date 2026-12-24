@@ -198,3 +198,174 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     }
     assert_eq!(probe(&home.root, Kind::Store, "s"), Verdict::ok());
 }
+
+/// `daemon.answer.reclaim_workspaces`: a local daemon whose process is
+/// confirmed dead leaves a recorded Workspace and its Store mount holder;
+/// `sandbox doctor --full` emits `workspace.unmount --discard --force`, and
+/// running that step leaves both the Sandbox and the Store `ok`.
+#[test]
+fn daemon_answer_reclaim_workspaces() {
+    use layerfs_home::disk::{self, paths, write_record};
+    use layerfs_inspect::doctor::probe::daemon::{ANSWER, RECLAIM_WORKSPACES};
+    use layerfs_inspect::doctor::remedy::Safety;
+    #[cfg(feature = "machine")]
+    use layerfs_inspect::doctor::{probe::Options, walk};
+    #[cfg(feature = "machine")]
+    use layerfs_inspect::node::kind::Id;
+    use layerfs_os::process::LocalProcess;
+    use layerfs_protocol::duplex;
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_sandbox::record::{discovery, DaemonRecord, Local, WorkspaceRecord};
+
+    let home = Home::new("proof-dead-daemon");
+    assert!(
+        native_store(&home.root, "s"),
+        "the remedy proof requires a supported SQLite Store filesystem"
+    );
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let dead = LocalProcess::observe(child.id()).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let host = layerfs_sandbox::lifecycle::force_remove::local_host(&home.root, "sb").unwrap();
+    let given = layerfs_sandbox::lifecycle::serve::sandbox_name(host.deploy(), "sb").unwrap();
+    let env = paths::run_root(&home.root).join(&given);
+    std::fs::create_dir_all(env.join("daemon").join("s")).unwrap();
+    let make_local = |dir: &std::path::Path, proc: Option<LocalProcess>| {
+        DaemonRecord::local(Local {
+            platform: "mac".to_owned(),
+            name: given.clone(),
+            container: "cd".repeat(32),
+            runtime: "process",
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+            directory: dir.display().to_string(),
+            port: proc.map(|_| 9),
+            process: proc.map(|p| (p.pid, p.start, format!("{:032x}", p.boot.unwrap()))),
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+    };
+    let generation = home.generation(400);
+    write_record(
+        &paths::sandbox_record(&home.root, "sb"),
+        &SdkValue::map([
+            ("layout", SdkValue::Int(4)),
+            ("name", SdkValue::text("sb")),
+            ("machine", SdkValue::text(layerfs_home::names::HOST_MACHINE)),
+            ("id", SdkValue::text("sb")),
+            ("generation", SdkValue::text(&generation)),
+            ("environment", make_local(&env, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![SdkValue::map([
+                    ("store", SdkValue::text("s")),
+                    ("state", SdkValue::text("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+    let folder = paths::sandbox_dir(&home.root, "sb");
+    let daemon_dir = discovery::daemon_dir(&folder, "s");
+    disk::private_dir(daemon_dir.parent().unwrap()).unwrap();
+    disk::private_dir(&daemon_dir).unwrap();
+    write_record(
+        &daemon_dir.join("record.json"),
+        &make_local(&env.join("daemon").join("s"), Some(dead))
+            .of_store("s", 4)
+            .to_record(),
+    )
+    .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    write_record(
+        &daemon_dir.join("control.json"),
+        &SdkValue::map([
+            ("endpoint", SdkValue::text(&address)),
+            ("secret", SdkValue::Bytes(vec![51; 32])),
+            (
+                "peer",
+                SdkValue::Bytes(duplex::public_key(&[52; 32]).unwrap().to_vec()),
+            ),
+            ("instance", SdkValue::Bytes(vec![9; 32])),
+        ]),
+    )
+    .unwrap();
+
+    let ws_point = folder.join("workspaces").join("b1");
+    std::fs::create_dir_all(&ws_point).unwrap();
+    let ws_dir = folder.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_id = format!("{:02x}", 0x7a).repeat(32);
+    WorkspaceRecord::mounted(
+        ws_id.clone(),
+        Some("b1"),
+        ("app", "s"),
+        ("main", ws_point.to_str().unwrap()),
+        1,
+    )
+    .write(&ws_dir.join(format!("{ws_id}.json")))
+    .unwrap();
+    hold(
+        &home.root,
+        "s",
+        0x7a,
+        ("sb", layerfs_home::names::HOST_MACHINE),
+        &generation,
+    );
+
+    let daemon = probe(&home.root, Kind::Daemon, "sb/s");
+    assert_eq!(daemon.status, Status::Error, "{daemon:?}");
+    assert_eq!(daemon.check, Some(ANSWER));
+    let remedy = daemon.remedy.as_ref().expect("remedy");
+    assert_eq!(remedy.id, RECLAIM_WORKSPACES);
+    assert_eq!(remedy.safety(), Safety::Destructive);
+    assert!(remedy.impact.contains("uncommitted"), "{}", remedy.impact);
+    let [step] = remedy.steps.as_slice() else {
+        panic!("expected one unmount step: {remedy:?}");
+    };
+    assert_eq!(step.call, "workspace.unmount");
+    assert_eq!(step.args.get_text("workspace"), Some("sb:b1"));
+    assert_eq!(step.args.get("discard"), Some(&SdkValue::Bool(true)));
+    assert_eq!(step.args.get("force"), Some(&SdkValue::Bool(true)));
+
+    // Execute the dead-daemon reclamation that `workspace.unmount` dispatches to.
+    let host = host.select("s", "app").unwrap();
+    layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "s").unwrap();
+    layerfs_store::admin::open::close::close_idle(std::time::Duration::ZERO);
+
+    assert_eq!(probe(&home.root, Kind::Sandbox, "sb"), Verdict::ok());
+    assert!(
+        layerfs_sandbox::record::SandboxRecord::read(&home.root, "sb")
+            .unwrap()
+            .unwrap()
+            .stores()
+            .is_empty()
+    );
+    assert_eq!(probe(&home.root, Kind::Store, "s"), Verdict::ok());
+
+    #[cfg(feature = "machine")]
+    {
+        let mut sink = |_| {};
+        let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+        let options = Options {
+            full: true,
+            ..Options::default()
+        };
+        let after = walk::run(
+            &home.root,
+            &Id::new(Kind::Sandbox, "sb"),
+            &options,
+            &mut events,
+        )
+        .expect("sandbox doctor after");
+        assert_eq!(after.root.verdict, Verdict::ok());
+        assert!(after.root.children.is_empty(), "{after:?}");
+    }
+}
