@@ -135,17 +135,16 @@ const MIXED: u64 = 3;
 const WIDE: u64 = 4;
 const EMPTY: u64 = 5;
 const WIDE_DIRECTORIES: u64 = 300;
-const WIDE_FILES: u64 = 400;
-/// `wide` cannot be listed, nor its directories counted, in one window of
-/// at most 256 rows.
-const _: () = assert!(WIDE_DIRECTORIES > 256 && WIDE_DIRECTORIES + WIDE_FILES > 2 * 256);
+const WIDE_FILES: u64 = 4_000;
+/// The kinds of `wide` do not fit in one window of 4,096 bindings.
+const _: () = assert!(WIDE_DIRECTORIES + WIDE_FILES > 4_096);
 /// ```text
 /// /            dirs/ mixed/ wide/ empty/ file link            4 of 6
 /// /dirs        a/ b/ c/                                       3 of 3
 /// /dirs/b      inner
 /// /mixed       sub1/ sub2/ f1 f2 l                            2 of 5
 /// /mixed/sub2  keep
-/// /wide        d000/ .. d299/ f000 .. f399                    300 of 700
+/// /wide        d000/ .. d299/ f000 .. f3999                   300 of 4,300
 /// /empty                                                      0 of 0
 /// ```
 fn tree() -> Fixture {
@@ -251,8 +250,7 @@ fn a_base_directory_counts_its_child_directories_and_nothing_else() {
     assert_eq!(b.lookup(1, "wide").unwrap().subdirs, WIDE_DIRECTORIES);
     assert_eq!(b.lookup(1, "mixed"), Some(b.stat(MIXED).unwrap()));
     assert_eq!(b.lookup(DIRS, "a").unwrap().subdirs, 0);
-    // One listing window holds at most 256 rows: 700 rows, 300 of them
-    // directories, were counted over several windows.
+    // The kinds of `wide` were resolved in two windows.
     // A count is derived once per directory content: every later stat is
     // answered from the remembered value. No local row was written.
     let work = b.cache.diagnostics().unwrap();

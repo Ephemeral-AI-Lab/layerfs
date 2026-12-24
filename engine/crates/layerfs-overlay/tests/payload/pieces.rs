@@ -419,9 +419,9 @@ fn claimed_and_plain_writes_match_a_reference_model_across_resizes_capture_and_i
             .acquire_captured_reader(capture, 500 + round as u64)
             .unwrap();
         let cursor = CapturedRunCursor::new(reader, 2, 0, sealed.0.len() as u64).unwrap();
-        let (bytes, classes, _) = walk(&db, &file, &sealed.1, cursor);
+        let (bytes, classes, _) = walk(&db, &file, &sealed.1, cursor, 12);
         assert!(bytes == sealed.0, "sealed run steps");
-        let (_, shapes, _) = walk(&db, &file, &sealed.1, cursor.shapes_only());
+        let (_, shapes, _) = walk(&db, &file, &sealed.1, cursor.shapes_only(), 12);
         assert!(shapes == classes, "sealed shapes");
         db.release_captured_reader(reader).unwrap();
         // Known install: the next base is exactly the sealed view. Pieces of
@@ -486,7 +486,7 @@ fn piece_statements_are_indexed_and_their_work_does_not_grow_with_the_piece() {
 
 /// Steps of one pass over a captured file.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Steps {
+pub struct Steps {
     units: usize,
     rows: u64,
     gaps: usize,
@@ -496,20 +496,25 @@ struct Steps {
 }
 /// One pass of the captured run cursor: every byte of the file, its class
 /// (`I` inherited at its own offset, `R` supplied by a reference, `C` local
-/// or zero) and the steps taken. A `Local` step carries no bytes: its bytes
-/// are left zero here.
-fn walk(
+/// or zero) and the steps taken, each of which looks at `most` rows at most. A
+/// `Local` step carries no bytes: its bytes are left zero here.
+pub fn walk(
     db: &Overlay,
     file: &File,
     base: &[u8],
     mut cursor: CapturedRunCursor,
+    most: u64,
 ) -> (Vec<u8>, Vec<u8>, Steps) {
     let (mut bytes, mut classes, mut steps) = (Vec::new(), Vec::new(), Steps::default());
+    let mut job = std::collections::VecDeque::new();
     for _ in 0..200_000 {
-        let reply = db.captured_run_step(cursor).unwrap();
+        if job.is_empty() {
+            job.extend(db.captured_runs(cursor).unwrap());
+        }
+        let reply: CapturedRunReply = job.pop_front().unwrap();
         steps.units += 1;
         steps.rows += reply.work.metadata_rows;
-        assert!(reply.work.metadata_rows <= 12);
+        assert!(reply.work.metadata_rows <= most);
         let at = cursor.offset();
         match reply.step {
             CapturedRunStep::End => return (bytes, classes, steps),
@@ -627,7 +632,7 @@ fn captured_steps_report_a_piece_as_one_reference_and_equal_the_sealed_view() {
     let size = file.expect.len() as u64;
     let cursor = CapturedRunCursor::new(reader, 7, 0, size).unwrap();
 
-    let (bytes, classes, steps) = walk(&db, &file, &file.base, cursor);
+    let (bytes, classes, steps) = walk(&db, &file, &file.base, cursor, 12);
     assert!(bytes == file.expect);
     println!("PIECE_STEPS {steps:?}");
     // Reference to the masked cell, its window, reference to the dense row,
@@ -655,7 +660,7 @@ fn captured_steps_report_a_piece_as_one_reference_and_equal_the_sealed_view() {
     }
     // A shapes-only pass: the same classes, the two dense rows without
     // their payload, the masked cell still as its composed window.
-    let (_, shapes, shaped) = walk(&db, &file, &file.base, cursor.shapes_only());
+    let (_, shapes, shaped) = walk(&db, &file, &file.base, cursor.shapes_only(), 12);
     assert!(shapes == classes);
     assert_eq!(
         (
@@ -668,7 +673,7 @@ fn captured_steps_report_a_piece_as_one_reference_and_equal_the_sealed_view() {
     );
     // A pass that starts inside a piece seeks it by key.
     let inside = CapturedRunCursor::new(reader, 7, 40 * CELL + 5, size).unwrap();
-    let (tail, _, from_inside) = walk(&db, &file, &file.base, inside);
+    let (tail, _, from_inside) = walk(&db, &file, &file.base, inside, 12);
     assert!(tail == file.expect[(40 * CELL + 5) as usize..]);
     assert_eq!(from_inside.references, 2);
 }
@@ -700,7 +705,7 @@ fn captured_steps_do_not_grow_with_the_length_of_a_piece() {
         let cursor = CapturedRunCursor::new(reader, 7, 0, file.expect.len() as u64).unwrap();
         let mut steps = Steps::default();
         let cost = work(&db, || {
-            let (bytes, _, taken) = walk(&db, &file, &file.base, cursor);
+            let (bytes, _, taken) = walk(&db, &file, &file.base, cursor, 12);
             assert!(bytes == file.expect);
             steps = taken;
         });

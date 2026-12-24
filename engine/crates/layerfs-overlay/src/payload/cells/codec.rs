@@ -30,16 +30,32 @@ impl Stored {
                 .is_some_and(|b| b & (1 << (index % 8)) != 0),
         }
     }
-    pub fn expand(&self, work: &Cell<PayloadWork>) -> OverlayResult<Window> {
+    fn check(&self) -> OverlayResult<()> {
+        let bits = self.data.len().div_ceil(8);
         if self.data.is_empty()
             || self.data.len() > CELL_BYTES
             || self
                 .validity
                 .as_ref()
-                .is_some_and(|mask| mask.len() != self.data.len().div_ceil(8))
+                .is_some_and(|mask| mask.len() != bits)
         {
             return Err(OverlayError::Invalid("stored cell"));
         }
+        Ok(())
+    }
+    /// The bytes and a mask of them, marked throughout for a dense row.
+    pub fn parts(self) -> OverlayResult<(Vec<u8>, Vec<u8>)> {
+        self.check()?;
+        let length = self.data.len();
+        let mask = self.validity.unwrap_or_else(|| {
+            let mut mask = vec![0; length.div_ceil(8)];
+            mark(&mut mask, 0, length);
+            mask
+        });
+        Ok((self.data, mask))
+    }
+    pub fn expand(&self, work: &Cell<PayloadWork>) -> OverlayResult<Window> {
+        self.check()?;
         let mut window = Window::empty(work);
         window.data[..self.data.len()].copy_from_slice(&self.data);
         match &self.validity {
@@ -68,38 +84,31 @@ impl Window {
     }
     /// Marks `[from, to)` written.
     pub fn set(&mut self, from: usize, to: usize) {
-        for bit in from..to {
-            self.mask[bit / 8] |= 1 << (bit % 8);
-        }
+        mark(&mut self.mask[..], from, to);
     }
     /// Drops every byte at or above `from`.
     pub fn cut(&mut self, from: usize) {
-        for bit in from..CELL_BYTES {
-            self.mask[bit / 8] &= !(1 << (bit % 8));
+        if from < CELL_BYTES {
+            self.mask[from / 8] &= !(u8::MAX << (from % 8));
+            self.mask[from / 8 + 1..].fill(0);
         }
     }
     /// Stored form, or None when no byte is valid. Unwritten bytes inside the
     /// stored prefix are zeroed so a row never carries stale data.
     pub fn trim(&self, work: &Cell<PayloadWork>) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
-        let last = (0..CELL_BYTES)
-            .rev()
-            .find(|bit| self.mask[bit / 8] & (1 << (bit % 8)) != 0)?;
-        let length = last + 1;
+        let last = self.mask.iter().rposition(|bits| *bits != 0)?;
+        let mask = &self.mask[..=last];
+        let length = mask.len() * 8 - mask[last].leading_zeros() as usize;
         let mut data = self.data[..length].to_vec();
-        let mut dense = true;
-        for (index, byte) in data.iter_mut().enumerate() {
-            if self.mask[index / 8] & (1 << (index % 8)) == 0 {
-                *byte = 0;
-                dense = false;
+        let validity = (!marked(mask, length)).then(|| {
+            for (bytes, bits) in data.chunks_mut(8).zip(mask) {
+                for (bit, byte) in bytes.iter_mut().enumerate() {
+                    if bits & (1 << bit) == 0 {
+                        *byte = 0;
+                    }
+                }
             }
-        }
-        let validity = (!dense).then(|| {
-            let mut mask = self.mask[..length.div_ceil(8)].to_vec();
-            if length % 8 != 0 {
-                let tail = mask.len() - 1;
-                mask[tail] &= (1 << (length % 8)) - 1;
-            }
-            mask
+            mask.to_vec()
         });
         let mut observed = work.get();
         observed.cell_copy_bytes = observed
@@ -108,4 +117,25 @@ impl Window {
         work.set(observed);
         Some((data, validity))
     }
+}
+/// Marks bytes `[from, to)` in a little-order mask.
+pub(crate) fn mark(mask: &mut [u8], from: usize, to: usize) {
+    if from >= to {
+        return;
+    }
+    let (first, last) = (from / 8, (to - 1) / 8);
+    let (head, tail) = (u8::MAX << (from % 8), u8::MAX >> (7 - (to - 1) % 8));
+    if first == last {
+        mask[first] |= head & tail;
+        return;
+    }
+    mask[first] |= head;
+    mask[first + 1..last].fill(u8::MAX);
+    mask[last] |= tail;
+}
+/// Whether all of the first `length` bytes are marked and none after them.
+pub(crate) fn marked(mask: &[u8], length: usize) -> bool {
+    let (whole, bits) = (length / 8, length % 8);
+    mask[..whole].iter().all(|byte| *byte == u8::MAX)
+        && (bits == 0 || mask[whole] == u8::MAX >> (8 - bits))
 }

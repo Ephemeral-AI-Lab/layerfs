@@ -34,6 +34,7 @@ impl Overlay {
             source,
             parent,
             parent_inode,
+            rows: crate::PAGE_ROWS,
             active,
             captured,
         })
@@ -49,7 +50,7 @@ impl Overlay {
         }
         let state = self.source_state(source)?;
         let parent_key = integer(parent)?;
-        if !self.overlay_write_seen() {
+        if !self.touched.borrow().parent(parent_key) {
             return Ok(None);
         }
         self.query(
@@ -91,7 +92,7 @@ impl Overlay {
             return Err(OverlayError::Invalid("source name cursor"));
         }
         let parent_key = integer(parent)?;
-        if !self.overlay_write_seen() {
+        if !self.touched.borrow().parent(parent_key) {
             return Ok(Vec::new());
         }
         self.query(

@@ -24,6 +24,7 @@ use nix::sys::signal::Signal;
 use std::{
     collections::BTreeSet,
     fs,
+    os::fd::AsRawFd,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -860,7 +861,7 @@ fn a_running_command_ends_with_its_sandbox() {
 
 /// Runs `script` in `sandbox` as exec `exec` of Workspace `ws1`, in a
 /// thread, and answers its stop handle and the thread.
-fn started(
+pub(crate) fn started(
     sandbox: &Arc<Sandbox>,
     exec: &'static str,
     script: &'static str,
@@ -946,13 +947,16 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
     assert_eq!(outcome, Cancelled::Signalled(Signal::SIGTERM));
     // the command ended by that signal, reported by the helper
     assert_eq!(thread.join().unwrap(), Ok(143));
-    // its group is empty and gone, and so is its Workspace's
+    // its group is empty and gone; its Workspace's stays for the next command
     assert!(!group.exists());
-    assert!(!sandbox_group.join("ws-ws1").exists());
+    assert!(sandbox_group.join("ws-ws1").exists());
     assert_eq!(
         cancel(&stop, Duration::from_secs(1)).unwrap(),
         Cancelled::Ended
     );
+    // and goes with the Workspace
+    sandbox.forget_workspace("ws1");
+    assert!(!sandbox_group.join("ws-ws1").exists());
     let mut sandbox = Arc::try_unwrap(sandbox).unwrap();
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
@@ -1004,9 +1008,8 @@ fn a_cancelled_command_whose_child_ends_after_it_leaves_no_group() {
     assert!(asked.elapsed() >= Duration::from_millis(500));
     assert_eq!(outcome, Cancelled::Signalled(Signal::SIGTERM));
     assert_eq!(thread.join().unwrap(), Ok(143));
-    // its group is empty and gone, and so is its Workspace's
+    // its group is empty and gone
     assert!(!group.exists());
-    assert!(!sandbox_group.join("ws-ws1").exists());
     let mut sandbox = Arc::try_unwrap(sandbox).unwrap();
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
@@ -1071,6 +1074,53 @@ fn a_command_cancelled_before_its_handle_was_told_ends_as_it_starts() {
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
     assert!(!sandbox_group.exists());
+}
+
+/// Two commands of one Workspace, one always starting while the other ends:
+/// each finds its Workspace's group, which no ending command removes.
+#[test]
+fn commands_of_one_workspace_that_overlap_all_run() {
+    if let Some(reason) = unavailable() {
+        eprintln!("SKIPPED namespaces overlapping commands: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("overlap");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let sandbox_group = Path::new("/sys/fs/cgroup/layerfs").join(sandbox.identity().as_str());
+    let request = ExecRequest {
+        identity: CommandIdentity { uid: 501, gid: 20 },
+        arguments: vec!["/bin/sh".into(), "-c".into(), ":".into()],
+        environment: Vec::new(),
+        directory: SANDBOX_HOME.into(),
+        stdin: None,
+    };
+    std::thread::scope(|scope| {
+        for loop_name in ["a", "b", "c", "d"] {
+            let (sandbox, request) = (&sandbox, &request);
+            scope.spawn(move || {
+                for turn in 0..200 {
+                    let slot = ExecSlot {
+                        workspace: "ws1",
+                        exec: &format!("{loop_name}{turn}"),
+                        spawned: &mut |_: &Stop| Ok(()),
+                    };
+                    let (mut out, mut err) = (Vec::new(), Vec::new());
+                    let exit = sandbox.run_in(request, Some(slot), &mut out, &mut err);
+                    let code = exit.map(|exit| exit.code).map_err(|failure| failure.cause);
+                    assert_eq!(format!("{code:?}"), "Ok(0)", "{loop_name}{turn}");
+                }
+            });
+        }
+    });
+    // no command left a group; the Workspace's goes with it
+    let left = fs::read_dir(sandbox_group.join("ws-ws1")).unwrap();
+    let left = left.filter(|entry| entry.as_ref().unwrap().path().is_dir());
+    assert_eq!(left.count(), 0);
+    sandbox.forget_workspace("ws1");
+    assert!(!sandbox_group.join("ws-ws1").exists());
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
 }
 
 #[test]
@@ -1263,9 +1313,9 @@ fn a_command_and_its_helper_are_created_in_their_groups() {
     };
     let procs = fs::read_to_string(path.join("cgroup.procs")).unwrap();
     let command = procs.lines().next().unwrap().to_owned();
-    // the helper that waits for the command is in the Sandbox's leaf, so
-    // the Sandbox's cgroup.kill ends it; its own parent, which only waits
-    // for it, stays where the backend started it
+    // the init stage, which started the command and waits for it, is in the
+    // Sandbox's leaf, so the Sandbox's cgroup.kill ends it; its own parent
+    // is whoever started the Sandbox
     let helper = parent(&command);
     let cgroup = |pid: &str| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
     assert!(
@@ -1300,8 +1350,9 @@ fn a_command_running_when_its_sandbox_is_killed_ends_without_a_status() {
     let sandbox = Arc::new(fixture.launch(&provider, "sandbox-1").unwrap());
     let sandbox_group = Path::new("/sys/fs/cgroup/layerfs").join(sandbox.identity().as_str());
     let (_, thread) = started(&sandbox, "e5", "/bin/sleep 600");
-    // what a stop writes first: the helper is in the group, so it ends with
-    // the command and its exec is a failure, never the command's exit code
+    // what a stop writes first: the init stage is in the group, so it ends
+    // with the command and its exec is a failure, never the command's exit
+    // code
     fs::write(sandbox_group.join("cgroup.kill"), "1").unwrap();
     let failure = thread.join().unwrap().unwrap_err();
     assert!(failure.contains("without a status"), "{failure}");
@@ -1541,77 +1592,94 @@ fn the_firewall_table_holds_the_design_s_rules() {
     sandbox.delete().unwrap();
 }
 
-/// A command whose Sandbox's network cannot be joined never runs: an init
-/// stage on the machine's network (here a process with its own mount, PID
-/// and IPC namespaces but the machine's network, as an earlier build's init
-/// stage was) makes the helper end with a signal before the command starts,
-/// saying the network is why. Every other join succeeds here, so the
-/// network is the only cause; and the command, had it run, would have
-/// written its marker: the holder's mount namespace is a copy of this
-/// host's, where `writable` is world-writable (checked as the command's own
-/// uid before the refusal is tried).
+/// A command whose Sandbox has no network of its own never runs: an init
+/// stage asked for one while it is still on the machine's network (it waits
+/// for the machine's network lock, which this test holds) leaves it waiting,
+/// and once it finds it can wire no network (its spec's pool is not the
+/// machine's) it ends, saying the network is why, and the command with it,
+/// never started. Had it run, it would have written its marker: the stage's
+/// root is still this host's there, where `writable` is world-writable
+/// (checked as the command's own uid first).
 #[test]
-fn a_command_never_runs_where_its_network_cannot_be_joined() {
+fn a_command_never_runs_where_its_network_cannot_be_wired() {
+    use layerfs_sandbox::network::pool::{Ipv4Net, CANDIDATES};
+    use layerfs_sandbox::network::NetworkLock;
+    use layerfs_sandbox::{HelperSpec, SpecNetwork};
     if let Some(reason) = unavailable() {
-        eprintln!("SKIPPED namespaces join failure: {reason}");
+        eprintln!("SKIPPED namespaces command without a network: {reason}");
         return;
     }
     let fixture = Fixture::new("join");
-    let mut holder = std::process::Command::new("unshare")
-        .args(["--mount", "--pid", "--ipc", "--fork", "/bin/sleep", "30"])
-        .spawn()
+    let now = layerfs_sandbox::network::pool().unwrap();
+    let other = (CANDIDATES.iter())
+        .filter_map(|(address, prefix)| Ipv4Net::new(*address, *prefix))
+        .find(|pool| *pool != now)
         .unwrap();
-    // wait (bounded) until the holder's own namespaces exist
-    let pid = holder.id().to_string();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()
-        == fs::read_link("/proc/self/ns/mnt").ok()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "unshare made no namespaces"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     let group =
         Path::new("/sys/fs/cgroup").join(format!("layerfs-join-test-{}", std::process::id()));
     fs::create_dir(&group).unwrap();
+    let directory = fixture.directory("sandbox-1");
+    fs::create_dir(&directory).unwrap();
+    let spec = HelperSpec {
+        root: fixture.root.join("sandbox-1-root"),
+        sandbox: directory.clone(),
+        daemon: directory.join("bin/layerfs-daemon"),
+        cgroup: group.clone(),
+        lower: fixture.base.join("lower"),
+        upper: directory.join("rootfs/upper"),
+        work: directory.join("rootfs/work"),
+        binds: Vec::new(),
+        runtime: None,
+        network: Some(SpecNetwork {
+            pool: other,
+            link: "lfs0000joinnet".to_owned(),
+        }),
+        resolver: None,
+    };
+    let path = fixture.base.join("helper.spec");
+    fs::write(&path, spec.encode().unwrap()).unwrap();
     let writable = fixture.base.join("w");
     fs::create_dir(&writable).unwrap();
     fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
     let marker = writable.join("ran");
-    // the control: the command's uid can write the marker in the holder's
-    // mount namespace, so a command that ran would leave it
+    let writes = |file: &Path| format!("echo ran > {}", file.display());
+    // the control: the command's uid can write there
     let probe = writable.join("probe");
-    let wrote = std::process::Command::new("nsenter")
-        .args([
-            "--target", &pid, "--mount", "--setuid", "501", "--setgid", "20",
-        ])
-        .args(["/bin/sh", "-c"])
-        .arg(format!("echo probe > {}", probe.display()))
-        .status();
-    let exec = std::process::Command::new(helper())
-        .args(["exec", "--init", &pid, "--cgroup"])
-        .arg(&group)
-        .args([
-            "--uid", "501", "--gid", "20", "--cwd", "/", "--", "/bin/sh", "-c",
-        ])
-        .arg(format!("echo ran > {}", marker.display()))
-        .output()
+    use std::os::unix::process::CommandExt;
+    let wrote = std::process::Command::new("/bin/sh")
+        .args(["-c", &writes(&probe)])
+        .uid(501)
+        .gid(20)
+        .status()
         .unwrap();
-    let _ = holder.kill();
-    let _ = holder.wait();
+    assert!(wrote.success() && probe.is_file(), "{wrote:?}");
+    let lock = NetworkLock::take(Duration::from_secs(5)).unwrap();
+    let mut stage = std::process::Command::new(helper())
+        .arg("init")
+        .arg("--spec")
+        .arg(&path)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // wait (bounded) until it can be asked
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !directory.join("commands").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = crate::commands::program(&["/bin/sh", "-c", &writes(&marker)]).encode();
+    let asked = crate::commands::ask(&group, &directory, &text);
+    std::thread::sleep(Duration::from_millis(300));
+    let waiting = stage.try_wait().unwrap().is_none() && !marker.exists();
+    drop(lock);
+    let ran = stage.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stderr);
+    // it never started, and nobody saw it end
+    assert_eq!(asked.end(), (String::new(), 0));
     let _ = fs::remove_dir(&group);
+    assert!(waiting, "the stage did not wait for the network: {said}");
+    assert_eq!(ran.status.code(), Some(125), "{said}");
     assert!(
-        wrote.as_ref().is_ok_and(|status| status.success()) && probe.is_file(),
-        "the command's uid cannot write {}: {wrote:?}",
-        writable.display()
-    );
-    use std::os::unix::process::ExitStatusExt;
-    let said = String::from_utf8_lossy(&exec.stderr);
-    assert_eq!(exec.status.signal(), Some(9), "{:?} {said}", exec.status);
-    assert!(
-        said.contains("holds no network namespace of its own"),
+        said.contains("choosing the Sandbox's address"),
         "the stage ended for another reason than the network: {said}"
     );
     assert!(!marker.exists(), "the command ran on the machine's network");
@@ -2231,4 +2299,125 @@ fn slow_sink_drains_all_closed_output_without_reporting_output_held() {
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
     assert!(!sandbox_group.exists());
+}
+
+/// An orphan that a real-time signal from 32 to 64 ends does not end the
+/// inner stage (PID 1 of the Sandbox) or the Sandbox with it: its raw wait
+/// status names every signal (F4).
+#[test]
+fn an_orphan_a_real_time_signal_ends_leaves_the_sandbox_alive() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces orphan real-time signal: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("orphan-rt");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let inner = sandbox.inner().expect("the inner stage").pid;
+    // the outer shell exits at once, leaving a child of its own that a
+    // real-time signal ends
+    let script = "/bin/sh -c '/bin/sleep 0.2; kill -34 $$' & exit 0";
+    let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", script], &[]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(
+        sandbox.inner().map(|process| process.pid),
+        Some(inner),
+        "the inner stage ended with the orphan"
+    );
+    assert!(sandbox.process().unwrap().alive(), "the stage ended");
+    let (code, out, _) = run(&sandbox, &["/bin/echo", "still here"], &[]);
+    assert_eq!((code, out.as_str()), (0, "still here\n"));
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+}
+
+/// A command starts with its standard descriptors only: what the creator of
+/// the Sandbox held open without close-on-exec reaches neither the init
+/// stage nor any command of it (F5).
+#[test]
+fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces inherited descriptors: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("inherited-fds");
+    let provider = fixture.provider().unwrap();
+    let secret = fixture.root.join("secret");
+    fs::write(&secret, b"root only\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+    let held = fs::File::open(&secret).unwrap();
+    // the creator holds it on descriptor 9, without close-on-exec
+    // SAFETY: dup2(2) copies a descriptor this process owns to number 9, and
+    // is done before anything else in this test uses that number.
+    let copied = unsafe { nix::libc::dup2(held.as_raw_fd(), 9) };
+    assert_eq!(copied, 9, "descriptor 9 for the creator");
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    // the creator's own copy goes; the stage's copy was never inherited
+    // SAFETY: closes the copy dup2(2) made above; `held` keeps its own.
+    assert_eq!(unsafe { nix::libc::close(9) }, 0);
+    drop(held);
+
+    let (_, fds, _) = run(&sandbox, &["/bin/ls", "/proc/self/fd"], &[]);
+    let listed: Vec<i32> = (fds.lines())
+        .filter_map(|line| line.trim().parse().ok())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![0, 1, 2, 3],
+        "the command's descriptors: {fds:?}"
+    );
+    // and the file the creator held cannot be read through descriptor 9
+    let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", "/bin/cat <&9"], &[]);
+    assert_ne!(code, 0, "descriptor 9 was inherited: {out:?} {err:?}");
+    assert!(!out.contains("root only"), "{out:?}");
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
+}
+
+/// Output the root process wrote before it exited is returned even when the
+/// answer reaches the drain limit first: a lock held by another call or by an
+/// unmount delays the run past `POST_EXIT_DRAIN` after the root's end, and a
+/// background descendant still holds the pipe (no `POLLHUP`, data waiting).
+#[test]
+fn output_written_before_a_late_answer_is_not_lost() {
+    if let Some(reason) = namespaces_available() {
+        eprintln!("SKIPPED namespaces late output: {reason}");
+        return;
+    }
+    let fixture = Fixture::new("late-output");
+    let provider = fixture.provider().unwrap();
+    let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
+    let sleep_secs = layerfs_sandbox::spawn::POST_EXIT_DRAIN.as_secs() + 6;
+    let script = format!("setsid /bin/sleep {sleep_secs} & /bin/echo started");
+    let request = ExecRequest {
+        identity: CommandIdentity { uid: 501, gid: 20 },
+        arguments: vec!["/bin/sh".into(), "-c".into(), script],
+        environment: Vec::new(),
+        directory: SANDBOX_HOME.into(),
+        stdin: None,
+    };
+    // what `ExecRecord::spawned` does under the Sandbox's record lock: here
+    // the lock is held for longer than the drain limit after the root exits
+    let mut told = |_: &Stop| {
+        std::thread::sleep(layerfs_sandbox::spawn::POST_EXIT_DRAIN + Duration::from_millis(200));
+        Ok(())
+    };
+    let slot = ExecSlot {
+        workspace: "ws1",
+        exec: "late1",
+        spawned: &mut told,
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let exit = sandbox
+        .run_in(&request, Some(slot), &mut out, &mut err)
+        .unwrap();
+    assert_eq!((exit.code, err.len()), (0, 0));
+    assert!(exit.output_held, "the background child holds the pipe");
+    assert_eq!(
+        out, b"started\n",
+        "output written before the root exited was lost"
+    );
+    sandbox.stop(5).unwrap();
+    sandbox.delete().unwrap();
 }

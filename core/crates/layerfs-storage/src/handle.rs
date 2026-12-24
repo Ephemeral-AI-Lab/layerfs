@@ -1,6 +1,10 @@
 //! Engine-independent two-port handle and shared bounded physical indexes.
 
-use crate::{encoding::delta::candidates::Candidates, save::Save};
+use crate::{
+    encoding::{delta::candidates::Candidates, pool::PoolReader},
+    policy::SAVE_CHAIN_MEMO_BYTES,
+    save::{prepare::resolved::Resolved, Save},
+};
 use crate::{
     error::StorageResult,
     policy::{StorageCapacities, StoragePolicy},
@@ -18,7 +22,9 @@ pub struct Storage {
     pub(crate) work: crate::save::Work,
     policy: StoragePolicy,
     capacities: StorageCapacities,
-    pub(crate) candidates: RefCell<Candidates>,
+    /// The signature ring, made at this handle's first Save: one that only
+    /// reads has none.
+    pub(crate) candidates: RefCell<Option<Candidates>>,
     pub(crate) reservations: crate::ReservationBlocks,
     /// The unused pack ids and ordinals of the last Save that finished on
     /// this handle, which the next Save uses before it reserves (#768).
@@ -26,6 +32,33 @@ pub struct Storage {
     /// Whether a finished Save keeps [`crate::policy::KEPT_ORDINALS`] unused
     /// ordinals for the next one ([`Self::keeping_ordinals`]).
     pub(crate) keeps_ordinals: bool,
+    /// What one Commit's Saves read, while it carries it from one Save to its
+    /// reader and its next Save ([`Self::carrying_pages`]).
+    pub(crate) carried: RefCell<Option<Carried>>,
+}
+/// The caches one finished Save hands on.
+pub(crate) struct Carried {
+    /// The canonical pages it resolved.
+    pub(crate) pages: Resolved,
+    /// Its pooled reader: stored values and authenticated chain elements.
+    pub(crate) pool: PoolReader,
+}
+impl Carried {
+    /// A Save's caches, empty.
+    pub(crate) fn new() -> Self {
+        Self {
+            pages: Resolved::of_save(),
+            pool: PoolReader::with_chain_memo(SAVE_CHAIN_MEMO_BYTES),
+        }
+    }
+}
+/// Carries resolved pages until it is dropped ([`Storage::carrying_pages`]).
+#[must_use]
+pub struct CarriedPages<'a>(&'a Storage);
+impl Drop for CarriedPages<'_> {
+    fn drop(&mut self) {
+        self.0.carried.replace(None);
+    }
 }
 impl Storage {
     /// Opens one handle with an acknowledged persisted policy. No service bootstrap.
@@ -49,10 +82,11 @@ impl Storage {
             work: crate::save::Work::default(),
             policy,
             capacities,
-            candidates: RefCell::new(Candidates::new()?),
+            candidates: RefCell::new(None),
             reservations,
             kept: Cell::new(None),
             keeps_ordinals: false,
+            carried: RefCell::new(None),
         })
     }
     /// A handle whose finished Saves keep up to
@@ -135,10 +169,49 @@ impl Storage {
     }
     /// A reader that continues the latest Save's operation: besides its own
     /// bounded caches it may read the metadata pack bodies and inode values
-    /// this handle's Saves published instead of fetching them back. Everything it returns is
-    /// authenticated as by [`Self::reader`].
+    /// this handle's Saves published instead of fetching them back, and the
+    /// pages a Commit carries ([`Self::carrying_pages`]). Everything it
+    /// returns is authenticated as by [`Self::reader`].
     pub fn reader_after_save(&self) -> StorageResult<Reader<'_>> {
         Reader::new(self, true)
+    }
+    /// Until the guard drops, a Save also keeps the inode pages it writes
+    /// among those it resolved, and one that finishes hands them (at most
+    /// [`crate::policy::SAVE_RESOLVED_CACHE_BYTES`]) to the readers that
+    /// continue it and then to the next Save, which would read them from the
+    /// Store again (#1409). A page written as a delta on a page the Save had
+    /// yet to publish is not handed on: that one may have lost to another
+    /// writer's copy, so a reader of the Commit that needs the page rebuilds it
+    /// as it was stored, and fails if it cannot. The merge, the logical count
+    /// and the binding hints of one Commit walk the same inode pages. The cache
+    /// moves, so no second copy exists. It only answers reads, by identity: what
+    /// a Save refers to is still proved against the Store. The next Save also
+    /// gets the values and authenticated chain elements of the Save's pooled
+    /// reader, so the page of another Commit written against one of these is
+    /// rebuilt from it. A Save that does not finish drops everything. Until the guard
+    /// drops, these caches (within a Save's own bounds) live on after the
+    /// last Save, for the reads that follow it.
+    pub fn carrying_pages(&self) -> CarriedPages<'_> {
+        self.carried.replace(Some(Carried::new()));
+        CarriedPages(self)
+    }
+    /// Whether a Commit carries pages ([`Self::carrying_pages`]).
+    pub(crate) fn carries_pages(&self) -> bool {
+        self.carried.borrow().is_some()
+    }
+    /// The caches the next Save starts with.
+    pub(crate) fn take_carried(&self) -> Carried {
+        let mut carried = self.carried.borrow_mut();
+        (carried.as_mut()).map_or_else(Carried::new, |kept| std::mem::replace(kept, Carried::new()))
+    }
+    /// Keeps a finished Save's caches, when they are carried.
+    pub(crate) fn carry(&self, pages: &mut Resolved, pool: &mut PoolReader) {
+        if let Some(carried) = self.carried.borrow_mut().as_mut() {
+            *carried = Carried {
+                pages: pages.take_settled(),
+                pool: std::mem::take(pool).handed_on(),
+            };
+        }
     }
     /// Bounded recent and cumulative save-stage wall observations.
     pub fn save_work(&self) -> crate::save::SaveHistory {
@@ -149,6 +222,18 @@ impl Storage {
     /// level-by-level read, so a broken hint invariant fails a check (#758).
     pub fn set_strict_hints(&self, strict: bool) {
         self.source.strict_hints.set(strict);
+    }
+    /// For tests only: whether a Save stores a base of its own before it
+    /// chooses a delta on it (the default). Off, only the check at
+    /// publication keeps such a delta out of the Store (#1439).
+    pub fn set_save_settles(&self, settles: bool) {
+        self.source.save_settles.set(settles);
+    }
+    /// For tests only: before every `nth` check of a delta's base all the Save
+    /// made is stored, as where a choice is kept across a landing (#1439); 0
+    /// never.
+    pub fn set_lands_late(&self, nth: u32) {
+        self.source.lands_late.set((nth, 0));
     }
     /// Cumulative operation counts, labelled diagnostics; no timing claims.
     pub fn diagnostics(&self) -> Diagnostics {

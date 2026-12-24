@@ -149,6 +149,20 @@ Every call whose entry opens the home runs `open` first
 `home.init` runs it itself, to say what it did. A current home costs one
 read of `layerfs.json`; an empty one, one listing of the folder.
 
+Several callers, threads or processes, may make the first call on one home
+at once. A first call or `home init` that makes the home holds
+`layerfs.lock`, renames `layerfs.json` into place whole and writes the
+home's data only after it. So `detect` judges what a listing found, other
+than nothing, only when a second read, after the listing, still finds no
+`layerfs.json`: a home so made meanwhile is `Current`, never `Foreign` or
+`DataWithoutMarker`. A caller that found the folder empty waits for the lock
+and detects again. A maker that dies leaves an empty home (the lock, perhaps
+the temporary) or a current one. The exception is `home move`, which brings
+`layerfs.json` after the data and holds no lock at `<to>`: a call on `<to>`
+before `layerfs.json` arrives is judged by what the folder holds then. It is
+refused over data, and over nothing yet it makes a home there
+([Moving or copying a home](#moving-or-copying-a-home)).
+
 | Call | On a foreign folder | Source |
 | --- | --- | --- |
 | any call that opens the home | refused `Unsupported`, "not a LayerFS 2.0 home; this build writes nothing in it", with the fix `mv <home> <home>.old && layerfs home init`; refused before the home lock, so nothing is written, not even `layerfs.lock` or the call log | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `foreign`, `foreign_fix`; [`calls.rs`](../../../../control/crates/layerfs-home/src/log/calls.rs) `append` |

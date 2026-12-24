@@ -619,12 +619,16 @@ fn run_body<'b>(
     if !initial {
         let mut values = input.inodes()?;
         while let Some(update) = values.next_row()? {
-            if contents.get(update.serial)?.is_some() || dropped.contains(update.serial)? {
+            // Only a directory with a header has a rebuilt root to ask for.
+            let header = input.directory_for(update.serial)?.is_some();
+            if (header && contents.get(update.serial)?.is_some())
+                || dropped.contains(update.serial)?
+            {
                 // A directory this batch drops is not part of the result at all: its
                 // value is never a final row, so it must not enter the reduction.
                 continue;
             }
-            if state.backed() && input.directory_for(update.serial)?.is_some() {
+            if state.backed() && header {
                 // A sealed header declared the rebuilt root already inserted
                 // above. Losing it cannot turn this supplied value into a
                 // metadata-only update or overwrite the constructed root.

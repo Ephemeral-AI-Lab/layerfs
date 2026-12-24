@@ -5,7 +5,8 @@ use crate::ports::mount::{BaseDemandFailed, Fenced, RequestServices, ServiceErro
 use crate::{KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryWindow, ViewStat};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_overlay::{
-    KernelDirectoryAttribute, KernelDirectoryAttributeCandidate, KernelMount, OverlayError,
+    KernelDirectoryAttribute, KernelDirectoryAttributeCandidate, KernelDirectoryRead, KernelMount,
+    OverlayError, PAGE_ROWS,
 };
 use std::{fmt, sync::Arc};
 
@@ -22,6 +23,8 @@ pub struct DirectoryStream {
     window: Option<KernelDirectoryWindow>,
     /// The reply shows each entry's facts (READDIRPLUS).
     attributes: bool,
+    /// The most names the next window visits.
+    names: usize,
     ended: bool,
 }
 pub struct DirectoryBatch {
@@ -156,8 +159,7 @@ impl DirectoryStream {
         request: u64,
         serial: u64,
         handle: u64,
-        offset: u64,
-        attributes: bool,
+        read: KernelDirectoryRead,
     ) -> Result<Self, DirectoryFailure> {
         let mut stream = Self {
             services,
@@ -165,13 +167,14 @@ impl DirectoryStream {
             request,
             serial,
             handle,
-            offset,
+            offset: read.offset,
             parent: None,
             window: None,
-            attributes,
+            attributes: read.attributes,
+            names: read.names,
             ended: false,
         };
-        match stream.visit(None).await {
+        match stream.visit(read.after).await {
             Ok(())
                 if stream
                     .window
@@ -219,6 +222,7 @@ impl DirectoryStream {
             parent: None,
             window: None,
             attributes,
+            names: PAGE_ROWS,
             ended: false,
         };
         match stream.visit(Some(name)).await {
@@ -234,17 +238,19 @@ impl DirectoryStream {
                 self.mount,
                 self.serial,
                 self.handle,
-                self.offset,
-                after,
-                self.attributes,
+                KernelDirectoryRead {
+                    offset: self.offset,
+                    after,
+                    attributes: self.attributes,
+                    names: self.names,
+                },
             )
             .await;
         crate::requests::phase::charge(crate::requests::phase::Phase::DirectoryVisit, started);
         let reply = reply?;
-        // The request's own copy: the job and its receipt are gone before any
-        // provider wait and before the publishing visit.
-        let window = KernelDirectoryWindow::clone(reply.get());
-        drop(reply);
+        // The request's own value: the job and its receipt are gone before
+        // any provider wait and before the publishing visit.
+        let window = reply.into_owned();
         self.parent = self.parent.or(window.page.parent());
         self.window = Some(window);
         Ok(())
@@ -300,6 +306,8 @@ impl DirectoryStream {
             }
             match batch.continuation {
                 Some(next) => {
+                    // Every name of the window was removed: many more may be.
+                    self.names = (2 * self.names).min(PAGE_ROWS);
                     self.visit(Some(next)).await?;
                 }
                 None => {
@@ -336,7 +344,7 @@ impl DirectoryBatch {
                 (
                     index,
                     KernelDirectoryAttributeCandidate {
-                        name: entry.name.clone(),
+                        name: entry.name.to_vec(),
                         serial: entry.serial,
                         inherited_binding,
                     },
@@ -398,7 +406,7 @@ impl DirectoryBatch {
                 let directory = entry.kind == InodeKind::Directory;
                 let regular = entry.kind == InodeKind::RegularFile;
                 let name = if directory || (regular && naming) {
-                    entry.name.clone()
+                    entry.name.to_vec()
                 } else {
                     Vec::new()
                 };

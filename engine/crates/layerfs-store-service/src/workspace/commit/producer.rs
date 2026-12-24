@@ -116,6 +116,11 @@ fn releases_first(a: &Storage, b: &Storage) -> bool {
 }
 
 impl Store {
+    /// For tests only: `storage` is the handle of the next Commit whose
+    /// Workspace has none.
+    pub fn set_producer(&self, storage: Storage) {
+        self.idle_producer.keep(storage);
+    }
     /// Before an orderly close: the Store's idle producer handle returns its
     /// kept ordinals and is dropped (one write when it kept any). A refused
     /// or uncertain release leaves them lost; nothing is retried.
@@ -177,9 +182,9 @@ pub(super) fn since(after: Diagnostics, before: Diagnostics) -> Diagnostics {
         chain_rows: after.chain_rows - before.chain_rows,
         chain_members: after.chain_members - before.chain_members,
         chain_hinted_bases: after.chain_hinted_bases - before.chain_hinted_bases,
-        chain_verified_bases: after.chain_verified_bases - before.chain_verified_bases,
         chain_hint_stale: after.chain_hint_stale - before.chain_hint_stale,
         chain_unhinted_roots: after.chain_unhinted_roots - before.chain_unhinted_roots,
+        read_back: after.read_back - before.read_back,
         group_reads: after.group_reads - before.group_reads,
         group_read_packs: after.group_read_packs - before.group_read_packs,
         group_read_ranges: after.group_read_ranges - before.group_read_ranges,

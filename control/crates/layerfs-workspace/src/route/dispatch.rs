@@ -25,16 +25,16 @@ pub fn call(host: Host, call: Call) -> Outcome {
             )
         }
     }
-    let path = match call.path() {
-        Some(_) => workspace::by_name(&host, call.path())?,
-        None => None,
+    let (path, record) = match call.path() {
+        Some(path) => {
+            let (path, record) = workspace::recorded(&host, path)?;
+            (Some(path), record)
+        }
+        None => (None, None),
     };
     layerfs_home::log::trace::step("by_name");
     // a call on a Workspace runs on its own Store (records layout 4)
-    let host = match path.as_deref() {
-        Some(path) => workspace::on_workspace(&host, path)?,
-        None => host,
-    };
+    let host = workspace::on_workspace(&host, record.as_ref())?;
     match call {
         Call::Mount {
             branch,
@@ -102,6 +102,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
             &host,
             &crate::exec::run::Exec {
                 path: path.as_deref(),
+                name: record.as_ref().and_then(|record| record.name()),
                 directory: directory.as_deref(),
                 command: command.as_deref(),
                 cwd: cwd.as_deref(),

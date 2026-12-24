@@ -54,6 +54,11 @@ fn attributes_preserve_signed_fraction_identity_mode_and_link_count() {
     assert_eq!(attr.mtime, UNIX_EPOCH - Duration::new(1, 250_000_000));
     assert_eq!(attr.atime, attr.mtime);
     assert_eq!(attr.ctime, attr.mtime);
+    // Only a file that is about to be written suggests a larger buffer: a
+    // program that seeks fills its whole buffer each time.
+    value.logical_len = 0;
+    let empty = identity.attributes(&value).unwrap();
+    assert_eq!((empty.size, empty.blocks, empty.blksize), (0, 0, 65_536));
     // R7 update, 2026-10-09: a named directory used to report 2 whatever it
     // held. It reports 2 plus its child directories; with none that is still
     // 2, and the namespace reference count is still ignored for a directory.
@@ -61,6 +66,8 @@ fn attributes_preserve_signed_fraction_identity_mode_and_link_count() {
     value.namespace_refs = u64::MAX;
     let attr = identity.attributes(&value).unwrap();
     assert_eq!((attr.kind, attr.nlink), (FileType::Directory, 2));
+    // glibc allocates a directory's suggestion for each `opendir`: one page.
+    assert_eq!(attr.blksize, 4096);
     value.subdirs = 5;
     assert_eq!(identity.attributes(&value).unwrap().nlink, 7);
     value.namespace_refs = 1;

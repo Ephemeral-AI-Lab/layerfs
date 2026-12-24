@@ -142,14 +142,17 @@ class DecoderTests(unittest.TestCase):
         # decodable with older records lacking the 4 trailing names.
         old = list(range(10))
         new = list(range(14))
-        current = list(range(15))
+        batches = list(range(15))
+        current = list(range(17))
         lines = [
             *group(10),
             row(10, 10, 0, old),
             *group(11),
             row(11, 10, 0, new),
             *group(12),
-            row(12, 10, 0, current),
+            row(12, 10, 0, batches),
+            *group(13),
+            row(13, 10, 0, current),
         ]
         decoded = {g["call"]: g["sections"]["immutable_cache"] for g in decode_observations.decode(lines, {})}
         self.assertEqual(decoded[10]["seeded_lengths"], 9)
@@ -161,6 +164,9 @@ class DecoderTests(unittest.TestCase):
         self.assertEqual(decoded[11]["metadata_redemands"], 13)
         self.assertNotIn("metadata_batches", decoded[11])
         self.assertEqual(decoded[12]["metadata_batches"], 14)
+        self.assertNotIn("read_ahead_failures", decoded[12])
+        self.assertEqual(decoded[13]["background_read_aheads"], 15)
+        self.assertEqual(decoded[13]["read_ahead_failures"], 16)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ use layerfs_sandbox::lifecycle::serve::WORKSPACES;
 use layerfs_sandbox::record::{DaemonRecord, WorkspaceRecord};
 use layerfs_sandbox::route::daemon::refusal;
 use layerfs_sandbox::route::machine::Host;
+use layerfs_sandbox::route::place::PLACED;
 use layerfs_sandbox::OperationCause;
 use layerfs_sandbox::Unmounted;
 
@@ -39,13 +40,12 @@ fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
     refusal
 }
 
-/// The request on the Store and project of the Workspace at `path` (a
-/// path, or a name) in the Sandbox `host` names (records layout 4: each
+/// The request on the Store and project of the Workspace whose record is
+/// `record`, in the Sandbox `host` names (records layout 4: each
 /// Workspace's calls go to its Store's daemon): `host` itself when no
 /// Workspace record there names it, so the call's own refusal answers.
-pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
-    match layerfs_sandbox::record::discovery::workspace_at(&directory, path)? {
+pub fn on_workspace(host: &Host, record: Option<&WorkspaceRecord>) -> Result<Host, SdkRefusal> {
+    match record {
         Some(record) => host.select(
             record.store().unwrap_or(&host.store),
             record.project().unwrap_or_default(),
@@ -56,10 +56,12 @@ pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
 
 /// A refusal of a mount after its placement: its detail says a daemon of
 /// its Store runs in the Sandbox (`daemon: true`), which the caller records
-/// as started (D6).
+/// as started (D6), and that it dials what this mount carried ([`PLACED`]).
 fn placed(refusal: SdkRefusal) -> SdkRefusal {
+    use layerfs_home::disk::with_field;
+    let detail = with_field(refusal.detail, "daemon", SdkValue::Bool(true));
     SdkRefusal {
-        detail: layerfs_home::disk::with_field(refusal.detail, "daemon", SdkValue::Bool(true)),
+        detail: with_field(detail, PLACED, SdkValue::Bool(true)),
         ..refusal
     }
 }
@@ -85,10 +87,11 @@ fn placed(refusal: SdkRefusal) -> SdkRefusal {
 /// releases it with one discarding unmount and answers the refusal without
 /// it, unless that unmount fails or the attach's outcome is not known; the
 /// refusal then names the Workspace that stays bound (`mount_failure`). `force` lets the placement end a daemon
-/// that gave no answer in time (one-root §3.4a) or a host daemon of
+/// that gave no answer in time (one-root §3.4a), one started with another
+/// address or login of its PostgreSQL Store (#1277), or a host daemon of
 /// another build that serves Workspaces, closing them (§3.4). A refusal
-/// after the placement says a
-/// daemon runs (`daemon: true`). A host mount's `target` (`--path`) is the
+/// after the placement says a daemon runs (`daemon: true`) and that it
+/// dials what this mount carried (`placed: true`). A host mount's `target` (`--path`) is the
 /// existing empty folder its caller checked: the daemon mounts there
 /// instead of in the environment's mount home, and the Workspace's record
 /// keeps that path.
@@ -135,7 +138,7 @@ pub fn mount(
         Some(text) => Some(WorkspaceName::parse(text)?),
         None => None,
     };
-    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    let _guard = super::turn::turn(host, &directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
@@ -152,12 +155,18 @@ pub fn mount(
     // checked again under the guard, where it holds
     free(sandbox, &workspaces_now, name.as_ref())?;
     let k = workspaces.unwrap_or(WORKSPACES);
-    let (state, _) = layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
-        match refusal.code.as_str() {
-            "NoSuchSandbox" => no_sandbox(refusal),
-            _ => refusal,
-        }
-    })?;
+    let (state, fresh) =
+        layerfs_sandbox::route::place::place(host, k, force).map_err(|refusal| {
+            match refusal.code.as_str() {
+                "NoSuchSandbox" => no_sandbox(refusal),
+                _ => refusal,
+            }
+        })?;
+    // a daemon started here ended the one before with its Workspaces
+    let workspaces_now = match fresh {
+        true => layerfs_sandbox::record::discovery::workspaces(&directory)?,
+        false => workspaces_now,
+    };
     let held = (workspaces_now.iter())
         .filter(|(_, record)| record.store() == Some(state.store.as_str()))
         .count();
@@ -213,7 +222,10 @@ pub fn mount(
             (project, branch),
             name.as_ref().map(WorkspaceName::as_str),
         )
-        .map_err(|failure| super::mount_failure::finish_mount_failure(&mut api, sandbox, failure))
+        .map_err(|failure| {
+            let place = (sandbox, host.store.as_str());
+            super::mount_failure::finish_mount_failure(&mut api, place, failure)
+        })
     };
     let mounted = mounted.map_err(placed)?;
     let mut value = values::mounted(&mounted, branch);
@@ -274,7 +286,7 @@ fn reclaim_if_gone(
     directory: &std::path::Path,
     matches: impl Fn(&WorkspaceRecord) -> bool,
 ) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
-    use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    use layerfs_sandbox::route::daemon::channel::pool::Heard;
     let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
     let store = (records.iter())
         .find(|(_, record)| matches(record))
@@ -282,7 +294,7 @@ fn reclaim_if_gone(
     let Some(store) = store else {
         return Ok(None);
     };
-    match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
+    match layerfs_sandbox::route::place::look(directory, &store)?.0 {
         Some(Heard::Gone(_)) => {
             let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
             Ok(Some((store, handed)))
@@ -316,15 +328,25 @@ fn free(
 /// record in the Sandbox's folder that carries the name or the id. Refused
 /// `NotMounted` when none does.
 pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRefusal> {
-    let Some(name) = path.filter(|path| !path.starts_with('/')) else {
-        return Ok(path.map(str::to_owned));
-    };
-    let id = layerfs_home::names::is_workspace_id(name);
-    let name = match id {
-        true => WorkspaceName::listed(name.to_owned()),
-        false => WorkspaceName::parse(name)?,
-    };
+    match path {
+        Some(name) if !name.starts_with('/') => Ok(Some(recorded(host, name)?.0)),
+        _ => Ok(path.map(str::to_owned)),
+    }
+}
+
+/// The path of the Workspace `path` names ([`by_name`]) and its record, read
+/// once for the whole call: none where an absolute `path` has none.
+pub fn recorded(host: &Host, path: &str) -> Result<(String, Option<WorkspaceRecord>), SdkRefusal> {
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    if path.starts_with('/') {
+        let record = layerfs_sandbox::record::discovery::workspace_at(&directory, path)?;
+        return Ok((path.to_owned(), record));
+    }
+    let id = layerfs_home::names::is_workspace_id(path);
+    let name = match id {
+        true => WorkspaceName::listed(path.to_owned()),
+        false => WorkspaceName::parse(path)?,
+    };
     let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     let found = records.into_iter().find(|(_, record)| match id {
         true => record.id() == Some(name.as_str()),
@@ -341,7 +363,7 @@ pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRef
     if let Some(id) = record.id() {
         layerfs_home::log::calls::note_workspace_id(id);
     }
-    Ok(Some(path))
+    Ok((path, Some(record)))
 }
 
 /// A record's `platform` (#529), or null for a record from before it, which
@@ -837,6 +859,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         other => other,
     };
     if outcome.is_ok() || terminal {
+        let group = state.runtime().ok();
         let cleanup = (|| {
             let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
@@ -855,7 +878,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
                 _ => {}
             }
             // its commands' output files, beside the daemon's log
-            if let Ok(runtime) = state.runtime() {
+            if let Some(runtime) = &group {
                 layerfs_sandbox::exec::output::remove(
                     &layerfs_sandbox::backend::select::scratch(runtime),
                     &wsid,
@@ -867,6 +890,9 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         if let Err(error) = cleanup {
             return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error);
         }
+        // Its command group goes after the guards above are dropped: removing a
+        // cgroup waits on the kernel's one cgroup lock (N1); best effort.
+        let _ = group.as_ref().map(|rt| rt.forget_workspace(&wsid));
     }
     outcome
 }

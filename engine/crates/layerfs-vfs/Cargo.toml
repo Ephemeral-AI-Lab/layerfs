@@ -14,3 +14,8 @@ layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
 [dev-dependencies]
 layerfs-daemon = { path = "../layerfs-daemon" }
 layerfs-store-service = { path = "../layerfs-store-service" }
+
+# Its own counting global allocator, so nothing else may run beside it.
+[[test]]
+name = "cache_tables"
+path = "tests/standalone/cache_tables.rs"

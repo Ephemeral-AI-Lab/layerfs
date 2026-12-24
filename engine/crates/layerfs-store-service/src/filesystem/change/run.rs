@@ -540,7 +540,7 @@ fn change(
                     let before = preview
                         .as_ref()
                         .and_then(|preview| preview.text(&mutation, path));
-                    match mutation.edit(path, old, new, *all) {
+                    match mutation.edit(path, old, new, *all, before.as_deref()) {
                         Ok(count) => {
                             replaced += count;
                             if let Some(preview) = &mut preview {

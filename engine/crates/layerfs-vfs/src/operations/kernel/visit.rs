@@ -20,7 +20,7 @@ use layerfs_content::{
     ContentError,
 };
 use layerfs_overlay::{
-    BaseSource, Binding, KernelDecision, KernelMount, OpenFile, Overlay, OverlayError, SourceRows,
+    BaseSource, Binding, KernelMount, OpenFile, Overlay, OverlayError, SourceRows,
 };
 use std::{borrow::Cow, fmt, sync::Arc};
 
@@ -311,19 +311,19 @@ impl KernelReadVisit {
             KernelReadOperation::Lookup { name, .. } => Some(name.as_bytes()),
             _ => None,
         };
+        let none = BaseFacts::default();
         let decide = |rows: SourceRows<'_>, source: BaseSource| {
-            let mut facts = carried(&self.facts, source);
-            let mut round = 0;
-            loop {
-                let decision = decide_read(&self.operation, &facts, self.mount, rows, self.serial)?;
-                let KernelDecision::Needs(KernelReadDecision::Needs(needs)) = &decision else {
-                    return Ok(decision);
-                };
-                if round == ROUNDS || !supply(&self.resident, source, facts.to_mut(), needs, None) {
-                    return Ok(decision);
-                }
-                round += 1;
-            }
+            let facts = self.facts.of(source.root()).unwrap_or(&none);
+            let own = self.resident.identity().0.to_bytes() == source.root();
+            let resident = own.then_some(&self.resident);
+            decide_read(
+                &self.operation,
+                facts,
+                resident,
+                self.mount,
+                rows,
+                self.serial,
+            )
         };
         match (&self.operation, self.open) {
             (KernelReadOperation::Open { writable, .. }, Some(request)) => {

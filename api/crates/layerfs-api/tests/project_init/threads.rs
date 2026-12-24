@@ -68,9 +68,9 @@ fn thread_limit_an_import_whose_constructor_did_not_start_is_refused() {
         let _ = std::fs::remove_dir_all(&token);
         return;
     };
-    // one task more than the user holds: the open Store's checkpoint thread
-    // takes it, and the first constructor is refused before a file is fed
-    parent.deny_all_but(1);
+    // one thread: the open Store's checkpoint thread takes it, and the first
+    // constructor is refused before a file is fed
+    parent.admit_only(1);
     assert_eq!(
         parent.limited(),
         "Err(\"Project Init: Project(WorkerUnavailable)\")"

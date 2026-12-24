@@ -6,6 +6,13 @@ use crate::backend::sqlite::session::transaction::Transaction;
 use layerfs_content::ObjectId;
 use layerfs_storage::{location::PackDomain, port::*};
 use std::collections::BTreeSet;
+/// Adds a publication's bytes and answers how many of its delta bases (`?4`,
+/// their ids end to end) are not stored: a Save can find a base in memory after
+/// its row was removed from outside, and nobody could read a record on it.
+const TOTALS: &str = "UPDATE store_totals SET canonical=canonical+?1,stored=stored+?2,metadata=metadata+?3 WHERE id=1 \
+RETURNING (WITH RECURSIVE base(at) AS (VALUES(1) UNION ALL SELECT at+32 FROM base WHERE at+32<length(?4)) \
+SELECT count(*) FROM base WHERE at<length(?4) \
+AND NOT EXISTS(SELECT 1 FROM object_location WHERE object_id=substr(?4,at,32)))";
 pub(crate) fn run(tx: &Transaction<'_>, batch: &Publication) -> Result<Published, BackendError> {
     match tx.layout() {
         crate::SqlitePackLayout::Monolithic => write_packs(tx, &batch.packs)?,
@@ -62,10 +69,29 @@ pub(crate) fn run(tx: &Transaction<'_>, batch: &Publication) -> Result<Published
         .iter()
         .map(|pack| pack.info().length as u64)
         .sum::<u64>();
+    // A base inserted here is stored; any other is asked for once.
+    let bases: BTreeSet<ObjectId> = batch
+        .objects
+        .iter()
+        .filter(|row| inserted.contains(&row.object_id))
+        .filter_map(|row| row.base)
+        .filter(|base| !inserted.contains(base))
+        .collect();
     // One totals UPDATE per publication that adds bytes. Signature, inode
     // value and ordinal-only publications add none and leave the row clean.
     if canonical != 0 || stored != 0 || metadata != 0 {
-        tx.query("UPDATE store_totals SET canonical=canonical+?1,stored=stored+?2,metadata=metadata+?3 WHERE id=1", vec![Param::I64(canonical as i64),Param::I64(stored as i64),Param::I64(metadata as i64)])?;
+        let bases = bases.iter().flat_map(|id| *id.as_bytes()).collect();
+        let params = vec![
+            Param::I64(canonical as i64),
+            Param::I64(stored as i64),
+            Param::I64(metadata as i64),
+            Param::Bytes(bases),
+        ];
+        for row in tx.query(TOTALS, params)? {
+            if row.get::<i64>(0)? != 0 {
+                return Err(BackendError::LostBase);
+            }
+        }
     }
     crate::backend::sqlite::metadata::values::write(tx, &batch.inode_values)?;
     if let Some((first, count)) = batch.release_ordinals {

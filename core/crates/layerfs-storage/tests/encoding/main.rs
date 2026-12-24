@@ -3,6 +3,7 @@ mod candidate_ring_recency;
 mod chain_budget_scaling;
 mod codec_frames;
 mod codec_region_reuse;
+mod content_signature;
 mod depth_counts;
 mod inode_pages;
 mod lazy_candidate_ring;

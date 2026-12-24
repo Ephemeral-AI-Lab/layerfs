@@ -232,9 +232,9 @@ impl Session {
         // A reopened writer prepares them again (`Session::reopen`).
         self.commit_reads.store(true, Ordering::SeqCst);
         let peer = self.mount_session()?;
-        // A pooler probe deferred to the peer's first query
-        // (`with_deferred_pooler_probe`) that an earlier peer never ran runs
-        // now, on its own connection, before any mount.
+        // A pooler probe deferred to the peer's first query (a selection that
+        // mounts) that an earlier peer never ran runs now, on its own
+        // connection, before any mount.
         let pending = self
             .pending_pooler_probe
             .lock()

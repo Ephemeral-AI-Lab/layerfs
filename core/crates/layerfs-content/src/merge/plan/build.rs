@@ -236,6 +236,12 @@ impl Plan<'_, '_> {
         Ok(self.spill.get(VALUE, single(serial))?.is_some())
     }
 
+    /// The final value the plan holds for `serial`.
+    pub(crate) fn planned(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
+        let bytes = self.spill.get(VALUE, single(serial))?;
+        bytes.map(|bytes| decode_inode_value(&bytes)).transpose()
+    }
+
     /// Adds one assignment to a source serial's record.
     fn record(
         &mut self,

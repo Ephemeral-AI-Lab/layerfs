@@ -55,7 +55,7 @@ pub struct Sandbox {
     pub(super) paths: Paths,
     pub(super) cgroup: std::path::PathBuf,
     pub(super) labels: Vec<(String, String)>,
-    /// The helper executable this backend's init and exec stages run.
+    /// The helper executable this backend's stages run.
     pub(super) helper: std::path::PathBuf,
     /// The unpacked image its root is an overlay of, and its digest.
     pub(super) image: ImageRoot,
@@ -263,16 +263,34 @@ impl Sandbox {
             return Err(self.invalid("original namespaces Stop admission"));
         }
         self.stop_attempted = true;
-        cgroup::kill(&self.cgroup).map_err(|error| self.io(error))?;
+        self.end_group(timeout_seconds)?;
+        self.stopped = true;
+        Ok(())
+    }
+
+    /// Ends every process of the Sandbox's group, once, and waits until
+    /// nothing of it runs: one `cgroup.kill` write, then the group's count
+    /// (or a group already gone). A `stop` uses it; so do [`Sandbox::delete`]
+    /// and [`Sandbox::release`], because a Sandbox found stopped (its init
+    /// stage ended alone) never took `stop` and its group can still hold its
+    /// inner stage, its daemons and their commands (F3). Without it,
+    /// `cgroup::remove` refuses the running group and `sandbox remove` can
+    /// never reclaim the Sandbox.
+    fn end_group(&mut self, timeout_seconds: u16) -> Result<(), Box<WireFailure>> {
+        match cgroup::kill(&self.cgroup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(self.io(error)),
+        }
         let wait = Duration::from_secs(u64::from(timeout_seconds)).max(KILL_WAIT);
         let deadline = Instant::now() + wait;
         loop {
             self.reap();
             if self.init.is_none_or(|init| !init.alive()) {
                 match cgroup::populated(&self.cgroup) {
-                    Ok(0) => break,
+                    Ok(0) => return Ok(()),
                     Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(error) => return Err(self.io(error)),
                 }
             }
@@ -283,8 +301,6 @@ impl Sandbox {
             }
             std::thread::sleep(PAUSE);
         }
-        self.stopped = true;
-        Ok(())
     }
 
     /// Deletes its cgroup and its directory once, after a known stop: a
@@ -301,6 +317,9 @@ impl Sandbox {
         if self.init.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("namespaces Sandbox init runs again; nothing was deleted"));
         }
+        // a Sandbox found stopped took no `stop`; what its stage left in
+        // the group ends before the group goes (F3)
+        self.end_group(0)?;
         cgroup::remove(&self.cgroup).map_err(|error| self.io(error))?;
         match fs::remove_dir_all(self.directory()) {
             Ok(()) => {}
@@ -327,6 +346,7 @@ impl Sandbox {
         if self.init.is_some_and(LocalProcess::alive) {
             return Err(self.invalid("namespaces Sandbox init runs again; its cgroup is kept"));
         }
+        self.end_group(0)?;
         cgroup::remove(&self.cgroup).map_err(|error| self.io(error))
     }
 

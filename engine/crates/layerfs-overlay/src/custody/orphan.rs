@@ -17,6 +17,35 @@ pub(crate) struct Orphan {
     pub top: i64,
     pub floor: i64,
 }
+/// What a file has in the overlay beside its tombstone when its last name
+/// goes. Nothing writes to a deferred orphan, so its release need not look.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Left {
+    Nothing,
+    /// Payload rows of the active generation, all within its size.
+    Cells,
+    /// Not established: the release reads what there is, a page at a time.
+    Unknown,
+}
+impl Left {
+    /// `layer` is the file's row as the unlinking job wrote it, and `written`
+    /// whether that job also wrote payload to it.
+    pub(crate) fn of(layer: &Layer, state: &WorkspaceState, written: bool) -> Self {
+        // One generation is in view, and no shrink step is live in it: what a
+        // step hides is deleted before the step ends. Without pieces, its
+        // rows are cells below the size; a file that was cut to nothing may
+        // keep its first.
+        let alone = layer.gen == state.active.0 && state.active.0 == state.installed + 1;
+        if !alone || written || layer.height != 0 || layer.referenced {
+            Self::Unknown
+        } else if layer.sequence < 0 || (layer.size == 0 && layer.epoch == 0) {
+            // A row the unlinking job inserted, or no byte since the first.
+            Self::Nothing
+        } else {
+            Self::Cells
+        }
+    }
+}
 impl Orphan {
     /// Whether the orphan still reads generation `gen` of its serial.
     pub(crate) fn holds(&self, gen: i64) -> bool {
@@ -55,6 +84,7 @@ impl Overlay {
         inode: &Inode,
         state: &WorkspaceState,
     ) -> OverlayResult<()> {
+        self.touched.borrow_mut().mark_inode(serial);
         self.execute(
             StatementKind::Inode,
             sql::INODE_INSERT,
@@ -121,7 +151,7 @@ impl Overlay {
         &self,
         state: &WorkspaceState,
         inode: &Inode,
-        clean_active_only: bool,
+        left: Left,
     ) -> OverlayResult<()> {
         if inode.nlink != 0 {
             return Ok(());
@@ -132,14 +162,7 @@ impl Overlay {
             return Ok(());
         }
         // Every reference, and the ones that can read or write the file.
-        let refs = self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default();
+        let refs = self.open.borrow().references(serial);
         let (holders, users) = (refs.total(), refs.opens + refs.readers);
         if holders == 0 {
             // Nothing holds the file: its active layer retires directly.
@@ -155,8 +178,7 @@ impl Overlay {
             if open.orphans.owners.rows.contains_key(&serial) {
                 return Err(OverlayError::Stale);
             }
-            let deferred =
-                users == 0 && open.orphans.defer(serial, inode.clone(), clean_active_only);
+            let deferred = users == 0 && open.orphans.defer(serial, inode.clone(), left);
             open.orphans.owners.put(
                 serial,
                 Orphan {

@@ -1,17 +1,31 @@
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
 use payload_support::*;
+use std::collections::VecDeque;
 
 // One write job of the size these shapes were calibrated at. The engine's
 // window is wider since #77 (a router's 256 KiB transfer is one job), so a
 // 128 KiB job is still exactly one window's work here.
 const WINDOW: usize = 128 * 1024;
 
+/// The unit at `cursor`: the next one of the last job, or the first of another.
+fn unit(
+    db: &Overlay,
+    cursor: CapturedRunCursor,
+    job: &mut VecDeque<CapturedRunReply>,
+) -> CapturedRunReply {
+    if job.is_empty() {
+        job.extend(db.captured_runs(cursor).unwrap());
+    }
+    job.pop_front().unwrap()
+}
+
 fn collect(db: &Overlay, mut cursor: CapturedRunCursor, base: &[u8]) -> (Vec<u8>, CapturedRunWork) {
     let mut bytes = Vec::new();
     let mut work = CapturedRunWork::default();
+    let mut job = VecDeque::new();
     for _ in 0..4096 {
-        let reply = db.captured_run_step(cursor).unwrap();
+        let reply = unit(db, cursor, &mut job);
         assert!(reply.work.metadata_rows <= 4);
         work.metadata_rows += reply.work.metadata_rows;
         work.stale_rows += reply.work.stale_rows;
@@ -102,7 +116,8 @@ fn sparse_cutoff_gap_above_four_gib_avoids_payload_windows_and_pays_root_metadat
     let cursor = CapturedRunCursor::new(reader, 17, 0, size).unwrap();
     let before = db.diagnostics();
     let payload_before = db.payload_work();
-    let reply = db.captured_run_step(cursor).unwrap();
+    let mut job = VecDeque::new();
+    let reply = unit(&db, cursor, &mut job);
     let CapturedRunStep::Gap {
         kind,
         offset,
@@ -115,7 +130,7 @@ fn sparse_cutoff_gap_above_four_gib_avoids_payload_windows_and_pays_root_metadat
     assert_eq!((kind, offset, length), (CapturedGap::Zero, 0, size));
     assert_eq!(reply.work.metadata_rows, 0);
     assert!(matches!(
-        db.captured_run_step(next).unwrap().step,
+        unit(&db, next, &mut job).step,
         CapturedRunStep::End
     ));
     assert_eq!(db.payload_work(), payload_before);
@@ -154,10 +169,7 @@ fn masked_cells_and_shrink_regrow_match_independent_final_bytes_after_install() 
     let (bytes, _) = collect(&db, cursor, &file.base);
     assert_eq!(bytes, file.expect);
     db.release_captured_reader(reader).unwrap();
-    assert!(matches!(
-        db.captured_run_step(cursor),
-        Err(OverlayError::Stale)
-    ));
+    assert!(matches!(db.captured_runs(cursor), Err(OverlayError::Stale)));
 }
 
 #[test]
@@ -198,7 +210,7 @@ fn absent_local_cells_are_inherited_and_wrong_size_retains_original_reader() {
     let capture = db.capture().unwrap();
     let reader = db.acquire_captured_reader(capture, 1).unwrap();
     let cursor = CapturedRunCursor::new(reader, 29, 0, 101).unwrap();
-    let reply = db.captured_run_step(cursor).unwrap();
+    let reply = unit(&db, cursor, &mut VecDeque::new());
     let CapturedRunStep::Gap { kind, length, .. } = reply.step else {
         panic!("expected gap")
     };
@@ -217,7 +229,7 @@ fn absent_local_cells_are_inherited_and_wrong_size_retains_original_reader() {
     let reader = db.acquire_captured_reader(capture, 2).unwrap();
     let cursor = CapturedRunCursor::new(reader, 31, 0, 4).unwrap();
     assert!(matches!(
-        db.captured_run_step(cursor),
+        db.captured_runs(cursor),
         Err(OverlayError::Invalid("captured run size"))
     ));
     assert_eq!(db.retained_captured_reader(2).unwrap(), Some(reader));
@@ -274,8 +286,9 @@ fn dense_rows_are_one_metadata_row_each_and_read_one_window_at_a_time() {
     let windows = |from: u64| {
         let mut cursor = CapturedRunCursor::new(reader, 23, from, size).unwrap();
         let (mut seen, mut rows) = (Vec::new(), 0);
+        let mut job = VecDeque::new();
         for _ in 0..64 {
-            let reply = db.captured_run_step(cursor).unwrap();
+            let reply = unit(&db, cursor, &mut job);
             rows += reply.work.metadata_rows;
             match reply.step {
                 CapturedRunStep::Reference { .. } => {
@@ -324,8 +337,9 @@ fn dense_rows_are_one_metadata_row_each_and_read_one_window_at_a_time() {
 /// received. This is all a normalizing caller takes from a pass.
 fn classes(db: &Overlay, mut cursor: CapturedRunCursor) -> (Vec<u8>, usize) {
     let (mut classes, mut locals) = (Vec::new(), 0);
+    let mut job = VecDeque::new();
     for _ in 0..4096 {
-        let reply = db.captured_run_step(cursor).unwrap();
+        let reply = unit(db, cursor, &mut job);
         match reply.step {
             CapturedRunStep::Reference { .. } => panic!("no file of these proofs holds a piece"),
             CapturedRunStep::End => return (classes, locals),

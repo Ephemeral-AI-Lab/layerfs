@@ -1,5 +1,5 @@
 //! #758 phase 2, property: over random file histories (file counts, sizes,
-//! edit or rewrite per version, in-batch delta bases, histories well past the
+//! edit or rewrite per version, bases new in the same Save, histories well past the
 //! depth caps), every stored list is the record-header chain, every strict
 //! read sees no stale hint and returns what the default port returns, and a
 //! file's cold read costs one chain locate whatever its history length.
@@ -39,7 +39,7 @@ fn one_history(url: &str, seed: u64) {
     for version in 0..versions {
         let rewrite = rng.range(0, 9) == 0;
         let mut objects = files.emit(&storage, rewrite);
-        // Now and then an in-batch chain of two new objects.
+        // Now and then a chain of two new objects in one Save.
         if rng.range(0, 3) == 0 {
             let base = whole(&noise(seed * 1000 + version as u64, size));
             let mut bytes = base.canonical().to_vec();

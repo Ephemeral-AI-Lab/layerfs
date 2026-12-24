@@ -25,7 +25,7 @@ const FILE_BYTES: usize = 128 * 1024 - 1;
 const GATE: Duration = Duration::from_secs(10);
 
 /// What the peer does at one publication, in order; then it passes.
-enum Step {
+pub(crate) enum Step {
     /// Waits until the test opens the gate (or [`GATE`] passes).
     Gate,
     /// Sleeps, then publishes.
@@ -37,13 +37,13 @@ enum Step {
 }
 
 #[derive(Default)]
-struct Script {
-    steps: Mutex<VecDeque<Step>>,
+pub(crate) struct Script {
+    pub(crate) steps: Mutex<VecDeque<Step>>,
     /// Publications sent on the peer, and the threads they ran on.
-    sent: AtomicUsize,
+    pub(crate) sent: AtomicUsize,
     threads: Mutex<Vec<ThreadId>>,
     /// A gated publication is waiting; the gate is open; it timed out.
-    waiting: AtomicBool,
+    pub(crate) waiting: AtomicBool,
     gate: (Mutex<bool>, Condvar),
     timed_out: AtomicBool,
     /// Publications through the peer that returned.
@@ -54,16 +54,27 @@ struct Script {
     /// Rows committed with a delta base, and every row or signature that
     /// would have committed before what it names.
     based: AtomicUsize,
-    broken: Mutex<Vec<String>>,
+    pub(crate) broken: Mutex<Vec<String>>,
+    /// Objects this Save sent whose registration another writer's preceded:
+    /// not those it found stored before it made a record.
+    pub(crate) lost: Mutex<Vec<ObjectId>>,
+    /// Runs just before the Save reads the similarity index, once.
+    pub(crate) at_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Script {
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         *self.gate.0.lock().unwrap() = true;
         self.gate.1.notify_all();
     }
+    pub(crate) fn is_open(&self) -> bool {
+        *self.gate.0.lock().unwrap()
+    }
+    pub(crate) fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
+    }
     /// Waits until the gate opens; records a timeout.
-    fn wait(&self) {
+    pub(crate) fn wait(&self) {
         self.waiting.store(true, Ordering::SeqCst);
         let (open, wake) = &self.gate;
         let (_open, waited) = wake
@@ -77,14 +88,14 @@ impl Script {
 
 /// Forwards to one in-memory Store. The handle a Save uses offers a peer:
 /// the same Store with the script applied to its publications.
-struct Peered {
+pub(crate) struct Peered {
     inner: Arc<MemoryMetadata>,
     script: Arc<Script>,
     peer: Option<Arc<Peered>>,
 }
 
 impl Peered {
-    fn new(inner: Arc<MemoryMetadata>) -> (Arc<Self>, Arc<Script>) {
+    pub(crate) fn new(inner: Arc<MemoryMetadata>) -> (Arc<Self>, Arc<Script>) {
         let script = Arc::new(Script::default());
         let peer = Arc::new(Self {
             inner: inner.clone(),
@@ -95,6 +106,16 @@ impl Peered {
             inner,
             script: script.clone(),
             peer: Some(peer),
+        });
+        (handle, script)
+    }
+    /// A handle without peers: one connection, nothing in flight.
+    pub(crate) fn alone(inner: Arc<MemoryMetadata>) -> (Arc<Self>, Arc<Script>) {
+        let script = Arc::new(Script::default());
+        let handle = Arc::new(Self {
+            inner,
+            script: script.clone(),
+            peer: None,
         });
         (handle, script)
     }
@@ -143,6 +164,10 @@ impl PackPersistence for Peered {
         &self,
         out: &mut Vec<layerfs_storage::location::SignatureRow>,
     ) -> Result<(), PersistenceError> {
+        let other = self.script.at_index.lock().unwrap().take();
+        if let Some(other) = other {
+            other();
+        }
         self.inner.signatures(out)
     }
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
@@ -240,11 +265,13 @@ impl Peered {
                 self.script.broken.lock().unwrap().push(format!("{id:?}"));
             }
         }
-        self.inner.publish(batch)
+        let answer = self.inner.publish(batch)?;
+        self.script.lost.lock().unwrap().extend(&answer.lost);
+        Ok(answer)
     }
 }
 
-fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
+pub(crate) fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
     support::noise(FILE_BYTES * (count + seed))
         .chunks_exact(FILE_BYTES)
         .skip(seed)
@@ -259,7 +286,7 @@ fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
 }
 
 /// Every object reads back whole from a fresh handle on the Store.
-fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject]) {
+pub(crate) fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject]) {
     let reader = Storage::new(store.clone()).unwrap();
     let ids: Vec<_> = objects.iter().map(FinalizedObject::id).collect();
     let read = reader.reader().unwrap().read_objects(&ids).unwrap();

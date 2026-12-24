@@ -3,7 +3,7 @@ use super::{
     accounting::Opcode,
     failure::{failed, KernelInput},
     reply::{open_flags, TTL},
-    state::KernelFilesystem,
+    state::{KernelFilesystem, Shared},
     terminal,
 };
 use crate::{
@@ -17,9 +17,8 @@ use fuser::{
     ReplyEntry, ReplyWrite,
 };
 use layerfs_content::filesystem::PathName;
-use layerfs_overlay::KernelMount;
 use layerfs_vfs::{
-    ports::mount::{Fence, RequestServices, ServiceError},
+    ports::mount::{RequestServices, ServiceError},
     requests::{write::time, Declined, KernelMutation, MutationInput, MutationRequest, Published},
 };
 use layerfs_vfs::{Refusal, Time};
@@ -80,7 +79,7 @@ impl MutationReply {
     /// Every value comes from the publishing job's own result. A reply that
     /// cannot be composed from it is an error for the caller and a retained
     /// request; nothing is synthesized from the request's inputs.
-    fn compose(&self, value: &Published, identity: Identity) -> Result<Composed, ServiceError> {
+    fn compose(&self, value: &Published<'_>, identity: Identity) -> Result<Composed, ServiceError> {
         let attributes = |expected| -> Result<FileAttr, ServiceError> {
             let stat = published(value, expected)?;
             identity
@@ -103,28 +102,27 @@ impl MutationReply {
             }
         })
     }
-    async fn serve(
+    fn serve(
         self,
         services: Arc<dyn RequestServices>,
-        fence: Fence,
+        shared: &Shared,
         request: MutationRequest,
-        identity: Identity,
     ) -> RequestDisposition {
         let generation = Generation(request.mount.owner_id());
         let serial = request.protected;
-        let mutation = match KernelMutation::perform(services, request).await {
+        let mutation = match KernelMutation::perform(services, request) {
             Ok(mutation) => mutation,
             Err(failure) => {
                 self.error(terminal::errno(failure.fenced(), false));
-                return terminal::mutation(&fence, failure).await;
+                return terminal::mutation(&shared.fence, failure);
             }
         };
         let composed = match mutation.value() {
-            Ok(value) => self.compose(value, identity),
+            Ok(value) => self.compose(&value, shared.identity),
             Err(reason) => {
                 // Nothing was published: no ticket, only the source to release.
                 self.error(declined(reason));
-                return coherence::attempted(mutation).await;
+                return coherence::attempted(mutation);
             }
         };
         match (self, composed) {
@@ -172,7 +170,7 @@ impl MutationReply {
                 );
             }
         }
-        coherence::attempted(mutation).await
+        coherence::attempted(mutation)
     }
 }
 impl KernelFilesystem {
@@ -189,10 +187,7 @@ impl KernelFilesystem {
         reply: MutationReply,
         build: Build,
     ) {
-        let services = self.services.clone();
-        let fence = self.fence.clone();
-        let mount: KernelMount = self.queue.identity();
-        let identity = self.identity;
+        let shared = self.shared.clone();
         self.serve(
             permit,
             Box::pin(async move {
@@ -207,13 +202,13 @@ impl KernelFilesystem {
                         return RequestDisposition::Complete;
                     }
                 };
-                let services = match services.request(&fence) {
+                let services = match shared.request() {
                     Ok(services) => services,
                     Err(error) => {
                         reply.error(Errno::EIO);
                         return failed(
                             request,
-                            mount,
+                            shared.mount,
                             KernelInput::Mutation {
                                 protected,
                                 handle,
@@ -224,7 +219,7 @@ impl KernelFilesystem {
                     }
                 };
                 let request = MutationRequest {
-                    mount,
+                    mount: shared.mount,
                     request,
                     protected,
                     handle,
@@ -232,7 +227,7 @@ impl KernelFilesystem {
                     open,
                     now,
                 };
-                reply.serve(services, fence, request, identity).await
+                reply.serve(services, &shared, request)
             }),
         );
     }

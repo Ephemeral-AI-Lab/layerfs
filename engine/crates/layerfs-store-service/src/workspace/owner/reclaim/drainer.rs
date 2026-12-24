@@ -152,8 +152,7 @@ impl Drop for RunningGuard<'_> {
                         layerfs_overlay::OverlayError::Invalid("reclaim turn panicked"),
                     ));
                 }
-                drop(state);
-                shared.changed.notify_all();
+                shared.leave(state);
             }
             // Drop `shared` before `queue.running` clears so `forget` returns only
             // when the caller holds the last references and deletes the overlay file.

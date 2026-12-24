@@ -73,8 +73,8 @@ impl Op {
     }
 
     /// What it does with a PostgreSQL Store's URL on the side that runs it.
-    /// A mount may start a daemon that dials it (after the reach check; a
-    /// create starts none, records layout 4), a Commit reads its Branch's
+    /// A mount may start a daemon that dials it (a create starts none,
+    /// records layout 4), a Commit reads its Branch's
     /// head and `expected` there and a status its head: [`StoreUrl::Dialled`].
     /// A close dials it only to end the mount intents a forced unmount left;
     /// where the machine cannot dial it, it hands them back to its caller,
@@ -165,7 +165,8 @@ pub enum Call {
     /// holds at most (its Sandbox's or its machine's, D9); `target` is a
     /// host mount's `--path`, an existing empty folder the daemon mounts
     /// at (host mode); `force` ends a daemon that gave no answer in time
-    /// (one-root §3.4a) or a host daemon of another build that serves
+    /// (one-root §3.4a), one started with another address or login of its
+    /// Store (#1277) or a host daemon of another build that serves
     /// Workspaces, closing them (§3.4; a frame carries it only when true);
     /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
     /// carries it only when true).

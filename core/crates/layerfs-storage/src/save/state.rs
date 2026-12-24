@@ -4,8 +4,9 @@ use crate::{
     encoding::{
         delta::{
             candidates::Candidates,
+            losing::LosingBases,
             read::ChainCounters,
-            select::{DeltaCounters, DepthCache, LosingBases},
+            select::{DeltaCounters, DepthCache},
         },
         pool::PoolReader,
         regions::RegionPool,
@@ -13,9 +14,9 @@ use crate::{
     },
     error::StorageResult,
     location::SignatureRow,
-    policy::{SAVE_PENDING_BASE_BYTES, SAVE_RESOLVED_CACHE_BYTES},
+    policy::SAVE_PENDING_BASE_BYTES,
     save::{prepare::resolved::Resolved, PendingBatch, SaveProfile},
-    storage::Storage,
+    storage::{Carried, Storage},
 };
 use layerfs_content::inode_leaf::INODE_VALUE_BYTES;
 use std::{
@@ -192,11 +193,20 @@ impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
         // The candidate ring loads at its first use, not here (#352 record
         // 034, S1-b; `Candidates::ensure_loaded`).
-        let mut candidates = storage
+        let mut held = storage
             .candidates
             .try_borrow_mut()
             .map_err(|_| crate::StorageError::Integrity("one save per storage handle"))?;
+        let ring = match held.take() {
+            Some(ring) => ring,
+            None => Candidates::new()?,
+        };
+        let mut candidates = RefMut::map(held, |held| held.insert(ring));
         candidates.begin_save();
+        let Carried {
+            pages: resolved,
+            pool,
+        } = storage.take_carried();
         let mut state = Self {
             storage,
             pending: PendingBatch::new(storage.capacities()),
@@ -207,8 +217,8 @@ impl<'a> State<'a> {
             decode: Kept::new(&IDLE_DECODE)?,
             groups: GroupCache::new(),
             packs: crate::encoding::PackCache::new(),
-            pool: PoolReader::new(),
-            resolved: Resolved::new(SAVE_RESOLVED_CACHE_BYTES),
+            pool,
+            resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),
             deferred: Default::default(),
             values: BTreeMap::new(),

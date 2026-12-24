@@ -1,3 +1,4 @@
+mod commands;
 mod daemons;
 mod environment;
 mod exec_threads;

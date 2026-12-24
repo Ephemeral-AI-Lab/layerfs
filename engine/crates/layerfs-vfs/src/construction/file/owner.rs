@@ -1,7 +1,7 @@
 //! Consuming exact captured preparation; original custody never releases on Drop.
 use super::{
     context, normalize,
-    source::{Backing, Complete, Input},
+    source::{Complete, Input},
     state::{Shared, State},
 };
 use crate::construction::outcome::nanos;
@@ -10,11 +10,10 @@ use crate::{
     OverlayOperationRecords, Workspace, WorkspaceError,
 };
 use layerfs_content::{
-    apply_indexed_edits_view_backed, construct_runs, construct_runs_with_predecessor,
+    apply_indexed_edits_view, construct_runs, construct_runs_with_predecessor,
     filesystem::{InodeIdentity, InodeScope},
-    CachedEditBacking, ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError,
-    ContentResult, FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
-    EDIT_RECORD_CACHE_BYTES,
+    ConstructedFile, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
+    FileView, FinalizedConsumer, IndexedEditRequest, ObjectId, PredecessorBase,
 };
 use layerfs_overlay::{CapturedReader, IndexedOperationRecordScope, InodeKind, OverlayError};
 use layerfs_telemetry::timer::TimingScope;
@@ -90,6 +89,15 @@ impl fmt::Debug for CapturedFileCustody {
             .finish()
     }
 }
+/// The file a fresh one replaces, offered as its delta base.
+#[derive(Clone, Copy)]
+pub(crate) enum Predecessor {
+    /// A base serial, resolved by the file's own construction.
+    Serial(Option<u64>),
+    /// The content root of a base regular file, resolved with its page's
+    /// ([`BaseView::earlier`](crate::BaseView)); `None` offers nothing.
+    Root(Option<ObjectId>),
+}
 #[derive(Clone, Copy)]
 pub(super) struct Facts {
     pub reader: CapturedReader,
@@ -148,7 +156,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 records: IndexedConstructionRecords::new(provider, records_scope),
                 failure: None,
                 work: CapturedFileWork::default(),
-                cache: None,
+                window: Default::default(),
             }),
             base: None,
             file: None,
@@ -210,13 +218,41 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
         consumer: &mut dyn FinalizedConsumer,
         scope: TimingScope<'_>,
     ) -> CapturedFileAttempt {
+        Self::construct_replacing(
+            workspace,
+            provider,
+            reader,
+            serial,
+            records_scope,
+            Predecessor::Serial(predecessor),
+            policy,
+            capacities,
+            consumer,
+            scope,
+        )
+    }
+    /// [`Self::construct_new`] over a predecessor its caller may have
+    /// resolved with its page's others.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn construct_replacing(
+        workspace: &Workspace,
+        provider: &'a P,
+        reader: CapturedReader,
+        serial: u64,
+        records_scope: IndexedOperationRecordScope,
+        predecessor: Predecessor,
+        policy: ConstructionPolicy,
+        capacities: &ConstructionCapacities,
+        consumer: &mut dyn FinalizedConsumer,
+        scope: TimingScope<'_>,
+    ) -> CapturedFileAttempt {
         let mut owner = Self {
             provider,
             shared: Shared::new(State {
                 records: IndexedConstructionRecords::new(provider, records_scope),
                 failure: None,
                 work: CapturedFileWork::default(),
-                cache: None,
+                window: Default::default(),
             }),
             base: None,
             file: None,
@@ -251,7 +287,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
     }
     fn run_new(
         &self,
-        predecessor: Option<u64>,
+        predecessor: Predecessor,
         policy: ConstructionPolicy,
         capacities: &ConstructionCapacities,
         consumer: &mut dyn FinalizedConsumer,
@@ -286,15 +322,15 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
             .base
             .as_ref()
             .ok_or(ContentError::InvalidRecord("captured base binding"))?;
-        let view = match predecessor {
-            Some(serial) => predecessor_view(base, serial)
-                .map_err(|original| self.shared.borrow_mut().original(original))?,
-            None => None,
+        let root = match predecessor {
+            Predecessor::Serial(Some(serial)) => predecessor_view(base, serial)
+                .map_err(|original| self.shared.borrow_mut().original(original))?
+                .map(|view| view.root()),
+            Predecessor::Serial(None) => None,
+            Predecessor::Root(root) => root,
         };
         let client = base.client();
-        let offered = view
-            .as_ref()
-            .map(|view| PredecessorBase::new(client.as_ref(), view.root()));
+        let offered = root.map(|root| PredecessorBase::new(client.as_ref(), root));
         let result = construct_runs_with_predecessor(
             policy, capacities, &mut runs, offered, consumer, scope,
         );
@@ -422,12 +458,7 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                 .as_ref()
                 .ok_or(ContentError::InvalidRecord("captured base binding"))?
                 .client();
-            // The scope already holds the captured context and edit plan, in
-            // kinds the editor never uses; its own kinds are empty, as the
-            // cache needs. Records the edit works on stay in memory up to the
-            // budget, and only what does not fit joins them in the scope.
-            let mut records = Backing(&self.shared);
-            apply_indexed_edits_view_backed(
+            apply_indexed_edits_view(
                 policy,
                 capacities,
                 client.as_ref(),
@@ -437,7 +468,6 @@ impl<'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> CapturedFile
                     source: &input,
                 },
                 consumer,
-                &mut CachedEditBacking::new(&mut records, EDIT_RECORD_CACHE_BYTES),
                 scope,
             )
         } else {

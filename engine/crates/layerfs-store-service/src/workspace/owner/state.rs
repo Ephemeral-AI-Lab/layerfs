@@ -1,9 +1,9 @@
 //! One Workspace lock: connection, open state, lifecycle and counted work.
 use super::{jobs::OwnerError, reclaim::drainer::Reclaimer, roster::backing::Backing};
-use crate::{JobWork, OwnerWork, ServiceClass};
+use crate::{OwnerWork, ServiceClass};
 use layerfs_overlay::{Overlay, OverlayError};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
 pub struct State {
@@ -25,6 +25,9 @@ pub struct State {
     /// Merged Commits between their check of the active rows and their
     /// install (`hold.rs` `MutationHold`): mutations wait behind them.
     pub mutation_holds: u32,
+    /// Callers asleep on `Shared::changed`, each counted under the lock
+    /// before it sleeps (`Shared::sleep`).
+    pub asleep: u32,
 }
 pub struct Shared {
     pub namespace: i64,
@@ -74,6 +77,7 @@ impl Shared {
                 captures_waiting: 0,
                 installs_waiting: 0,
                 mutation_holds: 0,
+                asleep: 0,
             }),
             changed: Condvar::new(),
             held: AtomicU32::new(0),
@@ -112,26 +116,6 @@ impl State {
         *fronted = wanted;
         !wanted
     }
-    /// One hold of this connection. A foreground job is counted in its class;
-    /// a maintenance step only in the maintenance totals, never in both.
-    pub fn record(&mut self, class: ServiceClass, work: &JobWork, maintenance: bool) {
-        if maintenance {
-            self.work.sql_maintenance.accumulate(work.sql);
-            self.work.allocation_maintenance.accumulate(work.allocation);
-            self.work.payload_maintenance.accumulate(work.payload);
-            self.work.maintenance_jobs = self.work.maintenance_jobs.saturating_add(1);
-            self.work.maintenance_ns = self.work.maintenance_ns.saturating_add(work.hold_ns);
-        } else {
-            self.work.jobs[class as usize] = self.work.jobs[class as usize].saturating_add(1);
-            self.work.lock_wait_ns[class as usize] =
-                self.work.lock_wait_ns[class as usize].saturating_add(work.lock_wait_ns);
-            self.work.hold_ns[class as usize] =
-                self.work.hold_ns[class as usize].saturating_add(work.hold_ns);
-            self.work.sql_foreground.accumulate(work.sql);
-            self.work.allocation_foreground.accumulate(work.allocation);
-            self.work.payload_foreground.accumulate(work.payload);
-        }
-    }
 }
 /// Hands the Workspace back when a foreground caller leaves, by any path: the
 /// reclaim thread may have stood aside for it. Declare it before the lock
@@ -152,11 +136,47 @@ impl Shared {
         self.waiting.fetch_sub(1, Ordering::AcqRel);
         locked
     }
+    /// Takes the lock as `foreground` and says how long that took. A free
+    /// lock is taken at once: no caller waited, so no clock is read and none
+    /// is announced to the reclaim thread.
+    pub fn enter(&self) -> Result<(MutexGuard<'_, State>, u64), OwnerError> {
+        match self.state.try_lock() {
+            Ok(state) => return Ok((state, 0)),
+            Err(TryLockError::Poisoned(_)) => return Err(OwnerError::Stopped),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let requested = Instant::now();
+        let state = self
+            .foreground(|| self.state.lock())
+            .map_err(|_| OwnerError::Stopped)?;
+        Ok((state, elapsed(requested)))
+    }
+    /// Gives the lock up and sleeps until another holder leaves.
+    pub fn sleep<'a>(&self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        state.asleep += 1;
+        let mut state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        state.asleep -= 1;
+        state
+    }
+    /// Gives the lock up and wakes every caller asleep on a change. With none
+    /// asleep under this hold there is nobody to wake, and no system call is
+    /// made: whoever takes the lock later sees this hold's changes itself.
+    pub fn leave(&self, state: MutexGuard<'_, State>) {
+        let asleep = state.asleep != 0;
+        drop(state);
+        if asleep {
+            self.changed.notify_all();
+        }
+    }
     /// Queues this Workspace for the reclaim thread when the caller saw work
     /// (`wanted`) or the thread had stood aside. A foreground caller calls it
     /// as it gives the lock up, or before it waits for one of the others.
     pub fn hand_back(self: &Arc<Self>, wanted: bool) {
-        if self.parked.swap(false, Ordering::AcqRel) | wanted {
+        // The thread parks under the lock, for a caller that waits: that
+        // caller has held the lock since, so a plain read shows it the flag.
+        let parked =
+            self.parked.load(Ordering::Acquire) && self.parked.swap(false, Ordering::AcqRel);
+        if parked | wanted {
             self.reclaimer.signal(self);
         }
     }

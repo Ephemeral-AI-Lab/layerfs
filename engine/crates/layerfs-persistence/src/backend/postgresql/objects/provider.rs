@@ -49,6 +49,14 @@ impl PostgresStorage {
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         self.session.diagnostics().map_err(Into::into)
     }
+    /// Ends this session's connection from any thread, for good: the call it
+    /// is running fails as on a lost connection, and so does every later one.
+    /// For a read session whose Workspace closes while the server is silent
+    /// (layerfs-project#413); nothing is awaited from the server.
+    pub fn stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let stop = self.session.connector.stop.clone();
+        move || stop.stop()
+    }
     /// Whether this idle session can still serve a mount (#64): it was not
     /// quarantined and its connection still stands, judged locally (#768: a
     /// connection the server closed, by a restart, a terminated backend or

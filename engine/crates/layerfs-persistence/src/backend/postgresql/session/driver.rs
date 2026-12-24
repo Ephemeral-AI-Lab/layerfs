@@ -1,14 +1,14 @@
 //! The ordinary driver and the deadline-owned observational driver, both
 //! tokio-postgres on a current-thread runtime of their own.
 use super::{
-    connection::Dial,
+    connection::{Connector, Dial},
     pipeline::{self, Bound, Flight},
     rows,
+    tls::Tls,
 };
 use crate::backend::error::BackendError;
 use crate::PostgresSelection;
 use postgres::{types::ToSql, Row, SimpleQueryMessage, SimpleQueryRow, Statement};
-use postgres_native_tls::MakeTlsConnector;
 use std::{
     future::Future,
     pin::Pin,
@@ -97,8 +97,9 @@ pub(crate) enum Driver {
 /// on the runtime, so the socket is served only while a call waits for it,
 /// exactly as the synchronous `postgres` client did (it is the same client
 /// with its connection polled inline). Unlike that client, several requests
-/// can be sent before any reply is awaited ([`Driver::pipeline`]). There is
-/// no deadline: a call waits for its reply or for the connection to fail.
+/// can be sent before any reply is awaited ([`Driver::pipeline`]). A call has
+/// no deadline: it waits for its reply or for the connection to end, which a
+/// selection's `closes_after` bounds.
 pub(crate) struct Ordinary {
     pub(super) client: tokio_postgres::Client,
     connection: tokio::task::JoinHandle<()>,
@@ -114,7 +115,6 @@ pub(crate) struct Diagnostic {
     connection: tokio::task::JoinHandle<()>,
     runtime: tokio::runtime::Runtime,
     deadline: Option<Instant>,
-    tls: Option<MakeTlsConnector>,
     released: std::cell::Cell<Option<bool>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cleanup_until: std::sync::Arc<std::sync::OnceLock<Instant>>,
@@ -314,50 +314,25 @@ impl Driver {
                 "{original} -c statement_timeout={milliseconds} -c lock_timeout={milliseconds}"
             ));
         }
-        let tls = match config.get_ssl_mode() {
-            tokio_postgres::config::SslMode::Disable => None,
-            _ => Some(MakeTlsConnector::new(
-                native_tls::TlsConnector::new().map_err(|_| BackendError::Integrity)?,
-            )),
-        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| BackendError::Closed)?;
-        let (client, connection) = match &tls {
-            Some(tls) => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tls.clone()),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-            None => {
-                let (client, connection) = connect(
-                    &runtime,
-                    Some(connect_deadline),
-                    cancelled,
-                    stopped.as_deref(),
-                    config.connect(tokio_postgres::NoTls),
-                )?;
-                let connection = runtime.spawn(async move {
-                    let _ = connection.await;
-                });
-                (client, connection)
-            }
-        };
+        let (client, connection) = connect(
+            &runtime,
+            Some(connect_deadline),
+            cancelled,
+            stopped.as_deref(),
+            config.connect(Tls),
+        )?;
+        let connection = runtime.spawn(async move {
+            let _ = connection.await;
+        });
         Ok(Self::Diagnostic(Diagnostic {
             client,
             connection,
             runtime,
             deadline,
-            tls,
             released: std::cell::Cell::new(None),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopped,
@@ -597,45 +572,87 @@ impl Driver {
     }
 }
 
+/// Ends a session's connection from another thread, for good: a call waiting
+/// on it fails as on a connection that was lost, and so does every later one,
+/// a new connection's included (layerfs-project#413).
+#[derive(Clone, Default)]
+pub(crate) struct Stop(std::sync::Arc<(std::sync::atomic::AtomicBool, tokio::sync::Notify)>);
+impl Stop {
+    pub(crate) fn stop(&self) {
+        self.0 .0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0 .1.notify_waiters();
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0 .0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    async fn stopped(&self) {
+        loop {
+            // Made before the look, so a stop after it wakes this one.
+            let told = self.0 .1.notified();
+            if self.is_stopped() {
+                return;
+            }
+            told.await;
+        }
+    }
+}
+
+/// Serves `connection` until it ends, until `closes`, or until `stop`.
+async fn until(connection: impl Future, closes: Option<Instant>, stop: Stop) {
+    let served = async {
+        match closes {
+            Some(at) => drop(tokio::time::timeout_at(at.into(), connection).await),
+            None => drop(connection.await),
+        }
+    };
+    let (mut served, mut stopped) = (std::pin::pin!(served), std::pin::pin!(stop.stopped()));
+    std::future::poll_fn(|cx| {
+        match served.as_mut().poll(cx).is_ready() || stopped.as_mut().poll(cx).is_ready() {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+impl Connector {
+    /// One new ordinary session connection, within the connector's limit,
+    /// dialed on its own runtime instead of a thread. None is dialed once
+    /// stopped.
+    pub(crate) fn connect_ordinary(&self) -> Result<Ordinary, BackendError> {
+        if self.stop.is_stopped() {
+            return Err(BackendError::Closed);
+        }
+        let limits = (self.limit(), self.closes_after);
+        Ordinary::connect(&self.config, limits, &self.stop).map_err(Dial::refused)
+    }
+}
+
 impl Ordinary {
     /// One new connection made and logged in within `limit`, or
     /// [`Dial::Silent`]: the driver bounds only the socket, so a server that
     /// accepts it and then says nothing (paused or stopped behind a live
-    /// port) would hold the call forever. One attempt, no retry.
+    /// port) would hold the call forever. One attempt, no retry. With
+    /// `closes_after`, the connection closes that long after now, and a call
+    /// waiting on it then fails; `stop` closes it whenever it is stopped.
     pub(crate) fn connect(
         config: &tokio_postgres::Config,
-        tls: Option<&MakeTlsConnector>,
-        limit: Duration,
+        (limit, closes_after): (Duration, Option<Duration>),
+        stop: &Stop,
     ) -> Result<Self, Dial> {
+        let closes = closes_after.map(|within| Instant::now() + within);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| Dial::Silent(Duration::ZERO))?;
-        // Each arm spawns its own connection: the TLS and plain connections
-        // are different types.
         let made = runtime.block_on(async {
-            match tls {
-                Some(tls) => tokio::time::timeout(limit, config.connect(tls.clone()))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
-                            (client, task)
-                        })
-                    }),
-                None => tokio::time::timeout(limit, config.connect(tokio_postgres::NoTls))
-                    .await
-                    .map(|made| {
-                        made.map(|(client, connection)| {
-                            let task = tokio::spawn(async move {
-                                let _ = connection.await;
-                            });
-                            (client, task)
-                        })
-                    }),
-            }
+            let dial = tokio::time::timeout(limit, config.connect(Tls)).await;
+            dial.map(|made| {
+                made.map(|(client, connection)| {
+                    let task = tokio::spawn(until(connection, closes, stop.clone()));
+                    (client, task)
+                })
+            })
         });
         match made {
             Ok(Ok((client, connection))) => Ok(Self {
@@ -744,10 +761,7 @@ impl Diagnostic {
                         .cleanup_until
                         .get_or_init(|| Instant::now() + Duration::from_millis(750));
                     tokio::time::timeout_at(until.into(), async {
-                        match &self.tls {
-                            Some(tls) => token.cancel_query(tls.clone()).await?,
-                            None => token.cancel_query(tokio_postgres::NoTls).await?,
-                        }
+                        token.cancel_query(Tls).await?;
                         self.client.batch_execute("ROLLBACK").await
                     })
                     .await

@@ -406,7 +406,7 @@ fn pack_values(packs: &[PublishedPack]) -> Result<(Vec<Value<'_>>, u64), Fused> 
     ))
 }
 
-/// The 19 columns of `publish_rows`, as `objects::publish::rows` binds them.
+/// The 23 columns of `publish_rows`, as `objects::publish::rows` binds them.
 pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u64), Fused> {
     let objects = &batch.objects;
     let column = |f: fn(&layerfs_storage::location::ObjectLocation) -> i64| -> Vec<i64> {
@@ -430,7 +430,8 @@ pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u6
         None => (false, 0, 0),
     };
     let signatures = &batch.signatures;
-    let bound = objects.len() as u64 * 112
+    let [base_packs, base_groups, base_records] = super::publish::places(batch);
+    let bound = objects.len() as u64 * 136
         + values.iter().map(|b| b.body.len() as u64 + 16).sum::<u64>()
         + signatures.len() as u64 * 80
         + 48;
@@ -479,6 +480,10 @@ pub(crate) fn row_values(batch: &Publication) -> Result<(Vec<Value<'static>>, u6
                 .map(|o| o.base.as_ref().map(|b| b.as_bytes().to_vec()))
                 .collect::<Vec<_>>(),
         ),
+        Box::new(base_packs),
+        Box::new(base_groups),
+        Box::new(base_records),
+        Box::new(super::publish::depths(batch)),
     ];
     Ok((out, bound))
 }

@@ -147,34 +147,42 @@ impl State<'_> {
             self.register_ready(false)?;
             self.land()?;
         }
-        let view = WaveSource {
-            fetch: &self.storage.source,
-            packer: &self.packer,
-            signatures: &self.signatures,
-            values: &self.values,
-        };
+        // Wherever a base came from (declared, or proposed by an index that
+        // selection may read only now), a delta is chosen only on a stored
+        // one: where it would win on an object of this Save unsent or in
+        // flight, that object is stored first and the selection runs again. A
+        // leaf does the same in `select_pooled`. Below a stored base every
+        // element is read as stored (`Source::chain_base`).
         let capacities = self.storage.capacities();
-        let site = storage.source.locate_site(LocateSite::Selection);
-        let mut input = SelectInput {
-            connection: &view,
-            capacities: &capacities,
-            candidates: &mut self.candidates,
-            depths: &mut self.depths,
-            losing: &mut self.losing,
-            packs: &mut self.packs,
-            pool: &mut self.pool,
-            decode: &mut self.decode,
-            chain: &mut self.chain,
-            chain_total: &mut self.chain_total,
-            signature: sig,
-            full,
-            counters: &mut self.delta,
-            profile: &mut self.profile,
-        };
-        let record = if object.role() == ObjectRole::InodeLeaf {
-            self.select_pooled(object, &advisory)?
-        } else {
-            select_after_trial(
+        let record = loop {
+            let view = WaveSource {
+                fetch: &self.storage.source,
+                packer: &self.packer,
+                signatures: &self.signatures,
+                values: &self.values,
+            };
+            let _site = storage.source.locate_site(LocateSite::Selection);
+            if object.role() == ObjectRole::InodeLeaf {
+                break self.select_pooled(object, &advisory)?;
+            }
+            let mut input = SelectInput {
+                connection: &view,
+                capacities: &capacities,
+                candidates: &mut self.candidates,
+                depths: &mut self.depths,
+                losing: &mut self.losing,
+                packs: &mut self.packs,
+                pool: &mut self.pool,
+                decode: &mut self.decode,
+                chain: &mut self.chain,
+                chain_total: &mut self.chain_total,
+                signature: sig,
+                full: full.take(),
+                unsettled: None,
+                counters: &mut self.delta,
+                profile: &mut self.profile,
+            };
+            let record = select_after_trial(
                 &mut input,
                 object.id(),
                 object.canonical(),
@@ -182,15 +190,38 @@ impl State<'_> {
                 &advisory,
                 &mut self.compression,
                 ring_lost,
-            )?
+            )?;
+            let Some(unsettled) = input.unsettled else {
+                break record;
+            };
+            full = Some(record);
+            self.store_first(unsettled)?;
         };
-        drop(site);
+        // Every record with a base passes here (`save/publish/backstop.rs`).
+        // From the choice to the push no wave lands, and a stored row stays.
+        let mut measured = None;
+        if let Some(base) = record.base {
+            self.check_base(base)?;
+            measured = self.base_place(base)?;
+            if record.depth == 0 {
+                return Err(StorageError::Integrity("delta chain not counted"));
+            }
+        }
         let lane = record.lane;
+        // Carried to the Commit's next reader without a read-back only when it
+        // stands on the Store's own representations: the chain memo holds
+        // them all, and this Save has no unpublished copy of the base
+        // (`Storage::carrying_pages`).
+        let stored = |base: ObjectId| self.pool.remembers(&base) && !self.unstored(base);
+        if record.base.is_none_or(stored) {
+            self.resolved.settle(object.id());
+        }
         // A whole-file object stored FULL may be the next similar file's ring
         // proposal while it is still unpublished; its bytes are kept for that
         // trial (`pending_trial`).
         if lane == PackLane::WholeFile && record.base.is_none() {
-            self.stored_full.keep(object.id(), object.canonical());
+            self.stored_full
+                .keep(object.id(), object.canonical(), 0, false);
         }
         let body = assemble::framed_length(std::slice::from_ref(&record.record))?;
         let body_limit = crate::encoding::lane_body_limit(lane, &capacities);
@@ -232,6 +263,8 @@ impl State<'_> {
                 length: object.canonical_len(),
                 references,
                 base: record.base,
+                measured,
+                depth: record.depth,
             },
         )?;
         if lane == PackLane::Singleton {
@@ -327,6 +360,7 @@ impl State<'_> {
             chain_total: &mut self.chain_total,
             signature: None,
             full: None,
+            unsettled: None,
             counters: &mut counters,
             profile: &mut self.profile,
         };

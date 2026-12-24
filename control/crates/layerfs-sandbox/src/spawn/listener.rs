@@ -13,8 +13,9 @@ use std::{
 
 /// The daemon's startup line; the address follows it.
 pub(crate) const MARKER: &[u8] = b"LAYERFS_DAEMON_LISTEN ";
-/// Pause between two reads of a starting daemon's output.
-const PAUSE: Duration = Duration::from_millis(10);
+/// Pause between two reads of a starting daemon's output: a look takes some
+/// 30 µs, and what the daemon's line waits for the next one is the caller's.
+const PAUSE: Duration = Duration::from_millis(1);
 
 /// Waits until `log` names the daemon's loopback address, the daemon is no
 /// longer alive (as `alive` reports), or `wait` ends.

@@ -215,11 +215,14 @@ pub fn drain(home: &Fixture) {
     }
 }
 
+/// The write outcomes the worker kept. It writes each under a temporary
+/// name (`.<id>.part`), which is gone a moment later and is no record.
 pub fn retained(home: &Path) -> Vec<SdkValue> {
     let dir = home.join("machine").join(host()).join("retained");
     let mut records: Vec<_> = std::fs::read_dir(&dir)
         .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).collect())
         .unwrap_or_else(|_| Vec::<PathBuf>::new());
+    records.retain(|file| file.extension().is_some_and(|name| name == "json"));
     records.sort();
     records
         .iter()
@@ -345,11 +348,19 @@ pub fn raw_answer(socket: &UnixStream) -> SdkValue {
 }
 
 /// One raw streamed write on the worker's socket, its answer never read.
+///
+/// The caller waits for its `go`: the worker drops a write whose caller has
+/// gone before a write thread takes it, unrun. It then closes its read side,
+/// so the answer cannot be delivered, however late this caller is to close
+/// the rest.
 pub fn unread_write(home: &Fixture, id: &str, content: &[u8]) {
     let exchange = home.dial_writes();
     let mut socket: &UnixStream = exchange.socket();
     socket
-        .write_all(&content_frames(&exchange, id, content))
+        .write_all(&content_request(&exchange, id, "/unread"))
         .unwrap();
+    read_go(exchange.socket(), id);
+    socket.shutdown(std::net::Shutdown::Read).unwrap();
+    socket.write_all(&content_tail(content)).unwrap();
     drop(exchange);
 }

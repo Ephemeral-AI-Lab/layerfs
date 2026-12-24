@@ -179,6 +179,19 @@ reads `mtime` too, and a file saved through a rename with the same bytes
 file with the same bytes, and a folder with the same listing, the
 destination's time.
 
+A mount that takes in its Branch's Commits with `workspace commit` needs no
+`touch` for them when the output was built from that same mount: each file
+whose content the merge changed gets the time of the merge, in the mount and
+in the Commit, unless `/.lww` names it. Do it while no build runs there: one
+that runs during the commit can read the old source and look newer than the
+new one. Build soon after it: a later Commit can give the same bytes an
+earlier time (`commit --force`, `touch -d`, `cp -p`). If a `workspace commit`
+failed or its answer was lost, output built between it and the next one can
+be stale: after the next one, `touch` the files it took in and build again.
+A `layerfs` built before `c5a7b464f` (#1416) keeps the old times:
+`touch` those files too. Every other reused output still needs the step
+below.
+
 The record says what the build tool compares. Content hashes: nothing to do.
 File times: every build on reused output starts with this step, not only
 the first after a merge.

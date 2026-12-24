@@ -314,6 +314,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
     // A regular file's length is not a canonical object: the resident client
     // has no length provider, so while no answer is remembered that fact is
     // left to the caller even though every object of the file is resident.
+    // The directory's own facts are: the visit has them and asks nothing.
     assert_eq!(
         observe(
             &b,
@@ -323,7 +324,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
             lookup(1, "file"),
             &VisitFacts::default(),
         ),
-        Seen::Needs(vec![Need::Inode(1), Need::Name(1, name("file"))])
+        Seen::Needs(vec![Need::Name(1, name("file"))])
     );
     assert_eq!(snapshot(&b), before);
     // The Workspace's own client asks its length provider once and remembers

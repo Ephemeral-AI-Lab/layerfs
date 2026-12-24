@@ -12,9 +12,10 @@
 //! the producer builds the next ones. A same-Save read is a request on the
 //! same queue: the producer first hands over its pending batch, then waits for
 //! the answer, so the Save has accepted every object emitted before the read,
-//! exactly as when one thread did both. The queue holds at most
-//! [`QUEUE_SLOTS`] messages, and a batch at most [`BATCH_BYTES`] or one larger
-//! object alone, the bounds Project Init uses; nothing grows with the Commit.
+//! exactly as when one thread did both. The queue holds at most one wave of the
+//! backend ([`QUEUE_SLOTS_SQLITE`] or [`QUEUE_SLOTS_PG`] messages), and a batch
+//! at most [`BATCH_BYTES`] or one larger object alone, the bounds Project Init
+//! uses; nothing grows with the Commit.
 //!
 //! The first failure ends the pipeline, with no retry or replay. A refused
 //! object stops the calling thread's acceptance and closes the queue, so the
@@ -39,11 +40,26 @@ use std::{
 const BATCH_BYTES: usize = 256 * 1024;
 /// Most objects in one batch.
 const BATCH_OBJECTS: usize = 512;
-/// Messages in flight to the Save: 32 MiB of objects at the default
-/// small-file threshold (128 MiB at its largest), two of a PostgreSQL Store's 16 MiB waves, so the
-/// producer and the Save each ride out the other's pauses instead of taking
-/// turns waiting (#342: each waited ~1.1 s of a 5.7 s Commit with 8 MiB).
-const QUEUE_SLOTS: usize = 128;
+/// Messages in flight to the Save on SQLite: 8 x 256 KiB = 2 MiB of objects
+/// at the default small-file threshold (half a SQLite wave). The producer and
+/// the Save each ride out the other's pauses instead of taking turns waiting:
+/// #342 measured each waiting ~1.1 s of a 5.7 s Commit on PostgreSQL with half
+/// a wave. A Save whose producer is faster than the Save thread fills the
+/// hand-over queue; with 128 slots (32 MiB) a Commit of 5,000 random edits
+/// gained about 16 MB of peak RSS (+28% on SQLite, +15% on PG) when the edit
+/// plan made the producer fast (#439). 16 slots (4 MiB) still measured a
+/// median peak +12.6% over main60 on that Commit; 8 slots bound the hand-over
+/// at 2 MiB so the peak stays within the 10% line (measured in the campaign
+/// report; the time cost is reported there too).
+pub(super) const QUEUE_SLOTS_SQLITE: usize = 8;
+/// Messages in flight to the Save on PostgreSQL: 32 x 256 KiB = 8 MiB of
+/// objects at the default small-file threshold, half of a PostgreSQL
+/// publication wave (`PUBLICATION_BYTES_MAX` 16 MiB). Measured on a Commit of
+/// 5,000 random edits against main60: 8 MiB hand-over peaked +6.7% over main60
+/// (90.4 against 84.7 MB) at 1321 ms; 16 MiB peaked +10.3-14.9% (92.8-93.5
+/// against 80.8-84.8 MB) at 1113-1342 ms, no reliable time gain. 8 MiB keeps the
+/// peak within the 10% line on both backends (#439).
+pub(super) const QUEUE_SLOTS_PG: usize = 32;
 
 /// How long a wait polls before it parks its thread.
 const POLL: Duration = Duration::from_micros(200);
@@ -286,17 +302,19 @@ impl ConstructPool {
     /// once the job has ended and dropped all it owned but its result, which
     /// comes back here; a panic of the job resumes here.
     /// `handoff` decides whether the producer's unsent final batch can go to Save.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn construct<T: Send + 'static>(
         &self,
         save: &Save<'_>,
         consumer: &mut dyn FinalizedConsumer,
         locators: Option<&Arc<CapturedLocators>>,
+        queue_slots: usize,
         produce: impl FnOnce(&dyn AuthenticatedObjects, &mut dyn FinalizedConsumer) -> T
             + Send
             + 'static,
         handoff: impl FnOnce(&T) -> bool + Send + 'static,
     ) -> std::io::Result<Piped<T>> {
-        let (sender, receiver) = mpsc::sync_channel::<Message>(QUEUE_SLOTS);
+        let (sender, receiver) = mpsc::sync_channel::<Message>(queue_slots);
         let (done, finished) = mpsc::sync_channel::<Done<T>>(1);
         self.submit(Box::new(move || {
             // Guard both the job and any undelivered result drop so a

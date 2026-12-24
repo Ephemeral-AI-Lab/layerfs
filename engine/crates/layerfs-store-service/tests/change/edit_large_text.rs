@@ -123,6 +123,22 @@ fn large_edits_replace_exactly_across_windows() {
         Some(a.matches("token5").count() as i64)
     );
 
+    let first: Vec<_> = a
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("token5"))
+        .take(8)
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    assert_eq!(
+        refusal.message,
+        format!(
+            "the old text occurs {} times in /a.txt\nat lines {}, ...; replace all of them or give more context",
+            a.matches("token5").count(),
+            first.join(", ")
+        )
+    );
+
     // Two edits of one file in one call: the second reads what the first
     // wrote.
     let reply = fixture.call(
@@ -156,6 +172,74 @@ fn large_edits_replace_exactly_across_windows() {
         1,
     );
     holds(&fixture, "/b.txt", &b);
+    fixture.cleanup();
+}
+
+#[test]
+fn multiline_matches_start_before_the_window_boundary() {
+    // The first character of the first match straddles the read boundary.
+    let needle = "漢\r\n🦀\n";
+    let body = format!(
+        "\n{}{needle}\n{needle}{}",
+        "x".repeat(layerfs_overlay::READ_WINDOW - 2),
+        "z".repeat(1 << 20)
+    );
+    let fixture = Fixture::new("edit-start-lines", |source| {
+        fs::write(source.join("a.txt"), &body).unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let refusal = fixture
+        .try_call(
+            "file.edit",
+            vec![
+                ("branch", t("feat")),
+                ("path", t("/a.txt")),
+                ("oldText", t(needle)),
+                ("newText", t("x")),
+                ("showChanges", SdkValue::Bool(true)),
+            ],
+        )
+        .expect_err("two matches");
+    assert_eq!(refusal.code, "AmbiguousMatch");
+    assert_eq!(refusal.detail.get_int("matches"), Some(2));
+    assert_eq!(
+        refusal.message,
+        "the old text occurs 2 times in /a.txt\nat lines 2, 5; replace all of them or give more context"
+    );
+    holds(&fixture, "/a.txt", &body);
+    fixture.cleanup();
+}
+
+#[test]
+fn a_dense_first_window_does_not_hide_a_later_match_or_a_binary_tail() {
+    let n = layerfs_overlay::READ_WINDOW;
+    let text = format!("{}{}x", "x".repeat(n), "\n".repeat(n));
+    let fixture = Fixture::new("edit-dense", |dir| {
+        fs::write(dir.join("a.txt"), &text).unwrap();
+        fs::write(dir.join("b.txt"), format!("{text}\0")).unwrap();
+        2
+    });
+    fixture.fork("feat");
+    let refusal = fixture
+        .try_call(
+            "file.edit",
+            vec![
+                ("branch", t("feat")),
+                ("path", t("/a.txt")),
+                ("oldText", t("x")),
+                ("newText", t("y")),
+            ],
+        )
+        .expect_err("ambiguous across windows");
+    assert_eq!(refusal.code, "AmbiguousMatch");
+    assert_eq!(refusal.detail.get_int("matches"), Some(n as i64 + 1));
+    assert!(refusal.message.contains(&format!("at lines 1, {};", n + 1)));
+    assert_eq!(
+        edit(&fixture, "/b.txt", "x", "y", false),
+        Err("Binary".to_owned())
+    );
+    holds(&fixture, "/a.txt", &text);
     fixture.cleanup();
 }
 

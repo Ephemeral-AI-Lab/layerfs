@@ -1,6 +1,5 @@
 //! Exact incremental BLOB I/O; C2 plans and authenticates selected acquisition.
-use crate::backend::metadata_locations::info;
-use crate::backend::seam::Param;
+use crate::backend::metadata_locations::typed_info;
 use crate::backend::sqlite::session::rows;
 use crate::backend::sqlite::session::transaction::Transaction;
 use layerfs_storage::{
@@ -42,11 +41,14 @@ fn read_with<T>(
     if id <= 0 {
         return Err(PersistenceError::Malformed);
     }
-    let descriptors = tx.query(
+    let descriptors = tx.mapped(
         "SELECT pack_id,domain,digest,length FROM pack WHERE pack_id=?1",
-        vec![Param::I64(id)],
+        &[&id],
+        8,
+        1,
+        |row| typed_info(row, 0),
     )?;
-    let descriptor = info(descriptors.first().ok_or(PersistenceError::Missing)?, 0)?;
+    let descriptor = *descriptors.first().ok_or(PersistenceError::Missing)?;
     if descriptors.len() != 1 || descriptor.pack_id != id {
         return Err(PersistenceError::Malformed);
     }

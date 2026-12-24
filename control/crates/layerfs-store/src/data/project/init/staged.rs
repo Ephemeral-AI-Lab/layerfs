@@ -190,6 +190,7 @@ fn one(dir: &Path, record: Record<'_>, strict: bool) -> Result<()> {
             mode,
             seconds,
             nanoseconds,
+            evidence,
         } => {
             let at = place(dir, path, true, strict).map_err(plain)?;
             let shown =
@@ -199,11 +200,18 @@ fn one(dir: &Path, record: Record<'_>, strict: bool) -> Result<()> {
                 fs::set_permissions(&at, fs::Permissions::from_mode(mode & 0o7777))
                     .map_err(|e| io_refusal(&at, e))?;
             }
+            let atime = match evidence {
+                None => TimeSpec::UTIME_OMIT,
+                Some(evidence) => {
+                    let (seconds, nanoseconds) = layerfs_project::evidence_time(evidence);
+                    TimeSpec::new(seconds, nanoseconds as _)
+                }
+            };
             let mtime = TimeSpec::new(seconds, i64::from(nanoseconds) as _);
             utimensat(
                 nix::fcntl::AT_FDCWD,
                 &at,
-                &TimeSpec::UTIME_OMIT,
+                &atime,
                 &mtime,
                 UtimensatFlags::NoFollowSymlink,
             )

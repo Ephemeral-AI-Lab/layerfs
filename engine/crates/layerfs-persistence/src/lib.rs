@@ -23,7 +23,9 @@ pub use backend::postgresql::server::status::{
     compact_status as postgresql_compact_status, status as postgresql_status,
     PostgresCompactOpStatus, PostgresStatus, PostgresStatusError,
 };
-pub use backend::postgresql::session::connection::HANDSHAKE as POSTGRESQL_HANDSHAKE;
+pub use backend::postgresql::session::connection::{
+    dial_limit as postgresql_dial_limit, HANDSHAKE as POSTGRESQL_HANDSHAKE,
+};
 pub use backend::postgresql::session::reopen::one_call;
 pub use backend::sqlite::acquisition::AcquisitionProvider;
 pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};
@@ -54,6 +56,7 @@ pub use gc::compact::{
     CompactResidue, CompactStatus, CompactZeroReason, OwnerLiveness, DELTA_BASE_REFERENCES_CAP,
     POSTGRES_COMPACT_PHASES, SQLITE_COMPACT_PHASES,
 };
+pub use gc::spill::sort::unnamed_file;
 pub use history::{
     Committer, Fused, HistoryProvider, KeptHistory, KeptNode, KeptNodeId, KeptObjects, KeptWaste,
     MarkResult, Sequence, Spans, FIXED_ROWS as FUSED_FIXED_ROWS, HINT_BATCH_ROWS,

@@ -209,6 +209,7 @@ fn fixture(label: &str) -> Fixture {
         None,
         0,
         overlay.to_str().unwrap(),
+        &Arc::default(),
     );
     assert_eq!(
         store.merge_spill_directory(),

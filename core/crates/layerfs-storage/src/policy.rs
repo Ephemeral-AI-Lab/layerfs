@@ -176,11 +176,28 @@ pub const DEPENDENCY_PACK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 /// a tail whose rewind did not apply). Saves on separate handles leave gaps
 /// of at most this many ordinals between their values.
 pub const KEPT_ORDINALS: usize = 128;
+/// Rebuilt pooled chain elements one Save keeps (#1409).
+///
+/// Owner: the Save's pooled reader. Bound: this many bytes of physical leaf
+/// bodies and program pages, plus a small charge per element, in what it
+/// holds; that is taken off [`SAVE_RESOLVED_CACHE_BYTES`] after each demand,
+/// so both together pass it by what one demand adds at most. Lifetime: that
+/// of the resolved objects. Release: the older half when the newer one fills,
+/// and everything with the Save, or the Commit that carries it. It holds only
+/// representations the Store has: a copy this Save has yet to publish may
+/// lose to another writer's, whose depth and ordinals differ. A merge reads
+/// several versions of one inode page (base, head, result), whose chains
+/// share most elements; a released element is rebuilt again, so the bound
+/// costs work and never correctness.
+pub const SAVE_CHAIN_MEMO_BYTES: usize = 1024 * 1024;
 /// Canonical bytes one Save keeps of the objects it resolved (#364).
 ///
 /// Owner: one Save. Bound: this many canonical bytes plus a small charge per
-/// value. Live multiplicity: one per open Save. Lifetime: the Save. Release:
-/// least recently read first, and everything with the Save. A released value is
+/// value, less what the Save's chain memo holds ([`SAVE_CHAIN_MEMO_BYTES`]).
+/// Live multiplicity: one per open Save. Lifetime: the Save, or the
+/// Commit that carries it from Save to Save
+/// ([`crate::Storage::carrying_pages`]). Release: least recently read first,
+/// and everything with its owner. A released value is
 /// resolved again from the Store, so the bound costs work and never correctness.
 pub const SAVE_RESOLVED_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Canonical bytes one Save keeps of the whole-file objects it stored FULL
