@@ -33,29 +33,30 @@ use std::sync::{atomic::Ordering, Arc, PoisonError};
 const READ_AHEAD: u64 = 8 * 1024 * 1024;
 /// Smallest cache allowance that reads ahead: two windows, the one being
 /// read and what is fetched ahead, so a fetch never evicts the window it
-/// fetched. A stream has less than one and a half [`READ_AHEAD`] (12 MiB)
-/// fetched past its last read, or 13 MiB when its last step reaches the end
-/// of its file: a read fetching inline fetches up to one window past its end
-/// ([`FIRST_RAMP`] with a fresh source), and a fetch behind the reads starts
-/// only once less than [`BEHIND_STEP`] is left and fetches one step from
-/// there, or to the end of the file when less than the step (at most 1 MiB)
-/// would be left
-/// (#413). So it holds no more than these two windows (owner cap: 16 MiB);
-/// an allowance lets at most one fetch per two windows run at once, and many
-/// streams share its room ([`Streams`], #412).
+/// fetched. A stream has at most two steps fetched past its last read (at
+/// most two windows, 16 MiB): a step is a window ([`BEHIND_STEP`]) for a
+/// whole-file stream of a large file, three quarters of a window for a
+/// shorter whole file or a stream that began inside its file, and a quarter
+/// window for a short-read file (`streams::SHORT_STEP`) until it has served
+/// 33 MiB. So it holds no more than these two windows
+/// (owner cap: 16 MiB); an allowance lets at most one fetch per two windows
+/// run at once, and many streams share its room ([`Streams`], #412).
 const READ_AHEAD_CACHE: usize = 2 * READ_AHEAD as usize;
 /// Bytes one fetch behind the reads fetches, and how little a stream has
-/// fetched past its read before the next one starts (#413): three quarters
-/// of [`READ_AHEAD`] (6 MiB). A fetch starts as soon as the reads pass what
-/// the one before it fetched, so a fetch-bound reader never waits on an
-/// idle Store, and two steps (12 MiB) stay within one and a half windows.
-/// A whole window per fetch with a half-window trigger costs fewer demands
-/// but leaves the Store idle while the reads take half a window, once per
-/// window (mnt-ro +14-18 % on the gh-413 bench). With the leaf pages ahead
-/// riding along ([`CanonicalClient::read_ahead`]) a fetch is one demand, so
-/// the step's size sets the demands: 16 for a mounted 64 MiB read at 6 MiB,
-/// 20 at 4 MiB, 20 for main's inline 8 MiB windows of two demands each.
-const BEHIND_STEP: u64 = READ_AHEAD / 4 * 3;
+/// fetched past its read before the next one starts (#413): one window
+/// ([`READ_AHEAD`]) for a whole-file stream of a large file, and three
+/// quarters of a window for a whole-file stream of a file of at most 64 MiB
+/// or for a stream that began inside its file. A fetch starts as soon as the
+/// reads pass what the one before it fetched (a short-read file starts it with
+/// no more than one step left), so a fetch-bound reader never waits on an idle
+/// Store.
+/// A short-read file (at most 64 MiB, until it has served 33 MiB, with at
+/// most four streams followed) uses a quarter window instead, so a reader
+/// stopping near 32 MiB wastes at most that step; a larger file or a busier
+/// cache keeps the larger step, which keeps the Store busy.
+/// With the leaf pages ahead riding along ([`CanonicalClient::read_ahead`])
+/// a fetch is one demand, so the step's size sets the demands.
+const BEHIND_STEP: u64 = READ_AHEAD;
 /// Bytes a stream's first read-ahead fetches past the read that continues
 /// it, with a fresh source (#413): that fetch is on the read's own path,
 /// so it is kept small, and the steps behind the reads take over at once.
@@ -223,10 +224,10 @@ impl CanonicalClient {
     }
     /// After a read of `root` that ended at `end` succeeded: when this client
     /// has a fresh source and the read continued a followed stream that has
-    /// no fetch running and less than [`BEHIND_STEP`] fetched past `end`,
-    /// fetches one step from where the stream's fetches stopped, on a thread
-    /// kept for such fetches ([`Fetchers`], #413), so it has less than one
-    /// and a half windows fetched past its read. The fetch before it brought
+    /// no fetch running and less than its step fetched past `end`, fetches
+    /// one step from where the stream's fetches stopped, on a thread kept for
+    /// such fetches ([`Fetchers`], #413), so it has at most two steps (at
+    /// most two windows) fetched past its read. The fetch before it brought
     /// the mapping leaves this one walks, so it is one demand: its chunks and
     /// the leaves of the fetch after it. It starts once the stream's last fetch
     /// has ended and while fewer fetches run in all, those inside reads
