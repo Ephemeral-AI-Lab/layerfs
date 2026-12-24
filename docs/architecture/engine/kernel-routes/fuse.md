@@ -138,7 +138,7 @@ The mount's `requests` counter also includes inline replies and refusals.
 
 | Identity | Rule | Source |
 | --- | --- | --- |
-| Inode number | Root serial is inode 1; any other is serial + 1; 0 is `ESTALE`. NFS's `fileid` follows the same rule | [`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs), [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
+| Inode number | Root serial is inode 1; any other is serial + 1; 0 is `ESTALE`. NFS's `fileid` follows the same rule | [`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs), [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Generation | The mount's `owner_id` | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
 | Link count | Directory: 0 once removed, else child directories + 2; others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Times | One stored mtime shows as atime, mtime, ctime and crtime | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |

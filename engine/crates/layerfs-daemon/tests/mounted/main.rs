@@ -16,6 +16,7 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "../support/kernel/fusectl.rs"]
 mod fusectl;
+mod git_index;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/gate/held_writer.rs"]

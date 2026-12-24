@@ -1,5 +1,5 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
-use crate::base::streams::{Binding, Sibling, SIBLING_BUDGET_DIVISOR, SIBLING_PREFETCH_MIN_CACHE};
+use crate::base::streams::{Binding, SIBLING_PREFETCH_MIN_CACHE};
 pub(super) use crate::cache::CANONICAL_BYTES;
 use crate::cache::{check_verified, owned, CanonicalCache};
 use layerfs_content::file::mapping::CHUNK_MAGIC;
@@ -111,6 +111,14 @@ pub trait SiblingReads: Send + Sync {
             })
             .collect())
     }
+
+    /// A client over the same reads and cache for what the operation may turn
+    /// out not to need: an object's own failure there is not the operation's.
+    /// One of a whole demand is, so nothing is asked for again. `None` from a
+    /// port that keeps no failure.
+    fn guessing(&self) -> Option<Arc<CanonicalClient>> {
+        None
+    }
 }
 
 /// Makes a source over the same Store whose demands have custody of their
@@ -208,75 +216,12 @@ impl CanonicalClient {
         self
     }
 
-    /// The length provider's own answer, asked every time: nothing is
-    /// remembered and nothing remembered is used. Commit construction checks
-    /// a captured file against it.
-    pub(crate) fn provided_length(&self, id: ObjectId) -> crate::WorkspaceResult<u64> {
-        self.lengths
-            .as_ref()
-            .ok_or(crate::WorkspaceError::MissingLengthProvider)?
-            .file_length(id)
-    }
-    /// Whether the length of `id` is remembered, without a demand.
-    pub(crate) fn remembers_length(&self, id: ObjectId) -> bool {
-        self.state()
-            .is_ok_and(|mut state| state.cache.length(id).is_some())
-    }
-    /// Batches missing lengths and remembers singly linked base bindings.
-    pub(crate) fn provide_lengths_in_directory(
-        &self,
-        dir: Binding,
-        ids: &[ObjectId],
-        siblings: &[Sibling<'_>],
-    ) -> crate::WorkspaceResult<()> {
-        let Some(provider) = self.lengths.as_ref().filter(|_| !self.resident) else {
-            return Ok(());
-        };
-        let wanted: Vec<ObjectId> = {
-            let mut state = self.state()?;
-            let mut wanted: Vec<ObjectId> = ids
-                .iter()
-                .copied()
-                .filter(|id| state.cache.length(*id).is_none())
-                .collect();
-            wanted.sort_unstable();
-            wanted.dedup();
-            wanted
-        };
-        if !wanted.is_empty() {
-            let values = provider.file_lengths(&wanted)?;
-            if values.len() != wanted.len() {
-                return Err(ContentError::BatchCardinality {
-                    requested: wanted.len(),
-                    returned: values.len(),
-                }
-                .into());
-            }
-            let mut state = self.state()?;
-            for (id, length) in wanted.into_iter().zip(values) {
-                let evictions = state.cache.remember_length(id, length).unwrap_or(0);
-                state.work.evictions = state.work.evictions.saturating_add(evictions);
-            }
-        }
-        let mut state = self.state()?;
-        let cap = state.cache.capacity();
-        if cap >= SIBLING_PREFETCH_MIN_CACHE {
-            let window: Vec<_> = siblings
-                .iter()
-                .filter_map(|entry| {
-                    let length = state.cache.length(entry.root)?;
-                    Some((Arc::from(entry.name), entry.serial, entry.root, length))
-                })
-                .collect();
-            let charged = state.streams.remember_directory_siblings(
-                dir,
-                window,
-                cap / SIBLING_BUDGET_DIVISOR,
-            );
-            let evictions = state.cache.set_sibling_bytes(charged);
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
-        }
-        Ok(())
+    /// This client for reads its operation did not ask for
+    /// ([`SiblingReads::guessing`]).
+    pub(crate) fn guessing(self: &Arc<Self>) -> Arc<Self> {
+        let reads = self.sibling_reads.as_ref();
+        let guessing = reads.and_then(|reads| reads.guessing());
+        guessing.unwrap_or_else(|| self.clone())
     }
 
     /// When a sequential sibling batch owns the requested root, its exact
@@ -459,6 +404,11 @@ impl CanonicalClient {
     /// The remembered child-directory count of one directory content root.
     pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {
         Ok(self.state()?.counts.get(root))
+    }
+    /// Whether a lookup of the directory `root` lists nothing: its count is
+    /// remembered, or this client could not list it.
+    pub(crate) fn lists_nothing(&self, root: ObjectId) -> bool {
+        self.resident || matches!(self.directory_count(root), Ok(Some(_)))
     }
     /// Remembers one count a Commit constructed, without counting a scan.
     pub(crate) fn remember_constructed_count(
@@ -751,24 +701,5 @@ impl Acquired {
         work.default_verified_fallbacks = work
             .default_verified_fallbacks
             .saturating_add(self.default_verified_fallbacks);
-    }
-}
-
-impl crate::FileLengths for CanonicalClient {
-    /// The length of one regular file's content root, for its attributes.
-    /// It is a pure function of that immutable root, so an answer the
-    /// provider gave once is remembered in the cache's own allowance and
-    /// returned from memory afterwards, with no provider demand. A
-    /// memory-only client answers nothing else. An evicted answer costs one
-    /// more provider demand and nothing else.
-    fn file_length(&self, id: ObjectId) -> crate::WorkspaceResult<u64> {
-        if let Some(length) = self.state()?.cache.length(id) {
-            return Ok(length);
-        }
-        let length = self.provided_length(id)?;
-        let mut state = self.state()?;
-        let evictions = state.cache.remember_length(id, length).unwrap_or(0);
-        state.work.evictions = state.work.evictions.saturating_add(evictions);
-        Ok(length)
     }
 }

@@ -87,6 +87,7 @@ fn add(store: StoreSelection, source: &Path, name: &str) -> Result<AddedProject,
         branch: BranchId::from_authority([name.len() as u8 + 100; 16]),
         branch_name: HistoryName::new("main").unwrap(),
         scope_seed: [29; 32],
+        commands: layerfs_project::CommandUser::default(),
         deadline: Instant::now() + Duration::from_secs(60),
     };
     Timing::disabled("store.add_project", |timer| {

@@ -51,6 +51,7 @@ value carries the caller's provider and consumer.
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Names bind serials | A name never points at an object; it points at a serial, and the serial's row says what the inode is. Serials belong to the scope stored in the root; two scopes are not comparable | [`identity.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/identity.rs) |
+| Shown numbers | Every mount shows its root as inode 1 and any other serial as the number one above it; Project Init writes these numbers into the git indexes it imports | [`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs) |
 | Inode value | 73 bytes: kind, `namespace_ref_count`, `content_root`, metadata ([Objects: Inode leaves](../objects/README.md#inode-leaves)) | [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
 | Inode kinds | `RegularFile`, `Directory`, `Symlink`; any other kind code is refused | same |
 | No filter | Every supplied binding is stored, including `.git`, ignored files and dependencies; no ignore rule is read | [`resident.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/resident.rs) |

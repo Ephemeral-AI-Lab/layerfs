@@ -568,6 +568,7 @@ fn emit_meta(
             mode: meta.mode,
             seconds,
             nanoseconds,
+            evidence: None,
         },
         part,
         on_part,

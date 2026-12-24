@@ -70,11 +70,28 @@ pub struct Harness {
 }
 impl Harness {
     pub fn new(store: Arc<Store>, directory: &Path, branch: BranchId) -> Self {
-        Self::with_profile(
+        Self::with_profile_command(
             store,
             directory,
             branch,
             layerfs_overlay::ProfileConfig::default(),
+            (COMMAND, COMMAND),
+        )
+    }
+    /// [`Self::new`] whose mounted files are shown as `command`'s owner: the
+    /// identity an imported index records for them.
+    pub fn with_command(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        (command_uid, command_gid): (u32, u32),
+    ) -> Self {
+        Self::with_profile_command(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            (command_uid, command_gid),
         )
     }
     /// [`Self::new`] whose overlay files use `profile` (a page quota, say).
@@ -83,6 +100,15 @@ impl Harness {
         directory: &Path,
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
+    ) -> Self {
+        Self::with_profile_command(store, directory, branch, profile, (COMMAND, COMMAND))
+    }
+    fn with_profile_command(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
+        (command_uid, command_gid): (u32, u32),
     ) -> Self {
         let serial = Serial::take();
         let owner = Owner::start(
@@ -99,8 +125,8 @@ impl Harness {
                 mounts: mounts.clone(),
                 owner_uid: Uid::effective().as_raw(),
                 owner_gid: Gid::effective().as_raw(),
-                command_uid: COMMAND,
-                command_gid: COMMAND,
+                command_uid,
+                command_gid,
                 ready_wait: Duration::from_secs(3),
                 drain_wait: Duration::from_secs(3),
                 control: layerfs_fuse::mount::CONTROL.into(),

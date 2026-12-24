@@ -406,6 +406,7 @@ fn another_projects_markers_hide_nothing_in_this_one() {
                 branch: BranchId::from_authority([0x42; 16]),
                 branch_name: HistoryName::new("main").unwrap(),
                 scope_seed: [0x43; 32],
+                commands: layerfs_project::CommandUser::default(),
                 deadline: Instant::now() + Duration::from_secs(60),
             },
             timer,

@@ -22,6 +22,8 @@ pub(crate) struct State {
     pub(crate) work: crate::ClientWork,
     /// Sequential read streams its clients follow, for read-ahead.
     pub(crate) streams: crate::base::streams::Streams,
+    /// Walks of base directories its clients follow, for theirs.
+    pub(crate) walks: crate::base::walk::Walks,
 }
 
 /// One bounded immutable cache allowance shared by operation-scoped providers.
@@ -56,6 +58,7 @@ impl CanonicalCache {
                 cache: Cache::new(bytes),
                 counts: Default::default(),
                 streams: Default::default(),
+                walks: Default::default(),
                 work: crate::ClientWork::default(),
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),

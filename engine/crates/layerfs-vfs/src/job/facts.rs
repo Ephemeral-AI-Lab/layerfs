@@ -206,10 +206,15 @@ impl BaseView {
                     };
                     let mut current = child.serial;
                     if facts.inode(current).is_none() {
-                        if child.value.kind == BaseKind::RegularFile
-                            && !self.client().remembers_length(child.value.content_root)
-                        {
-                            self.provide_sibling_lengths(parent, &name, child)?;
+                        let root = child.value.content_root;
+                        match child.value.kind {
+                            BaseKind::RegularFile if !self.client().remembers_length(root) => {
+                                self.provide_sibling_lengths(parent, &name, child)?;
+                            }
+                            BaseKind::Directory if !self.client().lists_nothing(root) => {
+                                self.walk_to(parent, &name, current);
+                            }
+                            _ => {}
                         }
                         let stat = self.stat_resolved_with_lengths(child, self.client().as_ref());
                         facts

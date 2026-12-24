@@ -97,7 +97,7 @@ The same serial always encodes to the same bytes for one mount. The tag key is
 drawn once per export; it makes guessing costly and does not authenticate.
 `fileid` in every `fattr3`, READDIR entry, `.` and `..` is the inode number
 the FUSE route shows for the same serial: 1 for the mount's root, the serial
-plus one for any other ([`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs),
+plus one for any other ([`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs),
 [`attributes.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/attributes.rs)).
 A git index written through a host mount therefore matches a Sandbox's FUSE
 mount (#1254). Handles still carry the serial.
