@@ -197,6 +197,7 @@ impl ReadState {
                             i64::MAX,
                             workspace,
                             &ahead,
+                            false,
                             Some(PooledCaches {
                                 encoded: &mut self.packs,
                                 decoded: &mut self.groups,
@@ -469,6 +470,9 @@ pub(crate) fn duplicate(error: &StorageError) -> StorageError {
         },
         E::UnsupportedPolicy { field } => E::UnsupportedPolicy { field },
         E::Integrity(what) => E::Integrity(what),
+        E::Unreadable { cause } => E::Unreadable {
+            cause: Box::new(duplicate(cause)),
+        },
         E::CapacityExceeded {
             what,
             limit,

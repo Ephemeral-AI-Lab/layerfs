@@ -29,6 +29,9 @@ impl<'a> Save<'a> {
         let state = State::new(storage)?;
         // The rows its publications win are kept for its own demands (#414).
         storage.source.open_window();
+        // The caches hold no record of an earlier Save that lost: a finished
+        // one looked its losers up again, any other cleared them (#1439).
+        storage.source.own_met.set(false);
         Ok(Self {
             work_start,
             state: RefCell::new(state),
@@ -355,7 +358,7 @@ impl PreparedTail<'_> {
             state.unapplied_release = None;
             state.storage.source.release_held();
             state.storage.source.note(|c| c.publish += 1);
-            state.settle(&held.batch, &held.members, &[])?;
+            state.settle(&held.batch, &held.members, &[], None)?;
         }
         self.held = None;
         let save = self.save.take().ok_or(StorageError::Aborted)?;
@@ -380,13 +383,11 @@ impl PreparedTail<'_> {
             let mut state = save.state.borrow_mut();
             let storage = state.storage;
             let _published = storage.source.serving_published();
-            // A lost location's winner must be read from the Store, not
-            // from the held batch.
-            storage.source.release_held();
             state.acknowledge_with(
                 &mut held.batch,
                 &held.members,
                 overflow && save.captured.get(),
+                Some(held.key),
             )?;
         }
         self.held = None;

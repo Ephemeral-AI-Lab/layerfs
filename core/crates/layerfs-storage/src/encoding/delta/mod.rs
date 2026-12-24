@@ -3,6 +3,7 @@
 //! Entry module: declarations and re-exports only.
 
 pub mod candidates;
+mod chain_root;
 pub mod edge;
 pub(crate) mod full;
 pub mod program_page;

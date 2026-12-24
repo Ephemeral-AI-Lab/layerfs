@@ -38,8 +38,10 @@ use layerfs_content::{ObjectId, ObjectRole};
 
 use crate::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use crate::encoding::delta::candidates::{signature, Candidates};
+use crate::encoding::delta::chain_root::chain_root;
 use crate::encoding::delta::full::{encode_full, encode_prefix, raw_payload, EncodedRecord};
 use crate::encoding::delta::read::{ChainBases, ChainCounters, ChainEdge, Resolver};
+use crate::encoding::limits;
 use crate::error::{StorageError, StorageResult};
 use crate::location::ObjectLocation;
 use crate::pack::layout::PackLane;
@@ -219,8 +221,8 @@ impl DepthCache {
 
     /// Depth and work cost of `id`'s chain, or `None` when it is not stored.
     ///
-    /// The walk is iterative and bounded by the profile maximum; a stored chain
-    /// longer than that is corrupt and is reported rather than absorbed.
+    /// The walk is iterative and bounded by the profile maximum. A longer
+    /// chain is refused (`limits::COUNT_DEPTH`), also where a cached count ends it.
     pub fn cost_of<F>(
         &mut self,
         connection: &dyn Source,
@@ -243,30 +245,32 @@ impl DepthCache {
         // edge from the first walked element to it is real, and the arithmetic
         // below has to count it.
         let mut cached_edge = 0_u8;
+        let mut child: Option<ObjectLocation> = None;
         let cost = loop {
             if path.iter().any(|(id, _, _)| *id == current) {
                 return Err(StorageError::Integrity("dependency cycle"));
             }
-            if let Some(cost) = self.costs.get(&current).copied() {
+            // A cached cost may be that of this Save's own record.
+            let crossed = child.is_some_and(|child| connection.crosses(&child, current));
+            if let Some(cost) = self.costs.get(&current).copied().filter(|_| !crossed) {
                 cached_edge = 1;
                 break cost;
             }
-            // Past the first element `current` is a base a stored record names.
-            let location = if path.is_empty() {
-                connection.location(current, i64::MAX)?
-            } else {
-                connection.base_location(current, i64::MAX)?
+            let location = match &child {
+                None => connection.location(current, i64::MAX)?,
+                Some(child) => connection.chain_base(child, current, i64::MAX)?,
             };
             let Some(location) = location else {
                 return Ok(None);
             };
             path.push((current, location.canonical_length as u64, 0));
+            child = Some(location);
             // A chain of depth `d` has `d + 1` records, and the deepest supported
             // chain is exactly `MAXIMUM_DELTA_MAX_DEPTH` deep: the walk bound has to
             // admit that record, or the deepest chain a policy accepts could not be
             // used as a base at all.
             if path.len() > usize::from(MAXIMUM_DELTA_MAX_DEPTH) + 1 {
-                return Err(StorageError::Integrity("stored dependency chain depth"));
+                return Err(StorageError::Integrity(limits::COUNT_DEPTH));
             }
             let edge = base_of(connection, workspace, &location)?;
             if let Some(last) = path.last_mut() {
@@ -297,6 +301,10 @@ impl DepthCache {
         // lane: the faithful model aborts with `Integrity("dependency chain
         // depth")` at the default policy and again with the driver declaring no
         // base deeper than 8. The bounds were consistent; the measurement was not.
+        let edges = path.len() + usize::from(cost.depth) + usize::from(cached_edge);
+        if edges > usize::from(MAXIMUM_DELTA_MAX_DEPTH) + 1 {
+            return Err(StorageError::Integrity(limits::COUNT_DEPTH));
+        }
         let mut level = cost;
         let mut result = cost;
         for (position, (id, own, width)) in path.iter().rev().enumerate() {
@@ -458,6 +466,10 @@ pub struct SelectInput<'a> {
     /// The payload's FULL record when the caller already prepared it with
     /// [`prepare_full`]; `None` means the selection prepares it.
     pub full: Option<EncodedRecord>,
+    /// Set when a delta would win on this base, which is unsettled
+    /// ([`Source::unsettled`]). Nothing was decided; only the pass's reads and
+    /// time stay charged. The FULL record returned is the next pass's `full` (#1439).
+    pub unsettled: Option<ObjectId>,
     /// Selection outcomes.
     pub counters: &'a mut DeltaCounters,
     /// Nanosecond cost split of the operation this selection belongs to.
@@ -553,7 +565,7 @@ pub(crate) fn select_after_trial(
             }
         };
         if crate::encoding::pool::program_page::is_program_role(role) {
-            return super::program_page::select(input, role, canonical, advisory, record);
+            return super::program_page::select(input, id, role, canonical, advisory, record);
         }
         return Ok(record);
     }
@@ -567,6 +579,7 @@ pub(crate) fn select_after_trial(
     // caller may have computed it to ask the winner cache a question before this
     // selection ran, and the cache is exactly what consumes it here.
     let prehashed = input.signature;
+    let counted = *input.counters;
     let full = match input.full.take() {
         Some(full) => full,
         None => prepare_full(canonical, role, input.capacities, encode, input.profile)?,
@@ -589,7 +602,7 @@ pub(crate) fn select_after_trial(
     // proposed the candidate: such an object that wins as PREFIX may join the
     // ring itself (#88).
     let mut from_ring: Option<(ObjectId, [u64; 8])> = None;
-    let candidate = match role {
+    let mut candidate = match role {
         // The caller already knows the correspondence, so exactly the first
         // supplied candidate is considered - but only after the same eligibility
         // decision the whole-file lane applies. An absent or ineligible one
@@ -641,6 +654,16 @@ pub(crate) fn select_after_trial(
             }
         },
     };
+    // Another writer may have stored this very object since it was located, and
+    // built the proposed one on it: that chain's walk then found it. A record
+    // here would be on itself, and is lost to the stored one anyway. A declared
+    // base can be such a one too: the other writer's index named this object
+    // as the base of it, or of one below it.
+    if let Some(base) = candidate {
+        if chain_cost(input, base)?.depth > 0 && input.connection.located(id) {
+            (candidate, from_ring) = (None, None);
+        }
+    }
     let Some(base_id) = candidate else {
         input.counters.no_candidate = input.counters.no_candidate.saturating_add(1);
         if lane == PackLane::WholeFile {
@@ -674,7 +697,9 @@ pub(crate) fn select_after_trial(
     // Exactly one trial: the acquired base is read once, authenticated, and used
     // for one prefix frame. Nothing here retries with another candidate; a
     // re-based selection never acquired the candidate it replaced.
-    let base = acquire(input, base_id)?;
+    let Some(base) = limits::within(acquire(input, base_id))? else {
+        return refused_by_budget(input, id, role, raw, prehashed, full);
+    };
     // A dependency that could not be reconstructed is never created: the chain
     // budget covers the base chain *and* the dependent. Refusing here stores FULL
     // by policy, so no stored object depends on bytes a later read could not
@@ -706,7 +731,7 @@ pub(crate) fn select_after_trial(
         input.profile,
     );
     SaveProfile::charge(&mut input.profile.delta_ns, started);
-    let prefix = prefix?;
+    let mut prefix = prefix?;
     // A re-based PREFIX over half the FULL record stores FULL (#758): it would
     // anchor the chain, and every read of it, to a delta that grows with drift.
     // Only a PREFIX that would otherwise win counts as the rule's firing.
@@ -717,6 +742,11 @@ pub(crate) fn select_after_trial(
         input.counters.rebased_full = input.counters.rebased_full.saturating_add(1);
     }
     let won = shorter && !over_root_fraction;
+    if won && input.connection.unsettled(base_id) {
+        input.unsettled = Some(base_id);
+        *input.counters = counted;
+        return Ok(full);
+    }
     if let Some(offered) = offered {
         // A win that saves less than 1/LOSING_BASE_MIN_SAVING of the FULL
         // record is still stored, but counts as a loss for the memo; so does a
@@ -729,6 +759,7 @@ pub(crate) fn select_after_trial(
     }
     if won {
         let depth = base_cost.depth.saturating_add(1);
+        prefix.depth = depth;
         input.depths.record(
             id,
             ChainCost {
@@ -808,8 +839,8 @@ fn chain_cost(input: &mut SelectInput<'_>, id: ObjectId) -> StorageResult<ChainC
 /// that chain, flagged `true`. The budget test is the one acquisition applies afterwards, made
 /// here from the chain's stored sizes, so a candidate that will not fit is never
 /// reconstructed. A FULL candidate is its own root and is returned as it is, for
-/// the budget checks to decide. `None` stores FULL by policy: a root this Save's
-/// view does not see below the cap, which only a concurrent winner can cause.
+/// the budget checks to decide. `None` stores FULL by policy: no root below the
+/// cap within the walk's bound, which only another writer's chain can cause.
 fn trial_base(
     input: &mut SelectInput<'_>,
     id: ObjectId,
@@ -829,43 +860,15 @@ fn trial_base(
     let started = Instant::now();
     let root = chain_root(input.connection, input.packs, input.decode, id);
     SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-    let root = root?.object_id;
+    let Some(root) = limits::within(root)?.map(|root| root.object_id) else {
+        return Ok(None);
+    };
     let root_cost = chain_cost(input, root)?;
     if root_cost.depth >= depth_cap {
         return Ok(None);
     }
     input.counters.rebased = input.counters.rebased.saturating_add(1);
     Ok(Some((root, root_cost, true)))
-}
-
-/// Location of the FULL record at the bottom of `id`'s stored chain.
-///
-/// The walk follows the bases the stored records name, through the caller's pack
-/// cache, as a read does, and is bounded by the profile maximum depth; a longer
-/// chain, a cycle or a base of another role is corrupt and is reported.
-pub(super) fn chain_root(
-    connection: &dyn Source,
-    packs: &mut crate::encoding::PackCache,
-    workspace: &mut DecompressionWorkspace,
-    id: ObjectId,
-) -> StorageResult<ObjectLocation> {
-    let mut bases = ChainBases::new(packs);
-    let mut location = connection
-        .location(id, i64::MAX)?
-        .ok_or(StorageError::Integrity("selected base is not stored"))?;
-    for _ in 0..=MAXIMUM_DELTA_MAX_DEPTH {
-        let Some(base) = bases.base_of(connection, workspace, &location)? else {
-            return Ok(location);
-        };
-        let next = connection
-            .base_location(base, i64::MAX)?
-            .ok_or(StorageError::ObjectMissing(base))?;
-        if next.role != location.role {
-            return Err(StorageError::Integrity("dependency role"));
-        }
-        location = next;
-    }
-    Err(StorageError::Integrity("stored dependency chain depth"))
 }
 
 /// Counts one record the encoder stored verbatim, read from its own tag.
@@ -936,11 +939,13 @@ fn eligible(input: &mut SelectInput<'_>, id: ObjectId, role: ObjectRole) -> Stor
         |connection, workspace, location| bases.edge(connection, workspace, location),
     );
     SaveProfile::charge(&mut input.profile.resolve.eligible_ns, started);
-    if depth?.is_none() {
-        input.counters.absent_candidates = input.counters.absent_candidates.saturating_add(1);
-        return Ok(false);
-    }
-    Ok(true)
+    let counted = match limits::within(depth)? {
+        Some(Some(_)) => return Ok(true),
+        Some(None) => &mut input.counters.absent_candidates,
+        None => &mut input.counters.depth_capped,
+    };
+    *counted = counted.saturating_add(1);
+    Ok(false)
 }
 
 fn acquire(input: &mut SelectInput<'_>, id: ObjectId) -> StorageResult<Vec<u8>> {
