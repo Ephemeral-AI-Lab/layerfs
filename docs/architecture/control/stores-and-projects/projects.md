@@ -153,7 +153,9 @@ process, SQLite behind a worker
 
 `project.delete(project)` retires project `project` in its Store, here or in
 the Store's worker, and removes only the caller's home entry; other projects
-stay. The Stack's marker (`mark_stack_deleted`) is the commit point, so a
+stay. A hint-less worker delete removes the entry whose record names that
+Stack. The Store-name fallback applies only when no entry names that Stack
+and the Store-named record has no usable Stack id ([delete/worker.rs](../../../../control/crates/layerfs-store/src/data/project/delete/worker.rs)). The Stack's marker (`mark_stack_deleted`) is the commit point, so a
 lost reply is finished by a same-home retry of the durable intent, whose
 Store side classifies the marker as `Marked`, `Retired` or `Absent`. It is
 refused `Busy` while a Sandbox of the project is recorded
