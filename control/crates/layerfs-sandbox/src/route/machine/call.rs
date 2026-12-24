@@ -94,6 +94,30 @@ impl Op {
             | Self::Unmount => StoreUrl::Unused,
         }
     }
+
+    /// Whether the Sandbox host process / worker opens the SQLite Store before running `self`.
+    /// Only `workspace.status`, `sandbox.close`, and `workspace.commit --expected` touch
+    /// `StoreService` in the caller; `Mount`, `Exec`, `ExecCancel`, `Unmount`, and ordinary
+    /// `Commit` talk only to the daemon or records.
+    pub(super) fn opens_store(self, call: &Call) -> bool {
+        match self {
+            Self::Status | Self::SandboxClose => true,
+            Self::Commit => matches!(
+                call,
+                Call::Commit {
+                    expected: Some(_),
+                    ..
+                }
+            ),
+            Self::SandboxCreate
+            | Self::ListWorkspaces
+            | Self::Capacity
+            | Self::Mount
+            | Self::Exec
+            | Self::ExecCancel
+            | Self::Unmount => false,
+        }
+    }
 }
 
 /// What a host operation does with a PostgreSQL Store's URL ([`Op::store_url`]).

@@ -522,7 +522,8 @@ fn host_op(
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql {
+                    match target.store_ref.kind() == StoreKind::Postgresql || !op.opens_store(&call)
+                    {
                         true => (Some(lease), None),
                         false => {
                             let held = layerfs_store::admin::open::cache::hold(
@@ -773,7 +774,7 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    let held = pg || !named;
+    let skip_open = pg || !named || !op.opens_store(&call);
     let host = Host {
         reach_hint,
         others: selections,
@@ -787,16 +788,18 @@ pub fn in_worker(
         )?
     };
     layerfs_home::log::trace::step("host_args");
-    // a PostgreSQL Store opens no Store service here (#65); its reads run
-    // on the held read session
-    let opened = match held {
+    // A PostgreSQL Store opens no Store service here (#65); Mount/Exec/Unmount and
+    // unguarded Commit open no SQLite Store either (the daemon opens it).
+    let opened = match skip_open {
         true => None,
         false => opened_for(
             op,
             layerfs_store::admin::open::cache::hold(&host.open_args(), None),
         )?,
     };
-    layerfs_home::log::trace::step("store_open");
+    if !skip_open {
+        layerfs_home::log::trace::step("store_open");
+    }
     if op == Op::Status {
         return runner(host, call);
     }

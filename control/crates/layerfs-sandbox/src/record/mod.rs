@@ -16,6 +16,8 @@ mod daemon;
 pub mod discovery;
 mod entry;
 pub mod exec;
+#[doc(hidden)]
+pub mod mount_guard;
 mod orphan;
 #[doc(hidden)]
 pub mod reopen;

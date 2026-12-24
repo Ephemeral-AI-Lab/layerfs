@@ -1,6 +1,7 @@
 mod busy;
 /// The Workspace unmount a Sandbox close runs.
 pub mod drain;
+mod mount;
 /// What a mount answers when its bind or attach failed.
 mod mount_failure;
 #[doc(hidden)]

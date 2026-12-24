@@ -423,11 +423,17 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             _ => gone,
         });
     }
+    if !force {
+        crate::record::mount_guard::reap_dead(host, &directory, None)?;
+    }
     let guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // Validate the environment and every daemon record against this deployment's
     // run root before cancelling commands, draining mounts, or stopping anything.
     let _ = crate::record::reopen::recorded(host, &id, &recorded)?;
     let _ = crate::lifecycle::dead_daemon::validated_daemons(host, &id, &directory)?;
+    if !force {
+        crate::record::mount_guard::refuse_if_mounting(&directory, &id)?;
+    }
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let unreached = &mut crate::exec::settle::unreached;
     crate::exec::settle::settle(&directory, &id, None, force, unreached)?;

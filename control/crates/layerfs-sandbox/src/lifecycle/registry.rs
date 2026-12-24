@@ -179,8 +179,21 @@ fn daemon_within(
         }
         None => {
             let state = crate::record::discovery::reopen_with(host, store, wait, kept)?;
-            lock(&SANDBOXES)?.insert(key, state.clone());
-            Ok(state)
+            let mut table = lock(&SANDBOXES)?;
+            match table.entry(key) {
+                std::collections::btree_map::Entry::Occupied(mut existing) => {
+                    if existing.get().controls.dial().instance == state.controls.dial().instance {
+                        Ok(existing.get().clone())
+                    } else {
+                        *existing.get_mut() = state.clone();
+                        Ok(state)
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(state.clone());
+                    Ok(state)
+                }
+            }
         }
     }
 }

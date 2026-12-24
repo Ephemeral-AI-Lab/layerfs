@@ -1125,3 +1125,346 @@ fn a_get_lists_the_commands_another_client_runs_in_each_workspace() {
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }
+
+#[test]
+fn mount_exec_commit_and_unmount_do_not_open_sqlite_store_file() {
+    use layerfs_content::ObjectId;
+    use layerfs_history::{
+        BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
+    };
+    use layerfs_protocol::daemon::{MountReceipt, ReadyMount, WorkspaceToken};
+
+    const EMPTY_SHA256: [u8; 32] = [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
+        0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
+        0xb8, 0x55,
+    ];
+
+    let _env_turn = crate::stand_in_daemon();
+    let home = tempdir("no-store-open");
+    home::open(&home).unwrap();
+    home_records(&home, layerfs_home::names::HOST_MACHINE, "host", None);
+
+    let ws_target = home.join("ws-target");
+    home::private_dir(&ws_target).unwrap();
+    let ws_target_str = ws_target.canonicalize().unwrap().display().to_string();
+
+    let trace_file = home.join("trace.jsonl");
+    struct TraceEnv {
+        prev_trace: Option<std::ffi::OsString>,
+        prev_step: Option<std::ffi::OsString>,
+    }
+    impl Drop for TraceEnv {
+        fn drop(&mut self) {
+            match &self.prev_trace {
+                Some(v) => std::env::set_var("LAYERFS_TRACE", v),
+                None => std::env::remove_var("LAYERFS_TRACE"),
+            }
+            match &self.prev_step {
+                Some(v) => std::env::set_var("LAYERFS_TRACE_STEP", v),
+                None => std::env::remove_var("LAYERFS_TRACE_STEP"),
+            }
+        }
+    }
+    let _trace_guard = TraceEnv {
+        prev_trace: std::env::var_os("LAYERFS_TRACE"),
+        prev_step: std::env::var_os("LAYERFS_TRACE_STEP"),
+    };
+    std::env::set_var("LAYERFS_TRACE", &trace_file);
+    std::env::set_var("LAYERFS_TRACE_STEP", "1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let target_clone = ws_target_str.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let target_dir = target_clone.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let Ok(mut channel) = duplex::accept(
+                    stream,
+                    &DAEMON_PRIVATE,
+                    duplex::public_key(&CLIENT_PRIVATE).unwrap(),
+                ) else {
+                    return;
+                };
+                let root = ObjectId::for_bytes(b"no-store-open-root");
+                let mut bound_token = None;
+                while let Ok(bytes) = channel.receive.receive() {
+                    let Ok(call) = Call::decode(bytes) else { break };
+                    let reply = match call.request {
+                        Request::Hello(_) => Reply::Hello(DaemonStatus {
+                            instance: DAEMON_INSTANCE,
+                            phase: DaemonPhase::ControlReady,
+                            overlay_sqlite: Some("3.51.0".into()),
+                            store_sqlite: Some("3.51.0".into()),
+                            store_session: layerfs_protocol::daemon::StoreSession::Unknown,
+                            build: layerfs_protocol::daemon::DaemonBuild {
+                                stamp: "unknown".to_owned(),
+                                sha256: EMPTY_SHA256,
+                            },
+                        }),
+                        Request::MountNamed {
+                            workspace, branch, ..
+                        }
+                        | Request::MountNamedPlaced {
+                            workspace, branch, ..
+                        } => {
+                            let tok = WorkspaceToken {
+                                workspace,
+                                namespace: 11,
+                            };
+                            bound_token = Some(tok);
+                            let binding = BranchSnapshot {
+                                branch: BranchRecord {
+                                    forked_from: None,
+                                    id: BranchId::from_authority([1; 16]),
+                                    stack: LayerStackId::from_authority([2; 16]),
+                                    name: HistoryName::new(&branch).unwrap(),
+                                    base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
+                                    head_commit: Some(CommitId::from_bytes([0x12; 33]).unwrap()),
+                                },
+                                head_root: Some(root),
+                                base_root: root,
+                                effective_root: root,
+                                scope: ObjectId::for_bytes(b"scope"),
+                                profile: layerfs_content::filesystem::profile_id(),
+                            };
+                            Reply::Bound {
+                                token: tok,
+                                binding,
+                            }
+                        }
+                        Request::AttachWith { token, .. }
+                        | Request::AttachNamed { token, .. }
+                        | Request::Attach(token) => Reply::Ready(Box::new(ReadyMount {
+                            token,
+                            directory: target_dir.clone(),
+                            receipt: MountReceipt {
+                                mount: 1,
+                                root: 1,
+                                mount_id: 1,
+                                device_major: 0,
+                                device_minor: 1,
+                                abi_major: 7,
+                                abi_minor: 31,
+                                offered: u64::MAX,
+                                selected: 0,
+                                max_write: 1 << 17,
+                                max_readahead: 1 << 17,
+                                max_background: 1,
+                                congestion_threshold: 1,
+                                page_size: 4096,
+                                loops: 1,
+                                abort_bound: true,
+                            },
+                        })),
+                        Request::Commit(_) => {
+                            Reply::Committed(layerfs_history::CommitOutcome::UpToDate {
+                                head: Some(CommitId::from_bytes([0x12; 33]).unwrap()),
+                                root,
+                            })
+                        }
+                        Request::Status(token) => {
+                            Reply::Status(Box::new(layerfs_protocol::daemon::WorkspaceStatus {
+                                token,
+                                binding: BranchSnapshot {
+                                    branch: BranchRecord {
+                                        forked_from: None,
+                                        id: BranchId::from_authority([1; 16]),
+                                        stack: LayerStackId::from_authority([2; 16]),
+                                        name: HistoryName::new("main").unwrap(),
+                                        base_layer: LayerId::from_bytes([0x32; 33]).unwrap(),
+                                        head_commit: Some(
+                                            CommitId::from_bytes([0x12; 33]).unwrap(),
+                                        ),
+                                    },
+                                    head_root: Some(root),
+                                    base_root: root,
+                                    effective_root: root,
+                                    scope: ObjectId::for_bytes(b"scope"),
+                                    profile: layerfs_content::filesystem::profile_id(),
+                                },
+                                activity: layerfs_protocol::daemon::Activity::Idle,
+                                epoch: 1,
+                                epoch_saturated: false,
+                                published: None,
+                                local: None,
+                                local_failure: Some(ControlRefusal {
+                                    code: ControlCode::Failed,
+                                    phase: "observe".to_owned(),
+                                    moved: None,
+                                    published: None,
+                                    detail: "stand-in".to_owned(),
+                                }),
+                                kernel: None,
+                            }))
+                        }
+                        Request::Unmount(control) => Reply::Unmounted(control.token),
+                        Request::EndSession => Reply::SessionEnded,
+                        _ => break,
+                    };
+                    let _ = bound_token;
+                    if channel
+                        .send
+                        .send(&Answer { id: call.id, reply }.encode().unwrap())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Write host sandbox + recorded daemon pointing to stand-in, with NO SQLite Store file!
+    let me = layerfs_os::process::LocalProcess::observe(std::process::id()).unwrap();
+    let home_id = layerfs_home::disk::opened(&home).unwrap().id;
+    let deploy = layerfs_sandbox::route::machine::Deploy {
+        container_prefix: Some(layerfs_home::names::provider_prefix(&home_id)),
+        ..Default::default()
+    };
+    let env_name = layerfs_sandbox::lifecycle::serve::sandbox_name(
+        Some(&deploy),
+        layerfs_home::names::HOST_ENVIRONMENT,
+    )
+    .unwrap();
+    let host_env_dir = paths::run_root(&home).join(&env_name);
+    home::private_dir(&host_env_dir).unwrap();
+    let platform = if cfg!(target_os = "macos") {
+        "macos".to_owned()
+    } else {
+        "linux".to_owned()
+    };
+    let local_rec = |dir: &Path, process: Option<(u32, u64, String)>| {
+        DaemonRecord::local(Local {
+            platform: platform.clone(),
+            name: env_name.clone(),
+            container: "ab".repeat(32),
+            runtime: "process",
+            uid: home::flock::euid(),
+            gid: home::flock::egid(),
+            directory: dir.display().to_string(),
+            port: process.as_ref().map(|_| endpoint.port()),
+            process,
+            image: "local".to_owned(),
+            labels: Vec::new(),
+            network: None,
+        })
+    };
+    let daemon_run = host_env_dir.join("daemon").join("shop");
+    home::private_dir(daemon_run.parent().unwrap()).unwrap();
+    home::private_dir(&daemon_run).unwrap();
+    let daemon_rec = local_rec(
+        &daemon_run,
+        Some((me.pid, me.start, format!("{:032x}", me.boot.unwrap()))),
+    )
+    .of_store("shop", 16);
+    let sb_dir = paths::sandbox_dir(&home, layerfs_home::names::HOST_ENVIRONMENT);
+    home::private_dir(&sb_dir).unwrap();
+    home::private_dir(&sb_dir.join("workspace")).unwrap();
+    let daemon_dir = sb_dir.join("daemon").join("shop");
+    home::private_dir(daemon_dir.parent().unwrap()).unwrap();
+    home::private_dir(&daemon_dir).unwrap();
+    write_record(&daemon_dir.join("record.json"), &daemon_rec.to_record()).unwrap();
+    layerfs_home::secret::keys::save_daemon_keys(&daemon_dir, &keys(endpoint)).unwrap();
+    write_record(
+        &paths::sandbox_record(&home, layerfs_home::names::HOST_ENVIRONMENT),
+        &map(&[
+            ("name", t(layerfs_home::names::HOST_ENVIRONMENT)),
+            ("layout", SdkValue::Int(4)),
+            ("machine", t(layerfs_home::names::HOST_MACHINE)),
+            ("id", t("s-host")),
+            ("runtime", t("process")),
+            ("environment", local_rec(&host_env_dir, None).to_record()),
+            (
+                "daemons",
+                SdkValue::List(vec![map(&[
+                    ("store", t("shop")),
+                    ("workspaces", SdkValue::Int(16)),
+                    ("state", t("started")),
+                ])]),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    // Confirm no SQLite Store file exists at all.
+    assert!(!paths::store_file(&home, "shop").exists());
+
+    let api_ok = |op_name: &str, args: &[(&str, SdkValue)]| {
+        let fields: Vec<(String, SdkValue)> = args
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect();
+        layerfs_api::call(
+            Some(crate::root::root_of(&home)),
+            op_name,
+            SdkValue::Map(fields),
+            &mut |_| {},
+        )
+    };
+
+    // Note: pass branch != "main" or valid branch (workspace.mount allows branch != "main").
+    let mounted = api_ok(
+        "workspace.mount",
+        &[
+            ("project", t("shop/api")),
+            ("branch", t("agent")),
+            ("host", SdkValue::Bool(true)),
+            ("path", t(&ws_target_str)),
+            ("name", t("m1")),
+        ],
+    );
+    assert!(
+        mounted.is_ok(),
+        "workspace.mount must not open Store file: {mounted:?}"
+    );
+
+    let ran = api_ok(
+        "workspace.exec",
+        &[("workspace", t("host:m1")), ("command", t("true"))],
+    );
+    assert!(
+        ran.is_ok(),
+        "workspace.exec must not open Store file: {ran:?}"
+    );
+
+    let committed = api_ok("workspace.commit", &[("workspace", t("host:m1"))]);
+    assert!(
+        committed.is_ok(),
+        "workspace.commit without --expected must not open Store file: {committed:?}"
+    );
+
+    // Status and commit --expected DO need to open the SQLite Store and thus refuse because
+    // the Store file is absent.
+    let status_err = api_ok("workspace.status", &[("workspace", t("host:m1"))])
+        .expect_err("workspace.status still requires SQLite Store");
+    assert!(!status_err.code.is_empty());
+
+    let expected_err = api_ok(
+        "workspace.commit",
+        &[
+            ("workspace", t("host:m1")),
+            ("expected", t(&"12".repeat(33))),
+        ],
+    );
+    assert!(expected_err.is_err(), "commit --expected still opens Store");
+
+    let unmounted = api_ok("workspace.unmount", &[("workspace", t("host:m1"))]);
+    assert!(
+        unmounted.is_ok(),
+        "workspace.unmount must not open Store file: {unmounted:?}"
+    );
+
+    let trace_text = std::fs::read_to_string(&trace_file).unwrap_or_default();
+    assert!(
+        !trace_text.contains("\"store_open\""),
+        "Mount/Exec/Commit/Unmount must not emit store_open step: {trace_text}"
+    );
+
+    layerfs_sandbox::lifecycle::registry::forget(&sb_dir).unwrap();
+    let _ = std::fs::remove_dir_all(home);
+}

@@ -38,10 +38,10 @@ pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
 /// Whether the host daemon of Store `store` that host folder `directory`
 /// records is gone: one look at its recorded endpoint says so
 /// ([`ended`]), or it has no record and no start is running (no placement
-/// or mount holds the folder's discovery turn, `serve.lock`, which a start
-/// holds from its `starting` entry to its record; one non-blocking try,
-/// released at once). A daemon record this build cannot read is not gone:
-/// it is left as it is.
+/// start/reclaim or mount metadata turn holds the folder's discovery turn,
+/// `serve.lock`, which a start holds from its `starting` entry to its
+/// record; one non-blocking try, released at once). A daemon record this
+/// build cannot read is not gone: it is left as it is.
 pub fn gone(directory: &Path, store: &str) -> bool {
     match super::discovery::daemon_record(directory, store) {
         Ok(Some(_)) => ended(directory, store),
@@ -65,8 +65,8 @@ pub fn ended(directory: &Path, store: &str) -> bool {
 
 /// Whether no call holds host folder `directory`'s discovery turn
 /// (`serve.lock`, which a start holds from its `starting` entry to its
-/// record, and a mount or removal while it runs): one non-blocking try,
-/// released at once.
+/// record, and a mount's short reservation/admission/finalization turn or
+/// removal while it runs): one non-blocking try, released at once.
 fn unturned(directory: &Path) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

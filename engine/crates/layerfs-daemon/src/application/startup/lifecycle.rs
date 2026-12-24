@@ -93,6 +93,7 @@ impl Drop for Application {
 /// at its path. An executable it cannot read fails that start.
 fn own_build() -> std::io::Result<DaemonBuild> {
     use sha2::Digest;
+    use std::io::Read;
     static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
     if let Some(build) = BUILD.get() {
         return Ok(build.clone());
@@ -101,7 +102,7 @@ fn own_build() -> std::io::Result<DaemonBuild> {
     let executable = std::path::PathBuf::from("/proc/self/exe");
     #[cfg(not(target_os = "linux"))]
     let executable = std::env::current_exe()?;
-    let bytes = std::fs::read(&executable).map_err(|error| {
+    let read_error = |error: std::io::Error| {
         std::io::Error::new(
             error.kind(),
             format!(
@@ -109,10 +110,21 @@ fn own_build() -> std::io::Result<DaemonBuild> {
                 executable.display()
             ),
         )
-    })?;
+    };
+    let mut file = std::fs::File::open(&executable).map_err(read_error)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(read_error(error)),
+        }
+    }
     let build = DaemonBuild {
         stamp: env!("LAYERFS_DAEMON_BUILD_IDENTITY").to_owned(),
-        sha256: sha2::Sha256::digest(&bytes).into(),
+        sha256: hasher.finalize().into(),
     };
     Ok(BUILD.get_or_init(|| build).clone())
 }

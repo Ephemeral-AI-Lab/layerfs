@@ -27,8 +27,11 @@
 //!   `force` ends it with them; one serving none is ended.
 //!
 //! Then that Store's daemon is started once in the Sandbox's environment,
-//! holding at most K Workspaces. Run under the Sandbox folder's guard,
-//! which the mount holds.
+//! holding at most K Workspaces. When an existing daemon answers directly
+//! and dials this mount's Store, placement runs without `serve.lock`;
+//! starting, reclaiming, checking a changed PostgreSQL address/login or
+//! replacing a daemon takes the Sandbox folder's guard around that
+//! placement work only.
 use crate::internal::Control;
 use crate::lifecycle::registry::{self, SandboxState};
 use crate::route::daemon::channel::pool::{end_kept, Heard, ANSWER_WAIT};
@@ -36,6 +39,70 @@ use crate::route::machine::Host;
 use layerfs_protocol::daemon::DaemonBuild;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
+
+/// RAII wrapper for a kept control connection from [`look_within`]: any
+/// early return or discarded probe ends its session bounded by `SESSION_END`.
+struct Kept(Option<Box<Control>>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            if !control.is_failed() {
+                end_kept(*control);
+            }
+        }
+    }
+}
+
+enum DaemonProbe {
+    Absent,
+    Ready(Arc<SandboxState>),
+    CheckDials(Arc<SandboxState>),
+    ContainerGone,
+    GoneOrForced,
+    OtherBuild {
+        build: String,
+        held: Option<Arc<SandboxState>>,
+        kept: Kept,
+    },
+}
+
+fn probe_daemon(
+    host: &Host,
+    directory: &std::path::Path,
+    force: bool,
+) -> Result<DaemonProbe, SdkRefusal> {
+    let (heard, held, kept) = look_within(directory, &host.store, true)?;
+    let mut kept = Kept(kept.map(Box::new));
+    match heard {
+        None => Ok(DaemonProbe::Absent),
+        Some(Heard::Gone(_)) => Ok(DaemonProbe::GoneOrForced),
+        Some(Heard::Busy(why)) => {
+            if !force {
+                return Err(no_answer(directory, &host.store, &why));
+            }
+            Ok(DaemonProbe::GoneOrForced)
+        }
+        Some(heard) => match another_build(host, &heard) {
+            None => match match held {
+                Some(state) => Ok(state),
+                None => {
+                    registry::daemon_live_with_control(host, &host.store, kept.0.take().map(|c| *c))
+                }
+            } {
+                Ok(state) => match dials(host, directory)? {
+                    Dials::This => Ok(DaemonProbe::Ready(state)),
+                    Dials::Setting | Dials::Other => Ok(DaemonProbe::CheckDials(state)),
+                },
+                Err(gone) if gone.detail.get_bool("containerGone") => {
+                    Ok(DaemonProbe::ContainerGone)
+                }
+                Err(refusal) => Err(refusal),
+            },
+            Some(build) => Ok(DaemonProbe::OtherBuild { build, held, kept }),
+        },
+    }
+}
 
 /// The daemon of the call's Store in the Sandbox it names, started there
 /// holding at most `workspaces` Workspaces when none answers; with whether
@@ -50,63 +117,94 @@ pub fn place(
     workspaces: u32,
     force: bool,
 ) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
+    place_for_mount(host, workspaces, force, None)
+}
+
+/// [`place`], called by `workspace.mount` with its own reserved
+/// `.mounting` Workspace id so in-flight mount checks ignore the caller's
+/// own uncommitted reservation while still protecting every other in-flight
+/// mount on this Store.
+pub fn place_for_mount(
+    host: &Host,
+    workspaces: u32,
+    force: bool,
+    mounting_id: Option<&str>,
+) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
     let env = registry::environment(host)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let (heard, held, kept) = look_within(&directory, &host.store, true)?;
-    match heard {
-        // no daemon of that Store recorded
-        None => {}
-        // gone: its Workspaces are closed before another starts
-        Some(Heard::Gone(_)) => crate::lifecycle::serve::reclaim_daemon(host, &host.store)?,
-        // busy, never gone: only `force` ends it, closing its Workspaces,
-        // whatever it dials and whether or not the server is reached
-        Some(Heard::Busy(why)) => {
-            if !force {
-                return Err(no_answer(&directory, &host.store, &why));
+    // An unreadable daemon record reads as gone (names nothing to dial)
+    // and is reclaimed and replaced under `serve.lock` rather than refused.
+    let prior_recorded = crate::record::discovery::daemon_record(&directory, &host.store)
+        .ok()
+        .flatten();
+    let prior_probe = if prior_recorded.is_some() {
+        match probe_daemon(host, &directory, force)? {
+            DaemonProbe::Ready(state) => return Ok((state, false)),
+            other => Some(other),
+        }
+    } else {
+        None
+    };
+    let _guard = folder_turn(host, &directory)?;
+    let current_recorded = crate::record::discovery::daemon_record(&directory, &host.store)
+        .ok()
+        .flatten();
+    let outcome = match prior_probe {
+        // Reuse the unlocked probe when no concurrent placement updated the daemon record.
+        Some(probe) if current_recorded.is_some() && current_recorded == prior_recorded => probe,
+        _ => probe_daemon(host, &directory, force)?,
+    };
+    match outcome {
+        DaemonProbe::Ready(state) => return Ok((state, false)),
+        DaemonProbe::CheckDials(state) => {
+            if dials_this_for(host, &directory, &state.controls, force, mounting_id)? {
+                return Ok((state, false));
             }
+            drop(state);
+            // nothing is ended for a server this side cannot reach
+            reaches(host)?;
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
-        Some(heard) => match another_build(host, &heard) {
-            None => match held.map_or_else(
-                || registry::daemon_live_with_control(host, &host.store, kept),
-                Ok,
-            ) {
-                Ok(state) => {
-                    if dials_this(host, &directory, &state.controls, force)? {
-                        return Ok((state, false));
-                    }
-                    drop(state);
-                    // nothing is ended for a server this side cannot reach
-                    reaches(host)?;
+        DaemonProbe::Absent => {}
+        DaemonProbe::GoneOrForced => {
+            crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
+        }
+        // it answered, and then the second look found it gone: only
+        // its records, looked at again, say whether it is
+        DaemonProbe::ContainerGone => {
+            match crate::record::discovery::answer(&directory, &host.store, ANSWER_WAIT)? {
+                None => {}
+                Some(Heard::Gone(_)) => {
                     crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
                 }
-                // it answered, and then the second look found it gone: only
-                // its records, looked at again, say whether it is
-                Err(gone) if gone.detail.get_bool("containerGone") => {
-                    match crate::record::discovery::answer(&directory, &host.store, ANSWER_WAIT)? {
-                        None => {}
-                        Some(Heard::Gone(_)) => {
-                            crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
-                        }
-                        Some(_) => {
-                            let why = "it answered one look and not the next";
-                            return Err(no_answer(&directory, &host.store, why));
-                        }
-                    }
+                Some(_) => {
+                    let why = "it answered one look and not the next";
+                    return Err(no_answer(&directory, &host.store, why));
                 }
-                Err(refusal) => return Err(refusal),
-            },
-            Some(build) => {
-                if let Some(control) = kept {
-                    end_kept(control);
-                }
-                let serving = served(&directory, &host.store)?;
-                if !serving.is_empty() && !force {
-                    return Err(busy(&host.store, &serving, &build));
-                }
-                crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
             }
-        },
+        }
+        DaemonProbe::OtherBuild {
+            build,
+            held,
+            mut kept,
+        } => {
+            if !force {
+                let active = active_for(&directory, &host.store, mounting_id)?;
+                if !active.is_empty() {
+                    return Err(busy(&host.store, &active, &build));
+                }
+                let idle = match (held, kept.0.as_deref_mut()) {
+                    (Some(state), _) => holds_none(&state.controls),
+                    (None, Some(control)) => control_holds_none(control),
+                    (None, None) => false,
+                };
+                if !idle {
+                    return Err(busy(&host.store, &[], &build));
+                }
+            }
+            drop(kept);
+            crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
+        }
     }
     let store = crate::lifecycle::serve::opened(host)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -123,6 +221,25 @@ pub fn place(
             "a Sandbox runs on Linux (namespaces) or macOS (native)",
         ))
     }
+}
+
+/// A mount's turn on its Sandbox's folder: one that waits longer than a
+/// start takes (500 ms) and finds no readable daemon record asks the server
+/// itself before waiting on, so concurrent mounts behind a silent server
+/// fail together with the cause (#1474).
+pub fn folder_turn(
+    host: &Host,
+    directory: &std::path::Path,
+) -> Result<layerfs_store::data::project::record::discovery::Guard, SdkRefusal> {
+    use layerfs_store::data::project::record::discovery::{guard, guard_soon};
+    const START: std::time::Duration = std::time::Duration::from_millis(500);
+    if let Some(held) = guard_soon(directory, START)? {
+        return Ok(held);
+    }
+    if !crate::record::discovery::daemon_recorded(directory, &host.store) {
+        crate::route::machine::send::reaches(host)?;
+    }
+    guard(directory)
 }
 
 type Looked = (Option<Heard>, Option<Arc<SandboxState>>, Option<Control>);
@@ -221,8 +338,9 @@ enum Dials {
 /// Workspaces, `force` or not. `false` is one to end first: it dials
 /// something else and holds none, or another address or login and `force`.
 /// Dialling another address or login and holding some, it refuses the mount
-/// ([`other_login`]). The caller holds the
-/// folder's guard, as every mount does, so none is gained meanwhile.
+/// ([`other_login`]). The caller holds the folder's guard across placement
+/// checks/reclaim and checks active `.mounting` placeholders alongside
+/// recorded Workspaces.
 #[doc(hidden)]
 pub fn dials_this(
     host: &Host,
@@ -230,18 +348,28 @@ pub fn dials_this(
     controls: &crate::route::daemon::channel::pool::Controls,
     force: bool,
 ) -> Result<bool, SdkRefusal> {
+    dials_this_for(host, directory, controls, force, None)
+}
+
+fn dials_this_for(
+    host: &Host,
+    directory: &std::path::Path,
+    controls: &crate::route::daemon::channel::pool::Controls,
+    force: bool,
+    mounting_id: Option<&str>,
+) -> Result<bool, SdkRefusal> {
     let dials = dials(host, directory)?;
     if dials == Dials::This {
         return Ok(true);
     }
-    let serving = served(directory, &host.store)?;
+    let active = active_for(directory, &host.store, mounting_id)?;
     let forced = force && dials == Dials::Other;
-    if forced || (serving.is_empty() && holds_none(controls)) {
+    if forced || (active.is_empty() && holds_none(controls)) {
         return Ok(false);
     }
     match dials {
         Dials::Setting => Ok(true),
-        _ => Err(other_login(directory, &host.store, &serving)),
+        _ => Err(other_login(directory, &host.store, &active)),
     }
 }
 
@@ -301,11 +429,25 @@ fn dials(host: &Host, directory: &std::path::Path) -> Result<Dials, SdkRefusal> 
 /// released) is held too. Its registry alone is asked, never its Store,
 /// which it may not reach; no answer is no such word.
 fn holds_none(controls: &crate::route::daemon::channel::pool::Controls) -> bool {
-    use crate::route::daemon::channel::operator::{call, HELD};
     let Ok(mut control) = controls.lend() else {
         return false;
     };
-    call(&mut control, HELD, SdkValue::Null).is_ok_and(|held| held.get_int("total") == Some(0))
+    control_holds_none(&mut control)
+}
+
+/// Bounded [`HELD`] check on a single authenticated [`Control`] connection.
+fn control_holds_none(control: &mut Control) -> bool {
+    use crate::route::daemon::channel::fence::Fence;
+    use crate::route::daemon::channel::operator::{call, HELD};
+    let deadline = std::time::Instant::now() + ANSWER_WAIT;
+    let Some(_fence) = control
+        .close_handle()
+        .ok()
+        .and_then(|handle| Fence::channel(handle, deadline).ok())
+    else {
+        return false;
+    };
+    call(control, HELD, SdkValue::Null).is_ok_and(|held| held.get_int("total") == Some(0))
 }
 
 /// `Unavailable`: Store `store`'s daemon recorded in Sandbox folder
@@ -398,6 +540,7 @@ pub fn runs(build: &DaemonBuild, executable: &std::path::Path) -> bool {
 /// never an identity); `None` when it cannot be read.
 fn sha256_of(path: &std::path::Path) -> Option<[u8; 32]> {
     use sha2::Digest;
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     type Key = (std::path::PathBuf, [i128; 5]);
     static READ: std::sync::Mutex<Vec<(Key, [u8; 32])>> = std::sync::Mutex::new(Vec::new());
@@ -413,13 +556,31 @@ fn sha256_of(path: &std::path::Path) -> Option<[u8; 32]> {
             found.mtime_nsec().into(),
         ],
     );
+    {
+        let read = READ
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, sha256)) = read.iter().find(|(known, _)| *known == key) {
+            return Some(*sha256);
+        }
+    }
+    // Stream in 256 KiB chunks outside the cache lock so concurrent mounts never serialize
+    // on disk I/O or allocate a full binary-sized buffer.
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => hasher.update(&buf[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let sha256: [u8; 32] = hasher.finalize().into();
     let mut read = READ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, sha256)) = read.iter().find(|(known, _)| *known == key) {
-        return Some(*sha256);
-    }
-    let sha256: [u8; 32] = sha2::Sha256::digest(std::fs::read(path).ok()?).into();
     read.retain(|((known, _), _)| known != path);
     read.push((key, sha256));
     Some(sha256)
@@ -455,18 +616,45 @@ pub(crate) fn served(directory: &std::path::Path, store: &str) -> Result<Vec<Str
     Ok(names)
 }
 
+/// Recorded Workspaces and active in-flight mount placeholders of Store `store`
+/// in Sandbox folder `directory` (excluding `ignore_id`), sorted and deduplicated.
+fn active_for(
+    directory: &std::path::Path,
+    store: &str,
+    ignore_id: Option<&str>,
+) -> Result<Vec<String>, SdkRefusal> {
+    let mut names = served(directory, store)?;
+    let sandbox = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    for record in crate::record::mount_guard::reap_and_list(directory)? {
+        if record.store == store && Some(record.id.as_str()) != ignore_id {
+            let handle = record.name.as_deref().unwrap_or(record.id.as_str());
+            names.push(format!("{sandbox}:{handle}"));
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// `Busy`: this host's daemon of Store `store` runs `build`, another than
-/// this call's, and serves `serving`. Ending it would close them, so only
-/// `--force` (or unmounting them) does; there is no `fix`: a fix never
-/// closes Workspaces. Next field `workspaces` names them.
+/// this call's, and serves `serving` (or holds an unrecorded Workspace when
+/// empty). Ending it would close them, so only `--force` (or unmounting
+/// them) does; there is no `fix`: a fix never closes Workspaces. Next field
+/// `workspaces` names them.
 fn busy(store: &str, serving: &[String], build: &str) -> SdkRefusal {
-    let verb = if serving.len() == 1 { "is" } else { "are" };
+    let subject = match serving {
+        [] => "a Workspace that is not recorded, or did not say what it holds".to_owned(),
+        names => names.join(", "),
+    };
+    let verb = if serving.len() <= 1 { "is" } else { "are" };
     let refusal = layerfs_home::reply::outcome::refused(
         "Busy",
         format!(
-            "{} {verb} served by {build} (this host's daemon of Store {store}), not this \
-             build's: unmount them, or mount with --force to close them",
-            serving.join(", ")
+            "{subject} {verb} served by {build} (this host's daemon of Store {store}), not this \
+             build's: unmount them, or mount with --force to close them"
         ),
     );
     let listed = serving.iter().map(SdkValue::text).collect();

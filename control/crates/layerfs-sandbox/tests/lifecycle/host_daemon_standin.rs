@@ -132,6 +132,14 @@ pub(super) fn serve_counted(
                 published: None,
                 detail: "stale daemon incarnation".into(),
             }),
+            (Request::Sdk(sdk), Says::Build(_))
+                if sdk.method == layerfs_sandbox::route::daemon::channel::operator::HELD =>
+            {
+                Reply::Sdk(layerfs_protocol::sdk::SdkValue::map([(
+                    "total",
+                    layerfs_protocol::sdk::SdkValue::Int(0),
+                )]))
+            }
             (Request::Status(token), _) if answer_status => status_reply(*token),
             (Request::EndSession, _) if answer_status => Reply::SessionEnded,
             _ => break,
