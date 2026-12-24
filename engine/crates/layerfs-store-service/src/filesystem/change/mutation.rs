@@ -4,7 +4,9 @@ use crate::store::{BoundWorkspace, StoreOperation};
 use layerfs_content::filesystem::PathName;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use layerfs_vfs::{Operation, Outcome, OverlayJobs, SourceView, Time, ViewStat, WorkspaceError};
+use layerfs_vfs::{
+    BaseRun, Operation, Outcome, OverlayJobs, SourceView, Time, ViewStat, WorkspaceError,
+};
 pub type Result<T> = std::result::Result<T, SdkRefusal>;
 pub struct Mutation<'a> {
     pub workspace: &'a BoundWorkspace,
@@ -12,6 +14,8 @@ pub struct Mutation<'a> {
     pub view: SourceView,
     pub now: Time,
     serials: (u64, u64),
+    /// The file whose committed content root an edit last read, and that root.
+    committed: Option<(u64, [u8; 32])>,
     pub(super) parent_floor: Option<&'a str>,
     pub(super) create_parents: bool,
 }
@@ -137,6 +141,7 @@ impl<'a> Mutation<'a> {
                 nanoseconds: now.subsec_nanos(),
             },
             serials: (0, 0),
+            committed: None,
             parent_floor: None,
             create_parents: false,
         })
@@ -278,11 +283,67 @@ impl<'a> Mutation<'a> {
             .map_err(read_failure)?;
         Ok(bytes)
     }
+    /// [`Self::read`] that also answers which stretches of the window are
+    /// committed bytes of the file's own base: inherited bytes, and bytes a
+    /// piece an earlier change of this call left names from that base.
+    pub fn read_base(
+        &mut self,
+        serial: u64,
+        offset: u64,
+        length: u32,
+    ) -> Result<(Vec<u8>, Vec<BaseRun>)> {
+        let root = self
+            .committed
+            .filter(|(held, _)| *held == serial)
+            .map(|(_, root)| root);
+        let mut bytes = Vec::new();
+        let (_, runs) = self
+            .view
+            .read_base(self.op.overlay(), serial, offset, length, root, &mut bytes)
+            .map_err(read_failure)?;
+        Ok((bytes, runs))
+    }
     pub fn write_at(&mut self, serial: u64, offset: u64, bytes: &[u8]) -> Result<()> {
         self.apply(Operation::Write {
             serial,
             position: layerfs_vfs::Position::At(offset),
             data: bytes.into(),
+        })?;
+        Ok(())
+    }
+    /// The content root of the file's committed base, read once per file.
+    pub fn committed(&mut self, serial: u64) -> Result<[u8; 32]> {
+        if let Some((_, root)) = self.committed.filter(|(held, _)| *held == serial) {
+            return Ok(root);
+        }
+        let root = self
+            .view
+            .base()
+            .inode(serial)
+            .map_err(|error| read_failure(error.into()))?
+            .value
+            .content_root
+            .to_bytes();
+        self.committed = Some((serial, root));
+        Ok(root)
+    }
+    /// Records that the whole cells `[offset, offset + length)` of the file
+    /// are the bytes of its committed base `source` from `source_offset`: a
+    /// reference piece, stored without bytes.
+    pub fn reference(
+        &mut self,
+        serial: u64,
+        offset: u64,
+        length: u64,
+        source: [u8; 32],
+        source_offset: u64,
+    ) -> Result<()> {
+        self.apply(Operation::Reference {
+            serial,
+            offset,
+            length,
+            source,
+            source_offset,
         })?;
         Ok(())
     }

@@ -62,6 +62,7 @@ pub(crate) fn remove(
         cell: None,
         write: None,
         claims: None,
+        reference: None,
         predecessor: None,
     }))
 }

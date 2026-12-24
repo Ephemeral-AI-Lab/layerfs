@@ -122,7 +122,7 @@ impl Overlay {
         state: &WorkspaceState,
         changes: &Changes,
     ) -> OverlayResult<Vec<i64>> {
-        if changes.write.is_some() || changes.cell.is_some() {
+        if changes.write.is_some() || changes.cell.is_some() || changes.reference.is_some() {
             return Ok(Vec::new());
         }
         let mut carried = Vec::new();
@@ -168,6 +168,9 @@ impl Overlay {
             let mut open = self.open.borrow_mut();
             if let Some((serial, _)) = &changes.cell {
                 open.digests.remove(integer(*serial)?);
+            }
+            if let Some(piece) = &changes.reference {
+                open.digests.remove(integer(piece.serial)?);
             }
             if let Some(write) = &changes.write {
                 let key = integer(write.serial)?;

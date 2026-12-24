@@ -477,3 +477,44 @@ fn a_failed_append_ends_the_following() {
     db.close_file(open).unwrap();
     assert_eq!(captured(&db), None);
 }
+
+#[test]
+fn a_reference_piece_at_the_same_size_drops_the_digest() {
+    let (_temp, db) = created();
+    write(&db, None, 0, &long(b""), LONG);
+    apply(
+        &db,
+        &Changes {
+            inodes: vec![node(FILE, InodeKind::File, LONG)],
+            reference: Some(ReferencePiece {
+                serial: FILE,
+                offset: 0,
+                length: CELL_BYTES as u64,
+                source: [9; 32],
+                source_offset: 0,
+            }),
+            ..Changes::default()
+        },
+    );
+    assert_eq!(captured(&db), None);
+
+    let (_temp, db) = created();
+    let open = opened(&db);
+    write(&db, Some(open), 0, &long(b""), LONG);
+    apply(
+        &db,
+        &Changes {
+            inodes: vec![node(FILE, InodeKind::File, LONG)],
+            reference: Some(ReferencePiece {
+                serial: FILE,
+                offset: 0,
+                length: CELL_BYTES as u64,
+                source: [9; 32],
+                source_offset: 0,
+            }),
+            ..Changes::default()
+        },
+    );
+    db.close_file(open).unwrap();
+    assert_eq!(captured(&db), None);
+}

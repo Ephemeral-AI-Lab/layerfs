@@ -149,6 +149,9 @@ pub struct Changes {
     /// become reference pieces; every other byte of the window is stored.
     /// Boxed: most jobs carry none, and the job value stays small.
     pub claims: Option<Box<WriteClaims>>,
+    /// One reference piece of a changed regular file, published in the same
+    /// transaction. It holds no bytes and needs no write.
+    pub reference: Option<ReferencePiece>,
     /// A regular file a rename put in place of another: the moved serial and
     /// the replaced one. Advisory: it offers the moved file's Commit the
     /// replaced file as a delta base and states nothing about its bytes.
@@ -183,6 +186,19 @@ pub struct WriteClaims {
     pub source: [u8; 32],
     pub after: Option<i64>,
     pub ranges: Vec<ClaimedRange>,
+}
+/// One reference piece a job records without bytes: the whole cells
+/// `[offset, offset + length)` of regular file `serial` are the bytes of
+/// committed content root `source` from `source_offset`. The engine stores no
+/// byte of it; cells of the layer inside the range are removed, so no byte is
+/// held twice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferencePiece {
+    pub serial: u64,
+    pub offset: u64,
+    pub length: u64,
+    pub source: [u8; 32],
+    pub source_offset: u64,
 }
 /// One range of a read window that committed content supplies: bytes
 /// `[offset, offset + length)` of the file are the bytes of content root

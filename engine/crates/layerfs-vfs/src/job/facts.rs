@@ -1,6 +1,6 @@
 //! Immutable base facts for one owned source, fetched outside the SQL owner.
 use crate::base::inode_memo::Extent;
-use crate::{BaseView, SourceView, WorkspaceError, WorkspaceResult};
+use crate::{BaseView, FileLengths, SourceView, WorkspaceError, WorkspaceResult};
 use layerfs_content::filesystem::{PathName, Resolved};
 use layerfs_content::object::inode_leaf::InodeKind as BaseKind;
 use layerfs_content::ContentError;
@@ -10,12 +10,18 @@ use layerfs_overlay::{Inode, InodeKind};
 /// immutable data, so exceeding the window restarts it instead of refusing.
 const FACT_WINDOW: usize = 768;
 
+/// One base regular file's committed content: its content root and length;
+/// none when the base holds no such regular file.
+pub(crate) type ContentFact = Option<([u8; 32], u64)>;
+
 /// One base fact an owner evaluation found it could not decide without.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Need {
     Inode(u64),
     LiveLeaf(u64),
     Name(u64, PathName),
+    /// The committed content root and length of one base regular file.
+    Content(u64),
 }
 /// Answers about the source's immutable base root. They stay true for as long
 /// as the source is owned, because install is fenced behind its release.
@@ -24,10 +30,19 @@ pub struct BaseFacts {
     inodes: Vec<(u64, Option<Inode>)>,
     live_leaf: Option<(u64, bool)>,
     directory_entries: Vec<(u64, PathName, Option<u64>)>,
+    content: Vec<(u64, ContentFact)>,
 }
 impl BaseFacts {
     pub(crate) fn inode(&self, serial: u64) -> Option<&Option<Inode>> {
         self.inodes
+            .iter()
+            .find(|(key, _)| *key == serial)
+            .map(|(_, value)| value)
+    }
+    /// The base regular file's content root and length; the inner None is a
+    /// base that holds no such regular file.
+    pub(crate) fn content(&self, serial: u64) -> Option<&ContentFact> {
+        self.content
             .iter()
             .find(|(key, _)| *key == serial)
             .map(|(_, value)| value)
@@ -49,12 +64,14 @@ impl BaseFacts {
             Need::Inode(serial) => self.inode(*serial).is_some(),
             Need::LiveLeaf(serial) => self.live_leaf(*serial).is_some(),
             Need::Name(parent, name) => self.name(*parent, name).is_some(),
+            Need::Content(serial) => self.content(*serial).is_some(),
         }
     }
     fn make_room(&mut self) {
-        if self.inodes.len() + self.directory_entries.len() >= FACT_WINDOW {
+        if self.inodes.len() + self.directory_entries.len() + self.content.len() >= FACT_WINDOW {
             self.inodes.clear();
             self.directory_entries.clear();
+            self.content.clear();
         }
     }
 }
@@ -129,6 +146,20 @@ impl BaseView {
             Err(ContentError::PathNotFound) => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+    /// The base regular file's content root and length; None when the base
+    /// holds no such regular file.
+    fn base_content(&self, serial: u64) -> WorkspaceResult<ContentFact> {
+        let value = match self.inode(serial) {
+            Ok(found) => found.value,
+            Err(ContentError::PathNotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if value.kind != BaseKind::RegularFile {
+            return Ok(None);
+        }
+        let length = self.client().file_length(value.content_root)?;
+        Ok(Some((value.content_root.to_bytes(), length)))
     }
     /// The complete base inode `name` binds in the base directory `parent`,
     /// or None when the base binds no such name.
@@ -210,6 +241,11 @@ impl BaseView {
                 }
                 Need::LiveLeaf(serial) => {
                     facts.live_leaf = Some((serial, self.live_leaf(serial)?));
+                }
+                Need::Content(serial) => {
+                    if facts.content(serial).is_none() {
+                        facts.content.push((serial, self.base_content(serial)?));
+                    }
                 }
                 Need::Name(parent, name) => {
                     if facts.name(parent, &name).is_some() {

@@ -134,6 +134,17 @@ pub enum Operation {
         position: Position,
         data: WriteData,
     },
+    /// The whole cells `[offset, offset + length)` of one file are the bytes
+    /// of committed content root `source` from `source_offset`: a reference
+    /// piece, stored without bytes. The root must be the file's own committed
+    /// content and the source range inside that file, or the job is refused.
+    Reference {
+        serial: u64,
+        offset: u64,
+        length: u64,
+        source: [u8; 32],
+        source_offset: u64,
+    },
 }
 impl Operation {
     pub(crate) const fn file(&self) -> Option<OpenFile> {

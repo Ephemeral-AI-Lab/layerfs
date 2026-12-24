@@ -1,4 +1,5 @@
 //! Owner-job evaluation: current local rows over supplied immutable base facts.
+use crate::facts::ContentFact;
 use crate::{BaseFacts, BaseView, Need, Refusal, Time, WorkspaceError, WorkspaceResult};
 use layerfs_content::filesystem::PathName;
 use layerfs_content::ContentError;
@@ -54,6 +55,17 @@ impl Eval<'_> {
     /// canonical grammar and cannot be removed.
     pub fn alive(&self, inode: &Inode) -> bool {
         inode.nlink != 0 || inode.serial == self.root
+    }
+    /// The base regular file's content root and length. Outer None: this
+    /// round has not read it; inner None: the base holds no such file.
+    pub fn content(&mut self, serial: u64) -> Option<ContentFact> {
+        match self.facts.content(serial) {
+            Some(fact) => Some(*fact),
+            None => {
+                self.need(Need::Content(serial));
+                None
+            }
+        }
     }
     /// An existing, still-referenced inode or the Missing refusal.
     pub fn existing(&mut self, serial: u64) -> WorkspaceResult<Option<Inode>> {

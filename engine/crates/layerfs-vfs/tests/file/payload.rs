@@ -10,7 +10,7 @@ use layerfs_content::filesystem::{
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::ContentError;
-use layerfs_overlay::{READ_WINDOW, WRITE_WINDOW};
+use layerfs_overlay::{CELL_BYTES, READ_WINDOW, WRITE_WINDOW};
 use layerfs_vfs::{Operation, Outcome, Position, Refusal, WorkspaceError};
 use std::sync::atomic::Ordering;
 
@@ -377,4 +377,85 @@ fn whole_windows_overwrites_and_cuts_inside_them_read_back_exactly() {
         }
         offset += local.data.len();
     }
+}
+
+#[test]
+fn a_reference_names_the_files_own_base_and_a_range_inside_it() {
+    const CELL: u64 = CELL_BYTES as u64;
+    // Whole cells of a file that are bytes of its own committed base, stored
+    // without bytes: the root must be the file's own and the range inside it.
+    let reference = |serial, offset, length, source, source_offset| Operation::Reference {
+        serial,
+        offset,
+        length,
+        source,
+        source_offset,
+    };
+    let b = Bench::new("reference-piece");
+    let base = b.fixture.bytes.clone();
+    let root = b
+        .window(|view| view.base().inode(LARGE))
+        .unwrap()
+        .value
+        .content_root
+        .to_bytes();
+    // Other bytes where the piece will name the base's: it takes the cells back.
+    b.applied(write(LARGE, 16 * CELL, &vec![0xEE; 2 * CELL_BYTES]), T1);
+    assert_eq!(b.read_at(LARGE, 16 * CELL, CELL as u32), [0xEE; CELL_BYTES]);
+    let stat = b
+        .applied(reference(LARGE, 16 * CELL, 2 * CELL, root, 16 * CELL), T2)
+        .unwrap();
+    assert_eq!(
+        (stat.logical_len, stat.metadata.mtime_seconds),
+        (400_000, T2.seconds)
+    );
+    assert_eq!(b.content(LARGE), base);
+    // A shifted range names other bytes of the same base, and a piece past
+    // the end grows the file like a write.
+    let mut expect = base.clone();
+    expect[32 * CELL as usize..33 * CELL as usize]
+        .copy_from_slice(&base[50 * CELL as usize..51 * CELL as usize]);
+    b.applied(reference(LARGE, 32 * CELL, CELL, root, 50 * CELL), T2);
+    let stat = b
+        .applied(reference(LARGE, 98 * CELL, CELL, root, 0), T2)
+        .unwrap();
+    expect.resize(99 * CELL as usize, 0);
+    expect[98 * CELL as usize..].copy_from_slice(&base[..CELL_BYTES]);
+    assert_eq!(stat.logical_len, 99 * CELL);
+    assert_eq!(b.content(LARGE), expect);
+
+    // Refusals publish nothing.
+    assert_eq!(
+        b.refused(reference(LARGE, 16 * CELL, CELL, [0; 32], 0)),
+        Refusal::Invalid
+    );
+    assert_eq!(
+        b.refused(reference(LARGE, 0, CELL, root, 400_000)),
+        Refusal::Invalid
+    );
+    assert_eq!(
+        b.refused(reference(LARGE, 0, CELL, root, u64::MAX)),
+        Refusal::Invalid
+    );
+    assert_eq!(b.refused(reference(LARGE, 0, 0, root, 0)), Refusal::Invalid);
+    assert_eq!(
+        b.refused(reference(LARGE, u64::MAX, CELL, root, 0)),
+        Refusal::TooLarge
+    );
+    assert_eq!(
+        b.refused(reference(4, 0, CELL, root, 0)),
+        Refusal::IsDirectory
+    );
+    assert_eq!(b.refused(reference(3, 0, CELL, root, 0)), Refusal::Invalid);
+    assert_eq!(
+        b.refused(reference(999, 0, CELL, root, 0)),
+        Refusal::Missing
+    );
+    // A file the base does not hold has no committed content to name.
+    let created = b.applied(create(1, "new.txt"), T1).unwrap();
+    assert_eq!(
+        b.refused(reference(created.serial, 0, CELL, root, 0)),
+        Refusal::Invalid
+    );
+    assert_eq!(b.content(LARGE), expect);
 }
