@@ -1,16 +1,17 @@
 //! A PostgreSQL Store's host read session (#65): the one read-only session
 //! a process holds for a Sandbox's host operations on a PostgreSQL Store.
-//! A create's reach check reads the schema's binding and finds the project
-//! on it; a status finds its Branch's head on it, on every route: through a
+//! A status finds its Branch's head on it, on every route: through a
 //! machine's worker, in this process, and straight to a forwarded
 //! Sandbox's daemon ([`branch`]). A mount reads nothing here: its daemon
-//! finds the Branch by name (#64). The full Store service
+//! checks the Store and finds the Branch by name (#64); one that ends a
+//! daemon first, or whose daemon does not start, asks the server on a
+//! session of its own ([`reach_in_time`]). The full Store service
 //! (writer, control reader, overlay template) opens only for Store calls
 //! ([`crate::open`]).
 //!
 //! It opens with the light check (#63) under the binding the schema
 //! records, keyed by the Store's path and the URL it dials, when a call
-//! first reads; a call that reads nothing on the host (exec, Commit,
+//! first reads; a call that reads nothing on the host (mount, exec, Commit,
 //! unmount, close) opens nothing. The caller's lease covers each call; the
 //! session itself holds none. The same reaper closes it after
 //! [`crate::admin::open::cache::IDLE`] unused, and [`forget`] when the Store closes. A held session is checked with one empty query before a call
@@ -47,20 +48,26 @@ mod held {
     }
 
     /// A new session dialled with `postgresql`; `Ok(None)` when the schema
-    /// there records another binding than `record`'s.
-    fn open(record: &StoreRecord, postgresql: &PgSelection) -> Result<Option<PostgresHandles>> {
+    /// there records another binding than `record`'s. It closes `within`,
+    /// when given, whatever it waits for then.
+    pub fn open(
+        record: &StoreRecord,
+        postgresql: &PgSelection,
+        within: Option<Duration>,
+    ) -> Result<Option<PostgresHandles>> {
         let url = postgresql.url()?;
         let schema = postgresql.schema()?;
         let sync = postgresql.setting()?;
-        // the server is reached first, as the reach check always did; a
+        // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
         let identity = crate::admin::record::identity::identity_in(record);
         let cursor = identity
             .as_ref()
             .map_or([1; 32], |identity| identity.cursor_key);
-        let selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
+        let mut selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
             .with_check(PostgresCheck::Light);
+        selection.closes_after = within;
         let (binding, handles) =
             PostgresHandles::attach_read_only(&selection, cursor).map_err(|error| {
                 crate::backend::postgresql::open::no_session(&error).unwrap_or_else(|| {
@@ -110,7 +117,7 @@ mod held {
             HELD.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         }
         crate::admin::open::close::reaper()?;
-        let Some(handles) = open(record, postgresql)? else {
+        let Some(handles) = open(record, postgresql, None)? else {
             return Ok(None);
         };
         let handles = Arc::new(handles);
@@ -141,20 +148,8 @@ fn another(store: &str) -> SdkRefusal {
 /// The schema's binding was another Store's.
 pub struct OtherStore;
 
-/// Whether the server `postgresql` names holds the Store `record` describes
-/// and the project `project` (#65: a create's reach check, its binding
-/// check and project lookup on one session): `Err(OtherStore)` inside when
-/// its schema records another binding, `Ok(false)` when it holds no such
-/// project. A refusal says why no session was had.
-pub fn reach(
-    key: &Path,
-    record: &StoreRecord,
-    postgresql: &PgSelection,
-    project: &str,
-) -> Result<std::result::Result<bool, OtherStore>> {
-    let Some(handles) = held::session(key, record, postgresql)? else {
-        return Ok(Err(OtherStore));
-    };
+/// Whether the Store of `handles` holds project `project`.
+fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Result<bool> {
     let found = layerfs_store_service::lookup::project_in(project, |name| {
         handles
             .history
@@ -162,10 +157,46 @@ pub fn reach(
             .map_err(layerfs_store_service::lookup::history)
     });
     match found {
-        Ok(_) => Ok(Ok(true)),
-        Err(refusal) if refusal.code == "NoSuchProject" => Ok(Ok(false)),
+        Ok(_) => Ok(true),
+        Err(refusal) if refusal.code == "NoSuchProject" => Ok(false),
         Err(refusal) => Err(refusal),
     }
+}
+
+/// Whether the server `postgresql` names holds the Store `record` describes
+/// and the project `project`: `Err(OtherStore)` inside when its schema
+/// records another binding, `Ok(false)` when it holds no such project. A
+/// refusal says why no session was had. It asks on a session of its own,
+/// answered within the URL's dial limit
+/// and `READER_CHECK_TIMEOUT` (5 s) more, and closed with the answer. The
+/// driver bounds only the dial, so a server that takes the login and then
+/// answers nothing would otherwise hold the caller, and the lock it holds,
+/// for good: here its connection closes at the limit, which ends the wait.
+/// Nothing is left behind, and no other call waits on this session. One
+/// attempt, no retry.
+pub fn reach_in_time(
+    record: &StoreRecord,
+    postgresql: &PgSelection,
+    project: &str,
+) -> Result<std::result::Result<bool, OtherStore>> {
+    let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
+        + layerfs_persistence::READER_CHECK_TIMEOUT;
+    let asked = std::time::Instant::now();
+    let reached = match held::open(record, postgresql, Some(limit)) {
+        Ok(Some(handles)) => holds(&handles, project).map(Ok),
+        Ok(None) => Ok(Err(OtherStore)),
+        Err(refusal) => Err(refusal),
+    };
+    reached.map_err(|refusal| match asked.elapsed() < limit {
+        true => refusal,
+        false => refused(
+            "Unavailable",
+            format!(
+                "it took the login and did not answer the check within {} s",
+                limit.as_secs()
+            ),
+        ),
+    })
 }
 
 /// The id and head of Branch `name` of project `project`, read on this

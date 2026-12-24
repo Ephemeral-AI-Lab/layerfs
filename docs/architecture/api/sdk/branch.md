@@ -221,7 +221,9 @@ The `/.lww` rules of `branch` decide paths both sides changed:
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,
 then `overwritten_count`). `--units` groups paths into units; a unit both
 sides changed comes whole from the side with the later write, and
-overlapping units belong to the first listed
+overlapping units belong to the first listed, and a `workspace commit` that
+took in the other Commits counts as a write of what it took in
+([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times))
 ([`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs)).
 The long form's `units` reports each unit's decision (the first 20, then
 `units_count`). All merge work happens before the publication lane; only

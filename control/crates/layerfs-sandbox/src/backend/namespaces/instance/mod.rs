@@ -11,3 +11,5 @@ pub(crate) mod handle;
 #[cfg(target_os = "linux")]
 pub(crate) mod paths;
 pub(crate) mod spec;
+#[cfg(target_os = "linux")]
+pub(crate) mod start;

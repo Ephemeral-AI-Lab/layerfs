@@ -26,7 +26,6 @@ fn sent(call: Call, message: Message) -> Sent {
             archive: None,
         },
         postgresql: None,
-        machine: None,
         reach_hint: None,
         others: Vec::new(),
         scope: None,
@@ -272,7 +271,7 @@ fn a_message_that_is_not_text_is_refused_before_it_is_sent() {
 }
 
 /// A PostgreSQL Store's selection travels after the deployment, with the
-/// machine and hint its reach check names, and reads back as sent.
+/// hint of a daemon that cannot reach it, and reads back as sent.
 #[test]
 fn a_frame_carries_the_postgresql_selection() {
     let mut with = sent(
@@ -289,15 +288,62 @@ fn a_frame_carries_the_postgresql_selection() {
         schema: Some("layerfs".to_owned()),
         synchronous_commit: Some("off".to_owned()),
     });
-    with.machine = Some("m1".to_owned());
+    with.reach_hint = Some("h1".to_owned());
     let frame = encode(&with).unwrap();
     assert!(print(&frame).contains(
-        r#""deploy":{"backend":"local","platform":"docker"},"postgresql":{"url":"postgresql://u:pw@h/d","schema":"layerfs","synchronousCommit":"off"},"machine":"m1","more":{"sandbox":"t1"}}"#
+        r#""deploy":{"backend":"local","platform":"docker"},"postgresql":{"url":"postgresql://u:pw@h/d","schema":"layerfs","synchronousCommit":"off"},"reach_hint":"h1","more":{"sandbox":"t1"}}"#
     ));
-    let back = decode(&frame).unwrap().postgresql.unwrap();
+    let back = decode(&frame).unwrap();
+    assert_eq!(back.reach_hint.as_deref(), Some("h1"));
+    let back = back.postgresql.unwrap();
     assert_eq!(
         print(&back.encode()),
         print(&frame.get("postgresql").cloned().unwrap())
+    );
+}
+
+/// The wire keeps both peers of one build working after the optional
+/// `machine` field left the frame: an older host's frame (machine before the
+/// hint, or machine alone) still decodes, its hint is read and the machine
+/// field is ignored; a newer frame carries no machine, which an older worker
+/// reads as `None` (`frame.get_text("machine")`).
+#[test]
+fn an_older_host_frame_with_a_machine_field_still_decodes() {
+    let mut with = sent(
+        Call::Status {
+            path: None,
+            under: None,
+            after: None,
+            limit: None,
+        },
+        Message::Absent,
+    );
+    with.postgresql = Some(layerfs_store::admin::open::args::PgSelection {
+        url: Some("postgresql://u:pw@h/d".to_owned()),
+        schema: Some("layerfs".to_owned()),
+        synchronous_commit: Some("off".to_owned()),
+    });
+    with.reach_hint = Some("h1".to_owned());
+    let frame = print(&encode(&with).unwrap());
+    // what an earlier host wrote: the machine, then the hint (and a frame with
+    // the machine alone)
+    let with_both = frame.replacen(
+        r#""reach_hint":"h1""#,
+        r#""machine":"m1","reach_hint":"h1""#,
+        1,
+    );
+    let decoded = decode(&parse(&with_both).unwrap()).unwrap();
+    assert_eq!(decoded.reach_hint.as_deref(), Some("h1"));
+    assert_eq!(
+        decoded.postgresql.unwrap().url.as_deref(),
+        Some("postgresql://u:pw@h/d")
+    );
+    let machine_only = frame.replacen(r#""reach_hint":"h1""#, r#""machine":"m1""#, 1);
+    let decoded = decode(&parse(&machine_only).unwrap()).unwrap();
+    assert_eq!(decoded.reach_hint, None);
+    assert_eq!(
+        decoded.postgresql.unwrap().url.as_deref(),
+        Some("postgresql://u:pw@h/d")
     );
 }
 

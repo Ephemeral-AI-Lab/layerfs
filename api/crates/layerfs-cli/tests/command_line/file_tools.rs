@@ -676,6 +676,39 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
         Some("the old text is not in /app.js")
     );
 
+    // The second pair sees the first pair's new lines. Neither is committed.
+    let edits = [
+        "/app.js",
+        "--old-string",
+        "one",
+        "--new-string",
+        "one\nvalue=5000;\nvalue=5000;",
+        "--old-string",
+        "value=5000;",
+        "--new-string",
+        "none",
+        "--json",
+        "--detail",
+    ];
+    let ambiguous = refused_json(file(&home, "edit", &edits, b""));
+    assert_eq!(ambiguous.get_text("error"), Some("InvalidInput"));
+    assert_eq!(ambiguous.get_int("matches"), Some(2));
+    assert_eq!(
+        ambiguous.get_text("message"),
+        Some("--old-string 2 of 2: the old text occurs 2 times in /app.js\nat lines 2, 3; replace all of them or give more context")
+    );
+    let change = br#"[{"op":"edit","path":"/app.js","old_string":"one","new_string":"one\nvalue=5000;"},{"op":"edit","path":"/app.js","old_string":"value=3000;","new_string":"none"}]"#;
+    let near = refused_json(file(&home, "apply", &["--json"], change));
+    assert_eq!(
+        near.get_text("message"),
+        Some("changes[1] (edit /app.js): the old text is not in /app.js\nclosest match\n1| one\n2| value=5000;\n3| two")
+    );
+    let original = ok(file(&home, "read", &["/app.js", "--json"], b""));
+    assert_eq!(
+        json::parse(&original).unwrap().get_text("text"),
+        Some("one\ntwo\n")
+    );
+
     // 30 lines replaced: 60 changed lines, 20 echoed, the rest counted
     let before = (1..=30).fold(String::new(), |mut out, n| {
         let _ = writeln!(out, "{n}");

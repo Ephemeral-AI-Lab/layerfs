@@ -1,7 +1,7 @@
-//! Exact private attempt facts and replayable numbered edit records.
+//! Exact private attempt facts and the replayable records of the edit plan.
 use super::{
     owner::Facts,
-    state::{decode, key, Shared, CONTEXT, EDITS},
+    state::{decode, key, Shared, CONTEXT, EDITS, RECORD_EDITS},
 };
 use crate::OverlayOperationRecords;
 use layerfs_content::{ContentError, ContentResult, Edit};
@@ -51,6 +51,9 @@ pub(super) fn verify<P: OverlayOperationRecords + ?Sized>(
     }
     Ok(())
 }
+/// One edit of the sealed plan. A job reads as many of the plan's records as
+/// one envelope holds: a source that goes through the plan in order asks for
+/// a job per thousands of edits, not per edit.
 pub(super) fn edit<P: OverlayOperationRecords + ?Sized>(
     shared: &Shared<'_, P>,
     expected: &[u8],
@@ -58,33 +61,65 @@ pub(super) fn edit<P: OverlayOperationRecords + ?Sized>(
     count: usize,
     index: usize,
 ) -> ContentResult<Edit> {
-    // A cached edit was validated against the sealed context when it was
+    // A held edit was validated against the sealed context when it was
     // read; only a read of the records needs that check again.
-    if let Some((cached, edit)) = shared.borrow().cache {
-        if cached == index {
-            return Ok(edit);
-        }
+    if let Some(edit) = shared.borrow().held(index) {
+        return Ok(edit);
     }
+    verify(shared, expected)?;
+    let mut owner = shared.borrow_mut();
     if index >= count {
-        verify(shared, expected)?;
-        return Err(shared.borrow_mut().content(ContentError::InvalidEdit {
+        return Err(owner.content(ContentError::InvalidEdit {
             what: "captured file edit index",
         }));
     }
-    let number = u64::try_from(index).map_err(|_| ContentError::LengthOverflow)?;
-    // The sealed context and the edit are one read job; the context is
-    // checked first, as when it was read alone.
-    let mut owner = shared.borrow_mut();
-    let [actual, raw] = owner.get_pair([key(CONTEXT, 0), key(EDITS, number)])?;
-    if actual.as_deref() != Some(expected) {
-        return Err(owner.content(ContentError::InvalidRecord("captured file context")));
+    // From the first edit of the record that holds this one.
+    let first = index - index % RECORD_EDITS;
+    let after = first.checked_sub(1).map(number).transpose()?;
+    let rows = owner.entries_after(EDITS, after.map(|number| key(EDITS, number)))?;
+    let mut edits = Vec::with_capacity(rows.len() * RECORD_EDITS);
+    for (row, raw) in rows {
+        let at = first + edits.len();
+        if at >= count {
+            break;
+        }
+        let read = match row == key(EDITS, number(at)?).key {
+            true => decode(&raw),
+            false => Err(ContentError::InvalidRecord("missing captured edit")),
+        };
+        let read = read.and_then(|read| {
+            if read.len() != RECORD_EDITS.min(count - at) {
+                return Err(ContentError::InvalidRecord("missing captured edit"));
+            }
+            let read = read.into_iter().zip(at..);
+            read.map(|(edit, at)| valid(edit, expected, facts, at + 1 == count, at == 0))
+                .collect::<ContentResult<Vec<_>>>()
+        });
+        match read {
+            Ok(read) => edits.extend(read),
+            Err(original) => return Err(owner.content(original)),
+        }
     }
-    let raw = raw.ok_or(ContentError::InvalidRecord("missing captured edit"));
-    let edit = match raw.and_then(|raw| decode(&raw)) {
-        Ok(edit) => edit,
-        Err(original) => return Err(owner.content(original)),
+    let Some(edit) = edits.get(index - first).copied() else {
+        return Err(owner.content(ContentError::InvalidRecord("missing captured edit")));
     };
-    let trailing = index + 1 == count && facts.base_size != facts.final_size;
+    owner.hold(first, edits);
+    Ok(edit)
+}
+
+fn number(index: usize) -> ContentResult<u64> {
+    u64::try_from(index).map_err(|_| ContentError::LengthOverflow)
+}
+
+/// Checks one edit's form; `last` and `first` say where it stands in the plan.
+fn valid(
+    edit: Edit,
+    expected: &[u8],
+    facts: Facts,
+    last: bool,
+    first: bool,
+) -> ContentResult<Edit> {
+    let trailing = last && facts.base_size != facts.final_size;
     let valid = if expected.get(SCRIPTED) == Some(&1) {
         // A script edit removes base bytes and supplies final bytes at its
         // own final offset; the first one starts where the base still does.
@@ -94,7 +129,7 @@ pub(super) fn edit<P: OverlayOperationRecords + ?Sized>(
                 .start()
                 .checked_add(edit.replacement_len())
                 .is_some_and(|end| end <= facts.final_size)
-            && (index != 0 || edit.end() <= facts.base_size)
+            && (!first || edit.end() <= facts.base_size)
     } else if trailing && facts.final_size < facts.base_size {
         edit == Edit::delete(facts.final_size, facts.base_size)
     } else if trailing {
@@ -105,8 +140,7 @@ pub(super) fn edit<P: OverlayOperationRecords + ?Sized>(
             && edit.replacement_len() == edit.end() - edit.start()
     };
     if !valid {
-        return Err(owner.content(ContentError::InvalidRecord("captured normalized edit")));
+        return Err(ContentError::InvalidRecord("captured normalized edit"));
     }
-    owner.cache = Some((index, edit));
     Ok(edit)
 }

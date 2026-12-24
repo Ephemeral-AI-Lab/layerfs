@@ -1,0 +1,119 @@
+//! The random races of `layerfs-storage/tests/save/random_races.rs` on real
+//! SQLite and PostgreSQL (#1439). On PostgreSQL every third Store forgets the
+//! ancestor lists the other writers recorded.
+use crate::chains::{url, Store};
+use crate::race_script::{race, races, Ended, Peers, Setup};
+use layerfs_history::HistoryCatalogConfig;
+use layerfs_persistence::{
+    PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
+};
+use layerfs_storage::{policy::StoragePolicy, Storage};
+use std::sync::Mutex;
+
+/// Each breaks a Save without the wait for its own bases on PostgreSQL (#1439):
+/// by depth and ordinals, by bytes, by depth.
+const SEEDS: [u64; 3] = [0, 5, 52];
+/// The same on SQLite, both by depth: with nothing in flight few races do.
+const SQLITE_SEEDS: [u64; 3] = [58, 125, 0];
+
+fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> Ended {
+    let dir = std::env::temp_dir().join(format!(
+        "lfs414-race-{seed}-{may_refuse}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = PersistenceConfig::sqlite(dir.join("store.sqlite"))
+        .with_sqlite_profile(SqlitePersistenceProfile::Normal)
+        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
+    let catalog = HistoryCatalogConfig {
+        binding_key: b"race".to_vec(),
+        cursor_key: [7; 32],
+        incarnation: 1,
+    };
+    let handles = SqliteHandles::create(config, StoragePolicy::default(), &catalog).unwrap();
+    let setup = Setup {
+        mine: handles.storage.clone(),
+        other: handles.storage.clone(),
+        peers: Peers::None,
+        full: 32,
+        after: None,
+    };
+    let ended = race(seed, setup, prepare, may_refuse);
+    drop(handles);
+    let _ = std::fs::remove_dir_all(&dir);
+    ended
+}
+
+fn on_postgresql(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> Ended {
+    let url = url().expect("asked before");
+    let tag = format!("random_{seed}_{may_refuse}");
+    let store = Store::with_policy(&url, &tag, StoragePolicy::default());
+    let other = store.open();
+    let admin = Mutex::new(store.admin());
+    let after = move || {
+        let forget = "UPDATE object_location SET ancestors = NULL";
+        admin.lock().unwrap().batch_execute(forget).unwrap();
+    };
+    let setup = Setup {
+        mine: store.handles.storage.clone(),
+        other: other.storage.clone(),
+        peers: Peers::Own,
+        full: 128,
+        after: (seed % 3 == 2).then(|| Box::new(after) as _),
+    };
+    race(seed, setup, prepare, may_refuse)
+}
+
+#[test]
+fn sqlite_random_races_leave_every_object_readable() {
+    races("sqlite", &SQLITE_SEEDS, |seed| {
+        on_sqlite(seed, |_, _| (), false)
+    });
+}
+
+#[test]
+fn postgresql_random_races_leave_every_object_readable() {
+    if url().is_some() {
+        races("postgresql", &SEEDS, |seed| {
+            on_postgresql(seed, |_, _| (), false)
+        });
+    }
+}
+
+/// With all checks on, and every wave landing between a choice and its check:
+/// no Save is refused for it.
+#[test]
+fn postgresql_random_races_landing_late_leave_every_object_readable() {
+    if url().is_some() {
+        races("postgresql, landing late", &SEEDS, |seed| {
+            let late = |storage: &Storage, _| storage.set_lands_late(1 + (seed % 3) as u32);
+            on_postgresql(seed, late, false)
+        });
+    }
+}
+
+/// Selection's checks off in the first try, and in most races some choices
+/// older than the landing before their check. A second try has them: without
+/// them a Save builds on its own unsent objects, and is refused, alone too.
+fn alone(seed: u64) -> impl Fn(&Storage, bool) {
+    move |storage, first| {
+        storage.set_save_settles(!first);
+        storage.set_lands_late(u32::from(first) * (seed % 5) as u32);
+    }
+}
+
+#[test]
+fn sqlite_random_races_with_the_last_check_alone() {
+    races("sqlite, last check alone", &SQLITE_SEEDS, |seed| {
+        on_sqlite(seed, alone(seed), true)
+    });
+}
+
+#[test]
+fn postgresql_random_races_with_the_last_check_alone() {
+    if url().is_some() {
+        races("postgresql, last check alone", &SEEDS, |seed| {
+            on_postgresql(seed, alone(seed), true)
+        });
+    }
+}

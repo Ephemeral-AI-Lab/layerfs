@@ -271,14 +271,16 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
     hold(&b, mount, created, InodeKind::File);
     hold(&b, mount, link, InodeKind::Symlink);
     let window = READ_WINDOW as u32;
-    for client in [empty(), resident(&b)] {
+    // The small file's body is resident, so what a cut leaves of it needs
+    // no base once memory is asked; the large one is in chunks.
+    for (client, held) in [(empty(), false), (resident(&b), true)] {
         for (serial, offset, length, inherits) in [
             // Decided by the visit: the local file, the cut file and windows
             // at or beyond a local row's size.
             (created, 0, window, false),
             (created, 9, 5, false),
             (created, 20, 5, false),
-            (2, 0, window, true),
+            (2, 0, window, !held),
             (2, 4, 1, false),
             (8, end, 5, false),
             // The overwritten span alone is local; around it is inherited.
@@ -321,6 +323,72 @@ fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherit
     expect[5000..5011].copy_from_slice(b"LOCAL-BYTES");
     assert_eq!(b.content(8), expect);
     assert_eq!(b.content(2), SMALL[..4]);
+}
+
+/// A changed small file takes what its rows leave of a window from its
+/// resident body: the visit decides the reply without the base, and every
+/// window is the file's bytes.
+#[test]
+fn a_changed_file_is_finished_from_its_resident_body() {
+    let mut expect: Vec<u8> = (0..30_000_u32).map(|i| (i * 31 % 253) as u8).collect();
+    let fixture = common::fixture_with(expect.clone());
+    let b = Bench::over("kernel-data-changed", fixture, 4 * 1024 * 1024);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    hold(&b, mount, 8, InodeKind::File);
+    let window = READ_WINDOW as u32;
+    b.applied(write(8, 5_003, b"changed"), T1);
+    expect[5_003..5_010].copy_from_slice(b"changed");
+    // Memory holds nothing yet: the base is taken, and its read leaves the
+    // body in the cache.
+    let found = visit(&b, resident(&b), mount, 8, 0, window);
+    assert_eq!(
+        reply(&b, found, 8, 0, window, false),
+        (Ok(expect.clone()), true)
+    );
+    let check = |expect: &[u8]| {
+        for (offset, length) in [
+            (0, window),
+            (1, 7),
+            (4_090, 20),
+            (4_999, 3_000),
+            (8_000, 5_000),
+            (11_999, 70),
+            (29_900, 5_000),
+            (35_000, 10_000),
+            (39_999, 100),
+        ] {
+            let found = visit(&b, resident(&b), mount, 8, offset, length);
+            let end = expect.len().min(offset as usize + length as usize);
+            let bytes = expect[end.min(offset as usize)..end].to_vec();
+            assert_eq!(
+                reply(&b, found, 8, offset, length, false),
+                (Ok(bytes), false),
+                "{offset} {length}"
+            );
+        }
+    };
+    check(&expect);
+    for (offset, length) in [
+        (0_usize, 1_usize),
+        (4_095, 3),
+        (8_192, 4_096),
+        (12_001, 60),
+        (29_990, 40),
+        (40_000, 5),
+    ] {
+        let data: Vec<u8> = (0..length).map(|i| (i * 7 + offset) as u8).collect();
+        b.applied(write(8, offset as u64, &data), T1);
+        expect.resize(expect.len().max(offset + length), 0);
+        expect[offset..offset + length].copy_from_slice(&data);
+        check(&expect);
+    }
+    // A cut and a regrown end: the base bytes above the cut stay gone.
+    for size in [10_001, 20_000] {
+        b.applied(resize(8, size as u64), T1);
+        expect.resize(size, 0);
+        check(&expect);
+    }
+    assert_eq!(b.content(8), expect);
 }
 
 /// The one body a planned read answers carries the bytes `emit` writes: for

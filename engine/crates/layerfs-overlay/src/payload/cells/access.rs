@@ -1,7 +1,7 @@
 //! Raw single-cell access: namespace-qualified rows of an exact generation.
 use crate::{
-    db::integer, layers::Layer, Capture, Cell, Generation, Overlay, OverlayError, OverlayResult,
-    CELL_BYTES,
+    db::integer, layers::Layer, payload::cells::runs::WHOLE, Capture, Cell, Generation, Overlay,
+    OverlayError, OverlayResult, CELL_BYTES,
 };
 
 pub(crate) fn check(cell: &Cell) -> OverlayResult<()> {
@@ -25,9 +25,14 @@ impl Overlay {
             mask: cell.validity.clone(),
         };
         let key = integer(cell.offset)?;
+        // A layer whose inode row this job inserted holds no row yet.
+        let covering = match layer.sequence < 0 {
+            true => None,
+            false => self.covering(serial, layer.gen, key, 0)?,
+        };
         // A wide row over this cell gives it up: a stale one is garbage, a
         // live one keeps its other cells as rows of their own.
-        if let Some((shape, _)) = self.covering(serial, layer.gen, key)? {
+        if let Some((shape, _)) = covering {
             if shape.wide() {
                 if self.stale(serial, layer, shape.offset, shape.epoch)? {
                     self.drop_row(shape.row)?;
@@ -98,7 +103,8 @@ impl Overlay {
         if offset % CELL_BYTES as u64 != 0 {
             return Ok(None);
         }
-        let Some((shape, stored)) = self.covering(integer(serial)?, generation.0, cell)? else {
+        let Some((shape, stored)) = self.covering(integer(serial)?, generation.0, cell, WHOLE)?
+        else {
             return Ok(None);
         };
         // A wide row is dense: its cell is whole.

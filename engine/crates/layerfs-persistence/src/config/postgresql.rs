@@ -193,7 +193,7 @@ impl PostgresHandles {
             Some(binding),
             cursor_key,
             writable,
-            writable && selection.defer_pooler_probe,
+            writable && selection.mounts,
         )
         .map(|(_, handles)| handles)
     }

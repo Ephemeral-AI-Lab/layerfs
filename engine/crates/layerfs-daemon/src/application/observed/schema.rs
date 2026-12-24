@@ -187,6 +187,8 @@ pub(super) fn store<W: Write>(
                     w.speculative_unused_evictions,
                     w.metadata_redemands,
                     w.metadata_batches,
+                    w.background_read_aheads,
+                    w.read_ahead_failures,
                 ]),
             )?;
             Ok(())

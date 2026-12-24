@@ -1,8 +1,9 @@
 //! The captured run step of a file whose layers hold reference pieces.
 use crate::{
-    generation::captured::runs::gap_bounds, layers::Layer, CapturedGap, CapturedRunCursor,
-    CapturedRunReply, CapturedRunStep, CapturedRunWork, Overlay, OverlayError, OverlayResult,
-    CELL_BYTES,
+    generation::captured::runs::{gap_bounds, RunJob},
+    layers::Layer,
+    CapturedGap, CapturedRunCursor, CapturedRunReply, CapturedRunStep, CapturedRunWork, Overlay,
+    OverlayError, OverlayResult, CELL_BYTES,
 };
 
 const CELL: u64 = CELL_BYTES as u64;
@@ -32,21 +33,22 @@ impl Overlay {
     pub(crate) fn captured_piece_step(
         &self,
         serial: i64,
-        layers: Vec<Layer>,
+        layers: &[Layer],
         mut cursor: CapturedRunCursor,
         mut work: CapturedRunWork,
+        job: &mut RunJob,
     ) -> OverlayResult<CapturedRunReply> {
         let at = cursor.at;
-        let (needed, mut end, zero) = gap_bounds(&layers, at, cursor.size);
+        let (needed, mut end, zero) = gap_bounds(layers, at, cursor.size);
         for (slot, layer) in layers.iter().take(needed).enumerate() {
-            self.probe_cell(serial, layer, &mut cursor.probes[slot], at, &mut work)?;
+            self.probe_cell(serial, layer, slot, &mut cursor, &mut work, job)?;
             if !cursor.probes[slot].ready {
                 return Ok(reply(CapturedRunStep::Continue(cursor), work));
             }
             if let Some(cell) = cursor.probes[slot].cell {
                 if cell.offset <= at {
                     if slot == 0 {
-                        let local = self.local_shape(serial, &layers, cursor, &mut work)?;
+                        let local = self.local_shape(serial, layers, cursor, &mut work, job)?;
                         if let Some(next) = local {
                             let step = self.dense_step(serial, &layers[0], cursor, next)?;
                             return Ok(reply(step, work));
@@ -56,7 +58,7 @@ impl Overlay {
                         .size
                         .min(cell.offset + cell.length.div_ceil(CELL) * CELL);
                     let mut read = self
-                        .compose_layers(serial, at, (to - at) as u32, layers)?
+                        .compose_layers(serial, at, (to - at) as u32, layers.to_vec())?
                         .ok_or(OverlayError::Invalid("captured run layers"))?;
                     read.base_root = Some(cursor.reader.capture().base_root);
                     let step = CapturedRunStep::Window {

@@ -27,7 +27,7 @@ use layerfs_content::{
 };
 use layerfs_overlay::{
     Binding, Changes, DirectoryEntryChange, Inode, KernelDirectory, KernelEffect, KernelMount,
-    OpenFile, OverlayError,
+    OpenFile, OverlayError, PAGE_ROWS,
 };
 use layerfs_vfs::{
     CanonicalCache, CanonicalClient, JobOutcome, KernelDirectoryRead, KernelInput,
@@ -163,6 +163,17 @@ fn mutate(
     serial: u64,
     operation: Operation,
 ) -> WorkspaceResult<JobOutcome> {
+    let input = KernelInput::Named(operation);
+    decide(b, mount, request, (serial, None), input)
+}
+/// The same for any mutation of the inode `serial`, or through its handle.
+fn decide(
+    b: &Bench,
+    mount: KernelMount,
+    request: u64,
+    (serial, handle): (u64, Option<u64>),
+    input: KernelInput,
+) -> WorkspaceResult<JobOutcome> {
     let mut facts = VisitFacts::default();
     for _ in 0..4 {
         let visit = b
@@ -173,8 +184,8 @@ fn mutate(
                     mount,
                     request,
                     serial,
-                    handle: None,
-                    input: KernelInput::Named(operation.clone()),
+                    handle,
+                    input: input.clone(),
                     open: None,
                     now: T1,
                     fresh: None,
@@ -193,7 +204,7 @@ fn mutate(
             other => return other,
         }
     }
-    panic!("kernel mutation {operation:?} was not decided in four visits")
+    panic!("kernel mutation {input:?} was not decided in four visits")
 }
 
 #[test]
@@ -219,6 +230,11 @@ fn a_serial_an_install_dropped_is_stale_for_each_kernel_request_and_the_mount_se
     )
     .1
     .expect("file is open");
+    let writable = KernelReadOperation::Open {
+        serial: 2,
+        writable: true,
+    };
+    let written = read(&b, mount, 12, 2, writable).1.expect("and to write");
     // A merged install drops both serials: no name binds them any more.
     install(
         &b,
@@ -280,6 +296,7 @@ fn a_serial_an_install_dropped_is_stale_for_each_kernel_request_and_the_mount_se
                 offset: 2,
                 after: None,
                 attributes: false,
+                names: PAGE_ROWS,
             },
         )
         .unwrap()
@@ -306,9 +323,11 @@ fn a_serial_an_install_dropped_is_stale_for_each_kernel_request_and_the_mount_se
         Ok(JobOutcome::Applied { .. })
     ));
     assert_eq!(b.lookup(1, "symlink"), None);
-    b.overlay
-        .kernel_close_file(mount, 2, file.owner_id())
-        .unwrap();
+    for held in [file, written] {
+        b.overlay
+            .kernel_close_file(mount, held.serial(), held.owner_id())
+            .unwrap();
+    }
     b.overlay
         .close_kernel_directory(mount, 6, directory.owner_id())
         .unwrap();
@@ -440,15 +459,25 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
     assert_eq!(b.names(1), expected);
 
     // Kernel READDIR: each reply publishes what it lists, and the next
-    // request resumes at the last offset handed out.
+    // request resumes at the last offset handed out. Windows of any size
+    // list the same: the largest, one of a 4 KiB reply and a tiny one.
     let mount = b.overlay.create_kernel_mount(1).unwrap();
-    let directory = read(&b, mount, 50, 1, KernelReadOperation::Opendir { serial: 1 })
+    for (request, names) in [(50, PAGE_ROWS), (51, 129), (52, 7)] {
+        assert_eq!(kernel_names(&b, mount, request, names), expected);
+    }
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+/// The root's names as kernel READDIRs with windows of `names` list them.
+fn kernel_names(b: &Bench, mount: KernelMount, request: u64, names: usize) -> Vec<String> {
+    let operation = KernelReadOperation::Opendir { serial: 1 };
+    let directory = read(b, mount, request, 1, operation)
         .2
         .expect("the root is open");
     let base = b.workspace.base().unwrap();
     let mut listed = Vec::new();
     let (mut offset, mut after) = (2, None);
-    for _ in 0..64 {
+    loop {
         let batch = b
             .workspace
             .kernel_directory_visit(
@@ -460,6 +489,7 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
                     offset,
                     after: after.take(),
                     attributes: false,
+                    names,
                 },
             )
             .unwrap()
@@ -467,6 +497,7 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
             .unwrap()
             .finish(Some(&base))
             .unwrap();
+        assert!(batch.entries.len() <= names);
         if batch.entries.is_empty() {
             match batch.continuation {
                 Some(next) => {
@@ -476,20 +507,19 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
                 None => break,
             }
         }
-        let names: Vec<Vec<u8>> = batch.entries.iter().map(|e| e.name.clone()).collect();
+        let shown: Vec<Vec<u8>> = batch.entries.iter().map(|e| e.name.to_vec()).collect();
         let offer = batch.publish.expect("a fresh reply publishes its names");
-        b.overlay.publish_kernel_cookies(&offer, &names).unwrap();
-        listed.extend(names.iter().map(|n| String::from_utf8(n.clone()).unwrap()));
+        b.overlay.publish_kernel_cookies(&offer, &shown).unwrap();
+        listed.extend(shown.iter().map(|n| String::from_utf8(n.clone()).unwrap()));
         if batch.exhausted {
             break;
         }
-        offset = batch.first + names.len() as u64 - 1;
+        offset = batch.first + shown.len() as u64 - 1;
     }
-    assert_eq!(listed, expected);
     b.overlay
         .close_kernel_directory(mount, 1, directory.owner_id())
         .unwrap();
-    b.overlay.revoke_kernel_mount(mount).unwrap();
+    listed
 }
 
 /// The next base after `updates`, built as a merged install's would be.

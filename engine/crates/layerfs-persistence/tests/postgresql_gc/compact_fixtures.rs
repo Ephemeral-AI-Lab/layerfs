@@ -150,6 +150,7 @@ impl Schema {
             binding,
         };
         schema.drop_schema();
+        support::pg::amcheck::install(url);
         schema
     }
     fn open(&self) -> PostgresHandles {

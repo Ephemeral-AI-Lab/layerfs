@@ -283,6 +283,8 @@ SECTIONS = {
             "speculative_unused_evictions",
             "metadata_redemands",
             "metadata_batches",
+            "background_read_aheads",
+            "read_ahead_failures",
         ],
         None,
     ),

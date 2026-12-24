@@ -36,8 +36,8 @@ impl OverlayCapturedRuns for Records<'_> {
     ) -> WorkspaceResult<Option<Inode>> {
         self.inner.captured_inode(reader, serial)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
-        self.inner.captured_run_step(cursor)
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
+        self.inner.captured_runs(cursor)
     }
 }
 impl OverlayOperationRecords for Records<'_> {

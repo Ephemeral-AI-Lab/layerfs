@@ -34,6 +34,14 @@ impl OpenStateCounts {
     }
 }
 impl OpenState {
+    /// Files with a reference of any kind. Those with a custody row, the open
+    /// ones, are few; most have only their lookup row.
+    fn referenced_files(&self) -> u64 {
+        let lookups = &self.kernel.rows;
+        let others = self.custody.rows.keys();
+        let others = others.filter(|serial| !lookups.contains_key(&(**serial as u64)));
+        (lookups.len() + others.count()) as u64
+    }
     /// Each count is its map's length; the maps roll back with the turn.
     pub fn snapshot(&self) -> OpenStateCounts {
         OpenStateCounts {
@@ -42,7 +50,7 @@ impl OpenState {
             file_handles: self.files.len() as u64,
             file_reads: self.reads.len() as u64,
             lookup_owners: self.lookups.len() as u64,
-            file_custody: self.custody.rows.len() as u64,
+            file_custody: self.referenced_files(),
             orphan_files: self.orphans.owners.rows.len() as u64,
             generation_waits: self.waits.rows.len() as u64,
             mounts: self.mount.is_some() as u64,

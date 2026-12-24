@@ -8,8 +8,9 @@
 //! that daemon, and the Sandbox ends only with its cgroup's `cgroup.kill`.
 //! The inner stage and its daemons stay on the machine's network: a
 //! daemon's loopback listener, the worker's dial and its Store connection
-//! are unchanged. Only commands join the Sandbox's network (`exec`). The
-//! outer stage also holds the commands' own mount view
+//! are unchanged. Only commands are on the Sandbox's network: the outer
+//! stage starts each one as a child of its own (`commands`), so it also
+//! holds the commands' own mount view
 //! (`root::commands_view`): the daemon's directory covered, and, where the
 //! launcher wrote the Sandbox a resolver file (the spec's `resolver`), that
 //! file, while the daemon still resolves through the machine's own. The
@@ -19,11 +20,11 @@
 //! inner stage's host process id, which the launcher waits for.
 //! Neither stage retries anything: a failure ends the stage and is written
 //! to the Sandbox's daemon log, which the start's error keeps.
-use super::{netns, root};
+use super::{commands::Commands, netns, root};
+use layerfs_sandbox::namespaces::default_signals;
 use layerfs_sandbox::HelperSpec;
 use nix::{
     sched::{setns, unshare, CloneFlags},
-    sys::wait::waitpid,
     unistd::Pid,
 };
 use std::{
@@ -49,9 +50,20 @@ const IDLE: std::time::Duration = std::time::Duration::from_millis(200);
 /// process of its mount, PID and IPC namespaces, wires the Sandbox's network
 /// (`netns::wire`), starts the inner stage on the machine's network and
 /// then holds the Sandbox's. Once the commands' view is made it writes
-/// [`READY`]. It ends only when the inner stage does, whose exit code it
-/// answers, and the Sandbox's network with it.
+/// [`READY`] and starts the Sandbox's commands ([`Commands`]). It ends only
+/// when the inner stage does, whose exit code it answers, and the Sandbox's
+/// network with it.
 pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
+    // nothing of whoever created the Sandbox reaches its commands: their
+    // ignored signals would be the stage's and every command's, and an
+    // ignored SIGCHLD would leave every Exec waiting for an end the kernel
+    // reaped without a word (F6)
+    default_signals().map_err(|error| format!("restoring the signals of a command: {error}"))?;
+    // its commands get this process's session and umask: a session of its
+    // own, so none has the terminal of whoever created the Sandbox, and the
+    // umask a machine's worker has, whoever that was
+    nix::unistd::setsid().map_err(|error| format!("starting a session: {error}"))?;
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
     let spec = read(spec_path)?;
     join(&spec.cgroup)?;
     unshare(CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID | CloneFlags::CLONE_NEWIPC)
@@ -72,6 +84,7 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
     // [`READY`] is written through this handle, never by its path
     let directory = File::open(&spec.sandbox)
         .map_err(|error| format!("opening {}: {error}", spec.sandbox.display()))?;
+    let commands = Commands::listen(&directory)?;
     let executable =
         std::env::current_exe().map_err(|error| format!("this helper's own path: {error}"))?;
     let (machine, sandbox) = netns::wire(&spec)?;
@@ -91,16 +104,15 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
     drop(command);
     let mut inner =
         spawned.map_err(|error| format!("starting the Sandbox's init stage: {error}"))?;
-    // this process holds the Sandbox's network: every command joins it
-    // through `/proc/<this pid>/ns/net`
+    // this process holds the Sandbox's network, which every command it
+    // starts is on
     if let Err(error) = setns(&sandbox, CloneFlags::CLONE_NEWNET) {
         let _ = inner.kill();
         let _ = inner.wait();
         return Err(format!("holding the Sandbox's network: {error}"));
     }
     drop((machine, sandbox));
-    // and its commands' mount view: every command joins it through
-    // `/proc/<this pid>/ns/mnt`; a failure ends the Sandbox before its
+    // and its commands' mount view; a failure ends the Sandbox before its
     // daemon starts, so no command ever runs without it
     let viewed = view(gate, spec.resolver.as_deref()).and_then(|made| match made {
         true => ready(&directory, inner.id()),
@@ -111,16 +123,27 @@ pub(super) fn outer(spec_path: &Path) -> Result<i32, String> {
         let _ = inner.wait();
         return Err(error);
     }
-    let status = inner
-        .wait()
-        .map_err(|error| format!("waiting for the Sandbox's init stage: {error}"))?;
-    Ok(code(status))
+    drop(directory);
+    let served = commands.serve(Pid::from_raw(inner.id() as i32));
+    if served.is_err() {
+        // a stage that gives up takes its Sandbox with it: the inner stage
+        // (PID 1) ends, and the kernel ends its namespaces' daemons and
+        // commands, so none runs on with no stage to reap or start it and
+        // `sandbox remove` finds nothing left to refuse (F3)
+        let _ = inner.kill();
+        let _ = inner.wait();
+    }
+    served.map(code)
 }
 
 /// The inner init stage, PID 1 of the Sandbox's PID namespace: builds and
 /// pivots to the private root, then reaps every process reparented to it
 /// (each Store's daemon, a command's orphan), forever, so none is left a
 /// zombie. It starts no daemon, and a daemon's end ends nothing else.
+///
+/// It takes the raw wait status, as the command stage does: an orphan that
+/// a real-time signal from 32 to 64 ends has no name a library would know,
+/// and failing on it would end process 1 and the whole Sandbox with it (F4).
 pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
     let spec = read(spec_path)?;
     root::build(&spec)?;
@@ -128,10 +151,11 @@ pub(super) fn inner(spec_path: &Path) -> Result<i32, String> {
     root::share()?;
     built()?;
     loop {
-        match waitpid(None::<Pid>, None) {
-            Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+        match rustix::process::wait(rustix::process::WaitOptions::empty()) {
+            Ok(_) => continue,
+            Err(rustix::io::Errno::INTR) => continue,
             // nothing to reap yet: the next daemon or command comes later
-            Err(nix::errno::Errno::ECHILD) => std::thread::sleep(IDLE),
+            Err(rustix::io::Errno::CHILD) => std::thread::sleep(IDLE),
             Err(error) => return Err(format!("reaping the Sandbox's processes: {error}")),
         }
     }

@@ -10,7 +10,8 @@ use std::sync::Arc;
 const DIRECTORY: u64 = 50;
 /// A file the immutable base holds: it has no row until a job writes one.
 const BASE: u64 = 60;
-const BYTES: &[u8] = b"next version";
+/// The shortest content a digest is kept for.
+const BYTES: &[u8] = &[7; DIGEST_FLOOR as usize];
 
 fn node(serial: u64, kind: InodeKind, size: u64, nlink: u64) -> Inode {
     Inode {

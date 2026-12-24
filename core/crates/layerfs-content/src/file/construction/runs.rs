@@ -3,7 +3,7 @@ use crate::file::{
     cdc::MAXIMUM_CHUNK_BYTES,
     chunk_runs::ChunkRuns,
     construct_bytes_with_predecessor,
-    mapping::{self, Aligner, PredecessorBase},
+    mapping::{self, Aligner, PredecessorBase, SinglePage},
     ConstructedFile, FileContent,
 };
 use crate::{
@@ -214,11 +214,11 @@ impl Hints<'_, '_, '_> {
             return Ok(None);
         };
         let active = self.active;
-        let read = &mut |page: ObjectId, _root: bool| {
+        let pages = &mut SinglePage(|page: ObjectId, _root: bool| {
             base.reader()
                 .read_canonical_shared_scoped(page, active.child("mapping.predecessor"))
-        };
-        aligner.offer(start, len, id, read)
+        });
+        aligner.offer(start, len, id, pages)
     }
 
     /// Opens the base once: true when it is chunked. A whole-file base offers

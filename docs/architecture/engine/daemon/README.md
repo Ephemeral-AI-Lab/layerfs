@@ -111,7 +111,8 @@ processor), so an idle daemon stayed at the peak of its largest Commit
 process gives it back once quiet:
 
 ```text
-Commit answered (or its answer failed), Unmount, ForceUnmount
+Commit answered (or its answer failed), Unmount, ForceUnmount,
+a pause of 1 s in the fetches behind the reads
   -> Quiet::note(): a counter moved, the answer is not delayed
 layerfs-trim (one thread, started by the daemon process where TRIMS)
   -> sleeps on the counter, no timer
@@ -123,7 +124,7 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`) |
+| What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written. A pause of the reads (layerfs-project#413): each thread that fetches behind the reads says once that it had nothing to fetch for 1 s (`Store::on_read_pause`, set by the one constructor of every daemon path). Random reads and files the first 2 MiB cover start no such fetch, so they are never noted | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
 | When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`startup/trim.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/trim.rs) |
 | Where | Only in the daemon process (`cli::run`), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 | Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 11 to 21 ms in ten trims after eight 24 MiB Commits each, as printed by `tests/standalone/idle_memory.rs` on 14 processors with the daemon's allocator settings (#1269). A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
@@ -234,10 +235,11 @@ directory (`path`); only a `Ready` entry matches
 ```text
 kernel request (FUSE loop or NFS export)
   Mounted(Arc<BoundWorkspace>)::request(fence)
-    -> FilesystemPort(StoreOperation, Fence)      one per request
+    -> FilesystemPort(RequestScope, Fence)        one per request
          fence checked only before an attempt
          call(job): one overlay job under the Workspace lock
-         base_client(): this Workspace's own Store reader
+         base(): a StoreOperation over pooled Store readers lent per demand,
+                 made at the request's first Store read
 ```
 
 | `RequestServices` method | Runs |
@@ -245,7 +247,7 @@ kernel request (FUSE loop or NFS export)
 | `observe_visit`, `mutate_visit` | One kernel visit job: lookup/getattr, or a mutation with its reply custody |
 | `directory_visit`, `publish_cookies`, `close_directory` | READDIR page, cookies, RELEASEDIR |
 | `read_visit`, `close_file` | READ window, RELEASE |
-| `base` | The immutable base view through the Workspace's Store reader |
+| `base` | The immutable base view through pooled Store readers borrowed per demand |
 | `recognize` | Compare written bytes with committed content to form `WriteClaims`; no SQL, outside the owner job |
 | `forget`, `reserve_serial`, `reply_attempted` | `kernel_forget`; one inode serial (one early refill at low water); settle a reply ticket |
 
@@ -320,6 +322,8 @@ Per-call failures (refusal codes, `TeardownStage`, forced facts) are in [Control
 | [`slot_state.rs`](../../../../engine/crates/layerfs-daemon/tests/application/slot_state.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application slot_state` | macOS, Linux | A retained failure owns no slot, stale finishes change nothing, the ring is bounded and timed, and a panicking holder leaves the state table whole for the next one |
 | [`host_install.rs`](../../../../engine/crates/layerfs-daemon/tests/install/host_install.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test install host_install` | macOS, Linux (loopback TCP) | One-time install of a sealed Init Store, then a full-root read; an existing Store is refused before upload; a partial transfer blocks another installer |
 | [`doctor_registry.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace doctor_registry` | macOS, Linux | The registry page reads no Store SQL or overlay job |
+| [`owner_jobs.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/owner_jobs.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test commit owner_jobs` | any | A capture asleep behind an owed reply is woken by it; each job is counted once and a receipt holds that job alone, a failed one's too; only a job that waits for the lock reports a wait |
+| [`port_call.rs`](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test store port_call` | macOS, Linux | A kernel request's owner job runs in the port's call; a stopped mount runs none |
 | [`named_mount.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/named_mount.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace named_mount` | macOS, Linux | `MountNamed` binds by names on the Workspace's reader and refuses as the Store lookup does |
 
 ## Pages

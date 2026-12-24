@@ -8,7 +8,7 @@ use crate::{
         layout::{self, EncodedGroup, PackLane},
     },
     policy::PACK_LIMIT,
-    port::PublishedPack,
+    port::{BasePlace, PublishedPack},
 };
 use layerfs_content::{ObjectId, ObjectRole};
 use std::{cell::Cell, collections::HashMap};
@@ -20,6 +20,10 @@ pub(crate) struct Member {
     pub(crate) references: Vec<ObjectId>,
     /// The record's delta base; `None` for a FULL record.
     pub(crate) base: Option<ObjectId>,
+    /// Where that base was when the record was packed.
+    pub(crate) measured: Option<BasePlace>,
+    /// `EncodedRecord::depth`.
+    pub(crate) depth: u8,
 }
 #[derive(Default)]
 pub(crate) struct Group {

@@ -1,0 +1,341 @@
+//! Directories a walk of a cold tree reads ahead.
+//!
+//! A cold directory costs the walk that comes to it one demand for its page,
+//! one for its entries' values and, when the walk looks at its files, one for
+//! their lengths, and the walk waits for each. So the directories a walk has
+//! still ahead of it are kept in the order it comes to them, as far as what
+//! was read names them ([`Walks`]), and the lookup of one of them first reads
+//! a window: this directory and the ones after it, all their pages in one
+//! demand, their entries' values in one, and the lengths of their files in one
+//! if the walk has looked at files. The lookup then finds what it needs in
+//! memory.
+//!
+//! A path down the tree is no walk. A lookup tells one that comes to the very
+//! directory listed next, past all that lies below the one before it; from
+//! there on that walk reads ahead. What a window reads is cached like any
+//! other object, and a walk that ends leaves one window at most that nothing
+//! used.
+use crate::base::streams::Sibling;
+use crate::{BaseView, CanonicalClient, WorkspaceResult};
+use layerfs_content::filesystem::tree::directory::{list_after, root_shapes, DirectoryReadWork};
+use layerfs_content::filesystem::{DirectoryRoot, PathName, Resolved};
+use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::{ContentError, ContentResult, ObjectId};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Directories in a walk's first window and in every later one.
+const WINDOWS: [usize; 2] = [8, 64];
+/// Entries of all the directories of one window: as many as one planned
+/// level asks the values of.
+const WINDOW_ENTRIES: usize = BaseView::PLAN_SERIALS;
+/// Directories kept of one walk's way ahead: 4 KiB.
+const KEPT: usize = 512;
+/// Walks kept, whatever the number of Workspaces: about 1.2 MiB at most.
+const WALKS: usize = 256;
+/// Walks looked through for the nearest one, the last heard of first: the
+/// cache's lock is held meanwhile.
+const SEARCHED: usize = 32;
+/// Entries of one directory looked through for the directories among them,
+/// and their encoded bytes. One row is at most 265 bytes.
+const LISTED_ENTRIES: usize = 256;
+const LISTED_BYTES: usize = 64 * 1024;
+
+/// The walks one cache allowance follows, the one heard of last at the end.
+/// They live with the cache and not with a client, as its read streams do.
+#[derive(Default)]
+pub(crate) struct Walks(VecDeque<Walk>);
+
+/// One walk of the tree at `root`, its directories by serial.
+#[derive(Clone)]
+struct Walk {
+    root: ObjectId,
+    /// The directory it came to last.
+    last: u64,
+    /// The directories it has still to come to, the next one at the end.
+    ahead: Vec<u64>,
+    /// Which of [`WINDOWS`] it reads next: the first until it is known.
+    window: usize,
+    looks_at_files: bool,
+    /// The directories of its last window, when that asked for no lengths.
+    unmeasured: Vec<u64>,
+}
+impl Walk {
+    fn new(root: ObjectId) -> Self {
+        Self {
+            root,
+            last: 0,
+            ahead: Vec::new(),
+            window: 0,
+            looks_at_files: false,
+            unmeasured: Vec::new(),
+        }
+    }
+}
+
+impl Walks {
+    /// The walk that comes to `directory`, an entry of `parent`, and whether
+    /// it had this very one next. If none had, it is the walk that came to
+    /// `parent` last and goes down, or a new one: walks of one tree each keep
+    /// their own way. A new one takes over what the nearest walk with
+    /// `directory` ahead has after it, and reads ahead once it comes to that.
+    fn coming_to(&mut self, root: ObjectId, parent: u64, directory: u64) -> (Walk, bool) {
+        let next = |walk: &Walk| walk.root == root && walk.ahead.last() == Some(&directory);
+        let down = |walk: &Walk| {
+            walk.root == root && walk.last == parent && !walk.ahead.contains(&directory)
+        };
+        let at = self.0.iter().position(next);
+        let is_next = at.is_some();
+        let at = at.or_else(|| self.0.iter().position(down));
+        if let Some(walk) = at.and_then(|at| self.0.remove(at)) {
+            return (walk, is_next);
+        }
+        let passed = |walk: &Walk| walk.ahead.iter().rev().position(|next| *next == directory);
+        let nearest = (self.0.iter().rev().take(SEARCHED))
+            .filter(|walk| walk.root == root)
+            .filter_map(|walk| Some((passed(walk)?, walk)))
+            .min_by_key(|(passed, _)| *passed);
+        let mut walk = nearest.map_or_else(|| Walk::new(root), |(_, walk)| walk.clone());
+        walk.window = 0;
+        walk.unmeasured.clear();
+        (walk, false)
+    }
+
+    fn keep(&mut self, mut walk: Walk) {
+        // Without what it comes to last.
+        if walk.ahead.capacity() > KEPT {
+            let drop = walk.ahead.len().saturating_sub(KEPT);
+            walk.ahead = walk.ahead.split_off(drop);
+        }
+        if self.0.len() == WALKS {
+            self.0.pop_front();
+        }
+        self.0.push_back(walk);
+    }
+
+    /// Notes that a walk looks at a file of `directory`, and returns the
+    /// directories its last window read without lengths.
+    fn looking_at_files(&mut self, root: ObjectId, directory: u64) -> Vec<u64> {
+        let walk = (self.0.iter_mut())
+            .filter(|walk| walk.root == root && !walk.looks_at_files)
+            .find(|walk| walk.last == directory || walk.unmeasured.contains(&directory));
+        walk.map_or_else(Vec::new, |walk| {
+            walk.looks_at_files = true;
+            std::mem::take(&mut walk.unmeasured)
+        })
+    }
+}
+
+/// One directory of a window, with all its entries.
+struct Listed {
+    serial: u64,
+    entries: Vec<(PathName, Resolved)>,
+}
+impl Listed {
+    fn of(&self, kind: InodeKind) -> impl DoubleEndedIterator<Item = (&PathName, Resolved)> {
+        (self.entries.iter())
+            .filter(move |(_, entry)| entry.value.kind == kind)
+            .map(|(name, entry)| (name, *entry))
+    }
+}
+
+impl BaseView {
+    /// Brings a walk to the cold directory `found`, `name` in `parent`, before
+    /// its lookup reads it, and reads the walk's window there. A window only
+    /// guesses: an object it cannot read is no failure of the lookup, which
+    /// reads what it needs itself. A demand that fails as a whole is, and the
+    /// lookup's own demand is answered with it.
+    pub(crate) fn walk_to(&self, parent: u64, name: &PathName, found: u64) {
+        // A client that cannot read from the Store reads nothing ahead and
+        // must not move a walk that the client which can follows.
+        if self.client().resident {
+            return;
+        }
+        let _ = self.come_to(parent, name, found);
+    }
+
+    fn come_to(&self, parent: u64, name: &PathName, found: u64) -> WorkspaceResult<()> {
+        let client = self.client();
+        let root = self.identity().0;
+        let (mut walk, next) = client.state()?.walks.coming_to(root, parent, found);
+        match walk.ahead.iter().rposition(|ahead| *ahead == found) {
+            Some(at) => walk.ahead.truncate(at + 1),
+            None => {
+                // As far as memory says what follows it in its parent.
+                let after = self.in_memory().directories(parent, Some(name));
+                let after = after.unwrap_or_default().into_iter().rev();
+                walk.ahead.extend(after);
+                walk.ahead.push(found);
+            }
+        }
+        walk.last = found;
+        let read = if next || walk.window > 0 {
+            self.with_client(client.guessing()).read_window(&mut walk)
+        } else {
+            walk.ahead.pop();
+            Ok(())
+        };
+        client.state()?.walks.keep(walk);
+        read
+    }
+
+    /// This view, of what is in memory alone.
+    fn in_memory(&self) -> Self {
+        let cache = self.client().cache.clone();
+        self.with_client(Arc::new(CanonicalClient::resident(cache)))
+    }
+
+    fn read_window(&self, walk: &mut Walk) -> WorkspaceResult<()> {
+        let size = WINDOWS[walk.window];
+        walk.window = (walk.window + 1).min(WINDOWS.len() - 1);
+        let in_memory = self.in_memory();
+        let mut cold = Vec::new();
+        for _ in 0..2 * size {
+            let Some(serial) = walk.ahead.pop() else {
+                break;
+            };
+            match in_memory.directories(serial, None) {
+                // Something else read it: the ones below it are next.
+                Ok(below) => walk.ahead.extend(below.into_iter().rev()),
+                Err(_) => cold.push(serial),
+            }
+            if cold.len() == size {
+                break;
+            }
+        }
+        let (read, left) = self.listed(&cold)?;
+        walk.ahead.extend(left.into_iter().rev());
+        for directory in read.iter().rev() {
+            let below = directory.of(InodeKind::Directory).rev();
+            walk.ahead.extend(below.map(|(_, entry)| entry.serial));
+        }
+        if walk.looks_at_files {
+            return self.measure(&read);
+        }
+        walk.unmeasured = read.iter().map(|directory| directory.serial).collect();
+        Ok(())
+    }
+
+    /// A lookup comes to a file of `directory` whose length nothing asked for
+    /// yet: a walk that did not look at files before does now, and the lengths
+    /// its last window left out are asked for.
+    pub(crate) fn look_at_files(&self, directory: u64) {
+        // A memory-only client cannot ask for lengths, so it must not take the
+        // walk's unmeasured window from the client that can.
+        if self.client().resident {
+            return;
+        }
+        let _ = self.measure_read(directory);
+    }
+
+    fn measure_read(&self, directory: u64) -> WorkspaceResult<()> {
+        let client = self.client();
+        let root = self.identity().0;
+        let window = client.state()?.walks.looking_at_files(root, directory);
+        if window.is_empty() {
+            return Ok(());
+        }
+        let view = self.with_client(client.guessing());
+        view.measure(&view.listed(&window)?.0)
+    }
+
+    /// Remembers the lengths of the files of `read`, asked for in one demand.
+    fn measure(&self, read: &[Listed]) -> WorkspaceResult<()> {
+        let client = self.client();
+        let files = read
+            .iter()
+            .flat_map(|directory| directory.of(InodeKind::RegularFile));
+        let roots: Vec<ObjectId> = files.map(|(_, file)| file.value.content_root).collect();
+        client.provide_lengths(&roots)?;
+        for directory in read {
+            let siblings: Vec<Sibling<'_>> = directory
+                .of(InodeKind::RegularFile)
+                .filter(|(_, file)| file.value.namespace_ref_count == 1)
+                .map(|(name, file)| Sibling {
+                    name: name.as_bytes(),
+                    serial: file.serial,
+                    root: file.value.content_root,
+                })
+                .collect();
+            client.remember_siblings((self.identity().0, directory.serial), &siblings)?;
+        }
+        Ok(())
+    }
+
+    /// The directories among the next entries of `directory` after `after`,
+    /// in listing order.
+    fn directories(&self, directory: u64, after: Option<&PathName>) -> ContentResult<Vec<u64>> {
+        let page = self.list(directory, after, LISTED_ENTRIES, LISTED_BYTES)?;
+        let mut serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
+        let mut values = self.values(&serials)?.into_iter();
+        serials.retain(|_| {
+            let value = values.next().flatten();
+            value.is_some_and(|value| value.kind == InodeKind::Directory)
+        });
+        Ok(serials)
+    }
+
+    /// The inodes of `serials`, their values in one wave.
+    fn resolved(&self, serials: &[u64]) -> ContentResult<Vec<Resolved>> {
+        let values = self.values(serials)?;
+        (serials.iter().zip(values))
+            .map(|(serial, value)| {
+                let value = value.ok_or(ContentError::InvalidRecord("bound inode is absent"))?;
+                Ok(Resolved {
+                    serial: *serial,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// All entries of `directories`, [`WINDOW_ENTRIES`] at most: their pages
+    /// in one demand, the entries' values in one wave. Then the serials of
+    /// those there was no room for; one that no window holds is in neither.
+    /// Remembers the child-directory counts as [`Self::subdirs`] derives them.
+    fn listed(&self, directories: &[u64]) -> ContentResult<(Vec<Listed>, Vec<u64>)> {
+        let client = self.client();
+        let table = self.table().root;
+        let directories = self.resolved(directories)?;
+        let roots: Vec<DirectoryRoot> = directories
+            .iter()
+            .map(|directory| DirectoryRoot(directory.value.content_root))
+            .collect();
+        let shapes = root_shapes(client.as_ref(), &roots)?;
+        let work = &mut DirectoryReadWork::default();
+        let mut room = WINDOW_ENTRIES;
+        let (mut pages, mut serials, mut left) = (Vec::new(), Vec::new(), Vec::new());
+        for ((directory, root), (level, count)) in directories.iter().zip(roots).zip(shapes) {
+            let count = usize::try_from(count).unwrap_or(usize::MAX);
+            if level != 0 || count > WINDOW_ENTRIES {
+                continue;
+            }
+            if count > room {
+                room = 0;
+                left.push(directory.serial);
+                continue;
+            }
+            room -= count;
+            let page = list_after(client.as_ref(), root, None, count.max(1), usize::MAX, work)?;
+            if page.entries.len() != count {
+                return Err(ContentError::InvalidRecord("directory entry count"));
+            }
+            serials.extend(page.entries.iter().map(|(_, serial)| *serial));
+            pages.push((directory.serial, root, page.entries));
+        }
+        let mut found = self.resolved(&serials)?.into_iter();
+        let mut listed = Vec::with_capacity(pages.len());
+        for (serial, root, names) in pages {
+            let mut entries = Vec::with_capacity(names.len());
+            for ((name, _), entry) in names.into_iter().zip(found.by_ref()) {
+                client.remember_inode(table, entry.serial, entry.value);
+                entries.push((name, entry));
+            }
+            let directory = Listed { serial, entries };
+            let count = directory.of(InodeKind::Directory).count() as u64;
+            client.remember_directory_count(root.0, count)?;
+            listed.push(directory);
+        }
+        Ok((listed, left))
+    }
+}

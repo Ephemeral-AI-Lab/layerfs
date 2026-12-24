@@ -204,6 +204,33 @@ files::commit(service, project, branch, changes, message)
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
 | `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
 
+An ambiguous edit reports up to eight distinct start lines. Counting
+LF through each match end and subtracting the pattern's LF count gives
+the starting line even when a match crosses windows.
+
+With a complete before-image, the scan retains the offsets for that one
+read window and counts lines only on refusal. Without a before-image,
+a single replacement counts lines while scanning. Once it is ambiguous,
+the scan clears the offsets after each window and continues counting
+matches and checking for binary data. Replace-all keeps the offsets for
+rewriting and skips line counting.
+
+On `NoMatch`, [closest.rs](../../../../engine/crates/layerfs-store-service/src/filesystem/change/closest.rs)
+borrows the current edit's [preview](../../../../engine/crates/layerfs-store-service/src/filesystem/change/preview.rs)
+if present. Its single [VFS read](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs)
+is limited to 128 KiB, even though the text comparison limit is 1 MiB.
+There is no further Store read. For 6–256 Unicode scalar values,
+the edit distance limit *k* is one fifth of the length rounded down, at
+most eight. At least one of *k* + 1 disjoint pieces survives *k* edits.
+Rare pieces go first. At most 32 hits anchor banded Levenshtein
+comparisons on both sides. A distance *d* needs *d* + 1 fully checked
+pieces to rule out a closer match or a tie. Equally close spans with
+different starts or ends count as a tie, even at the same anchor.
+A tie or insufficient budget omits the hint. The message adds at most
+512 bytes, escaping terminal controls other than tab and clipping long
+lines. The excerpt leaves line endings out, so a match whose endings
+differ from the old text's is labelled with its own, CRLF or LF.
+
 A path is absolute, at most 4096 bytes, without NUL, trailing `/`, empty,
 `.` or `..` components; a mode is 0..=0o7777, and set-ID or sticky bits on a
 file are refused ([`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs)).
@@ -331,7 +358,7 @@ marker read still refuses every change (SPEC D16).
 | `branch.merge` | Reuses a descendant node when no new or changed file contents need timestamps. Divergent sides use the merge base (`NoMergeBase`), optional merge units and `merge_roots` with the destination's `/.lww` rules. A new merge Commit stamps changes against the destination's visible root and records the same clock. Save finish and binding records precede the checked history write. A conflict drops the Save and answers `Conflict`. | same, [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | `branch.publish` | Checks the fork and expected head, then prepares a destination-relative root with the merge timestamp pass under a shared GC intent (a merge intent naming the published Branch, phase `publish`), before entering the publication lane. The intent keeps removals, compactions and Inits of the project out; it never refuses a mount or a file write on any Branch, since a mount also only holds GC away and a merge already admits beside live mounts. `add_layer_with_root` checks the same stack head, the Branch base and source ancestry, and installs one Layer with the prepared root and original source provenance. An already published Commit reuses its Layer. `Added` (first 50 overwritten Layers reported), `UpToDate`, `NoChanges`. | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `branch.list_commits`, `project.list_branches` | Newest first / byte-name order; catalog pages of `MAXIMUM_PAGE_RECORDS` (128). | same |
-| `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commits.rs`](../../../../engine/crates/layerfs-store-service/src/families/commits.rs) |
+| `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commit/`](../../../../engine/crates/layerfs-store-service/src/families/commit/) |
 
 A merge unit (a glob list) that both sides changed comes whole from the side
 with the later write (ours on a tie); the losing side is reverted in the same
@@ -342,23 +369,60 @@ Save before the ordinary merge. The decision algorithm is in
 
 | Handle | Opened | Closed | Source |
 | --- | --- | --- | --- |
-| Control reader (session 0) | At open, or at first use with shared readers | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
-| Private or mounted Workspace reader | At bind or mount; reuses an idle reader first | Returned to idle (`IDLE_READERS` = 4) if it served without failure | same |
+| Control reader (session 0) | At open on SQLite, or at first use with shared readers (PostgreSQL) | `stop_reads` | [`bind/readers.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/readers.rs) |
+| Pooled readers (sessions ≥ 1) | Lent per demand from a daemon-wide pool (`POOL_MIN` = 2 idle retention floor, growing lazily to `POOL_CAP` = 8 total pool slots); mount opens none. One idle prefill after readiness on shared readers (`prefill_reader`); none at Store open | Returned to idle at demand end when healthy; the Workspace close ends its own lent reader: after the close grace when the reader can end its connection (`StoreReader::with_stop`, PostgreSQL), otherwise after its demand returns; trimmed to `POOL_MIN` idle when the last Workspace unmounts; closed at `stop_reads` or when the pool drops | same, [`store/ports.rs`](../../../../engine/crates/layerfs-store-service/src/store/ports.rs) |
 
 Every published-history lookup (`Store::published`) uses the read-only
 control session, so no read waits for a Commit holding the publication
 lane ([`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs)).
-A session whose demand had an unknown outcome keeps that failure, refuses
-later demands and never returns to the idle pool
-([`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)).
-A Workspace reader whose opening failed holds no slot: the refused bind
-frees it, and the failed opening kept no reader or connection, so the
-daemon's connection bound (`IDLE_READERS`) is unchanged. An opening with an unknown outcome
-stays recorded (`ReadServiceWork::opening_failures`, one entry per
-identity for the service's life), and that identity is refused
-`ReadAdmission(Stopped)` from then on (#1250).
-A PostgreSQL Store opens with shared readers; an idle one is checked
-(`StoreReader::usable`) before reuse and dropped, not retried, if it fails.
+A non-reopening session (SQLite) whose demand had an unknown outcome keeps
+that failure, refuses later demands and never returns to idle; a PostgreSQL
+pooled reader (`StoreReader::reopening`) instead reopens on a fresh
+connection per [`bind/reader.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/reader.rs)
+(only a poisoned session quarantines on PostgreSQL).
+Quarantine belongs to the pooled connection, not to a Workspace: the
+quarantined session keeps its cause for reporting by
+`Store::reader_failures`, `ReadServiceWork::quarantined` and
+`StoreSession::Quarantined`, but its connection is closed and it occupies no
+connection or pool slot; sibling and later reads borrow healthy pool readers.
+At most `POOL_CAP` quarantined causes are retained for reporting; older causes
+retire into the cumulative reader counters.
+Pooled reader close therefore does not fail a Workspace's unmount:
+`CloseError::Reader` is returned only when the pool state itself is poisoned
+(`PortError::Poisoned`).
+
+Pool slots count every live or uncertain pooled resource: `idle`, `lent`,
+`checking`, `opening`, `closing` (held until connection close completes
+outside the lock) and `opening_failures`, so live connections never exceed
+`POOL_CAP`. A demand at cap waits on a condition variable for a reader to
+return (recorded in `lock_wait_ns` and `Wait::ReadSession`) and is woken by
+`stop_reads` with `ReadAdmission(Stopped)`. An opening with an unknown
+outcome (including in `prefill`) is never retried and permanently consumes one
+pool slot (`ReadServiceWork::opening_failures`) until daemon exit; once every
+slot is held by unknown-outcome openings with none idle, lent, checking,
+opening or closing, mount and demand borrows refuse
+`ReadAdmission(NoReaders)` at once without calling the factory. A pooled
+reader popped from idle is checked outside the pool lock (`ReadSession::usable`
+/ `StoreReader::usable` on PostgreSQL) before it is lent and closed rather
+than reused if it cannot serve.
+
+A Workspace close sets its mount's closing token, so no later demand on that
+mount borrows and the read-ahead fetches behind its reads start no further
+demands. It then ends the demands that mount borrowed: a pooled reader with a
+stop (PostgreSQL) is given the same two-second close grace as the per-Workspace
+reader (layerfs-project#413), and its connection is ended, taking that demand
+with it; a reader without a stop (SQLite) is waited for until its demand
+returns. No other Workspace's reader is stopped. Idle readers are trimmed to
+`POOL_MIN` when the last Workspace closes
+(`Store::close_workspaces` sets every closing token first and then closes
+Workspaces at the same time, at most 16, so one close's wait holds no other's
+mount intent). At `stop_reads`, no later demand borrows; idle and control
+readers close, and lent readers are waited for the same way: one with a stop
+ends after the grace, while one without a stop is waited for until its demand
+returns. The mount closing token
+is also the flag the VFS read-ahead client watches
+(`CanonicalClient::with_fresh_source`); the control reader's shared closing
+flag does the same for Store-level operations.
 
 ### Operator calls
 

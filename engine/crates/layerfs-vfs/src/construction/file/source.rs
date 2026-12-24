@@ -8,8 +8,7 @@ use super::{
 use crate::construction::outcome::nanos;
 use crate::{BaseContent, BaseView, OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{
-    ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange, EditRecordKey,
-    EditSequence, FileRun, FileRuns, IndexedEditBacking, IndexedEditSource,
+    ContentError, ContentResult, Edit, EditSequence, FileRun, FileRuns, IndexedEditSource,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -242,39 +241,5 @@ impl<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> FileRuns for Com
             .ok_or(ContentError::LengthOverflow)?;
         self.exited = Some(Instant::now());
         Ok(run)
-    }
-}
-pub(super) struct Backing<'s, 'a, P: OverlayOperationRecords + ?Sized>(pub &'s Shared<'a, P>);
-impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_, P> {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.contains(key);
-        result.map_err(|error| owner.content(error))
-    }
-    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
-        self.0.borrow_mut().get(key)
-    }
-    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.apply(changes);
-        result.map_err(|error| owner.content(error))
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.first_keys(kind, excluded);
-        result.map_err(|error| owner.content(error))
-    }
-    fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
-        let mut owner = self.0.borrow_mut();
-        owner.ready()?;
-        let result = owner.records.keys_after(kind, after);
-        result.map_err(|error| owner.content(error))
     }
 }

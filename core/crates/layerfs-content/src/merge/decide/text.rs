@@ -93,11 +93,11 @@ fn merge3_wide(base: &str, ours: &str, theirs: &str, labels: [&str; 2]) -> TextM
                 ours: owned(co),
                 theirs: owned(ct),
             });
-            out.push(&[OPEN, labels[0]]);
+            out.marker(OPEN, labels[0]);
             out.extend(co);
             out.push(&[SEPARATOR]);
             out.extend(ct);
-            out.push(&[CLOSE, labels[1]]);
+            out.marker(CLOSE, labels[1]);
         }
     };
     for k in 0..b.len() {
@@ -140,11 +140,11 @@ fn chunks<W: Write>(
             out.extend_range(o, ours);
         } else {
             out.conflict((o, ours.clone()), (t, theirs.clone()));
-            out.push(&[OPEN, labels[0]]);
+            out.marker(OPEN, labels[0]);
             out.extend_range(o, ours);
             out.push(&[SEPARATOR]);
             out.extend_range(t, theirs);
-            out.push(&[CLOSE, labels[1]]);
+            out.marker(CLOSE, labels[1]);
         }
     };
     for k in 0..b.len() {
@@ -170,6 +170,9 @@ fn matched(at: u32) -> Option<usize> {
 trait Write {
     /// Writes one line, made of `parts`.
     fn push(&mut self, parts: &[&str]);
+    /// Writes a marker line. `label` is written as given, so each newline in
+    /// it starts one more line of the text.
+    fn marker(&mut self, marker: &str, label: &str);
     /// Writes the lines `range` of one side.
     fn extend_range(&mut self, index: &LineIndex<'_>, range: Range<usize>);
     /// Notes a chunk changed differently on both sides.
@@ -191,6 +194,11 @@ impl Write for Measure {
         self.bytes +=
             usize::from(self.lines > 0) + parts.iter().map(|part| part.len()).sum::<usize>();
         self.lines += 1;
+    }
+
+    fn marker(&mut self, marker: &str, label: &str) {
+        self.push(&[marker, label]);
+        self.lines += label.matches('\n').count();
     }
 
     fn extend_range(&mut self, index: &LineIndex<'_>, range: Range<usize>) {
@@ -221,6 +229,11 @@ impl Write for Output {
             self.text.push_str(part);
         }
         self.lines += 1;
+    }
+
+    fn marker(&mut self, marker: &str, label: &str) {
+        self.push(&[marker, label]);
+        self.lines += label.matches('\n').count();
     }
 
     /// Writes whole lines of one side: the text between the first line's

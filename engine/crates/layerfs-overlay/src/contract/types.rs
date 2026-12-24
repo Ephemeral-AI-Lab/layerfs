@@ -302,6 +302,8 @@ pub struct DirectoryEntryWindow {
     pub source: BaseSource,
     pub parent: u64,
     pub parent_inode: Option<Inode>,
+    /// The most names a window visits and either list holds.
+    pub rows: usize,
     pub active: Vec<DirectoryEntry>,
     pub captured: Vec<DirectoryEntry>,
 }

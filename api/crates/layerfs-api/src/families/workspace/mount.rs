@@ -55,8 +55,9 @@ pub(crate) const CALL: Call = call(
 /// Windows programs reach it through, among them): Linux only, with
 /// `--host`, and the daemon refuses it unless `/etc/fuse.conf` allows it;
 /// `force` ends the Store's daemon in that Sandbox, closing its
-/// Workspaces, when it gave no answer in time (busy, one-root §3.4a) or,
-/// with `--host`, runs another build and serves Workspaces (§3.4).
+/// Workspaces, when it gave no answer in time (busy, one-root §3.4a), was
+/// started with another address or login of its Store (#1277) or, with
+/// `--host`, runs another build and serves Workspaces (§3.4).
 /// Exactly one of `sandbox` and `host` names where it mounts, and `path`
 /// goes only with `host`: each refused `InvalidInput` before any effect.
 /// So does `allow_other` without `host`; on a host that serves its

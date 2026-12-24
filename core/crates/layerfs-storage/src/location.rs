@@ -152,6 +152,28 @@ pub trait Source {
     fn base_location(&self, id: ObjectId, ceiling: i64) -> StorageResult<Option<ObjectLocation>> {
         self.location(id, ceiling)
     }
+    /// Location of `id`, the base that `child`'s record names, for a walk down
+    /// a chain. A source that also answers for a Save's own unstored records
+    /// gives the stored one where `child` is stored ([`Self::crosses`], #1439).
+    fn chain_base(
+        &self,
+        _child: &ObjectLocation,
+        id: ObjectId,
+        ceiling: i64,
+    ) -> StorageResult<Option<ObjectLocation>> {
+        self.base_location(id, ceiling)
+    }
+    /// Whether `child` is a stored record while [`Self::location`] of its base
+    /// `id` is, or may be, a Save's own record not stored yet. Another writer
+    /// then stored `id` first: the chain goes on below its record, and nothing
+    /// kept of this Save's record of `id` is about that chain. Default: never.
+    fn crosses(&self, _child: &ObjectLocation, _id: ObjectId) -> bool {
+        false
+    }
+    /// Whether a location of `id` is held already; asks nothing. Default: no.
+    fn located(&self, _id: ObjectId) -> bool {
+        false
+    }
     /// Complete declared pack bytes, without capacity padding.
     fn pack_bytes(&self, pack_id: i64) -> StorageResult<Vec<u8>>;
     /// The bounded control/directory prefix of one pack, with its declared
@@ -173,6 +195,18 @@ pub trait Source {
             info: None,
             body: Arc::new(self.pack_bytes(pack_id)?),
         })
+    }
+    /// [`Self::acquire_groups`] for an owner that makes room first: called with
+    /// the length of a pack that is about to be read whole, `_lend` may return
+    /// the memory of another pack's body to read it into. Default: not asked.
+    fn acquire_groups_lending(
+        &self,
+        pack_id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        _lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<crate::encoding::PackAcquisition> {
+        self.acquire_groups(pack_id, groups, whole_for_reuse)
     }
     /// Validates a retained descriptor against this Source's immutable view.
     fn validate_cached_pack(&self, _info: PackInfo) -> StorageResult<()> {
@@ -218,10 +252,23 @@ pub trait Source {
     fn bind_base(&self, _child: &ObjectLocation, _base: Option<ObjectId>) -> StorageResult<()> {
         Ok(())
     }
-    /// Whether `id`'s locator came from a chain hint (#758) and is not
-    /// authoritative. Default: never.
-    fn hinted(&self, _id: ObjectId) -> bool {
+    /// Whether this Save made a record of `id` that is unsent or in flight:
+    /// what this source answers for `id`, and the chain cost this Save knows
+    /// it by, are that record's, and another writer may store the object
+    /// first, on a deeper chain (#1439). Default: never.
+    fn unsettled(&self, _id: ObjectId) -> bool {
         false
+    }
+    /// Whether `id` is located at a copy of this writer's own that is still to
+    /// be published and may lose to another writer's (#1409). Default: never.
+    fn unpublished(&self, _id: ObjectId) -> bool {
+        false
+    }
+    /// Whether what this source reads for `id` is the Store's own
+    /// representation of it, which never changes: not one a chain hint
+    /// located, and not an unpublished one (#1409).
+    fn settled(&self, id: ObjectId) -> bool {
+        !self.unpublished(id)
     }
     /// After a failure a stale hint may have caused on the walk of `chain`
     /// (empty: any walk): drops every hint; true when a hinted locator was on

@@ -12,9 +12,11 @@
 //! served from here too ([`Fetch::published_body`]), the held one first.
 use super::fetch::Fetch;
 use crate::{
-    error::StorageResult,
-    location::{LocatedObject, PackInfo},
+    encoding::delta::read::locator_key,
+    error::{StorageError, StorageResult},
+    location::{LocatedObject, ObjectLocation, PackInfo},
     port::Publication,
+    save::select::counters::PortWait,
 };
 use layerfs_content::{inode_leaf::INODE_VALUE_BYTES, ObjectId};
 use std::{
@@ -57,7 +59,7 @@ impl Fetch {
                 None => {
                     let info = *sealed
                         .get(&row.pack_id)
-                        .ok_or(crate::error::StorageError::Integrity("held pack missing"))?;
+                        .ok_or(StorageError::Integrity("held pack missing"))?;
                     super::fetch::check_info(info)?;
                     info
                 }
@@ -87,6 +89,51 @@ impl Fetch {
     /// Stops serving the held publication `key`.
     pub(crate) fn release_held_one(&self, key: u64) {
         self.held.borrow_mut().retain(|(held, _)| *held != key);
+    }
+    /// Whether a held publication carries `id`.
+    pub(crate) fn held_has(&self, id: &ObjectId) -> bool {
+        let held = self.held.borrow();
+        held.iter().any(|(_, rows)| rows.locations.contains_key(id))
+    }
+    /// Whether a location of `id` is kept, wherever: asks the Store nothing.
+    pub(crate) fn located_here(&self, id: &ObjectId) -> bool {
+        self.locators.borrow().holds(id) || self.window_holds(id)
+    }
+    /// Whether a Save stores its own base before a delta on it is chosen.
+    pub(crate) fn save_settles(&self) -> bool {
+        self.save_settles.get()
+    }
+    /// Whether `row` is a held publication's own.
+    pub(crate) fn held_row(&self, row: &ObjectLocation) -> bool {
+        let held = self.held.borrow();
+        held.iter()
+            .filter_map(|(_, held)| held.locations.get(&row.object_id))
+            .any(|own| locator_key(&own.location) == locator_key(row))
+    }
+    /// Answers [`crate::location::Source::crosses`] for `own`, found true on
+    /// the edge of a chain, and remembers for the Save that its own records
+    /// and another writer's meet ([`Self::own_met`]).
+    pub(crate) fn crossed(&self, own: bool) -> bool {
+        if own {
+            self.own_met.set(true);
+        }
+        own && self.save_settles()
+    }
+    /// The Store's own location of `id`, which a held publication or the
+    /// Save's packer carries too: asked alone and not kept, because the
+    /// locator cache answers with this Save's record until it is stored.
+    pub(crate) fn stored_location(&self, id: ObjectId) -> StorageResult<Option<ObjectLocation>> {
+        self.note_locate(1);
+        let mut rows = Vec::new();
+        self.waited(PortWait::Locate, || self.metadata.locate(&[id], &mut rows))?;
+        let Some(row) = rows.pop() else {
+            return Ok(None);
+        };
+        if !rows.is_empty() || row.location.object_id != id {
+            return Err(StorageError::Integrity("port locator identity"));
+        }
+        self.remember_pack(row.pack)?;
+        Ok(Some(row.location))
     }
     /// Takes the held locations of `missing` out of it.
     pub(super) fn held_locations(&self, missing: &mut BTreeSet<ObjectId>) -> Vec<LocatedObject> {

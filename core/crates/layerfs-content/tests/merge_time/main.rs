@@ -8,6 +8,7 @@
 mod cost;
 mod model;
 mod oracle;
+mod workspace;
 
 use layerfs_content::merge::Rules;
 

@@ -178,43 +178,14 @@ fn many_edits_use_numbered_records_after_install_and_reads_survive_close() {
         Some(&model),
     );
     assert_eq!(attempt.custody.work.normalized_edits, 129);
-    let mut count = 0;
-    let mut after = None;
-    loop {
-        let keys = case
-            .client
-            .operation_record_keys_after(scope, EDITS, after)
-            .unwrap()
-            .value;
-        if keys.is_empty() {
-            break;
-        }
-        for key in &keys {
-            let row = case
-                .client
-                .operation_record_get(
-                    scope,
-                    layerfs_overlay::IndexedOperationRecordKey {
-                        kind: EDITS,
-                        key: *key,
-                    },
-                )
-                .unwrap()
-                .value
-                .unwrap();
-            assert_eq!(row.len(), 25);
-            count += 1;
-        }
-        after = keys.last().copied();
-    }
-    assert_eq!(count, 129);
+    assert_eq!(plan(&case.client, scope), model.edits);
     case.job(
         |job_client: &layerfs_store_service::OwnerClient, job_route| job_client.close(job_route),
     );
-    let reply = case
-        .client
-        .captured_run_step(layerfs_overlay::CapturedRunCursor::new(reader, 8, 0, 400000).unwrap())
-        .unwrap();
+    let cursor = layerfs_overlay::CapturedRunCursor::new(reader, 8, 0, 400000).unwrap();
+    let reply = OverlayCapturedRuns::captured_runs(&case.client, cursor)
+        .unwrap()
+        .remove(0);
     assert!(
         matches!(reply.step,layerfs_overlay::CapturedRunStep::Window {read,next} if read.base_root==Some(reader.root()) && next.reader()==reader)
     );
@@ -405,11 +376,11 @@ impl OverlayCapturedRuns for InheritedPort<'_> {
     ) -> WorkspaceResult<Option<layerfs_overlay::Inode>> {
         self.client.captured_inode(reader, serial)
     }
-    fn captured_run_step(
+    fn captured_runs(
         &self,
         cursor: layerfs_overlay::CapturedRunCursor,
-    ) -> WorkspaceResult<layerfs_overlay::CapturedRunReply> {
-        let mut original = self.client.captured_run_step(cursor)?;
+    ) -> WorkspaceResult<Vec<layerfs_overlay::CapturedRunReply>> {
+        let mut original = OverlayCapturedRuns::captured_runs(self.client, cursor)?.remove(0);
         if let Some(restart) = self.continuation {
             assert_eq!(
                 original.work.metadata_rows, 1,
@@ -434,7 +405,7 @@ impl OverlayCapturedRuns for InheritedPort<'_> {
                 cursor
             };
             original.step = layerfs_overlay::CapturedRunStep::Continue(supplied);
-            return Ok(original);
+            return Ok(vec![original]);
         }
         if let layerfs_overlay::CapturedRunStep::Gap { offset, next, .. } = original.step {
             let end = cursor.logical_size();
@@ -476,7 +447,7 @@ impl OverlayCapturedRuns for InheritedPort<'_> {
                 }
             };
         }
-        Ok(original)
+        Ok(vec![original])
     }
 }
 impl OverlayOperationRecords for InheritedPort<'_> {

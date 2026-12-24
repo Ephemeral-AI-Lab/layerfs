@@ -16,4 +16,5 @@ mod perturbed;
 #[path = "../support/producer.rs"]
 mod producer;
 mod rebound;
+mod replaced;
 mod states;

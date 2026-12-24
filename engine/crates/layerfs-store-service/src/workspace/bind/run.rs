@@ -1,7 +1,7 @@
 //! One coherent snapshot and bounded root demand before local namespace creation.
 use crate::store::{
-    BindError, BindIntent, BindPhase, BindRefusal, BindRequest, BindSuccess, BoundWorkspace,
-    NamedBindRequest, Store,
+    ports::ReaderTarget, BindError, BindIntent, BindPhase, BindRefusal, BindRequest, BindSuccess,
+    BoundWorkspace, NamedBindRequest, PortError, Store,
 };
 use crate::OwnerClient;
 use layerfs_content::filesystem::{
@@ -43,7 +43,7 @@ impl Store {
         self.bind_with(owner, BindIntent::Id(request), place, false)
     }
     /// [`Self::bind`] of the Branch a project and Branch name select (#64),
-    /// found on the Workspace's own reader with its snapshot in one read.
+    /// found on a pooled reader with its snapshot in one read.
     /// A missing project or Branch is [`BindError::NoSuchProject`] or
     /// [`BindError::NoSuchBranch`] in phase Snapshot, as the Store service's
     /// lookup refuses it: an invalid project name is never read, and an
@@ -101,8 +101,8 @@ impl Store {
     ) -> Result<BindSuccess, BindRefusal> {
         self.bind_with(owner, BindIntent::Named(request), place, false)
     }
-    /// [`Self::bind`] for an SDK call's private Workspace: its reader comes
-    /// from, and returns to, the Store's idle readers (#352 F-025 fix 4).
+    /// [`Self::bind`] for an SDK call's private Workspace: its readers are
+    /// borrowed per demand from the Store's pool.
     #[allow(clippy::result_large_err)]
     pub fn bind_private(
         self: &Arc<Self>,
@@ -167,9 +167,12 @@ impl Store {
             let (captured, project) = crate::telemetry::timed("bind.snapshot", |_| {
                 let source = match self.mount_on_writer {
                     true => Source::Writer(self.history()),
-                    false => Source::Reader(self.reader(Some(workspace)).map_err(|error| {
-                        BindError::Read(Arc::new(crate::store::PortError::ReadAdmission(error)))
-                    })?),
+                    false => Source::Reader(
+                        self,
+                        ReaderTarget::Workspace(Ok(self.workspace_closing(workspace).map_err(
+                            |error| BindError::Read(Arc::new(PortError::ReadAdmission(error))),
+                        )?)),
+                    ),
                 };
                 match &request {
                     BindIntent::Id(request) => source
@@ -312,10 +315,10 @@ impl Store {
         })
     }
 }
-/// Where a bind reads its snapshot: its Workspace's reader, or the writer
-/// of a Store that mounts on it (#768 step B).
+/// Where a bind reads its snapshot: a pooled reader borrowed per lookup, or
+/// the writer of a Store that mounts on it (#768 step B).
 enum Source<'a> {
-    Reader(Arc<super::reader::ReadSession>),
+    Reader(&'a Store, ReaderTarget),
     Writer(&'a dyn HistoryCatalog),
 }
 impl Source<'_> {
@@ -324,7 +327,7 @@ impl Source<'_> {
         lookup: impl FnOnce(&dyn HistoryCatalog) -> layerfs_history::HistoryResult<T>,
     ) -> Result<T, Arc<crate::store::PortError>> {
         match self {
-            Self::Reader(reader) => reader.published(lookup),
+            Self::Reader(store, target) => store.borrow_reader(target)?.published(lookup),
             Self::Writer(history) => {
                 lookup(*history).map_err(|error| Arc::new(crate::store::PortError::History(error)))
             }
@@ -335,7 +338,7 @@ impl Source<'_> {
         branch: layerfs_history::BranchId,
     ) -> Result<Option<(BranchSnapshot, HistoryName)>, Arc<crate::store::PortError>> {
         match self {
-            Self::Reader(reader) => reader.snapshot(branch),
+            Self::Reader(store, target) => store.borrow_reader(target)?.snapshot(branch),
             Self::Writer(_) => {
                 self.published(|history| history.branch_snapshot_with_stack_name(branch))
             }
@@ -347,7 +350,9 @@ impl Source<'_> {
         branch: &HistoryName,
     ) -> Result<NamedSnapshot, Arc<crate::store::PortError>> {
         match self {
-            Self::Reader(reader) => reader.snapshot_named(project, branch),
+            Self::Reader(store, target) => {
+                store.borrow_reader(target)?.snapshot_named(project, branch)
+            }
             Self::Writer(_) => {
                 self.published(|history| history.branch_snapshot_named(project, branch))
             }

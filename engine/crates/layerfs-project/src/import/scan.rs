@@ -11,6 +11,7 @@ use crate::error::content;
 use crate::error::ProjectError as Failure;
 use crate::error::SourceRefusal;
 
+use crate::import::git_index::GitIndexes;
 use crate::namespace::ImportProgress;
 use layerfs_content::filesystem::name::symlink::{emit_symlink, SymlinkTarget};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
@@ -71,6 +72,7 @@ impl Child {
 /// Attribute and symlink-target construction into the prerequisite save.
 struct Roots<'o, 'p> {
     objects: &'o mut FilesystemObjects<'p>,
+    indexes: &'o mut GitIndexes,
 }
 impl Roots<'_, '_> {
     /// The complete backing row of `child` under `directory`; refuses a
@@ -99,6 +101,10 @@ impl Roots<'_, '_> {
         metadata.validate(child.kind).map_err(content)?;
         let target_root = match child.target {
             Some(target) => {
+                if let Some(position) = position {
+                    let link = (directory, child.name.as_slice());
+                    self.indexes.link(link, position, &target, &child.stamp)?;
+                }
                 let target = SymlinkTarget::new(target).map_err(content)?;
                 Some(emit_symlink(self.objects, target).map_err(content)?)
             }
@@ -156,9 +162,10 @@ pub(crate) fn scan(
     root: &Metadata,
     backing: &Backing<'_>,
     objects: &mut FilesystemObjects<'_>,
+    indexes: &mut GitIndexes,
     progress: &mut ImportProgress,
 ) -> Result<Scanned, Failure> {
-    let mut roots = Roots { objects };
+    let mut roots = Roots { objects, indexes };
     progress.counters.entry();
     let mut placement = Placement {
         next: 1,
@@ -196,7 +203,13 @@ pub(crate) fn scan(
         for child in fs::read_dir(&path)? {
             progress.tick()?;
             let child = child?;
-            buffer.push(observe(&child.path(), child.file_name().as_bytes())?);
+            let child = observe(&child.path(), child.file_name().as_bytes())?;
+            if child.name == b".git" {
+                let stop = progress.stop().map(|stop| &**stop);
+                let deadline = progress.deadline();
+                roots.indexes.open(&path, child.kind, stop, deadline);
+            }
+            buffer.push(child);
             count += 1;
             progress.counters.entry();
             if buffer.len() == WINDOW_ROWS {

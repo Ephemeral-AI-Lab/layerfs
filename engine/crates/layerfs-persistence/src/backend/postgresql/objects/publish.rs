@@ -95,10 +95,48 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// branch walks the batch only, children after their in-batch base, at most
 /// 64 levels deep (`l.d<64`: deeper than any readable chain, whose policy
 /// ceiling is 50, so it only stops a malformed batch). Each entry's operands are columns of an `OFFSET 0`
-/// subquery, so `ancestor_entry` stays inlined. A list over the column's 850
-/// bytes (more entries than any readable chain) is left NULL, unrecorded,
-/// as is one whose base is stored nowhere.
+/// subquery, so `ancestor_entry` stays inlined. A list is NULL, unrecorded,
+/// when its base's own list is, its base is stored nowhere, or it would have
+/// more entries than the policy's depth cap for its role (that of a metadata
+/// chain for roles 3, 4 and 6 to 9, of a chunk for 2, else of a whole file) or
+/// more than the column's 850 bytes. A list is no proof of a chain's depth, so
+/// none refuses a row (#1439).
+///
+/// Two things do, and with a row the whole statement: the depth the Save
+/// counted ($23) is past that same cap (`2201F`, [`BackendError::DeepChain`]),
+/// or the base is stored elsewhere than the Save read it ($20 to $22, `2201E`,
+/// [`BackendError::BaseElsewhere`]). The first holds a Save that counted right
+/// to the Store's cap; a count that is itself too small passes. The second
+/// looks at the direct base only.
+///
+/// `gone` refuses a row whose list is NULL although its base is named, when no
+/// location row stores that base (`2201G`, [`BackendError::LostBase`]): a Save
+/// can find one in memory after its row was removed from outside, and nobody
+/// could read a record on it. Only a row whose own base gives it a NULL list
+/// is looked at, one probe of the unique id key each, so a batch whose lists
+/// are all recorded pays none.
 pub(crate) const ROWS: &str = include_str!("../../../../sql/postgresql/metadata/publish_rows.sql");
+
+/// Where the Save measured each row's base, in three columns; NULL is not
+/// compared.
+pub(super) fn places(batch: &Publication) -> [Vec<Option<i64>>; 3] {
+    let at = |index: usize| batch.bases.get(index).copied().flatten();
+    let column = |f: fn((i64, usize, usize)) -> i64| {
+        let rows = 0..batch.objects.len();
+        rows.map(|index| at(index).map(f)).collect()
+    };
+    [
+        column(|(pack, _, _)| pack),
+        column(|(_, group, _)| group as i64),
+        column(|(_, _, record)| record as i64),
+    ]
+}
+
+/// The depth the Save counted for each row; NULL is not checked.
+pub(super) fn depths(batch: &Publication) -> Vec<Option<i64>> {
+    let at = |index: usize| batch.depths.get(index).map(|depth| i64::from(*depth));
+    (0..batch.objects.len()).map(at).collect()
+}
 
 pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Published, BackendError> {
     // Ids are distinct: `storage::publication` refuses a repeated one.
@@ -148,7 +186,9 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
         .iter()
         .map(|o| o.base.as_ref().map(|b| b.as_bytes().as_slice()))
         .collect();
-    let bytes = objects.len() as u64 * 112
+    let [base_packs, base_groups, base_records] = places(batch);
+    let depths = depths(batch);
+    let bytes = objects.len() as u64 * 136
         + values.iter().map(|b| b.body.len() as u64 + 16).sum::<u64>()
         + signatures.len() as u64 * 80
         + 48;
@@ -156,8 +196,29 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
     for row in tx.typed(
         ROWS,
         &[
-            &ids, &roles, &lengths, &packs, &groups, &records, &stored, &metadata, &ordinals,
-            &bodies, &first, &count, &release, &slots, &stamps, &signed, &digests, &lasts, &bases,
+            &ids,
+            &roles,
+            &lengths,
+            &packs,
+            &groups,
+            &records,
+            &stored,
+            &metadata,
+            &ordinals,
+            &bodies,
+            &first,
+            &count,
+            &release,
+            &slots,
+            &stamps,
+            &signed,
+            &digests,
+            &lasts,
+            &bases,
+            &base_packs,
+            &base_groups,
+            &base_records,
+            &depths,
         ],
         bytes,
     )? {

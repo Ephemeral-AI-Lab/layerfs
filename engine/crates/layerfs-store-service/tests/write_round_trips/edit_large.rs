@@ -44,95 +44,96 @@ use layerfs_store_service::SDK_CACHE_BYTES;
 use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, Pin, Store};
 
 /// SQLite: `[0, 0, statements, transactions]` per role, measured on main's
-/// `edit.rs` with layerfs#1007's 128 KiB windows.
+/// `edit.rs` with layerfs#1007's 128 KiB windows. #1409 (pages carried
+/// through a Commit) took 1 to 9 of the writer's statements off each.
 const SQLITE: &[Pin] = &[
     pin(
         "edit.01mib.start.same",
-        [0, 0, 52, 6],
+        [0, 0, 49, 6],
         [0, 0, 0, 0],
         [0, 0, 66, 4],
     ),
     pin(
         "edit.01mib.start.longer",
-        [0, 0, 57, 6],
+        [0, 0, 53, 6],
         [0, 0, 0, 0],
         [0, 0, 71, 4],
     ),
     pin(
         "edit.01mib.start.shorter",
-        [0, 0, 63, 6],
+        [0, 0, 58, 6],
         [0, 0, 0, 0],
         [0, 0, 77, 4],
     ),
     pin(
         "edit.01mib.end.same",
-        [0, 0, 67, 6],
+        [0, 0, 61, 6],
         [0, 0, 0, 0],
         [0, 0, 81, 4],
     ),
     pin(
         "edit.01mib.end.longer",
-        [0, 0, 74, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
         [0, 0, 86, 4],
     ),
     pin(
         "edit.04mib.start.same",
-        [0, 0, 72, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
         [0, 0, 84, 4],
     ),
     pin(
         "edit.04mib.start.longer",
-        [0, 0, 46, 6],
+        [0, 0, 45, 6],
         [0, 0, 0, 0],
         [0, 0, 67, 4],
     ),
     pin(
         "edit.04mib.start.shorter",
-        [0, 0, 50, 6],
+        [0, 0, 48, 6],
         [0, 0, 0, 0],
         [0, 0, 75, 4],
     ),
     pin(
         "edit.04mib.end.same",
-        [0, 0, 54, 6],
+        [0, 0, 51, 6],
         [0, 0, 0, 0],
         [0, 0, 79, 4],
     ),
     pin(
         "edit.04mib.end.longer",
-        [0, 0, 60, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
         [0, 0, 85, 4],
     ),
     pin(
         "edit.16mib.start.same",
-        [0, 0, 62, 6],
+        [0, 0, 56, 6],
         [0, 0, 0, 0],
         [0, 0, 82, 4],
     ),
     pin(
         "edit.16mib.start.longer",
-        [0, 0, 70, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
         [0, 0, 88, 4],
     ),
     pin(
         "edit.16mib.start.shorter",
-        [0, 0, 74, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
         [0, 0, 96, 4],
     ),
     pin(
         "edit.16mib.end.same",
-        [0, 0, 75, 6],
+        [0, 0, 67, 6],
         [0, 0, 0, 0],
         [0, 0, 101, 4],
     ),
     pin(
         "edit.16mib.end.longer",
-        [0, 0, 73, 6],
+        [0, 0, 64, 6],
         [0, 0, 0, 0],
         [0, 0, 99, 4],
     ),

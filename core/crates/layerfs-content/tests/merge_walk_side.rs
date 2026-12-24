@@ -28,8 +28,8 @@ use layerfs_content::filesystem::tree::attribute::{
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
-    merge_roots, stamp_branch_merge, ConflictKind, MergeInput, MergeOutcome, MergeTimeContext,
-    RulesFrom, Side, WalkSide,
+    merge_roots, stamp_branch_merge, ConflictKind, LoadedRules, MergeInput, MergeOutcome,
+    MergeTimeContext, RulesFrom, Side, WalkSide,
 };
 use layerfs_content::{
     build_filesystem, construct_bytes, read_all, update_filesystem, AuthenticatedObjects,
@@ -43,6 +43,10 @@ use layerfs_telemetry::timer::Timing;
 
 const ROOT: u64 = 1;
 const POLICY: ConstructionPolicy = ConstructionPolicy::frozen_default();
+/// Another small-file cutoff: a file between the two is one object under
+/// it and chunks under [`POLICY`].
+const WIDER: ConstructionPolicy =
+    ConstructionPolicy::new(2 * POLICY.small_file_threshold_bytes(), 0, 0);
 /// The merge clock of every time phase here.
 const TIME: (i64, u32) = (2_000_000_000, 0);
 /// A message only a walk-side difference panics with.
@@ -182,6 +186,8 @@ impl IndexedConstructionBacking for Records {
 enum Body {
     Dir,
     File(Vec<u8>),
+    /// A file built under [`WIDER`]: the same bytes may have another root.
+    Wider(Vec<u8>),
     Link(Vec<u8>),
 }
 
@@ -459,11 +465,15 @@ fn value(pool: &Pool, node: &Node, listing: Option<ObjectId>) -> InodeValue {
             InodeKind::Directory,
             listing.unwrap_or_else(|| ObjectId::from_bytes(&[0; 32]).expect("id")),
         ),
-        Body::File(bytes) => {
+        Body::File(bytes) | Body::Wider(bytes) => {
+            let policy = match &node.body {
+                Body::Wider(_) => WIDER,
+                _ => POLICY,
+            };
             let file = Timing::disabled("file", |timing| {
                 construct_bytes(
-                    POLICY,
-                    &POLICY.capacities(),
+                    policy,
+                    &policy.capacities(),
                     bytes,
                     &mut sink,
                     timing.child("file"),
@@ -1836,7 +1846,7 @@ fn held(pool: &Pool, root: FilesystemRootId, path: &str) -> Option<String> {
 fn shown(body: &Body) -> (&'static str, String) {
     match body {
         Body::Dir => ("Directory", String::new()),
-        Body::File(bytes) => (
+        Body::File(bytes) | Body::Wider(bytes) => (
             "RegularFile",
             format!("{:?}", String::from_utf8_lossy(bytes)),
         ),
@@ -2022,7 +2032,7 @@ fn kinds(model: &Model) -> (Vec<String>, Vec<String>) {
     for (path, serial) in model.paths().into_iter().skip(1) {
         match model.nodes[&serial].body {
             Body::Dir => dirs.push(path),
-            Body::File(_) => files.push(path),
+            Body::File(_) | Body::Wider(_) => files.push(path),
             Body::Link(_) => {}
         }
     }
@@ -2288,9 +2298,20 @@ impl BindingHints for Hints {
 /// The publication lane's merge: bounded, walking theirs, records in memory.
 fn lane(
     pool: &Pool,
+    roots: [FilesystemRootId; 3],
+    hints: &Hints,
+    walk: WalkSide,
+) -> ContentResult<MergeOutcome> {
+    lane_with(pool, roots, hints, walk, None)
+}
+
+/// [`lane`] with the rules an earlier merge loaded.
+fn lane_with(
+    pool: &Pool,
     [base, ours, theirs]: [FilesystemRootId; 3],
     hints: &Hints,
     walk: WalkSide,
+    reuse_rules: Option<&LoadedRules>,
 ) -> ContentResult<MergeOutcome> {
     let capacities = POLICY.capacities();
     let mut next = 1_000_000_u64;
@@ -2304,7 +2325,7 @@ fn lane(
         theirs,
         labels: ["ours", "theirs"],
         rules_from: RulesFrom::Theirs,
-        reuse_rules: None,
+        reuse_rules,
         policy: POLICY,
         capacities: &capacities,
         hints: Some(hints),
@@ -2344,6 +2365,90 @@ fn the_lane_names_on_the_side_it_walks() {
         outcome.hinted,
         "recorded bindings named every path: {:?}",
         outcome.naming
+    );
+}
+
+/// A file whose content only one side changed is decided without its path,
+/// though the other side gave it a new time or mode (#1409): a path costs a
+/// Store read of the recorded names, and the times that merges write make
+/// such files common. One whose content both changed is still named.
+#[test]
+fn a_file_only_one_side_edited_is_not_named() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    base.mkdir("/d");
+    for file in 0..10 {
+        base.write(&format!("/d/f{file}"), "1\n2\n3\n");
+    }
+    base.symlink("/d/link", "base");
+    let mut ours = base.fork(10_000, 2_000_000);
+    let mut theirs = base.fork(20_000, 3_000_000);
+    for file in 0..4 {
+        ours.write(&format!("/d/f{file}"), "1\n2\nours\n");
+        theirs.touch(&format!("/d/f{file}"));
+    }
+    for file in 4..8 {
+        ours.touch(&format!("/d/f{file}"));
+        theirs.write(&format!("/d/f{file}"), "theirs\n2\n3\n");
+    }
+    ours.retarget("/d/link", "ours").touch("/d/link");
+    theirs.touch("/d/link");
+    ours.touch("/d/f8").chmod("/d/f8", 0o600);
+    theirs.touch("/d/f8");
+    let merge = |base: &Model, ours: &Model, theirs: &Model| {
+        let roots = roots(&pool, base, ours, theirs);
+        let outcome = lane(&pool, roots, &Hints::of(&[base, theirs]), WalkSide::Theirs);
+        (roots, outcome.expect("lane merge"))
+    };
+    let (roots, outcome) = merge(&base, &ours, &theirs);
+    assert_eq!(outcome.naming.inodes, 0, "{:?}", outcome.naming);
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    for file in 0..8 {
+        let path = format!("/d/f{file}");
+        let side = roots[if file < 4 { 1 } else { 2 }];
+        assert_eq!(
+            held(&pool, outcome.root, &path),
+            held(&pool, side, &path),
+            "{path} is as the side that edited it holds it"
+        );
+    }
+    assert_eq!(
+        held(&pool, outcome.root, "/d/link"),
+        held(&pool, roots[1], "/d/link")
+    );
+    ours.write("/d/f9", "1\n2\nours\n");
+    theirs.write("/d/f9", "theirs\n2\n3\n");
+    let (_, outcome) = merge(&base, &ours, &theirs);
+    assert_eq!(outcome.naming.inodes, 1, "{:?}", outcome.naming);
+    let merged = held(&pool, outcome.root, "/d/f9");
+    assert!(
+        merged
+            .as_deref()
+            .is_some_and(|line| line.ends_with(" \"theirs\\n2\\nours\\n\"")),
+        "{merged:?}"
+    );
+
+    // Another root with the base's bytes is a change of that side: it is
+    // taken with its time, as when the other side did not change the file.
+    let bytes = "same\n".repeat(POLICY.small_file_threshold_bytes() as usize / 4);
+    let mut base = base.fork(5_000, 1_500_000);
+    base.write("/d/same", &bytes);
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.touch("/d/same").node("/d/same").body = Body::Wider(bytes.into_bytes());
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.touch("/d/same");
+    let (sides, outcome) = merge(&base, &ours, &theirs);
+    let content = |root| {
+        let mut read = FilesystemRead::new(&pool, root).expect("reader");
+        let inode = read.resolve_inode(base.get("/d/same")).expect("inode");
+        inode.value.content_root
+    };
+    assert_ne!(content(sides[0]), content(sides[1]), "two stored forms");
+    assert_eq!(outcome.naming.inodes, 0, "{:?}", outcome.naming);
+    assert_eq!(content(outcome.root), content(sides[1]));
+    assert_eq!(
+        held(&pool, outcome.root, "/d/same"),
+        held(&pool, sides[1], "/d/same")
     );
 }
 
@@ -2550,5 +2655,46 @@ fn a_rerun_costs_at_most_both_walks() {
             );
         }
         assert_eq!(logical(&pool, &chosen), logical(&pool, &ours_walk));
+    }
+}
+
+/// A lane merge with nothing of ours to merge takes theirs as it is. The
+/// caller then stamps with the rules it holds from the merge before (#1409),
+/// so a rule file that changed in between is loaded here too.
+#[test]
+fn a_lane_that_takes_theirs_whole_checks_the_rules_it_is_given() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed(&mut base);
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/f.txt", "1\n2\nours\n4\n5\n");
+    let mut head = base.fork(20_000, 3_000_000);
+    head.write("/new.txt", "head\n");
+    let [base_root, ours_root, head_root] = roots(&pool, &base, &ours, &head);
+    let hints = Hints::of(&[&base, &head]);
+    let first = lane(
+        &pool,
+        [base_root, ours_root, head_root],
+        &hints,
+        WalkSide::Theirs,
+    );
+    let held = first.expect("first merge").rules.expect("rules loaded");
+    let mut unrelated = head.fork(30_000, 4_000_000);
+    unrelated.write("/later.txt", "later\n");
+    let mut ruled = head.fork(40_000, 5_000_000);
+    ruled.write("/.lww", "*.o\n").write("/later.o", "later\n");
+    for (next, reloads) in [(&unrelated, false), (&ruled, true)] {
+        let next = tree(&pool, next, Some((&head, head_root)));
+        let taken = lane_with(
+            &pool,
+            [head_root, head_root, next],
+            &hints,
+            WalkSide::Theirs,
+            Some(&held),
+        )
+        .expect("theirs taken");
+        assert_eq!(taken.root, next);
+        let loaded = taken.rules.map(|rules| rules.rules().is_empty());
+        assert_eq!(loaded, reloads.then_some(false));
     }
 }

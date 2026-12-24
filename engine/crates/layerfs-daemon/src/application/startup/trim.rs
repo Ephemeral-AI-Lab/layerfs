@@ -4,7 +4,8 @@
 //! memory in the arena that held it, and the daemon's connection and Commit
 //! threads spread those buffers over every arena: an idle daemon stayed at
 //! the peak of its largest Commit (780 MiB measured, against 30 MiB fresh).
-//! Each Commit answered and each unmount is noted here ([`Quiet::note`]).
+//! Each Commit answered and each unmount is noted here ([`Quiet::note`]),
+//! and each pause of the read-aheads behind the reads (layerfs-project#413).
 //! One watcher thread waits until no note came for [`QUIET`], then asks the
 //! allocator once to give every whole free page back
 //! ([`layerfs_os::process::trim`]). Notes less than [`QUIET`] apart trim
@@ -19,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long no Commit or unmount must come before the heap is trimmed.
+/// How long nothing must be noted before the heap is trimmed.
 pub(crate) const QUIET: Duration = Duration::from_secs(2);
 /// The longest a trim waits after the first note, however busy the daemon.
 pub(crate) const LONGEST: Duration = Duration::from_secs(10);
@@ -32,7 +33,7 @@ pub struct Quiet {
 }
 
 impl Quiet {
-    /// Notes a Commit answered or a Workspace unmounted.
+    /// Notes a Commit answered, a Workspace unmounted or its reads paused.
     pub fn note(&self) {
         if let Ok(mut count) = self.count.lock() {
             *count = count.wrapping_add(1);

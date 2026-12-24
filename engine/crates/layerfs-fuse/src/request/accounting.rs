@@ -183,13 +183,13 @@ impl Default for Accounting {
 
 /// Charges the wall time from its creation to its drop to one opcode, and
 /// makes its accounting the current one for [`charge`] meanwhile.
-pub struct Timed {
-    accounting: Arc<Accounting>,
+pub struct Timed<'a> {
+    accounting: &'a Accounting,
     opcode: Opcode,
     started: Instant,
     previous: Option<Arc<Phases>>,
 }
-impl Drop for Timed {
+impl Drop for Timed<'_> {
     fn drop(&mut self) {
         let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.accounting.nanos[self.opcode as usize].fetch_add(elapsed, Ordering::Relaxed);
@@ -201,10 +201,10 @@ impl Accounting {
         self.opcodes[opcode as usize].fetch_add(1, Ordering::Relaxed);
     }
     /// Times one callback of `opcode` until the returned guard drops.
-    pub fn timed(self: &Arc<Self>, opcode: Opcode) -> Timed {
+    pub fn timed(&self, opcode: Opcode) -> Timed<'_> {
         let previous = layerfs_vfs::requests::phase::enter(self.phases.clone());
         Timed {
-            accounting: self.clone(),
+            accounting: self,
             opcode,
             started: Instant::now(),
             previous,

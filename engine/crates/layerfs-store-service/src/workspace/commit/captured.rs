@@ -1,7 +1,7 @@
 //! The product Commit constructor: one captured namespace attempt inside the
 //! unchanged driver. Its reader and operation owner are released only after
 //! the driver's outcome is known; unresolved custody stays with the failure.
-use super::pipeline::Piped;
+use super::pipeline::{Piped, QUEUE_SLOTS_PG, QUEUE_SLOTS_SQLITE};
 use crate::store::{
     BoundWorkspace, CapturedConstruction, CommitError, CommitFailure, CommitOptions, CommitSuccess,
     ReleasedOwner, StoreOperation,
@@ -253,10 +253,19 @@ impl BoundWorkspace {
             // A refused PostgreSQL demand or input window can leave objects
             // in the producer's private batch. Keep any acknowledged batches
             // in Save custody and drop that unsent batch.
+            // The hand-over queue holds half a wave of the backend: 8 x
+            // 256 KiB = 2 MiB on SQLite, where the Save writes 4 MiB waves,
+            // and 32 x 256 KiB = 8 MiB on PostgreSQL, whose publications are
+            // up to 16 MiB (#439).
+            let queue_slots = match planned_reads {
+                true => QUEUE_SLOTS_PG,
+                false => QUEUE_SLOTS_SQLITE,
+            };
             let piped = self.store.construct_pool.construct(
                 save,
                 &mut sink,
                 locators.as_ref(),
+                queue_slots,
                 produce,
                 move |(attempt, _, _)| !planned_reads || attempt.result.is_ok(),
             );

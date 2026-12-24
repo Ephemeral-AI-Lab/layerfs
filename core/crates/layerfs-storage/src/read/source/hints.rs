@@ -203,10 +203,9 @@ impl Fetch {
     /// hinted locator, so the walk's own locate sends nothing. A member whose
     /// id or end disagrees with the record is stale: its chain is dropped.
     /// Pooled leaves and program pages are rebuilt by the pool reader, which
-    /// has no rebuild of its own, so a read locates their bases as before;
-    /// only a Save's check of its program-page bases binds theirs
-    /// ([`Self::binding_pages`]), and it walks them again from authoritative
-    /// locates when the check fails.
+    /// has no rebuild of its own, so a read locates their bases as before.
+    /// A Save binds none: the place a list names can be that of a record that
+    /// lost to another writer's, whose chain is not the stored one (#1439).
     pub(super) fn bind(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         if !self.binds(child.role) {
             return Ok(());
@@ -253,12 +252,11 @@ impl Fetch {
         self.bind_hints.get()
             && self.trust_hints.get()
             && role != ObjectRole::InodeLeaf
-            && (!crate::encoding::pool::program_page::is_program_role(role)
-                || self.bind_pages.get())
+            && !crate::encoding::pool::program_page::is_program_role(role)
     }
     /// A walk that binds no member under `child` (a pooled leaf; a program
-    /// page outside a Save's check of its bases; any walk of a Save's own
-    /// demand) is about to locate `base`, which `child`'s record names (#768):
+    /// page; any walk of a Save) is about to locate `base`, which `child`'s
+    /// record names (#768):
     /// the deeper base ids its chain lets cached bytes name
     /// ([`Self::chain_ahead`]) join that locate, so the walk's later levels
     /// find their bases located. Nothing happens when `base` is already
@@ -346,20 +344,6 @@ impl Fetch {
         }
         self.stale().map(|()| true)
     }
-    /// A failure a stale hint may have caused, at an element a hint located
-    /// or reached through one, in a walk that has no rebuild of its own (a
-    /// Save's check of a program-page base, `save/wave.rs`): uses no hint
-    /// until the next demand and counts the stale hint (strict refuses),
-    /// unless `counted`: the walk already counted that stale hint (a member
-    /// that disagreed with its record, or a descriptor that contradicted a
-    /// member's), which is counted once.
-    pub(crate) fn hint_stale(&self, counted: bool) -> StorageResult<()> {
-        self.forget_hints();
-        match counted {
-            true => Ok(()),
-            false => self.stale(),
-        }
-    }
     /// Uses no hint until the next demand; returns how many hinted locators
     /// were evicted. The descriptors only their members gave go with them.
     pub(super) fn forget_hints(&self) -> usize {
@@ -367,15 +351,6 @@ impl Fetch {
         self.forget_member_packs();
         *self.hints.borrow_mut() = Hints::default();
         self.locators.borrow_mut().remove_hinted()
-    }
-    /// Keeps every hinted locator, and the descriptor of its pack, as
-    /// authoritative. Called only after a reconstruction hashed every element
-    /// of the chain that bound them (a Save's check of its bases,
-    /// `save/wave.rs`).
-    pub(crate) fn promote_hints(&self) {
-        self.forget_member_marks();
-        let promoted = self.locators.borrow_mut().promote_hinted() as u64;
-        self.note(|c| c.chain_verified_bases += promoted);
     }
     /// The ids further down the chains of `edges` (each a walked child and
     /// the base its record names) that a locate of this level can carry
@@ -475,6 +450,29 @@ impl Fetch {
             self.note(|c| c.prefetch_group_decodes += decodes);
         }
         ahead.into_iter().collect()
+    }
+    /// The ids below `roots` in their chains that the cache does not hold, as
+    /// far as the lists and the bytes already read name them: guesses for one
+    /// locate, as [`Self::chain_ahead`]'s are.
+    pub(crate) fn chain_ids(
+        &self,
+        roots: &[ObjectLocation],
+        packs: &PackCache,
+        groups: &crate::encoding::GroupCache,
+        workspace: &mut crate::encoding::codec::DecompressionWorkspace,
+    ) -> Vec<ObjectId> {
+        let (mut decoded, mut decodes) = (crate::encoding::GroupCache::new(), 0_u64);
+        let mut edges = Vec::new();
+        for root in roots.iter().filter(|root| self.has_hint(root.object_id)) {
+            let (own, count) = (&mut decoded, &mut decodes);
+            if let Some(base) = cached_base(packs, groups, own, workspace, count, root) {
+                edges.push((*root, base));
+            }
+        }
+        self.note(|c| c.prefetch_group_decodes += decodes);
+        let mut ids: Vec<ObjectId> = edges.iter().map(|(_, base)| *base).collect();
+        ids.extend(self.chain_ahead(&ids, &edges, packs, groups, workspace));
+        ids
     }
     /// Fetches the uncached groups `locations` and their chains need in one
     /// `read_groups` call, as the first page of [`Self::page`] does. Nothing

@@ -12,6 +12,8 @@ pub(crate) use import::error;
 #[cfg(unix)]
 pub(crate) use import::files;
 #[cfg(unix)]
+pub use import::git_index::{evidence, evidence_time, CommandUser};
+#[cfg(unix)]
 pub(crate) use import::namespace;
 pub use import::observe::{InitCounters, InitCounts, InitStep, NamespaceWork};
 pub(crate) use import::run as init;

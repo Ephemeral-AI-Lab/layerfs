@@ -1,11 +1,13 @@
-//! One preserved forward metadata cursor and one pending bounded window/gap.
+//! One preserved forward metadata cursor, one pending bounded window/gap and
+//! the units after it that came with the same job.
 use super::state::Shared;
 use crate::{OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{ContentError, ContentResult, FileRun};
 use layerfs_overlay::{
-    CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunStep, InodeKind, LocalRead,
-    READ_REFERENCES, READ_WINDOW,
+    CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunReply, CapturedRunStep, InodeKind,
+    LocalRead, READ_REFERENCES, READ_WINDOW,
 };
+use std::collections::VecDeque;
 
 enum Pending {
     Gap {
@@ -34,6 +36,9 @@ pub(super) struct Scan {
     base_size: u64,
     cursor: CapturedRunCursor,
     pending: Option<Pending>,
+    /// The units from `cursor` on that the last job gave and the pass has not
+    /// reached: one job's rows, and one [`READ_WINDOW`] of payload, at most.
+    ready: VecDeque<CapturedRunReply>,
     referenced: bool,
 }
 /// Where the bytes of one span of the final file come from.
@@ -97,6 +102,7 @@ impl Scan {
             base_size,
             cursor,
             pending: None,
+            ready: VecDeque::new(),
             referenced: false,
         })
     }
@@ -111,6 +117,53 @@ impl Scan {
             | Pending::Reference { start, end, .. } => Some((*start, *end)),
             Pending::Window(read) => Some((read.offset, read.offset + read.data.len() as u64)),
         }
+    }
+    /// Moves the cursor to `at`, over ready units that end before it.
+    fn seek(&mut self, at: u64) -> ContentResult<()> {
+        while self.cursor.offset() < at {
+            let next = self.ready.front().and_then(|reply| reply.step.next());
+            match next.filter(|next| next.offset() <= at) {
+                Some(next) => {
+                    self.ready.pop_front();
+                    self.cursor = next;
+                }
+                None => {
+                    self.ready.clear();
+                    self.cursor = self
+                        .cursor
+                        .seek_forward(at)
+                        .map_err(|_| ContentError::InvalidRecord("captured file cursor seek"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// The next unit from the cursor: a ready one, or the first of another job.
+    fn unit<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
+        &mut self,
+        provider: &P,
+        shared: &Shared<'_, P>,
+        normalization: bool,
+    ) -> ContentResult<CapturedRunReply> {
+        if let Some(reply) = self.ready.pop_front() {
+            return Ok(reply);
+        }
+        {
+            let mut owner = shared.borrow_mut();
+            let calls = if normalization {
+                &mut owner.work.normalization_steps
+            } else {
+                &mut owner.work.source_steps
+            };
+            *calls = calls.checked_add(1).ok_or(ContentError::LengthOverflow)?;
+        }
+        self.ready = match provider.captured_runs(self.cursor) {
+            Ok(replies) => replies.into(),
+            Err(original) => return Err(shared.borrow_mut().original(original)),
+        };
+        self.ready
+            .pop_front()
+            .ok_or(ContentError::InvalidRecord("captured file run job"))
     }
     fn ensure<P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized>(
         &mut self,
@@ -133,25 +186,10 @@ impl Scan {
         if at < self.cursor.offset() {
             return Err(ContentError::InvalidRecord("captured file cursor reversal"));
         }
-        self.cursor = self
-            .cursor
-            .seek_forward(at)
-            .map_err(|_| ContentError::InvalidRecord("captured file cursor seek"))?;
+        self.seek(at)?;
         loop {
             shared.borrow().ready()?;
-            {
-                let mut owner = shared.borrow_mut();
-                let calls = if normalization {
-                    &mut owner.work.normalization_steps
-                } else {
-                    &mut owner.work.source_steps
-                };
-                *calls = calls.checked_add(1).ok_or(ContentError::LengthOverflow)?;
-            }
-            let reply = match provider.captured_run_step(self.cursor) {
-                Ok(reply) => reply,
-                Err(original) => return Err(shared.borrow_mut().original(original)),
-            };
+            let reply = self.unit(provider, shared, normalization)?;
             {
                 let mut owner = shared.borrow_mut();
                 let work = &mut owner.work;

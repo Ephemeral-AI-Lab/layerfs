@@ -163,7 +163,7 @@ Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, na
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
 | `allow_other` option | bool | with `host` on Linux only: mount with FUSE `allow_other`, so other identities (WSL's `\\wsl.localhost` server among them) enter it under the files' permissions; default off (below) |
-| `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or, with `host`, runs another build and serves Workspaces (below); default off |
+| `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or, with `host`, runs another build and serves Workspaces (below), or was started with another address or login of its PostgreSQL Store; default off |
 
 | Answer | Keys |
 | --- | --- |
@@ -286,7 +286,9 @@ this build cannot read is another build.
   one refuses the mount `Busy`, as above.
 
 A Sandbox's daemons are not compared (they come from its machine's
-bundle); there `--force` ends only a busy daemon.
+bundle); there `--force` ends only a busy daemon, or one started with another
+address or login of its PostgreSQL Store ([a changed
+login](../../control/stores-and-projects/sqlite-and-postgresql.md#a-running-daemon-and-a-changed-address-or-login)).
 Leftovers of earlier layouts (folders in the run root, Sandbox folders with
 no record, Sandbox or Workspace records this build cannot read) are
 skipped: never refused for, never deleted.
@@ -363,6 +365,9 @@ refusal says so and names it (`next.workspace`).
 | `NotFound` | no such Sandbox, project or Branch (the daemon's lookup, [`bind/run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)) | |
 | `Busy` | `--host`, and this host's daemon of the Store runs another build than the daemon beside this CLI and serves Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `busy`) | next `workspaces` names them; no `fix`: unmount them, or mount with `--force` to close them |
 | `Busy` | the Store's daemon in that Sandbox is busy ([daemon liveness](../../control/sandboxes/README.md): no answer in time, or its connection closed before a Hello answered); nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `no_answer`, `detail.unanswered`) | next `workspaces` names the Workspaces it serves; `fix`: the same mount again; the message names `--force`, which ends it and closes them |
+| `Unavailable` | the PostgreSQL Store's daemon in that Sandbox was started with another address or login than this mount's, and holds Workspaces; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `other_login`, `detail.other_login`) | next `workspaces` names them; `fix`: `layerfs workspace list --sandbox <sandbox>`; the message names `--force`, which ends it with them |
+| `Unavailable` | that daemon was to be replaced (it holds none, or `--force`), but the side that runs the Sandbox cannot reach the server this mount names; nothing is ended ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs) `reaches`) | the message names the host; correct it with `layerfs store connect` |
+| `Unavailable` | the Store's daemon could make no session to its PostgreSQL server; nothing was mounted ([`mount_failure.rs`](../../../../control/crates/layerfs-workspace/src/machine/mount_failure.rs)) | `fix`: `layerfs store get <store> --with live` |
 
 Run on macOS (`macos-host`) with a debug build (before records layout 4,
 which adds the project positional and `--sandbox`):
@@ -555,7 +560,16 @@ When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
 decided, the first 20, then `overwritten_count`); `--force` commits over the
 moved head instead, and the long form's `displaced` is the head it
-replaced. Nothing to commit answers the head with `unchanged: true`.
+replaced. A file whose content that merge changed in this Workspace gets the
+time of the merge, in the mount and in the Commit, so a build tool that
+compares times builds it again; every other file keeps its time. Do not
+commit a Workspace while it is building: a build that runs during the Commit
+can still read the old source and look newer than the new one
+([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times)).
+Those times are a change: a Workspace with no edit of its own that takes in
+changed files makes one Commit of them, and none when it already shows the
+head's content. `--unchanged-since` counts them too.
+Nothing to commit answers the head with `unchanged: true`.
 A change to a modification time alone (`touch`, `utimes`, or a tool that rewrites a file with the same bytes) is a change: the Commit saves the new time, so a fresh mount shows what the mount showed and build tools that compare times see no change after a remount (layerfs-project#387; until then such a change was dropped, STORAGE_BATCH_SPEC §4.8, layerfs-project#280). A Workspace whose only changes are times therefore commits them, folders included; `commit diff` lists each such path as `mtime`, not `modified`, and a file a tool saved through a rename (a new inode with the same bytes) as `identity` (#1233). `branch publish` and `branch merge` give a file with unchanged bytes and a folder with an unchanged listing the destination's time, so those times stay on the Branch ([Branch merge timestamps](../../core/compare-and-merge/merge.md#branch-merge-timestamps)). The
 long form adds `outcome`, `branch`, `parent` (the Commit before it, or for a
 Branch's first Commit the publication it was forked at; null when

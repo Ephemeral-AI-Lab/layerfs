@@ -707,37 +707,24 @@ fn the_frontier_does_not_grow_with_repeated_in_place_edits() {
             peaks[index]
         );
     }
-    // And a thousand in-place edits leave a page-scale frontier, nowhere near the
-    // 8 MiB ceiling the operation may hold.
+    // And a thousand in-place edits leave a page-scale frontier, below the MiB
+    // of held pages that starts to publish the final ones.
     assert!(
         peaks[peaks.len() - 1] < 512 * 1_024,
         "the frontier is not page-scale: {peaks:?}"
     );
 }
 
-/// The deferred-state ceiling is proved out of reach, not induced.
+/// A held page is charged at most one mapping node plus its fixed overhead.
 ///
-/// The charge is live, so crossing `EDIT_DEFERRED_LIMIT` needs ~1 000 drafts alive
-/// at once, and a draft charges at most one mapping node plus the fixed overhead.
-/// A non-root page holds at least [`MIN_ENTRIES`] entries, so a frontier of P pages
-/// spans at least `64(P - 1)` extents, and an edit operation can only create
-/// `length / MINIMUM_CHUNK_BYTES + 3 * edits` extents (three boundary pieces per
-/// edit at most, one of them a sub-minimum replacement tail). Reachability
-/// therefore costs a base of roughly
-/// `(64 * EDIT_DEFERRED_LIMIT / (MAX_NODE_OBJECT_BYTES + 128) - 3 * 4 096) * 8 192`
-/// bytes - some hundreds of MiB - which is far outside this packet's fixture
-/// budget, so the refusal in `tree.rs` is recorded as unrun and this case instead
-/// checks the premise the derivation rests on: on the largest in-budget shape the
-/// measured charge per live draft stays within the maximum a draft may charge.
+/// The bytes an edit holds decide when it publishes the pages that are final, so
+/// the charge has to follow the real pages. This is the largest shape a bounded
+/// fixture offers: eight MiB of base with 4,096 edits spread evenly across it.
 #[test]
-fn the_deferred_ceiling_charge_per_draft_stays_inside_its_derived_bound() {
-    use layerfs_content::file::cdc::MINIMUM_CHUNK_BYTES;
-    use layerfs_content::file::mapping::{MAX_NODE_OBJECT_BYTES, MIN_ENTRIES};
-    use layerfs_content::file::EDIT_DEFERRED_LIMIT;
+fn a_held_page_is_charged_at_most_one_node_plus_its_overhead() {
+    use layerfs_content::file::mapping::MAX_NODE_OBJECT_BYTES;
     const RUNS: usize = 4_096;
 
-    // Eight MiB of base with the full edit budget spread evenly across it: the
-    // largest shape a bounded fixture can offer.
     let base = noise(8 * 1024 * 1024);
     let (store, root) = build(&base);
     let edits = (0..RUNS)
@@ -770,34 +757,69 @@ fn the_deferred_ceiling_charge_per_draft_stays_inside_its_derived_bound() {
     })
     .expect("bounded-frontier edit");
     let counters = constructed.counters;
-    println!("MEASURED deferred shape: {counters:?}");
+    println!("MEASURED held shape: {counters:?}");
     assert_eq!(counters.payloads_created, RUNS as u64, "every edit landed");
-    assert!(
-        counters.peak_deferred_bytes < EDIT_DEFERRED_LIMIT,
-        "the ceiling held without refusing: {counters:?}"
-    );
     assert!(counters.nodes_created > 0, "a frontier was built");
-    let per_draft = counters.peak_deferred_bytes / counters.nodes_created as usize;
+    let per_page = counters.peak_deferred_bytes / counters.nodes_created as usize;
     assert!(
-        per_draft <= MAX_NODE_OBJECT_BYTES + 128,
-        "a live draft charged more than one node plus overhead: {per_draft} bytes"
+        per_page <= MAX_NODE_OBJECT_BYTES + 128,
+        "a held page charged more than one node plus overhead: {per_page} bytes"
     );
+}
 
-    // The derivation, from the measured charge bound rather than from a number
-    // chosen here: pages the ceiling needs, extents those pages span at the
-    // occupancy floor, and the base bytes those extents imply at the chunk minimum
-    // once the whole edit budget has been spent on boundary pieces.
-    let drafts_needed = EDIT_DEFERRED_LIMIT.div_ceil(MAX_NODE_OBJECT_BYTES + 128);
-    let extents_needed = MIN_ENTRIES * (drafts_needed - 1);
-    let boundary_extents = 3 * RUNS;
-    let base_floor = extents_needed.saturating_sub(boundary_extents) * MINIMUM_CHUNK_BYTES;
-    println!(
-        "DERIVED ceiling floor: {per_draft} B/draft measured (bound {}), \
-         {drafts_needed} live pages, {extents_needed} extents, {base_floor} base bytes",
-        MAX_NODE_OBJECT_BYTES + 128
-    );
+/// Eight thousand edits on one 4 MiB file: the result is exact, every held
+/// frontier stays bounded below the seal budget, and no page this edit emitted
+/// and published early is demanded from the base store again (the reader is
+/// the base store, which does not hold any emitted page, so a re-open of a
+/// published page would fail MissingObject). This is the 8,000-edit engine
+/// case the review asked for (F8).
+#[test]
+fn eight_thousand_edits_keep_the_bytes_exact_and_the_pages_bounded() {
+    const EDITS: usize = 8_000;
+    const STRIDE: u64 = 500;
+    const AT: u64 = 1_000;
+    let base = noise(4 * 1024 * 1024);
+    let (store, root) = build(&base);
+    let mut expected = base.clone();
+    let mut edits = Vec::with_capacity(EDITS);
+    let mut replacements = Parts::new();
+    for index in 0..EDITS {
+        let start = AT + index as u64 * STRIDE;
+        let mut replacement = noise(8);
+        replacement[0] = (index & 0xff) as u8;
+        expected[start as usize..start as usize + 8].copy_from_slice(&replacement);
+        edits.push(Edit::overwrite(start, start + 8));
+        replacements.push(replacement);
+    }
+    let stream = Edits::new(base.len() as u64, edits).expect("valid stream");
+    let mut consumer = store.merged_clone();
+    let constructed = disabled_scope(|scope| {
+        apply_edits(
+            policy(),
+            &policy().capacities(),
+            &store,
+            EditRequest {
+                root,
+                edits: &stream,
+                source: &replacements,
+            },
+            &mut consumer,
+            scope.child("edit"),
+        )
+    })
+    .expect("8,000-edit construction");
+    let counters = constructed.counters;
+    println!("MEASURED 8000 edits: {counters:?}");
+    assert_eq!(counters.payloads_created, EDITS as u64, "every edit landed");
     assert!(
-        base_floor > 256 * 1024 * 1024,
-        "the deferred ceiling is out of reach for a bounded fixture: {base_floor} bytes"
+        counters.peak_deferred_bytes <= 2 * 1024 * 1024,
+        "held pages stay below the seal budget and a few pages per level: {}",
+        counters.peak_deferred_bytes
+    );
+    let bytes = read_back(&consumer, constructed.root).expect("reads back");
+    assert_eq!(bytes.len(), expected.len());
+    assert!(
+        bytes == expected,
+        "the 8,000 edits reproduce the expected bytes"
     );
 }

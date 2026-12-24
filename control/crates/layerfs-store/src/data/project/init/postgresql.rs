@@ -143,6 +143,7 @@ fn run(
         branch,
         branch_name: history("main")?,
         scope_seed: random()?,
+        commands: layerfs_project::CommandUser::default(),
         deadline,
     };
     let (added, _) = layerfs_telemetry::timer::Timing::disabled("store.add_project", |timer| {

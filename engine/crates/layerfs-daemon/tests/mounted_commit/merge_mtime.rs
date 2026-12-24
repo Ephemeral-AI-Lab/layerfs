@@ -58,6 +58,69 @@ fn exact_commit_root_publication_leaves_warm_cargo_stale() {
     prove_publication("publish-exact-root-cargo", false);
 }
 
+/// #1409: another agent commits the source, this mount builds what it still
+/// shows, then its own Commit merges the moved head.
+#[test]
+fn cargo_rebuilds_after_a_workspace_commit_merged_a_moved_head() {
+    prove_workspace_commit("commit-mtime-cargo", true);
+}
+
+/// The same for a mount with no edit of its own, which only takes the head.
+#[test]
+fn cargo_rebuilds_after_a_clean_workspace_took_a_moved_head() {
+    prove_workspace_commit("sync-mtime-cargo", false);
+}
+
+fn prove_workspace_commit(label: &str, edited: bool) {
+    let fixture = sdk::Fixture::new(label, cargo_project);
+    fixture.fork("a");
+    let branch = BranchId::named(
+        LayerStackId::from_authority([23; 16]),
+        &HistoryName::new("a").unwrap(),
+    );
+    let kernel = fixture.host.directory.join("kernel");
+    fs::create_dir(&kernel).unwrap();
+    let harness = Harness::new(fixture.service.store.clone(), &kernel, branch);
+    let ready = harness.mount(1);
+    fixture.apply("a", vec![sdk::write("/src/main.rs", NEW)]);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+
+    let target = fixture.host.directory.join("target");
+    let source = root(&ready).join("src/main.rs");
+    let manifest = root(&ready).join("Cargo.toml");
+    let before = build_and_run(root(&ready), &target);
+    let built = mtime(&target.join("debug/merge-mtime"));
+    let unchanged = mtime(&manifest);
+    if edited {
+        fs::write(root(&ready).join("note"), "an edit of its own\n").unwrap();
+    }
+    harness.try_commit(ready.token).unwrap();
+
+    let merged = fs::read_to_string(&source).unwrap();
+    let (live, unchanged_after) = (mtime(&source), mtime(&manifest));
+    let after = build_and_run(root(&ready), &target);
+    let committed = fixture.call(
+        "file.stat",
+        vec![
+            ("branch", SdkValue::text("a")),
+            ("path", SdkValue::text("/src/main.rs")),
+        ],
+    );
+    harness.unmount(&ready);
+    harness.stop();
+    fixture.cleanup();
+
+    assert_eq!(before, "old\n");
+    assert_eq!(merged, NEW);
+    assert_eq!(
+        after, "new\n",
+        "Cargo reused stale output (build={built:?}, merged source={live:?})"
+    );
+    assert!(live > built);
+    assert_eq!(committed.get_int("modifiedMs"), Some(millis(live)));
+    assert_eq!(unchanged_after, unchanged);
+}
+
 fn prove_publication(label: &str, stamp: bool) {
     let fixture = sdk::Fixture::new(label, cargo_project);
     fixture.fork("git-import");

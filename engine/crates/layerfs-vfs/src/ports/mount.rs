@@ -2,11 +2,12 @@
 //! awaits its ports.
 use crate::{
     BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure, KernelReadOperation,
-    KernelReadOutcome, KernelVisitRequest, KernelWindow, VisitFacts, WorkspaceError, WriteData,
+    KernelReadOutcome, KernelVisitRequest, KernelWindow, NameBytes, VisitFacts, WorkspaceError,
+    WriteData,
 };
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
-    KernelDirectoryAttributeScope, KernelMount, OverlayError, Publication,
+    KernelDirectoryAttributeScope, KernelDirectoryRead, KernelMount, OverlayError, Publication,
 };
 use std::{
     error::Error,
@@ -153,17 +154,24 @@ impl Error for Fenced {}
 /// an engine token acquires no new lease and does not release its backed owner.
 pub struct ServiceReply<T> {
     value: T,
-    _completion: Box<dyn Send + Sync>,
+    _completion: Arc<dyn Send + Sync>,
 }
 impl<T> ServiceReply<T> {
-    pub fn new(value: T, completion: impl Send + Sync + 'static) -> Self {
+    pub fn new(value: T, completion: Arc<dyn Send + Sync>) -> Self {
         Self {
             value,
-            _completion: Box::new(completion),
+            _completion: completion,
         }
     }
     pub fn get(&self) -> &T {
         &self.value
+    }
+}
+impl<T: Clone> ServiceReply<Arc<T>> {
+    /// The projection as its request's own value; its receipt ends here.
+    /// Copied only while another consumer still shares it.
+    pub fn into_owned(self) -> T {
+        Arc::unwrap_or_clone(self.value)
     }
 }
 
@@ -196,9 +204,7 @@ pub trait RequestServices: Send + Sync {
         mount: KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: KernelDirectoryRead,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>>;
     /// The accepted cold READDIRPLUS prefix's current inode overrides, read
     /// in one owner visit after releasing its Store reader.
@@ -213,7 +219,7 @@ pub trait RequestServices: Send + Sync {
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<NameBytes>,
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// RELEASEDIR as one owner job: the open descriptor is found and closed.
     fn close_directory(
